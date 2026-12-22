@@ -14,6 +14,7 @@ hardware-independent and run everywhere.
 import pytest
 import torch
 
+from primus_turbo.pytorch.core import low_precision
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_GUARD_K_TILES,
     MXFP6_PACKED_TILE_BYTES,
@@ -44,6 +45,12 @@ from tests.pytorch.ref.quantization_ref import (
 ALIGNED_SHAPES = [(256, 256), (256, 512), (512, 256), (1024, 1024)]
 PADDED_SHAPES = [(288, 256), (256, 320), (288, 320), (32, 96)]
 LLM_SHAPES = [(4096, 14336)]
+
+# The layout argument of the C++ packers (MXFP6PackLayout): 0 is the AITER blob, the rest are tilescale.
+# The Python wrappers pack AITER blobs only, so the tilescale packs go through the ops.
+AITER_LAYOUT = 0
+TILESCALE_LAYOUTS = [1, 2, 3, 4]
+TILESCALE_LAYOUT_IDS = ["ts_a", "ts_b", "fp4_ts_a", "fp4_ts_b"]
 
 
 def _skip_if_unsupported():
@@ -112,6 +119,32 @@ def test_mxfp6_dual_matches_single_direction_packs(rows, cols):
     row_p, row_s, col_p, col_s = quantize_mxfp6_dual(x)
     _assert_pack_equal((row_p, row_s), quantize_mxfp6_row(x), rows, cols)
     _assert_pack_equal((col_p, col_s), quantize_mxfp6_col(x), cols, rows)
+
+
+@pytest.mark.parametrize("layout", TILESCALE_LAYOUTS, ids=TILESCALE_LAYOUT_IDS)
+@pytest.mark.parametrize("axis,shape", [(1, (288, 1024)), (0, (1024, 288))])
+def test_mxfp6_single_direction_tilescale_pack_ignores_the_other_extent(layout, axis, shape):
+    """A tilescale pack needs only the contracted extent (1024 here) to be a multiple of 256."""
+    _skip_if_unsupported()
+    ops = torch.ops.primus_turbo_cpp_extension
+    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda") * 3
+    packed, scale = ops.quantize_mxfp6(x, axis, layout)
+    if axis == 1:
+        want_packed, want_scale = ops.quantize_mxfp6_dual(x, layout, AITER_LAYOUT)[:2]
+    else:
+        want_packed, want_scale = ops.quantize_mxfp6_dual(x, AITER_LAYOUT, layout)[2:]
+    assert torch.equal(packed, want_packed), "code bytes differ"
+    assert torch.equal(scale, want_scale), "E8M0 scales differ"
+
+
+@pytest.mark.parametrize("layout", TILESCALE_LAYOUTS, ids=TILESCALE_LAYOUT_IDS)
+@pytest.mark.parametrize("axis", [1, 0])
+def test_mxfp6_single_direction_tilescale_pack_rejects_its_own_extent(layout, axis):
+    _skip_if_unsupported()
+    shape = (1024, 288) if axis == 1 else (288, 1024)  # the contracted extent is 288
+    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="multiple of 256"):
+        torch.ops.primus_turbo_cpp_extension.quantize_mxfp6(x, axis, layout)
 
 
 @pytest.mark.parametrize("rows,cols", [(256, 512), (1024, 1024)])
@@ -263,6 +296,21 @@ def test_quantize_mxfp6_fakes_on_meta(axis, rows_first):
 def test_check_mxfp6_support_rejects_a_cpu_device():
     supported, reason = check_mxfp6_support(torch.device("cpu"))
     assert not supported and reason
+
+
+@pytest.mark.parametrize("device", [None, "cpu"])
+def test_public_check_mxfp6_support_matches_the_kernel_module(device):
+    device = None if device is None else torch.device(device)
+    assert low_precision.check_mxfp6_support(device) == check_mxfp6_support(device)
+
+
+def test_public_check_mxfp6_support_reports_a_missing_aiter(monkeypatch):
+    if not torch.cuda.is_available() or not quantization_fp6_impl.is_gfx950_device(torch.device("cuda")):
+        pytest.skip("the aiter check is reached on gfx950 only")
+    if not hasattr(torch.ops.primus_turbo_cpp_extension, "quantize_mxfp6_dual"):
+        pytest.skip("the extension has no MXFP6 packer")
+    monkeypatch.setattr(quantization_fp6_impl, "_check_aiter_a6w6", lambda: (False, "no aiter"))
+    assert low_precision.check_mxfp6_support() == (False, "no aiter")
 
 
 def test_check_aiter_a6w6(monkeypatch):

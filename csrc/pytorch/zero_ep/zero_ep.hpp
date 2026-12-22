@@ -6,48 +6,71 @@
 
 #pragma once
 
-#ifdef PRIMUS_TURBO_GFX1250
+#ifdef BUILD_ZERO_BACKEND
 
 #include <ATen/ATen.h>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "primus_turbo/zero_ep.h"
 
 namespace primus_turbo::pytorch::zero_ep {
 
-// Owns this rank's scratch (the SDMA queues are shared by the dispatchers of a device); the
-// receive buffers and control blocks of all ranks are allocated and mapped by the caller
-// (primus_turbo.pytorch.ops.moe.zero_ep_dispatch). Combine is enabled by passing every rank's
-// combine receive buffer and this rank's partial buffer.
-class Dispatcher {
+// Owns this rank's scratch (the SDMA queues are shared by the engines of a device); the routing,
+// staging and combine buffers of all ranks are allocated and mapped by the caller (ZeroEPPool,
+// primus_turbo/pytorch/kernels/moe/zero_ep_impl.py) and handed over with add_routing_buffers /
+// add_staging_buffers, and the combine buffers (every rank's receive buffer and control words, this
+// rank's partial buffer) at construction.
+class Engine {
 public:
-    Dispatcher(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
-               int64_t max_tokens, int64_t num_queues, int64_t row_bytes, int64_t recv_rows,
-               const std::vector<int64_t> &recv_ptrs, const std::vector<int64_t> &ctrl_ptrs,
-               const std::vector<int64_t> &crecv_ptrs, int64_t part_ptr);
-    ~Dispatcher();
+    Engine(int64_t rank, int64_t num_ranks, int64_t num_experts, int64_t num_topk,
+           int64_t max_tokens, int64_t num_queues, int64_t row_bytes, int64_t capacity,
+           const std::vector<int64_t> &crecv_ptrs, const std::vector<int64_t> &cctrl_ptrs,
+           int64_t part_ptr, const std::vector<int64_t> &kfd_nodes, const std::string &group);
+    ~Engine();
 
-    void dispatch(const at::Tensor &x, const at::Tensor &topk_idx, int64_t epoch,
-                  const std::optional<at::Tensor> &probs);
-    void replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch);
-    void wait(int64_t epoch, int64_t route_epoch, at::Tensor &group_lens, at::Tensor &group_offs);
-    void permuted_probs(int64_t epoch, at::Tensor &out);
-    void combine(const at::Tensor &y, int64_t epoch, int64_t route_epoch, at::Tensor &out,
-                 bool weighted, const std::optional<at::Tensor> &grad_permuted_probs,
-                 const std::optional<at::Tensor> &grad_probs);
-    void combine_post(const at::Tensor &y, int64_t epoch, int64_t route_epoch, bool weighted,
-                      const std::optional<at::Tensor> &grad_permuted_probs);
-    void combine_final(int64_t epoch, int64_t route_epoch, at::Tensor &out,
-                       const std::optional<at::Tensor> &grad_probs);
-    void consumed(int64_t epoch);
+    void    add_routing_buffers(int64_t count, const std::vector<int64_t> &ctrl_ptrs);
+    void    add_staging_buffers(int64_t count, const std::vector<int64_t> &rows_ptrs,
+                                const std::vector<int64_t> &signal_ptrs);
+    void    reset_staging_buffers(int64_t capacity);
+    int64_t num_routing_buffers() const;
+    int64_t num_staging_buffers() const;
+
+    void dispatch(const at::Tensor &x, const at::Tensor &topk_idx, const at::Tensor &probs,
+                  int64_t epoch, int64_t rbuf, int64_t rgen, int64_t sbuf, int64_t sgen);
+    void replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen,
+                int64_t sbuf, int64_t sgen);
+    void wait(int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t sbuf,
+              int64_t sgen, at::Tensor &group_lens, at::Tensor &group_offs, at::Tensor &out,
+              const at::Tensor &x);
+    int64_t    received_rows(int64_t route_epoch, int64_t rbuf, int64_t rgen);
+    void       permuted_probs(int64_t route_epoch, int64_t rbuf, int64_t rgen, at::Tensor &out);
+    void       combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rbuf, int64_t rgen,
+                            int64_t seq, bool weighted,
+                            const std::optional<at::Tensor> &grad_permuted_probs);
+    void       combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t seq,
+                             at::Tensor &out, const std::optional<at::Tensor> &grad_probs);
+    void       release(const std::vector<int64_t> &routing_buffers,
+                       const std::vector<int64_t> &routing_gens,
+                       const std::vector<int64_t> &staging_buffers,
+                       const std::vector<int64_t> &staging_gens);
     at::Tensor overflow_flag() const;
     void       destroy();
 
-    static int64_t ctrl_bytes(int64_t num_ranks, int64_t num_experts, int64_t max_tokens,
-                              int64_t num_topk, bool combine);
+    static int64_t routing_buffer_bytes(int64_t num_ranks, int64_t num_experts, int64_t max_tokens,
+                                        int64_t num_topk);
+    static int64_t staging_signal_bytes();
+    static int64_t combine_ctrl_bytes();
+    // The KFD node of the current device, the build's architecture, whether the staging rows and
+    // the partial buffer must be uncached, and the SDMA queues an Engine may have (see zero_ep.h).
+    static int64_t     kfd_node();
+    static std::string arch();
+    static bool        rows_uncached();
+    static int64_t     lane_queues();
 
 private:
+    void                           check() const;
     primus_turbo::zero_ep::Engine *engine_ = nullptr;
     primus_turbo::zero_ep::Config  config_{};
     int                            device_ = 0;
@@ -55,4 +78,4 @@ private:
 
 } // namespace primus_turbo::pytorch::zero_ep
 
-#endif // PRIMUS_TURBO_GFX1250
+#endif // BUILD_ZERO_BACKEND

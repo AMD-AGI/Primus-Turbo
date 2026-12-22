@@ -11,7 +11,7 @@
 **Primus-Turbo** is a high-performance acceleration library dedicated to large-scale model training on AMD GPUs. Built and optimized for the AMD ROCm platform, it covers the full training stack — including core compute operators (GEMM, Attention, GroupedGEMM), communication primitives ([DeepEP](./docs/features/deep_ep.md)), fused MoE layers ([MegaMoE](./docs/features/mega_moe.md)), low-precision computation (FP8, [MXFP4](./docs/features/mxfp4.md)), and compute–communication overlap kernels.
 
 <p align="center">
-  <img src="docs/images/Primus-Turbo-Architecture.svg" width="820" alt="Primus-Turbo architecture: PyTorch and JAX frontends, training operators, backend dispatch, kernel backends, ROCm and supported GPUs"/>
+  <img src="docs/images/Primus-Turbo-Architecture.svg" width="820" alt="Primus-Turbo architecture: PyTorch and JAX frontends, training operators, backend dispatch, kernel backends and supported GPUs"/>
 </p>
 
 Each operator registers several kernel backends, either Primus-Turbo's own kernels (HIP C++, FlyDSL, Triton, Gluon) or the hipBLASLt, CK, AITER and HipKittens libraries, and picks one per call: the backend set in code or with `PRIMUS_TURBO_*_BACKEND`, the fastest one under [AutoTune](./docs/examples.md#5-backend-and-autotune), or the default, falling back when a backend can't handle the input. `PRIMUS_TURBO_DISPATCH_REPORT` records which backend ran for each shape and why ([dispatch diagnostics](./docs/env.md#dispatch-diagnostics)).
@@ -36,16 +36,14 @@ Every operator's precisions, per-GPU support and kernel backends are in **[Scope
 
 **Latest release · [v0.8.0](https://github.com/AMD-AGI/Primus-Turbo/releases/tag/v0.8.0) · December 8, 2026.** Adds [fused collective GEMM](./docs/features/fused_collective_gemm.md) and collective-fused attention on MI355X, MXFP8 training, Muse Spark attention and ZeroEP on MI455X, [flex attention](./docs/flex_attention.md), fused DiT block ops for FLUX and Wan, and grouped GEMM and DeepEP for JAX MaxText MoE training.
 
-**In v0.8.0**
-
-- **Dec 8 · Fused DiT block ops for Wan on MI355X.** QK RMSNorm across heads + RoPE, the FFN down-projection with its gated residual, and single-pass backwards for the `[B, S, H]` LayerNorm family. [PR #745](https://github.com/AMD-AGI/Primus-Turbo/pull/745)
-- **Dec 7 · DeepEP for JAX MaxText training.** Intra- and internode dispatch / combine with FP8 dispatch, MoE permute and remat-friendly handles. [PR #754](https://github.com/AMD-AGI/Primus-Turbo/pull/754)
-- **Dec 7 · ZeroEP on MI455X.** The SDMA engines move token rows between ranks, and dispatch writes straight into expert-contiguous buffers for the grouped GEMM. [PR #769](https://github.com/AMD-AGI/Primus-Turbo/pull/769)
-- **Dec 2 · [Flex attention](./docs/flex_attention.md) on MI300X and MI355X.** Custom score and mask functions fused into the kernels, forward and backward, without `torch.compile`. [PR #564](https://github.com/AMD-AGI/Primus-Turbo/pull/564)
-- **Dec 1 · Muse Spark attention on MI455X.** Head dim 64 and the causal sliding window on the FlyDSL attention kernels. [PR #738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)
-- **Dec 1 · MXFP8 training on MI455X.** FlyDSL kernels for dense GEMM, grouped GEMM, grouped MLP and staged [MegaMoE](./docs/features/mega_moe.md). [PR #738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)
-- **Nov 28 · Ulysses all-to-all fused into attention on MI355X.** `ulysses_mega_attn` runs the all-to-alls and causal attention as one kernel, forward and backward. [PR #708](https://github.com/AMD-AGI/Primus-Turbo/pull/708)
-- **Nov 28 · MLA attention on MI355X.** `flash_attn_func` runs the DeepSeek-V3 / Kimi-K2 MLA head dims (q / k 192, v 128) on FlyDSL kernels. [PR #707](https://github.com/AMD-AGI/Primus-Turbo/pull/707)
+- **[2026/12/22]** 🔥 **Grouped GEMM for replicated experts** — `grouped_gemm` takes up to four weight tensors (local experts and replica slots) in one launch, each with its own `main_grad`, for dynamic expert replication in MoE training. Triton on every GPU; the gfx1250 FlyDSL kernels follow ([#675](https://github.com/AMD-AGI/Primus-Turbo/pull/675)).
+- **[2026/12/17–12/22]** 🔥 **Zero: collectives and collective GEMMs on the copy engines of MI455X (gfx1250)** — all-gather, reduce-scatter, all-reduce and all-to-all move on SDMA and leave the CUs to the GEMM; fused with their GEMMs they are 1.33–1.79× faster than RCCL then hipBLASLt on 4× MI455X ([#853](https://github.com/AMD-AGI/Primus-Turbo/pull/853), [#854](https://github.com/AMD-AGI/Primus-Turbo/pull/854), [#858](https://github.com/AMD-AGI/Primus-Turbo/pull/858), [Zero](./docs/features/zero.md)).
+- **[2026/12/17–12/22]** 🔥 **MXFP6 MLP on MI355X (gfx950)** — `mlp_fp6` runs a feed-forward block on MXFP6 GEMMs with the bias and GELU folded into the packer, on an opt-in `FLYDSL_HYBRID` backend with MXFP4 backward directions ([#869](https://github.com/AMD-AGI/Primus-Turbo/pull/869), [#842](https://github.com/AMD-AGI/Primus-Turbo/pull/842), [#841](https://github.com/AMD-AGI/Primus-Turbo/pull/841)).
+- **[2026/12/17–12/18]** 🔥 **Fused DiT AdaLN ops on MI355X (gfx950)** — `ln_modulate` for the Megatron `[S, B, H]` layout, AdaLN modulation GEMMs for micro-batches up to 64, and `linear_qk_norm_rope` with the QKV bias gradient fused into the norm backward ([#818](https://github.com/AMD-AGI/Primus-Turbo/pull/818), [#817](https://github.com/AMD-AGI/Primus-Turbo/pull/817), [#801](https://github.com/AMD-AGI/Primus-Turbo/pull/801)).
+- **[2026/12/16]** 🔥 **MegaMoE on MI455X for Kimi K3.1 and MiniMax-M3** — SiTU and swigluoai expert activations, forward and backward ([#830](https://github.com/AMD-AGI/Primus-Turbo/pull/830), [MegaMoE](./docs/features/mega_moe.md)).
+- **[2026/12/11]** 🔥 **FlyDSL BF16 GEMM on MI455X (gfx1250)** — an NT forward backend auto-tune can pick over hipBLASLt. The default stays hipBLASLt ([#816](https://github.com/AMD-AGI/Primus-Turbo/pull/816)).
+- **[2026/12/10]** 🔥 **MXFP6 training on MI355X (gfx950)** — `gemm_fp6` runs MXFP6 (E2M3) GEMMs on a FlyDSL kernel, with AITER as fallback ([#749](https://github.com/AMD-AGI/Primus-Turbo/pull/749)).
+- **[2026/12/08]** 🔥 **Fused DiT block ops for Wan on MI355X (gfx950)** — QK RMSNorm across heads + RoPE, the gated FFN residual, and a single-pass backward for the `[B, S, H]` LayerNorm family ([#745](https://github.com/AMD-AGI/Primus-Turbo/pull/745)).
 
 [Release changelog](./CHANGELOG.md#v080--20261208) · [Full update history](./docs/history.md)
 

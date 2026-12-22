@@ -56,8 +56,9 @@ SWIGLUOAI = GLUActivation.swigluoai()  # MiniMax-M3's activation
 class FusedMegaMoEMXFP8Gfx1250EPTest(MultiProcContinuousTest):
     timeout = timedelta(seconds=900)
 
+    # newer torch's MultiProcContinuousTest passes the device type, older torch passes nothing
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device_type: str | None = None) -> str:
         return "nccl"
 
     @property

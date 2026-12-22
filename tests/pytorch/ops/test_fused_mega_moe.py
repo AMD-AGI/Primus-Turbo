@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import unittest
 
@@ -44,6 +45,26 @@ from primus_turbo.pytorch.ops.moe.fused_mega_moe import (  # noqa: E402
     fused_mega_moe_stage2,
 )
 from tests.pytorch.test_utils import compute_snr  # noqa: E402
+
+
+@contextlib.contextmanager
+def direct_jit_launches():
+    """The @flyc.jit functions called directly inside the block (an autotuner's launches included): FlyDSL 0.5
+    traces each such call; a launch through a cached compiled object does not show up here."""
+    from flydsl.compiler.jit_function import JitFunction
+
+    names, orig = [], JitFunction.__call__
+
+    def call(self, *args, **kwargs):
+        names.append(getattr(self.func, "__qualname__", repr(self)))
+        return orig(self, *args, **kwargs)
+
+    JitFunction.__call__ = call
+    try:
+        yield names
+    finally:
+        JitFunction.__call__ = orig
+
 
 # bf16 fused vs bf16 turbo ref; comm + split-role reduce add noise -> use MegaMoE-family SNR floor.
 _SNR_THRESHOLD_DB = 40.0
@@ -268,9 +289,10 @@ def _test_forward_backward_impl(
 class FusedMegaMoETestBase(MultiProcContinuousTest):
     """EP8 accuracy tests vs turbo DeepEP; base spawns workers + inits PG once per class."""
 
-    # PG backend picked by the base class at spawn time.
+    # PG backend picked by the base class at spawn time. Newer torch's MultiProcContinuousTest
+    # passes the device type, older torch passes nothing.
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device_type: str | None = None) -> str:
         return "nccl"
 
     @property
@@ -463,6 +485,67 @@ class FusedMegaMoETestBase(MultiProcContinuousTest):
                 scale = ref.float().norm().clamp_min(1e-30)
                 actual, ref = actual.float() / scale, ref.float() / scale
             self._assert_snr(actual, ref, tag=tag)
+
+    # ── a repeated step launches nothing through FlyDSL's per-call trace ──
+    # FlyDSL 0.5 traces a @flyc.jit launcher (or its autotuner) on every direct call: 1.2 s per dispatch GEMM
+    # call here. run_autotuned / run_jit compile once per call signature; a step with another routing (other row
+    # counts on every rank) reuses those compiled objects and still matches DeepEP.
+    @skip_unless_gfx950
+    @skip_if_lt_x_gpu(8)
+    def test_repeated_step_launches_cached_compiled_objects(self):
+        from primus_turbo.flydsl.deep_ep import launch_cache
+
+        self._setup_device()
+        group = dist.group.WORLD
+        hidden, inter, num_experts, num_topk, num_tokens = 2048, 1024, 64, 4, 1024
+        symm = self._symm(group, num_tokens, hidden, inter, num_experts, num_topk)
+        try:
+
+            def step(seed):
+                x, l1, l2, topk_idx, topk_weight = generate_inputs(
+                    self.rank,
+                    self.world_size,
+                    num_tokens=num_tokens,
+                    hidden=hidden,
+                    inter=inter,
+                    num_experts=num_experts,
+                    num_topk=num_topk,
+                    device=self.device,
+                    seed=seed,
+                )
+                leaves = [t.detach().requires_grad_(True) for t in (x, l1, l2, topk_weight)]
+                y = fused_mega_moe(group, leaves[0], topk_idx, leaves[3], leaves[1], leaves[2])
+                _gy = torch.randn(x.shape, device=x.device, dtype=torch.float32)
+                grad_y = (_gy / (_gy.norm() + 1e-12) * _GRAD_OUT_NORM).bfloat16()
+                return (x, l1, l2, topk_idx, topk_weight), grad_y, y, torch.autograd.grad(y, leaves, grad_y)
+
+            step(1234)  # tunes and compiles
+            n_compiled = len(launch_cache._AUTOTUNED)
+            with direct_jit_launches() as names:
+                (x, l1, l2, topk_idx, topk_weight), grad_y, y, grads = step(4321)
+            torch.cuda.synchronize()
+            group.barrier()
+            self.assertFalse(names, "launched through a per-call trace")
+            self.assertEqual(len(launch_cache._AUTOTUNED), n_compiled, "another routing compiled again")
+
+            leaves_t = [t.detach().requires_grad_(True) for t in (x, l1, l2, topk_weight)]
+            y_t = baseline_reference(
+                group,
+                leaves_t[0],
+                topk_idx,
+                leaves_t[3],
+                leaves_t[1],
+                leaves_t[2],
+                num_experts=num_experts,
+                num_topk=num_topk,
+            )
+            grads_t = torch.autograd.grad(y_t, leaves_t, grad_y)
+            for tag, actual, ref in zip(
+                ("forward", "dx", "dl1_weight", "dl2_weight", "dtw"), (y, *grads), (y_t, *grads_t)
+            ):
+                self._assert_snr(actual, ref, tag=f"second routing {tag}")
+        finally:
+            symm.destroy()
 
 
 if __name__ == "__main__":

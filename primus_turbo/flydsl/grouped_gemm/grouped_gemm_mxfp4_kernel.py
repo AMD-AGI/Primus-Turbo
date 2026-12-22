@@ -62,7 +62,10 @@ from primus_turbo.flydsl.utils.gemm_epilogue_helper import (
     StoreCSwiGLU,
     StoreCSwiGLUQuant,
 )
-from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import (
+
+# The stock module, not the shim: with FLUX_FP4_PASSES the shim serves the P3 fork, whose builders
+# lack the arguments (wm, store_aux, ...) the grouped kernels pass.
+from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import (
     _MXFP4_PRESHUF_BLK,
     _MXFP4_PRESHUF_FO,
     MfmaScaleFp4,
@@ -122,6 +125,12 @@ def _emit_launch_skew(bid):
         has_side_effects=True,
     )
 
+
+# The grouped kernels' phase barrier (plain NT, GLU / dGLU and variable-K wgrad) drains every LDS read
+# (lgkmcnt(0)). A non-zero value leaves the phase's last refill reads in flight past the barrier. The
+# next phase's MFMAs read those registers a few MFMAs later with no wait, and its LDS-DMA rewrites the
+# bytes they read, so only latency orders them: the window ``_MXFP4_DENSE_ELGK`` closes in the dense GEMM.
+_GMXFP4_ELGK = 0
 
 # How the NT launches (plain and GLU) compile: under the schedule hints.
 _GMXFP4_COMPILE = Compile(hints=_GMXFP4_SCHED_HINTS)
@@ -1582,7 +1591,7 @@ def grouped_gemm_mxfp4_flydsl_kernel(
 
     # the raw stream pointer, skipping the ~2us torch.cuda.Stream wrapper current_stream() builds
     stream = current_stream(dev)
-    wlv, elgk = 10, 9
+    wlv, elgk = 10, _GMXFP4_ELGK
     args = (
         a8,
         b8,
@@ -2148,14 +2157,13 @@ def grouped_gemm_mxfp4_variable_k_flydsl_kernel(
     beta_is_one = beta == 1.0
 
     stream = current_stream(dev)
-    # The lgkmcnt budget at the phase barrier is per-schedule: it is calibrated against how
-    # many ds_reads the body leaves in flight. The bf16 path fuses the C store into the loop,
-    # which reorders those reads enough that a non-zero budget lets the next buffer_load_lds
-    # overwrite LDS under them (a WAR hazard, seen as a rare wgrad mismatch on the partial
-    # last M tile); it needs a full drain. The fp16 path keeps the standalone store, whose
-    # read count the budget of 9 is calibrated for, so it skips the full drain.
+    # Both output dtypes drain every LDS read at the phase barrier (_GMXFP4_ELGK = 0). A non-zero lgkmcnt
+    # budget lets the next buffer_load_lds overwrite LDS under the phase's last ds_reads (a WAR hazard,
+    # seen as a rare wgrad mismatch on the partial last M tile of the bf16 build, which fuses the C store
+    # into the loop). The fp16 build keeps the standalone store but has the same window: a compile-only
+    # check of the built ISA finds it, so it drains too.
     wlv = 10
-    elgk = 9 if out_fp16 else 0
+    elgk = _GMXFP4_ELGK
     args = (a8, b8, out, a_raw, b_raw, a_sp, b_sp, go_pad, M_total, stream)
 
     cfg = _select_gmxfp4_wgrad_cfg(M_total, G, OUT_M, OUT_N)

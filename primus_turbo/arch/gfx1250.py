@@ -41,6 +41,8 @@ KERNELS = {
     # FlyDSL intranode DeepEP (V2). One source for every architecture, parameterized by
     # flydsl/deep_ep/arch.py; gfx1250 is the architecture that runs it, so it carries no tag.
     "deep_ep.intranode": "primus_turbo.flydsl.deep_ep.intranode_v2_kernel",
+    # The FlyDSL backend of the Zero AG / RS GEMMs: FlyDSL GEMM tiles over the Zero workspace and SDMA pushes
+    "fused_collective_gemm.zero": "primus_turbo.flydsl.fused_collective_gemm.gfx1250",
 }
 
 # Implementation-layer modules (primus_turbo/pytorch/kernels): what the ops call on gfx1250.
@@ -58,8 +60,17 @@ IMPLS = {
 SOURCES = (
     "csrc/kernels/attention/hipkittens/gfx1250/mla",  # HipKittens kernels of the MLA backward
     "primus_turbo/lib/hk_gfx1250_mla",  # their code objects (built, not tracked)
-    # ZeroEP: MoE dispatch and combine over user-mode SDMA queues (primus_turbo.pytorch.ops.moe.zero_ep_dispatch)
-    "csrc/kernels/moe/zero_ep",
+    # Zero: the SDMA engines driven by packets the GPU writes (csrc/kernels/zero). Its arch layer and
+    # SDMA packet encodings, and ZeroEP (MoE dispatch and combine, primus_turbo.pytorch.ops.moe.zero_ep_dispatch)
+    "csrc/kernels/zero/common/arch/gfx1250",
+    "csrc/kernels/zero/common/sdma/gfx1250",
+    "csrc/kernels/zero/ep/gfx1250",
+    # The reduce of the Zero standalone reduce-scatter / all-reduce (primus_turbo.pytorch.ops.zero_collective)
+    "csrc/kernels/zero/collective/gfx1250",
+    # The Zero GEMM tile on HipKittens CDNA5 (primus_turbo.pytorch.ops.zero_gemm)
+    "csrc/kernels/zero/gemm/gfx1250",
+    # The Zero collective GEMMs: AG / RS / A2A fused with the GEMM tile (primus_turbo.pytorch.ops.zero_collective_gemm)
+    "csrc/kernels/zero/collective_gemm/gfx1250",
 )
 
 # Names that still carry the tag where the layout wants a gfx1250/ directory: a file or directory name

@@ -264,6 +264,45 @@ def _check_fused_grad_accum(dtype, trans_b, num_zero):
     torch.testing.assert_close(b_fused.main_grad, expected, **get_tolerances(dtype))
 
 
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("work_steal", [False, True])
+def test_grouped_gemm_variable_k_beta1_skips_empty_groups(out_dtype, work_steal):
+    """With beta=1 a group without rows adds nothing, so its output must be neither read nor
+    written: the slice keeps every bit, -0.0 included (reading it and adding the zero
+    accumulator would store +0.0). ``group_offs`` starts past row 0, so a group's rows are
+    found from the offsets alone.
+    """
+    from primus_turbo.triton.grouped_gemm.grouped_gemm_kernel import (
+        grouped_gemm_variable_k_triton_kernel,
+    )
+
+    device = "cuda"
+    torch.manual_seed(0)
+    # Enough tiles for work stealing, which fails to compile on small shapes (#670).
+    N, K = 1024, 1024
+    group_lens = torch.tensor([0, 384, 0, 0, 128, 512, 0, 0], device=device)
+    group_offs = torch.zeros(group_lens.numel() + 1, dtype=torch.int64, device=device)
+    group_offs[1:] = group_lens.cumsum(0)
+    group_offs += 64
+    rows = int(group_offs[-1])
+    lhs = torch.randn(rows, N, dtype=torch.bfloat16, device=device)
+    rhs = torch.randn(rows, K, dtype=torch.bfloat16, device=device)
+    out = torch.randn(group_lens.numel(), N, K, dtype=out_dtype, device=device)
+    empty = group_lens == 0
+    out[empty] = -0.0
+    previous = out.clone()
+
+    grouped_gemm_variable_k_triton_kernel(lhs, rhs, group_offs, beta=1.0, out=out, work_steal=work_steal)
+    torch.cuda.synchronize()
+
+    bits = torch.int16 if out_dtype == torch.bfloat16 else torch.int32
+    assert torch.equal(out[empty].view(bits), previous[empty].view(bits)), "an empty group's output changed"
+    for g in torch.nonzero(~empty).flatten().tolist():
+        start, end = int(group_offs[g]), int(group_offs[g + 1])
+        expected = previous[g].float() + lhs[start:end].float().T @ rhs[start:end].float()
+        torch.testing.assert_close(out[g].float(), expected, **get_tolerances(torch.bfloat16))
+
+
 @pytest.mark.parametrize("B", [8])
 @pytest.mark.parametrize("M", [2048])
 @pytest.mark.parametrize("N_K", [(4096, 4096)])
@@ -309,6 +348,59 @@ def test_grouped_gemm_with_zero_length_groups(B, M, N_K, dtype, trans_b, backend
         )
 
     GlobalBackendManager.reset()
+
+
+# Empty groups before non-empty ones: a backend that skips an empty group must still step past
+# its weight slice, or every later group runs with a neighbour's weights.
+EMPTY_GROUP_LENS = [
+    [256, 0, 256, 256],  # empty in the middle
+    [0, 256, 256, 256],  # empty first
+    [256, 256, 256, 0],  # empty last
+    [300, 0, 17, 0, 0, 211, 0, 496],  # ragged, several empty
+]
+
+
+@pytest.mark.parametrize("group_lens_list", EMPTY_GROUP_LENS)
+@pytest.mark.parametrize("trans_b", [True, False])
+@pytest.mark.parametrize("backend", [BackendType.HIPBLASLT, BackendType.TRITON, BackendType.CK])
+def test_grouped_gemm_empty_groups_match_reference(group_lens_list, trans_b, backend):
+    """Forward and both gradients of every group against a per-group fp32 reference,
+    with empty groups anywhere in ``group_lens``."""
+    if backend is BackendType.CK and get_device_compute_capability() == (12, 5):
+        pytest.skip("CK has no gfx1250 support")
+    dtype, device = torch.bfloat16, "cuda"
+    N, K = 512, 256
+    G = len(group_lens_list)
+    group_lens = torch.tensor(group_lens_list, dtype=torch.int64, device=device)
+    M = sum(group_lens_list)
+
+    torch.manual_seed(0)
+    b_shape = (G, N, K) if trans_b else (G, K, N)
+    a = torch.randn((M, K), dtype=dtype, device=device, requires_grad=True)
+    b = torch.randn(b_shape, dtype=dtype, device=device, requires_grad=True)
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+
+    GlobalBackendManager.set_grouped_gemm_backend(backend)
+    GlobalBackendManager.set_auto_tune(False)
+    try:
+        out = grouped_gemm(a, b, group_lens, trans_b=trans_b)
+        grad_out = torch.randn_like(out)
+        out.backward(grad_out)
+    finally:
+        GlobalBackendManager.reset()
+    out_ref = grouped_gemm_ref(a_ref, b_ref, group_lens, trans_b)
+    out_ref.backward(grad_out)
+
+    tol = get_tolerances(dtype)
+    start = 0
+    for g, n in enumerate(group_lens_list):
+        rows = slice(start, start + n)
+        msg = f"{backend.name} group {g} of group_lens={group_lens_list}, trans_b={trans_b}"
+        torch.testing.assert_close(out[rows], out_ref[rows], **tol, msg=f"out: {msg}")
+        torch.testing.assert_close(a.grad[rows], a_ref.grad[rows], **tol, msg=f"a.grad: {msg}")
+        torch.testing.assert_close(b.grad[g], b_ref.grad[g], **tol, msg=f"b.grad: {msg}")
+        start += n
 
 
 # ---------------------------------------------------------------------------
@@ -1013,3 +1105,28 @@ def test_gfx942_variable_k_both_tile_layouts_agree_bitwise(monkeypatch, kind, be
     if beta:
         ref += prior.float()
     assert compute_snr(ref, default_tile.float()) > 45.0
+
+
+@pytest.mark.parametrize("beta", [0.0, 1.0])
+def test_gfx942_variable_k_both_tile_layouts_with_output_segments(monkeypatch, beta):
+    # The output in 3 segments goes through the same device-side tile choice; both layouts must write
+    # every segment exactly as the single-tensor output.
+    _vk_gfx942_only()
+    G, OUT_M, OUT_N = 16, 2048, 768
+    lens = torch.tensor(_fc2_lens("pair", rows=16384), dtype=torch.int64, device="cuda")
+    offs = torch.zeros(G + 1, dtype=torch.int64, device="cuda")
+    offs[1:] = lens.cumsum(0)
+    total = int(offs[-1])
+    gen = make_generator(11)
+    lhs = randn((total, OUT_M), torch.bfloat16, gen)
+    rhs = randn((total, OUT_N), torch.bfloat16, gen)
+    prior = randn((G, OUT_M, OUT_N), torch.bfloat16, gen)
+    monkeypatch.setattr(gg_kernel, "_VK_ALT_MIN_US", 0)
+
+    for pct in (0, 10**6):
+        monkeypatch.setattr(gg_kernel, "_VK_ALT_MAX_PCT", pct)
+        whole = prior.clone() if beta else torch.empty_like(prior)
+        grouped_gemm_variable_k_triton_kernel(lhs, rhs, offs, beta=beta, out=whole)
+        segs = [s.clone() for s in prior.split([5, 7, 4])]
+        grouped_gemm_variable_k_triton_kernel(lhs, rhs, offs, beta=beta, out=segs)
+        assert torch.equal(torch.cat(segs), whole)

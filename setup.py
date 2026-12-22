@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import functools
 import importlib.util
 import os
 import platform
@@ -40,6 +41,8 @@ BUILD_JAX = "JAX" in PRIMUS_TURBO_FRAMEWORK
 
 # -------- Supported GPU ARCHS --------
 SUPPORTED_GPU_ARCHS = ["gfx942", "gfx950", "gfx1250"]
+# The archs the Zero kernels (csrc/kernels/zero) support, in the order zero_arch() picks one.
+ZERO_ARCHS = ("gfx1250", "gfx950")
 
 # -------- Optional CK GEMM backend --------
 # The CK (ck_tile) GEMM kernels are an optional backend controlled via the
@@ -168,6 +171,14 @@ def filter_files_by_arch(files):
         # Normalize to forward slashes so markers match regardless of platform.
         file_str = str(file).replace(os.sep, "/")
         if ck_disabled and any(marker in file_str for marker in CK_DISABLED_SOURCE_MARKERS):
+            continue
+        # Zero builds for zero_arch() only, its <arch>/ directories for that arch; other sources
+        # under an <arch>/ directory build when the arch is in the build.
+        arch_dirs = [d for d in file_str.split("/")[:-1] if d in SUPPORTED_GPU_ARCHS]
+        if "/csrc/kernels/zero/" in file_str:
+            if zero_arch() is None or (arch_dirs and arch_dirs[-1] != zero_arch()):
+                continue
+        elif arch_dirs and f"--offload-arch={arch_dirs[-1]}" not in offload_arch_list:
             continue
         if file_str.endswith("_gfx942.cu") or file_str.endswith("_gfx942.hip"):
             if enabled_gfx942:
@@ -368,6 +379,10 @@ def get_common_flags():
         cxx_flags.append("-DBUILD_CK_BACKEND")
         nvcc_flags.append("-DBUILD_CK_BACKEND")
 
+    if v2_sdma_queues_enabled():
+        cxx_flags.append("-DPRIMUS_TURBO_V2_SDMA_QUEUES")
+        nvcc_flags.append("-DPRIMUS_TURBO_V2_SDMA_QUEUES")
+
     # HipKittens selects its architecture family from this define, and its attention kernels
     # are written against CDNA4.
     cxx_flags.append("-DKITTENS_CDNA4")
@@ -390,6 +405,12 @@ def get_common_flags():
         cxx_flags.append("-DBUILD_MXFP6_BACKEND")
         nvcc_flags.append("-DBUILD_MXFP6_BACKEND")
 
+    # Zero (csrc/kernels/zero, csrc/pytorch/zero_*): its torch entry points exist only when its
+    # kernels are built, for the one arch of zero_arch().
+    if zero_arch() is not None:
+        cxx_flags.append("-DBUILD_ZERO_BACKEND")
+        nvcc_flags.append("-DBUILD_ZERO_BACKEND")
+
     # Max Jobs
     max_jobs = int(os.getenv("MAX_JOBS", "64"))
     nvcc_flags.append(f"-parallel-jobs={max_jobs}")
@@ -407,31 +428,64 @@ def get_common_flags():
     }
 
 
-def zero_ep_link_args():
-    """ZeroEP (csrc/kernels/moe/zero_ep) creates its queues through the KFD thunk.
-
-    The static libhsakmt is linked with its symbols hidden: ROCr carries its own copy, and an exported
-    one here would interpose on it.
+def zero_link_args():
+    """The Zero kernels (csrc/kernels/zero) create their SDMA queues through the KFD thunk: the static
+    libhsakmt, linked with its symbols hidden (ROCr carries its own copy, and an exported one here
+    would interpose on it), and the libraries it needs. A str (what is missing) when they are not
+    there.
     """
-    from tools.build_utils import rocm_sdk_devel_library_home
+    from tools.build_utils import _default_library_search_dirs, rocm_sdk_devel_library_home
 
     candidates = [Path(_join_rocm_home("lib"))]
     sdk = rocm_sdk_devel_library_home()
     if sdk:
         candidates.insert(0, Path(sdk) / "lib")
-    for lib in candidates:
-        if (lib / "libhsakmt.a").exists():
-            sysdeps = lib / "rocm_sysdeps" / "lib"
-            return [
-                str(lib / "libhsakmt.a"),
-                f"-L{sysdeps}",
-                f"-Wl,-rpath,{sysdeps}",
-                "-ldrm",
-                "-ldrm_amdgpu",
-                "-lnuma",
-                "-Wl,--exclude-libs,libhsakmt.a",
-            ]
-    raise RuntimeError(f"gfx1250 build needs libhsakmt.a (looked in {[str(c) for c in candidates]})")
+    lib = next((c for c in candidates if (c / "libhsakmt.a").exists()), None)
+    if lib is None:
+        return f"no libhsakmt.a in {[str(c) for c in candidates]}"
+    sysdeps = lib / "rocm_sysdeps" / "lib"
+    search = [sysdeps, *map(Path, _default_library_search_dirs())]
+    for name in ("drm", "drm_amdgpu", "numa"):
+        if not any((d / f"lib{name}{ext}").exists() for d in search for ext in (".so", ".a")):
+            return f"no lib{name}.so to link libhsakmt.a with (looked in {[str(d) for d in search]})"
+    return [
+        str(lib / "libhsakmt.a"),
+        f"-L{sysdeps}",
+        f"-Wl,-rpath,{sysdeps}",
+        "-ldrm",
+        "-ldrm_amdgpu",
+        "-lnuma",
+        "-Wl,--exclude-libs,libhsakmt.a",
+    ]
+
+
+@functools.lru_cache(maxsize=None)
+def zero_arch():
+    """The one arch the Zero kernels (csrc/kernels/zero) build for, or None when they are left out.
+
+    gfx1250 when the build targets it, else gfx950 (csrc/kernels/zero/common/arch/target.h makes the
+    same choice from the PRIMUS_TURBO_<ARCH> defines); not gfx942. Zero needs zero_link_args(): a
+    gfx1250 build fails without them, a gfx950 build leaves Zero out.
+    """
+    offload_arch_list, _ = get_offload_archs()
+    arch = next((a for a in ZERO_ARCHS if f"--offload-arch={a}" in offload_arch_list), None)
+    if arch is None:
+        return None
+    link = zero_link_args()
+    if isinstance(link, str):
+        if arch == "gfx1250":
+            raise RuntimeError(f"a gfx1250 build needs the KFD thunk for Zero: {link}")
+        warnings.warn(f"Zero (csrc/kernels/zero) is left out of this gfx950 build: {link}")
+        return None
+    return arch
+
+
+def v2_sdma_queues_enabled():
+    """Whether the build carries the SDMA queue pool of the DeepEP V2 kernels
+    (csrc/kernels/deep_ep/v2_sdma_queues.cu, guard macro PRIMUS_TURBO_V2_SDMA_QUEUES). It creates its
+    queues through the KFD thunk, which gfx1250 builds link for Zero (zero_link_args)."""
+    offload_arch_list, _ = get_offload_archs()
+    return "--offload-arch=gfx1250" in offload_arch_list
 
 
 def build_kernels_extension():
@@ -461,9 +515,8 @@ def build_kernels_extension():
     ]
     library_dirs = []
 
-    offload_arch_list, _ = get_offload_archs()
-    if "--offload-arch=gfx1250" in offload_arch_list:
-        extra_flags["extra_link_args"] += zero_ep_link_args()
+    if zero_arch() is not None:
+        extra_flags["extra_link_args"] += zero_link_args()
 
     if ROCSHMEM_LIBRARY is None:
         extra_flags["extra_compile_args"]["nvcc"].append("-DDISABLE_ROCSHMEM")

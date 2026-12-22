@@ -16,6 +16,7 @@ Usage:
     pytest tests/pytorch/ --dist-only # distributed tests (skipped by -n)
 """
 
+import importlib.util
 import os
 import re
 
@@ -39,6 +40,40 @@ os.environ.setdefault("PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE", "0")
 
 
 _TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
+_CHECKOUT = os.path.dirname(_TESTS_DIR)
+
+
+def _is_built(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except ImportError:  # its package imports the missing extension, or its framework is absent
+        return False
+
+
+def _check_the_tests_run_this_checkout():
+    """The tests (and their child processes, ``tests.pytorch.test_utils.child_process_env``) run the
+    ``primus_turbo`` of the checkout they belong to. A checkout without its source package (the release
+    workflow removes it after installing the checkout's build) runs that installed build. Otherwise the
+    package imported must be the checkout's, and built: another install may be another commit, and
+    an unbuilt checkout has no compiled ``_C``."""
+    import primus_turbo
+
+    source = os.path.join(_CHECKOUT, "primus_turbo")
+    if not os.path.isdir(source):
+        return
+    imported = os.path.dirname(os.path.realpath(primus_turbo.__file__))
+    if imported != os.path.realpath(source):
+        pytest.exit(
+            f"the tests imported primus_turbo from {imported}, not from this checkout ({source}), which may "
+            "be another commit: install the checkout (pip install --no-build-isolation -e .)",
+            returncode=pytest.ExitCode.USAGE_ERROR,
+        )
+    if not (_is_built("primus_turbo.pytorch._C") or _is_built("primus_turbo.jax._C")):
+        pytest.exit(
+            f"this checkout's primus_turbo ({source}) is not built (no compiled _C): "
+            "build it in place (pip install --no-build-isolation -e .)",
+            returncode=pytest.ExitCode.USAGE_ERROR,
+        )
 
 
 def _gfx1250_enabled(item) -> bool:
@@ -84,9 +119,16 @@ def pytest_addoption(parser):
         default=False,
         help="Only run deterministic tests (marked with @pytest.mark.deterministic)",
     )
+    parser.addoption(
+        "--print-digests",
+        action="store_true",
+        default=False,
+        help="Print the generated-asm digests of test_mxfp6_asm_digest.py (to refresh its table)",
+    )
 
 
 def pytest_configure(config):
+    _check_the_tests_run_this_checkout()
     config.addinivalue_line("markers", "multigpu: mark test as requiring multiple GPUs")
     config.addinivalue_line("markers", "deterministic: mark test as deterministic-only suite")
     config.addinivalue_line(

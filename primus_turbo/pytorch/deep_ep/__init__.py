@@ -13,3 +13,4 @@
 from ._compat import Config
 from .buffer import Buffer
 from .utils import EventOverlap
+from .v2_sdma import V2SdmaConfig

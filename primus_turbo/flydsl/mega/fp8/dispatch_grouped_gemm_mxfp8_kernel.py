@@ -468,11 +468,14 @@ def _compile(
                                     scope="sys",
                                     dtype=fx.T.i64,
                                 )
+                            # ACQUIRE for the peer-pushed raw pool_scale: rd_cm=1 (sc0) is group scope
+                            # and still hits a stale line in this CU's vector L1, so one lane drops it
+                            # here, as the GEMM role does below.
+                            l2_invalidate()
+                            fx.rocdl.s_waitcnt(fx.Int32(0))
                         fx.gpu.barrier()
-                        # The transpose doubles as this role's fence (-16.8% when ported from the
-                        # bwd fork): rd_cm=1 acquires the peer-pushed pool_scale with a coherent
-                        # read instead of a whole-L2 buffer_inv, st_cm=16 releases pool_scale_ps by
-                        # writing through, so no device-wide l2_writeback handoff is needed.
+                        # The transpose doubles as this role's release: st_cm=16 writes pool_scale_ps
+                        # through, so no device-wide l2_writeback handoff is needed.
                         for _g in range(_n_ps_groups):
                             grp = fx.Int32(_g)
                             for _c in range(_n_ps_chunks):

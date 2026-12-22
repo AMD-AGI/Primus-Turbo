@@ -2604,6 +2604,36 @@ def test_sparse_mla_op(variant, cr, seqlen, backend, auto_tune):
 
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and is_gfx950()),
+    reason="the 64-head forward under test belongs to the gfx950 flydsl kernels",
+)
+@pytest.mark.parametrize("seqlen", [2048, 8192])
+def test_sparse_mla_op_packed_sequences(seqlen):
+    """Two packed sequences on a window-only layer with 64 heads: a window slot that falls before
+    the start of its sequence is -1, so the first tokens of the second sequence must not attend
+    to the first one. The shapes are those of one sequence; only topk_indices tells them apart."""
+    d = SPARSE_MLA_HEAD_DIM
+    scale = 1.0 / math.sqrt(d)
+    q, kv, topk_idx, sink, grad_out = _build_sparse_mla(0, 64, seqlen, 0, 0)
+    seq_start = (torch.arange(seqlen, device="cuda") // (seqlen // 2) * (seqlen // 2)).view(seqlen, 1)
+    topk_idx = torch.where(topk_idx >= seq_start, topk_idx, torch.full_like(topk_idx, -1))
+
+    kw = {"attn_sink": sink, "kv_lora_rank": d, "scale": scale}
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, **kw)
+    refs = (out_ref,) + sparse_mla_bwd_triton(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw)
+
+    GlobalBackendManager.set_sparse_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    try:
+        qg, kvg, sg = (t.clone().requires_grad_(True) for t in (q, kv, sink))
+        out = sparse_mla_func(qg, kvg, topk_idx, attn_sink=sg, kv_lora_rank=d, scale=scale)
+        outs = (out,) + torch.autograd.grad(out, (qg, kvg, sg), grad_out)
+        for name, ref, got in zip(("fwd", "dq", "dkv", "dsink"), refs, outs):
+            assert compute_snr(ref, got) > 40.0, f"op {name} SNR <= 40 for packed sequences"
+    finally:
+        GlobalBackendManager.reset()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
     reason="the closed-form gathers under test belong to the gfx950 flydsl kernels",
 )
 @pytest.mark.parametrize("variant", ["flash", "pro"])
@@ -2700,6 +2730,78 @@ def test_sparse_mla_op_4gib_buffers(variant, cr, seqlen):
         outs = (out,) + torch.autograd.grad(out, (q, kv, sink), grad_out)
         for name, ref, got in zip(("fwd", "dq", "dkv", "dsink"), refs, outs):
             assert _sparse_mla_snr_blocked(ref, got) > 40.0, f"op {name} SNR <= 40 at a 4 GiB buffer"
+    finally:
+        GlobalBackendManager.reset()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
+    reason="the window gathers under test belong to the gfx950 flydsl backward",
+)
+@pytest.mark.parametrize("seqlen", [2048, 8192, 12288])
+def test_sparse_mla_bwd_packed_sequences(seqlen):
+    """Two packed sequences on a window-only layer: a window slot that falls before the start of
+    its sequence is -1. The gfx950 backward takes the window from the shapes and does not read
+    topk_indices in its dkv gather, so every -1 slot has to contribute zero. Called below the op,
+    with the Triton forward's o / lse, because the forward of these shapes is another kernel.
+    The three lengths reach the fused kernel and the two window dkv kernels."""
+    from primus_turbo.flydsl.attention.sparse_mla_bwd import sparse_mla_bwd_flydsl
+
+    d = SPARSE_MLA_HEAD_DIM
+    scale = 1.0 / math.sqrt(d)
+    q, kv, topk_idx, sink, grad_out = _build_sparse_mla(0, 64, seqlen, 0, 0)
+    seq_start = (torch.arange(seqlen, device="cuda") // (seqlen // 2) * (seqlen // 2)).view(seqlen, 1)
+    topk_idx = torch.where(topk_idx >= seq_start, topk_idx, torch.full_like(topk_idx, -1))
+
+    kw = {"attn_sink": sink, "kv_lora_rank": d, "scale": scale}
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, **kw)
+    refs = sparse_mla_bwd_triton(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw)
+    # The kernels' work buffers come from torch.empty: give the allocator stale memory to hand out.
+    stale = torch.full((1 << 29,), float("nan"), dtype=torch.bfloat16, device="cuda")
+    del stale
+    runs = [sparse_mla_bwd_flydsl(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw) for _ in range(2)]
+    for name, ref, got in zip(("dq", "dkv", "dsink"), refs, runs[0]):
+        assert torch.isfinite(got).all(), f"{name} is not finite for packed sequences"
+        assert compute_snr(ref, got) > 40.0, f"{name} SNR <= 40 for packed sequences"
+    assert torch.equal(runs[0][1], runs[1][1]), "dkv differs between two runs"
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx950()),
+    reason="the split backward under test belongs to the gfx950 flydsl kernels",
+)
+@pytest.mark.parametrize(
+    "topk_pool, with_sink, max_slots",
+    [
+        (512, False, None),  # top-k 640, more than 32767 kv rows: fused kernel, int32 sort keys, no sink
+        (512, True, 640 * 700),  # the same in three chunks of tokens
+        (1920, True, None),  # top-k 2048 over 42048 kv rows: dQ kernel and dKV-interm kernel
+    ],
+)
+def test_sparse_mla_op_64head_split_backward(topk_pool, with_sink, max_slots, monkeypatch):
+    """Branches of the 64-head backward for top-k above 256 that the shapes of
+    ``test_sparse_mla_op`` do not reach: a kv table too large for 16-bit sort keys, more than one
+    chunk of tokens, the non-fused kernel pair, and a call without a sink."""
+    from primus_turbo.flydsl.attention import sparse_mla_bwd_v2
+
+    if max_slots is not None:
+        monkeypatch.setattr(sparse_mla_bwd_v2, "_MAX_INTERM_SLOTS", max_slots)
+    d, seqlen = SPARSE_MLA_HEAD_DIM, 2048
+    scale = 1.0 / math.sqrt(d)
+    q, kv, topk_idx, sink, grad_out = _build_sparse_mla(4, 64, seqlen, 40000, topk_pool)
+    sink = sink if with_sink else None
+
+    kw = {"attn_sink": sink, "kv_lora_rank": d, "scale": scale}
+    out_ref, lse_ref = sparse_mla_fwd_triton(q, kv, topk_idx, **kw)
+    refs = (out_ref,) + sparse_mla_bwd_triton(q, kv, out_ref, grad_out, topk_idx, lse_ref, **kw)[:2]
+
+    GlobalBackendManager.set_sparse_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
+    try:
+        qg, kvg = q.clone().requires_grad_(True), kv.clone().requires_grad_(True)
+        out = sparse_mla_func(qg, kvg, topk_idx, **kw)
+        outs = (out,) + torch.autograd.grad(out, (qg, kvg), grad_out)
+        for name, ref, got in zip(("fwd", "dq", "dkv"), refs, outs):
+            assert compute_snr(ref, got) > 40.0, f"op {name} SNR <= 40"
     finally:
         GlobalBackendManager.reset()
 
@@ -3059,3 +3161,100 @@ def test_triton_dense_backend_matches_the_reference(causal, dtype):
     assert compute_snr(qr.grad, q.grad.float()) > 40.0
     assert compute_snr(kr.grad, k.grad.float()) > 40.0
     assert compute_snr(vr.grad, v.grad.float()) > 40.0
+
+
+def _mlperf_bwd_causal_out_lse(q, k, v, scale):
+    """fp32 causal reference: out [S,B,Hq,D] (q's dtype) and natural-log lse [B,Hq,S], one head at a time."""
+    S, B, Hq, D = q.shape
+    group = Hq // k.shape[2]
+    out = torch.empty_like(q)
+    lse = torch.empty(B, Hq, S, device=q.device, dtype=torch.float32)
+    mask = torch.ones(S, S, device=q.device, dtype=torch.bool).triu(1)
+    for b in range(B):
+        for h in range(Hq):
+            qh, kh, vh = q[:, b, h].float(), k[:, b, h // group].float(), v[:, b, h // group].float()
+            s = (qh @ kh.T) * scale
+            s.masked_fill_(mask, float("-inf"))
+            lse[b, h] = torch.logsumexp(s, dim=-1)
+            out[:, b, h] = (torch.softmax(s, dim=-1) @ vh).to(q.dtype)
+    return out, lse
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_gfx950(), reason="the FlyDSL attention backward is gfx950 only"
+)
+@pytest.mark.parametrize("lse_layout", ["interface", "contiguous"])
+@pytest.mark.parametrize("batch, seqlen", [(1, 8192), (2, 2048)])
+def test_flydsl_attention_backward_mlperf_matches_stock(batch, seqlen, lse_layout):
+    """flash_attn_bwd_mlperf (PRIMUS_TURBO_ATTN_BWD_IMPL=mlperf) at the shape class it takes, imported
+    directly (tests/test_flux_selection.py checks the switch selects it), against the stock backward.
+    lse comes in the [B,Sq,Hq].permute(0,2,1) view the attention op passes (the path training takes)
+    or as a contiguous [B,Hq,Sq], which the fork copies into that view first."""
+    from primus_turbo.flydsl.attention import flash_attn_bwd_mlperf as fork
+    from primus_turbo.flydsl.attention import flash_attn_bwd_stock as stock
+
+    Hq, Hkv, D = 64, 8, 128
+    scale = 1.0 / math.sqrt(D)
+    torch.manual_seed(0)
+    q = torch.randn(seqlen, batch, Hq, D, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(seqlen, batch, Hkv, D, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(seqlen, batch, Hkv, D, device="cuda", dtype=torch.bfloat16)
+    dout = torch.randn_like(q)
+    out, lse = _mlperf_bwd_causal_out_lse(q, k, v, scale)
+    if lse_layout == "interface":
+        lse = lse.permute(0, 2, 1).contiguous().permute(0, 2, 1)
+        assert lse.stride() == (seqlen * Hq, 1, Hq)
+    else:
+        assert lse.is_contiguous()
+
+    args = (dout, q, k, v, out, lse, batch, seqlen, seqlen, Hq, Hkv, D, scale)
+    assert fork._mlperf_shape(q, seqlen, seqlen, Hq, Hkv, D, -1, True, None, None, None, False)
+    # MHA (and odd GQA groups) are handed to stock: the paired body needs an even group.
+    assert not fork._mlperf_shape(q, seqlen, seqlen, Hq, Hq, D, -1, True, None, None, None, False)
+    first = fork.flydsl_varlen_backward(*args, sbhd=True)[:3]
+    again = fork.flydsl_varlen_backward(*args, sbhd=True)[:3]
+    ref = stock.flydsl_varlen_backward(*args, sbhd=True)[:3]
+    torch.cuda.synchronize()
+
+    for name, got, want in zip(("dq", "dk", "dv"), first, ref):
+        snr = compute_snr(want, got)
+        assert snr > 40, f"{name}: SNR vs stock {snr:.2f} dB"
+    # dK/dV are plain stores of each work-group's own tiles: bitwise from call to call. dQ is
+    # accumulated with atomics (as the stock a16 path), so only its error is bounded.
+    assert torch.equal(first[1], again[1]) and torch.equal(first[2], again[2])
+    assert compute_snr(first[0], again[0]) > 40
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_gfx950(), reason="the FlyDSL attention backward is gfx950 only"
+)
+def test_flydsl_attention_backward_mlperf_hands_mha_to_stock(monkeypatch):
+    """MHA through the fork's dispatcher: the gate hands it to the stock backward (the fork's paired
+    dK/dV body needs an even GQA group), and the result is stock's."""
+    from primus_turbo.flydsl.attention import flash_attn_bwd_mlperf as fork
+    from primus_turbo.flydsl.attention import flash_attn_bwd_stock as stock
+
+    def _not_here(*args, **kwargs):
+        raise AssertionError("the fork's own backward ran for a shape it does not take")
+
+    monkeypatch.setattr(fork, "_flydsl_varlen_backward_mlperf", _not_here)
+    batch, seqlen, Hq, Hkv, D = 1, 1024, 8, 8, 128
+    scale = 1.0 / math.sqrt(D)
+    torch.manual_seed(0)
+    q = torch.randn(seqlen, batch, Hq, D, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(seqlen, batch, Hkv, D, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(seqlen, batch, Hkv, D, device="cuda", dtype=torch.bfloat16)
+    dout = torch.randn_like(q)
+    out, lse = _mlperf_bwd_causal_out_lse(q, k, v, scale)
+    lse = lse.permute(0, 2, 1).contiguous().permute(0, 2, 1)
+
+    args = (dout, q, k, v, out, lse, batch, seqlen, seqlen, Hq, Hkv, D, scale)
+    got = fork.flydsl_varlen_backward(*args, sbhd=True)[:3]
+    ref = stock.flydsl_varlen_backward(*args, sbhd=True)[:3]
+    torch.cuda.synchronize()
+
+    for name, g, want in zip(("dq", "dk", "dv"), got, ref):
+        snr = compute_snr(want, g)
+        assert snr > 40, f"{name}: SNR vs stock {snr:.2f} dB"
+    # the same stock kernels ran: dK/dV are plain stores, so bitwise; dQ is atomically accumulated.
+    assert torch.equal(got[1], ref[1]) and torch.equal(got[2], ref[2])

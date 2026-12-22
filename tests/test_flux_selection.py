@@ -58,8 +58,9 @@ for name, suffix in zip(modules, sys.argv[1:]):
     full = 'primus_turbo.flydsl.' + name
     m = importlib.import_module(full)
     assert m._implementation.__name__ == full + '_' + suffix, (name, suffix)
+    # The shims import the stock module as the fallback for names a fork lacks, so it may be loaded.
     assert not any(full + '_' + other in sys.modules
-                   for other in ('stock', 'flux', 'p3', 'pre_dual', 'v0', 'tuned')
+                   for other in ('flux', 'p3', 'pre_dual', 'v0', 'tuned')
                    if other != suffix), full
 importlib.import_module('primus_turbo.flydsl.attention.flash_attn_bwd')
 importlib.import_module('primus_turbo.flydsl.quantization.a6w4_quant')
@@ -69,6 +70,30 @@ importlib.import_module('primus_turbo.flydsl.quantization.a6w4_quant_triton')
                     [sys.executable, "-c", code, *expected], env=env, capture_output=True, text=True
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_attn_bwd_impl(self):
+        code = "import primus_turbo.flydsl.attention.flash_attn_bwd as m; print(m._implementation.__name__)"
+        cases = [
+            ({}, "primus_turbo.flydsl.attention.flash_attn_bwd_stock"),
+            ({"PRIMUS_TURBO_ATTN_BWD_IMPL": "mlperf"}, "primus_turbo.flydsl.attention.flash_attn_bwd_mlperf"),
+            ({"PRIMUS_TURBO_ATTN_BWD_IMPL": "bogus"}, "ValueError"),
+            ({"PRIMUS_TURBO_ATTN_BWD_IMPL": "mlperf", "FLUX_ATTN_FLYDSL": "1"}, "ValueError"),
+        ]
+        for flags, expected in cases:
+            with self.subTest(flags=flags):
+                env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith("FLUX_") and k != "PRIMUS_TURBO_ATTN_BWD_IMPL"
+                }
+                env.update(flags)
+                result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+                if expected == "ValueError":
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("ValueError", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
 
 
 if __name__ == "__main__":

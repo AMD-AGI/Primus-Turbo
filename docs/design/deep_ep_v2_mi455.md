@@ -210,6 +210,32 @@ it finishes a token, so the published head lags by up to `reduce warps` position
 needs a whole chunk free. `combine_min_recv_buffer_tokens` checks `recv >= reduce warps + send - 1`
 on the host and rejects configs below it.
 
+### 7. Peer copies on the SDMA engines (optional)
+
+With `Buffer(v2_sdma=V2SdmaConfig(...))` the rows that go to other ranks move with the SDMA engines
+instead of the CUs; how to turn it on: [DeepEP § Configuration](../features/deep_ep.md#configuration).
+The kernels drive the engines themselves, with no host round trip:
+
+- Queues: each process has one pool per device and set of peers, one KFD SDMA user queue per peer
+  with a 4 MiB ring, made at first use through the KFD thunk that gfx1250 builds link for ZeroEP and
+  kept until the process ends. Every V2 runtime with those peers shares it.
+- Producer: warp `p` of block 0 drives the queue to the `p`-th peer. It writes copy and fence packets
+  into the ring a dword at a time, moves the write pointer and rings the doorbell. A queue has one
+  producer, so the write cursor needs no reservation, and all the launches that post on a pool have
+  to come from one stream: the first launch fixes it, and another stream raises.
+- Completion: the dispatch queues a fence every `dispatch_chunk_rows` rows and after the last, which
+  raises a landed count on the destination; a receiver copies a row once both its metadata and the
+  landed count cover it. The combine copies `combine_chunk_rows` consecutive rows and their weights
+  at a time, then a fence raises the block's first flag, which the reducers wait for. A last fence
+  marks the call sent, and the kernel waits for it before it ends.
+- Ring room: because every kernel waits for its own last fence, the engine has read every earlier
+  packet when a producer starts. Packets up to a ring's worth past that point always fit, so the
+  producer reads the engine's read pointer only beyond it. This matters on gfx1250: the realtime
+  counter that the timeouts read (`s_sendmsg_rtn_b64`) is starved by many waves spinning on it, and
+  a producer that read it before every chunk could stall until the watchdog trap.
+- Our own rows, and in the dispatch every row's metadata, still go through the CUs. With
+  `v2_sdma` unset the kernels are unchanged.
+
 ## Performance
 
 ### Test Configuration
@@ -329,6 +355,8 @@ GPT-OSS shape (EP4, T 32768, H 2880, top-4, 160 SMs): V2 dispatch 353 µs, combi
 | `Buffer`, version selection, configs | `primus_turbo/pytorch/deep_ep/buffer.py` |
 | No-C++ fallbacks (`PyConfig`, `PyEventHandle`) | `primus_turbo/pytorch/deep_ep/_compat.py` |
 | Buffer sizing in `moe_dispatch` / `DeepEPTokenDispatcher` | `primus_turbo/pytorch/kernels/moe/moe_dispatch_combine_impl.py` |
+| SDMA peer copies: the queue pool and `V2SdmaConfig` | `primus_turbo/pytorch/deep_ep/v2_sdma.py`, `csrc/kernels/deep_ep/v2_sdma_queues.cu` |
+| SDMA packets written from a kernel (`Queue`, `wait_room`, `put_copy`, `put_fence`) | `primus_turbo/flydsl/deep_ep/sdma.py` |
 
 V1 and V2 share only `arch`, `common`, `notify_kernel` and `layout_kernel`, and neither imports the
 other; in the host runtime only the V1 class uses the V1 kernels and only the V2 class the V2 ones.

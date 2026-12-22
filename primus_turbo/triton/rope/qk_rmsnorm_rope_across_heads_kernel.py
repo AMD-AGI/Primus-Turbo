@@ -68,12 +68,16 @@ def qk_rmsnorm_rope_across_heads_bwd_kernel(
     dx_ptr,
     dx_stride,
     dgp_ptr,
+    dbp_ptr,
     T,
     S,
     N: tl.constexpr,
     HD: tl.constexpr,
     BLOCK: tl.constexpr,
+    BIAS_GRAD: tl.constexpr,
 ):
+    # BIAS_GRAD: also write this program's fp32 column sums of the stored (bf16) dx to dbp_ptr, the bias gradient of a
+    # projection that produced x; the partials of all programs are reduced in a fixed order by the caller.
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     offs = tl.arange(0, BLOCK)
@@ -81,6 +85,7 @@ def qk_rmsnorm_rope_across_heads_bwd_kernel(
     P: tl.constexpr = BLOCK // 2
     g = tl.load(g_ptr + offs, mask=m, other=0.0).to(tl.float32)
     dg = tl.zeros([BLOCK], dtype=tl.float32)
+    db = tl.zeros([BLOCK], dtype=tl.float32)
     for row in range(pid, T, nprog):
         s = row % S
         r64 = row.to(tl.int64)
@@ -100,5 +105,36 @@ def qk_rmsnorm_rope_across_heads_bwd_kernel(
         dot = tl.sum(gdy * xh, axis=0) / N
         dx = rstd * (gdy - xh * dot)
         dg += dy * xh
-        tl.store(dx_ptr + r64 * dx_stride + offs, dx.to(tl.bfloat16), mask=m)
+        dx_bf16 = dx.to(tl.bfloat16)
+        if BIAS_GRAD:
+            db += dx_bf16.to(tl.float32)
+        tl.store(dx_ptr + r64 * dx_stride + offs, dx_bf16, mask=m)
     tl.store(dgp_ptr + pid.to(tl.int64) * N + offs, dg, mask=m)
+    if BIAS_GRAD:
+        tl.store(dbp_ptr + pid.to(tl.int64) * N + offs, db, mask=m)
+
+
+@triton.jit
+def copy_rows_colsum_kernel(
+    src_ptr,
+    src_stride,
+    dst_ptr,
+    dst_stride,
+    dbp_ptr,
+    T,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """dst[row] = src[row] for every row, and this program's fp32 column sums of its rows to dbp_ptr (the v third of the
+    bias gradient: v passes through the op unchanged, so its gradient is dv)."""
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    offs = tl.arange(0, BLOCK)
+    m = offs < N
+    db = tl.zeros([BLOCK], dtype=tl.float32)
+    for row in range(pid, T, nprog):
+        r64 = row.to(tl.int64)
+        v = tl.load(src_ptr + r64 * src_stride + offs, mask=m, other=0.0)
+        db += v.to(tl.float32)
+        tl.store(dst_ptr + r64 * dst_stride + offs, v, mask=m)
+    tl.store(dbp_ptr + pid.to(tl.int64) * N + offs, db, mask=m)

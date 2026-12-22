@@ -55,6 +55,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr.rocdl import cvt_f32_fp8, cvt_pk_bf8_f32, cvt_pk_fp8_f32
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_jit
 from primus_turbo.flydsl.mega.fp8.gemm_helper import (
     _PRESHUF_KT,
     build_preshuffle_ab_kernel,
@@ -63,7 +64,6 @@ from primus_turbo.flydsl.mega.fp8.gemm_helper import (
 )
 from primus_turbo.flydsl.utils import buffer_ops as _buffer_ops
 from primus_turbo.flydsl.utils.buffer_ops import buffer_load, buffer_store, create_buffer_resource
-from primus_turbo.flydsl.utils.launch_cache import run_launcher
 from primus_turbo.flydsl.utils.prims import ceildiv
 
 MXFP8_BLOCK = 32  # mxfp8 block (elements per E8M0 scale)
@@ -647,7 +647,7 @@ def colwise_requant_mxfp8_grouped_fp8in_flydsl(
     n_mwg = n_pblk // MB
     xq = q_in.view(torch.uint8)
     xs = s_in.contiguous().view(torch.uint8)
-    run_launcher(
+    run_jit(
         _compile_colwise_requant_grouped_fp8in(F, is_e5m2_out, BT, MB),
         xq,
         xs,
@@ -701,7 +701,7 @@ def _compile_dw2_colwise_dual_launch(
         n_mwg,
         stream: fx.Stream,
     ):
-        run_launcher(
+        run_jit(
             launch_a,
             XQ,
             XS,
@@ -716,7 +716,7 @@ def _compile_dw2_colwise_dual_launch(
             n_mwg,
             stream=stream,
         )
-        run_launcher(
+        run_jit(
             launch_b,
             XB,
             QB,

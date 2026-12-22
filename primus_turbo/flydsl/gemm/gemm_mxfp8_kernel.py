@@ -71,6 +71,26 @@ from flydsl.expr.typing import Vector as Vec
 
 # isort: on
 
+# RegAllocGreedy's ForceGlobal heuristic (Size / InstrDist > 2 * numAllocatableRegs) fires on the
+# MFMA accumulators of the MXFP8 K-loops when SlotIndex spans are inflated by the dead indexes the
+# two-address and register-coalescer passes leave behind: FlyDSL 0.5.5's LLVM (e2ce52c8) predates
+# the AMDGPU SlotIndexes compaction (llvm/llvm-project#224031, #235806). The accumulators then stop
+# reusing their registers in place, hit the 256-VGPR cap and spill inside the K-loop (19-44 VGPRs).
+# Reversing the local assignment order avoids that path (0 spills, bitwise-identical results).
+# Remove once the bundled LLVM has #235806 and the kernels compile without spills without it.
+MX_REGALLOC_LLVM_OPTIONS = {"greedy-reverse-local-assignment": True}
+
+
+def with_mx_regalloc_options(launch):
+    """``launch`` (a ``@flyc.jit`` launcher) with ``MX_REGALLOC_LLVM_OPTIONS`` merged into its
+    ``compile_hints["llvm_options"]``, keeping any options already set there."""
+    launch.compile_hints["llvm_options"] = {
+        **launch.compile_hints.get("llvm_options", {}),
+        **MX_REGALLOC_LLVM_OPTIONS,
+    }
+    return launch
+
+
 # E8M0 scales per preshuffled dword: unpacked, a dword carries one K-iteration's byte.
 _MX_SCALE_PACK = 4
 
@@ -761,7 +781,7 @@ def _compile_mxfp8_fused(
                 grid=(tail * (bm // _FOLD_ROWS), 1, 1), block=(_FOLD_BLK, 1, 1), stream=stream
             )
 
-    return launch_mxfp8_fused
+    return with_mx_regalloc_options(launch_mxfp8_fused)
 
 
 def _get_mxfp8_fused_launch(

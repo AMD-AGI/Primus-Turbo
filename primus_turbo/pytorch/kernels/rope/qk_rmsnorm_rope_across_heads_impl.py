@@ -16,6 +16,7 @@ import torch
 import triton
 
 from primus_turbo.triton.rope.qk_rmsnorm_rope_across_heads_kernel import (
+    copy_rows_colsum_kernel,
     qk_rmsnorm_rope_across_heads_bwd_kernel,
     qk_rmsnorm_rope_across_heads_fwd_kernel,
 )
@@ -48,12 +49,15 @@ def fwd_one(x2d, gamma, cos, sin, S, eps, out=None):
     return out, rstd
 
 
-def bwd_one(d2d, x2d, gamma, cos, sin, rstd, S, dx2d):
+def bwd_one(d2d, x2d, gamma, cos, sin, rstd, S, dx2d, db=None):
+    """Writes dx2d and returns the gamma gradient. With ``db`` (an fp32 [N] tensor), also writes the fp32 column sums
+    of the stored dx2d into it, from the same pass."""
     T, N = x2d.shape
     HD = cos.shape[1]
     block, _, bwd_warps = _launch_config(N)
     nprog = min(BWD_PROGS, T)
     dgp = torch.empty(nprog, N, dtype=torch.float32, device=x2d.device)
+    dbp = dgp if db is None else torch.empty(nprog, N, dtype=torch.float32, device=x2d.device)
     qk_rmsnorm_rope_across_heads_bwd_kernel[(nprog,)](
         d2d,
         d2d.stride(0),
@@ -66,14 +70,30 @@ def bwd_one(d2d, x2d, gamma, cos, sin, rstd, S, dx2d):
         dx2d,
         dx2d.stride(0),
         dgp,
+        dbp,
         T,
         S,
         N=N,
         HD=HD,
         BLOCK=block,
+        BIAS_GRAD=db is not None,
         num_warps=bwd_warps,
     )
+    if db is not None:
+        torch.sum(dbp, 0, out=db)
     return dgp.sum(0).to(gamma.dtype)
+
+
+def copy_colsum(src2d, dst2d, db):
+    """dst2d = src2d, and the fp32 column sums of src2d into ``db`` (fp32 [N]), in one pass."""
+    T, N = src2d.shape
+    block, _, bwd_warps = _launch_config(N)
+    nprog = min(BWD_PROGS, T)
+    dbp = torch.empty(nprog, N, dtype=torch.float32, device=src2d.device)
+    copy_rows_colsum_kernel[(nprog,)](
+        src2d, src2d.stride(0), dst2d, dst2d.stride(0), dbp, T, N=N, BLOCK=block, num_warps=bwd_warps
+    )
+    torch.sum(dbp, 0, out=db)
 
 
 @torch.library.custom_op("primus_turbo::qk_rmsnorm_rope_across_heads", mutates_args=(), device_types="cuda")
@@ -116,22 +136,33 @@ def qk_rmsnorm_rope_across_heads_bwd_impl(
     sin: torch.Tensor,
     rstd_q: torch.Tensor,
     rstd_k: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    bias_grad: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Returns (dqkv, dgamma_q, dgamma_k, dbias). With ``bias_grad``, dbias is the fp32 [3 * N] column sums of the
+    stored dqkv (the gradient of a bias the projection producing qkv added), written by the same kernels; otherwise an
+    empty fp32 tensor."""
     S = cos.shape[0]
     N = qkv.shape[1] // 3
     # The kernels need unit stride along the channel axis; anything else (expanded or transposed grads) is made contiguous.
     dq = dq if dq.stride(1) == 1 else dq.contiguous()
     dk = dk if dk.stride(1) == 1 else dk.contiguous()
     dqkv = torch.empty_like(qkv)
-    dgq = bwd_one(dq, qkv[:, :N], gamma_q.contiguous(), cos, sin, rstd_q, S, dqkv[:, :N])
-    dgk = bwd_one(dk, qkv[:, N : 2 * N], gamma_k.contiguous(), cos, sin, rstd_k, S, dqkv[:, N : 2 * N])
-    dqkv[:, 2 * N :].copy_(dv)
-    return dqkv, dgq, dgk
+    db = torch.empty(3 * N if bias_grad else 0, dtype=torch.float32, device=qkv.device)
+    dbq, dbk, dbv = (db[:N], db[N : 2 * N], db[2 * N :]) if bias_grad else (None, None, None)
+    dgq = bwd_one(dq, qkv[:, :N], gamma_q.contiguous(), cos, sin, rstd_q, S, dqkv[:, :N], dbq)
+    dgk = bwd_one(dk, qkv[:, N : 2 * N], gamma_k.contiguous(), cos, sin, rstd_k, S, dqkv[:, N : 2 * N], dbk)
+    if bias_grad:
+        copy_colsum(dv if dv.stride(1) == 1 else dv.contiguous(), dqkv[:, 2 * N :], dbv)
+    else:
+        dqkv[:, 2 * N :].copy_(dv)
+    return dqkv, dgq, dgk, db
 
 
 @qk_rmsnorm_rope_across_heads_bwd_impl.register_fake
-def _bwd_fake(dq, dk, dv, qkv, gamma_q, gamma_k, cos, sin, rstd_q, rstd_k):
-    return torch.empty_like(qkv), torch.empty_like(gamma_q), torch.empty_like(gamma_k)
+def _bwd_fake(dq, dk, dv, qkv, gamma_q, gamma_k, cos, sin, rstd_q, rstd_k, bias_grad=False):
+    N = qkv.shape[1] // 3
+    db = qkv.new_empty((3 * N if bias_grad else 0,), dtype=torch.float32)
+    return torch.empty_like(qkv), torch.empty_like(gamma_q), torch.empty_like(gamma_k), db
 
 
 def qk_rmsnorm_rope_across_heads_check(qkv, gamma_q, gamma_k, freqs_cos, freqs_sin, eps):

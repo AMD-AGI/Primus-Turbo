@@ -490,7 +490,7 @@ class MfmaScaleFp4:
         self.packed = packed
         # tacc: swap MMA operands so the accumulator holds C^T (4 consecutive columns/lane) for a wide store.
         self.tacc = tacc
-        self.wlv = wlv
+        self.wlv = wlv  # only a cache key now: the K loop's phase barrier no longer takes a vmcnt depth
         self.elgk = elgk
         self.coop = coop
 
@@ -559,7 +559,6 @@ class MfmaScaleFp4:
         nbuf_b = len(bl_base)  # B pool size (= 2)
         _nscbuf = nbuf_b  # scale LDS pool (unused under VGPR-direct, but operand slots are reserved)
         NSET = 1
-        _WLV = self.wlv  # vmcnt kept in flight at the phase barrier (deep g2s pipeline)
         _ELGK = self.elgk  # lgkmcnt left at the phase barrier (late refills stay in flight)
         # Cooperative LDS scale staging (vs per-wave VGPR-direct): 4 waves co-load the 4 groups once.
         _COOP = self.coop
@@ -991,7 +990,9 @@ class MfmaScaleFp4:
                 def flush(self):
                     return self.emit(None, 1 << 30)
 
-            def emit_inplace(nxt_buf, g2sl, half=False, drop_s=False, refill=True, cstq=None, zero=False):
+            def emit_inplace(
+                nxt_buf, g2sl, half=False, drop_s=False, refill=True, cstq=None, zero=False, defer=None
+            ):
                 # NEXT-K in-place refill, blocked-diagonal (4 A-rows x 8 N-cols); GAVOID: g2s in no-refill slots.
                 bm, bn = 4, 8
                 ncol = 2 * ntb
@@ -1063,6 +1064,18 @@ class MfmaScaleFp4:
                     for _k, _fi in enumerate(_free):
                         if (_k % _fgap == 0) and len(_gset) < _n:
                             _gset[_fi] = len(_gset)
+                # Deferred B drain (_DEFB): the previous phase's barrier left its B g2s in flight. Every vmem
+                # this phase has issued before its first B refill is younger than them, so vmcnt(that count)
+                # retires them, and the barrier makes the other waves' ones visible too. The head phase
+                # (zero) follows the prologue's full drain and has nothing to wait for.
+                _bw = [defer is not None and _DEFB and refill and not half and not zero]
+
+                def _bwait(tt, ng):
+                    if not _bw[0] or tt < t_bl:
+                        return []
+                    _bw[0] = False
+                    return [f"s_waitcnt vmcnt({min(63, defer + ng)})", "s_barrier"]
+
                 out = []
                 gi = 0
                 refilled = set()
@@ -1071,6 +1084,7 @@ class MfmaScaleFp4:
                     if refill:
                         for rt in (at, bt, sat, sbt):
                             if rt in mid and last[rt] == mi and rt not in refilled:
+                                out += _bwait(rt, gi)
                                 out.append(ds_line(nxt_buf, rt))
                                 refilled.add(rt)
                     if g2sl and mi in _gset and gi < len(g2sl):
@@ -1089,13 +1103,31 @@ class MfmaScaleFp4:
                         if half and t_br <= tt < t_sc:
                             continue  # R half: the variant never reads these fragments
                         if tt not in refilled:
+                            out += _bwait(tt, gi)
                             out.append(ds_line(nxt_buf, tt))
                 if cstq is not None:
                     out += _CST_HAZ + cstq.flush()
                 return out
 
-            # Keeps the first post-barrier issue off the cycle every wave leaves the barrier on.
-            _ipend = f"s_waitcnt vmcnt({_WLV}) lgkmcnt({_ELGK})\ns_barrier\ns_nop 0"
+            # With two LDS slots the next phase ds_reads the block this phase's g2s staged, from chunks other
+            # waves issued, and nothing before those reads waits on vmcnt: drain them all.
+            # s_nop: keeps the first post-barrier issue off the cycle every wave leaves the barrier on.
+            _ipend = f"s_waitcnt vmcnt(0) lgkmcnt({_ELGK})\ns_barrier\ns_nop 0"
+
+            # Deferred B drain, the full-tile body only (as the stock dense kernel's _MXFP4_DEFER_B_DRAIN): its
+            # g2s list is (A, BL, BR) and the next phase reads B last, behind its own wait (emit_inplace's
+            # ``defer``). The phase barrier then drains only the A g2s and leaves the 2 * nsb B g2s in flight.
+            # Both waits are exact: every vmem this loop issues is a buffer load, and one wave's loads of a type
+            # retire in issue order (CDNA4 ISA 4.4), so vmcnt(N) leaves exactly the N youngest in flight. The
+            # split, rotating, coop and half bodies keep the full drain.
+            _DEFB = not _SPLIT and not _ROT and not _COOP
+            _ipend_d = f"s_waitcnt vmcnt({2 * nsb}) lgkmcnt({_ELGK})\ns_barrier\ns_nop 0"
+
+            def _ip(half):
+                return _ipend_d if (_DEFB and not half) else _ipend
+
+            def _nvm(lines):
+                return sum(ln.count("buffer_load") for ln in lines)
 
             # VGPR-direct scale prefetch: emit_sc_vgpr loads scale dwords to the pinned set (no LDS/ds_read).
             _pbsc = _PINBASE  # scale VGPRs pinned first (PINSC), at PINBASE
@@ -1196,6 +1228,9 @@ class MfmaScaleFp4:
                 L.append("s_barrier")
                 L += emit_sc_coop_ds(0, 0)
                 L.append("s_waitcnt lgkmcnt(0)")
+                # The loop's first phase refills buf 0 and SC_lds[0], which every wave just read: the
+                # barrier puts those reads before any wave's refill.
+                L.append("s_barrier")
             else:
                 # VGPR-direct scale prologue: set A = phase-A iter0 scales.
                 L += emit_sc_vgpr(0) + _scv_adv()
@@ -1221,7 +1256,7 @@ class MfmaScaleFp4:
                     _gA = emit_g2s(0, o_sa, o_sbl, o_sbr, half and half_g2s)
                     if _ROT:  # rotate first (phase A's own g2s dest is the new head)
                         _gA = emit_rot() + mix_g2s(_gA, emit_bases(0))
-                    return _scA + emit_inplace(1, _gA, half, zero=zero) + _scv_adv()
+                    return _scA + emit_inplace(1, _gA, half, zero=zero, defer=_nvm(_scA)) + _scv_adv()
 
                 def emit_bsoff():
                     # phase B's g2s soffsets (this pair's odd 256-K block)
@@ -1248,12 +1283,12 @@ class MfmaScaleFp4:
                     if half and _has_tail:
                         # The R half sits out this body but the shared tail still accumulates into it.
                         B += emit_acc_clear(nq, NT)
-                    return B + [_ipend] + emit_bsoff() + [f"s_branch {l_head}f"]
+                    return B + [_ip(half)] + emit_bsoff() + [f"s_branch {l_head}f"]
 
-                def emit_loop(lbl, half, l_head=7):
+                def emit_loop(lbl, half, l_head=7, drain=True):
                     B = [f"{lbl}:"]
                     B += emit_phase_a(half)
-                    B.append(_ipend)
+                    B.append(_ip(half))
                     B += emit_bsoff()
                     if _ZACC:
                         B.append(f"{l_head}:")  # loop entry for the peeled head phase A
@@ -1266,9 +1301,9 @@ class MfmaScaleFp4:
                     _gB = emit_g2s(1, o_ta, o_tbl, o_tbr, half and half_g2s)
                     if _ROT:
                         _gB = mix_g2s(_gB, emit_bases(1))
-                    B += _scB + emit_inplace(0, _gB, half)
+                    B += _scB + emit_inplace(0, _gB, half, defer=_nvm(_scB))
                     B += _scv_adv()
-                    B.append(_ipend)
+                    B.append(_ip(half))
                     for _so in (o_sa, o_sbl, o_sbr):
                         B.append(f"s_add_u32 ${_so}, ${_so}, ${i_kstep}")
                         B.append(f"s_add_u32 ${_so}, ${_so}, ${i_kstep}")
@@ -1276,7 +1311,10 @@ class MfmaScaleFp4:
                     _loop_bound = o_npv if _RTPEEL else (o_sct if _RUNTIME else i_nval)
                     B.append(f"s_cmp_lt_u32 ${o_cnt}, ${_loop_bound}")
                     B.append(f"s_cbranch_scc1 {lbl}b")
-                    return B
+                    # Loop exit (fall-through): the last phase's deferred B g2s retire here, so no tail or
+                    # code after the asm block sees a g2s in flight. ``drain`` is off where the peel that
+                    # follows opens with the same full drain and barrier.
+                    return B + (["s_waitcnt vmcnt(0)", "s_barrier"] if _DEFB and not half and drain else [])
 
                 def emit_peel(half):
                     # Peeled last iteration: keeps phase A's refill + scale prefetch, drops the g2s (past K's end).
@@ -1515,7 +1553,9 @@ class MfmaScaleFp4:
                 def emit_body(lbl, half):
                     if _RUNTIME:
                         return emit_runtime(half, lbl)
-                    B = (emit_head(half) if _ZACC else []) + emit_loop("2" if half else "1", half)
+                    B = (emit_head(half) if _ZACC else []) + emit_loop(
+                        "2" if half else "1", half, drain=not _KPEEL
+                    )
                     if _KPEEL:
                         B += _peel(half)
                     elif _OPEEL:
@@ -1746,7 +1786,7 @@ def _build_mxfp4_gemm_kernel(
     assert not (beta_is_one and ksplit > 1), "split-K accumulates in the host reduce, not the epilogue"
     # const_expr() resolves compile-time branches from LOCALS/params, not reliably from
     # module globals -> alias the per-shape epilogue selection to locals before traced use.
-    _l_taccw = taccw  # autotune-selected per shape (never-regress epilogue variant axis)
+    _l_taccw = taccw  # epilogue variant axis; the tuner never selects it, only an explicit build does
     _l_tacc = _l_taccw  # TACCW needs the acc=C^T MMA operand swap
     swizzle = True
     assert BLOCK_K % 128 == 0 and K % BLOCK_K == 0
@@ -2268,6 +2308,10 @@ _MXFP4_LAUNCH_CACHE: dict = {}  # (K, gm, xcd, gn, wlv, elgk, coop, ksplit, tacc
 # (M, N, K, gm, xcd, gn, wlv, elgk, taccw, coop, out_fp16) -> [raw, compiled_or_None]
 _MXFP4_AT_CACHE: dict = {}
 _MXFP4_CFG_CACHE: dict = {}  # (M, N, K, row_bytes, out_fp16) -> (gm, gn, xcd, wlv, elgk, taccw, coop)
+# The dense GEMM's phase barrier drains every LDS read (lgkmcnt(0)). A non-zero value leaves the phase's
+# last refill reads in flight past the barrier. The next phase's MFMAs read those registers 9 to 15 MFMAs
+# later with no wait, and the next phase's LDS-DMA rewrites the bytes they read, so only latency orders them.
+_MXFP4_DENSE_ELGK = 0
 
 
 def _mxfp4_nt_config(M, N, K):
@@ -2313,7 +2357,9 @@ def _autotune_mxfp4_config(M, N, K, args, out_fp16=False, k_real=None, row_bytes
     candidate is bit-identical -- we are purely chasing L2 residency / tail balance.
     Skipped (falls back to the static heuristic) during CUDA-graph capture (cannot
     time inside capture). Compiled winners are stashed in _MXFP4_AT_CACHE so the
-    subsequent real launch reuses them with no recompile."""
+    subsequent real launch reuses them with no recompile.
+
+    Only the plain epilogue is timed: the config's (taccw, coop) fields are always False."""
     key = (M, N, K, row_bytes, out_fp16)
     cached = _MXFP4_CFG_CACHE.get(key)
     if cached is not None:
@@ -2323,43 +2369,41 @@ def _autotune_mxfp4_config(M, N, K, args, out_fp16=False, k_real=None, row_bytes
         cfg = (
             *_mxfp4_nt_config(M, N, K),
             10,
-            9,
-            False,  # taccw: off outside the timed autotune
+            _MXFP4_DENSE_ELGK,
+            False,  # taccw
             False,  # coop
         )
         _MXFP4_CFG_CACHE[key] = cfg
         return cfg
 
-    _try_deepwl = K >= 8192
-    _wl_opts = ((10, 9), (16, 15)) if _try_deepwl else ((10, 9),)
+    _wlv, _elgk = 10, _MXFP4_DENSE_ELGK
     compiled_cands = []
-    for _wlv, _elgk in _wl_opts:
-        for gm, gn, xcd in _mxfp4_swizzle_candidates(M, N, K):
-            try:
-                at_key = (M, N, K, k_real, row_bytes, gm, xcd, gn, _wlv, _elgk, False, False, out_fp16, False)
-                entry = _MXFP4_AT_CACHE.get(at_key)
-                if entry is None:
-                    # has_bias intentionally omitted (defaults False): the timed racer
-                    # never fuses bias -- it only ranks tile configs, all bias-agnostic.
-                    raw, _ = _get_mxfp4_fused_launch(
-                        K,
-                        gm,
-                        xcd,
-                        gn,
-                        _wlv,
-                        _elgk,
-                        coop=False,
-                        out_fp16=out_fp16,
-                        n_tail=N % 256,
-                        k_real=k_real,
-                        row_bytes=row_bytes,
-                        mn=_mxfp4_mn_specialise(M, N),
-                    )
-                    entry = [raw, compile_with_scratch_out(raw, args)]
-                    _MXFP4_AT_CACHE[at_key] = entry
-                compiled_cands.append(((gm, gn, xcd, _wlv, _elgk), entry[1]))
-            except Exception:  # noqa: BLE001 -- a bad config must not break the GEMM
-                continue
+    for gm, gn, xcd in _mxfp4_swizzle_candidates(M, N, K):
+        try:
+            at_key = (M, N, K, k_real, row_bytes, gm, xcd, gn, _wlv, _elgk, False, False, out_fp16, False)
+            entry = _MXFP4_AT_CACHE.get(at_key)
+            if entry is None:
+                # has_bias intentionally omitted (defaults False): the timed racer
+                # never fuses bias -- it only ranks tile configs, all bias-agnostic.
+                raw, _ = _get_mxfp4_fused_launch(
+                    K,
+                    gm,
+                    xcd,
+                    gn,
+                    _wlv,
+                    _elgk,
+                    coop=False,
+                    out_fp16=out_fp16,
+                    n_tail=N % 256,
+                    k_real=k_real,
+                    row_bytes=row_bytes,
+                    mn=_mxfp4_mn_specialise(M, N),
+                )
+                entry = [raw, compile_with_scratch_out(raw, args)]
+                _MXFP4_AT_CACHE[at_key] = entry
+            compiled_cands.append(((gm, gn, xcd, _wlv, _elgk), entry[1]))
+        except Exception:  # noqa: BLE001 -- a bad config must not break the GEMM
+            continue
     for _ in range(5):
         for _, compiled in compiled_cands:
             compiled(*args)
@@ -2378,81 +2422,13 @@ def _autotune_mxfp4_config(M, N, K, args, out_fp16=False, k_real=None, row_bytes
             e1.record()
             torch.cuda.synchronize()
             cand_t[cfg] = min(cand_t[cfg], e0.elapsed_time(e1))
-    _WL_MARGIN = 1.02
     best, best_t = None, float("inf")
     for cfg, t in cand_t.items():
-        _teff = t * _WL_MARGIN if cfg[3:5] != (10, 9) else t
-        if _teff < best_t:
-            best_t, best = _teff, cfg
+        if t < best_t:
+            best_t, best = t, cfg
     if best is None:
-        best = (*_mxfp4_nt_config(M, N, K), 10, 9)
-    # Time the {TACCW,COOP,both} epilogue twins against the plain winner, keep the fastest.
-    best = (*best, False, False)  # append (taccw, coop) = (False, False)
-    _try_var = best_t < float("inf")
-    if _try_var:
-        gm0, gn0, xcd0, w0, e0 = best[:5]
-        try:
-            df_compiled = _MXFP4_AT_CACHE[(M, N, K, gm0, xcd0, gn0, w0, e0, False, False, out_fp16, False)][1]
-            variants = []  # (taccw, coop, compiled)
-            for _cp, _tw in ((False, True), (True, False), (True, True)):
-                vkey = (M, N, K, k_real, row_bytes, gm0, xcd0, gn0, w0, e0, _tw, _cp, out_fp16, False)
-                ventry = _MXFP4_AT_CACHE.get(vkey)
-                if ventry is None:
-                    vraw, _ = _get_mxfp4_fused_launch(  # has_bias omitted: see the racer above
-                        K,
-                        gm0,
-                        xcd0,
-                        gn0,
-                        w0,
-                        e0,
-                        taccw=_tw,
-                        coop=_cp,
-                        out_fp16=out_fp16,
-                        n_tail=N % 256,
-                        k_real=k_real,
-                        row_bytes=row_bytes,
-                        mn=_mxfp4_mn_specialise(M, N),
-                    )
-                    ventry = [vraw, compile_with_scratch_out(vraw, args)]
-                    _MXFP4_AT_CACHE[vkey] = ventry
-                variants.append((_tw, _cp, ventry[1]))
-            for _ in range(5):  # warm every twin + the winner into the same L2/clock state
-                df_compiled(*args)
-                for _, _, _vc in variants:
-                    _vc(*args)
-            torch.cuda.synchronize()
-
-            def _time(fn):
-                _q0 = torch.cuda.Event(enable_timing=True)
-                _q1 = torch.cuda.Event(enable_timing=True)
-                torch.cuda.synchronize()
-                _q0.record()
-                for _ in range(ITERS):
-                    fn(*args)
-                _q1.record()
-                torch.cuda.synchronize()
-                return _q0.elapsed_time(_q1)
-
-            df_t = float("inf")
-            vt = [float("inf")] * len(variants)
-            _VREPS = 16  # extra reps: the twin wins are small, so we need a tight min
-            for _ in range(_VREPS):  # round-robin so every cand shares the same thermal window
-                df_t = min(df_t, _time(df_compiled))
-                for _i, (_, _, _vc) in enumerate(variants):
-                    vt[_i] = min(vt[_i], _time(_vc))
-            # Keep the fastest twin only if it beats the plain winner by > the noise floor.
-            # Unlike the wl-depth axis (needs a wide 1% guard), COOP/TACCW are stable mechanism
-            # swaps whose small wins are real and stack, so a tight 0.5% guard is safe (worst
-            # case: pick a noise-equal twin -> no regression).
-            _bi, _bt = -1, df_t * 0.995
-            for _i in range(len(variants)):
-                if vt[_i] < _bt:
-                    _bt, _bi = vt[_i], _i
-            if _bi >= 0:
-                _tw, _cp, _ = variants[_bi]
-                best = (gm0, gn0, xcd0, w0, e0, _tw, _cp)
-        except Exception:  # noqa: BLE001 -- a bad twin must not break the GEMM
-            pass
+        best = (*_mxfp4_nt_config(M, N, K), 10, _MXFP4_DENSE_ELGK)
+    best = (*best, False, False)  # (taccw, coop): the epilogue twins are not tuned
     _MXFP4_CFG_CACHE[key] = best
     return best
 
@@ -2958,7 +2934,7 @@ def gemm_mxfp4_flydsl_kernel(
         return _tune_args()[2]
 
     def _exec_plain(target=None, accum=False):
-        # default one-WG-per-tile path (autotuned swizzle / pipe depth / scale-load / wide store).
+        # default one-WG-per-tile path (autotuned swizzle / scale-load / wide store).
         target = out if target is None else target
         # The racer keys on the padded extent: keying on the true K would miss on every padded launch.
         cfg = _MXFP4_CFG_CACHE.get((M, N, Kw, _row_b, out_fp16))
@@ -3014,9 +2990,9 @@ def gemm_mxfp4_flydsl_kernel(
                 entry[1] = compiled
             compiled(*fused_args)
         if _has_bias and not cstore:
-            # Requested shapes are expected to land _CSTORE (memory.md), but the tile
-            # autotune picks (taccw, coop) purely on speed and could steer a shape away
-            # from it -- never silently drop the bias if that happens.
+            # Requested shapes are expected to land _CSTORE (memory.md), but an fp16 output, an
+            # accumulate or a short or odd-trip K builds without it -- never silently drop the
+            # bias if that happens.
             target.add_(bias)
         return target
 
@@ -3035,7 +3011,7 @@ def gemm_mxfp4_flydsl_kernel(
             xcd,
             gn,
             10,
-            9,
+            _MXFP4_DENSE_ELGK,
             ksplit=ksplit,
             out_fp16=out_fp16,
             n_tail=N % 256,
@@ -3044,7 +3020,7 @@ def gemm_mxfp4_flydsl_kernel(
             # unreduced partials, so bias can only be correct once, after the host reduce
             # below -- never inside the per-split kernel launch.
         )
-        sk_key = (M, N, K, _row_b, gm, xcd, gn, 10, 9, ksplit, out_fp16)
+        sk_key = (M, N, K, _row_b, gm, xcd, gn, 10, _MXFP4_DENSE_ELGK, ksplit, out_fp16)
         entry = _MXFP4_AT_CACHE.get(sk_key)
         if entry is None:
             entry = [launch, None]

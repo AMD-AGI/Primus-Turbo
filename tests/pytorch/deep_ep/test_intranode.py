@@ -7,6 +7,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import ctypes
+import functools
 import os
 import unittest
 from typing import Optional
@@ -27,12 +29,18 @@ from torch.testing._internal.common_utils import (
 )
 
 import primus_turbo.flydsl.deep_ep.arch as flydsl_arch
+import primus_turbo.flydsl.deep_ep.sdma as sdma_device
 import primus_turbo.pytorch as pt
 import primus_turbo.pytorch.deep_ep._compat as deep_ep_compat
 import primus_turbo.pytorch.deep_ep.buffer as deep_ep_buffer
 import primus_turbo.pytorch.deep_ep.flydsl_intranode as flydsl_intranode
+import primus_turbo.pytorch.deep_ep.v2_sdma as v2_sdma
 from primus_turbo.flydsl.deep_ep.common import IS_GFX1250
-from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import combine_v2_layout, dispatch_v2_layout
+from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
+    MAX_EPOCH,
+    combine_v2_layout,
+    dispatch_v2_layout,
+)
 from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
     _get_backend_instance,
     _resolve_backend_name,
@@ -51,6 +59,25 @@ pytestmark = pytest.mark.gfx1250
 # every other GPU runs the C++ v1
 GFX1250_VERSIONS = ["v1", "v2"]
 VERSIONS = GFX1250_VERSIONS if IS_GFX1250 else ["v1"]
+
+
+@functools.lru_cache(maxsize=None)
+def _hip():
+    """The HIP runtime torch has loaded."""
+    with open("/proc/self/maps") as maps:
+        path = next(line.split()[-1] for line in maps if "libamdhip64" in line)
+    return ctypes.CDLL(path)
+
+
+def _sdma_cursors(pool):
+    """The bytes each queue of an SDMA ``pool`` has taken so far: the cursor of its ``DeviceQueue``,
+    which the kernels keep in device memory."""
+    torch.cuda.synchronize()
+    words = (ctypes.c_uint64 * (sdma_device.QUEUE_WORDS * pool.num_queues))()
+    source = ctypes.c_void_p(pool.device_queues)
+    err = _hip().hipMemcpy(words, source, ctypes.c_size_t(ctypes.sizeof(words)), 2)  # device to host
+    assert err == 0, f"hipMemcpy (device to host) of the SDMA queues returned {err}"
+    return [words[q * sdma_device.QUEUE_WORDS + sdma_device._CURSOR] for q in range(pool.num_queues)]
 
 
 @instantiate_parametrized_tests
@@ -250,6 +277,71 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
             )
         self._check_round_trip(buffer)
         buffer.destroy()
+
+    @unittest.skipUnless(IS_GFX1250, "v2 runs on gfx1250 only")
+    @skip_if_lt_x_gpu(2)
+    def test_v2_sdma_matches_tdm(self):
+        """``v2_sdma``, dispatch and combine in 8-row chunks, moves the bytes the TDM path moves, call
+        after call: past the wrap of the dispatch epoch and of every queue's ring."""
+        if not v2_sdma.v2_sdma_available():
+            self.skipTest("built without the DeepEP V2 SDMA queues")
+        tdm = self._init_process("v2", explicitly_destroy=True)
+        sdma = pt.deep_ep.Buffer(
+            dist.group.WORLD,
+            int(1e9),
+            intranode_backend="v2",
+            explicitly_destroy=True,
+            v2_sdma=pt.deep_ep.V2SdmaConfig(combine_chunk_rows=8, dispatch_chunk_rows=8),
+        )
+        (pool,) = v2_sdma._POOLS.values()
+        torch.manual_seed(42 + self.rank)
+        num_tokens, hidden, num_topk, num_experts = 512, 4096, 4, 64
+        min_calls = MAX_EPOCH + 3  # the dispatch epoch goes back to 1 at call MAX_EPOCH + 1
+        calls, wrapped = 0, False
+        while calls < min_calls or not wrapped:
+            if calls >= 8 * MAX_EPOCH:
+                self.fail(f"the rings did not wrap: cursors {_sdma_cursors(pool)}, ring {pool.ring_bytes}")
+            x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+            topk_idx = torch.topk(torch.rand((num_tokens, num_experts), device="cuda"), num_topk, dim=-1)[1]
+            topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
+            outputs = []
+            for buffer in (tdm, sdma):
+                layout = buffer.get_dispatch_layout(topk_idx, num_experts)
+                num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank, _ = layout
+                recv_x, _, recv_topk_weights, _, handle, _ = buffer.dispatch(
+                    x,
+                    num_tokens_per_rank=num_tokens_per_rank,
+                    is_token_in_rank=is_token_in_rank,
+                    num_tokens_per_expert=num_tokens_per_expert,
+                    topk_idx=topk_idx,
+                    topk_weights=topk_weights,
+                )
+                combined_x, combined_topk_weights, _ = buffer.combine(
+                    recv_x, handle, topk_weights=recv_topk_weights
+                )
+                outputs.append((recv_x, recv_topk_weights, combined_x, combined_topk_weights))
+            names = ("recv_x", "recv_topk_weights", "combined_x", "combined_topk_weights")
+            for name, a, b in zip(names, *outputs):
+                self.assertTrue(torch.equal(a, b), f"call {calls}: SDMA {name} differs from TDM")
+            calls += 1
+            if calls >= min_calls:
+                # the calls are collective: every rank stops after the same one
+                wrapped = torch.tensor(int(min(_sdma_cursors(pool)) > pool.ring_bytes), device="cuda")
+                dist.all_reduce(wrapped, op=dist.ReduceOp.MIN)
+                wrapped = bool(wrapped.item())
+        for buffer in (tdm, sdma):
+            buffer.destroy()
+
+    @skip_if_lt_x_gpu(2)
+    def test_v2_sdma_needs_v2(self):
+        """``v2_sdma`` on a buffer that does not run v2 raises instead of being ignored."""
+        buffer = self._init_process(None)
+        with self.assertRaisesRegex(ValueError, "v2_sdma takes the intranode backend 'v2'"):
+            pt.deep_ep.Buffer(
+                dist.group.WORLD, int(1e9), intranode_backend="v1", v2_sdma=pt.deep_ep.V2SdmaConfig()
+            )
+        self._check_round_trip(buffer)
+        dist.barrier()
 
     @skip_if_lt_x_gpu(2)
     def test_default_backend(self):

@@ -15,14 +15,18 @@ wait is checked against the loads the kernel issues:
   ``vmcnt(18)`` + ``s_barrier`` after all of the phase's 18 loads and the ``vmcnt(8)`` + ``s_barrier`` that leaves
   the phase's youngest 8 loads (the B g2s, one buffer resource) in flight, no ``vmcnt(0)`` inside the loop, and one
   ``vmcnt(0)`` + ``s_barrier`` at the loop exit. With the flag off every phase barrier is the full drain.
-* ``test_grouped_kernels_keep_the_full_drain`` (compile only): the grouped kernels share the K loop but not the
+* ``test_grouped_kernels_keep_the_full_vm_drain`` (compile only): the grouped kernels share the K loop but not the
   deferred drain, which only the dense GEMM's call asks for (``defer_b_drain``): with the flag on, the built ISA of
-  the grouped NT and variable-K wgrad kernels is identical to the flag-off build, so they keep the full drain.
-* ``test_dense_glu_kernels_keep_the_full_drain`` (compile only): the same for the dense fused GLU / dGLU kernels of
-  ``mlp_fp4``, which are built by the same builder and also leave ``defer_b_drain`` off.
+  the grouped NT and variable-K wgrad kernels is identical to the flag-off build, so they keep the full ``vmcnt``
+  drain.
+* ``test_dense_glu_kernels_keep_the_full_vm_drain`` (compile only): the same for the dense fused GLU / dGLU kernels
+  of ``mlp_fp4``, which are built by the same builder and also leave ``defer_b_drain`` off.
 * ``test_deferred_drain_bitwise`` (gfx950): the deferred drain's output equals the full drain's bit for bit, and
   both are repeatable. The two builds run in different processes, since the flag is read when the kernel is built and
   neither the launch cache nor FlyDSL's disk cache keys on it.
+
+The two ``..._full_vm_drain`` tests pin the vector-memory side of the phase barrier only. Its ``lgkmcnt`` side, the
+LDS reads, is pinned in ``test_gemm_mxfp4_flydsl_lds_order.py``.
 """
 
 import os
@@ -57,8 +61,8 @@ _BUILD = textwrap.dedent(
     M, N, K = map(int, sys.argv[2:5])
     gm, gn, xcd = G._mxfp4_nt_config(M, N, K)
     launch = G._compile_mxfp4_fused(
-        K, gm, xcd, gn, 10, 9, prepacked=True, n_tail=N % 256, mn=G._mxfp4_mn_specialise(M, N, 256, 256),
-        block_n=256, block_m=256,
+        K, gm, xcd, gn, 10, G._MXFP4_DENSE_ELGK, prepacked=True, n_tail=N % 256,
+        mn=G._mxfp4_mn_specialise(M, N, 256, 256), block_n=256, block_m=256,
     )
     i8 = lambda *s: torch.zeros(*s, dtype=torch.int8)
     flyc.compile(
@@ -217,8 +221,11 @@ def test_full_drain_isa(tmp_path, shape):
 
 
 @pytest.mark.parametrize("kernel", ["nt", "wgrad"])
-def test_grouped_kernels_keep_the_full_drain(tmp_path, kernel):
-    """The grouped kernels share the dense K loop, but only the dense GEMM's call defers the B drain."""
+def test_grouped_kernels_keep_the_full_vm_drain(tmp_path, kernel):
+    """The grouped kernels share the dense K loop, but only the dense GEMM's call defers the B drain.
+
+    The vm drain only: the built ISA is compared as a whole, so this says nothing about the LDS reads' ``lgkmcnt``
+    (``test_gemm_mxfp4_flydsl_lds_order.py``)."""
     on = _isa(tmp_path / "on", True, (), _BUILD_GROUPED, (kernel,))
     off = _isa(tmp_path / "off", False, (), _BUILD_GROUPED, (kernel,))
     assert on == off, "the flag changed a grouped kernel"
@@ -262,8 +269,8 @@ _BUILD_GLU = textwrap.dedent(
 
 
 @pytest.mark.parametrize("kernel", ["glu", "dglu"])
-def test_dense_glu_kernels_keep_the_full_drain(tmp_path, kernel):
-    """The dense GLU / dGLU kernels of ``mlp_fp4`` come from the dense builder; they keep the full drain."""
+def test_dense_glu_kernels_keep_the_full_vm_drain(tmp_path, kernel):
+    """The dense GLU / dGLU kernels of ``mlp_fp4`` come from the dense builder; they keep the full vm drain."""
     on = _isa(tmp_path / "on", True, (), _BUILD_GLU, (kernel,), all_modules=True)
     off = _isa(tmp_path / "off", False, (), _BUILD_GLU, (kernel,), all_modules=True)
     assert on == off, "the flag changed a dense GLU kernel"

@@ -10,6 +10,40 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 ### New features
 
+- ZeroEP with DeepEP-style buffers: one staging pool per process and expert-parallel group
+  (`ZeroEPPool`), shared by every MoE layer, instead of worst-case receive regions per layer; the wait
+  copies the rows into a tensor of exactly the rows received, and the staging buffer is free again
+  after it. At T8192, H7168, EP4 the communication buffers are 4.4 GiB in total however many layers
+  (8.0 GiB more per layer before), and any number of dispatches may be in flight (pipeline
+  micro-batches). An overflowed dispatch is dropped on every rank and found by
+  `zero_ep_overflow_check()`; `zero_ep_grow_capacity()` grows the pools. ZeroEP also runs on MI355X
+  (gfx950), and its SDMA queue / packet / sync code is in `csrc/kernels/zero/common`. Breaking:
+  `ZeroEPDispatcher` is removed (`zero_ep_dispatch` / `zero_ep_combine` take a `ZeroEPPool`), and
+  `ZeroEPTokenDispatcher` takes `capacity_factor` (default 1.5) with `overflow_check_interval` 0 by
+  default. See [Zero](./docs/features/zero.md#zeroep).
+- Zero collectives on gfx1250: `zero_all_gather`, `zero_reduce_scatter`, `zero_all_reduce` and
+  `zero_all_to_all` (even splits) in `primus_turbo.pytorch.ops`, whose data only the SDMA copy engines
+  move, so a collective overlapped with a GEMM leaves it the CUs: next to a bf16 GEMM, an all-reduce of
+  256 MiB slows it by 7% instead of 37% with RCCL, an all-gather of 64 MiB by 10% instead of 21%. An
+  `out` from `zero_symmetric_empty` takes the one-hop path (the peers' engines write straight into it);
+  the reduce runs in fp32 on CUs and is bitwise reproducible; the calls can be captured into a CUDA
+  graph. Their workspace and SDMA pusher (`primus_turbo.pytorch.kernels.zero`) also build on gfx950.
+  See [Zero](./docs/features/zero.md#zero-collectives).
+- Zero GEMM: `zero_gemm` (bf16 `a @ b.T`) in `primus_turbo.pytorch.ops`, on the HipKittens CDNA5
+  GEMM tile on gfx1250 (CDNA4 on gfx950), 1.25x hipBLASLt (geomean) on the GEMMs of tensor-parallel
+  AG / RS layers on MI455X, up to 2.8 PFLOPS; the tile the Zero collective GEMMs build on. On gfx950
+  also `zero_gemm_wgrad`, the weight gradient split over K and summed in a fixed order (bitwise
+  reproducible). `3rdparty/hipkittens` moves to aa66af16 (`udna1` renamed `cdna5`; the gfx950
+  HipKittens attention kernels build unchanged). See [Zero](./docs/features/zero.md#zero-gemm).
+- Zero collective GEMMs: `zero_ag_gemm`, `zero_gemm_rs`, `zero_a2a_gemm`, `zero_gemm_a2a` and the
+  `zero_ag_gemm_group` / `zero_gemm_rs_group` variants in `primus_turbo.pytorch.ops` run a collective
+  and its GEMM as one op: the copies on the SDMA engines, posted by the GPU, the GEMM on the Zero GEMM
+  tile, the two meeting through flags and counters per row chunk. On 4x MI455X against RCCL then
+  hipBLASLt: AG+GEMM 1.37x, GEMM+RS 1.33x, A2A+GEMM 1.68x, GEMM+A2A 1.79x (geomean over tensor-parallel
+  and Ulysses layers). On gfx950 the RS, A2A and RS-group ops also run the layer's weight gradient
+  inside the op (`wgrad=`). The gfx1250 FlyDSL backend of the same ops and the host-issued SDMA
+  AG / RS GEMMs are in `primus_turbo.flydsl.fused_collective_gemm.gfx1250`. See
+  [Zero](./docs/features/zero.md#zero-collective-gemms).
 - `primus_turbo.capabilities`: `has(feature, arch)` and `features(arch)` tell a caller outside
   Primus-Turbo which architecture-specific features this installation has, without importing torch
   when `arch` is given; also `python -m primus_turbo.capabilities`. The answers come from the
@@ -31,6 +65,12 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 ### Performance
 
+- ZeroEP on MI455X: a dispatch's wait no longer syncs the stream to size its output (the dispatch
+  kernel writes the rows a rank receives to host memory once it has every rank's counts), and up to
+  2048 tokens per rank the wait copies a rank's rows to itself in the wait kernel, beside the
+  copy-out of the rows that have landed. Dispatch followed by the expert grouped GEMM is 1.4% faster
+  (geomean over 1024-8192 tokens under uniform, skewed-router and hot-expert routing, 4x MI455X,
+  EP4), the pipelined dispatch alone about 20% at 1024 / 2048 tokens; the same outputs and memory.
 - MXFP8 GEMM on MI455X: the A operand is read in 16x16 blocks, like B. On the Muse Spark shapes the
   24 dense linears take 10.6% less time and the routed experts' forward / dgrad / wgrad 7.7% less
   under uniform and 10.3% less under skewed routing, with bitwise the same results
@@ -74,6 +114,21 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   rows in some runs ([#793](https://github.com/AMD-AGI/Primus-Turbo/pull/793)).
 - BF16 MegaMoE on MI455X: the activation kernels address the rows of a pool past 4 GiB, where
   they read and wrote the wrong rows with no error ([#793](https://github.com/AMD-AGI/Primus-Turbo/pull/793)).
+- Grouped GEMM, PyTorch hipBLASLt backend (BF16 / FP16 and tensorwise FP8): an empty group (an
+  expert with no tokens) no longer shifts the weights of the groups after it. The forward and the
+  input gradient of every later group used the previous group's weights; the weight gradient and
+  the JAX hipBLASLt backend were not affected.
+- FlyDSL 0.5 launches through cached `flyc.compile` objects (`launch_cache.run_autotuned` / `run_jit`): the
+  QKV RoPE forward and backward, the pooled SwiGLU, the BF16 MegaMoE dispatch GEMM, dispatch prologue and
+  combine, and the MXFP8 MegaMoE colwise quant / requant, SwiGLU backward and gate reduce. FlyDSL 0.5 traces a
+  `@flyc.jit` launcher on every direct call (an autotuner's call included): on MI355X the RoPE took 9 / 18 ms
+  of host time per forward / backward call, which made the MLPerf Llama 2 70B LoRA and Llama 3.1 8B recipes
+  1.6-3.4x slower to train, and a BF16 / MXFP8 MegaMoE step (8 ranks, 4096 tokens) took 5.6 s / 250 ms of
+  host time; now 9.8 / 9.3 ms. Outputs are bitwise unchanged ([#847](https://github.com/AMD-AGI/Primus-Turbo/pull/847)).
+- BF16 MegaMoE on MI355X: with FlyDSL 0.5 the first call no longer fails with "'fly.inttoptr' op result #0
+  type from a different MLIRContext than this operation": the dispatch GEMM builds its row-index pointer type
+  in the trace's MLIR context, since its kernel builder is cached across traces and FlyDSL 0.5 traces every
+  launch and every tuning config in a fresh context ([#847](https://github.com/AMD-AGI/Primus-Turbo/pull/847)).
 
 ### Compatibility
 

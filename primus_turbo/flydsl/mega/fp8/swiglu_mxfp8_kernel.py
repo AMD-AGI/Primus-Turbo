@@ -59,6 +59,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.rocdl import cvt_pk_bf8_f32, cvt_pk_fp8_f32
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_jit
 from primus_turbo.flydsl.mega.fp8.gemm_helper import make_row_band_resource, run_compiled
 from primus_turbo.flydsl.mega.fp8.quant import (
     MXFP8_BLOCK,
@@ -79,7 +80,6 @@ from primus_turbo.flydsl.utils.glu_activation import (
     activation_constexpr,
     clamp_only,
 )
-from primus_turbo.flydsl.utils.launch_cache import run_launcher
 from primus_turbo.flydsl.utils.prims import ceildiv
 
 _POOL_BLOCK_M = 256
@@ -849,7 +849,7 @@ def swiglu_bwd_rowcol_dual_quant_mxfp8_flydsl(
     g_part = torch.zeros((n_part, P), dtype=torch.float32, device=l1.device)
     grad_gate = torch.empty((P,), dtype=torch.float32, device=l1.device)
 
-    run_launcher(
+    run_jit(
         launch,
         l1,
         dact,
@@ -873,7 +873,7 @@ def swiglu_bwd_rowcol_dual_quant_mxfp8_flydsl(
         stream=fx.Stream(None),  # default stream, unchanged
     )
     # default stream, unchanged
-    run_launcher(
+    run_jit(
         _compile_gate_partial_reduce(n_part), grad_gate, g_part, P, ceildiv(P, 256), stream=fx.Stream(None)
     )
     return q_row, a_sp, q_col, s_col, grad_gate, act_w

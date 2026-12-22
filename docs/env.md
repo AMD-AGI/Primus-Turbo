@@ -24,7 +24,7 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_GEMM_BACKEND` | `str \| None` | unset | GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL,FP8:AITER", with "other:&lt;backend&gt;" for the rest. Any slot also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT". Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no code-level setting (`GlobalBackendManager.set_gemm_backend`); the five backend variables and PRIMUS_TURBO_AUTO_TUNE are read again after `GlobalBackendManager.reset()`. |
+| `PRIMUS_TURBO_GEMM_BACKEND` | `str \| None` | unset | GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL_HYBRID,FP8:AITER", with "other:&lt;backend&gt;" for the rest. Any slot also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT". A single backend (no precision) and "other:&lt;backend&gt;" apply to every precision they cover, MXFP6 (FP6) included: PRIMUS_TURBO_GEMM_BACKEND=hipblaslt or "...,other:hipblaslt" pins MXFP6 to a backend its dispatchers do not register, so every MXFP6 GEMM then raises; name the precisions you pin ("FP8:hipblaslt,FP6:FLYDSL") or leave FP6 unset. Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no code-level setting (`GlobalBackendManager.set_gemm_backend`); the five backend variables and PRIMUS_TURBO_AUTO_TUNE are read again after `GlobalBackendManager.reset()`. |
 | `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` | `str \| None` | unset | Grouped GEMM backend. Same format as PRIMUS_TURBO_GEMM_BACKEND. |
 | `PRIMUS_TURBO_ATTN_BACKEND` | `str \| None` | unset | Flash-attention backend (dense and varlen share it). Same per-precision format as PRIMUS_TURBO_GEMM_BACKEND. Unset auto-selects: FLYDSL when eligible, else the op's fallback. GLUON is explicit, never auto-selected, and its backward covers head dims 128 and 192/128 only (other inputs that need gradients are refused before launch); it is dense-only, so selecting it makes varlen dispatch fail before launch. Flash and sparse attention keep separate keys because their backend sets differ (only flash has AITER, only sparse has TRITON). |
 | `PRIMUS_TURBO_SPARSE_ATTN_BACKEND` | `str \| None` | unset | Sparse-attention (DeepSeek-V4 sparse-MLA) backend, e.g. FLYDSL, TRITON, or "autotune". |
@@ -36,7 +36,7 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_AUTO_TUNE` | `bool` | `False` | "1" turns auto-tuning across registered kernel backends on for every op, and the FlyDSL kernel-level tuners with it. An explicit per-op backend still wins over it, and so does `GlobalBackendManager.set_auto_tune`. Read at the first dispatch or FlyDSL launch. |
+| `PRIMUS_TURBO_AUTO_TUNE` | `bool` | `False` | "1" turns auto-tuning across registered kernel backends on for every op, and the FlyDSL kernel-level tuners with it. An explicit per-op backend still wins over it, and so does `GlobalBackendManager.set_auto_tune`. Read at the first dispatch or FlyDSL launch. The MXFP6 GEMM's opt-in FLYDSL_HYBRID backend is not tuned by this switch alone: name it for FP6 (a pin, `Float6QuantConfig.default_backend`, or "fp6:autotune"). |
 
 ### Fused collective GEMMs
 
@@ -57,6 +57,7 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 |---|---|---|---|
 | `PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32` | `bool` | `True` | Whether the attention V3 (CK) backward accumulates with FP32 atomics. Only "0" disables it; unset, "1" and any other value keep it on. Read at the first forward that does not pass `is_v3_atomic_fp32` explicitly. |
 | `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT` | `bool` | `False` | "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite `out` with beta=0 instead of accumulating into it, when the caller allows it and no CUDA graph is being captured. The dense MXFP6 wgrad (`gemm_fp6` with a fused `main_grad`) follows the same switch for a bf16 `main_grad`. |
+| `PRIMUS_TURBO_ATTN_BWD_IMPL` | `str` | `stock` | Implementation behind primus_turbo.flydsl.attention.flash_attn_bwd: "stock" (unset or empty; the FLUX fork when FLUX_ATTN_FLYDSL=1) or "mlperf", the fork carrying the MLPerf Llama2-70B LoRA backward (bf16, D 128, dense causal SBHD, a16 dQ); other shapes still run the stock module. Read once, at import of that module; another value, or "mlperf" together with FLUX_ATTN_FLYDSL=1, raises ValueError. |
 
 ### Expert parallel
 
@@ -88,6 +89,11 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 | `PRIMUS_FLYDSL_ZERO_PAD` | `bool` | `True` | Whether the FlyDSL grouped GEMM zeroes output rows past sum(group_lens) when the caller does not say. Only "0" turns it off. |
 | `PRIMUS_FLYDSL_ALLOW_NOZERO` | `bool` | `False` | "1" honours zero_pad=False in grouped_gemm_flydsl (valid only when sum(group_lens) == M); otherwise the output is always zero-padded. |
 | `PRIMUS_FLYDSL_WG_MAX_G` | `int` | `64` | Largest group count the FlyDSL variable-K (wgrad) kernel is used for. It ranks groups with one 64-lane wave, so 64 is the correct value; larger values are for sensitivity tests only. Read once, at import of grouped_gemm_flydsl. |
+| `PRIMUS_FLYDSL_ATTN_ITEMS` | `bool` | `True` | JAX FlyDSL varlen attention backward: run the fused dK/dV body over a device-built list of live (segment, kv tile, q split) items ("1", default) or over the dense per-slot grid ("0"). |
+| `PRIMUS_FLYDSL_ATTN_FWD_ITEMS` | `bool` | `True` | The same for the forward: one CTA per live (head group, q block, segment) job ("1") or the dense grid. |
+| `PRIMUS_FLYDSL_ATTN_WSQ_BUDGET_GB` | `float` | `16.0` | JAX FlyDSL varlen attention backward: budget (GB) of the dQ split-K partial workspace; past it the band axis is walked in groups (flash_attn_bwd._band_span_for; the PyTorch path uses 16). |
+| `PRIMUS_FLYDSL_ATTN_DQ_F32` | `bool` | `False` | JAX FlyDSL varlen attention backward: keep the per-kv-band dQ split-K partials in fp32 ("1") instead of bf16 ("0", default), so dQ is rounded once instead of once per band. Twice the partial traffic: about 1.5x the backward time for ~10 % lower dQ error, so off by default. |
+| `PRIMUS_FLYDSL_ATTN_DKV_F32` | `bool` | `True` | JAX FlyDSL varlen attention backward: keep the per-q-split dK/dV slots in fp32 ("1") instead of bf16 ("0"), so dK/dV are rounded once after the slot sum (twice the slot bytes). |
 | `PRIMUS_FLYDSL_NN`<br>`PRIMUS_FLYDSL_NT`<br>`PRIMUS_FLYDSL_WG` | `str` | `` | FlyDSL grouped GEMM tile overrides for the forward (NN), input-gradient (NT) and weight-gradient (WG) kernels, e.g. "BM=128,GROUP_M=2"; they apply to every shape. |
 | `PRIMUS_FP8_BWD` | `str` | `all` | Backward of the FlyDSL FP8 grouped GEMM: "all" (FP8 dA and dW, the default), "dgrad" (FP8 dA, bf16 dW) or "bf16" (bf16 for both). Read once, at import of grouped_gemm_flydsl_fp8. |
 | `PRIMUS_FP8_ROW_QUANT` | `bool` | `True` | Per-tensor FP8 quantization of the activation (forward) and output gradient (backward) of the FlyDSL FP8 grouped GEMM with the HIP kernel that reads only the rows below sum(group_lens), not the masked XLA reduction + convert over the whole buffer. Only "0" turns it off (bit-identical either way). Read once, at import of grouped_gemm_flydsl_fp8. |
@@ -101,6 +107,17 @@ These getters mirror the C++ parsing so Python can report the effective value; C
 | `PRIMUS_TURBO_DEEPEP_CPU_TIMEOUT` | `int` | `300` | DeepEP host-side timeout in seconds (deep_ep/configs.h). Unset, empty or a non-integer reads as 300. |
 | `PRIMUS_TURBO_DEEPEP_DISABLE_CHEAP_FENCE` | `bool` | `False` | A non-zero integer makes the intranode dispatch/combine channels publish their tails with a full system-scope release/acquire instead of the cheap per-warp fence (gfx1250 always does). C++ caches it separately in the dispatch and combine launchers, each at its first call. |
 | `PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD` | `str` | `off` | The guards of DeepEP V2 (MI455X) for TDM operations lost while KFD evicts a queue. "off" (default): neither guard; "redo": move a row again when one pass takes more than 0.5 ms; "all": also compare 32 words of every TDM load with its source and reload stale data. |
+
+The gfx1250 SDMA queue registry of Zero (csrc/kernels/zero/common/sdma/registry.cuh), which reads these once per process and GPU, at the first Zero queue of the GPU. A value that is not a non-negative integer is an error (ValueError here, a RuntimeError from C++).
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `PRIMUS_TURBO_ZERO_SDMA_LANES` | `str \| None` | unset | Lanes of the registry, "name:queues,...": ZeroEP leases its queues on "ep", the collectives on "collective" if those exist, else on "main". Posts on one lane run in post order across streams (every rank must post in the same order), and one launch's queues fit its lane. Unset: "main:&lt;PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES&gt;". |
+| `PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES` | `int` | `16` | The lanes' queues together at most, at most 16 (a 17th active queue of a process waits up to ~2.57 ms for an engine slot). |
+| `PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE` | `int` | `4` | Queues leased on one SDMA engine at most, at most 6 (what KFD gives a process). |
+| `PRIMUS_TURBO_ZERO_SDMA_WATCHDOG` | `int` | `0` | Seconds: report on stderr every leased queue whose engine has not moved that long, with the packet it stopped at. 0 (unset): off. |
+| `PRIMUS_TURBO_ZERO_BANK_MB` | `int \| None` | unset | The Zero standalone collectives (primus_turbo.pytorch.ops.zero_collective): MiB of the bank one segment of a call may use. Unset: 1 GiB. |
+| `PRIMUS_TURBO_ZERO_SEQ_RESTART` | `int` | `0` | With CP join (GPU_STREAMOPS_CP_WAIT=1, gfx1250), the post number at which a collective poster's numbering starts again, read by each poster when it is created (for tests). 0 (unset): 2^30. |
 
 ODC (on-demand-comm) rocSHMEM GDA device-kernel knobs, consumed by csrc/kernels/odc_rocshmem/odc_rocshmem_gda.cu for the multi-node reduce-scatter / all-gather device kernels.
 

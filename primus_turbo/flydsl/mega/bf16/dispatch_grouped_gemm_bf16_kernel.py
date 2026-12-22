@@ -21,6 +21,7 @@ from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import arith, const_expr
 from flydsl.expr.typing import AddressSpace, PointerType
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_autotuned
 from primus_turbo.flydsl.mega.bf16.dispatch_prologue_kernel import (
     DispatchHandle,
     run_dispatch_prologue,
@@ -59,7 +60,7 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     make_value_attrs,
     xcd_remap_pid,
 )
-from primus_turbo.flydsl.utils.prims import _readfirstlane_i32, cast, ceildiv, ld
+from primus_turbo.flydsl.utils.prims import _readfirstlane_i32, cast, ceildiv, l2_invalidate, ld
 
 
 @ASTRewriter.transform
@@ -67,6 +68,13 @@ def _wait_for_expert(thread_index, dispatch_flag_base, flag_idx, dispatch_expect
     """Block until every sender has pushed the expert at ``flag_idx`` and, by push order, all lower ones."""
     if thread_index == fx.Int32(0):
         spin_until_flag_reaches(dispatch_flag_base, flag_idx, dispatch_expected, "sys", rank, "dispatch")
+        # ACQUIRE for the peer-pushed pool rows. The gathered loads after the barrier carry no cache bits,
+        # so a line this CU cached before the push (an earlier read of the reused buffer, or the variable-K
+        # tile's look-ahead into the next expert's rows) would be served stale. `buffer_inv sc1` drops it;
+        # the CU's vector L1 and the XCD's L2 are shared by the workgroup, so one lane covers every wave,
+        # as in the mxfp8 dispatch GEMM role.
+        l2_invalidate()
+        fx.rocdl.s_waitcnt(fx.Int32(0))
     fx.gpu.barrier()
 
 
@@ -311,8 +319,8 @@ def _make_kernel(
                 B_tile = make_bf16_fp16_tile_tensor(w_base, b_off, K * out_features)
                 C_tile = make_bf16_fp16_tile_tensor(out_base, c_off, 0x40000000)
                 row_idx_byte_offset = cast(block_m, fx.T.i64) * fx.Int64(BLOCK_M * 4)
-                # built per trace: this builder is lru-cached across traces, and an MLIR type
-                # belongs to the context that created it
+                # Built here, in the trace's MLIR context: _make_kernel is cached across traces, and FlyDSL 0.5
+                # traces every launch (and every tuning config) in a fresh context.
                 row_idx_ptr_ty = PointerType.get(
                     elem_ty=fx.T.i32, address_space=AddressSpace.Global, alignment=4
                 )
@@ -537,7 +545,8 @@ def dispatch_grouped_gemm_bf16_flydsl_kernel(
         G, trans_c = 0, False  # nt/nn grid uses worst_case_tiles; C never transposed
 
     # epoch tensors are bumped by _make_epoch_bump inside _compiled; just pass them through
-    _compiled_dispatch_grouped_gemm(
+    run_autotuned(
+        _compiled_dispatch_grouped_gemm,
         x_i32,
         handle.expert_send_dst_rank,
         handle.expert_send_count,

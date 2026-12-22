@@ -14,13 +14,13 @@ import torch.distributed as dist
 import primus_turbo.common.envs as envs
 import primus_turbo.pytorch as turbo
 from primus_turbo.pytorch.core.backend import BackendType
-from primus_turbo.pytorch.deep_ep import Config
+from primus_turbo.pytorch.deep_ep import Config, V2SdmaConfig
 from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
     clear_backend_instances,
     set_buffer_global_config,
 )
 from primus_turbo.pytorch.ops.moe.zero_ep_dispatch import (
-    ZeroEPDispatcher,
+    ZeroEPPool,
     zero_ep_combine_final,
     zero_ep_combine_post,
     zero_ep_dispatch_post,
@@ -133,6 +133,9 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         deepep_use_comm_stream: when False, pin EP kernels to the current stream.
         deepep_num_worst_tokens: ``> 0`` enables worst-case allocation mode.
         deepep_use_cuda_num_tokens_per_expert: keep ``tokens_per_expert`` on device.
+        deepep_v2_sdma: DeepEP ``v2`` peer copies on the SDMA engines (gfx1250,
+            experimental); ``None`` (default) keeps them on the CUs. See
+            ``set_buffer_global_config``.
         permute_backend: ``moe_permute`` / ``moe_unpermute`` backend. TURBO (default) is the
             faster scatter / gather; it skips tokens past the routed count, which is safe
             here because DeepEP receives only routed tokens (worst-case padding rows trail).
@@ -160,6 +163,7 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         deepep_num_worst_tokens: int = 0,
         deepep_use_cuda_num_tokens_per_expert: Optional[bool] = False,
         deepep_autotune_config: Optional[Config] = None,
+        deepep_v2_sdma: Optional[V2SdmaConfig] = None,
         permute_backend: BackendType = BackendType.TURBO,
     ):
         super().__init__(num_experts, router_topk, ep_group, tp_group, tp_ep_group)
@@ -208,6 +212,7 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         set_buffer_global_config(
             num_use_cu=deepep_num_use_cu,
             autotune_config=deepep_autotune_config,
+            v2_sdma=deepep_v2_sdma,
         )
 
     def _pre_dispatch(self, hidden_states, probs, routing_map=None, token_indices=None):
@@ -404,23 +409,30 @@ class DeepEPTokenDispatcher(TokenDispatcher):
 
 
 class ZeroEPTokenDispatcher(TokenDispatcher):
-    """Dispatch tokens to experts over the SDMA copy engines (gfx1250; autograd combines gradients
+    """Dispatch tokens to experts over the SDMA copy engines (gfx1250, gfx950; autograd combines gradients
     on backward). See ``primus_turbo.pytorch.ops.moe.zero_ep_dispatch``.
 
     The received rows are already expert-contiguous, so there is no permute: the dispatched input
-    is the receive region itself, [recv_rows, hidden] with rows past ``sum(tokens_per_expert)``
-    stale; ``tokens_per_expert`` (int64) stays on the device and ``permuted_probs`` is fp32
-    [recv_rows]. The experts must apply the probs and leave the trailing rows alone (as with
-    DeepEP's worst-case token counts). Expert-parallel only (no TP), bf16, and one dispatch in flight
-    per instance: its backward runs before the next forward (no pipeline schedule with several
-    micro-batches in flight).
+    is [sum(tokens_per_expert), hidden], copied out of a staging buffer of the group's shared
+    ``ZeroEPPool`` (sized from a row count the dispatch kernel writes to host memory, no stream
+    sync); ``tokens_per_expert`` (int64) stays on the device and ``permuted_probs`` is fp32
+    [sum(tokens_per_expert)]. The experts must apply the probs. Expert-parallel only (no TP) and
+    bf16. Every instance with the same shape on the group shares one pool, and any number of
+    dispatches may be in flight (layers, pipeline micro-batches); each holds a small routing buffer
+    until its backward.
 
     Args:
         hidden_size: row width of the dispatched tokens.
         max_tokens: most tokens of one dispatch on any rank.
-        num_queues: SDMA queues (shared by every instance in the process).
-        recv_rows: rows of a receive region; None: the worst case. An overflow raises at the next
-            check (every ``overflow_check_interval`` dispatches, one host sync each).
+        num_queues: SDMA queues (shared by every instance in the process): gfx1250 per rank
+            (default 16), gfx950 per peer link (default 1); see ``ZeroEPPool``.
+        recv_rows: rows of a staging buffer, overriding capacity_factor.
+        overflow_check_interval: 0 (default): a dispatch that does not fit delivers nothing on every
+            rank, and the training loop finds it with ``zero_ep_overflow_check`` (skip the step,
+            ``zero_ep_grow_capacity``). n > 0: also raise at every n-th dispatch if one overflowed
+            (one host sync each).
+        capacity_factor: rows of a staging buffer, as a multiple of the mean rows per rank
+            (max_tokens * router_topk).
     """
 
     def __init__(
@@ -430,22 +442,24 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
         ep_group: dist.ProcessGroup,
         hidden_size: int,
         max_tokens: int,
-        num_queues: int = 16,
+        num_queues: Optional[int] = None,
         recv_rows: Optional[int] = None,
-        overflow_check_interval: int = 64,
+        overflow_check_interval: int = 0,
+        capacity_factor: float = 1.5,
     ):
         super().__init__(num_experts, router_topk, ep_group, None, None)
         self.num_experts = num_experts
-        self.dispatcher = ZeroEPDispatcher(
+        self.pool = ZeroEPPool.get(
             ep_group,
             num_experts,
             router_topk,
             hidden_size,
             max_tokens,
-            num_queues=num_queues,
+            capacity_factor=capacity_factor,
             recv_rows=recv_rows,
-            combine=True,
+            num_queues=num_queues,
         )
+        self.dispatcher = self.pool
         self.overflow_check_interval = overflow_check_interval
         self._dispatches = 0
         self.handle = None
@@ -481,7 +495,7 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
         ``_exec_dispatch_wait`` (e.g. a shared expert, in forward and in backward) runs on the CUs
         while the tokens move; see ``zero_ep_dispatch_post``."""
         self.handle = zero_ep_dispatch_post(
-            self.dispatcher,
+            self.pool,
             hidden_states.contiguous(),
             self.token_indices,
             token_probs.float().contiguous(),
@@ -493,10 +507,10 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
         recv_x, permuted_probs, self.tokens_per_expert, _ = zero_ep_dispatch_wait(self.handle)
         self._dispatches += 1
         if self.overflow_check_interval and self._dispatches % self.overflow_check_interval == 0:
-            if self.dispatcher.overflowed():
+            if self.pool.overflowed():
                 raise RuntimeError(
-                    f"ZeroEP: a dispatch needed more than recv_rows={self.dispatcher.recv_rows} rows "
-                    "on some rank; raise recv_rows"
+                    f"ZeroEP: a dispatch needed more than capacity={self.pool.capacity} rows on some "
+                    "rank; raise capacity_factor or recv_rows"
                 )
         return recv_x, permuted_probs
 

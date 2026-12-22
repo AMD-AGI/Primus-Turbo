@@ -4,6 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import os
+
 import pytest
 import torch
 
@@ -13,6 +15,20 @@ from primus_turbo.pytorch.kernels.attention.attention_impl import (
     FlashAttnVarlenDispatcher,
     resolve_flash_attn_backend,
 )
+
+# The checkout these tests belong to.
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def child_process_env(env=None):
+    """``env`` (default ``os.environ``) for a test's child Python process, with the checkout first on
+    ``PYTHONPATH`` and the existing entries after it: the children run the checkout's ``primus_turbo``
+    and ``tests``, the code the tests belong to, as the test process does (``tests/conftest.py``
+    checks that it does and that the checkout is built)."""
+    env = dict(os.environ if env is None else env)
+    paths = [_REPO_ROOT, *(env.get("PYTHONPATH") or "").split(os.pathsep)]
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(p for p in paths if p))
+    return env
 
 
 def is_ROCM():
