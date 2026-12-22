@@ -35,6 +35,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from primus_turbo.flydsl.flex_attention.common import LOG2E, AttentionMask, BlockInfo, SeqlenInfo
 from primus_turbo.flydsl.flex_attention.torch_utils import broadcast_heads, subtile_factors
+from primus_turbo.flydsl.utils.launch_cache import run_launcher_cached
 
 MFMA_M = 32
 K_STEP = 8
@@ -281,6 +282,7 @@ class FlashAttentionBackward:
             raise ValueError(f"dkdv_tile_m must be a multiple of {MFMA_M} and at most {self.num_threads}")
         self.dq_launcher = self._build_dq()
         self._dkdv_launchers = {}
+        self._compiled = {}
 
     def _dkdv_launcher(self, split):
         if split not in self._dkdv_launchers:
@@ -1006,7 +1008,9 @@ class FlashAttentionBackward:
             if score_grad.dtype != torch.float32 or not score_grad.is_contiguous():
                 raise ValueError("score_grad must be a contiguous fp32 tensor")
             sg_flat, sg_pad = score_grad.view(-1), score_grad.numel()
-        self.dq_launcher(
+        run_launcher_cached(
+            self._compiled,
+            self.dq_launcher,
             q,
             k,
             v,
@@ -1024,7 +1028,7 @@ class FlashAttentionBackward:
             batch,
             *scalars,
             sg_pad,
-            stream=stream,
+            stream,
         )
         num_n_blocks = max(-(-seqlen_k // self.dkdv_tile_n), 1)
         split = self._dkdv_split(
@@ -1037,7 +1041,9 @@ class FlashAttentionBackward:
             if self.varlen_k or self.has_seqused_k:  # rows past a sequence are never written
                 dk_out.zero_()
                 dv_out.zero_()
-        self._dkdv_launcher(split)(
+        run_launcher_cached(
+            self._compiled,
+            self._dkdv_launcher(split),
             q,
             k,
             v,
@@ -1054,7 +1060,7 @@ class FlashAttentionBackward:
             num_kv_heads * split,
             batch,
             *scalars,
-            stream=stream,
+            stream,
         )
         if split > 1:
             dk.copy_(dk_out.sum(0))

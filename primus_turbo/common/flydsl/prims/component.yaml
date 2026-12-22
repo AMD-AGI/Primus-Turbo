@@ -8,6 +8,6 @@ common_deps: [flydsl/buffer_ops]
 provenance:
   kind: migrated
   upstream: AMD-AGI/Primus-Turbo
-  revision: 87f8386f
+  revision: faf26172
   paths: [primus_turbo/flydsl/utils/prims.py]
   license: Apache-2.0
