@@ -246,7 +246,8 @@ def _vk_lens(G):
 @pytest.mark.parametrize(
     "G, N, kinds",
     [
-        (32, 2560, ((BF16, True), (BF16, False), (F32, True))),  # 2x2 clusters; fp32: not persistent
+        # 2x2 clusters; fp32: not persistent, and its plain store (the first write of a main_grad)
+        (32, 2560, ((BF16, True), (BF16, False), (F32, True), (F32, False))),
         (32, 2048, ((BF16, True), (BF16, False))),  # a narrow N into bf16: no cluster, 2 tiles per workgroup
         (40, 2560, ((BF16, True),)),  # more than 32 experts: offsets read per tile, not from a lane table
     ],

@@ -801,6 +801,8 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
     # operand dtype, a 16-bit one rounded once. Whole output tiles only
     # (``grouped_gemm_bf16_variable_k_accum_supported``); runs the plain epilogue, a 16-bit out also under
     # ``persist`` (with vk_ovl, vk_seam bits 1 to 3 and vk_stagger).
+    # 2 = the first write of a step into an fp32 ``out`` that nobody cleared: ``out[g] =`` the fp32 sums, the
+    # old ``out`` not read. Same tiles, k-loop and store as 1, so it leaves what 1 leaves in a zeroed ``out``.
     accumulate: int = 0,
     # How the old ``out`` reaches the accumulators: "tdm" through LDS (TDM loads and stores), "reg" straight
     # from global memory into registers, "auto" = "tdm" where the launcher's LDS staging of it fits.
@@ -843,8 +845,13 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         )
     accum = accum_c16 = 0
     if accumulate:
-        if accumulate != 1:
-            raise ValueError(f"accumulate must be 0 or 1, got {accumulate}")
+        if accumulate not in (1, 2):
+            raise ValueError(f"accumulate must be 0, 1 or 2, got {accumulate}")
+        if accumulate == 2 and (out is None or out.dtype != torch.float32):
+            raise ValueError(
+                f"accumulate=2 stores an fp32 out=, got {None if out is None else out.dtype}; the first write of "
+                f"an out of the operands' dtype is the plain overwrite"
+            )
         if out is None or out.dtype not in (torch.float32, a.dtype):
             raise ValueError(
                 f"accumulate adds into out=, an fp32 or {a.dtype} tensor (e.g. a weight's main_grad), "
@@ -876,7 +883,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
     elif out is not None and out.dtype != a.dtype:
         # The overwrite epilogue stores the operand dtype; anything else would be reinterpreted bits.
         raise ValueError(
-            f"out must have the operands' dtype {a.dtype} (got {out.dtype}); fp32 needs accumulate=1"
+            f"out must have the operands' dtype {a.dtype} (got {out.dtype}); fp32 needs accumulate=1 or 2"
         )
 
     # Nearest tuned tier for DeepSeek-V3 (config/knob selection only; the reduction length stays M_total).
@@ -957,7 +964,8 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
                 f"accum_impl='tdm' needs the {out.dtype} old C staged within one ring buffer, which the tile "
                 f"({tile_m}, {tile_n}, {tile_k}) does not give; use 'reg' or 'auto'"
             )
-        accum = _VK_ACCUM_IMPLS[accum_impl]
+        # + 4: the launcher's store without the old C.
+        accum = _VK_ACCUM_IMPLS[accum_impl] | (4 if accumulate == 2 else 0)
     if wave_grid == -1:
         wave_grid = _vk_wave_grid(m_warp, n_warp)
     if wave_grid not in (0, 1):

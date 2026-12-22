@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
+    PRIMUS_TURBO_WGRAD_ACCUM_MERGE: int = 0
     PRIMUS_TURBO_ATTN_BWD_IMPL: str = "stock"
     PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM: bool = False
     PRIMUS_TURBO_JAX_DEEPEP_MODE: str | None = None
@@ -300,9 +301,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite ``out`` with beta=0 instead of
     # accumulating into it, when the caller allows it and no CUDA graph is being captured. The
     # dense MXFP6 wgrad (``gemm_fp6`` with a fused ``main_grad``) follows the same switch for a
-    # bf16 ``main_grad``.
+    # bf16 ``main_grad``. Both replace ``out`` on every write: one write per optimizer step only.
+    # On gfx1250 three fused wgrads into an fp32 ``main_grad`` follow it too, for the first write of
+    # a step alone (``core.grad_ownership.first_write_due``), so several micro-batches per step
+    # still add up: the MXFP8 expert wgrad (``grouped_mlp_fp8``), the dense MXFP8 wgrad
+    # (``gemm_fp8``) and the BF16 ``grouped_gemm`` wgrad with its backend pinned
+    # (``PRIMUS_TURBO_GROUPED_GEMM_BACKEND``).
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
+    ),
+    # The most micro-batches whose fused expert wgrads run as one GEMM over all their rows, so
+    # that ``main_grad`` is read and written once for them instead of once per micro-batch (0 and
+    # 1: off). On gfx1250 the BF16 ``grouped_gemm`` follows it where it derives the group offsets
+    # itself (``group_offs=None``), and so does the fused MXFP8 ``grouped_mlp_fp8``. It needs a
+    # consumer that gives ``core.grad_ownership.begin_step`` the step's micro-batch count and calls
+    # ``flush_held`` before it reads a gradient buffer (Primus's gradient-buffer ownership patch);
+    # without one nothing is merged. Every micro-batch that is held keeps its wgrad operands alive
+    # until the merged GEMM, and an operand that arrives in the storage of one still held raises.
+    # A value that is not a non-negative integer raises ValueError.
+    "PRIMUS_TURBO_WGRAD_ACCUM_MERGE": env_non_negative_int(
+        "PRIMUS_TURBO_WGRAD_ACCUM_MERGE", 0, "expected a non-negative integer (micro-batches)"
     ),
     # Implementation behind primus_turbo.flydsl.attention.flash_attn_bwd: "stock" (unset or empty;
     # the FLUX fork when FLUX_ATTN_FLYDSL=1) or "mlperf", the fork carrying the MLPerf
