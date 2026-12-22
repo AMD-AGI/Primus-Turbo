@@ -65,6 +65,12 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 ### Performance
 
+- ZeroEP on MI455X: a dispatch's wait no longer syncs the stream to size its output (the dispatch
+  kernel writes the rows a rank receives to host memory once it has every rank's counts), and up to
+  2048 tokens per rank the wait copies a rank's rows to itself in the wait kernel, beside the
+  copy-out of the rows that have landed. Dispatch followed by the expert grouped GEMM is 1.4% faster
+  (geomean over 1024-8192 tokens under uniform, skewed-router and hot-expert routing, 4x MI455X,
+  EP4), the pipelined dispatch alone about 20% at 1024 / 2048 tokens; the same outputs and memory.
 - MXFP8 GEMM on MI455X: the A operand is read in 16x16 blocks, like B. On the Muse Spark shapes the
   24 dense linears take 10.6% less time and the routed experts' forward / dgrad / wgrad 7.7% less
   under uniform and 10.3% less under skewed routing, with bitwise the same results
