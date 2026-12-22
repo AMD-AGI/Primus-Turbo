@@ -88,10 +88,11 @@ def test_tiles_per_wg_cap(ncu_256):
     assert G._MXFP4_GEMM_TPW_DEFAULT == 1
 
 
-def test_launch_shape_is_part_of_the_launch_and_workspace_keys(monkeypatch):
+def test_launch_shape_is_part_of_the_launch_key_and_sizes_the_workspace(monkeypatch):
     # The fused launch cache keys on every `_compile_mxfp4_fused` option, the cap included.
     assert dict(G._MXFP4_FUSED_OPTS)["tpw_max"] == G._MXFP4_TPW_MAX
-    # The packed-scale workspace is sized by the tile, so the tile keys it.
+    # The packed-scale workspace is allocated per call (no module-level cache, which CUDA graph
+    # trees would keep alive outside the graph) and sized by the launch tile.
     made = []
 
     class _FakeTorch:
@@ -103,13 +104,12 @@ def test_launch_shape_is_part_of_the_launch_and_workspace_keys(monkeypatch):
             return object()
 
     monkeypatch.setattr(G, "torch", _FakeTorch)
-    monkeypatch.setattr(G, "_MXFP4_SCALE_WS", {})
+    assert not hasattr(G, "_MXFP4_SCALE_WS")
     G._get_mxfp4_scale_ws(8192, 3072, 12288, "cuda:0", 256, 256)
     G._get_mxfp4_scale_ws(8192, 3072, 12288, "cuda:0", 192, 256)
     G._get_mxfp4_scale_ws(8192, 3072, 12288, "cuda:0", 256, 256)
-    assert len(G._MXFP4_SCALE_WS) == 2
-    # [a_sp, b_sp] per miss: the narrow tile's B slab has more 256-dword regions (16 vs 12)
-    assert len(made) == 4 and made[3] > made[1]
+    # [a_sp, b_sp] per call: the narrow tile's B slab has more 256-dword regions (16 vs 12)
+    assert len(made) == 6 and made[3] > made[1] and made[4:] == made[:2]
 
 
 class _KeySeen(Exception):
@@ -134,7 +134,6 @@ def test_engine_key_carries_the_launch_shape(kw, ncu_256, monkeypatch):
             raise _KeySeen
 
     monkeypatch.setattr(G, "_GEMM_MXFP4", _Engine)
-    monkeypatch.setattr(G, "_MXFP4_SCALE_WS", {})
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: None)
     M, N, K = _NARROW_PICK
     a = torch.empty((M, K // 2), dtype=torch.uint8)
