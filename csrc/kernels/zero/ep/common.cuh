@@ -135,6 +135,7 @@ struct Args {
     uint32_t     *ctok;  // [NR]
     uint64_t     *ready;
     uint32_t     *rovf;
+    uint64_t     *rows_host; // host-coherent: epoch << 32 | rows the dispatch delivers to this rank
     // The staging buffer: its generation, its rows and its signals on every rank.
     uint64_t sgen;
     uint64_t stage_peer[kMaxRanks];

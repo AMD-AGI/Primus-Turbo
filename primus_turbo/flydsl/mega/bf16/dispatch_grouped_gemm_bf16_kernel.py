@@ -21,6 +21,7 @@ from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import arith, const_expr
 from flydsl.expr.typing import AddressSpace, PointerType
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_autotuned
 from primus_turbo.flydsl.mega.bf16.dispatch_prologue_kernel import (
     DispatchHandle,
     run_dispatch_prologue,
@@ -133,7 +134,6 @@ def _make_kernel(
         n_blocks = ceildiv(out_features, BLOCK_N)
         worst_case_tiles = num_max_pool_tokens // BLOCK_M
     num_pool_blocks = num_max_pool_tokens // BLOCK_M
-    row_idx_ptr_ty = PointerType.get(elem_ty=fx.T.i32, address_space=AddressSpace.Global, alignment=4)
 
     @flyc.kernel(name="dispatch_grouped_gemm_kernel", known_block_size=[_BLOCK_THREADS, 1, 1])
     def dispatch_grouped_gemm_kernel(
@@ -319,6 +319,11 @@ def _make_kernel(
                 B_tile = make_bf16_fp16_tile_tensor(w_base, b_off, K * out_features)
                 C_tile = make_bf16_fp16_tile_tensor(out_base, c_off, 0x40000000)
                 row_idx_byte_offset = cast(block_m, fx.T.i64) * fx.Int64(BLOCK_M * 4)
+                # Built here, in the trace's MLIR context: _make_kernel is cached across traces, and FlyDSL 0.5
+                # traces every launch (and every tuning config) in a fresh context.
+                row_idx_ptr_ty = PointerType.get(
+                    elem_ty=fx.T.i32, address_space=AddressSpace.Global, alignment=4
+                )
                 row_idx_ptr = fx.inttoptr(
                     row_idx_ptr_ty, _readfirstlane_i32(pool_row_to_recv_token_base + row_idx_byte_offset)
                 )
@@ -540,7 +545,8 @@ def dispatch_grouped_gemm_bf16_flydsl_kernel(
         G, trans_c = 0, False  # nt/nn grid uses worst_case_tiles; C never transposed
 
     # epoch tensors are bumped by _make_epoch_bump inside _compiled; just pass them through
-    _compiled_dispatch_grouped_gemm(
+    run_autotuned(
+        _compiled_dispatch_grouped_gemm,
         x_i32,
         handle.expert_send_dst_rank,
         handle.expert_send_count,

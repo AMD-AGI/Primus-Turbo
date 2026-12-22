@@ -52,12 +52,16 @@
 // buffer is marked overflowed (rovf), so its wait reports no rows, its combine sums nothing and
 // every output is zero.
 //
-// wait writes the caller's out ([rows][row], in the layout above): local_copy_kernel copies this
-// rank's rows to itself from x, and the blocks of wait_kernel after the first copy every row from
-// another rank, as it lands, from the staging buffer into all of the token's entries in out
-// (ep/<arch>/expand.cuh). wait spins until the staging buffer's word of every (source, queue)
-// holds sgen: one arrival per use, exact because generation sgen + 1 cannot post before every rank
-// released sgen. The staging buffer is released right after the wait.
+// Post's block 0 also stores e << 32 | the rows this rank receives (0 after an overflow) into the
+// routing buffer's word in host-coherent memory once it has the count matrix: the host sizes the
+// wait's out from it (received_rows) without syncing the stream.
+// wait writes the caller's out ([rows][row], in the layout above): the local copy (a kernel before
+// wait_kernel, or its last blocks: kFuseLocalCopyTokens) copies this rank's rows to itself from x,
+// and the expand blocks of wait_kernel (after the first) copy every row from another rank, as it
+// lands, from the staging buffer into all of the token's entries in out (ep/<arch>/expand.cuh).
+// wait spins until the staging buffer's word of every (source, queue) holds sgen: one arrival per
+// use, exact because generation sgen + 1 cannot post before every rank released sgen. The staging
+// buffer is released right after the wait.
 //
 // Route also stores (expert << 22 | position, prob) of every (token, k) in this rank's part of the
 // routing buffer's shared block (after the lists, so off the path to the first rows), the
@@ -103,6 +107,7 @@
 #include "kernels/zero/ep/wait.cuh"
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -113,10 +118,11 @@ public:
     // A routing buffer: its shared block on every rank, its local state, and (host side) the
     // generation and epoch of its latest dispatch.
     struct RoutingBuffer {
-        uint64_t ctrl[kMaxRanks] = {};
-        uint8_t *local           = nullptr;
-        uint64_t gen = 0, epoch = 0;
-        int      tokens = 0;
+        uint64_t  ctrl[kMaxRanks] = {};
+        uint8_t  *local           = nullptr;
+        uint64_t *rows            = nullptr; // host-coherent: epoch << 32 | rows received
+        uint64_t  gen = 0, epoch = 0;
+        int       tokens = 0;
     };
     // A staging buffer: its rows and signals on every rank, and its latest generation.
     struct StagingBuffer {
@@ -182,6 +188,8 @@ public:
         (void) hipFree(a.fdone);
         for (uint8_t *p : local_chunks)
             (void) hipFree(p);
+        for (uint64_t *p : rows_chunks)
+            (void) hipHostFree(p);
     }
 
     void add_routing(int count, const uint64_t *ctrl_ptrs) {
@@ -190,11 +198,17 @@ public:
         PRIMUS_TURBO_CHECK_HIP(hipMalloc(&local, (size_t) count * LL.bytes));
         PRIMUS_TURBO_CHECK_HIP(hipMemset(local, 0, (size_t) count * LL.bytes));
         local_chunks.push_back(local);
+        uint64_t *rows;
+        PRIMUS_TURBO_CHECK_HIP(hipHostMalloc((void **) &rows, (size_t) count * sizeof(uint64_t),
+                                             hipHostMallocCoherent));
+        std::memset(rows, 0, (size_t) count * sizeof(uint64_t));
+        rows_chunks.push_back(rows);
         for (int j = 0; j < count; j++) {
             RoutingBuffer r;
             for (int g = 0; g < cfg.num_ranks; g++)
                 r.ctrl[g] = ctrl_ptrs[g] + (uint64_t) j * L.bytes;
             r.local = local + (size_t) j * LL.bytes;
+            r.rows  = rows + j;
             routings.push_back(r);
         }
         PRIMUS_TURBO_CHECK_HIP(hipDeviceSynchronize());
@@ -238,12 +252,13 @@ public:
         x.rgen                  = r.gen;
         for (int g = 0; g < cfg.num_ranks; g++)
             x.ctrl_peer[g] = rs.ctrl[g];
-        x.idx   = (uint32_t *) (rs.local + LL.idx);
-        x.cbase = (uint32_t *) (rs.local + LL.cbase);
-        x.ccnt  = (uint32_t *) (rs.local + LL.ccnt);
-        x.ctok  = (uint32_t *) (rs.local + LL.ctok);
-        x.ready = (uint64_t *) (rs.local + LL.ready);
-        x.rovf  = (uint32_t *) (rs.local + LL.rovf);
+        x.idx       = (uint32_t *) (rs.local + LL.idx);
+        x.cbase     = (uint32_t *) (rs.local + LL.cbase);
+        x.ccnt      = (uint32_t *) (rs.local + LL.ccnt);
+        x.ctok      = (uint32_t *) (rs.local + LL.ctok);
+        x.ready     = (uint64_t *) (rs.local + LL.ready);
+        x.rovf      = (uint32_t *) (rs.local + LL.rovf);
+        x.rows_host = rs.rows;
         if (p.index >= 0) {
             const StagingBuffer &ps = staging(p);
             x.sgen                  = p.gen;
@@ -264,15 +279,15 @@ public:
     std::vector<RoutingBuffer>                     routings;
     std::vector<StagingBuffer>                     stagings;
     std::vector<uint8_t *>                         local_chunks;
+    std::vector<uint64_t *>                        rows_chunks;
 };
 
 namespace {
 
-void launch_local_copy(const Engine *engine, const Args &a, uint64_t max_rows, hipStream_t stream) {
+int local_copy_blocks(const Engine *engine, uint64_t max_rows) {
     const uint64_t grid = std::min<uint64_t>(local_copy_cus(engine->num_cus),
                                              (max_rows + kWaitWaves - 1) / kWaitWaves);
-    local_copy_kernel<<<std::max<uint64_t>(1, grid), kWaitThreads, 0, stream>>>(a);
-    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    return (int) std::max<uint64_t>(1, grid);
 }
 
 template <int R = 1>
@@ -413,23 +428,33 @@ void wait(Engine *engine, Buffer routing, Buffer staging, uint64_t epoch, uint64
     a.out    = (uint64_t) out;
     PRIMUS_TURBO_CHECK((x || rs.tokens == 0) && a.src % 16 == 0 && a.out % 16 == 0,
                        "wait needs x and out, 16-byte aligned");
-    launch_local_copy(engine, a, (uint64_t) rs.tokens * a.K, stream);
+    const int  nl   = local_copy_blocks(engine, (uint64_t) rs.tokens * a.K);
+    const bool fuse = kFuseLocalCopyTokens > 0 && rs.tokens <= kFuseLocalCopyTokens;
+    if (!fuse) {
+        local_copy_kernel<<<nl, kWaitThreads, 0, stream>>>(a);
+        PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    }
     // The expand blocks stay resident while rows land: on wait_expand_cus of the CUs (tuning).
     const int64_t items = (int64_t) (a.NR - 1) * a.Tmax;
     const int64_t cus   = wait_expand_cus(engine->num_cus);
     const int     nx =
         a.NR > 1 ? (int) std::min<int64_t>(cus, (items + kWaitWaves - 1) / kWaitWaves) : 0;
-    wait_kernel<<<1 + nx, kWaitThreads, 0, stream>>>(a, staging.gen, group_lens, group_offs);
+    wait_kernel<<<1 + nx + (fuse ? nl : 0), kWaitThreads, 0, stream>>>(a, staging.gen, group_lens,
+                                                                       group_offs, nx);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
-void counts(Engine *engine, Buffer routing, uint64_t route_epoch, int64_t *group_lens,
-            int64_t *group_offs, hipStream_t stream) {
-    engine->routed_by(routing, route_epoch);
-    Args a = engine->bind(routing, {-1, 0});
-    a.rtag = route_epoch;
-    counts_kernel<<<1, kThreads, 0, stream>>>(a, group_lens, group_offs);
-    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+int64_t received_rows(Engine *engine, Buffer routing, uint64_t route_epoch) {
+    const uint64_t *word = engine->routed_by(routing, route_epoch).rows;
+    uint64_t        v;
+    while (((v = __atomic_load_n(word, __ATOMIC_ACQUIRE)) >> 32) < route_epoch) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+    PRIMUS_TURBO_CHECK(v >> 32 == route_epoch, "routing buffer ", routing.index, " reused under ",
+                       "the wait of epoch ", route_epoch);
+    return (int64_t) (uint32_t) v;
 }
 
 void permuted_probs(Engine *engine, Buffer routing, uint64_t route_epoch, float *out,

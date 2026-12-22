@@ -39,6 +39,9 @@ inline int    wait_expand_cus(int num_cus) {
 inline int local_copy_cus(int num_cus) {
     return std::max(1, num_cus / 4);
 }
+// For a dispatch of at most kFuseLocalCopyTokens tokens the local copy runs as blocks of
+// wait_kernel after the expand blocks instead of a kernel before it (0: never).
+constexpr int kFuseLocalCopyTokens = 0;
 // Threads of combine_final's blocks: a wave per token.
 constexpr int kFinalThreads = kThreads;
 // combine_final: one block per kFinalThreads / kWave tokens (kFinalLoops false), or at most

@@ -153,12 +153,9 @@ void Engine::wait(int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen
              out.data_ptr(), x.data_ptr(), at::cuda::getCurrentCUDAStream());
 }
 
-void Engine::counts(int64_t route_epoch, int64_t rbuf, int64_t rgen, at::Tensor &group_lens,
-                    at::Tensor &group_offs) {
+int64_t Engine::received_rows(int64_t route_epoch, int64_t rbuf, int64_t rgen) {
     check();
-    check_counts(group_lens, group_offs, config_.num_experts / config_.num_ranks);
-    ep::counts(engine_, buffer(rbuf, rgen), (uint64_t) route_epoch, group_lens.data_ptr<int64_t>(),
-               group_offs.data_ptr<int64_t>(), at::cuda::getCurrentCUDAStream());
+    return ep::received_rows(engine_, buffer(rbuf, rgen), (uint64_t) route_epoch);
 }
 
 void Engine::permuted_probs(int64_t route_epoch, int64_t rbuf, int64_t rgen, at::Tensor &out) {

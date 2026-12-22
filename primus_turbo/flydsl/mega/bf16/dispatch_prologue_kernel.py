@@ -23,6 +23,7 @@ import torch
 from flydsl.expr.primitive import get_dyn_shared
 from flydsl.expr.primitive import ptrtoint as _fly_ptrtoint
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_autotuned
 from primus_turbo.flydsl.mega.bf16.barrier import grid_sync, xgmi_barrier
 from primus_turbo.flydsl.mega.bf16.ep_intranode import same_rank_order
 from primus_turbo.flydsl.mega.bf16.symm_buffer import (
@@ -702,7 +703,8 @@ def dispatch_prologue_flydsl_kernel(symm, topk_idx, topk_weight):
     else:
         topk_weight_flat = torch.zeros(num_tokens * num_topk, dtype=torch.float32, device=dev)
 
-    _compiled_dispatch_prologue(
+    run_autotuned(
+        _compiled_dispatch_prologue,
         topk_idx_flat=topk_idx_flat,
         scratch=scratch,
         sym_buffer=symm.get_sym_buffer(),

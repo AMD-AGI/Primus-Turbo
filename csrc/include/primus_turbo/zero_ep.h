@@ -142,11 +142,10 @@ void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int n
 void wait(Engine *engine, Buffer routing, Buffer staging, uint64_t epoch, uint64_t route_epoch,
           int64_t *group_lens, int64_t *group_offs, void *out, const void *x, hipStream_t stream);
 
-// After the dispatch route_epoch on `stream`: writes its group_lens and group_offs as wait does,
-// without waiting for the rows (every rank's counts are in once the dispatch kernel is done), so
-// that the host can size the wait's out.
-void counts(Engine *engine, Buffer routing, uint64_t route_epoch, int64_t *group_lens,
-            int64_t *group_offs, hipStream_t stream);
+// The rows the dispatch route_epoch delivers to this rank (group_offs[-1] of its wait; 0 after an
+// overflow), for the host to size the wait's out: blocks the host until the dispatch kernel has
+// every rank's counts, long before its rows, and does not sync any stream.
+int64_t received_rows(Engine *engine, Buffer routing, uint64_t route_epoch);
 
 // After wait of the dispatch route_epoch: out[row] = the prob of the (token, k) received at row
 // (fp32; rows past group_offs[-1] are left alone).

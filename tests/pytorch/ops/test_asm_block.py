@@ -644,7 +644,7 @@ def test_a_kernel_closing_over_a_changed_block_is_a_different_build(tmp_path):
         env={**os.environ, "HIP_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": ""},
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
-    isas = [next((tmp_path / "out" / str(i)).rglob("22_final_isa.s")).read_text() for i in range(3)]
+    isas = [next((tmp_path / "out" / str(i)).rglob("*_final_isa.s")).read_text() for i in range(3)]
     for isa, text in zip(isas, texts):
         assert re.search(rf"^\s*{text}\s*$", isa, re.M), text
     assert isas[0] == isas[2] and isas[0] != isas[1]

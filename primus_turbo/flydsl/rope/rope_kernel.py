@@ -50,6 +50,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import math
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_autotuned
 from primus_turbo.flydsl.mega.tune_utils import Config, autotune
 from primus_turbo.flydsl.utils import buffer_ops
 
@@ -540,7 +541,8 @@ def flydsl_qkv_rope_forward(qkv, q_freqs, k_freqs, qkv_split_arg_list):
     stream = torch.cuda.current_stream()
 
     if _MERGED_DISPATCH:
-        _compiled_rope_qkv_merged(
+        run_autotuned(
+            _compiled_rope_qkv_merged,
             PACKED=qkv,
             Q_FREQS=q_freqs,
             K_FREQS=k_freqs,
@@ -554,7 +556,8 @@ def flydsl_qkv_rope_forward(qkv, q_freqs, k_freqs, qkv_split_arg_list):
             stream=stream,
         )
     else:
-        _compiled_rope_rotate(
+        run_autotuned(
+            _compiled_rope_rotate,
             PACKED=qkv,
             FREQS=q_freqs,
             OUT=q_out,
@@ -566,7 +569,8 @@ def flydsl_qkv_rope_forward(qkv, q_freqs, k_freqs, qkv_split_arg_list):
             npg=npg,
             stream=stream,
         )
-        _compiled_rope_kv(
+        run_autotuned(
+            _compiled_rope_kv,
             PACKED=qkv,
             K_FREQS=k_freqs,
             K_OUT=k_out,
@@ -820,7 +824,8 @@ def flydsl_qkv_rope_backward(dq, dk, dv, q_freqs, k_freqs, qkv_split_arg_list):
     grad_qkv = torch.empty((S, B, NG, (npg + 2) * _D), dtype=torch.bfloat16, device=dq.device)
     stream = torch.cuda.current_stream()
 
-    _compiled_rope_bwd_rotate(
+    run_autotuned(
+        _compiled_rope_bwd_rotate,
         DSPLIT=dq,
         FREQS=q_freqs,
         DPACKED=grad_qkv,
@@ -832,7 +837,8 @@ def flydsl_qkv_rope_backward(dq, dk, dv, q_freqs, k_freqs, qkv_split_arg_list):
         npg=npg,
         stream=stream,
     )
-    _compiled_rope_bwd_rotate(
+    run_autotuned(
+        _compiled_rope_bwd_rotate,
         DSPLIT=dk,
         FREQS=k_freqs,
         DPACKED=grad_qkv,
@@ -844,7 +850,8 @@ def flydsl_qkv_rope_backward(dq, dk, dv, q_freqs, k_freqs, qkv_split_arg_list):
         npg=npg,
         stream=stream,
     )
-    _compiled_rope_bwd_copy(
+    run_autotuned(
+        _compiled_rope_bwd_copy,
         DSPLIT=dv,
         DPACKED=grad_qkv,
         NG=NG,

@@ -96,8 +96,9 @@ recv_x, permuted_probs, group_lens, group_offs, handle = zero_ep_dispatch(pool, 
 out = zero_ep_combine(expert_mlp(recv_x, permuted_probs, group_lens, group_offs), handle)
 ```
 
-The wait returns exactly the rows received, copied out of the staging buffer as they land (one host
-sync per dispatch, up to the end of its dispatch kernel, to size them). `zero_ep_dispatch_post` /
+The wait returns exactly the rows received, copied out of the staging buffer as they land; to size
+them, the host waits until the dispatch kernel has every rank's counts and writes this rank's total to
+host memory, without syncing a stream. `zero_ep_dispatch_post` /
 `_wait` and `zero_ep_combine_post` / `_final` split the ops so that work issued in between (a shared
 expert) runs on the CUs while the engines move the rows.
 
@@ -113,7 +114,7 @@ active queues, queues per engine, watchdog) in [env.md](../env.md).
 
 ### Performance against DeepEP
 
-Hidden 7168, 256 experts, top-8, bf16, uniform routing, `HSA_ENABLE_SDMA=0`;
+Hidden 7168, 256 experts, top-8, bf16, `HSA_ENABLE_SDMA=0`;
 `benchmark/ops/training/bench_zero_ep_dispatch.py`, µs per op, the rank max of the mean over 100
 iterations. Both sides end at the expert-contiguous grouped-GEMM operand: ZeroEP is `dispatch` + `wait`
 (the permute fused into the wait), DeepEP is `DeepEPTokenDispatcher.token_dispatch` with its defaults
@@ -121,35 +122,57 @@ iterations. Both sides end at the expert-contiguous grouped-GEMM operand: ZeroEP
 
 #### MI455X (gfx1250)
 
-4x MI455X, EP4, ZeroEP on 16 queues.
+4x MI455X, EP4, ZeroEP on 16 queues; `--tokens 1024 2048 4096 8192 --routing uniform router hot`, the
+median of three runs. The routings: `uniform` (random top-8), `router` (softmax top-8 with a
+per-expert bias, expert loads 0.26x to 2.7x the mean, a capacity factor of 1.25 drops ~10% of the
+routes) and `hot` (60% of the tokens to one expert).
 
-| Tokens per rank | ZeroEP dispatch | DeepEP dispatch | Speedup |
-| ---: | ---: | ---: | ---: |
-| 1024 | 94.1 | 343.0 | 3.65x |
-| 2048 | 130.9 | 397.0 | 3.03x |
-| 4096 | 199.7 | 550.6 | 2.76x |
-| 8192 | 343.0 | 981.8 | 2.86x |
+| Tokens per rank | Routing | ZeroEP dispatch | DeepEP dispatch | Speedup |
+| ---: | :--- | ---: | ---: | ---: |
+| 1024 | uniform | 93.9 | 373.6 | 3.98x |
+| 1024 | router | 92.4 | 368.3 | 3.99x |
+| 1024 | hot | 95.9 | 366.5 | 3.82x |
+| 2048 | uniform | 130.5 | 412.1 | 3.16x |
+| 2048 | router | 126.0 | 400.9 | 3.18x |
+| 2048 | hot | 132.8 | 405.3 | 3.05x |
+| 4096 | uniform | 200.7 | 559.8 | 2.79x |
+| 4096 | router | 196.2 | 547.4 | 2.79x |
+| 4096 | hot | 207.7 | 557.2 | 2.68x |
+| 8192 | uniform | 344.0 | 864.3 | 2.51x |
+| 8192 | router | 333.8 | 842.5 | 2.52x |
+| 8192 | hot | 366.9 | 870.8 | 2.37x |
 
 Dispatch followed by the expert grouped GEMM on one stream (the next step's dispatch issued before this
 step's wait and GEMM):
 
-| Tokens per rank | GEMM alone | ZeroEP + GEMM | DeepEP + GEMM |
-| ---: | ---: | ---: | ---: |
-| 1024 | 776 | 786 | 1061 |
-| 2048 | 1093 | 1271 | 1575 |
-| 4096 | 1853 | 2088 | 2356 |
-| 8192 | 3289 | 3670 | 4163 |
+| Tokens per rank | Routing | GEMM alone | ZeroEP + GEMM | DeepEP + GEMM |
+| ---: | :--- | ---: | ---: | ---: |
+| 1024 | uniform | 740 | 785 | 1071 |
+| 1024 | router | 775 | 780 | 1064 |
+| 1024 | hot | 849 | 895 | 1159 |
+| 2048 | uniform | 1196 | 1274 | 1598 |
+| 2048 | router | 1186 | 1250 | 1724 |
+| 2048 | hot | 1055 | 1132 | 1447 |
+| 4096 | uniform | 1835 | 2065 | 2434 |
+| 4096 | router | 1764 | 1965 | 2353 |
+| 4096 | hot | 1886 | 2019 | 2352 |
+| 8192 | uniform | 3270 | 3502 | 4108 |
+| 8192 | router | 2999 | 3291 | 3854 |
+| 8192 | hot | 3585 | 3869 | 4467 |
 
-Only the engines' copies run beside the GEMM; the dispatch kernel, the wait's copy-out and its host
-sync do not, so from 2048 tokens on ZeroEP adds about one dispatch to the GEMM: the gain is the faster
-dispatch, not overlap. ZeroEP's dispatch + combine round trip is 168.9 / 236.4 / 357.4 / 624.6 µs at
-1024 / 2048 / 4096 / 8192 tokens (the benchmark has no DeepEP combine). The rows move on the copy
-engines, but the wait and combine kernels occupy the GPU while they run.
+Only the engines' copies run beside the GEMM; the dispatch kernel and the wait's copy-out do not. Up
+to 2048 tokens ZeroEP adds 5-80 µs to the GEMM, less than its dispatch: the wait's copy of a rank's
+rows to itself runs in the wait kernel beside the copy-out of the rows that have landed. From 4096
+tokens on it adds 130-290 µs, about one dispatch, the copy-out at close to HBM bandwidth: the gain
+there is the faster dispatch, not overlap. ZeroEP's dispatch + combine round trip is 165-169 /
+230-239 / 351-371 / 614-660 µs at 1024 / 2048 / 4096 / 8192 tokens (the benchmark has no DeepEP
+combine). The rows move on the copy engines, but the wait and combine kernels occupy the GPU while
+they run.
 
 #### MI355X (gfx950)
 
-8x MI355X in one xGMI hive, ZeroEP on one queue per peer link (the gfx950 default of `ZeroEPPool`;
-`--queues 1` in the benchmark). The queue of a link is on the SDMA engine KFD recommends for it, so the
+8x MI355X in one xGMI hive, uniform routing, ZeroEP on one queue per peer link (the gfx950 default of
+`ZeroEPPool`; `--queues 1` in the benchmark). The queue of a link is on the SDMA engine KFD recommends for it, so the
 rows to one peer move on one engine; only the even engines are used (a doorbell rung from a kernel does
 not start a queue on an odd one).
 

@@ -91,9 +91,14 @@ def _v4_gate_enabled():
 # The v4 forward runs the code object ``fwd_hd128_bf16.co`` of the installed aiter. Whether that object is correct cannot be
 # seen from its behaviour (a race corrupts a few rows now and then, and a short self-test does not hit it), so the gate runs
 # only objects whose sha1 is known to be good. The list does not depend on aiter's version: aiter v0.1.24.post1 to v0.1.27 ship
-# the racy object, so with Turbo's current aiter pin the gate refuses and the v3 forward is used (by design); v0.1.28 and later
-# ship the race-free one (v0.1.30 too). A new aiter object is added here only after it has been checked (race-free, out / LSE against v3).
-_V4_OBJECT_SHA1_GOOD = frozenset({"d5477fe7829620ab364f4bf0ec39299e376f13bc"})  # aiter v0.1.28 to v0.1.30
+# the racy object; v0.1.28 to v0.1.30 ship the race-free one, and v0.1.31 a rebuild of it that relabels work-groups per XCD
+# (aiter #8434, #8516). A new aiter object is added here only after it has been checked (race-free, out / LSE against v3).
+_V4_OBJECT_SHA1_GOOD = frozenset(
+    {
+        "d5477fe7829620ab364f4bf0ec39299e376f13bc",  # aiter v0.1.28 to v0.1.30
+        "0832f3247cc9a5182323b030b5bafced54198082",  # aiter v0.1.31 (output bitwise-identical to d5477fe7 on MI355X)
+    }
+)
 _V4_OBJECT_SHA1_RACY = frozenset(
     {"c527bf4fb6a578e86bed5c71d56d64abdae16487"}
 )  # aiter v0.1.24.post1 .. v0.1.27

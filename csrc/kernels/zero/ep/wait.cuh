@@ -7,11 +7,12 @@
 // The wait (included by ep/zero_ep.cu; the protocol is described there): block 0 of wait_kernel
 // reads the counts and spins until every (source, queue) arrived, the other blocks copy the rows
 // from the other ranks out of the staging buffer as they land (expand; how they find landed rows is
-// the architecture's, ep/<arch>/expand.cuh). Also counts_kernel and permuted_probs_kernel, which
-// read a dispatch's routing.
+// the architecture's, ep/<arch>/expand.cuh). Also permuted_probs_kernel, which reads a dispatch's
+// routing.
 #pragma once
 
 #include "kernels/zero/ep/common.cuh"
+#include "kernels/zero/ep/dispatch.cuh"
 
 namespace primus_turbo::zero_ep {
 namespace {
@@ -92,7 +93,7 @@ namespace {
 // entry here, in the staging buffer); copy it into all of the token's entries here in a.out. The W
 // waves find their tokens' entries here and copy each row once it has landed, so most of the
 // copies run while the engines still move the rest (expand_rows).
-__device__ void expand(const Args &a, uint64_t expected) {
+__device__ void expand(const Args &a, uint64_t expected, int nx) {
     if (*a.rovf)
         return; // overflow: nothing was sent
     // A dispatch's wait (block 0) writes cbase, ccnt and ctok; a replay's are its dispatch's.
@@ -103,7 +104,7 @@ __device__ void expand(const Args &a, uint64_t expected) {
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
-    const uint32_t W  = (gridDim.x - 1) * kWaitWaves;
+    const uint32_t W  = nx * kWaitWaves;
     const uint32_t gw = (blockIdx.x - 1) * kWaitWaves + wave_id();
     expand_rows(a, expected, W, gw);
 }
@@ -111,12 +112,15 @@ __device__ void expand(const Args &a, uint64_t expected) {
 // wait, block 0: this rank's column of the counts gives group_lens / offs (all zero if the epoch
 // overflowed) and the row of position 0 and the rows of every (source, local expert) and each
 // source's token count; then it spins until the staging buffer's word of every
-// (source, queue) holds its use count. The other blocks copy the rows out meanwhile.
+// (source, queue) holds its use count. Blocks 1 .. nx copy the rows out meanwhile, and the blocks
+// after them (kFuseLocalCopyTokens) this rank's rows to itself.
 __global__ void __launch_bounds__(kWaitThreads)
-    wait_kernel(Args a, uint64_t expected, int64_t *group_lens, int64_t *group_offs) {
+    wait_kernel(Args a, uint64_t expected, int64_t *group_lens, int64_t *group_offs, int nx) {
     static_assert(kThreads >= kMaxRanks * kMaxQueues, "a thread per arrival word");
+    if (blockIdx.x > (uint32_t) nx)
+        return local_copy(a, blockIdx.x - 1 - nx, gridDim.x - 1 - nx);
     if (blockIdx.x)
-        return expand(a, expected);
+        return expand(a, expected, nx);
     if (kWaitThreads > kThreads && threadIdx.x >= kThreads)
         return;
     __shared__ uint32_t lens[kMaxExperts], offs[kMaxExperts + 1], cnt[kMaxExperts];
@@ -173,28 +177,6 @@ __global__ void __launch_bounds__(kWaitThreads)
     }
     if (got > expected)
         __builtin_trap();
-}
-
-// group_lens / offs as wait_kernel's block 0 writes them, after the dispatch kernel: its post
-// blocks saw the whole count matrix and set rovf, so nothing here waits.
-__global__ void __launch_bounds__(kThreads)
-    counts_kernel(Args a, int64_t *group_lens, int64_t *group_offs) {
-    __shared__ uint32_t lens[kMaxExperts], offs[kMaxExperts + 1];
-    const uint64_t     *mat = mat_of(a) + a.me * a.El;
-    for (int x = threadIdx.x; x < a.El; x += kThreads) {
-        uint32_t t = 0;
-        for (int s = 0; s < a.NR; s++)
-            t += (uint32_t) load_tagged(mat + (size_t) s * a.E + x, a.rtag);
-        lens[x] = t;
-    }
-    __syncthreads();
-    block_exclusive_scan(lens, offs, a.El);
-    const bool ovf = *a.rovf;
-    for (int x = threadIdx.x; x <= a.El; x += kThreads) {
-        if (x < a.El)
-            group_lens[x] = ovf ? 0 : lens[x];
-        group_offs[x] = ovf ? 0 : offs[x];
-    }
 }
 
 // The prob of every received row of a dispatch, grid (Tmax * K / kThreads, NR): thread j of

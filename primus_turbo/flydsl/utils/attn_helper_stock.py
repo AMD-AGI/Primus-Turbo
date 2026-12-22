@@ -603,6 +603,7 @@ class DualwaveSwpTraits:
             self.ROWS_PER_WAVE,
             getattr(self, "FOLD_BARRIERS", None),
             getattr(self, "PERSISTENT", 0),
+            getattr(self, "ITEMS", False),
             getattr(self, "SM_SCALE", None),
             self.XCD_Q_ORDER,
         )
@@ -1134,7 +1135,10 @@ class DualwaveKernelContext:
 
     def block_item(self, block_ids=None):
         """(head, q block, batch) this CTA owns in the one-job-per-CTA grid, or of the claimed
-        ``block_ids`` (head group, q rank)."""
+        ``block_ids`` (head group, q rank). Three ``block_ids`` (head group, q block, batch) are a job's
+        final coordinates (a work-list launch, see flash_attn_fwd.item_coords) and are taken as they are."""
+        if block_ids is not None and len(block_ids) == 3:
+            return fx.Index(block_ids[0]), fx.Index(block_ids[1]), fx.Index(block_ids[2])
         traits = self.traits
         _nh = traits.NUM_HEADS_Q // traits.Q_HEADS_PER_WG
         xcd_order = block_ids is None and traits.XCD_Q_ORDER and _nh % NUM_XCD == 0

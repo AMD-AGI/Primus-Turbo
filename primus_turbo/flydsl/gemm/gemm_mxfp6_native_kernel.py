@@ -648,23 +648,21 @@ def _autotune(M, N, K_ITERS, col_safe, args, has_bias):
         return _MXFP6_CANDIDATES[0][0], _MXFP6_CANDIDATES[0][1], 0
     scratch = torch.empty_like(args[2])
     targs = args[:2] + (scratch,) + args[3:]
-    best_us, best = float("inf"), None
+    best_us, best, best_compiled = float("inf"), None, None
     failed = []
     cands = [(gm, xcd, 0) for gm, xcd in _MXFP6_CANDIDATES]
     for gm, xcd, gn in cands + [(_MXFP6_CANDIDATES[0][0], _MXFP6_CANDIDATES[0][1], g) for g in _gn_cands(N)]:
         try:
-            us = robust_time(
-                _get_launch(K_ITERS, gm, xcd, gn, col_safe, has_bias=has_bias),
-                targs,
-                warmup=2,
-                reps=3,
-                iters=20,
-            )
+            launch = _get_launch(K_ITERS, gm, xcd, gn, col_safe, has_bias=has_bias)
+            # Timed through a flyc.compile'd object: since flydsl 0.5 a bare @flyc.jit call retraces
+            # the whole launcher at every launch, which would be most of each timed launch.
+            compiled = flyc.compile(launch, *targs)
+            us = robust_time(compiled or launch, targs, warmup=2, reps=3, iters=20)
         except Exception as exc:  # noqa: BLE001 -- a candidate that fails to build is skipped, and reported below
             failed.append(f"(walk, xcd, gn) = {(gm, xcd, gn)}: {type(exc).__name__}: {exc}")
             continue
         if us < best_us:
-            best_us, best = us, (gm, xcd, gn)
+            best_us, best, best_compiled = us, (gm, xcd, gn), compiled
     if (
         failed
     ):  # never silent: a broken candidate is a build problem, and a GPU fault fails every later one too
@@ -676,6 +674,9 @@ def _autotune(M, N, K_ITERS, col_safe, args, has_bias):
             f"mxfp6 native: every candidate failed for M={M} N={N} K128={K_ITERS}; first: {failed[0]}"
         )
     _MXFP6_AUTOTUNE_CACHE[key] = best
+    if best_compiled is not None:
+        # the scratch output has the caller's shape and dtype, so the launch below can run it
+        _MXFP6_COMPILED.setdefault((M, N, K_ITERS, best, col_safe, _NSTAGE, has_bias), best_compiled)
     return best
 
 

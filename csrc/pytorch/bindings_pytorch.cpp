@@ -427,7 +427,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("dispatch", &zero_ep::Engine::dispatch)
         .def("replay", &zero_ep::Engine::replay)
         .def("wait", &zero_ep::Engine::wait)
-        .def("counts", &zero_ep::Engine::counts)
+        .def("received_rows", &zero_ep::Engine::received_rows)
         .def("permuted_probs", &zero_ep::Engine::permuted_probs)
         .def("combine_post", &zero_ep::Engine::combine_post)
         .def("combine_final", &zero_ep::Engine::combine_final)

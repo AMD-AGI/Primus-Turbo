@@ -30,6 +30,7 @@ from flydsl._mlir.dialects import vector as _vector
 from flydsl.expr.primitive import get_dyn_shared
 from flydsl.expr.primitive import ptrtoint as _fly_ptrtoint
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_autotuned
 from primus_turbo.flydsl.mega.tune_utils import (
     Config,
     autotune,
@@ -432,7 +433,8 @@ def swiglu_backward_flydsl_kernel(
     ntb_d = num_tile_blocks
     grad_gate = torch.empty((M,), dtype=torch.float32, device=x.device) if return_gate else x
     act_w = torch.empty((M, I), dtype=torch.bfloat16, device=x.device) if return_act_w else x
-    _compiled_swiglu_bwd(
+    run_autotuned(
+        _compiled_swiglu_bwd,
         DACT=dact,
         ACC1=x,
         DACC1=dx,
@@ -480,7 +482,8 @@ def swiglu_flydsl_kernel(
     with_scale = scale is not None
     scale_d = scale if with_scale else x
     ntb_d = num_tile_blocks
-    _compiled_swiglu(
+    run_autotuned(
+        _compiled_swiglu,
         ACC1=x,
         ACT=act,
         SCALE=scale_d,

@@ -52,6 +52,7 @@ from primus_turbo.flydsl.flex_attention.torch_utils import (
     subtile_factors,
     to_native_fp8,
 )
+from primus_turbo.flydsl.utils.launch_cache import run_launcher_cached
 
 MFMA_M = 32
 MAX_AUX_TENSORS = 4
@@ -226,6 +227,7 @@ class FlashAttentionForward:
                     f"KV tile {tile_n}x{d} does not split evenly over {self.num_threads} threads"
                 )
         self.launcher = self._build()
+        self._compiled = {}
         # Paged single-token decode goes to FlashAttentionDecode (built on first use).
         self._decode_ok = (
             paged_kv
@@ -1006,7 +1008,9 @@ class FlashAttentionForward:
                 for t in (bst.mask_block_cnt, bst.mask_block_idx, bst.full_block_cnt, bst.full_block_idx)
             )
         stream = torch.cuda.current_stream() if stream is None else stream
-        self.launcher(
+        run_launcher_cached(
+            self._compiled,
+            self.launcher,
             q,
             k,
             v,
@@ -1031,7 +1035,7 @@ class FlashAttentionForward:
             float(softmax_scale),
             int(window_left),
             int(window_right),
-            stream=stream,
+            stream,
         )
         if not self.split_kv:
             return out, lse

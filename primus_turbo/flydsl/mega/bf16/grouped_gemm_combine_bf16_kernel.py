@@ -18,6 +18,7 @@ import flydsl.expr as fx
 import torch
 from flydsl.expr import arith
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_jit
 from primus_turbo.flydsl.mega.bf16.ep_intranode import (
     combine_bf16_tile,
     spin_until_flag_reaches,
@@ -537,7 +538,8 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         torch.empty(int(symm.num_max_routes), dtype=torch.float32, device=x.device) if has_grad_gate else None
     )
 
-    _compiled_grouped_gemm_combine(
+    run_jit(
+        _compiled_grouped_gemm_combine,
         x.contiguous(),
         flyc.from_torch_tensor(weight_flat),
         handle.tile_to_expert,
