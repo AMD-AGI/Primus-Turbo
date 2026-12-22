@@ -20,6 +20,35 @@ as DeepEP, ZeroEP or MegaMoE the set of kernels that share one execution protoco
 single shape is welcome; competing implementations of one operation coexist and are compared on
 measurements.
 
+## Design principles
+
+**Share primitives and knowledge, not kernel implementations. Kernel independence takes
+precedence over code reuse.** Code is cheap to write and change with coding agents; what the
+architecture protects is independent development, optimization and validation, a predictable
+impact of every change, parallel work, and performance evidence that can be reproduced.
+
+1. **Cell independence first.** Each Cell owns its complete algorithm.
+2. **Duplication is acceptable.** Cells may copy an algorithm and diverge; nothing is extracted
+   only to remove duplicated code, and no generic kernel framework is built for reuse.
+3. **Explicit change propagation.** A fix or optimization reaches another Cell only by a decision
+   made for that Cell.
+4. **Independent validation.** Each Cell carries its own correctness and performance evidence.
+5. **Knowledge sharing over implementation sharing.** Findings are recorded for other agents to
+   apply in their own Cells.
+
+The rules that follow from these are in the [Cell contract](../../primus_turbo/kernels/README.md#principles)
+and the [component boundary](../../primus_turbo/common/README.md#what-belongs-in-a-component).
+
+```text
+kernels/
+  gemm/gfx950/bf16_persistent/src/           kernel.py   tile_gemm.py
+  grouped_gemm/gfx950/bf16_variable_m/src/   kernel.py   tile_gemm.py
+  mega_moe/gfx950/bf16_fused/src/            kernel.py   tile_gemm.py
+```
+
+Three Cells, three `tile_gemm.py`, each maintained by its Cell, even if they are identical on the
+day they are written.
+
 ## What exists now
 
 | Piece | Where | State |
@@ -56,8 +85,10 @@ are added (`check-kernel-cells`, `test-kernel-cells`); CI's lint job runs them w
 
 `primus_turbo/kernels/gemm/gfx950/triton_persistent/` is the first real Cell and the worked
 example: the persistent Triton GEMM that production uses for `BackendType.TRITON`, with its gfx950
-launch configuration, reduced to the NT layout, for bf16 and fp16. The device kernel is unchanged;
-the production file is untouched and remains what `turbo.ops.gemm` runs.
+launch configuration, reduced to the NT layout, for bf16 and fp16. It is a complete copy: the
+device kernel (unchanged), the launch configuration, the origami tile selection and the compiler
+knob helper are all files of the Cell, and it imports nothing from the rest of `primus_turbo`. The
+production files are untouched and remain what `turbo.ops.gemm` runs.
 
 ```bash
 pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/triton_persistent       # one gfx950 GPU
@@ -116,7 +147,8 @@ are reviewed with the [kernel-review skill](../../agent/skills/kernel-review/SKI
 | DeepEP / ZeroEP / MegaMoE: a runtime plus the kernels that use it | one Cell with named entries and an explicit runtime context |
 | `primus_turbo/pytorch/ops`, `primus_turbo/jax`, autograd, `csrc/pytorch`, `csrc/jax` (XLA FFI) | unchanged, outside Cells: the frontends call Cells |
 | `benchmark/ops/training/bench_<op>_turbo.py` | the Cell's `benchmark/` (operator-level benchmarks stay) |
-| `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` | for now, listed in the Cell's `legacy_deps`; later, components under `primus_turbo/common/<technology>/` |
+| Primitives in `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` (instruction wrappers, buffer and LDS access, barriers) | for now, listed in the Cell's `legacy_deps`; later, components under `primus_turbo/common/<technology>/` |
+| Algorithm in those trees: tiles, main loops, pipelines, tile selection and tuning heuristics | copied into each Cell that uses it, with `provenance`; never a component |
 | `primus_turbo/pytorch/kernels/**/_impl.py` dispatch | unchanged; opt-in Cell selection is phase 4 |
 
 `primus_turbo/kernels/` holds kernel implementations. It is unrelated to
@@ -139,7 +171,10 @@ implementation and the frontend code that called it. It is allowed to, under the
 - the frontend, autograd and dispatch stay outside the Cell, for PyTorch and for JAX; a kernel
   both frameworks use is validated with both before the old path is removed;
 - a runtime (DeepEP, ZeroEP, a JAX runtime) is not restructured as a side effect of moving a
-  kernel.
+  kernel;
+- kernels that share an algorithm today (several kernel families built on one tile) each take
+  their own copy of it into their Cell. The shared file is not turned into a common component,
+  and it is removed from the old tree only when its last user has migrated.
 
 ## Teams and concurrent agents
 
@@ -195,13 +230,12 @@ any toolchain exists:
   benchmark.
 - The Triton pilot is a copy. Until it is migrated in a planned phase, a change to the production
   Triton GEMM does not reach it, and the reverse.
-- The FlyDSL pilot depends on a production kernel module and on private names in it. A record's
-  source hash covers the Cell's own files only, not the legacy code or components it uses, so a
-  change there is not visible in the hash; the record's commit is what identifies that code.
-- The pilot's helpers (`primus_turbo.triton.utils.origami`, `triton_knobs_helper`) can only be
-  imported after `primus_turbo.pytorch`, because of an import cycle in the existing tree, so the
-  Cell lists the frontend package in `legacy_deps`. Extracting those helpers into a common
-  component removes that.
+- A record's source hash covers the Cell's own files only, not the `legacy_deps` or components
+  it uses, so a change there is not visible in the hash; the record's commit is what identifies
+  that code.
+- In the existing tree, `primus_turbo.triton.utils.origami` and `triton_knobs_helper` can only be
+  imported after `primus_turbo.pytorch` (an import cycle). The pilot does not depend on them: tile
+  selection and compiler knobs are algorithm, so it carries its own copies.
 - `legacy_deps` is checked for implementation imports of Python modules. Native includes of the
   existing trees are not covered.
 - PyYAML is needed to read manifests. It is a development requirement (`requirements.txt`), not an

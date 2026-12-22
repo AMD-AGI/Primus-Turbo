@@ -40,6 +40,10 @@ every line.
   precision is an addition. Changing a tolerance, the inputs or the timing protocol changes what
   every existing record of the operator means: it is a PR of its own, the protocol gets a new name
   (`gemm-latency-v2`), and records of different protocol names are not compared.
+- **A bug found in one Cell becomes a case of the harness.** Cells do not share algorithm code,
+  so a fix does not travel between them; the case that exposes the bug does. Adding it here makes
+  every Cell of the operator meet it in its next validation. This is an addition to the checks,
+  not a change of tolerance or protocol.
 - **A harness does not select, build or load kernels**, and it knows no Cell. It is given
   callables.
 - **Thresholds have a stated reason and a tested margin.** The harness's own tests show that a
