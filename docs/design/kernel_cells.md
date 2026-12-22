@@ -27,10 +27,12 @@ measurements.
 | Cell layout and manifest contract | `primus_turbo/kernels/README.md` | defined |
 | Metadata validation, discovery, layout and dependency-boundary check | `primus_turbo/kernels/_cell.py`, `python -m primus_turbo.kernels check \| list` | implemented, CPU only; runs in pre-commit and CI lint |
 | Framework compatibility and entry ABI (`frameworks`, `abi`) | manifest | defined and validated |
-| Request check `supports(request)` | manifest key `supports` | reserved; nothing calls it |
+| Architecture-independent Cells (`generic` with `archs`), several precisions, per-entry ABI | manifest | defined and validated |
+| Declared coupling to the existing trees (`legacy_deps`) | manifest; enforced on `src/` imports | defined and checked |
+| Request check `supports(request)` | design note in the Cell README | documented only; not a manifest key yet |
 | Component boundary and convention | `primus_turbo/common/README.md` | defined; no component yet |
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch>/<cell>/` | none yet |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | none yet |
 
 Not changed: every public API of PyTorch and JAX, the dispatchers and `BackendType`, the default
 execution path, the build (`setup.py`, `csrc/`), packaging, the CI workflows, the DeepEP, ZeroEP
@@ -54,7 +56,8 @@ are added (`check-kernel-cells`, `test-kernel-cells`); CI's lint job runs them w
    down. Search first: `python -m primus_turbo.kernels list --operator <op>`, and the existing
    trees.
 2. Create `primus_turbo/kernels/<operator>/<arch>/<cell>/` with `manifest.yaml`, `src/`, `tests/`
-   and `benchmark/`. Name your team as `owner`.
+   and `benchmark/`. `<arch>` is the gfx ID the code is written for, or `generic` (with `archs`)
+   when the source does not depend on the architecture. Name your team as `owner`.
 3. Implement, test against an independent reference, benchmark against the applicable baselines
    in one run.
 4. `python -m primus_turbo.kernels check`, then open a PR that touches only that directory.
@@ -68,6 +71,8 @@ are reviewed with the [kernel-review skill](../../agent/skills/kernel-review/SKI
 |---|---|
 | `primus_turbo/flydsl/<op>/[<arch>/]<op>_<format>_kernel.py`, `primus_turbo/triton/<op>/`, `csrc/kernels/<op>/` | `kernels/<operator>/<arch>/<cell>/src/` |
 | Architecture in a file name, or listed in `primus_turbo/arch/<arch>.py` | `arch:` in `manifest.yaml` and the directory |
+| One source for several architectures (Triton, FlyDSL parameterized by arch) | `kernels/<operator>/generic/<cell>/` with `archs: [gfx942, gfx950]` |
+| One kernel handling bf16 and fp16 | `precision: [bf16, fp16]` |
 | Backend as the top-level directory and a `BackendType` member | `backend:` in `manifest.yaml`, an attribute |
 | Shape tables and branches inside one kernel | `shapes:` of several Cells |
 | `tests/pytorch/ops/test_<op>.py`, `tests/jax/` | the Cell's `tests/` (operator-level tests stay where they are) |
@@ -75,7 +80,7 @@ are reviewed with the [kernel-review skill](../../agent/skills/kernel-review/SKI
 | DeepEP / ZeroEP / MegaMoE: a runtime plus the kernels that use it | one Cell with named entries and an explicit runtime context |
 | `primus_turbo/pytorch/ops`, `primus_turbo/jax`, autograd, `csrc/pytorch`, `csrc/jax` (XLA FFI) | unchanged, outside Cells: the frontends call Cells |
 | `benchmark/ops/training/bench_<op>_turbo.py` | the Cell's `benchmark/` (operator-level benchmarks stay) |
-| `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` | later, components under `primus_turbo/common/<technology>/` |
+| `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` | for now, listed in the Cell's `legacy_deps`; later, components under `primus_turbo/common/<technology>/` |
 | `primus_turbo/pytorch/kernels/**/_impl.py` dispatch | unchanged; opt-in Cell selection is phase 4 |
 
 `primus_turbo/kernels/` holds kernel implementations. It is unrelated to
@@ -123,6 +128,10 @@ any toolchain exists:
 | Correctness and timing | a shared operator harness judges every Cell | not ported yet; each Cell declares its own `tests` and `benchmarks` |
 | I/O contract | implied by the harness | `contract:` in the manifest |
 | Frameworks | torch only | `frameworks:` and `abi:`; PyTorch and JAX, or framework-independent |
+| Architecture | always one gfx ID | a gfx ID, or the reserved directory `generic` with `archs:` for source that does not depend on it |
+| Precision | one | one, or a list |
+| Code outside Cells | does not exist | exists (the current trees); what `src/` imports from it is declared in `legacy_deps:` |
+| Shape fields | defined by the operator harness | Cells of one operator must use the same fields (checked) |
 | Unit | one kernel, one entry | an implementation unit: one entry or several named entries |
 | Tests and benchmarks | the harness; Cells never import each other | `src/` never imports another Cell; a Cell's tests and benchmarks may, to compare |
 | Names | may contain `-` and `.`, loaded under a synthetic module name | Python identifiers, imported as `primus_turbo.kernels.<operator>.<arch>.<cell>` |
@@ -141,9 +150,31 @@ any toolchain exists:
   the existing GPU suite.
 - The dependency check is static and shallow by design: imports built from strings at run time,
   include paths, macros and link lines are not resolved.
-- `supports(request)` is a reserved design; the request type is defined with dispatch. `covers()`
-  is a shape prefilter only.
+- `supports(request)` is a documented design, not a manifest key; the key and the request type
+  arrive with dispatch. `covers()` is a shape prefilter only.
 - That a kernel ID's contract never changes, and that a Cell's tests keep an independent
   reference, are review rules, not tool checks.
+- Cells of one operator are only known to be comparable as far as their shape fields: `contract`
+  is free text, and each Cell is still judged by its own tests and benchmark.
+- `legacy_deps` is checked for implementation imports of Python modules. Native includes of the
+  existing trees are not covered.
 - PyYAML is needed to read manifests. It is a development requirement (`requirements.txt`), not an
   install requirement of the package; importing `primus_turbo.kernels` does not need it.
+
+## Direction for the next phases
+
+These are intentions recorded so that Cells written now do not paint them out; none is implemented.
+
+- **Operator harness (phase 2).** One definition per operator of the shape fields, the reference
+  implementation, the tolerances and the timing protocol, which every Cell's tests and benchmark
+  call. It is what makes "the same contract" checkable and results comparable. The manifest keys
+  `contract`, `tests` and `benchmarks` are provisional until then and are expected to narrow.
+- **Evidence (phase 2).** Required fields for `results.jsonl`, written by shared tooling, and the
+  checks that need the base revision: a kernel ID's contract does not change, records are only
+  appended.
+- **Packaging (with the first production Cell).** The operator and architecture levels stay
+  without `__init__.py`; Cells are installed as namespace packages with their `manifest.yaml` as
+  package data, rather than by adding package files that would become central lists.
+- **CI for Cell-local tests (phase 3, with the pilot migration).** A GPU job that runs the tests
+  of the Cells a PR touches, on the architectures they claim.
+- **Dispatch (phase 4).** The request type, the `supports` key and opt-in selection.

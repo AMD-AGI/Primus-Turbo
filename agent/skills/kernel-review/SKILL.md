@@ -81,7 +81,7 @@ Each item lists what to verify and the usual severity of a violation.
 
 1. **Architecture and directory compliance.** The Cell is exactly
    `primus_turbo/kernels/<operator>/<arch>/<cell>/` with `manifest.yaml`, `src/`, tests and a
-   benchmark; grouped by operation and architecture, not by team, model, scenario, backend or
+   benchmark, where `<arch>` is a gfx ID or `generic`; grouped by operation and architecture, not by team, model, scenario, backend or
    framework; no file at the operator or architecture level; no central list, registry, dispatch
    table, enum or `__init__.py` was edited to add it; no empty placeholder directories. Kernels
    that share a protocol are one Cell; independently replaceable kernels are not bundled.
@@ -91,11 +91,16 @@ Each item lists what to verify and the usual severity of a violation.
    conditions and out-of-domain behavior, and for a multi-kernel Cell the protocol and the context
    lifecycle; `backend`, `precision`, `layout`, `frameworks` and `abi` match the code; the entries
    are what a consumer would call; `tests` and `benchmarks` are the real ones; an existing kernel
-   ID is not renamed and its `operator`, `arch`, `backend`, `precision`, `frameworks`, `abi`,
-   `layout` and `contract` are unchanged (compare the manifest at the base). *Blocking* for a
+   ID is not renamed and its `operator`, `arch`, `backend`, `frameworks`, `abi`, `layout` and
+   `contract` are unchanged, and no `precision` or `archs` entry was removed (compare the manifest
+   at the base); the shape fields are the ones the operator's other Cells use; `abi` is right for
+   each entry. *Blocking* for a
    failing check or a manifest that misdescribes the Cell; *Minor* for an unclear `description`.
 3. **Architecture, framework and shape compatibility.** The code uses only instructions and
-   features of `arch`; the tests ran on that architecture. Each framework in `frameworks` is
+   features of `arch`; the tests ran on that architecture. A `generic` Cell has no
+   architecture-specific source or per-architecture branches, and there is test and benchmark
+   evidence for every gfx ID in `archs`, separately; an architecture without evidence is removed
+   from the claim. Every name in `precision` is tested. Each framework in `frameworks` is
    really supported and tested in that framework; an `independent` entry touches no framework
    object; a framework-specific Cell respects that framework's execution semantics (torch stream
    and allocator, `torch.compile` if claimed; XLA FFI buffer lifetime, `jit` and re-tracing). The
@@ -103,8 +108,7 @@ Each item lists what to verify and the usual severity of a violation.
    `shapes` claims no more than the tests validate (boundaries of every range, non-tile-multiple
    shapes); `shapes` is a prefilter, so the conditions it cannot express (strides, alignment,
    layout, divisibility, quantization format) are in `contract`, and requests outside them are
-   refused, not computed wrong and not forwarded silently; a declared `supports` is pure and
-   agrees with what the kernel refuses. An exact-shape Cell is not asked to generalize. Neither
+   refused, not computed wrong and not forwarded silently. An exact-shape Cell is not asked to generalize. Neither
    `arch` nor a Cell is introduced as a parameter of a public operator. *Blocking* for a claim
    beyond validation, silent wrong results, or an architecture parameter in a public API.
 4. **Numerical correctness.** Tests keep an independent reference that shares no code with any
@@ -160,7 +164,9 @@ Each item lists what to verify and the usual severity of a violation.
 10. **Shared component dependency boundaries.** Implementation code (`src/`, and whatever is
     neither a test nor a benchmark) imports and includes only the Cell's own files, declared
     `common_deps`, external libraries and (transitionally) existing shared helpers of the legacy
-    trees. Tests may use other implementations for comparison and benchmarks other Cells as
+    trees, each listed in `legacy_deps`. Read that list: it should name helpers, not a kernel
+    module, a dispatcher or a frontend, and a helper several Cells list is a candidate for a
+    common component. Tests may use other implementations for comparison and benchmarks other Cells as
     baselines; check that this is not used to hide implementation in `tests/` or `benchmark/`.
     Nothing under `primus_turbo/common/` depends on a Cell; components hold stable primitives only
     (no complete kernel, main loop, workload-specific logic, shape dispatch, autotuning,

@@ -66,13 +66,15 @@ def main(argv=None) -> int:
         )
     else:
         for c in cells:
+            archs = f" archs={','.join(c.archs)}" if c.arch == _cell.GENERIC else ""
             print(
-                f"{c.kernel_id}  backend={c.backend} precision={c.precision} layout={c.layout or '-'} "
-                f"frameworks={','.join(c.frameworks)} abi={c.abi} owner={c.owner} status={c.status}"
+                f"{c.kernel_id}{archs}  backend={c.backend} precision={','.join(c.precisions)} "
+                f"layout={c.layout or '-'} frameworks={','.join(c.frameworks)} owner={c.owner} "
+                f"status={c.status}"
             )
             print(f"    shapes (prefilter): {_shapes_text(c)}")
             for name, ref in c.entries.items():
-                print(f"    {name}: {ref}")
+                print(f"    {name}: {ref} (abi {c.abis[name]})")
     for error in errors:
         print(error, file=sys.stderr)
     return 1 if errors else 0

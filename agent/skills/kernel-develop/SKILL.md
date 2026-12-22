@@ -61,11 +61,17 @@ operators (`primus_turbo/pytorch/ops/`, `primus_turbo/jax/`) and their tests (`t
 
 Decide and record:
 
-- `arch`: the gfx ID you will validate on (`gfx942`, `gfx950`, `gfx1250`);
-- `precision`, and `layout` if the operation has several;
-- `shapes`: an exact shape, a few shapes, a range, or a general fallback, in the operation's own
-  fields (`m, n, k`; `ranks, tokens, hidden, experts`). `shapes` is a prefilter for candidates; the
-  conditions it cannot express go in `contract`;
+- `arch`: the gfx ID the code is written for and that you will validate on (`gfx942`, `gfx950`,
+  `gfx1250`). If the source does not depend on the architecture (Triton, a FlyDSL kernel that
+  takes the architecture as a parameter), use `arch: generic` and list in `archs` the gfx IDs you
+  will actually validate on; claim no architecture you cannot run on. Code that needs a different
+  source per architecture is one Cell per architecture;
+- `precision` (a list when one implementation handles several formats, each of them tested), and
+  `layout` if the operation has several;
+- `shapes`: an exact shape, a few shapes, a range, or a general fallback. Use the shape fields
+  the operator's existing Cells use (`python -m primus_turbo.kernels list --operator <op>`); the
+  first Cell of an operator chooses them (`m, n, k`; `ranks, tokens, hidden, experts`). `shapes`
+  is a prefilter for candidates; the conditions it cannot express go in `contract`;
 - `frameworks` and `abi`:
 
   | You are writing | `frameworks` | `abi` |
@@ -80,7 +86,9 @@ Decide and record:
   one implementation then serves both. It is not mandatory; a framework-specific Cell is fine when
   the kernel depends on torch's or XLA's execution model. Never create a framework directory, and
   never put a public operator, autograd rule, custom-op registration or JAX primitive in a Cell:
-  those stay in `primus_turbo/pytorch/`, `primus_turbo/jax/` and `csrc/`;
+  those stay in `primus_turbo/pytorch/`, `primus_turbo/jax/` and `csrc/`. When the entries of a
+  multi-kernel Cell are called differently, give `abi` per entry:
+  `abi: {create: python, dispatch: c, destroy: python}`;
 - the devices: one GPU, or the number of GPUs and ranks and the topology (intra-node, inter-node)
   the implementation is for.
 
@@ -180,7 +188,10 @@ Rules while writing the code:
 
 - **Implementation code is isolated.** `src/` (and any file that is not a test or a benchmark)
   imports and includes only the Cell's own files, components listed in `common_deps`, and external
-  libraries. **Never another Cell**, and do not edit one. If you need a helper another Cell has,
+  libraries. A shared helper of the existing trees (`primus_turbo.flydsl.utils...`) may be used
+  during the transition, and each such module must be listed in `legacy_deps`, or `check` fails;
+  never import a legacy kernel module to reuse its main loop. **Never another Cell**, and do not
+  edit one. If you need a helper another Cell has,
   copy it; propose a common component later, in its own PR, once it is stable and really shared
   ([`common/README.md`](../../../primus_turbo/common/README.md)). Tests may import other
   implementations to compare with, and benchmarks other Cells as baselines.
@@ -195,9 +206,9 @@ Rules while writing the code:
 - **Framework semantics.** Follow what the contract states for the framework: torch's current
   stream and allocator; for JAX, no assumption about buffer lifetime beyond the FFI call and
   correct behavior under `jit`. A framework-independent entry touches no framework object.
-- The Cell checks its own domain and refuses the rest. If you declare `supports`, it is a pure
-  function of the request (no GPU, no environment, no framework import) that agrees with what the
-  kernel refuses.
+- The Cell checks its own domain and refuses the rest. There is no `supports` manifest key yet
+  (it arrives with dispatch); if you write such a check, keep it a pure function inside `src/`
+  (no GPU, no environment, no framework import) that agrees with what the kernel refuses.
 - Memory safety: bounds and tails for shapes that are not tile multiples, 64-bit index arithmetic
   where sizes can exceed 2^31, no reads or writes outside the operands, no aliasing assumptions the
   contract does not state. Multi-GPU: no write into a peer's memory outside the region the protocol

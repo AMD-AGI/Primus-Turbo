@@ -162,7 +162,34 @@ def test_shapes_exact_set_range_and_fallback(tmp_path, shapes, covered, not_cove
         ({"team": "llm"}, "unknown key 'team'"),
         ({"arch": "mi355x"}, "arch must be a gfx ID"),
         ({"backend": "HIP"}, "backend must be a lowercase name"),
-        ({"precision": ["bf16", "fp16"]}, "precision must be a lowercase name"),
+        ({"precision": ["bf16", "bf16"]}, "precision must be a lowercase name, or a nonempty list"),
+        ({"precision": []}, "precision must be a lowercase name, or a nonempty list"),
+        ({"precision": ["BF16"]}, "precision must be a lowercase name, or a nonempty list"),
+        ({"arch": "generic"}, "a generic Cell lists the gfx IDs it was validated on"),
+        ({"archs": ["gfx942", "gfx950"]}, "archs belongs to a generic Cell; this one is for gfx950"),
+        ({"abi": {"entry": "python"}}, "abi is one name, or gives one for each named entry"),
+        (
+            {"entry": {"create": "src/entry.py:f", "run": "src/entry.py:g"}, "abi": {"create": "python"}},
+            "abi is one name, or gives one for each named entry",
+        ),
+        (
+            {"entry": {"create": "src/entry.py:f"}, "abi": {"create": "cuda"}},
+            "abi must be one of",
+        ),
+        (
+            {
+                "entry": {"create": "src/entry.py:f", "run": "src/entry.py:g"},
+                "abi": {"create": "python", "run": "c"},
+            },
+            "entry.run: abi c needs a native entry",
+        ),
+        ({"legacy_deps": "primus_turbo.flydsl.utils"}, "legacy_deps must be a list of distinct modules"),
+        ({"legacy_deps": ["torch.nn"]}, "legacy_deps must be a list of distinct modules of primus_turbo"),
+        ({"legacy_deps": ["primus_turbo/flydsl/utils"]}, "legacy_deps must be a list of distinct modules"),
+        (
+            {"legacy_deps": ["primus_turbo.kernels.gemm.gfx950.other.src"]},
+            "legacy_deps: primus_turbo.kernels.gemm.gfx950.other.src is not legacy code",
+        ),
         ({"layout": "N T"}, "layout must be a short name"),
         ({"shapes": []}, "shapes must be a nonempty list"),
         ({"shapes": [{"m": 0, "n": 1, "k": 1}]}, "shapes[0].m: a positive integer or [min, max]"),
@@ -193,9 +220,7 @@ def test_shapes_exact_set_range_and_fallback(tmp_path, shapes, covered, not_cove
         ({"entry": {}}, "entry must be one reference, or a nonempty mapping"),
         ({"entry": {"Dispatch": "src/entry.py:f"}}, "entry must be one reference, or a nonempty mapping"),
         ({"entry": {"dispatch": "src/entry.py:f", "combine": "src/missing.py:g"}}, "entry.combine file"),
-        ({"supports": "src/missing.py:supports"}, "supports file src/missing.py not found"),
-        ({"supports": "libcell.so:supports"}, "supports must be a Python file under src/"),
-        ({"supports": ["src/entry.py:supports"]}, "supports must be 'src/<file>.py:<function>'"),
+        ({"supports": "src/entry.py:supports"}, "unknown key 'supports'"),
         (
             {"build": "hipcc -I$COMMON/hip/mfma src/k.cu -o $OUT/libcell.so"},
             "build uses $COMMON/hip/mfma without declaring the component",
@@ -361,14 +386,82 @@ def test_relative_imports_stay_inside_the_cell(tmp_path):
     ]
 
 
-def test_a_cell_imports_itself_external_libraries_and_existing_utilities(tmp_path):
-    source = (
-        f"import torch\nimport triton.language as tl\nfrom {_OWN}.src import helper\n"
-        "from primus_turbo.common.logger import logger\nfrom primus_turbo.flydsl.utils import buffer_ops\n"
+def _legacy_tree(root):
+    for name in (
+        "common/logger.py",
+        "flydsl/utils/buffer_ops.py",
+        "flydsl/utils/prims.py",
+        "flydsl/gemm/k.py",
+    ):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("")
+
+
+_LEGACY_USE = (
+    f"import torch\nimport triton.language as tl\nimport primus_turbo\nfrom {_OWN}.src import helper\n"
+    "from primus_turbo.common.logger import logger\nfrom primus_turbo.flydsl.utils import buffer_ops\n"
+    "from primus_turbo.flydsl.utils.buffer_ops import load\n"
+)
+
+
+def test_a_cell_imports_itself_external_libraries_and_declared_legacy_code(tmp_path):
+    _legacy_tree(tmp_path)
+    deps = ["primus_turbo.common.logger", "primus_turbo.flydsl.utils.buffer_ops"]
+    make_cell(tmp_path, files={"src/entry.py": _LEGACY_USE, "src/helper.py": ""}, legacy_deps=deps)
+    assert kernels.check(tmp_path) == []
+    assert kernels.load(tmp_path / "kernels/gemm/gfx950/exact_4096", tmp_path).legacy_deps == deps
+    # a package covers what is in it
+    make_cell(
+        tmp_path,
+        files={
+            "src/entry.py": _LEGACY_USE + "from primus_turbo.flydsl.utils import prims\n",
+            "src/helper.py": "",
+        },
+        legacy_deps=["primus_turbo.common.logger", "primus_turbo.flydsl.utils"],
     )
-    make_cell(tmp_path, files={"src/entry.py": source, "src/helper.py": ""})
-    (tmp_path / "common").mkdir()
-    (tmp_path / "common" / "logger.py").write_text("logger = None\n")
+    assert kernels.check(tmp_path) == []
+
+
+def test_legacy_code_is_declared(tmp_path):
+    _legacy_tree(tmp_path)
+    where = "kernels/gemm/gfx950/exact_4096/src/entry.py: imports "
+    tail = " without declaring it in legacy_deps (code of primus_turbo outside kernels/ and the components)"
+    make_cell(tmp_path, files={"src/entry.py": _LEGACY_USE, "src/helper.py": ""})
+    assert kernels.check(tmp_path) == [
+        where + m + tail
+        for m in (
+            "primus_turbo.common.logger",
+            "primus_turbo.common.logger.logger",
+            "primus_turbo.flydsl.utils",
+            "primus_turbo.flydsl.utils.buffer_ops",
+            "primus_turbo.flydsl.utils.buffer_ops.load",
+        )
+    ]
+    # declaring one module does not cover its neighbours, nor an existing kernel
+    source = "from primus_turbo.flydsl.utils import buffer_ops, prims\nimport primus_turbo.flydsl.gemm.k\n"
+    make_cell(tmp_path, files={"src/entry.py": source}, legacy_deps=["primus_turbo.flydsl.utils.buffer_ops"])
+    assert kernels.check(tmp_path) == [
+        where + "primus_turbo.flydsl.utils.prims" + tail,
+        where + "primus_turbo.flydsl.gemm.k" + tail,
+    ]
+    # a declared module exists
+    make_cell(tmp_path, legacy_deps=["primus_turbo.flydsl.utils.gone"])
+    assert kernels.check(tmp_path) == [
+        "gemm/gfx950/exact_4096: legacy_deps: no module primus_turbo.flydsl.utils.gone"
+    ]
+    # a component is a common_deps entry, not a legacy one
+    make_component(tmp_path)
+    make_cell(tmp_path, legacy_deps=["primus_turbo.common.flydsl.buffer_ops"])
+    assert kernels.check(tmp_path) == [
+        "gemm/gfx950/exact_4096: legacy_deps: primus_turbo.common.flydsl.buffer_ops is a component; "
+        "list it in common_deps"
+    ]
+
+
+def test_tests_and_benchmarks_use_the_production_code_without_declaring_it(tmp_path):
+    _legacy_tree(tmp_path)
+    use = "from primus_turbo.flydsl.gemm import k\nfrom primus_turbo.pytorch.ops import gemm\n"
+    make_cell(tmp_path, files={"tests/test_correctness.py": use, "benchmark/bench.py": use})
     assert kernels.check(tmp_path) == []
 
 
@@ -478,17 +571,133 @@ def test_a_cell_can_hold_kernels_that_share_an_execution_protocol(tmp_path):
     assert kernels.load(make_cell(tmp_path), tmp_path).entries == {"entry": "src/entry.py:gemm_nt"}
 
 
-def test_supports_is_declared_and_never_called(tmp_path):
-    source = (
-        "def gemm_nt(a, b, out):\n    pass\n\n\ndef supports(request):\n    raise RuntimeError('called')\n"
-    )
-    path = make_cell(tmp_path, files={"src/entry.py": source}, supports="src/entry.py:supports")
+def test_one_abi_for_each_entry(tmp_path):
+    """A Python context with native kernels: the entries need not share a calling convention."""
+    entry = {
+        "create": "src/runtime.py:create",
+        "dispatch": "libcell.so:dispatch",
+        "combine": "libcell.so:combine",
+    }
+    abi = {"create": "python", "dispatch": "c", "combine": "c"}
+    path = make_cell(tmp_path, files={"src/runtime.py": ""}, entry=entry, abi=abi, build="make -C src")
     cell = kernels.load(path, tmp_path)
-    assert cell.supports == "src/entry.py:supports"
-    # covers() is the shape prefilter only; it does not consult supports
+    assert cell.abis == abi and cell.entries == entry
+    assert kernels.load(make_cell(tmp_path, "gemm/gfx950/single"), tmp_path).abis == {"entry": "python"}
+    # one name still covers every entry
+    entry = {"create": "src/runtime.py:create", "run": "src/entry.py:gemm_nt"}
+    path = make_cell(tmp_path, "gemm/gfx950/two", files={"src/runtime.py": ""}, entry=entry)
+    assert kernels.load(path, tmp_path).abis == {"create": "python", "run": "python"}
+    # an XLA FFI entry makes the Cell JAX's
+    abi = {"create": "python", "dispatch": "xla_ffi", "combine": "xla_ffi"}
+    entry = {
+        "create": "src/runtime.py:create",
+        "dispatch": "libcell.so:Dispatch",
+        "combine": "libcell.so:Combine",
+    }
+    path = make_cell(
+        tmp_path, "gemm/gfx950/ffi", files={"src/runtime.py": ""}, entry=entry, abi=abi, build="make"
+    )
+    with pytest.raises(CellError, match="abi xla_ffi is JAX's"):
+        kernels.load(path, tmp_path)
+    path = make_cell(
+        tmp_path,
+        "gemm/gfx950/ffi",
+        files={"src/runtime.py": ""},
+        entry=entry,
+        abi=abi,
+        build="make",
+        frameworks=["jax"],
+    )
+    assert kernels.load(path, tmp_path).frameworks == ["jax"]
+
+
+def test_several_precisions(tmp_path):
+    cell = kernels.load(make_cell(tmp_path, precision=["bf16", "fp16"]), tmp_path)
+    assert cell.precisions == ["bf16", "fp16"]
+    assert kernels.load(make_cell(tmp_path, "gemm/gfx950/one"), tmp_path).precisions == ["bf16"]
+
+
+def test_covers_is_a_shape_prefilter(tmp_path):
+    cell = kernels.load(make_cell(tmp_path), tmp_path)
     assert cell.covers({"m": 4096, "n": 4096, "k": 4096})
-    assert kernels.check(tmp_path) == []
     assert not cell.covers("4096x4096x4096") and not cell.covers(None)
+
+
+# ---- Cells that do not depend on the architecture ----
+
+
+def test_a_generic_cell_lists_the_architectures_it_was_validated_on(tmp_path):
+    path = make_cell(tmp_path, "gemm/generic/triton_persistent", archs=["gfx942", "gfx950"], backend="triton")
+    cell = kernels.load(path, tmp_path)
+    assert cell.kernel_id == "gemm/generic/triton_persistent"
+    assert cell.module == "primus_turbo.kernels.gemm.generic.triton_persistent"
+    assert cell.arch == "generic" and cell.archs == ["gfx942", "gfx950"]
+    make_cell(tmp_path, "gemm/gfx950/exact_4096")
+    make_cell(tmp_path, "gemm/gfx1250/wmma")
+    assert kernels.load(tmp_path / "kernels/gemm/gfx950/exact_4096", tmp_path).archs == ["gfx950"]
+    assert kernels.check(tmp_path) == []
+    # asking for an architecture finds its own Cells and the generic ones validated on it
+    ids = lambda arch: [c.kernel_id for c in kernels.discover(tmp_path, arch=arch)[0]]  # noqa: E731
+    assert ids("gfx950") == ["gemm/generic/triton_persistent", "gemm/gfx950/exact_4096"]
+    assert ids("gfx942") == ["gemm/generic/triton_persistent"]
+    assert ids("gfx1250") == ["gemm/gfx1250/wmma"]
+    assert ids("generic") == ["gemm/generic/triton_persistent"]
+    assert kernels.by_id("gemm/generic/triton_persistent", tmp_path).name == "triton_persistent"
+    # an invalid Cell of another architecture is not this query's error
+    make_cell(tmp_path, "gemm/gfx1250/wmma", owner=None)
+    assert kernels.discover(tmp_path, arch="gfx950")[1] == []
+    assert kernels.discover(tmp_path, arch="gfx1250")[1] == ["kernels/gemm/gfx1250/wmma: missing owner"]
+
+
+@pytest.mark.parametrize(
+    "archs, message",
+    [
+        (None, "a generic Cell lists the gfx IDs it was validated on"),
+        ([], "a generic Cell lists the gfx IDs it was validated on"),
+        ("gfx950", "a generic Cell lists the gfx IDs it was validated on"),
+        (["gfx950", "gfx950"], "a generic Cell lists the gfx IDs it was validated on"),
+        (["gfx950", "generic"], "a generic Cell lists the gfx IDs it was validated on"),
+        (["mi355x"], "a generic Cell lists the gfx IDs it was validated on"),
+    ],
+)
+def test_a_generic_cell_without_valid_archs_is_rejected(tmp_path, archs, message):
+    path = make_cell(tmp_path, "gemm/generic/triton_persistent", archs=archs)
+    with pytest.raises(CellError) as error:
+        kernels.load(path, tmp_path)
+    assert message in str(error.value)
+
+
+def test_generic_cells_are_isolated_like_the_others(tmp_path):
+    make_cell(tmp_path, "gemm/generic/shared", archs=["gfx950"], files={"src/tiles.h": ""})
+    use = "from primus_turbo.kernels.gemm.generic.shared.src import entry\n"
+    make_cell(
+        tmp_path, files={"src/entry.py": use, "src/k.cu": '#include "../../../generic/shared/src/tiles.h"\n'}
+    )
+    errors = kernels.check(tmp_path)
+    assert len(errors) == 3, errors
+    assert errors[-1].endswith("reaches into the Cell gemm/generic/shared")
+
+
+# ---- Cells of one operator are comparable ----
+
+
+def test_cells_of_one_operator_use_the_same_shape_fields(tmp_path):
+    make_cell(tmp_path, "gemm/gfx942/a")
+    make_cell(tmp_path, "gemm/gfx950/b", shapes=[{"m": [1, 8192], "n": 4096, "k": 4096}])
+    make_cell(tmp_path, "attention/gfx950/c", shapes=[{"batch": 1, "heads": 32, "seq": 4096, "dim": 128}])
+    assert kernels.check(tmp_path) == []
+    make_cell(tmp_path, "gemm/gfx950/d", shapes=[{"rows": 4096, "cols": 4096, "inner": 4096}])
+    make_cell(tmp_path, "gemm/generic/e", archs=["gfx950"], shapes=[{"m": 1, "n": 1}])
+    assert kernels.check(tmp_path) == [
+        "gemm/generic/e: shapes use the fields ['m', 'n'], but the Cells of operator gemm use "
+        "['k', 'm', 'n'] (as gemm/gfx942/a)",
+        "gemm/gfx950/d: shapes use the fields ['cols', 'inner', 'rows'], but the Cells of operator gemm use "
+        "['k', 'm', 'n'] (as gemm/gfx942/a)",
+    ]
+    # two Cells that disagree: the later one by kernel ID is the one reported
+    make_cell(tmp_path, "moe/gfx950/x", shapes=[{"tokens": 1, "experts": 8}])
+    make_cell(tmp_path, "moe/gfx950/y", shapes=[{"tokens": 1, "groups": 8}])
+    assert kernels.check(tmp_path)[-1].startswith("moe/gfx950/y: shapes use the fields ['groups', 'tokens']")
 
 
 # ---- nothing under kernels/ escapes the checks ----
@@ -519,8 +728,16 @@ def test_a_cell_without_a_manifest_is_reported(tmp_path):
         ("kernels/gemm/__init__.py", "kernels/gemm/__init__.py: not inside a Cell"),
         ("kernels/gemm/gfx950/shared.h", "kernels/gemm/gfx950/shared.h: not inside a Cell"),
         ("kernels/gemm/gfx950/__init__.py", "kernels/gemm/gfx950/__init__.py: not inside a Cell"),
-        ("kernels/gemm/flydsl/x/src/k.py", "kernels/gemm/flydsl/: the level below an operator is a gfx ID"),
-        ("kernels/gemm/mi355x/x/src/k.py", "kernels/gemm/mi355x/: the level below an operator is a gfx ID"),
+        (
+            "kernels/gemm/flydsl/x/src/k.py",
+            "kernels/gemm/flydsl/: the level below an operator is a gfx ID or",
+        ),
+        ("kernels/gemm/jax/x/src/k.py", "kernels/gemm/jax/: the level below an operator is a gfx ID or"),
+        (
+            "kernels/gemm/mi355x/x/src/k.py",
+            "kernels/gemm/mi355x/: the level below an operator is a gfx ID or",
+        ),
+        ("kernels/gemm/generic/x/src/k.py", "kernels/gemm/generic/x: has no manifest.yaml"),
         ("kernels/Gemm-fp8/gfx950/x/src/k.py", "kernels/Gemm-fp8/: an operator directory is a lowercase"),
     ],
 )
@@ -756,14 +973,25 @@ def test_command_line(tmp_path, capsys):
     assert main(["--root", str(tmp_path), "list", "--arch", "gfx942"]) == 0
     out = capsys.readouterr().out
     assert out.startswith(
-        "gemm/gfx942/general  backend=hip precision=bf16 layout=NT frameworks=pytorch abi=python "
+        "gemm/gfx942/general  backend=hip precision=bf16 layout=NT frameworks=pytorch "
         "owner=llm-team status=active\n    shapes (prefilter): k=1..65536 m=1..65536 n=1..65536\n"
-        "    entry: src/entry.py:gemm_nt\n"
+        "    entry: src/entry.py:gemm_nt (abi python)\n"
     )
     assert "m=1..65536" in out and "exact_4096" not in out
+    make_cell(tmp_path, "gemm/generic/portable", archs=["gfx942", "gfx950"], precision=["bf16", "fp16"])
+    assert main(["--root", str(tmp_path), "list", "--arch", "gfx942", "--operator", "gemm"]) == 0
+    assert (
+        "gemm/generic/portable archs=gfx942,gfx950  backend=hip precision=bf16,fp16 "
+        in capsys.readouterr().out
+    )
     assert main(["--root", str(tmp_path), "list", "--json"]) == 0
     listed = json.loads(capsys.readouterr().out)
-    assert [c["kernel_id"] for c in listed] == ["gemm/gfx942/general", "gemm/gfx950/exact_4096"]
+    assert [c["kernel_id"] for c in listed] == [
+        "gemm/generic/portable",
+        "gemm/gfx942/general",
+        "gemm/gfx950/exact_4096",
+    ]
+    assert listed[0]["archs"] == ["gfx942", "gfx950"] and listed[0]["precision"] == ["bf16", "fp16"]
     make_cell(tmp_path, "gemm/gfx950/bad", owner=None)
     assert main(["--root", str(tmp_path), "check"]) == 1
     assert "kernels/gemm/gfx950/bad: missing owner" in capsys.readouterr().err
