@@ -269,3 +269,51 @@ def mxfp6_apply_prologue_ref(
     if prologue == 2:
         return torch.ops.aten.gelu_backward(aux, pre, approximate="tanh")
     raise ValueError(f"unknown MXFP6 prologue {prologue}")
+
+
+def mxfp6_qk_norm_rope_backward_ref(x, dq, dk, dv, cos, sin, wq, wk, rstd_q, rstd_k, rotary_interleaved=True):
+    """Eager fp32 ``(d(mixed_qkv), dwq, dwk)``, the tensor ``quantize_mxfp6_qk_norm_rope_bwd`` packs
+    (rounded to ``x.dtype``) and its norm weights' gradients; same operand contract. ``rotary_interleaved``:
+    the RoPE pairs (2i, 2i + 1), else (i, i + head_dim / 2) (half-split). Checked against ``torch.autograd``
+    through an eager RMSNorm + RoPE of either kind in ``test_quantization_fp6_qk_norm_rope``."""
+    m, n = x.shape
+    d = wq.shape[0]
+    heads = n // (3 * d)
+    xf = x.float().view(m, heads, 3, d)
+    # The two members of every rotated pair on a last axis of 2: (2i, 2i + 1) or (i, i + d / 2).
+    if rotary_interleaved:
+        c = cos.float().view(m, 1, d // 2, 2)
+        s = sin.float().view(m, 1, d // 2, 2)
+    else:
+        c = cos.float().view(m, 1, 2, d // 2).transpose(-1, -2)
+        s = sin.float().view(m, 1, 2, d // 2).transpose(-1, -2)
+    out = torch.empty(m, heads, 3, d, dtype=torch.float32, device=x.device)
+    dws = []
+    for slot, (g, w, rstd) in enumerate(((dq, wq, rstd_q), (dk, wk, rstd_k))):
+        if rotary_interleaved:
+            gp = g.float().view(m, heads, d // 2, 2)
+        else:
+            gp = g.float().view(m, heads, 2, d // 2).transpose(-1, -2)
+        dn_lo = gp[..., 0] * c[..., 0] + gp[..., 1] * s[..., 1]
+        dn_hi = gp[..., 1] * c[..., 1] - gp[..., 0] * s[..., 0]
+        if rotary_interleaved:
+            dn = torch.stack((dn_lo, dn_hi), dim=-1).view(m, heads, d)
+        else:
+            dn = torch.cat((dn_lo, dn_hi), dim=-1)
+        r = rstd.view(m, heads, 1)
+        u = xf[:, :, slot] * r
+        wf = w.float().view(1, 1, d)
+        mean = (dn * wf * u).sum(-1, keepdim=True) / d
+        out[:, :, slot] = r * (dn * wf - u * mean)
+        dws.append((dn * u).sum((0, 1)))
+    out[:, :, 2] = dv.float().view(m, heads, d)
+    return out.view(m, n).to(x.dtype), dws[0], dws[1]
+
+
+def mxfp6_gate_mul_ref(x: torch.Tensor, gate: torch.Tensor, rows: str = "sbhd") -> torch.Tensor:
+    """``x * gate[m % B]`` (sbhd rows) or ``x * gate[m // S]`` (bshd rows, S = M / B) as
+    ``quantize_mxfp6_gate_mul`` forms it (fp32 product, one rounding)."""
+    b = gate.shape[0]
+    if rows == "bshd":
+        return (x.float().view(b, -1, x.shape[1]) * gate.float().unsqueeze(1)).view_as(x).to(x.dtype)
+    return (x.float().view(-1, b, x.shape[1]) * gate.float().unsqueeze(0)).view_as(x).to(x.dtype)
