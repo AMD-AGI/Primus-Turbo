@@ -26,13 +26,14 @@ from primus_turbo.pytorch.core.low_precision import (
     check_mxfp4_support,
     float4_e2m1fn_x2,
 )
-from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensor
+from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensor, QuantizedTensorPair
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp4_impl import (
     GroupedGEMMFP4FlyDSLBackend,
     GroupedGEMMFP4TritonBackend,
     GroupedGEMMFP4VariableKFlyDSLBackend,
     GroupedGEMMFP4VariableKKernelDispatcher,
     GroupedGEMMFP4VariableKTritonBackend,
+    grouped_gemm_fp4_impl,
     grouped_gemm_fp4_impl_meta,
     grouped_gemm_fp4_variable_k_impl_meta,
 )
@@ -707,6 +708,274 @@ def test_grouped_gemm_fp4_fp32_out_backward(group_lens_values, N, K, dtype):
     for name, got, expected in zip(("dgrad", "wgrad"), grads[torch.float32], grads[dtype]):
         assert got.dtype == dtype, f"{name} is {got.dtype}"
         assert torch.equal(got, expected), f"{name} differs from the 16-bit output's"
+
+
+# ----------------------------------------------------------------------------
+# Operands quantized elsewhere (e.g. weights quantized 1 x 32, as inference engines store them).
+# ----------------------------------------------------------------------------
+@pytest.mark.parametrize("B, M, N, K", GROUPED_GEMM_SHAPES_SMALL)
+@pytest.mark.parametrize("dtype", DTYPE_VALUES)
+def test_grouped_gemm_fp4_prequantized_1x32_weight(B, M, N, K, dtype):
+    """All four operands quantized outside the op, the weight 1 x 32 in both directions: the forward
+    reads them as given, and the backward trains on them."""
+    require_mxfp4()
+    if _check_hit_int32_limit(B, M, N, K):
+        pytest.skip("Shape hits int32 indexing limit (numel >= 2**31).")
+    torch.manual_seed(42)
+    device = "cuda:0"
+    group_lens = generate_grouped_gemm_group_lens(B, M, balance=False).to(device)
+    group_offs = torch.cat([torch.zeros(1, dtype=torch.int64, device=device), group_lens.cumsum(0)])
+    a = torch.randn((B * M, K), dtype=dtype, device=device, requires_grad=True)
+    b = torch.randn((B, N, K), dtype=dtype, device=device, requires_grad=True)
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+
+    qa, qb = _quantize_operands(a, b, group_lens, ScalingRecipe())
+    qa_t = QuantizedTensor.quantize(
+        a,
+        float4_e2m1fn_x2,
+        ScalingGranularity.MX_BLOCKWISE,
+        axis=-2,
+        group_lens=group_lens,
+        block_size=MXFP4_BLOCK_SIZE,
+        scaling_recipe=ScalingRecipe(use_rht=True),
+    )
+    qb_t = QuantizedTensor.quantize(
+        b,
+        float4_e2m1fn_x2,
+        ScalingGranularity.MX_BLOCKWISE,
+        axis=-2,
+        block_size=MXFP4_BLOCK_SIZE,
+        scaling_recipe=ScalingRecipe(),
+    )
+
+    out = grouped_gemm_fp4(
+        QuantizedTensorPair(qa, qa_t),
+        QuantizedTensorPair(qb, qb_t),
+        group_lens,
+        trans_b=True,
+        out_dtype=torch.float32,
+        config=_make_config(),
+    )
+    with torch.no_grad():
+        expected = grouped_gemm_fp4_impl(
+            qa.qdata,
+            qb.qdata,
+            qa.scale_inv,
+            qb.scale_inv,
+            group_lens,
+            qa.group_offs,
+            trans_a=False,
+            trans_b=True,
+            out_dtype=torch.float32,
+            granularity=ScalingGranularity.MX_BLOCKWISE.value,
+            num_cu=None,
+            default_backend=BackendType.TRITON.value,
+            group_offs_out=group_offs,
+        )[: B * M]
+    assert torch.equal(out, expected)
+    _assert_fp32_accumulation(out, _fp64_ref(qa, qb, group_lens))
+
+    out_ref = grouped_gemm_ref(a_ref, b_ref, group_lens, trans_b=True)
+    grad_out = torch.randn_like(out_ref)
+    out_ref.backward(grad_out)
+    out.backward(grad_out.float())
+
+    a_grad_snr = compute_snr(a_ref.grad, qa.grad)
+    b_grad_snr = compute_snr(b_ref.grad, qb.grad)
+    print(f"[1x32] AGrad-SNR={a_grad_snr:.2f} dB  BGrad-SNR={b_grad_snr:.2f} dB")
+    assert a_grad_snr > SNR_THRESHOLD, f"a_grad_snr={a_grad_snr:.2f} too low"
+    assert b_grad_snr > SNR_THRESHOLD, f"b_grad_snr={b_grad_snr:.2f} too low"
+
+
+@pytest.mark.parametrize(
+    "label, accepted",
+    [
+        pytest.param(dict(scaling_recipe=ScalingRecipe(use_2d_block=True)), True, id="2d-block"),
+        pytest.param(dict(scaling_recipe=ScalingRecipe(use_sr=True)), True, id="sr"),
+        pytest.param(dict(scale_rounding_mode=2), True, id="scale-rounding-2"),
+        pytest.param(dict(scaling_recipe=ScalingRecipe(use_rht=True)), False, id="rht"),
+        pytest.param(
+            dict(scaling_recipe=ScalingRecipe(shuffle_scale=True, shuffle_out=True)), False, id="shuffled"
+        ),
+    ],
+)
+def test_grouped_gemm_fp4_prequantized_weight_label(label, accepted):
+    """A pre-quantized weight is checked for what the GEMM reads only. The same codes and scales
+    labelled 2-D block, stochastic rounding or another ``scale_rounding_mode`` give the same output;
+    an RHT, which cancels only against an operand that has it too, or a shuffled layout is refused."""
+    require_mxfp4()
+    torch.manual_seed(42)
+    device = "cuda:0"
+    group_lens = torch.tensor((256, 0, 640, 128), dtype=torch.int64, device=device)
+    a = torch.randn((1024, 256), dtype=torch.bfloat16, device=device)
+    b = torch.randn((4, 512, 256), dtype=torch.bfloat16, device=device)
+    qa, qb = _quantize_operands(a, b, group_lens, ScalingRecipe())
+    labelled = QuantizedTensor(
+        qb.qdata,
+        qb.scale_inv,
+        shape=qb.shape,
+        orig_dtype=qb.dtype,
+        dest_dtype=float4_e2m1fn_x2,
+        granularity=qb.granularity,
+        block_size=qb.block_size,
+        quantized_axis=-1,
+        **{"scaling_recipe": ScalingRecipe(), **label},
+    )
+    config = _make_config()
+
+    with torch.no_grad():
+        if not accepted:
+            with pytest.raises(AssertionError, match="use_rht, shuffle_scale or shuffle_out"):
+                grouped_gemm_fp4(qa, labelled, group_lens, trans_b=True, config=config)
+            return
+        out = grouped_gemm_fp4(qa, labelled, group_lens, trans_b=True, config=config)
+        expected = grouped_gemm_fp4(qa, qb, group_lens, trans_b=True, config=config)
+    assert torch.equal(out, expected)
+
+
+def test_grouped_gemm_fp4_prequantized_a_t_needs_rht():
+    """The col-wise ``a`` meets the gradient's col-wise copy in the wgrad, which carries the RHT, so
+    it must carry it too."""
+    require_mxfp4()
+    torch.manual_seed(42)
+    device = "cuda:0"
+    group_lens = torch.tensor((256, 0, 640, 128), dtype=torch.int64, device=device)
+    a = torch.randn((1024, 256), dtype=torch.bfloat16, device=device, requires_grad=True)
+    b = torch.randn((4, 512, 256), dtype=torch.bfloat16, device=device, requires_grad=True)
+    qa, qb = _quantize_operands(a, b, group_lens, ScalingRecipe())
+    qa_t = QuantizedTensor.quantize(
+        a,
+        float4_e2m1fn_x2,
+        ScalingGranularity.MX_BLOCKWISE,
+        axis=-2,
+        group_lens=group_lens,
+        block_size=MXFP4_BLOCK_SIZE,
+        scaling_recipe=ScalingRecipe(),
+    )
+
+    with pytest.raises(AssertionError, match="use_rht, shuffle_scale or shuffle_out"):
+        grouped_gemm_fp4(QuantizedTensorPair(qa, qa_t), qb, group_lens, trans_b=True, config=_make_config())
+
+
+@pytest.mark.parametrize("unpadded", ["a", "b"])
+def test_grouped_gemm_fp4_prequantized_contraction_must_be_padded(unpadded):
+    """The GEMMs contract in steps of 128, so an operand of K = 160 stored without the zero padding to
+    256 would lose its last 32 columns; it is refused."""
+    require_mxfp4()
+    torch.manual_seed(42)
+    device = "cuda:0"
+    K = 160
+    group_lens = torch.tensor((256, 0, 640, 128), dtype=torch.int64, device=device)
+    a = torch.randn((1024, K), dtype=torch.bfloat16, device=device)
+    b = torch.randn((4, 512, K), dtype=torch.bfloat16, device=device)
+    operands = dict(zip("ab", _quantize_operands(a, b, group_lens, ScalingRecipe())))
+    q = operands[unpadded]
+    assert q.qdata.shape[-1] * 2 == 256
+    grouped = {}
+    if unpadded == "a":
+        grouped = dict(
+            is_grouped_tensor=True,
+            orig_group_lens=group_lens,
+            orig_group_offs=q.group_offs,
+            group_lens=group_lens,
+            group_offs=q.group_offs,
+        )
+    operands[unpadded] = QuantizedTensor(
+        q.qdata[..., : K // 2].contiguous(),
+        q.scale_inv[..., : K // MXFP4_BLOCK_SIZE].contiguous(),
+        shape=q.shape,
+        orig_dtype=q.dtype,
+        dest_dtype=float4_e2m1fn_x2,
+        granularity=q.granularity,
+        block_size=q.block_size,
+        scaling_recipe=q.scaling_recipe,
+        quantized_axis=-1,
+        **grouped,
+    )
+
+    with torch.no_grad(), pytest.raises(AssertionError, match="zero-padded to a multiple of 128"):
+        grouped_gemm_fp4(operands["a"], operands["b"], group_lens, trans_b=True, config=_make_config())
+
+
+@pytest.mark.parametrize("trained", ["a", "b"])
+def test_grouped_gemm_fp4_prequantized_only_data_t_requires_grad(trained):
+    """An operand pair whose col-wise copy alone requires grad still gives an output with a graph, so
+    its backward must run. It returns no gradient for the col-wise copy."""
+    require_mxfp4()
+    torch.manual_seed(42)
+    device = "cuda:0"
+    group_lens = torch.tensor((256, 0, 640, 128), dtype=torch.int64, device=device)
+    a = torch.randn((1024, 256), dtype=torch.bfloat16, device=device)
+    b = torch.randn((4, 512, 256), dtype=torch.bfloat16, device=device)
+    qa, qb = _quantize_operands(a, b, group_lens, ScalingRecipe())
+    col_wise = dict(axis=-2, block_size=MXFP4_BLOCK_SIZE)
+    qa_t = QuantizedTensor.quantize(
+        a.requires_grad_(trained == "a"),
+        float4_e2m1fn_x2,
+        ScalingGranularity.MX_BLOCKWISE,
+        group_lens=group_lens,
+        scaling_recipe=ScalingRecipe(use_rht=True),
+        **col_wise,
+    )
+    qb_t = QuantizedTensor.quantize(
+        b.requires_grad_(trained == "b"),
+        float4_e2m1fn_x2,
+        ScalingGranularity.MX_BLOCKWISE,
+        scaling_recipe=ScalingRecipe(),
+        **col_wise,
+    )
+    data_t = {"a": qa_t, "b": qb_t}[trained]
+    assert data_t.requires_grad and not (qa.requires_grad or qb.requires_grad)
+
+    out = grouped_gemm_fp4(
+        QuantizedTensorPair(qa, qa_t),
+        QuantizedTensorPair(qb, qb_t),
+        group_lens,
+        trans_b=True,
+        config=_make_config(),
+    )
+    out.backward(torch.ones_like(out))
+    assert data_t.grad is None
+
+
+@pytest.mark.parametrize("no_backward", ["no_grad", "no_requires_grad"])
+def test_grouped_gemm_fp4_prequantized_no_backward(monkeypatch, no_backward):
+    """With no backward to follow, pre-quantized operands without ``data_t`` are not dequantized and
+    quantized again for one, and the output is the one a training forward gets."""
+    require_mxfp4()
+    torch.manual_seed(42)
+    device = "cuda:0"
+    group_lens = torch.tensor((256, 0, 640, 128), dtype=torch.int64, device=device)
+    a = torch.randn((1024, 256), dtype=torch.bfloat16, device=device, requires_grad=True)
+    b = torch.randn((4, 512, 256), dtype=torch.bfloat16, device=device, requires_grad=True)
+    qa, qb = _quantize_operands(a, b, group_lens, ScalingRecipe())
+    config = _make_config()
+
+    calls = []
+    quantize, dequantize = QuantizedTensor.quantize, QuantizedTensor.dequantize
+
+    def counted_quantize(cls, *args, **kwargs):
+        calls.append("quantize")
+        return quantize(*args, **kwargs)
+
+    def counted_dequantize(self):
+        calls.append("dequantize")
+        return dequantize(self)
+
+    monkeypatch.setattr(QuantizedTensor, "quantize", classmethod(counted_quantize))
+    monkeypatch.setattr(QuantizedTensor, "dequantize", counted_dequantize)
+
+    if no_backward == "no_grad":
+        with torch.no_grad():
+            out = grouped_gemm_fp4(qa, qb, group_lens, trans_b=True, config=config)
+    else:
+        out = grouped_gemm_fp4(qa.detach(), qb.detach(), group_lens, trans_b=True, config=config)
+    assert calls == []
+
+    train_out = grouped_gemm_fp4(qa, qb, group_lens, trans_b=True, config=config)
+    assert sorted(calls) == ["dequantize", "dequantize", "quantize", "quantize"]
+    assert torch.equal(out, train_out)
 
 
 # ----------------------------------------------------------------------------

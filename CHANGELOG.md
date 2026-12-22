@@ -85,6 +85,10 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - `grouped_gemm_fp4(..., out_dtype=torch.float32)` returns the FP32 accumulators, for a framework that
   applies the activation and the router weights before rounding to 16 bits. An FP32 output runs on the
   Triton backend; 16-bit outputs are unchanged.
+- `grouped_gemm_fp4` takes operands quantized elsewhere, for example MoE weights in 1x32 blocks as
+  inference engines store them: a pre-quantized operand is checked for the layout the kernels read, no
+  longer for how its scales were chosen. One that is not zero-padded to a multiple of 128 along the
+  contraction is refused.
 
 ### Performance
 

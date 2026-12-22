@@ -77,7 +77,11 @@ y = turbo.ops.grouped_mlp_fp4(
 
 Already-quantized operands: every GEMM op also takes a `QuantizedTensor` (or a
 `QuantizedTensorPair` with its column-wise copy), and then skips that quantization. This is how a
-framework caches the quantized weights across micro-batches.
+framework caches the quantized weights across micro-batches. `grouped_gemm_fp4` holds such an
+operand only to what its GEMMs read (MX blocks of 32 along the contraction, zero-padded there to a
+multiple of 128, the RHT on the column-wise copy of `a` alone, no shuffled layout), so it also takes
+weights quantized 1 × 32, as inference engines store MoE weights, and scales from any
+`scale_rounding_mode`. When no backward follows, it does not derive a missing column-wise copy.
 
 Full example: [Examples § MXFP4 GEMM](../examples.md#35-mxfp4-gemm).
 
