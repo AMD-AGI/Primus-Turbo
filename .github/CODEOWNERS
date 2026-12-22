@@ -1,5 +1,5 @@
 
-* @wenxie-amd @Xiaoming-AMD @xiaobochen-amd @RuibinCheung @lhzhang333 @lorri-rao
+* @wenxie-amd @Xiaoming-AMD @xiaobochen-amd @RuibinCheung @lhzhang333 @lorri-rao @jasainio
 
 # Diffusion (FLUX / DiT / adaLN) code also requests review from @jasainio.
 # CODEOWNERS uses the last matching pattern only, so the default owners are repeated here.
