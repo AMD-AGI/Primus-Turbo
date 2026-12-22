@@ -16,8 +16,8 @@
 The kernels use FlyDSL APIs that earlier releases lack (``fx.ceildiv``, integer ``fx.max`` /
 ``fx.min``, ``fx.to_llvm_ptr``, ``fx.gpu.shuffle_xor``, the async LDS-to-global store) and
 gfx1250 ops whose API is not stable across releases (the Tensor Data Mover atom and wait,
-``s_wait_dscnt``, ``ds_load_tr16_b128``). FLYDSL_REQUIREMENT admits the 0.3.4.x patch releases
-from 0.3.4.1 on; the generated code has been verified on 0.3.4.1.
+``s_wait_dscnt``, ``ds_load_tr16_b128``). FLYDSL_REQUIREMENT is setup.py's range, 0.3.4.1 on
+without the 0.4 line; the numeric tests pass on MI455X under 0.3.4.1 and 0.5.0 to 0.5.5.
 ``flydsl_unavailable_reason`` lets the attention gate decline, so the dispatcher falls back to
 another backend, when the importable flydsl is missing or another release. Every module of this
 package that imports flydsl calls ``require_flydsl`` first, so a direct import fails with an
@@ -27,8 +27,8 @@ ImportError that says why. This module imports nothing but the standard library 
 import re
 from typing import Optional
 
-FLYDSL_REQUIREMENT = ">=0.3.4.1,<0.3.5"
-_MIN, _END = (0, 3, 4, 1), (0, 3, 5)
+FLYDSL_REQUIREMENT = ">=0.3.4.1,!=0.4.*,<0.6"
+_MIN, _END, _EXCLUDED_MINOR = (0, 3, 4, 1), (0, 6), (0, 4)
 # version string -> satisfies FLYDSL_REQUIREMENT. A plain dict, not functools.lru_cache: the gate
 # runs inside torch.compile'd regions, and Dynamo warns on (and ignores) lru_cache wrappers.
 _CHECKED = {}
@@ -50,7 +50,7 @@ def _satisfies(version: str) -> bool:
         if m is None:
             return False
         release = tuple(int(x) for x in m.group(1).split("."))
-        return _MIN <= release < _END
+        return _MIN <= release < _END and release[:2] != _EXCLUDED_MINOR
     try:
         # prereleases=True: a dev build after 0.3.4.1 is fine; PEP 440 still keeps
         # 0.3.4.1.dev0 / 0.3.4.1rc1 (before 0.3.4.1) and 0.3.5 pre-releases out, and ignores

@@ -672,18 +672,20 @@ def test_min_skv_boundary_takes_v4_from_1024(monkeypatch, sk, expect_v4):
 # allow-list of aiter's fwd_hd128_bf16.co (host only)
 # ---------------------------------------------------------------------------------------------
 
-_GOOD_SHA1 = "d5477fe7829620ab364f4bf0ec39299e376f13bc"  # aiter v0.1.28 and later
+_GOOD_SHA1 = "d5477fe7829620ab364f4bf0ec39299e376f13bc"  # aiter v0.1.28 to v0.1.30
+_GOOD_SHA1_V0_1_31 = "0832f3247cc9a5182323b030b5bafced54198082"  # aiter v0.1.31
 _RACY_SHA1 = "c527bf4fb6a578e86bed5c71d56d64abdae16487"  # aiter v0.1.24.post1 .. v0.1.27
 
 
 def test_allow_list_constants():
-    assert impl._V4_OBJECT_SHA1_GOOD == frozenset({_GOOD_SHA1})
+    assert impl._V4_OBJECT_SHA1_GOOD == frozenset({_GOOD_SHA1, _GOOD_SHA1_V0_1_31})
     assert _RACY_SHA1 in impl._V4_OBJECT_SHA1_RACY
     assert not impl._V4_OBJECT_SHA1_GOOD & impl._V4_OBJECT_SHA1_RACY
 
 
 def test_object_verdict_by_sha1():
     assert impl._v4_object_sha1_verdict(_GOOD_SHA1) == (True, "")
+    assert impl._v4_object_sha1_verdict(_GOOD_SHA1_V0_1_31) == (True, "")
     ok, why = impl._v4_object_sha1_verdict(_RACY_SHA1)
     assert not ok and "race" in why and _RACY_SHA1[:8] in why
     ok, why = impl._v4_object_sha1_verdict("0" * 40)
