@@ -205,6 +205,10 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   (was `attention_flydsl_gfx1250_impl`). Ops, entry points, kernel names, environment variables and
   feature names are unchanged; the manifest `primus_turbo/arch/gfx1250.py` lists the current paths
   ([#825](https://github.com/AMD-AGI/Primus-Turbo/pull/825)).
+- FlyDSL: the package requires `flydsl>=0.3.4.1,!=0.4.*,<0.7` instead of `<0.6`, and imports under
+  FlyDSL 0.6, which AITER pins since v0.1.33 and which removed `flydsl.utils.smem_allocator`; that
+  allocator is now `primus_turbo.flydsl.utils.smem_allocator`. The FlyDSL attention kernels on MI455X
+  are not validated on 0.6 and fall back to another backend there.
 
 ## v0.8.0 — 2026/12/08
 

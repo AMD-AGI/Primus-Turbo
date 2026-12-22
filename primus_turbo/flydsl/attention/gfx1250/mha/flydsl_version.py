@@ -16,8 +16,9 @@
 The kernels use FlyDSL APIs that earlier releases lack (``fx.ceildiv``, integer ``fx.max`` /
 ``fx.min``, ``fx.to_llvm_ptr``, ``fx.gpu.shuffle_xor``, the async LDS-to-global store) and
 gfx1250 ops whose API is not stable across releases (the Tensor Data Mover atom and wait,
-``s_wait_dscnt``, ``ds_load_tr16_b128``). FLYDSL_REQUIREMENT is setup.py's range, 0.3.4.1 on
-without the 0.4 line; the numeric tests pass on MI455X under 0.3.4.1 and 0.5.0 to 0.5.5.
+``s_wait_dscnt``, ``ds_load_tr16_b128``). FLYDSL_REQUIREMENT is 0.3.4.1 on without the 0.4 line
+and before 0.6 (setup.py also admits 0.6, which this gate declines); the numeric tests pass on
+MI455X under 0.3.4.1 and 0.5.0 to 0.5.5.
 ``flydsl_unavailable_reason`` lets the attention gate decline, so the dispatcher falls back to
 another backend, when the importable flydsl is missing or another release. Every module of this
 package that imports flydsl calls ``require_flydsl`` first, so a direct import fails with an
