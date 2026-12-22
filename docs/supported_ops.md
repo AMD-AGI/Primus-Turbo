@@ -50,6 +50,7 @@ notes; the kernel backend behind each cell is in
 | | FP8 rowwise | ✅ | ✅ | ✅ | |
 | | FP8 blockwise | ✅ | ✅ | ✅ | |
 | | MXFP8 | — | ✅ | ✅ | gfx1250: E4M3, BF16 inputs and output, weight dims multiples of 16. gfx950: torch.compile traceable for plain BF16 / FP16 inputs and output |
+| `linear_fp8` | FP8 tensorwise | ✅ | ✅ | — | `x @ W^T + b` on the tensorwise `gemm_fp8` GEMMs as one operator, bias included, whose output an activation-checkpoint keep list saves (`LINEAR_FP8_KEPT_OPS`); dynamic scales, or stored per-operand scales (delayed scaling, kept by the caller); NN or NT input-gradient GEMM; torch.compile traceable |
 | `gemm_fp4` | MXFP4 | — | ✅ | — | torch.compile traceable for plain BF16 / FP16 inputs and output, without stochastic rounding or a fused gradient accumulation. See [MXFP4 training](./features/mxfp4.md) |
 | `gemm_fp6` | MXFP6 (E2M3) | — | ✅ | — | M, N, K multiples of 256 |
 | `mlp_fp4` | MXFP4 | — | ✅ | — | Dense GLU MLP with fused activation. See [MXFP4 training](./features/mxfp4.md) |
@@ -190,6 +191,7 @@ registration order, with the arch / format limits from each backend's `can_handl
 |---|---|
 | `gemm` | HIPBLASLT, TRITON |
 | `gemm_fp8` | TURBO (MXFP8, gfx950), HIPBLASLT (tensorwise; MXFP8 on gfx950 only), CK (tensorwise / rowwise / blockwise; not gfx1250), TRITON (tensorwise / rowwise / blockwise), FLYDSL (tensorwise / MXFP8 on gfx950; MXFP8 on gfx1250) |
+| `linear_fp8` | The tensorwise `gemm_fp8` GEMMs (backend as for `gemm_fp8`) |
 | `gemm_fp4` | AITER (gfx950, NT layout), HIPBLASLT (not gfx942), FLYDSL (gfx950) |
 | `gemm_fp6` | FLYDSL (default, native kernel; gfx950), FLYDSL_HYBRID (opt-in: FlyDSL kernels with a generated asm hot loop, used and auto-tuned only where a pin, `Float6QuantConfig.default_backend` or an MXFP6 autotune request (`fp6:autotune`) names it; `PRIMUS_TURBO_AUTO_TUNE=1` alone does not; gfx950), AITER (gfx950) |
 | `mlp_fp6` | The `gemm_fp6` GEMMs (backend as for `gemm_fp6`); the bias + GELU packer is a C++ extension kernel (gfx950) |
