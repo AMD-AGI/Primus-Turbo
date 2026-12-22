@@ -9,7 +9,13 @@ import sys
 import pytest
 import torch
 
-from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.pytorch.core.backend import (
+    BackendType,
+    GlobalBackendManager,
+    PrecisionType,
+    dispatch_report,
+    reset_dispatch_report,
+)
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
     Float4QuantConfig,
@@ -22,9 +28,12 @@ from primus_turbo.pytorch.core.low_precision import (
 )
 from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensor
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp4_impl import (
+    GroupedGEMMFP4FlyDSLBackend,
+    GroupedGEMMFP4TritonBackend,
     GroupedGEMMFP4VariableKFlyDSLBackend,
     GroupedGEMMFP4VariableKKernelDispatcher,
     GroupedGEMMFP4VariableKTritonBackend,
+    grouped_gemm_fp4_impl_meta,
     grouped_gemm_fp4_variable_k_impl_meta,
 )
 from primus_turbo.pytorch.ops.grouped_gemm_fp4 import grouped_gemm_fp4
@@ -263,6 +272,50 @@ def test_grouped_gemm_fp4_variable_k_dispatch_contract(monkeypatch):
                 "default_backend": BackendType.FLYDSL.value,
             }
         )
+
+
+def test_grouped_gemm_fp4_fp32_out_dispatch_contract(monkeypatch):
+    """Triton stores the FP32 accumulators as they are; FlyDSL takes the same inputs at 16 bits only."""
+    fp4_dtype = float4_e2m1fn_x2 if float4_e2m1fn_x2 is not None else torch.uint8
+    monkeypatch.setattr(
+        "primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp4_impl.float4_e2m1fn_x2",
+        fp4_dtype,
+    )
+    monkeypatch.setattr(
+        "primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp4_impl.is_gfx942", lambda: False
+    )
+    monkeypatch.setattr(
+        "primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp4_impl.is_gfx950", lambda: True
+    )
+
+    kwargs = dict(
+        a=torch.empty((256, 128), device="meta", dtype=fp4_dtype),
+        b=torch.empty((4, 128, 128), device="meta", dtype=fp4_dtype),
+        a_scales=torch.empty((256, 8), device="meta", dtype=torch.uint8),
+        b_scales=torch.empty((4, 128, 8), device="meta", dtype=torch.uint8),
+        group_lens=torch.empty((4,), device="meta", dtype=torch.int64),
+        group_offs=torch.empty((5,), device="meta", dtype=torch.int64),
+        trans_a=False,
+        trans_b=True,
+        out_dtype=torch.float32,
+        granularity=ScalingGranularity.MX_BLOCKWISE,
+        num_cu=None,
+    )
+
+    assert GroupedGEMMFP4TritonBackend.can_handle(**kwargs)
+    assert not GroupedGEMMFP4FlyDSLBackend.can_handle(**kwargs)
+    for out_dtype in DTYPE_VALUES:
+        assert GroupedGEMMFP4FlyDSLBackend.can_handle(**{**kwargs, "out_dtype": out_dtype})
+
+    out = grouped_gemm_fp4_impl_meta(
+        **{
+            **kwargs,
+            "granularity": ScalingGranularity.MX_BLOCKWISE.value,
+            "default_backend": BackendType.TRITON.value,
+        }
+    )
+    assert out.shape == (256, 128)
+    assert out.dtype == torch.float32
 
 
 def _run(B, M, N, K, dtype):
@@ -512,6 +565,148 @@ def test_grouped_gemm_fp4_zero_group_lens(dtype, group_lens_values, N, K):
     assert out_snr > SNR_THRESHOLD, f"out_snr={out_snr:.2f} too low"
     assert a_grad_snr > SNR_THRESHOLD, f"a_grad_snr={a_grad_snr:.2f} too low"
     assert b_grad_snr > SNR_THRESHOLD, f"b_grad_snr={b_grad_snr:.2f} too low"
+
+
+# ----------------------------------------------------------------------------
+# FP32 output: the accumulators, not rounded to 16 bits.
+# ----------------------------------------------------------------------------
+FP32_OUT_CASES = [
+    pytest.param((0, 1, 255, 257, 0, 513), 256, 256, id="empty-ragged"),
+    pytest.param((128, 384, 0, 512), 160, 96, id="unaligned-nk"),
+    pytest.param((1024, 640, 384, 1024), 2048, 1536, id="moe"),
+]
+
+
+@pytest.fixture
+def dispatch_state():
+    GlobalBackendManager.reset()
+    reset_dispatch_report()
+    yield
+    GlobalBackendManager.reset()
+    reset_dispatch_report()
+
+
+def _fp4_gemm_choices():
+    """``{(backend, source): calls}`` of the grouped MXFP4 forward / dgrad GEMM since the last reset."""
+    return {
+        (r["backend"], r["source"]): r["calls"]
+        for r in dispatch_report()
+        if r["dispatcher"] == "GroupedGEMMFP4KernelDispatcher"
+    }
+
+
+def _quantize_operands(a, b, group_lens, b_scaling_recipe):
+    qa = QuantizedTensor.quantize(
+        a,
+        float4_e2m1fn_x2,
+        ScalingGranularity.MX_BLOCKWISE,
+        axis=-1,
+        group_lens=group_lens,
+        block_size=MXFP4_BLOCK_SIZE,
+        scaling_recipe=ScalingRecipe(),
+    )
+    qb = QuantizedTensor.quantize(
+        b,
+        float4_e2m1fn_x2,
+        ScalingGranularity.MX_BLOCKWISE,
+        axis=-1,
+        block_size=MXFP4_BLOCK_SIZE,
+        scaling_recipe=b_scaling_recipe,
+    )
+    return qa, qb
+
+
+def _fp64_ref(qa, qb, group_lens):
+    """The per-group product of the dequantized operands, in FP64."""
+    a, b = qa.dequantize().double(), qb.dequantize().double()
+    offs = [0, *torch.cumsum(group_lens, 0).tolist()]
+    return torch.cat([a[offs[g] : offs[g + 1]] @ b[g].T for g in range(len(offs) - 1)])
+
+
+def _assert_fp32_accumulation(out, ref):
+    """E2M1 x E8M0 products are exact in FP32, so only the summation order separates ``out`` from the
+    FP64 product: orders of magnitude below the ~1e-3 (bf16) / ~3e-4 (fp16) of a 16-bit rounding."""
+    assert out.dtype == torch.float32
+    assert out.shape == ref.shape
+    err = ((out.double() - ref).norm() / ref.norm()).item()
+    assert err < 1e-5, f"relative error {err:.3g} against the FP64 product"
+
+
+@pytest.mark.parametrize("group_lens_values, N, K", FP32_OUT_CASES)
+@pytest.mark.parametrize("dtype", DTYPE_VALUES)
+def test_grouped_gemm_fp4_fp32_out(dispatch_state, group_lens_values, N, K, dtype):
+    """``out_dtype=torch.float32`` returns the accumulators, on TRITON as the default backend (not a
+    fallback from FLYDSL, which would warn or raise under ``PRIMUS_TURBO_STRICT_DISPATCH=1``)."""
+    require_mxfp4()
+    torch.manual_seed(42)
+    device = "cuda:0"
+    group_lens = torch.tensor(group_lens_values, dtype=torch.int64, device=device)
+    a = torch.randn((sum(group_lens_values), K), dtype=dtype, device=device)
+    b = torch.randn((len(group_lens_values), N, K), dtype=dtype, device=device)
+    qa, qb = _quantize_operands(a, b, group_lens, ScalingRecipe(use_2d_block=True))
+    config = _make_config()
+
+    with torch.no_grad():
+        out = grouped_gemm_fp4(qa, qb, group_lens, trans_b=True, out_dtype=torch.float32, config=config)
+
+    _assert_fp32_accumulation(out, _fp64_ref(qa, qb, group_lens))
+    assert _fp4_gemm_choices() == {("TRITON", "default"): 1}
+
+
+@pytest.mark.parametrize("group_lens_values, N, K", FP32_OUT_CASES)
+@pytest.mark.parametrize("dtype", DTYPE_VALUES)
+def test_grouped_gemm_fp4_fp32_out_rounds_to_16bit(dispatch_state, group_lens_values, N, K, dtype):
+    """On TRITON a 16-bit output is the FP32 one rounded: the store is the only step that differs."""
+    require_mxfp4()
+    torch.manual_seed(42)
+    device = "cuda:0"
+    group_lens = torch.tensor(group_lens_values, dtype=torch.int64, device=device)
+    a = torch.randn((sum(group_lens_values), K), dtype=dtype, device=device)
+    b = torch.randn((len(group_lens_values), N, K), dtype=dtype, device=device)
+    qa, qb = _quantize_operands(a, b, group_lens, ScalingRecipe(use_2d_block=True))
+    config = _make_config()
+
+    GlobalBackendManager.set_grouped_gemm_backend(BackendType.TRITON, PrecisionType.FP4)
+    with torch.no_grad():
+        out = grouped_gemm_fp4(qa, qb, group_lens, trans_b=True, out_dtype=torch.float32, config=config)
+        out_16 = grouped_gemm_fp4(qa, qb, group_lens, trans_b=True, out_dtype=dtype, config=config)
+
+    assert out_16.dtype == dtype
+    assert torch.equal(out.to(dtype), out_16)
+
+
+@pytest.mark.parametrize(
+    "group_lens_values, N, K",
+    [
+        pytest.param((0, 1, 255, 257, 0, 513), 256, 256, id="empty-ragged"),
+        pytest.param((512, 128, 384, 1024), 512, 768, id="moe"),
+    ],
+)
+@pytest.mark.parametrize("dtype", DTYPE_VALUES)
+def test_grouped_gemm_fp4_fp32_out_backward(group_lens_values, N, K, dtype):
+    """An FP32 output's gradient is cast to the inputs' dtype before the backward quantizes it, and
+    dgrad / wgrad store that dtype: the gradients are bit-identical to those of a 16-bit output."""
+    require_mxfp4()
+    torch.manual_seed(42)
+    device = "cuda:0"
+    group_lens = torch.tensor(group_lens_values, dtype=torch.int64, device=device)
+    a0 = torch.randn((sum(group_lens_values), K), dtype=dtype, device=device)
+    b0 = torch.randn((len(group_lens_values), N, K), dtype=dtype, device=device)
+    grad_out = torch.randn((a0.shape[0], N), dtype=dtype, device=device)
+    config = _make_config()
+
+    grads = {}
+    for out_dtype, grad in ((dtype, grad_out), (torch.float32, grad_out.float())):
+        a = a0.clone().requires_grad_(True)
+        b = b0.clone().requires_grad_(True)
+        out = grouped_gemm_fp4(a, b, group_lens, trans_b=True, out_dtype=out_dtype, config=config)
+        assert out.dtype == out_dtype
+        out.backward(grad)
+        grads[out_dtype] = (a.grad, b.grad)
+
+    for name, got, expected in zip(("dgrad", "wgrad"), grads[torch.float32], grads[dtype]):
+        assert got.dtype == dtype, f"{name} is {got.dtype}"
+        assert torch.equal(got, expected), f"{name} differs from the 16-bit output's"
 
 
 # ----------------------------------------------------------------------------
