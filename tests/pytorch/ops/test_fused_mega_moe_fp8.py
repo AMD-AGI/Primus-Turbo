@@ -32,6 +32,7 @@ measured 22.52 dB on six consecutive runs.
 from __future__ import annotations
 
 import unittest
+import unittest.mock
 
 import pytest
 import torch
@@ -383,6 +384,7 @@ class FusedMegaMoEFp8Test(_StagedFp8Harness, MultiProcContinuousTest):
         once per call signature. A step with another routing (other row counts, so other tensor shapes) reuses
         those compiled objects and still matches DeepEP."""
         from primus_turbo.flydsl.deep_ep import launch_cache
+        from primus_turbo.flydsl.mega.fp8 import combine_autotune
 
         torch.cuda.set_device(self.device)
         group = dist.group.WORLD
@@ -423,13 +425,18 @@ class FusedMegaMoEFp8Test(_StagedFp8Harness, MultiProcContinuousTest):
                 grad_y = (_gy / (_gy.norm() + 1e-12) * _GRAD_OUT_NORM).bfloat16()
                 return (x, l1, l2, topk_idx, topk_weight), grad_y, y, torch.autograd.grad(y, leaves, grad_y)
 
-            step(1234)  # tunes and compiles
-            n_compiled = len(launch_cache._AUTOTUNED)
-            with direct_jit_launches() as names:
-                (x, l1, l2, topk_idx, topk_weight), grad_y, y, grads = step(4321)
+            # The combine tunes its CU split online, a new candidate on each of its first calls, and
+            # compiles each candidate on first use (combine_autotune): a one-time compile, not a per-call
+            # trace, but with FlyDSL 0.3.4 flyc.compile runs JitFunction.__call__, so the second step's
+            # candidate would show up below. Both steps run the fallback split, one compiled combine each way.
+            with unittest.mock.patch.object(combine_autotune, "_ENABLED", False):
+                step(1234)  # tunes and compiles
+                n_compiled = len(launch_cache._AUTOTUNED)
+                with direct_jit_launches() as names:
+                    (x, l1, l2, topk_idx, topk_weight), grad_y, y, grads = step(4321)
             torch.cuda.synchronize()
             group.barrier()
-            self.assertEqual(names, [], "launched through a per-call trace")
+            self.assertFalse(names, "launched through a per-call trace")
             self.assertEqual(len(launch_cache._AUTOTUNED), n_compiled, "another routing compiled again")
 
             leaves_t = [t.detach().requires_grad_(True) for t in (x, l1, l2, topk_weight)]

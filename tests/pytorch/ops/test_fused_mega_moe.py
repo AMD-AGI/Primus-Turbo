@@ -524,7 +524,7 @@ class FusedMegaMoETestBase(MultiProcContinuousTest):
                 (x, l1, l2, topk_idx, topk_weight), grad_y, y, grads = step(4321)
             torch.cuda.synchronize()
             group.barrier()
-            self.assertEqual(names, [], "launched through a per-call trace")
+            self.assertFalse(names, "launched through a per-call trace")
             self.assertEqual(len(launch_cache._AUTOTUNED), n_compiled, "another routing compiled again")
 
             leaves_t = [t.detach().requires_grad_(True) for t in (x, l1, l2, topk_weight)]
