@@ -15,8 +15,9 @@ buffer on the receiving rank (as DeepEP holds its buffer). The wait of a dispatc
 into a tensor of the torch allocator of exactly the rows received, expert-contiguous, so what it
 returns is already the grouped-GEMM operand (no permute): its CUs copy each row out of the staging buffer as it
 lands into all of the token's entries there, and the rows a rank sends to itself straight from the
-source. A dispatch's wait syncs the host once, up to the end of its dispatch kernel (where the row
-counts are in), to size that tensor. Rows are a multiple of 16 bytes, bf16.
+source. To size that tensor, a dispatch's wait blocks the host until its dispatch kernel has every rank's
+row counts and writes this rank's total into host memory; no stream is synced, so the GPU keeps running the
+work queued before. Rows are a multiple of 16 bytes, bf16.
 
 The staging lives in a process-wide pool (``ZeroEPPool``), shared by every layer on the same
 expert-parallel group: each dispatch or replay takes a staging buffer of ``capacity`` rows until its
@@ -488,8 +489,8 @@ class ZeroEPPool:
 
     def wait(self, transfer: ZeroEPTransfer) -> ZeroEPRecv:
         """Make the current stream wait for the transfer's rows and return them in a tensor of their own
-        (a dispatch's syncs the host up to the end of its dispatch kernel). A replay's wait comes after
-        the wait of its dispatch."""
+        (a dispatch's blocks the host until its dispatch kernel has every rank's counts, without a stream
+        sync). A replay's wait comes after the wait of its dispatch."""
         self._check(transfer)
         if transfer.waited:
             raise RuntimeError(f"epoch {transfer.epoch} already waited for")
@@ -498,11 +499,10 @@ class ZeroEPPool:
             raise RuntimeError(f"wait for a replay of epoch {routing.epoch} before the wait of that dispatch")
         lens = torch.empty(self.num_local_experts, dtype=torch.int64, device=self.device)
         offs = torch.empty(self.num_local_experts + 1, dtype=torch.int64, device=self.device)
-        # The counts are in once the dispatch kernel is done, long before its rows: the host syncs up to
-        # there to size out. A replay delivers the rows of its dispatch.
+        # The dispatch kernel tells the host the rows once it has every rank's counts, long before the
+        # rows, without a stream sync. A replay delivers the rows of its dispatch.
         if not transfer.is_replay:
-            self._impl.counts(routing.epoch, routing.buf, routing.gen, lens, offs)
-            routing.rows = int(offs[-1])
+            routing.rows = self._impl.received_rows(routing.epoch, routing.buf, routing.gen)
         out = torch.empty(routing.rows, self.hidden, dtype=self.dtype, device=self.device)
         self._impl.wait(
             transfer.epoch,

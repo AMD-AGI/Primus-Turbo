@@ -53,6 +53,7 @@ notes; the kernel backend behind each cell is in
 | `gemm_fp4` | MXFP4 | — | ✅ | — | See [MXFP4 training](./features/mxfp4.md) |
 | `gemm_fp6` | MXFP6 (E2M3) | — | ✅ | — | M, N, K multiples of 256 |
 | `mlp_fp4` | MXFP4 | — | ✅ | — | Dense GLU MLP with fused activation. See [MXFP4 training](./features/mxfp4.md) |
+| `mlp_fp6` | MXFP6 (E2M3) | — | ✅ | — | Dense MLP `gelu_tanh(x @ w1.T + b1) @ w2.T + b2` on the `gemm_fp6` GEMMs, bias and GELU folded into the packer of fc2's operand; M, K, F and H multiples of 256. `fuse_bgrad_accum_pattern="megatron"` sends the `w1`, `w2` and `b1` gradients to `main_grad` |
 | `adaln_gemm_fwd`, `adaln_gemm_dgrad`, `adaln_gemm_wgrad`, `adaln_gemm_wgrad_out` | BF16 | — | ✅ | — | fwd only (kernel-level ops; the caller wires the backward). A DiT's AdaLN modulation linear at a skinny micro-batch: M ≤ 64, K a multiple of 128, N a multiple of 256, within the measured bounds (`adaln_gemm_supported`); other shapes fall back to the caller's GEMM. `adaln_gemm_wgrad_out` overwrites `out` (e.g. a bf16 `main_grad`) |
 | `zero_gemm` | BF16 | — | ✅ | ✅ | Zero GEMM, `a @ b.T` on the HipKittens tile (CDNA5 on gfx1250, CDNA4 on gfx950) the Zero collective GEMMs build on; 1.25x hipBLASLt (geomean) on tensor-parallel layer GEMMs on MI455X; M a multiple of 256, K of 8, N even. See [Zero: GEMM](./features/zero.md#zero-gemm) |
 | `zero_gemm_wgrad` | BF16 | — | ✅ | — | Weight gradient `a.T @ b` split over K, summed in a fixed order (bitwise reproducible); M, N multiples of 256, K of 64 |
@@ -63,7 +64,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 
 | Op | Precision | gfx942 | gfx950 | gfx1250 | Notes |
 |---|---|:-:|:-:|:-:|---|
-| `grouped_gemm` | BF16 / FP16 | ✅ | ✅ | ✅ | |
+| `grouped_gemm` | BF16 / FP16 | ✅ | ✅ | ✅ | Weights may also be a list of up to 4 tensors (segments), run in one launch, each segment with its own `main_grad`; TRITON only. See [Grouped Gemm](./examples.md#13-grouped-gemm) |
 | `grouped_gemm_fp8` | FP8 tensorwise | ✅ | ✅ | ✅ | |
 | | FP8 rowwise | ✅ | ✅ | ✅ | |
 | | FP8 blockwise | ✅ | ✅ | ✅ | |
@@ -130,7 +131,9 @@ These are fwd-only utilities; the `_with_trans` variants also emit the transpose
 | | MXFP8 | — | ✅ | ✅ | |
 | `grouped_quantize_fp8` / `_with_trans`, `grouped_dequantize_fp8` | MXFP8 | — | ✅ | ✅ | Per-expert; on gfx1250 `_with_trans` fuses the MoE gather. See [MoE gather quantization](./moe_gather_quantization.md) |
 | `quantize_fp4`, `quantize_fp4_with_trans`, `dequantize_fp4` | MXFP4 | — | ✅ | ✅ | |
-| `quantize_mxfp6_row` / `_col` / `_dual`, `quantize_mxfp6_fused_dual` (kernel level, `primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl`) | MXFP6 (E2M3) | — | ✅ | — | Pack into `gemm_fp6_impl`'s operand layout; `gemm_fp6` calls them itself. Not in `turbo.ops` |
+| `quantize_mxfp6_row` / `_col` / `_dual`, `quantize_mxfp6_fused_dual` (kernel level, `primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl`) | MXFP6 (E2M3) | — | ✅ | — | Pack into `gemm_fp6_impl`'s operand layouts (AITER's blob, tilescale); `gemm_fp6` calls them itself. Not in `turbo.ops` |
+| `quantize_mxfp6_qk_norm_rope_bwd` (kernel level, same module) | MXFP6 (E2M3) | — | ✅ | — | Packer prologue: the q / k RMSNorm + RoPE backward (interleaved or half-split RoPE, head_dim 128 or 64) of d(mixed_qkv), then the dual pack; also returns the norm weights' fp32 partials and the QKV bias gradient. Takes the norm's per-row inverse RMS from `dit_qk_norm_rope(..., return_rstd=True)`; `x` must be the norm's input including the QKV bias (`qkv + bias`: the op adds the bias inside, so its rstd belongs to that sum). Not in `turbo.ops` |
+| `quantize_mxfp6_gate_mul` (kernel level, same module) | MXFP6 (E2M3) | — | ✅ | — | Packer prologue: the dual pack of `x * gate[row]` for a `[B, N]` gate (sbhd or bshd rows, optional column sums), the product never reaches HBM. Not in `turbo.ops` |
 | `grouped_quantize_fp4` / `_with_trans`, `grouped_dequantize_fp4` | MXFP4 | — | ✅ | ✅ | Fuses MoE gather. See [MoE gather quantization](./moe_gather_quantization.md) |
 | `weight_deosc_update`, `weight_deosc_close` | MXFP4 | ✅ | ✅ | — | Suppresses low-precision weight oscillation during training. See [MXFP4 training](./features/mxfp4.md#weight-de-oscillation) |
 | `weight_deosc_qdq` | MXFP4 | — | ✅ | — | Fused MXFP4 QDQ + tracking |
@@ -189,8 +192,9 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `gemm_fp8` | TURBO (MXFP8, gfx950), HIPBLASLT (tensorwise; MXFP8 on gfx950 only), CK (tensorwise / rowwise / blockwise; not gfx1250), TRITON (tensorwise / rowwise / blockwise), FLYDSL (tensorwise / MXFP8 on gfx950; MXFP8 on gfx1250) |
 | `gemm_fp4` | AITER (gfx950, NT layout), HIPBLASLT (not gfx942), FLYDSL (gfx950) |
 | `gemm_fp6` | FLYDSL (default, native kernel; gfx950), FLYDSL_HYBRID (opt-in: FlyDSL kernels with a generated asm hot loop, used and auto-tuned only where a pin, `Float6QuantConfig.default_backend` or an MXFP6 autotune request (`fp6:autotune`) names it; `PRIMUS_TURBO_AUTO_TUNE=1` alone does not; gfx950), AITER (gfx950) |
+| `mlp_fp6` | The `gemm_fp6` GEMMs (backend as for `gemm_fp6`); the bias + GELU packer is a C++ extension kernel (gfx950) |
 | `mlp_fp4` | FLYDSL (fused GLU + MXFP4 quantization, forward and backward; required, gfx950), HIPBLASLT (remaining GEMMs, default) |
-| `grouped_gemm` | CK (not gfx1250), HIPBLASLT, TRITON, FLYDSL (gfx950, gfx1250) |
+| `grouped_gemm` | CK (not gfx1250), HIPBLASLT, TRITON, FLYDSL (gfx950, gfx1250); weights in segments: TRITON |
 | `grouped_gemm_fp8` | CK (tensorwise / rowwise; not gfx1250), HIPBLASLT (tensorwise), TRITON (all formats; MXFP8 not on gfx942), FLYDSL (tensorwise / MXFP8 on gfx950; MXFP8 on gfx1250) |
 | `grouped_gemm_fp4` | FLYDSL (gfx950), TRITON (not gfx942) |
 | `grouped_mlp_fp8` | FLYDSL (gfx950; MXFP8 on gfx1250), TRITON |

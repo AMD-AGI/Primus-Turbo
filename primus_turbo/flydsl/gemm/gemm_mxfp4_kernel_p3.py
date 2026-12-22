@@ -1786,7 +1786,7 @@ def _build_mxfp4_gemm_kernel(
     assert not (beta_is_one and ksplit > 1), "split-K accumulates in the host reduce, not the epilogue"
     # const_expr() resolves compile-time branches from LOCALS/params, not reliably from
     # module globals -> alias the per-shape epilogue selection to locals before traced use.
-    _l_taccw = taccw  # autotune-selected per shape (never-regress epilogue variant axis)
+    _l_taccw = taccw  # epilogue variant axis; the tuner never selects it, only an explicit build does
     _l_tacc = _l_taccw  # TACCW needs the acc=C^T MMA operand swap
     swizzle = True
     assert BLOCK_K % 128 == 0 and K % BLOCK_K == 0
@@ -2357,7 +2357,9 @@ def _autotune_mxfp4_config(M, N, K, args, out_fp16=False, k_real=None, row_bytes
     candidate is bit-identical -- we are purely chasing L2 residency / tail balance.
     Skipped (falls back to the static heuristic) during CUDA-graph capture (cannot
     time inside capture). Compiled winners are stashed in _MXFP4_AT_CACHE so the
-    subsequent real launch reuses them with no recompile."""
+    subsequent real launch reuses them with no recompile.
+
+    Only the plain epilogue is timed: the config's (taccw, coop) fields are always False."""
     key = (M, N, K, row_bytes, out_fp16)
     cached = _MXFP4_CFG_CACHE.get(key)
     if cached is not None:
@@ -2368,7 +2370,7 @@ def _autotune_mxfp4_config(M, N, K, args, out_fp16=False, k_real=None, row_bytes
             *_mxfp4_nt_config(M, N, K),
             10,
             _MXFP4_DENSE_ELGK,
-            False,  # taccw: off outside the timed autotune
+            False,  # taccw
             False,  # coop
         )
         _MXFP4_CFG_CACHE[key] = cfg
@@ -2426,72 +2428,7 @@ def _autotune_mxfp4_config(M, N, K, args, out_fp16=False, k_real=None, row_bytes
             best_t, best = t, cfg
     if best is None:
         best = (*_mxfp4_nt_config(M, N, K), 10, _MXFP4_DENSE_ELGK)
-    # Time the {TACCW,COOP,both} epilogue twins against the plain winner, keep the fastest.
-    best = (*best, False, False)  # append (taccw, coop) = (False, False)
-    _try_var = best_t < float("inf")
-    if _try_var:
-        gm0, gn0, xcd0, w0, e0 = best[:5]
-        try:
-            df_compiled = _MXFP4_AT_CACHE[(M, N, K, gm0, xcd0, gn0, w0, e0, False, False, out_fp16, False)][1]
-            variants = []  # (taccw, coop, compiled)
-            for _cp, _tw in ((False, True), (True, False), (True, True)):
-                vkey = (M, N, K, k_real, row_bytes, gm0, xcd0, gn0, w0, e0, _tw, _cp, out_fp16, False)
-                ventry = _MXFP4_AT_CACHE.get(vkey)
-                if ventry is None:
-                    vraw, _ = _get_mxfp4_fused_launch(  # has_bias omitted: see the racer above
-                        K,
-                        gm0,
-                        xcd0,
-                        gn0,
-                        w0,
-                        e0,
-                        taccw=_tw,
-                        coop=_cp,
-                        out_fp16=out_fp16,
-                        n_tail=N % 256,
-                        k_real=k_real,
-                        row_bytes=row_bytes,
-                        mn=_mxfp4_mn_specialise(M, N),
-                    )
-                    ventry = [vraw, compile_with_scratch_out(vraw, args)]
-                    _MXFP4_AT_CACHE[vkey] = ventry
-                variants.append((_tw, _cp, ventry[1]))
-            for _ in range(5):  # warm every twin + the winner into the same L2/clock state
-                df_compiled(*args)
-                for _, _, _vc in variants:
-                    _vc(*args)
-            torch.cuda.synchronize()
-
-            def _time(fn):
-                _q0 = torch.cuda.Event(enable_timing=True)
-                _q1 = torch.cuda.Event(enable_timing=True)
-                torch.cuda.synchronize()
-                _q0.record()
-                for _ in range(ITERS):
-                    fn(*args)
-                _q1.record()
-                torch.cuda.synchronize()
-                return _q0.elapsed_time(_q1)
-
-            df_t = float("inf")
-            vt = [float("inf")] * len(variants)
-            _VREPS = 16  # extra reps: the twin wins are small, so we need a tight min
-            for _ in range(_VREPS):  # round-robin so every cand shares the same thermal window
-                df_t = min(df_t, _time(df_compiled))
-                for _i, (_, _, _vc) in enumerate(variants):
-                    vt[_i] = min(vt[_i], _time(_vc))
-            # Keep the fastest twin only if it beats the plain winner by > the noise floor.
-            # COOP/TACCW are stable mechanism swaps whose small wins are real and stack, so a
-            # tight guard (the 0.995 below) is safe (worst case: pick a noise-equal twin -> no regression).
-            _bi, _bt = -1, df_t * 0.995
-            for _i in range(len(variants)):
-                if vt[_i] < _bt:
-                    _bt, _bi = vt[_i], _i
-            if _bi >= 0:
-                _tw, _cp, _ = variants[_bi]
-                best = (gm0, gn0, xcd0, w0, e0, _tw, _cp)
-        except Exception:  # noqa: BLE001 -- a bad twin must not break the GEMM
-            pass
+    best = (*best, False, False)  # (taccw, coop): the epilogue twins are not tuned
     _MXFP4_CFG_CACHE[key] = best
     return best
 
@@ -3053,9 +2990,9 @@ def gemm_mxfp4_flydsl_kernel(
                 entry[1] = compiled
             compiled(*fused_args)
         if _has_bias and not cstore:
-            # Requested shapes are expected to land _CSTORE (memory.md), but the tile
-            # autotune picks (taccw, coop) purely on speed and could steer a shape away
-            # from it -- never silently drop the bias if that happens.
+            # Requested shapes are expected to land _CSTORE (memory.md), but an fp16 output, an
+            # accumulate or a short or odd-trip K builds without it -- never silently drop the
+            # bias if that happens.
             target.add_(bias)
         return target
 

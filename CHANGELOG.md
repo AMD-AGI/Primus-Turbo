@@ -65,6 +65,12 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 ### Performance
 
+- ZeroEP on MI455X: a dispatch's wait no longer syncs the stream to size its output (the dispatch
+  kernel writes the rows a rank receives to host memory once it has every rank's counts), and up to
+  2048 tokens per rank the wait copies a rank's rows to itself in the wait kernel, beside the
+  copy-out of the rows that have landed. Dispatch followed by the expert grouped GEMM is 1.4% faster
+  (geomean over 1024-8192 tokens under uniform, skewed-router and hot-expert routing, 4x MI455X,
+  EP4), the pipelined dispatch alone about 20% at 1024 / 2048 tokens; the same outputs and memory.
 - MXFP8 GEMM on MI455X: the A operand is read in 16x16 blocks, like B. On the Muse Spark shapes the
   24 dense linears take 10.6% less time and the routed experts' forward / dgrad / wgrad 7.7% less
   under uniform and 10.3% less under skewed routing, with bitwise the same results
@@ -112,6 +118,17 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   expert with no tokens) no longer shifts the weights of the groups after it. The forward and the
   input gradient of every later group used the previous group's weights; the weight gradient and
   the JAX hipBLASLt backend were not affected.
+- FlyDSL 0.5 launches through cached `flyc.compile` objects (`launch_cache.run_autotuned` / `run_jit`): the
+  QKV RoPE forward and backward, the pooled SwiGLU, the BF16 MegaMoE dispatch GEMM, dispatch prologue and
+  combine, and the MXFP8 MegaMoE colwise quant / requant, SwiGLU backward and gate reduce. FlyDSL 0.5 traces a
+  `@flyc.jit` launcher on every direct call (an autotuner's call included): on MI355X the RoPE took 9 / 18 ms
+  of host time per forward / backward call, which made the MLPerf Llama 2 70B LoRA and Llama 3.1 8B recipes
+  1.6-3.4x slower to train, and a BF16 / MXFP8 MegaMoE step (8 ranks, 4096 tokens) took 5.6 s / 250 ms of
+  host time; now 9.8 / 9.3 ms. Outputs are bitwise unchanged ([#847](https://github.com/AMD-AGI/Primus-Turbo/pull/847)).
+- BF16 MegaMoE on MI355X: with FlyDSL 0.5 the first call no longer fails with "'fly.inttoptr' op result #0
+  type from a different MLIRContext than this operation": the dispatch GEMM builds its row-index pointer type
+  in the trace's MLIR context, since its kernel builder is cached across traces and FlyDSL 0.5 traces every
+  launch and every tuning config in a fresh context ([#847](https://github.com/AMD-AGI/Primus-Turbo/pull/847)).
 
 ### Compatibility
 

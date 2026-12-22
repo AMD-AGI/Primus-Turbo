@@ -14,7 +14,7 @@ import torch.distributed as dist
 import primus_turbo.common.envs as envs
 import primus_turbo.pytorch as turbo
 from primus_turbo.pytorch.core.backend import BackendType
-from primus_turbo.pytorch.deep_ep import Config
+from primus_turbo.pytorch.deep_ep import Config, V2SdmaConfig
 from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
     clear_backend_instances,
     set_buffer_global_config,
@@ -133,6 +133,9 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         deepep_use_comm_stream: when False, pin EP kernels to the current stream.
         deepep_num_worst_tokens: ``> 0`` enables worst-case allocation mode.
         deepep_use_cuda_num_tokens_per_expert: keep ``tokens_per_expert`` on device.
+        deepep_v2_sdma: DeepEP ``v2`` peer copies on the SDMA engines (gfx1250,
+            experimental); ``None`` (default) keeps them on the CUs. See
+            ``set_buffer_global_config``.
         permute_backend: ``moe_permute`` / ``moe_unpermute`` backend. TURBO (default) is the
             faster scatter / gather; it skips tokens past the routed count, which is safe
             here because DeepEP receives only routed tokens (worst-case padding rows trail).
@@ -160,6 +163,7 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         deepep_num_worst_tokens: int = 0,
         deepep_use_cuda_num_tokens_per_expert: Optional[bool] = False,
         deepep_autotune_config: Optional[Config] = None,
+        deepep_v2_sdma: Optional[V2SdmaConfig] = None,
         permute_backend: BackendType = BackendType.TURBO,
     ):
         super().__init__(num_experts, router_topk, ep_group, tp_group, tp_ep_group)
@@ -208,6 +212,7 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         set_buffer_global_config(
             num_use_cu=deepep_num_use_cu,
             autotune_config=deepep_autotune_config,
+            v2_sdma=deepep_v2_sdma,
         )
 
     def _pre_dispatch(self, hidden_states, probs, routing_map=None, token_indices=None):
@@ -409,11 +414,12 @@ class ZeroEPTokenDispatcher(TokenDispatcher):
 
     The received rows are already expert-contiguous, so there is no permute: the dispatched input
     is [sum(tokens_per_expert), hidden], copied out of a staging buffer of the group's shared
-    ``ZeroEPPool`` (one host sync per dispatch to size it); ``tokens_per_expert`` (int64) stays on
-    the device and ``permuted_probs`` is fp32 [sum(tokens_per_expert)]. The experts must apply the
-    probs. Expert-parallel only (no TP) and bf16. Every instance with the same shape on the group
-    shares one pool, and any number of dispatches may be in flight (layers, pipeline
-    micro-batches); each holds a small routing buffer until its backward.
+    ``ZeroEPPool`` (sized from a row count the dispatch kernel writes to host memory, no stream
+    sync); ``tokens_per_expert`` (int64) stays on the device and ``permuted_probs`` is fp32
+    [sum(tokens_per_expert)]. The experts must apply the probs. Expert-parallel only (no TP) and
+    bf16. Every instance with the same shape on the group shares one pool, and any number of
+    dispatches may be in flight (layers, pipeline micro-batches); each holds a small routing buffer
+    until its backward.
 
     Args:
         hidden_size: row width of the dispatched tokens.

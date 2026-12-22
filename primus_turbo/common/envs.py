@@ -87,6 +87,11 @@ if TYPE_CHECKING:
     PRIMUS_FLYDSL_ZERO_PAD: bool = True
     PRIMUS_FLYDSL_ALLOW_NOZERO: bool = False
     PRIMUS_FLYDSL_WG_MAX_G: int = 64
+    PRIMUS_FLYDSL_ATTN_ITEMS: bool = True
+    PRIMUS_FLYDSL_ATTN_FWD_ITEMS: bool = True
+    PRIMUS_FLYDSL_ATTN_WSQ_BUDGET_GB: float = 16.0
+    PRIMUS_FLYDSL_ATTN_DQ_F32: bool = False
+    PRIMUS_FLYDSL_ATTN_DKV_F32: bool = True
     PRIMUS_FLYDSL_NN: str = ""
     PRIMUS_FLYDSL_NT: str = ""
     PRIMUS_FLYDSL_WG: str = ""
@@ -409,6 +414,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one 64-lane wave, so 64 is the correct value; larger values are for sensitivity tests only.
     # Read once, at import of grouped_gemm_flydsl.
     "PRIMUS_FLYDSL_WG_MAX_G": lambda: int(os.getenv("PRIMUS_FLYDSL_WG_MAX_G", "64")),
+    # JAX FlyDSL varlen attention backward: run the fused dK/dV body over a device-built list of live
+    # (segment, kv tile, q split) items ("1", default) or over the dense per-slot grid ("0").
+    "PRIMUS_FLYDSL_ATTN_ITEMS": lambda: os.getenv("PRIMUS_FLYDSL_ATTN_ITEMS", "1") != "0",
+    # The same for the forward: one CTA per live (head group, q block, segment) job ("1") or the dense grid.
+    "PRIMUS_FLYDSL_ATTN_FWD_ITEMS": lambda: os.getenv("PRIMUS_FLYDSL_ATTN_FWD_ITEMS", "1") != "0",
+    # JAX FlyDSL varlen attention backward: budget (GB) of the dQ split-K partial workspace; past it the band
+    # axis is walked in groups (flash_attn_bwd._band_span_for; the PyTorch path uses 16).
+    "PRIMUS_FLYDSL_ATTN_WSQ_BUDGET_GB": lambda: float(os.getenv("PRIMUS_FLYDSL_ATTN_WSQ_BUDGET_GB", "16")),
+    # JAX FlyDSL varlen attention backward: keep the per-kv-band dQ split-K partials in fp32 ("1") instead of
+    # bf16 ("0", default), so dQ is rounded once instead of once per band. Twice the partial traffic: about
+    # 1.5x the backward time for ~10 % lower dQ error, so off by default.
+    "PRIMUS_FLYDSL_ATTN_DQ_F32": lambda: os.getenv("PRIMUS_FLYDSL_ATTN_DQ_F32", "0") == "1",
+    # JAX FlyDSL varlen attention backward: keep the per-q-split dK/dV slots in fp32 ("1") instead of bf16 ("0"),
+    # so dK/dV are rounded once after the slot sum (twice the slot bytes).
+    "PRIMUS_FLYDSL_ATTN_DKV_F32": lambda: os.getenv("PRIMUS_FLYDSL_ATTN_DKV_F32", "1") != "0",
     # FlyDSL grouped GEMM tile overrides for the forward (NN), input-gradient (NT) and
     # weight-gradient (WG) kernels, e.g. "BM=128,GROUP_M=2"; they apply to every shape.
     "PRIMUS_FLYDSL_NN": lambda: os.getenv("PRIMUS_FLYDSL_NN", ""),
