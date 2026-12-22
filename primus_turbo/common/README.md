@@ -26,29 +26,47 @@ provenance: {kind: migrated, upstream: ..., revision: ..., paths: [...], license
 
 ## What belongs in a component
 
-Stable primitives that several kernels really use:
+**Share primitives and knowledge, not kernel implementations.** `common/` is strictly for stable,
+low-level hardware primitives and the basic tools around them:
 
-- architecture primitives: instruction wrappers (MFMA, WMMA, TDM), wave and LDS helpers;
-- memory access: buffer loads and stores, address computation;
-- synchronization: barriers, atomics;
-- layout: stable packing and tile-layout helpers;
-- shared DSL building blocks of one technology.
+- hardware instruction wrappers;
+- MFMA and WMMA primitives;
+- TDM primitives;
+- buffer load and store primitives;
+- LDS access primitives;
+- atomic and barrier primitives;
+- basic layout and address computation utilities;
+- DSL building blocks that are necessary and stable.
 
-A component may be Python, native headers, or both. Device-side code that both PyTorch and JAX
-kernels can use is a good candidate, since it lets Cells of either framework share it; components
-themselves hold no framework binding, autograd rule or public operator.
+A component may be Python, native headers, or both. Device-side primitives that both PyTorch and
+JAX kernels can use are good candidates; components themselves hold no framework binding, autograd
+rule or public operator.
 
-What does not:
+What never belongs here, however many kernels use it:
 
-- a complete kernel, or a kernel's main loop, pipeline, epilogue or scheduling;
-- anything specific to one workload or one shape;
-- shape dispatch, autotuning, kernel selection, or a choice of implementation by environment
-  variable or global state;
-- code that still changes often;
+- tile GEMM implementations, tile attention implementations;
+- GEMM main loops;
+- software pipelines;
+- prefetching and double-buffering execution strategies;
+- algorithm-specific epilogues;
+- kernel scheduling strategies;
+- workload-specific fusion logic;
+- shape-specific optimization strategies, including tile selection;
+- complete kernel implementations;
+- runtime dispatch and autotuning logic, or a choice of implementation by environment variable or
+  global state;
 - a generic kernel framework, or an abstraction added for needs nobody has yet.
 
-Kernels innovate inside their Cell. A helper becomes a component once it is mature and a second
-Cell actually needs it; until then, duplication between Cells is acceptable.
+**The number of kernels that use a piece of code does not decide where it goes.** The question is
+what it is: a stable wrapper around a low-level capability, or an algorithm that shapes a kernel's
+performance, data flow, scheduling or execution strategy. The second kind stays inside each Cell,
+duplicated if several Cells have one. A practical test: if a Cell that wanted a different
+performance strategy would have to edit the code, it is not a primitive. Where one file mixes
+both (an instruction wrapper next to a loader that fixes the LDS layout), the primitive part can
+become a component and the rest is copied into the Cells.
+
+Reasonable duplication between Cells is intended. Nothing is moved here to reduce the number of
+lines, and code that still changes often is not a component yet.
 
 ## Dependency rules
 
@@ -74,10 +92,21 @@ Kernel Cell  ──▶  common components  ──▶  external libraries
 
 ## Changing this directory
 
-Ordinary kernel work does not edit `common/`. A component is added or changed in a PR of its own
-that names its owner, the Cells that depend on it, the compatibility impact, and their correctness
-and performance results after the change. An incompatible change is better made as a new component,
-leaving the Cells on the old one untouched.
+Ordinary kernel work does not edit `common/`, and a component is never changed to save a Cell
+from keeping its own code. A component is the one place where a change reaches several Cells at
+once, so it is added or changed in a PR of its own that:
+
+- names its owner and every Cell that lists it in `common_deps`
+  (`python -m primus_turbo.kernels list --json` shows them);
+- states the compatibility impact;
+- treats the earlier performance records of those Cells as no longer valid for the new version;
+- validates the affected Cells again, for correctness, compatibility and performance, and reports
+  the results per Cell.
+
+A component update that has not been validated in this way does not enter a production path. An
+incompatible change is better made as a new component, leaving the Cells on the old one untouched.
+A record's source hash will cover the components a Cell uses; until it does, the record's commit
+is what identifies their version.
 
 The shared helpers that exist today under `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/`
 and `csrc/` stay where they are. They are not moved here until the kernels that use them migrate
