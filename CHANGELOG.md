@@ -193,6 +193,9 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   type from a different MLIRContext than this operation": the dispatch GEMM builds its row-index pointer type
   in the trace's MLIR context, since its kernel builder is cached across traces and FlyDSL 0.5 traces every
   launch and every tuning config in a fresh context ([#847](https://github.com/AMD-AGI/Primus-Turbo/pull/847)).
+- Grouped MXFP4 quantizer (FlyDSL): one compiled kernel serves every token count. The token count was
+  compiled into the kernel, so an MoE run compiled it again at nearly every step. Outputs are bitwise
+  unchanged.
 
 ### Compatibility
 

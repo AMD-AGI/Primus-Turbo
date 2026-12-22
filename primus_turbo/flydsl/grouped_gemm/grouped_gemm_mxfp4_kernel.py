@@ -1268,17 +1268,7 @@ def _compile_grouped_mxfp4_nt_glu(
         from primus_turbo.flydsl.quantization.mxfp4_grouped_quant import compile_grouped_mxfp4_qdual
 
         N_pad = (glu_i + 127) // 128 * 128
-        M_pad_col = (quant_total_M + G * 256 + 255) // 256 * 256
-        quant_launch = compile_grouped_mxfp4_qdual(
-            quant_total_M,
-            glu_i,
-            G,
-            M_pad_col,
-            N_pad,
-            False,
-            True,
-            is_fp16=out_fp16,
-        )
+        quant_launch = compile_grouped_mxfp4_qdual(glu_i, G, N_pad, False, True, is_fp16=out_fp16)
 
     if dglu_epi_quant:
 
