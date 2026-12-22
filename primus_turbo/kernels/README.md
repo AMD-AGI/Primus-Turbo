@@ -391,7 +391,9 @@ python -m primus_turbo.kernels.<operator>.<arch>.<cell>.benchmark.bench
   the harness's `check`, not a tolerance of the Cell's own. They cover each framework in `frameworks` (an
   `independent` Cell is exercised through at least one binding or a raw-pointer harness), what the
   contract says about inputs outside the domain, and for a Cell with a runtime context its
-  creation, reuse and release.
+  creation, reuse and release. A range also gets a shape that is not a multiple of the tile. The
+  output is pre-filled (NaN) so that an unwritten element fails, and memory around it is checked
+  to be untouched.
 - A benchmark times the Cell and the applicable baselines (other Cells of the same contract, the
   current production path, the vendor library) in one run, on the same devices and inputs, after a
   correctness check, and prints per-shape results. Where the operator has a harness, that run is
