@@ -52,7 +52,7 @@ from flydsl.expr.typing import (
 )
 from flydsl.expr.typing import Vector as Vec
 
-from primus_turbo.flydsl.quantization.mxfp4_quant_kernel_flux import (
+from primus_turbo.flydsl.quantization.mxfp4_h16_quant_kernel import (
     _DG_KB_TWO_LOG2E,
     _DG_KK,
 )
@@ -62,7 +62,7 @@ from primus_turbo.flydsl.utils.gemm_epilogue_helper_main import (
     MXFP4ColQuantStore,
     MXFP6RowQuantStore,
 )
-from primus_turbo.flydsl.utils.gemm_helper import block_mn, run_compiled, xcd_remap_pid
+from primus_turbo.flydsl.utils.gemm_helper_stock import block_mn, run_compiled, xcd_remap_pid
 
 _A_ELEM = {"fp4": Float4E2M1FN, "fp6": Float6E2M3FN, "fp8": Float8E4M3FN}
 MX_BLOCK = 32
