@@ -31,6 +31,8 @@ MANIFEST = {
     "arch": "gfx950",
     "backend": "hip",
     "precision": "bf16",
+    "frameworks": ["pytorch"],
+    "abi": "python",
     "layout": "NT",
     "shapes": [{"m": 4096, "n": 4096, "k": 4096}],
     "contract": "fn(a, b, out): a [m, k], b [n, k], out [m, n] preallocated, all bf16; out = a @ b.T",
@@ -95,6 +97,8 @@ def test_optional_keys(tmp_path):
     path = make_cell(
         tmp_path,
         entry="libcell.so:gemm_nt_bf16",
+        frameworks=["independent"],
+        abi="c",
         build=["hipcc -shared -fPIC --offload-arch=gfx950 src/k.cu -o $OUT/libcell.so"],
         common_deps=["flydsl/buffer_ops"],
         description="what it is",
@@ -168,10 +172,35 @@ def test_shapes_exact_set_range_and_fallback(tmp_path, shapes, covered, not_cove
         ({"contract": "  "}, "contract must state"),
         ({"entry": "src/entry.py"}, "entry must be"),
         ({"entry": "src/missing.py:fn"}, "entry file src/missing.py not found"),
-        ({"entry": "tests/test_correctness.py:fn"}, "a Python entry must be a file under src/"),
+        ({"entry": "tests/test_correctness.py:fn"}, "entry must be a Python file under src/"),
         ({"entry": "../other/src/entry.py:fn"}, "entry must be a relative path inside the Cell"),
-        ({"entry": "libcell.so:fn"}, "a native entry needs a build step"),
-        ({"build": "hipcc ../other/k.cu -o $OUT/libcell.so"}, "build commands may only use files inside"),
+        ({"entry": "libcell.so:fn", "abi": "c"}, "entry: a native entry needs a build step"),
+        ({"entry": "libcell.so:fn"}, "entry: abi python needs an entry 'src/<file>.py:<function>'"),
+        ({"abi": "c"}, "entry: abi c needs a native entry"),
+        ({"abi": "torch"}, "abi must be one of"),
+        ({"abi": None}, "missing abi"),
+        ({"frameworks": None}, "missing frameworks"),
+        ({"frameworks": []}, "frameworks must be a nonempty list"),
+        ({"frameworks": "pytorch"}, "frameworks must be a nonempty list"),
+        ({"frameworks": ["tensorflow"]}, "frameworks must be a nonempty list"),
+        ({"frameworks": ["jax", "jax"]}, "frameworks must be a nonempty list"),
+        ({"frameworks": [["jax"]]}, "frameworks must be a nonempty list"),
+        ({"frameworks": ["independent", "jax"]}, "'independent' stands alone"),
+        (
+            {"frameworks": ["pytorch"], "abi": "xla_ffi", "entry": "libcell.so:fn", "build": "make"},
+            "abi xla_ffi is JAX's",
+        ),
+        ({"entry": {}}, "entry must be one reference, or a nonempty mapping"),
+        ({"entry": {"Dispatch": "src/entry.py:f"}}, "entry must be one reference, or a nonempty mapping"),
+        ({"entry": {"dispatch": "src/entry.py:f", "combine": "src/missing.py:g"}}, "entry.combine file"),
+        ({"supports": "src/missing.py:supports"}, "supports file src/missing.py not found"),
+        ({"supports": "libcell.so:supports"}, "supports must be a Python file under src/"),
+        ({"supports": ["src/entry.py:supports"]}, "supports must be 'src/<file>.py:<function>'"),
+        (
+            {"build": "hipcc -I$COMMON/hip/mfma src/k.cu -o $OUT/libcell.so"},
+            "build uses $COMMON/hip/mfma without declaring the component",
+        ),
+        ({"build": "hipcc ../other/k.cu -o $OUT/libcell.so"}, "build commands use files of the Cell"),
         ({"tests": []}, "tests must be a nonempty list"),
         ({"tests": ["tests/missing.py"]}, "tests: tests/missing.py not found"),
         ({"tests": ["/tmp/test.py"]}, "tests: /tmp/test.py must be a relative path"),
@@ -270,8 +299,11 @@ def test_a_manifest_above_or_inside_a_cell_is_reported(tmp_path):
     assert kernels.check(tmp_path) == []
     (path / "src" / "manifest.yaml").write_text("{}")
     (path.parent / "manifest.yaml").write_text("{}")
-    errors = kernels.check(tmp_path)
-    assert len(errors) == 2 and all("a Cell is kernels/<operator>/<arch>/<cell>/" in e for e in errors)
+    assert kernels.check(tmp_path) == [
+        "kernels/gemm/gfx950/manifest.yaml: not inside a Cell (a Cell is kernels/<operator>/<arch>/<cell>/)",
+        "kernels/gemm/gfx950/exact_4096/src/manifest.yaml: a manifest inside a Cell "
+        "(a Cell is kernels/<operator>/<arch>/<cell>/)",
+    ]
     assert [c.kernel_id for c in kernels.discover(tmp_path)[0]] == ["gemm/gfx950/exact_4096"]
 
 
@@ -361,9 +393,9 @@ def test_common_never_depends_on_a_cell(tmp_path):
     make_cell(tmp_path)
     make_component(tmp_path, files={"buffer_ops.py": f"from {_OWN}.src import entry\n"})
     assert kernels.check(tmp_path) == [
-        f"common/flydsl/buffer_ops/buffer_ops.py: imports {_OWN}.src (component code never imports a "
+        f"common/flydsl/buffer_ops/buffer_ops.py: imports {_OWN}.src (component implementation code never imports a "
         "Kernel Cell other than its own, nor the Cell tools)",
-        f"common/flydsl/buffer_ops/buffer_ops.py: imports {_OWN}.src.entry (component code never imports a "
+        f"common/flydsl/buffer_ops/buffer_ops.py: imports {_OWN}.src.entry (component implementation code never imports a "
         "Kernel Cell other than its own, nor the Cell tools)",
     ]
     make_component(tmp_path)
@@ -399,6 +431,320 @@ def test_recorded_results_are_json_lines(tmp_path):
     assert kernels.check(tmp_path) == ["gemm/gfx950/exact_4096: results.jsonl line 2 is not a JSON object"]
 
 
+# ---- frameworks, entry ABI and Cells of several kernels ----
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"frameworks": ["pytorch"], "abi": "python"},  # framework-specific: takes torch tensors
+        {"frameworks": ["jax"], "abi": "python"},  # framework-specific: takes JAX arrays
+        {"frameworks": ["pytorch", "jax"], "abi": "python"},  # one Python entry both can call
+        {"frameworks": ["independent"], "abi": "python"},  # a launcher on raw pointers
+        {"frameworks": ["independent"], "abi": "c", "entry": "libcell.so:gemm_nt", "build": "make -C src"},
+        {"frameworks": ["jax"], "abi": "xla_ffi", "entry": "libcell.so:GemmNt", "build": "make -C src"},
+        {"frameworks": ["pytorch"], "abi": "c", "entry": "libcell.so:gemm_nt", "build": ["make -C src"]},
+    ],
+)
+def test_framework_compatibility_and_entry_abi(tmp_path, changes):
+    cell = kernels.load(make_cell(tmp_path, **changes), tmp_path)
+    assert cell.frameworks == changes["frameworks"] and cell.abi == changes["abi"]
+    assert kernels.check(tmp_path) == []
+
+
+def test_a_cell_can_hold_kernels_that_share_an_execution_protocol(tmp_path):
+    """Not one kernel but an implementation unit: a context, the kernels that run in it, its release."""
+    entry = {
+        "create": "src/runtime.py:create",
+        "dispatch": "src/dispatch.py:dispatch",
+        "combine": "src/combine.py:combine",
+        "destroy": "src/runtime.py:destroy",
+    }
+    path = make_cell(
+        tmp_path,
+        "deep_ep/gfx950/intranode_v2",
+        files={"src/runtime.py": "", "src/dispatch.py": "from . import runtime\n", "src/combine.py": ""},
+        entry=entry,
+        backend="flydsl",
+        layout=None,
+        shapes=[{"ranks": [2, 8], "tokens": [1, 65536], "hidden": 7168, "experts": [8, 256]}],
+        contract="ctx = create(ranks, ...); dispatch(ctx, x, topk_idx); combine(ctx, y); destroy(ctx)",
+    )
+    cell = kernels.load(path, tmp_path)
+    assert cell.kernel_id == "deep_ep/gfx950/intranode_v2" and cell.entries == entry
+    assert cell.covers({"ranks": 8, "tokens": 4096, "hidden": 7168, "experts": 256})
+    assert kernels.check(tmp_path) == []
+    # a Cell of one kernel has one entry
+    assert kernels.load(make_cell(tmp_path), tmp_path).entries == {"entry": "src/entry.py:gemm_nt"}
+
+
+def test_supports_is_declared_and_never_called(tmp_path):
+    source = (
+        "def gemm_nt(a, b, out):\n    pass\n\n\ndef supports(request):\n    raise RuntimeError('called')\n"
+    )
+    path = make_cell(tmp_path, files={"src/entry.py": source}, supports="src/entry.py:supports")
+    cell = kernels.load(path, tmp_path)
+    assert cell.supports == "src/entry.py:supports"
+    # covers() is the shape prefilter only; it does not consult supports
+    assert cell.covers({"m": 4096, "n": 4096, "k": 4096})
+    assert kernels.check(tmp_path) == []
+    assert not cell.covers("4096x4096x4096") and not cell.covers(None)
+
+
+# ---- nothing under kernels/ escapes the checks ----
+
+
+def _write(root, name, text=""):
+    file = root / name
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(text)
+    return file
+
+
+def test_a_cell_without_a_manifest_is_reported(tmp_path):
+    make_cell(tmp_path)
+    _write(tmp_path, "kernels/gemm/gfx950/no_manifest/src/entry.py", "import torch\n")
+    _write(tmp_path, "kernels/attention/gfx1250/mla/src/k.cu", "")
+    assert kernels.check(tmp_path) == [
+        "kernels/attention/gfx1250/mla: has no manifest.yaml (every directory at this level is a Cell)",
+        "kernels/gemm/gfx950/no_manifest: has no manifest.yaml (every directory at this level is a Cell)",
+    ]
+    assert main(["--root", str(tmp_path), "check"]) == 1
+
+
+@pytest.mark.parametrize(
+    "name, message",
+    [
+        ("kernels/gemm/gemm_kernel.py", "kernels/gemm/gemm_kernel.py: not inside a Cell"),
+        ("kernels/gemm/__init__.py", "kernels/gemm/__init__.py: not inside a Cell"),
+        ("kernels/gemm/gfx950/shared.h", "kernels/gemm/gfx950/shared.h: not inside a Cell"),
+        ("kernels/gemm/gfx950/__init__.py", "kernels/gemm/gfx950/__init__.py: not inside a Cell"),
+        ("kernels/gemm/flydsl/x/src/k.py", "kernels/gemm/flydsl/: the level below an operator is a gfx ID"),
+        ("kernels/gemm/mi355x/x/src/k.py", "kernels/gemm/mi355x/: the level below an operator is a gfx ID"),
+        ("kernels/Gemm-fp8/gfx950/x/src/k.py", "kernels/Gemm-fp8/: an operator directory is a lowercase"),
+    ],
+)
+def test_kernel_source_at_an_illegal_level_is_reported(tmp_path, name, message):
+    make_cell(tmp_path)
+    _write(tmp_path, name)
+    errors = kernels.check(tmp_path)
+    assert errors and errors[0].startswith(message), errors
+
+
+def test_the_package_files_and_caches_are_not_kernels(tmp_path):
+    make_cell(tmp_path)
+    for name in ("__init__.py", "_cell.py", "__main__.py", "README.md"):
+        _write(tmp_path, f"kernels/{name}")
+    # what a removed Cell or a branch switch leaves behind
+    _write(tmp_path, "kernels/gemm/gfx950/removed/src/__pycache__/entry.cpython-312.pyc")
+    _write(tmp_path, "kernels/attention/__pycache__/x.pyc")
+    _write(tmp_path, "kernels/gemm/gfx950/.pytest_cache/README.md")
+    (tmp_path / "kernels" / "moe" / "gfx942" / "empty").mkdir(parents=True)
+    assert kernels.check(tmp_path) == []
+
+
+# ---- src, tests and benchmark ----
+
+_OTHER = "primus_turbo.kernels.gemm.gfx950.other.src.entry"
+
+
+def test_tests_and_benchmarks_may_use_other_cells_but_src_may_not(tmp_path):
+    make_cell(tmp_path, "gemm/gfx950/other")
+    use = f"from {_OTHER} import gemm_nt as baseline\nfrom primus_turbo import kernels\n"
+    files = {
+        "tests/test_correctness.py": use,
+        "tests/helpers/reference.py": use,
+        "benchmark/bench.py": use,
+        "bench_multi_gpu.py": use,  # outside benchmark/, listed as a benchmark
+    }
+    make_cell(tmp_path, files=files, benchmarks=["benchmark/bench.py", "bench_multi_gpu.py"])
+    assert kernels.check(tmp_path) == []
+    # the same import in the implementation, or in a file that is neither a test nor a benchmark
+    for name in ("src/entry.py", "src/sub/helper.py", "setup_runtime.py"):
+        make_cell(tmp_path, "gemm/gfx950/third", files={name: f"import {_OTHER}\n"})
+        errors = kernels.check(tmp_path)
+        assert len(errors) == 1 and errors[0].startswith(f"kernels/gemm/gfx950/third/{name}: imports "), (
+            errors
+        )
+        (tmp_path / "kernels/gemm/gfx950/third" / name).write_text("")
+    # tests and benchmarks name other Cells by their package, not by a relative path out of the Cell
+    make_cell(
+        tmp_path, "gemm/gfx950/third", files={"tests/test_correctness.py": "from ...other.src import entry\n"}
+    )
+    assert kernels.check(tmp_path) == [
+        "kernels/gemm/gfx950/third/tests/test_correctness.py: a relative import that leaves the Cell"
+    ]
+
+
+def test_role_of_a_file():
+    manifest = {"tests": ["check_me.py"], "benchmarks": ["bench_multi_gpu.py"]}
+    assert _cell.role_of("src/entry.py", manifest) == "src"
+    assert _cell.role_of("build.py", manifest) == "src"
+    assert _cell.role_of("tests/helpers/reference.py", manifest) == "tests"
+    assert _cell.role_of("check_me.py", manifest) == "tests"
+    assert _cell.role_of("benchmark/bench.py", manifest) == "benchmark"
+    assert _cell.role_of("bench_multi_gpu.py", manifest) == "benchmark"
+
+
+# ---- native sources ----
+
+
+def _include_errors(tmp_path, source, name="src/k.cu", **changes):
+    make_cell(tmp_path, "gemm/gfx950/other", files={"src/tiles.h": ""})
+    make_cell(tmp_path, files={name: source, "src/local.h": "", "src/detail/inner.h": ""}, **changes)
+    return kernels.check(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "include",
+    [
+        '#include "../../other/src/tiles.h"',
+        '  #  include "../../../gfx950/other/src/tiles.h"',
+        '#include "primus_turbo/kernels/gemm/gfx950/other/src/tiles.h"',
+        "#include <primus_turbo/kernels/gemm/gfx950/other/src/tiles.h>",
+        '#include "kernels/gemm/gfx950/other/src/tiles.h"',
+    ],
+)
+def test_a_native_source_never_includes_another_cell(tmp_path, include):
+    errors = _include_errors(tmp_path, include + "\n")
+    assert len(errors) == 1, errors
+    assert errors[0].startswith("kernels/gemm/gfx950/exact_4096/src/k.cu: #include ")
+    assert errors[0].endswith("reaches into the Cell gemm/gfx950/other")
+
+
+def test_native_includes_that_are_allowed(tmp_path):
+    source = (
+        '#include "local.h"\n#include "detail/inner.h"\n#include "../src/local.h"\n'
+        '#include "primus_turbo/kernels/gemm/gfx950/exact_4096/src/local.h"\n'
+        "#include <hip/hip_runtime.h>\n#include <vector>\n"
+        '#include "primus_turbo/common.h"\n#include "ck_tile/core.hpp"\n'
+        '// #include "../../other/src/tiles.h" is only mentioned\n'
+    )
+    assert _include_errors(tmp_path, source) == []
+    # a test or a benchmark may build against another Cell to compare with it
+    assert _include_errors(tmp_path, '#include "../../other/src/tiles.h"\n', name="tests/compare.cpp") == []
+    assert _include_errors(tmp_path, '#include "../../other/src/tiles.h"\n', name="benchmark/bench.cpp") == []
+
+
+def test_a_relative_include_does_not_leave_the_cell(tmp_path):
+    errors = _include_errors(tmp_path, '#include "../../../../../csrc/include/primus_turbo/common.h"\n')
+    assert len(errors) == 1 and "leaves the Cell (reach external headers through an include path" in errors[0]
+
+
+def test_native_use_of_common_components(tmp_path):
+    make_component(tmp_path, "hip/mfma", files={"mfma.h": ""})
+    by_path = '#include "primus_turbo/common/hip/mfma/mfma.h"\n'
+    relative = '#include "../../../../common/hip/mfma/mfma.h"\n'
+    undeclared = [
+        "kernels/gemm/gfx950/exact_4096/src/k.cu: uses common/hip/mfma without declaring it in common_deps"
+    ]
+    assert _include_errors(tmp_path, by_path) == undeclared
+    assert _include_errors(tmp_path, relative) == undeclared
+    declared = {
+        "common_deps": ["hip/mfma"],
+        "frameworks": ["independent"],
+        "abi": "c",
+        "entry": "libcell.so:gemm_nt",
+        "build": "hipcc -shared --offload-arch=gfx950 -I$COMMON/hip/mfma -I${COMMON}/hip/mfma/detail "
+        "-I$ROCM_PATH/include src/k.cu -lhipblaslt -o $OUT/libcell.so",
+    }
+    assert _include_errors(tmp_path, by_path + relative, **declared) == []
+    # a component's native code does not reach into a Cell either
+    make_component(
+        tmp_path, "hip/mfma", files={"mfma.h": '#include "../../../kernels/gemm/gfx950/other/src/tiles.h"\n'}
+    )
+    assert kernels.check(tmp_path) == [
+        'common/hip/mfma/mfma.h: #include "../../../kernels/gemm/gfx950/other/src/tiles.h" reaches into the '
+        "Cell gemm/gfx950/other"
+    ]
+
+
+# ---- component cycles ----
+
+
+def test_component_dependency_cycles_are_reported(tmp_path):
+    make_component(tmp_path, "flydsl/a", common_deps=["flydsl/b"])
+    make_component(tmp_path, "flydsl/b", common_deps=["flydsl/c"])
+    make_component(tmp_path, "flydsl/c", common_deps=["flydsl/a"])
+    make_component(tmp_path, "hip/self", common_deps=["hip/self"])
+    make_component(tmp_path, "hip/leaf")
+    make_component(tmp_path, "hip/user", common_deps=["hip/leaf", "flydsl/a"])
+    assert kernels.check(tmp_path) == [
+        "common_deps cycle: flydsl/a -> flydsl/b -> flydsl/c -> flydsl/a",
+        "common_deps cycle: hip/self -> hip/self",
+    ]
+    make_component(tmp_path, "flydsl/c")
+    make_component(tmp_path, "hip/self", common_deps=["hip/gone"])
+    assert kernels.check(tmp_path) == ["common/hip/self: common_deps: common/hip/gone is not a component"]
+
+
+# ---- damaged files are errors, not exceptions ----
+
+_GARBAGE = bytes(range(256)) * 4
+
+
+@pytest.mark.parametrize(
+    "name, content, message",
+    [
+        ("manifest.yaml", _GARBAGE, "kernels/gemm/gfx950/exact_4096: cannot read manifest.yaml"),
+        ("manifest.yaml", b"", "kernels/gemm/gfx950/exact_4096: manifest must be a mapping"),
+        ("manifest.yaml", b"operator: gemm\n  arch: [\n", "cannot read manifest.yaml"),
+        ("manifest.yaml", b"when: 2026-99-99\n", "kernels/gemm/gfx950/exact_4096: "),
+        ("manifest.yaml", b"1: gemm\n[a, b]: c\n? {x: y}\n: z\n", "kernels/gemm/gfx950/exact_4096: "),
+        ("manifest.yaml", b"&a [*a]\n", "kernels/gemm/gfx950/exact_4096: "),
+        ("manifest.yaml", b"!!python/object/apply:os.system ['true']\n", "cannot read manifest.yaml"),
+        ("results.jsonl", _GARBAGE, "gemm/gfx950/exact_4096: results.jsonl cannot be read"),
+        (
+            "results.jsonl",
+            b'{"kind": "bench"\n',
+            "gemm/gfx950/exact_4096: results.jsonl line 1 is not a JSON",
+        ),
+        ("results.jsonl", b"[" * 100000, "gemm/gfx950/exact_4096: results.jsonl line 1 is not a JSON"),
+        ("src/entry.py", _GARBAGE, "kernels/gemm/gfx950/exact_4096/src/entry.py: cannot be parsed"),
+        ("src/entry.py", b"def f(:\n", "kernels/gemm/gfx950/exact_4096/src/entry.py: cannot be parsed"),
+        ("src/entry.py", b"x = 1\x00\n", "kernels/gemm/gfx950/exact_4096/src/entry.py: cannot be parsed"),
+    ],
+    ids=lambda v: None if isinstance(v, bytes) or " " in str(v) else v,
+)
+def test_damaged_files_are_reported_as_errors(tmp_path, capsys, name, content, message):
+    path = make_cell(tmp_path)
+    make_cell(tmp_path, "gemm/gfx950/intact")
+    (path / name).write_bytes(content)
+    errors = kernels.check(tmp_path)  # does not raise
+    assert len(errors) == 1 and message in errors[0], errors
+    assert "\n" not in errors[0]
+    assert main(["--root", str(tmp_path), "check"]) == 1
+    valid = 1 if name == "manifest.yaml" else 2  # a damaged source or record leaves the manifest valid
+    assert f"{valid} valid Cell(s), 0 component(s), 1 error(s)" in capsys.readouterr().out
+    assert main(["--root", str(tmp_path), "list", "--json"]) in (0, 1)
+
+
+def test_damaged_component_metadata_is_reported(tmp_path):
+    base = make_component(tmp_path)
+    (base / "component.yaml").write_bytes(_GARBAGE)
+    make_cell(tmp_path, common_deps=["flydsl/buffer_ops"])
+    errors = kernels.check(tmp_path)
+    assert len(errors) == 2 and all(
+        "common/flydsl/buffer_ops: cannot read component.yaml" in e for e in errors
+    )
+    (base / "component.yaml").write_text("- owner\n")
+    assert "common/flydsl/buffer_ops: component.yaml must be a mapping" in kernels.check(tmp_path)
+
+
+def test_values_of_the_wrong_type_are_reported(tmp_path):
+    """Every key given a value of every wrong kind: errors, never an exception."""
+    wrong = [None, 0, 1.5, True, "", "x", [], [1], [[1]], [None], {}, {"a": 1}, {1: 2}, [{"a": [1, 2, 3]}]]
+    for key in (*_cell.REQUIRED, *_cell.OPTIONAL):
+        for value in wrong:
+            path = tmp_path / "kernels" / "gemm" / "gfx950" / "exact_4096"
+            make_cell(tmp_path)
+            manifest = yaml.safe_load((path / "manifest.yaml").read_text())
+            manifest[key] = value
+            (path / "manifest.yaml").write_text(yaml.safe_dump(manifest))
+            for error in kernels.check(tmp_path):
+                assert error.startswith(("kernels/gemm/gfx950/exact_4096", "gemm/gfx950/exact_4096")), error
+
+
 # ---- the command line ----
 
 
@@ -409,7 +755,11 @@ def test_command_line(tmp_path, capsys):
     assert "2 valid Cell(s), 0 component(s), 0 error(s)" in capsys.readouterr().out
     assert main(["--root", str(tmp_path), "list", "--arch", "gfx942"]) == 0
     out = capsys.readouterr().out
-    assert out.startswith("gemm/gfx942/general  backend=hip precision=bf16 layout=NT owner=llm-team")
+    assert out.startswith(
+        "gemm/gfx942/general  backend=hip precision=bf16 layout=NT frameworks=pytorch abi=python "
+        "owner=llm-team status=active\n    shapes (prefilter): k=1..65536 m=1..65536 n=1..65536\n"
+        "    entry: src/entry.py:gemm_nt\n"
+    )
     assert "m=1..65536" in out and "exact_4096" not in out
     assert main(["--root", str(tmp_path), "list", "--json"]) == 0
     listed = json.loads(capsys.readouterr().out)

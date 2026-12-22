@@ -13,6 +13,7 @@ primus_turbo/common/
   <technology>/<component>/        # e.g. flydsl/buffer_ops, hip/mfma, triton/layout
     component.yaml                 # owner, description; optional common_deps, provenance
     <module>.py ...                # imported as primus_turbo.common.<technology>.<component>.<module>
+    <header>.h ...                 # native components: included as primus_turbo/common/<technology>/<component>/<header>.h
     LICENSE                        # migrated third-party code only
 ```
 
@@ -32,6 +33,10 @@ Stable primitives that several kernels really use:
 - synchronization: barriers, atomics;
 - layout: stable packing and tile-layout helpers;
 - shared DSL building blocks of one technology.
+
+A component may be Python, native headers, or both. Device-side code that both PyTorch and JAX
+kernels can use is a good candidate, since it lets Cells of either framework share it; components
+themselves hold no framework binding, autograd rule or public operator.
 
 What does not:
 
@@ -53,13 +58,19 @@ Kernel Cell  ──▶  common components  ──▶  external libraries
      └── never another Cell;  common/ never imports kernels/
 ```
 
-- A Cell uses a component by listing it in its manifest's `common_deps` and importing it by its
-  full path (`from primus_turbo.common.flydsl.buffer_ops import buffer_ops`).
-- A component imports only its own files, the components in its own `common_deps` and external
-  libraries. Nothing under `common/` imports `primus_turbo.kernels` or any Cell.
+- A Cell uses a component by listing it in its manifest's `common_deps`. Python code imports it by
+  its full path (`from primus_turbo.common.flydsl.buffer_ops import buffer_ops`); native code
+  includes its headers, and a `build` command refers to it as `$COMMON/<component>`
+  (`-I$COMMON/hip/mfma`). A Cell's tests and benchmarks declare the components they use the same
+  way.
+- A component imports and includes only its own files, the components in its own `common_deps` and
+  external libraries. Dependencies between components form no cycle.
+- Nothing under `common/`, component or existing utility, Python or native, depends on
+  `primus_turbo.kernels` or on any Cell.
 - Components do not nest, and a component does no work at import (no GPU initialization, no
-  compilation).
-- `python -m primus_turbo.kernels check` verifies the metadata and these imports.
+  compilation, no allocation of device or communication resources).
+- `python -m primus_turbo.kernels check` verifies the metadata, the Python imports, the obvious
+  native includes and the absence of cycles. It does not analyze native builds beyond that.
 
 ## Changing this directory
 

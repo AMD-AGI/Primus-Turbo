@@ -52,17 +52,27 @@ def main(argv=None) -> int:
             )
             return 1 if errors else 0
         cells, errors = _cell.discover(args.root, args.operator, args.arch)
-    except _cell.CellError as e:
+    except (_cell.CellError, OSError) as e:
         print(e, file=sys.stderr)
         return 2
     if args.json:
-        print(json.dumps([{"kernel_id": c.kernel_id, **c.manifest} for c in cells], indent=2, sort_keys=True))
+        print(
+            json.dumps(
+                [{"kernel_id": c.kernel_id, **c.manifest} for c in cells],
+                indent=2,
+                sort_keys=True,
+                default=str,
+            )
+        )
     else:
         for c in cells:
             print(
                 f"{c.kernel_id}  backend={c.backend} precision={c.precision} layout={c.layout or '-'} "
-                f"owner={c.owner} status={c.status}  shapes: {_shapes_text(c)}"
+                f"frameworks={','.join(c.frameworks)} abi={c.abi} owner={c.owner} status={c.status}"
             )
+            print(f"    shapes (prefilter): {_shapes_text(c)}")
+            for name, ref in c.entries.items():
+                print(f"    {name}: {ref}")
     for error in errors:
         print(error, file=sys.stderr)
     return 1 if errors else 0

@@ -7,15 +7,16 @@
 """Kernel Cells: ``primus_turbo/kernels/<operator>/<arch>/<cell>/`` with a ``manifest.yaml``, and the
 shared components under ``primus_turbo/common/<path>/`` (a ``component.yaml``) a Cell may depend on.
 
-Metadata only: a Cell is read by parsing its manifest, and its code is read as text (``ast``) to
-check the dependency boundaries. Nothing here imports a Cell, a component, torch or a kernel
-backend, initializes a GPU, compiles, builds or selects a kernel. The contract is described in
+Metadata only: a Cell is read by parsing its manifest, and its code is read as text to check the
+dependency boundaries. Nothing here imports a Cell, a component, torch, JAX or a kernel backend,
+initializes a GPU, compiles, builds or selects a kernel. The contract is described in
 ``primus_turbo/kernels/README.md``.
 """
 
 import ast
 import json
 import os
+import posixpath
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -33,6 +34,8 @@ REQUIRED = (
     "arch",
     "backend",
     "precision",
+    "frameworks",
+    "abi",
     "shapes",
     "contract",
     "entry",
@@ -40,12 +43,31 @@ REQUIRED = (
     "tests",
     "benchmarks",
 )
-OPTIONAL = ("layout", "build", "common_deps", "description", "status", "parent", "provenance")
+OPTIONAL = (
+    "layout",
+    "supports",
+    "build",
+    "common_deps",
+    "description",
+    "status",
+    "parent",
+    "provenance",
+)
 COMPONENT_REQUIRED = ("owner", "description")
 COMPONENT_OPTIONAL = ("common_deps", "provenance")
 STATUSES = ("active", "archived")
 PROVENANCE_KINDS = ("new", "migrated", "external-library-adapter")
 NOT_AN_OWNER = ("unconfirmed", "unknown", "none", "nobody", "tbd", "todo")
+
+# Who can call the entry. "independent": the entry takes no framework object (raw device pointers,
+# sizes, a stream), so each framework binds it in its own frontend.
+FRAMEWORKS = ("pytorch", "jax", "independent")
+# How the entry is called: a Python callable, an extern "C" symbol, or an XLA FFI handler symbol.
+ABIS = ("python", "c", "xla_ffi")
+NATIVE_ABIS = ("c", "xla_ffi")
+
+TEST_DIR, BENCHMARK_DIR = "tests", "benchmark"
+NATIVE_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".cu", ".h", ".hpp", ".cuh", ".hip", ".inc")
 
 # Operator, arch, Cell and component names are directory names inside the primus_turbo package, so they
 # are Python identifiers: a Cell is importable as primus_turbo.kernels.<operator>.<arch>.<cell>. They
@@ -54,6 +76,11 @@ _IDENT = re.compile(r"[a-z][a-z0-9_]*\Z")
 _ARCH = re.compile(r"gfx[0-9][0-9a-z]*\Z")
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]*\Z")  # backend, precision, owner: attributes, never paths
 _LAYOUT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+_PARENT_DIR = re.compile(r"(^|[\s'\"=:/])\.\.([/\s'\"]|$)")
+_BUILD_COMMON = re.compile(r"\$\{?COMMON\}?/([A-Za-z0-9_/]*)")
+_INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*([\"<])([^\">\n]+)[\">]", re.M)
+_CELL_IN_PATH = re.compile(rf"/{KERNELS}/([a-z][a-z0-9_]*)/(gfx[0-9][0-9a-z]*)/([a-z][a-z0-9_]*)/")
+_COMMON_IN_PATH = re.compile(rf"/{COMMON}/(.+)$")
 
 
 class CellError(ValueError):
@@ -95,13 +122,25 @@ class Cell:
     def common_deps(self):
         return list(self.manifest.get("common_deps") or [])
 
+    @property
+    def entries(self):
+        """``{name: reference}``: one entry named ``entry``, or the named entries of a Cell whose
+        kernels work together under one execution protocol."""
+        entry = self.manifest["entry"]
+        return dict(entry) if isinstance(entry, dict) else {"entry": entry}
+
     def covers(self, shape):
-        """Whether the Cell claims ``shape`` ({field: int}): an item of ``shapes`` holds for every field."""
+        """Whether ``shape`` ({field: int}) is inside an item of the Cell's declared ``shapes``.
+
+        A prefilter for candidates and nothing more. It says nothing about strides, alignment,
+        layout, divisibility, quantization format, framework or any other condition of the
+        contract: a covered shape can still be one the kernel must refuse.
+        """
         return any(_item_covers(item, shape) for item in self.manifest["shapes"])
 
 
 def _item_covers(item, shape):
-    if set(item) != set(shape):
+    if not isinstance(shape, dict) or set(item) != set(shape):
         return False
     for field, want in item.items():
         value = shape[field]
@@ -122,8 +161,13 @@ def _yaml(path):
         raise CellError("reading Kernel Cell metadata needs PyYAML (pip install pyyaml)") from None
     try:
         return yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
-        raise CellError(f"cannot read {Path(path).name}: {e}") from None
+    except (OSError, ValueError, RecursionError, yaml.YAMLError) as e:
+        reason = " ".join(str(e).split()) or type(e).__name__
+        raise CellError(f"cannot read {Path(path).name}: {reason}") from None
+
+
+def _strings(value):
+    return isinstance(value, list) and all(isinstance(v, str) and v for v in value)
 
 
 # -- manifest -------------------------------------------------------------------------------------
@@ -159,7 +203,7 @@ def validate(manifest, path, root=PACKAGE_ROOT):
         isinstance(manifest["layout"], str) and _LAYOUT.fullmatch(manifest["layout"])
     ):
         errors.append("layout must be a short name (for example NT)")
-    errors += _shapes_errors(manifest["shapes"])
+    errors += _framework_errors(manifest) + _shapes_errors(manifest["shapes"])
     if not isinstance(manifest["contract"], str) or not manifest["contract"].strip():
         errors.append("contract must state the entry's inputs, outputs and calling convention")
     src = path / "src"
@@ -171,7 +215,7 @@ def validate(manifest, path, root=PACKAGE_ROOT):
             for n in dirnames + filenames
             if os.path.islink(os.path.join(dirpath, n))
         ]
-    errors += _entry_errors(manifest, path)
+    errors += _entry_errors(manifest, path) + _build_errors(manifest)
     for key in ("tests", "benchmarks"):
         errors += _files_errors(key, manifest[key], path)
     errors += _owner_errors(manifest["owner"]) + _deps_errors(manifest)
@@ -180,13 +224,27 @@ def validate(manifest, path, root=PACKAGE_ROOT):
     if manifest.get("status", "active") not in STATUSES:
         errors.append(f"status must be one of {list(STATUSES)}")
     parent = manifest.get("parent")
-    if parent is not None and not (isinstance(parent, str) and is_kernel_id(parent)):
+    if parent is not None and not is_kernel_id(parent):
         errors.append("parent must be a kernel ID <operator>/<arch>/<cell>")
     provenance = manifest.get("provenance")
     if provenance is not None and not (
         isinstance(provenance, dict) and provenance.get("kind") in PROVENANCE_KINDS
     ):
         errors.append(f"provenance must be a mapping whose kind is one of {list(PROVENANCE_KINDS)}")
+    return errors
+
+
+def _framework_errors(manifest):
+    frameworks, abi, errors = manifest["frameworks"], manifest["abi"], []
+    ok = _strings(frameworks) and frameworks and len(set(frameworks)) == len(frameworks)
+    if not ok or not all(f in FRAMEWORKS for f in frameworks):
+        errors.append(f"frameworks must be a nonempty list of distinct names from {list(FRAMEWORKS)}")
+    elif "independent" in frameworks and len(frameworks) > 1:
+        errors.append("frameworks: 'independent' stands alone (the entry takes no framework object)")
+    if not isinstance(abi, str) or abi not in ABIS:
+        errors.append(f"abi must be one of {list(ABIS)}")
+    elif abi == "xla_ffi" and frameworks != ["jax"]:
+        errors.append("abi xla_ffi is JAX's: frameworks must be [jax]")
     return errors
 
 
@@ -221,35 +279,70 @@ def _relative_file_error(text):
     return None
 
 
+def _python_ref_error(ref, path):
+    """Why ``ref`` is not ``src/<file>.py:<function>`` naming a file of the Cell, or None."""
+    if not isinstance(ref, str) or ref.count(":") != 1 or not all(ref.split(":")):
+        return "must be 'src/<file>.py:<function>'"
+    text = ref.split(":")[0]
+    file = PurePosixPath(text)
+    if _relative_file_error(text):
+        return _relative_file_error(text)
+    if file.suffix != ".py" or file.parts[0] != "src" or len(file.parts) < 2:
+        return "must be a Python file under src/"
+    if not (path / file).is_file():
+        return f"file {file} not found"
+    return None
+
+
 def _entry_errors(manifest, path):
-    entry, build = manifest["entry"], manifest.get("build")
-    errors = []
-    if not isinstance(entry, str) or entry.count(":") != 1 or not all(entry.split(":")):
-        errors.append("entry must be 'src/<file>.py:<function>' or '<built library>:<symbol>'")
+    entry, abi, errors = manifest["entry"], manifest["abi"], []
+    if isinstance(entry, dict):
+        if not entry or not all(isinstance(k, str) and _IDENT.fullmatch(k) for k in entry):
+            return ["entry must be one reference, or a nonempty mapping of entry names to references"]
+        named = [(f"entry.{k}", v) for k, v in entry.items()]
     else:
-        text = entry.split(":")[0]
-        file = PurePosixPath(text)
+        named = [("entry", entry)]
+    for label, ref in named:
+        if not isinstance(ref, str) or ref.count(":") != 1 or not all(ref.split(":")):
+            errors.append(f"{label} must be 'src/<file>.py:<function>' or '<built library>:<symbol>'")
+            continue
+        text = ref.split(":")[0]
         if _relative_file_error(text):
-            errors.append("entry " + _relative_file_error(text))
-        elif file.suffix == ".py":
-            if file.parts[0] != "src" or len(file.parts) < 2:
-                errors.append("a Python entry must be a file under src/")
-            elif not (path / file).is_file():
-                errors.append(f"entry file {file} not found")
-        elif not build:
-            errors.append("a native entry needs a build step")
+            errors.append(f"{label} " + _relative_file_error(text))
+        elif PurePosixPath(text).suffix == ".py":
+            if _python_ref_error(ref, path):
+                errors.append(f"{label} " + _python_ref_error(ref, path))
+            elif abi in NATIVE_ABIS:
+                errors.append(f"{label}: abi {abi} needs a native entry '<built library>:<symbol>'")
+        elif abi == "python":
+            errors.append(f"{label}: abi python needs an entry 'src/<file>.py:<function>'")
+        elif not manifest.get("build"):
+            errors.append(f"{label}: a native entry needs a build step")
+    if "supports" in manifest and _python_ref_error(manifest["supports"], path):
+        errors.append("supports " + _python_ref_error(manifest["supports"], path))
+    return errors
+
+
+def _build_errors(manifest):
+    build = manifest.get("build")
+    if build is None:
+        return []
     steps = [build] if isinstance(build, str) else build
-    if build is not None and not (
-        isinstance(steps, list) and steps and all(isinstance(s, str) and s for s in steps)
-    ):
-        errors.append("build must be a command or a list of commands")
-    elif any(re.search(r"(^|[\s'\"=:/])\.\.([/\s'\"]|$)", s) for s in steps or []):
-        errors.append("build commands may only use files inside the Cell (no '..')")
+    if not (_strings(steps) and steps):
+        return ["build must be a command or a list of commands"]
+    errors = []
+    if any(_PARENT_DIR.search(s) for s in steps):
+        errors.append("build commands use files of the Cell and $COMMON/<declared component> (no '..')")
+    deps = manifest.get("common_deps")
+    deps = deps if _strings(deps) else []
+    for used in sorted({m.group(1).strip("/") for s in steps for m in _BUILD_COMMON.finditer(s)}):
+        if not any(used == d or used.startswith(d + "/") for d in deps):
+            errors.append(f"build uses $COMMON/{used} without declaring the component in common_deps")
     return errors
 
 
 def _files_errors(key, value, path):
-    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v for v in value):
+    if not _strings(value) or not value:
         return [f"{key} must be a nonempty list of files of the Cell"]
     errors = [f"{key}: {v} is listed twice" for v in sorted(set(value)) if value.count(v) > 1]
     for v in value:
@@ -306,7 +399,8 @@ def load(path, root=PACKAGE_ROOT):
 def discover(root=PACKAGE_ROOT, operator=None, arch=None):
     """``(cells, errors)`` for every Cell (of an operator and arch if given), found by its
     ``kernels/<operator>/<arch>/<cell>/manifest.yaml``. There is no list of Cells to keep: a directory
-    with a manifest is a Cell. An invalid Cell is reported and does not hide the others."""
+    with a manifest is a Cell. An invalid Cell is reported and does not hide the others. Files that
+    are in no Cell are ``check``'s to report."""
     for part in (operator, arch):
         if part is not None and not (isinstance(part, str) and _IDENT.fullmatch(part)):
             raise CellError(f"invalid operator or arch {part!r}")
@@ -329,6 +423,73 @@ def by_id(kernel_id, root=PACKAGE_ROOT):
     return load(path, root)
 
 
+def _ignored(name):
+    return name == "__pycache__" or name.startswith(".")
+
+
+def _children(directory):
+    """(directories, files) directly in ``directory``, without caches and dot files."""
+    names = sorted(n for n in os.listdir(directory) if not _ignored(n))
+    dirs = [n for n in names if (directory / n).is_dir() and not (directory / n).is_symlink()]
+    return dirs, [n for n in names if n not in dirs]
+
+
+def _has_files(directory):
+    for _, dirnames, filenames in os.walk(directory):
+        dirnames[:] = [d for d in dirnames if not _ignored(d)]
+        if any(not _ignored(f) for f in filenames):
+            return True
+    return False
+
+
+def layout_errors(root=PACKAGE_ROOT):
+    """What is under ``kernels/`` without being in a Cell: a file at the operator or architecture
+    level, a directory there that is not named like one, a Cell directory without a manifest, and a
+    manifest inside a Cell. Found by walking the tree, so code cannot avoid the checks by not having
+    a manifest. The package's own files directly in ``kernels/`` are not kernels; directories that
+    hold nothing but caches are skipped."""
+    base, errors = Path(root) / KERNELS, []
+    if not base.is_dir():
+        return errors
+    where = f"a Cell is {KERNELS}/<operator>/<arch>/<cell>/"
+
+    def stray(directory, files):
+        rel = directory.relative_to(root).as_posix()
+        return [f"{rel}/{name}: not inside a Cell ({where})" for name in files]
+
+    for operator in _children(base)[0]:
+        op_dir = base / operator
+        if not _has_files(op_dir):
+            continue
+        if not _IDENT.fullmatch(operator):
+            errors.append(f"{KERNELS}/{operator}/: an operator directory is a lowercase identifier")
+        arch_dirs, files = _children(op_dir)
+        errors += stray(op_dir, files)
+        for arch in arch_dirs:
+            arch_dir = op_dir / arch
+            if not _has_files(arch_dir):
+                continue
+            if not _ARCH.fullmatch(arch):
+                errors.append(
+                    f"{KERNELS}/{operator}/{arch}/: the level below an operator is a gfx ID ({where})"
+                )
+            cell_dirs, files = _children(arch_dir)
+            errors += stray(arch_dir, files)
+            for name in cell_dirs:
+                cell_dir = arch_dir / name
+                if not _has_files(cell_dir):
+                    continue
+                rel = cell_dir.relative_to(root).as_posix()
+                if not (cell_dir / MANIFEST).is_file():
+                    errors.append(f"{rel}: has no {MANIFEST} (every directory at this level is a Cell)")
+                errors += [
+                    f"{m.relative_to(root).as_posix()}: a manifest inside a Cell ({where})"
+                    for m in sorted(cell_dir.rglob(MANIFEST))
+                    if m.parent != cell_dir
+                ]
+    return errors
+
+
 # -- components -----------------------------------------------------------------------------------
 def validate_component(manifest):
     if not isinstance(manifest, dict):
@@ -345,9 +506,9 @@ def validate_component(manifest):
 def component_paths(root=PACKAGE_ROOT):
     """Every component under ``common/`` (a directory with a component.yaml), as paths relative to it."""
     base = Path(root) / COMMON
-    return (
-        sorted(p.parent.relative_to(base).as_posix() for p in base.rglob(COMPONENT)) if base.is_dir() else []
-    )
+    if not base.is_dir():
+        return []
+    return sorted(p.parent.relative_to(base).as_posix() for p in base.rglob(COMPONENT))
 
 
 def load_component(path, root=PACKAGE_ROOT):
@@ -358,9 +519,8 @@ def load_component(path, root=PACKAGE_ROOT):
     parts = path.split("/")
     for i in range(1, len(parts)):
         if (Path(root).joinpath(COMMON, *parts[:i]) / COMPONENT).exists():
-            raise CellError(
-                f"{label} is inside the component {COMMON}/{'/'.join(parts[:i])}; components do not nest"
-            )
+            outer = f"{COMMON}/{'/'.join(parts[:i])}"
+            raise CellError(f"{label} is inside the component {outer}; components do not nest")
     if not (Path(root) / COMMON / path / COMPONENT).is_file():
         raise CellError(f"{label} is not a component (no {label}/{COMPONENT})")
     try:
@@ -371,6 +531,28 @@ def load_component(path, root=PACKAGE_ROOT):
     if errors:
         raise CellError(f"{label}: " + "; ".join(errors))
     return manifest
+
+
+def cycle_errors(graph):
+    """The dependency cycles of ``{component: [components it depends on]}``, each reported once."""
+    errors, done = [], set()
+
+    def visit(node, chain):
+        if node in chain:
+            cycle = list(chain[chain.index(node) :])
+            start = cycle.index(min(cycle))
+            cycle = cycle[start:] + cycle[:start]
+            errors.append(f"common_deps cycle: {' -> '.join((*cycle, cycle[0]))}")
+            return
+        if node in done:
+            return
+        for dep in graph.get(node, ()):
+            visit(dep, (*chain, node))
+        done.add(node)
+
+    for node in sorted(graph):
+        visit(node, ())
+    return list(dict.fromkeys(errors))
 
 
 # -- dependency boundaries ------------------------------------------------------------------------
@@ -392,29 +574,48 @@ def _imports(source):
                 yield node.args[0].value, 0
 
 
-def _component_of(root, module):
-    """The component path a ``primus_turbo.common...`` module is in, or None (the existing utilities)."""
-    parts = module.split(".")[2:]
+def _file_imports(file):
+    """(imports, error) of a Python file read as text."""
+    try:
+        return list(_imports(file.read_text(encoding="utf-8"))), None
+    except (OSError, SyntaxError, ValueError, RecursionError) as e:
+        return [], f"cannot be parsed ({type(e).__name__}: {' '.join(str(e).split())})"
+
+
+def _component_of(root, parts):
+    """The component a path under ``common/`` (given as its parts) is in, or None."""
     for i in range(len(parts), 0, -1):
         if (Path(root).joinpath(COMMON, *parts[:i]) / COMPONENT).is_file():
             return "/".join(parts[:i])
     return None
 
 
-def import_errors(root, base, own, allowed, what):
+def role_of(rel, manifest=None):
+    """``tests``, ``benchmark`` or ``src`` for a file of a Cell (a path relative to it): what is under
+    ``tests/`` or ``benchmark/`` or listed as a test or benchmark in the manifest, and everything else."""
+    text = PurePosixPath(rel).as_posix()
+    first = text.split("/")[0]
+    if first == TEST_DIR or text in ((manifest or {}).get("tests") or []):
+        return TEST_DIR
+    if first == BENCHMARK_DIR or text in ((manifest or {}).get("benchmarks") or []):
+        return BENCHMARK_DIR
+    return "src"
+
+
+def import_errors(root, base, own, allowed, what, manifest=None):
     """The boundary violations of the Python files under ``base`` (a Cell or a component), whose own
-    package is ``own``: an import of a Cell or of the Cell tools, a relative import that leaves the
-    directory, a component used without being in ``allowed`` (its declared ``common_deps``). Imports
-    built from strings at run time are not seen."""
+    package is ``own``: a relative import that leaves the directory, a component used without being
+    in ``allowed`` (its declared ``common_deps``), and for implementation code an import of another
+    Cell or of the Cell tools. A Cell's tests may import other implementations to compare with, and
+    its benchmarks other Cells as baselines. Imports built from strings at run time are not seen."""
     errors, kernels, common = [], f"{PACKAGE}.{KERNELS}", f"{PACKAGE}.{COMMON}"
     for file in sorted(Path(base).rglob("*.py")):
         rel = file.relative_to(base)
         label = f"{Path(base).relative_to(root).as_posix()}/{rel.as_posix()}"
-        try:
-            found = list(_imports(file.read_text(encoding="utf-8")))
-        except (SyntaxError, UnicodeDecodeError, ValueError) as e:
-            errors.append(f"{label}: cannot be parsed ({e})")
-            continue
+        isolated = what != "Cell" or role_of(rel, manifest) == "src"
+        found, error = _file_imports(file)
+        if error:
+            errors.append(f"{label}: {error}")
         for module, level in found:
             if level:
                 if level > len(rel.parts):
@@ -422,36 +623,86 @@ def import_errors(root, base, own, allowed, what):
             elif module == own or module.startswith(own + "."):
                 continue
             elif module == kernels or module.startswith(kernels + "."):
-                errors.append(
-                    f"{label}: imports {module} ({what} code never imports a Kernel Cell other than "
-                    "its own, nor the Cell tools)"
-                )
+                if isolated:
+                    errors.append(
+                        f"{label}: imports {module} ({what} implementation code never imports a "
+                        "Kernel Cell other than its own, nor the Cell tools)"
+                    )
             elif module.startswith(common + "."):
-                component = _component_of(root, module)
+                component = _component_of(root, module.split(".")[2:])
+                if component is not None and component not in allowed:
+                    errors.append(f"{label}: uses {COMMON}/{component} without declaring it in common_deps")
+    return list(dict.fromkeys(errors))
+
+
+def include_errors(root, base, own_id, allowed, what, manifest=None):
+    """The obvious boundary violations of ``#include`` lines in the native sources under ``base``: a
+    path that names another Cell, a relative path that leaves the directory for anything but a
+    declared component, and a component that is not declared. It reads include lines only: include
+    paths, macros and what a build links are not resolved."""
+    errors, root, base = [], Path(root), Path(base)
+    base_rel = base.relative_to(root).as_posix()
+    for file in sorted(p for p in base.rglob("*") if p.suffix in NATIVE_SUFFIXES and p.is_file()):
+        rel = file.relative_to(base)
+        label = f"{base_rel}/{rel.as_posix()}"
+        isolated = what != "Cell" or role_of(rel, manifest) == "src"
+        try:
+            text = file.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            errors.append(f"{label}: cannot be read ({e})")
+            continue
+        for quote, include in _INCLUDE.findall(text):
+            shown, target = f"#include {quote}{include}{'>' if quote == '<' else quote}", include.strip()
+            if quote == '"' and posixpath.normpath(target).startswith(".."):
+                # a quoted include relative to the including file: judged by where it lands
+                target = posixpath.normpath(posixpath.join(file.parent.relative_to(root).as_posix(), target))
+                if target.startswith(base_rel + "/"):
+                    continue
+                if not target.startswith((f"{KERNELS}/", f"{COMMON}/")):
+                    errors.append(
+                        f"{label}: {shown} leaves the {what} (reach external headers through an "
+                        "include path, not a relative path)"
+                    )
+                    continue
+            target = "/" + target.lstrip("/")
+            cell = _CELL_IN_PATH.search(target)
+            shared = _COMMON_IN_PATH.search(target)
+            if cell:
+                if "/".join(cell.groups()) != own_id and isolated:
+                    errors.append(f"{label}: {shown} reaches into the Cell {'/'.join(cell.groups())}")
+            elif shared:
+                component = _component_of(root, shared.group(1).split("/")[:-1])
                 if component is not None and component not in allowed:
                     errors.append(f"{label}: uses {COMMON}/{component} without declaring it in common_deps")
     return list(dict.fromkeys(errors))
 
 
 def boundary_errors(cell):
-    """A missing or invalid declared component, and the import violations of the Cell's code."""
+    """A missing or invalid declared component, and the import and include violations of the Cell."""
     errors = []
     for dep in cell.common_deps:
         try:
             load_component(dep, cell.root)
         except CellError as e:
             errors.append(f"{cell.kernel_id}: common_deps: {e}")
-    return errors + import_errors(cell.root, cell.path, cell.module, set(cell.common_deps), "Cell")
+    allowed = set(cell.common_deps)
+    errors += import_errors(cell.root, cell.path, cell.module, allowed, "Cell", cell.manifest)
+    return errors + include_errors(cell.root, cell.path, cell.kernel_id, allowed, "Cell", cell.manifest)
 
 
 def _results_errors(cell):
-    path, errors = cell.path / RESULTS, []
-    if not path.is_file():
-        return errors
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    path = cell.path / RESULTS
+    if not path.exists():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError) as e:
+        return [f"{cell.kernel_id}: {RESULTS} cannot be read ({type(e).__name__})"]
+    errors = []
+    for n, line in enumerate(lines, 1):
         try:
             ok = isinstance(json.loads(line), dict)
-        except ValueError:
+        except (ValueError, RecursionError):
             ok = False
         if not ok:
             errors.append(f"{cell.kernel_id}: {RESULTS} line {n} is not a JSON object")
@@ -459,36 +710,38 @@ def _results_errors(cell):
 
 
 def check(root=PACKAGE_ROOT):
-    """Every violation of the Cell and component contracts under ``root``, as error strings: invalid
-    manifests, a manifest that is not at ``kernels/<operator>/<arch>/<cell>/``, undeclared or missing
-    components, imports across Cells, and anything under ``common/`` importing a Cell."""
+    """Every violation of the Cell and component contracts under ``root``, as error strings: files
+    under ``kernels/`` that are in no Cell, Cells without a manifest, invalid manifests, undeclared,
+    missing or cyclic components, implementation code reaching into another Cell (Python imports and
+    native includes), unreadable records, and anything under ``common/`` depending on a Cell."""
     root = Path(root).resolve()
-    cells, errors = discover(root)
-    for manifest in sorted((root / KERNELS).rglob(MANIFEST)):
-        if len(manifest.relative_to(root / KERNELS).parts) != 4:
-            errors.append(
-                f"{manifest.relative_to(root).as_posix()}: a Cell is {KERNELS}/<operator>/<arch>/<cell>/ "
-                "(no manifest above or inside a Cell)"
-            )
+    errors = layout_errors(root)
+    cells, invalid = discover(root)
+    errors += invalid
     for cell in cells:
         errors += boundary_errors(cell) + _results_errors(cell)
-    components = component_paths(root)
+    components, graph = component_paths(root), {}
     for path in components:
         try:
-            deps = load_component(path, root).get("common_deps") or []
-            for dep in deps:
-                load_component(dep, root)
+            graph[path] = list(load_component(path, root).get("common_deps") or [])
         except CellError as e:
             errors.append(str(e))
-            continue
+    for path, deps in graph.items():
+        for dep in deps:
+            if dep not in components:
+                errors.append(f"{COMMON}/{path}: common_deps: {COMMON}/{dep} is not a component")
         own = ".".join((PACKAGE, COMMON, *path.split("/")))
         errors += import_errors(root, root / COMMON / path, own, {path, *deps}, "component")
+        errors += include_errors(root, root / COMMON / path, None, {path, *deps}, "component")
+    errors += cycle_errors(graph)
     # the rest of common/ (the existing utilities) depends on no Cell either
-    for file in sorted((root / COMMON).glob("*.py")) if (root / COMMON).is_dir() else []:
-        try:
-            found = list(_imports(file.read_text(encoding="utf-8")))
-        except (SyntaxError, UnicodeDecodeError, ValueError):
+    inside = tuple(f"{p}/" for p in components)
+    common = root / COMMON
+    for file in sorted(common.rglob("*.py")) if common.is_dir() else []:
+        rel = file.relative_to(common).as_posix()
+        if (inside and rel.startswith(inside)) or "__pycache__" in rel.split("/"):
             continue
-        if any(m == f"{PACKAGE}.{KERNELS}" or m.startswith(f"{PACKAGE}.{KERNELS}.") for m, _ in found):
-            errors.append(f"{COMMON}/{file.name}: {COMMON}/ never imports {KERNELS}/")
+        imported = (m for m, _ in _file_imports(file)[0])
+        if any(m == f"{PACKAGE}.{KERNELS}" or m.startswith(f"{PACKAGE}.{KERNELS}.") for m in imported):
+            errors.append(f"{COMMON}/{rel}: {COMMON}/ never imports {KERNELS}/")
     return list(dict.fromkeys(errors))

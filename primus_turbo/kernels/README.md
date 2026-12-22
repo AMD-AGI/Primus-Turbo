@@ -1,19 +1,26 @@
 # Kernel Cells
 
-A **Kernel Cell** is one independent kernel in one directory. It carries its implementation, its
-metadata, its correctness tests and its benchmark, and it is developed, reviewed, measured and
-retired on its own. Kernels are organized by operation and target architecture, not by backend and
-not by team:
+A **Kernel Cell** is a kernel implementation unit: the smallest piece of kernel code that is
+developed, validated, benchmarked and replaced on its own. It carries its implementation, its
+metadata, its correctness tests and its benchmark in one directory. Cells are organized by
+operation and target architecture, not by backend, framework or team:
 
 ```text
 primus_turbo/kernels/<operator>/<arch>/<cell>/
   manifest.yaml     # what the Cell is: identity, contract, entry, owner, tests, benchmarks
   src/              # all of its implementation
-  tests/            # its correctness tests (pytest)
+  tests/            # its correctness tests
   benchmark/        # its benchmark
   results.jsonl     # optional: recorded measurements, append-only
   LICENSE           # migrated third-party code only
 ```
+
+A Cell is often one GPU kernel, such as a GEMM for one shape. It may equally be a set of kernels
+that only make sense together because they share an execution protocol: a DeepEP or ZeroEP
+implementation (a runtime context, dispatch and combine kernels that use it, its release), or a
+fused MoE pipeline. What makes it one Cell is that it is replaced as a whole, not how many kernels
+it launches. There are no Cell types: a multi-kernel Cell has several named entries and states its
+protocol in `contract`, nothing else differs.
 
 Several Cells may implement the same operation for the same shapes, in the same or in different
 technologies (HIP, FlyDSL, Triton, a library adapter, ...). A Cell for a single shape is as
@@ -22,7 +29,7 @@ existing kernel.
 
 This is the foundation only (tracking issue #879). No public operator dispatches to a Cell yet,
 nothing here builds or loads one, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
-`pytorch/kernels/`, `csrc/kernels/`) are unchanged and remain where existing kernels live. See the
+`pytorch/kernels/`, `jax/`, `csrc/`) are unchanged and remain where existing kernels live. See the
 [migration guide](../../docs/design/kernel_cells.md).
 
 ## manifest.yaml
@@ -32,19 +39,23 @@ operator: gemm                      # the operation; names the directory
 arch: gfx950                        # the gfx ID the implementation targets; names the directory
 backend: hip                        # implementation technology: hip, flydsl, triton, hipblaslt, ck, torch, ...
 precision: bf16                     # the data format of the contract: bf16, fp8, mxfp8, ...
+frameworks: [pytorch]               # who can call the entry: pytorch, jax, or independent
+abi: python                         # how the entry is called: python, c, xla_ffi
 layout: NT                          # optional: the operand layout, where the operation has several
-shapes:                             # what the Cell applies to
+shapes:                             # the shapes the Cell is a candidate for (a prefilter, see below)
   - {m: 4096, n: 4096, k: 4096}     #   an exact shape
   - {m: [1, 16384], n: 4096, k: 4096}   #   or ranges [min, max], both inclusive
-contract: >-                        # inputs, outputs and calling convention of the entry
-  fn(a, b, out): a [m, k], b [n, k], out [m, n] preallocated, all bf16, contiguous;
-  out = a @ b.T, enqueued on torch's current stream; raises ValueError outside `shapes`
-entry: src/entry.py:gemm_nt         # a Python function under src/, or <built library>:<symbol>
+contract: >-                        # inputs, outputs, calling convention and execution conditions
+  fn(a, b, out): torch tensors on one device; a [m, k], b [n, k], out [m, n] preallocated, all
+  bf16, contiguous; out = a @ b.T, enqueued on torch's current stream; k is a multiple of 64;
+  raises ValueError for anything else
+entry: src/entry.py:gemm_nt         # one entry, or a mapping of named entries (below)
 owner: llm-team                     # the team that maintains the Cell
 tests: [tests/test_correctness.py]  # its correctness tests, files of the Cell
 benchmarks: [benchmark/bench.py]    # its benchmarks, files of the Cell
-build: hipcc -shared -fPIC -O3 --offload-arch=gfx950 src/k.cu -o $OUT/libcell.so   # optional
-common_deps: [flydsl/buffer_ops]    # optional: the common components src/ imports
+supports: src/entry.py:supports     # optional: the Cell's request check (reserved, see below)
+build: hipcc -shared -fPIC -O3 --offload-arch=gfx950 -I$COMMON/hip/mfma src/k.cu -o $OUT/libcell.so   # optional
+common_deps: [hip/mfma]             # optional: the common components the Cell uses
 description: one or two sentences   # optional: approach, required libraries, known limits
 status: active                      # optional: active (default) | archived
 parent: gemm/gfx950/other_cell      # optional: the kernel ID this Cell was derived from
@@ -55,54 +66,128 @@ provenance: {kind: new}             # optional: new | migrated | external-librar
 |---|---|
 | `operator`, `arch` | Must equal the directory names. `operator` and the Cell name are lowercase Python identifiers (`[a-z][a-z0-9_]*`), `arch` is a gfx ID. Product names (`mi355x`) are not architectures. |
 | `backend`, `precision` | Lowercase names with no central list: a new technology or format is a new name in a new Cell. `backend` is an attribute to filter by, never a directory level and never a dispatch unit. |
+| `frameworks` | A nonempty list from `pytorch`, `jax`, `independent`. See [Frameworks](#frameworks-and-entry-abi). |
+| `abi` | `python`, `c` or `xla_ffi`. See [Frameworks](#frameworks-and-entry-abi). |
 | `layout` | Only where the operation has more than one operand layout. |
-| `shapes` | A nonempty list. Every item gives the same fields, each an exact positive integer or `[min, max]`. One exact item is an exact-shape Cell, several items a small set, ranges a shape family, wide ranges on every field a general fallback. Constraints a range cannot express (for example "k is a multiple of 64") go in `contract`, and the kernel refuses what it does not support. |
-| `contract` | States the entry's arguments with their dtypes and dimensions in terms of the shape fields, what is written where, stream and synchronization behavior, and what happens outside the supported domain. Cells of one operator that state the same contract are interchangeable and comparable. |
-| `entry` | `src/<file>.py:<function>`, or `<library>:<symbol>` for a native kernel, which then needs `build`. Relative, inside the Cell, no `..`. |
+| `shapes` | A nonempty list. Every item gives the same fields, each an exact positive integer or `[min, max]`. One exact item is an exact-shape Cell, several items a small set, ranges a shape family, wide ranges on every field a general fallback. The fields are the operation's: `m, n, k` for a GEMM, `ranks, tokens, hidden, experts` for a MoE dispatch. |
+| `contract` | The entry's arguments with their types, dtypes and dimensions in terms of the shape fields; what is written where; every execution condition the shapes cannot express (strides and contiguity, alignment, divisibility, quantization format and scale granularity); stream and synchronization behavior; for a Cell with a runtime context, how it is created, used and released; and what happens outside the supported domain. Cells of one operator that state the same contract are interchangeable and comparable. |
+| `entry` | `src/<file>.py:<function>` for `abi: python`, `<built library>:<symbol>` for a native ABI (which needs `build`). Either one reference, or a mapping of entry names to references for a Cell of several kernels: `{create: ..., dispatch: ..., combine: ..., destroy: ...}`. Relative, inside the Cell, no `..`. |
 | `owner` | A stable lowercase team name, never a person and never a placeholder. |
 | `tests`, `benchmarks` | Nonempty lists of files inside the Cell. |
-| `build` | A command or list of commands run in the Cell directory, writing to `$OUT`, using only files of the Cell. It is declared here so that a native Cell is self-describing; no shared tool runs it yet, the Cell's own tests and benchmark do. |
-| `common_deps` | Component paths relative to [`primus_turbo/common/`](../common/README.md). Every component the code imports must be listed. |
+| `supports` | `src/<file>.py:<function>`. Reserved for the request check described under [Shape matching](#shape-matching); nothing calls it yet. |
+| `build` | A command or list of commands run in the Cell directory, writing to `$OUT`. It may use the Cell's own files, `$COMMON/<component>` for components listed in `common_deps`, and external dependencies the toolchain provides (ROCm, hipBLASLt, ...). No `..`. It is declared so that a native Cell is self-describing; no shared tool runs it yet, the Cell's own tests and benchmark do. |
+| `common_deps` | Component paths relative to [`primus_turbo/common/`](../common/README.md). Every component the Cell imports, includes or builds against must be listed. |
 
 Unknown keys are errors. `python -m primus_turbo.kernels check` verifies all of the above.
+
+## Frameworks and entry ABI
+
+Primus-Turbo serves PyTorch and JAX. Each framework keeps its own public API, runtime, autograd
+(or JVP/VJP rules) and binding layer: `primus_turbo/pytorch/` with `csrc/pytorch/`, and
+`primus_turbo/jax/` with the XLA FFI handlers in `csrc/jax/`. A Cell sits below that boundary. It
+never defines a public operator, a `torch.autograd.Function`, a custom-op registration or a JAX
+primitive; the frontends call Cells.
+
+`frameworks` says who can call the entry, `abi` how:
+
+| `frameworks` | `abi` | The entry is | Typical use |
+|---|---|---|---|
+| `[independent]` | `c` | an `extern "C"` symbol taking raw device pointers, sizes and a stream | device code shared by both frameworks; each frontend binds it |
+| `[independent]` | `python` | a Python callable taking pointers or buffers of no framework | a DSL launcher both frontends call |
+| `[pytorch]` | `python` | a Python callable taking torch tensors, on torch's current stream | Triton and FlyDSL kernels launched from torch |
+| `[jax]` | `python` | a Python callable taking JAX arrays | a kernel called from JAX's Python side |
+| `[jax]` | `xla_ffi` | an XLA FFI handler symbol | a kernel bound directly as an XLA custom call |
+| `[pytorch, jax]` | `python` | one Python callable validated with both | a launcher that accepts either array type |
+
+- A **framework-independent** Cell (`independent`) takes no framework object, so it has no
+  framework execution semantics of its own; its contract states the pointer, size and stream
+  arguments. Sharing device-side code this way is encouraged, because one implementation then
+  serves both frontends, but it is not required.
+- A **framework-specific** Cell is fine when the kernel depends on a framework's runtime (torch's
+  stream and allocator, XLA's FFI buffers and execution model). Its contract states those
+  semantics. The same device code for the other framework is another Cell, or the framework's own
+  binding of an independent Cell.
+- A framework listed in `frameworks` is a claim like a shape: the Cell's tests cover it.
+- Frameworks are never a directory level. `kernels/pytorch/...` or `kernels/<operator>/jax/...`
+  does not exist; the checker rejects any directory below an operator that is not a gfx ID.
+
+## Shape matching
+
+`shapes`, and `Cell.covers(shape)` which evaluates it, is a **prefilter for candidates**. A covered
+shape is one the Cell may be considered for; it is not a statement that the kernel can execute the
+request. Execution also depends on things a list of integer ranges does not say: strides and
+contiguity, alignment, layout, divisibility of a dimension by a tile or block size, the quantization
+format and scale granularity, the framework and device. Those conditions are stated in `contract`,
+and the kernel itself refuses what it cannot run.
+
+For dispatch (a later phase) each Cell answers the full question with a function of its own,
+named by the manifest key `supports`. The design is reserved now so that Cells written today can
+provide it; nothing calls it in this phase:
+
+```python
+def supports(request) -> bool:
+    """Whether this Cell can execute `request`. `covers(request shape)` is already true."""
+```
+
+- `request` describes one call without the data: operation, shape fields, dtypes and precision,
+  layout, per-operand strides or contiguity and alignment, quantization format and granularity,
+  framework, device architecture. Its exact form is defined with dispatch.
+- The function is deterministic and pure: the same request gives the same answer, on any machine.
+  It does not touch a GPU, time anything, read environment variables or tuning state, or import a
+  framework.
+- It is ordinary code, not a constraint language: `k % 64 == 0 and a_contiguous` is written as
+  that. No constraint DSL is planned.
+- It never widens the claim: a request outside `shapes` is not supported whatever it returns, and
+  the kernel still refuses unsupported input by itself.
+
+Until dispatch exists, a caller of a Cell reads `contract`.
 
 ## Rules
 
 **Identity.** The kernel ID is `<operator>/<arch>/<cell>`, the path under `kernels/`. It is unique
 because it is a path, and a manifest that names another operator or arch than its directory is
 invalid. A kernel ID is never renamed or reused, and `operator`, `arch`, `backend`, `precision`,
-`layout` and `contract` do not change for it: a different contract, algorithm or technology is a
-new Cell (with `parent:` when derived). Nothing in a manifest says that a kernel is better than
-another; that is what measurements are for.
+`frameworks`, `abi`, `layout` and `contract` do not change for it: a different contract, algorithm
+or technology is a new Cell (with `parent:` when derived). Nothing in a manifest says that a kernel
+is better than another; that is what measurements are for.
 
 **Architecture.** `arch` identifies what the implementation was written and validated for. It is
 metadata for development, review and (later) selection. It is not a parameter of any public
-operator and must not become one: callers of `primus_turbo.pytorch.ops` never pass an architecture.
-An implementation validated on two architectures is two Cells, each claiming what was validated on
-its target.
+operator and must not become one: callers of `primus_turbo.pytorch.ops` or `primus_turbo.jax` never
+pass an architecture. An implementation validated on two architectures is two Cells, each claiming
+what was validated on its target.
 
-**Honest coverage.** `shapes` is a claim: claim only what the tests validate. Inputs outside the
-claim are refused (a Python entry raises, a native entry returns a nonzero status), never computed
-wrong and never sent silently to another implementation.
+**Honest coverage.** `shapes` and `frameworks` are claims: claim only what the tests validate.
+Inputs outside the contract are refused (a Python entry raises, a native entry returns a nonzero
+status), never computed wrong and never sent silently to another implementation.
 
-**Isolation.** A Cell imports only:
+**Dependencies.** What a file of a Cell may depend on is set by what the file is for:
 
-- its own files, by its full package path (`from primus_turbo.kernels.<operator>.<arch>.<cell>.src import ...`)
-  or relatively inside `src/`;
-- the common components listed in its `common_deps`;
-- external libraries (torch, triton, flydsl, ...);
-- during the transition, existing shared helpers of the legacy trees (for example
-  `primus_turbo.flydsl.utils`). It never imports an existing kernel module in order to reuse its
-  main loop, and reviewers treat a dependency on legacy internals as a finding to justify.
+| Files | May depend on |
+|---|---|
+| **Implementation**: `src/`, and everything else that is neither a test nor a benchmark | its own Cell (`primus_turbo.kernels.<operator>.<arch>.<cell>...`, or relative imports inside the Cell); components listed in `common_deps`; external libraries (torch, jax, triton, flydsl, ROCm, ...); during the transition, existing shared helpers of the legacy trees (for example `primus_turbo.flydsl.utils`). **Never another Cell**, never `primus_turbo.kernels` (the tools). |
+| **Tests**: `tests/`, and files listed in `tests` | all of the above, plus other implementations (other Cells, the production operator, a vendor library) to compare with. A comparison is additional: every Cell keeps a correctness reference that shares no code with any kernel (a plain fp32/fp64 computation). |
+| **Benchmarks**: `benchmark/`, and files listed in `benchmarks` | all of the above, plus other Cells as baselines. |
+| `primus_turbo/common/` | never any Cell. |
 
-It never imports another Cell and never imports `primus_turbo.kernels` (the tools). A helper two
-Cells need is copied until it has proved stable, then proposed as a common component in a PR of its
-own. Every file of a Cell is a real file: no symlinks.
+Native code follows the same rule: a Cell's implementation sources include their own headers,
+headers of declared components and external headers reached through an include path, and never a
+header of another Cell. `check` reads `#include` lines and the `$COMMON/...` references of `build`
+to catch the obvious violations; it does not resolve include paths, macros or link lines, so
+reviewers still read the build. A helper two Cells need is copied until it has proved stable, then
+proposed as a common component in a PR of its own. Every file of a Cell is a real file: no
+symlinks. A legacy kernel module is not imported in order to reuse its main loop, and reviewers
+treat a dependency on legacy internals as a finding to justify.
 
-**No work at import.** Importing `primus_turbo`, `primus_turbo.kernels` or a Cell's modules must
-not initialize a GPU, compile, build, autotune or read tuning state. A Cell compiles on first call
-or in an explicit setup function. Nothing imports Cells implicitly: there is no `__init__.py` that
-lists them.
+**No implicit work or state.** Importing `primus_turbo`, `primus_turbo.kernels` or a Cell's modules
+must not initialize a GPU, compile, build, autotune, allocate device or communication resources,
+or read tuning state. A Cell compiles on first call or in an explicit setup function. A Cell that
+needs state between calls (symmetric memory, peer mappings, communication queues, a compiled
+program cache) makes it an explicit **runtime context**: an entry creates it, the kernels take it
+as an argument, and an entry releases it. The contract states who owns the context, on which
+devices and ranks it lives, when it may be reused, and what must be complete before it is
+released. No hidden module-level state. Nothing imports Cells implicitly: there is no `__init__.py`
+that lists them.
 
 **Ownership.** `owner` is the team responsible for the Cell: its correctness and performance on
 what it claims, regressions reported against it, review of changes to it, its archiving or
@@ -110,7 +195,7 @@ hand-over. Another team that wants a different approach adds its own Cell next t
 editing this one. An owner change is an explicit hand-over stated in the PR that makes it.
 Ownership never affects which kernel is considered faster.
 
-## Discovery
+## Discovery and checking
 
 A directory `kernels/<operator>/<arch>/<cell>/` with a `manifest.yaml` is a Cell. That is the whole
 registration: there is no list of kernels, no dispatch table, no shared benchmark or test list, and
@@ -119,20 +204,43 @@ concurrently by different agents or teams do not conflict.
 
 ```bash
 python -m primus_turbo.kernels list [--operator gemm] [--arch gfx950] [--json]
-python -m primus_turbo.kernels check        # every Cell and component; exit 1 on a violation
+python -m primus_turbo.kernels check        # exit 1 on any violation
 ```
 
 ```python
 from primus_turbo import kernels
 cells, errors = kernels.discover(operator="gemm", arch="gfx950")   # reads manifests only
 cell = kernels.by_id("gemm/gfx950/exact_4096")
-cell.covers({"m": 4096, "n": 4096, "k": 4096})
+cell.frameworks, cell.abi, cell.entries
+cell.covers({"m": 4096, "n": 4096, "k": 4096})                     # the shape prefilter
 ```
 
-These read metadata. They import no Cell, need no GPU and no kernel backend (PyYAML only), and they
-select, build and load nothing. `check` also reads the Cells' Python sources as text to enforce the
-import rules above; an import assembled from strings at run time is not seen, so reviewers still
-read the code.
+`check` walks the whole `kernels/` tree rather than only the manifests it finds, so code cannot
+avoid it by not having one. It reports:
+
+- a directory at the Cell level without a `manifest.yaml`, a file at the operator or architecture
+  level (including an `__init__.py`), a level below an operator that is not a gfx ID, and a
+  manifest inside a Cell;
+- an invalid manifest or `component.yaml`, each with the Cell or component it belongs to;
+- implementation code that imports or includes another Cell, a relative import or include that
+  leaves the Cell, a component that is used but not declared, a declared component that does not
+  exist, and cycles between components;
+- anything under `primus_turbo/common/` that depends on a Cell;
+- a `results.jsonl` that is not one JSON object per line.
+
+A damaged file (binary garbage, truncated YAML or JSON, unparsable Python) is reported as an error
+of that file; it does not stop the check of the others.
+
+These functions read metadata and source text. They import no Cell, need no GPU, no built
+extension, no torch and no JAX (PyYAML only), and they select, build and load nothing. The check
+runs as the `check-kernel-cells` pre-commit hook, and therefore in CI's lint job. Its own tests run
+anywhere:
+
+```bash
+pytest --noconftest tests/pytorch/core/test_kernel_cell.py        # no build, no GPU
+```
+
+An import assembled from strings at run time is not seen, so reviewers still read the code.
 
 Operator namespaces are created by the first Cell that needs one. General operations (`gemm`,
 `grouped_gemm`, `attention`) are shared by every team; an operation that really is specific to one
@@ -149,21 +257,25 @@ python -m primus_turbo.kernels.<operator>.<arch>.<cell>.benchmark.bench
 ```
 
 - `--import-mode=importlib` lets test files of different Cells share a base name. `tests/conftest.py`
-  does not apply here: a Cell's tests select their device themselves and skip, with the reason, on
-  an architecture other than the Cell's.
+  does not apply here: a Cell's tests select their devices themselves and skip, with the reason, on
+  an architecture other than the Cell's or without a framework they need.
 - Tests compare with an independent reference on every claimed exact shape, and for a range on its
-  boundaries and on the shapes consumers use. They also cover what the contract says about inputs
-  outside the domain.
+  boundaries and on the shapes consumers use. They cover each framework in `frameworks` (an
+  `independent` Cell is exercised through at least one binding or a raw-pointer harness), what the
+  contract says about inputs outside the domain, and for a Cell with a runtime context its
+  creation, reuse and release.
 - A benchmark times the Cell and the applicable baselines (other Cells of the same contract, the
-  current production path, the vendor library) in one process on one GPU, on the same inputs,
-  after a correctness check, and prints per-shape results. Numbers from different runs, GPUs or
-  software stacks are not compared.
+  current production path, the vendor library) in one run, on the same devices and inputs, after a
+  correctness check, and prints per-shape results. A single-GPU kernel is timed on one GPU; a
+  multi-GPU Cell on the rank count and topology it claims, stating both. Numbers from different
+  runs, GPUs, rank counts, frameworks or software stacks are not compared.
 - `results.jsonl` is where measurements worth citing are kept: one JSON object per line, appended
   by the benchmark (never typed or edited by hand), with at least the kind (`validate` or
-  `bench`), UTC time, commit, command, shape, environment (GPU, gfx arch, ROCm, torch and backend
-  library versions) and the result with the baselines of the same run. The shared build, validate
-  and benchmark tooling that will write these records uniformly is a later phase; until then a
-  Cell's benchmark writes them, and the PR quotes the command and its output.
+  `bench`), UTC time, commit, command, shape, framework, environment (GPU model and count, gfx
+  arch, ROCm, framework and backend library versions) and the result with the baselines of the
+  same run. The shared build, validate and benchmark tooling that will write these records
+  uniformly is a later phase; until then a Cell's benchmark writes them, and the PR quotes the
+  command and its output.
 
 HIP sources in a Cell use the repository's source extensions (`.cu`, `.cpp`, `.h`); `*.hip` is
 git-ignored as hipify output.
