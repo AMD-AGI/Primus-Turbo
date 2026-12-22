@@ -22,11 +22,10 @@ entry: src/entry.py:gemm_nt
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
-legacy_deps:
-  # Low-level primitives that have not been moved to common/ yet: buffer resources and loads and
-  # stores, pointers, atomics, barriers, integer helpers. The algorithm is in src/.
-  - primus_turbo.flydsl.utils.buffer_ops
-  - primus_turbo.flydsl.utils.prims
+common_deps:
+  # Low-level primitives only; the algorithm is in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores, pointer helpers
+  - flydsl/prims        # LDS barrier, integer helpers, wave-level reads
 description: >-
   Dense NT GEMM as the FlyDSL grouped NT forward kernel with one group: 256 x 256 tiles,
   double-buffered LDS, MFMA 16x16x32, one workgroup per tile. A complete copy: the kernel, the

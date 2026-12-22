@@ -59,7 +59,7 @@ day they are written.
 | Architecture-independent Cells (`generic` with `archs`), several precisions, per-entry ABI | manifest | defined and validated |
 | Declared coupling to the existing trees (`legacy_deps`) | manifest; enforced on `src/` imports | defined and checked |
 | Request check `supports(request)` | design note in the Cell README | documented only; not a manifest key yet |
-| Component boundary and convention | `primus_turbo/common/README.md` | defined; no component yet |
+| Component boundary and convention | `primus_turbo/common/README.md` | defined; components `flydsl/buffer_ops`, `flydsl/prims` |
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
 | Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/gemm.py` (GEMM, PyTorch, bf16 and fp16) | implemented; called by a Cell's tests and benchmark |
 | Records (`results.jsonl`) | `primus_turbo/ops/records.py`; required keys checked | implemented |
@@ -109,9 +109,9 @@ benchmark times it against the Triton Cell and hipBLASLt in one run.
 
 It is a complete copy, as the [design principles](#design-principles) ask: the NT kernel, the
 GEMM tile with its software pipeline, and the loaders, MFMA and store helpers are files of the
-Cell (about 3800 lines, Apache-2.0 like their originals, with the license in the Cell). Its
-`legacy_deps` names only two modules of low-level primitives, `primus_turbo.flydsl.utils.buffer_ops`
-and `prims`, which are candidates for common components. The grouped GEMM, MegaMoE and fused
+Cell (about 3800 lines, Apache-2.0 like their originals, with the license in the Cell). Outside
+itself it uses only two common components of low-level primitives, `flydsl/buffer_ops` and
+`flydsl/prims`, and has no `legacy_deps`. The grouped GEMM, MegaMoE and fused
 collective kernels keep their tile in the existing tree; a change there no longer reaches this
 Cell, and the reverse.
 
@@ -146,7 +146,7 @@ are reviewed with the [kernel-review skill](../../agent/skills/kernel-review/SKI
 | DeepEP / ZeroEP / MegaMoE: a runtime plus the kernels that use it | one Cell with named entries and an explicit runtime context |
 | `primus_turbo/pytorch/ops`, `primus_turbo/jax`, autograd, `csrc/pytorch`, `csrc/jax` (XLA FFI) | unchanged, outside Cells: the frontends call Cells |
 | `benchmark/ops/training/bench_<op>_turbo.py` | the Cell's `benchmark/` (operator-level benchmarks stay) |
-| Primitives in `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` (instruction wrappers, buffer and LDS access, barriers) | for now, listed in the Cell's `legacy_deps`; later, components under `primus_turbo/common/<technology>/` |
+| Primitives in `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` (instruction wrappers, buffer and LDS access, barriers) | components under `primus_turbo/common/<technology>/` once moved (`flydsl/buffer_ops` and `flydsl/prims` are; the old module names are aliases of them); until then, listed in the Cell's `legacy_deps` |
 | Algorithm in those trees: tiles, main loops, pipelines, tile selection and tuning heuristics | copied into each Cell that uses it, with `provenance`; never a component |
 | `primus_turbo/pytorch/kernels/**/_impl.py` dispatch | unchanged; opt-in Cell selection is phase 4 |
 
@@ -229,9 +229,9 @@ any toolchain exists:
   benchmark.
 - The Triton pilot is a copy. Until it is migrated in a planned phase, a change to the production
   Triton GEMM does not reach it, and the reverse.
-- A record's source hash covers the Cell's own files only, not the `legacy_deps` or components
-  it uses, so a change there is not visible in the hash; the record's commit is what identifies
-  that code.
+- A record's source hash covers the Cell's own files and the components it uses, not its
+  `legacy_deps`: a change there is not visible in the hash, and the record's commit is what
+  identifies that code.
 - In the existing tree, `primus_turbo.triton.utils.origami` and `triton_knobs_helper` can only be
   imported after `primus_turbo.pytorch` (an import cycle). The pilot does not depend on them: tile
   selection and compiler knobs are algorithm, so it carries its own copies.

@@ -159,3 +159,19 @@ def test_the_environment_of_a_record_names_the_gpu():
     assert environment["arch"].startswith(("gfx", "capability"))
     assert environment["versions"]["torch"] == torch.__version__
     assert environment["versions"]["a_module_that_does_not_exist"] is None
+
+
+@pytest.mark.parametrize("name", ["buffer_ops", "prims"])
+def test_the_legacy_name_of_a_moved_primitive_is_the_component_itself(name):
+    """`primus_turbo.flydsl.utils.<name>` is an alias of the component module: the same object,
+    private names included. Here, not in the CPU-only tests: FlyDSL needs the GPU runtime to import."""
+    pytest.importorskip("flydsl")
+    import importlib
+    import sys
+
+    new = importlib.import_module(f"primus_turbo.common.flydsl.{name}.{name}")
+    old = importlib.import_module(f"primus_turbo.flydsl.utils.{name}")
+    attribute = getattr(importlib.import_module("primus_turbo.flydsl.utils"), name)
+    assert old is new and attribute is new and sys.modules[f"primus_turbo.flydsl.utils.{name}"] is new
+    private = [n for n in vars(new) if n.startswith("_") and not n.startswith("__")]
+    assert private and all(getattr(old, n) is getattr(new, n) for n in private)

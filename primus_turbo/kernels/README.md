@@ -85,7 +85,7 @@ tests: [tests/test_correctness.py]  # its correctness tests, files of the Cell
 benchmarks: [benchmark/bench.py]    # its benchmarks, files of the Cell
 build: hipcc -shared -fPIC -O3 --offload-arch=gfx950 -I$COMMON/hip/mfma src/k.cu -o $OUT/libcell.so   # optional
 common_deps: [hip/mfma]             # optional: the common components the Cell uses
-legacy_deps: [primus_turbo.flydsl.utils.buffer_ops]   # optional: code of the existing trees src/ imports
+legacy_deps: [primus_turbo.flydsl.utils.asm_block]    # optional: code of the existing trees src/ imports
 description: one or two sentences   # optional: approach, required libraries, known limits
 status: active                      # optional: active (default) | archived
 parent: gemm/gfx950/other_cell      # optional: the kernel ID this Cell was derived from
@@ -107,7 +107,7 @@ provenance: {kind: new}             # optional: new | migrated | external-librar
 | `tests`, `benchmarks` | Nonempty lists of files inside the Cell. |
 | `build` | A command or list of commands run in the Cell directory, writing to `$OUT`. It may use the Cell's own files, `$COMMON/<component>` for components listed in `common_deps`, and external dependencies the toolchain provides (ROCm, hipBLASLt, ...). No `..`. It is declared so that a native Cell is self-describing; no shared tool runs it yet, the Cell's own tests and benchmark do. |
 | `common_deps` | Component paths relative to [`primus_turbo/common/`](../common/README.md). Every component the Cell imports, includes or builds against must be listed. |
-| `legacy_deps` | Modules of `primus_turbo` outside `kernels/` and outside the components that the implementation imports (`primus_turbo.flydsl.utils.buffer_ops`). Every one must be listed; a listed package covers its submodules. See [Dependencies](#rules). |
+| `legacy_deps` | Modules of `primus_turbo` outside `kernels/` and outside the components that the implementation imports (`primus_turbo.flydsl.utils.asm_block`). Every one must be listed; a listed package covers its submodules. See [Dependencies](#rules). |
 
 Where an operator has a [harness](../ops/README.md) (`primus_turbo/ops/<operator>.py`; GEMM has
 one), it defines the shape fields, the layouts and the precisions of the operator, and `check`

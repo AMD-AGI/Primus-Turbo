@@ -1209,6 +1209,29 @@ def test_records_are_appended_with_the_hash_of_the_source_they_measured(tmp_path
         records.append(path, "guess", "gemm/gfx950/exact_4096", shape, {}, environment)
 
 
+def test_the_source_hash_covers_the_components_a_cell_uses(tmp_path):
+    from primus_turbo.ops import records
+
+    plain = make_cell(tmp_path, "gemm/gfx950/plain")
+    without = records.source_hash(plain)
+    make_component(tmp_path, "flydsl/layout", files={"layout.py": "A = 1\n"})
+    component = make_component(tmp_path, common_deps=["flydsl/layout"])
+    make_component(tmp_path, "flydsl/unused")
+    assert records.source_hash(plain) == without  # a Cell without components is unaffected by them
+    path = make_cell(tmp_path, common_deps=["flydsl/buffer_ops"])
+    before = records.source_hash(path)
+    assert before == records.source_hash(path, tmp_path)
+    (tmp_path / "common/flydsl/unused/buffer_ops.py").write_text("B = 2\n")
+    assert records.source_hash(path) == before
+    (component / "buffer_ops.py").write_text("def buffer_load():\n    pass\n")
+    direct = records.source_hash(path)
+    assert direct != before
+    (tmp_path / "common/flydsl/layout/layout.py").write_text("A = 2\n")  # used through buffer_ops
+    assert records.source_hash(path) not in (before, direct)
+    assert records.source_hash(plain) == without
+    assert kernels.check(tmp_path) == []
+
+
 def test_the_cells_of_the_repository_are_valid():
     """Whatever Cells the repository holds pass the check; this is what the pre-commit hook runs."""
     assert kernels.check() == []

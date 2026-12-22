@@ -31,8 +31,8 @@ from flydsl.expr.primitive import get_iter as _get_iter
 from flydsl.expr.primitive import ptrtoint as _ptrtoint
 from flydsl.expr.utils.arith import ArithValue
 
-from primus_turbo.flydsl.utils.buffer_ops import create_llvm_ptr
-from primus_turbo.flydsl.utils.prims import _i64
+from primus_turbo.common.flydsl.buffer_ops.buffer_ops import create_llvm_ptr
+from primus_turbo.common.flydsl.prims.prims import _i64
 
 from .gemm_helper import (
     _readfirstlane_i32,

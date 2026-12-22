@@ -19,7 +19,15 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from primus_turbo.kernels._cell import RECORD_KEYS, RECORD_KINDS
+from primus_turbo.kernels._cell import (
+    COMMON,
+    MANIFEST,
+    RECORD_KEYS,
+    RECORD_KINDS,
+    CellError,
+    _yaml,
+    load_component,
+)
 
 # kind: one of KINDS            time: UTC, ISO 8601             kernel: the kernel ID
 # source: source_hash(cell)     commit: git HEAD or "unknown"   command: what produced the record
@@ -29,14 +37,42 @@ KINDS, REQUIRED = RECORD_KINDS, RECORD_KEYS
 _ARCH_OF_CAPABILITY = {(9, 4): "gfx942", (9, 5): "gfx950", (12, 5): "gfx1250"}
 
 
-def source_hash(cell_dir):
-    """sha256 over ``manifest.yaml`` and every file under ``src/`` of a Cell (paths and contents)."""
+def _files(directory):
+    return sorted(p for p in Path(directory).rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+
+
+def _components(cell_dir, root):
+    """The components a Cell uses, directly or through another component, sorted."""
+    try:
+        todo = list(_yaml(Path(cell_dir) / MANIFEST).get("common_deps") or [])
+    except (CellError, AttributeError):
+        return []
+    seen = set()
+    while todo:
+        path = todo.pop()
+        if isinstance(path, str) and path not in seen:
+            seen.add(path)
+            try:
+                todo += load_component(path, root).get("common_deps") or []
+            except CellError:
+                pass  # `python -m primus_turbo.kernels check` reports it; the hash covers what exists
+    return sorted(seen)
+
+
+def source_hash(cell_dir, root=None):
+    """sha256 over the code a Cell's measurements depend on (paths and contents): its
+    ``manifest.yaml``, every file under its ``src/``, and every file of the common components it
+    uses, directly or through another component. Changing a component therefore changes the hash of
+    every Cell that uses it. ``legacy_deps`` are not covered. ``root`` is the package directory that
+    holds ``kernels/`` and ``common/``; by default the one this Cell is in."""
     cell_dir, digest = Path(cell_dir), hashlib.sha256()
-    files = [cell_dir / "manifest.yaml", *sorted(p for p in (cell_dir / "src").rglob("*") if p.is_file())]
-    for path in files:
-        if "__pycache__" in path.parts:
-            continue
+    for path in [cell_dir / MANIFEST, *_files(cell_dir / "src")]:
         digest.update(path.relative_to(cell_dir).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
+    root = Path(root) if root is not None else cell_dir.resolve().parents[3]
+    for component in _components(cell_dir, root):
+        for path in _files(root / COMMON / component):
+            name = f"{COMMON}/{path.relative_to(root / COMMON).as_posix()}"
+            digest.update(name.encode() + b"\0" + path.read_bytes() + b"\0")
     return digest.hexdigest()
 
 

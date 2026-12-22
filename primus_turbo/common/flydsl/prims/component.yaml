@@ -1,0 +1,13 @@
+owner: turbo-core
+description: >-
+  Device-side primitives for FlyDSL kernels: clock and spin timeout, casts, memory fence and L2
+  invalidate, atomics, global and LDS load/store through element pointers, integer division
+  helpers, wave-level DPP reductions and lane reads, wait counters and the LDS barrier. Needs
+  flydsl; emits IR only when called inside a kernel being built.
+common_deps: [flydsl/buffer_ops]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: 87f8386f
+  paths: [primus_turbo/flydsl/utils/prims.py]
+  license: Apache-2.0
