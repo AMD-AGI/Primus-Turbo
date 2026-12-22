@@ -11,6 +11,9 @@
 #include "zero_collective_gemm/zero_collective_gemm.hpp"
 #include "zero_ep/zero_ep.hpp"
 #include "zero_gemm/zero_gemm.hpp"
+#ifdef PRIMUS_TURBO_V2_SDMA_QUEUES
+#include "primus_turbo/deep_ep/v2_sdma.h"
+#endif
 
 namespace primus_turbo::pytorch {
 
@@ -526,6 +529,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
         pybind11::arg("tile"), pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
         pybind11::arg("epoch_floor") = 0);
+#endif
+
+#ifdef PRIMUS_TURBO_V2_SDMA_QUEUES
+    // ********* SDMA queues of the FlyDSL DeepEP V2 kernels *********
+    auto v2_sdma_module =
+        m.def_submodule("deep_ep_v2_sdma",
+                        "Per-device user-mode SDMA queues driven by the FlyDSL DeepEP V2 kernels");
+    using primus_turbo::deep_ep::v2_sdma::QueuePool;
+    pybind11::class_<QueuePool, std::shared_ptr<QueuePool>>(v2_sdma_module, "QueuePool")
+        .def_readonly("device_queues", &QueuePool::device_queues)
+        .def_readonly("num_queues", &QueuePool::num_queues)
+        .def_readonly("ring_bytes", &QueuePool::ring_bytes)
+        .def_readonly("engines", &QueuePool::engines);
+    v2_sdma_module.def("kfd_node", &primus_turbo::deep_ep::v2_sdma::kfd_node,
+                       pybind11::arg("device"));
+    v2_sdma_module.def(
+        "queue_pool",
+        [](int device, const std::vector<int> &peer_nodes) {
+            return std::const_pointer_cast<QueuePool>(
+                primus_turbo::deep_ep::v2_sdma::queue_pool(device, peer_nodes));
+        },
+        pybind11::arg("device"), pybind11::arg("peer_nodes"));
 #endif
 
     // ********* Runtime *********
