@@ -8,7 +8,8 @@
 Host only (CPU tensors, FlyDSL's compile replaced by a recorder): no GPU is needed.
 
 The kernels take each operand as its device address. The addresses must be those of the operand views the kernels
-were written against (an FP6 operand's C0 plane [rows, K/2] then its C1 plane [rows, K/4], the scale slabs), and the kernel arguments must keep the kernarg layout of tensor arguments
+were written against (an FP6 operand's C0 plane [rows, K/2] then its C1 plane [rows, K/4], the scale slabs, the
+gate from its row 0), and the kernel arguments must keep the kernarg layout of tensor arguments
 (each address followed by the by-value block a layout-dynamic tensor carries) so the compiled code is unchanged.
 """
 
@@ -47,6 +48,24 @@ def test_generic_args_are_the_plane_addresses(bias):
     assert all(type(x) is int for x in args)
 
 
+def test_cat_args_are_the_operand_addresses():
+    m, n, k, k2 = 512, 768, 3072, 12288
+    a, b, a2, b2 = _u8(m * k * 3 // 4), _u8(n * k * 3 // 4), _u8(m * k2 * 3 // 4), _u8(n * k2 * 3 // 4)
+    sa, sb, sa2, sb2 = _u8(m * k // 32), _u8(n * k // 32), _u8(m * k2 // 32), _u8(n * k2 // 32)
+    bf = lambda *s: torch.empty(*s, dtype=torch.bfloat16)  # noqa: E731
+    bias, x, out, h = bf(n), bf(m, n), bf(m, n), bf(m, n)
+    gate = bf(32, 3 * n)[:, 2 * n :]  # a chunk of a modulation table: row stride 3 N
+    args = K.cat_args(a, sa, b, sb, a2, sa2, b2, sb2, bias, x, gate, out, h, k, k2)
+    a0, a1 = _planes(a, m, k)
+    b0, b1 = _planes(b, n, k)
+    b20, b21 = _planes(b2, n, k2)
+    gate_flat = gate.as_strided(((gate.shape[0] - 1) * gate.stride(0) + n,), (1,))
+    want = (a0.data_ptr(), a1.data_ptr(), b0.data_ptr(), b1.data_ptr(), out.data_ptr(), sa.data_ptr(), sb.data_ptr(),
+            m, n, a2.data_ptr(), b20.data_ptr(), b21.data_ptr(), sa2.data_ptr(), sb2.data_ptr(), x.data_ptr(),
+            gate_flat.data_ptr(), bias.data_ptr(), h.data_ptr(), 3 * n)  # fmt: skip
+    assert args == want
+
+
 def _launch_params(launch):
     return list(inspect.signature(launch.func).parameters)
 
@@ -56,6 +75,28 @@ def test_generic_launch_signature_matches_the_args(bias):
     names = _launch_params(K._generic_launch(0, bias))
     want = [nm for nm, _ in K._GENERIC_OPERANDS] + (["Bias"] if bias else []) + ["grid", "stream"]
     assert names == want
+
+
+def test_cat_launch_signature_matches_the_args():
+    assert _launch_params(K._cat_launch(16384, 3072, 3072, 12288, 32)) == [
+        nm for nm, _ in K._CAT_OPERANDS
+    ] + ["stream"]
+
+
+def test_cat_entry_keys_the_gate_rows_and_refuses_others(monkeypatch):
+    runs = []
+    monkeypatch.setattr(K, "_run", lambda key, build, args: runs.append(key))
+    monkeypatch.setattr(K, "current_stream", lambda dev: 0)
+    m, n, k, k2 = 512, 768, 3072, 12288
+    seg = lambda kk: (_u8(m * kk * 3 // 4), _u8(m * kk // 32), _u8(n * kk * 3 // 4), _u8(n * kk // 32))  # noqa: E731
+    bf = lambda *s: torch.zeros(*s, dtype=torch.bfloat16)  # noqa: E731
+    ops = [*seg(k), *seg(k2), bf(n), bf(m, n)]
+    K.ts_gemm_a6w6_cat(*ops, bf(32, n), bf(m, n), bf(m, n), k, k2)
+    assert runs == [(None, "cat", m, n, k, k2, 32)]
+    K.ts_gemm_a6w6_cat(*ops, bf(64, n), bf(m, n), bf(m, n), k, k2)
+    assert runs[-1] == (None, "cat", m, n, k, k2, 64)
+    with pytest.raises(ValueError, match="power-of-two gate table"):
+        K.ts_gemm_a6w6_cat(*ops, bf(24, n), bf(m, n), bf(m, n), k, k2)
 
 
 def _kernarg_layout(params):
