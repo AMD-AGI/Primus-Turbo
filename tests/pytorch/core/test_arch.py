@@ -353,3 +353,14 @@ def test_layout_check_reports_a_legacy_entry_that_exempts_nothing(tmp_path, monk
     )
     assert len(errors) == 1 and errors[0].startswith("primus_turbo/arch/gfx1250.py: LEGACY_TAGGED: "), errors
     assert f"{entry} exempts nothing" in errors[0]
+
+
+def test_layout_check_leaves_kernel_cells_to_their_own_manifests(tmp_path, monkeypatch):
+    # a Cell names its architecture in its manifest.yaml (primus_turbo.kernels checks it against the
+    # directory), so adding a gfx1250 Cell does not edit primus_turbo/arch/gfx1250.py
+    cell = "primus_turbo/kernels/x/gfx1250/some_cell"
+    files = [f"{cell}/manifest.yaml", f"{cell}/src/entry.py", f"{cell}/tests/test_x.py"]
+    assert _layout_errors(tmp_path, monkeypatch, files) == []
+    # the same files anywhere else are still held to the manifest
+    errors = _layout_errors(tmp_path, monkeypatch, ["primus_turbo/pytorch/kernels/x/gfx1250/entry.py"])
+    assert len(errors) == 1 and "carries the gfx1250 tag" in errors[0], errors

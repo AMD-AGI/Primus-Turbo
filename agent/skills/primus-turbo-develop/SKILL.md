@@ -16,6 +16,8 @@ Primus-Turbo is a high-performance training-operator library for AMD GPUs (gfx94
 | Measure latency / throughput | [verify-performance/SKILL.md](verify-performance/SKILL.md) |
 | Drive an autonomous kernel-optimization campaign | [optimize-handoff/SKILL.md](optimize-handoff/SKILL.md) → `kernel-optimize/SKILL.md` |
 | Profile a hot kernel with runtime evidence | [run_profile/tool-rocprof/SKILL.md](run_profile/tool-rocprof/SKILL.md) |
+| Add a new independent kernel as a Kernel Cell (`primus_turbo/kernels/<operator>/<arch>/<cell>/`) | [`../kernel-develop/SKILL.md`](../kernel-develop/SKILL.md) |
+| Review a kernel PR | [`../kernel-review/SKILL.md`](../kernel-review/SKILL.md) |
 
 The rest of this file is the shared reference (build, architecture, code map, backend system) those documents rely on. Read it once, then jump to the task-specific file. (`run_profile/` is a category folder for profiling tools and currently holds the single `tool-rocprof/` skill.)
 
