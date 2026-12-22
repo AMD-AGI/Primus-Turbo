@@ -390,7 +390,7 @@ print(c.shape) # [128, 256]
 
 Under `torch.compile`, a `TENSORWISE` `gemm_fp8` on plain tensors is traced into the graph, forward and backward, and so is an `MX_BLOCKWISE` one on gfx950 with a BF16 / FP16 output. The other granularities, pre-quantized `QuantizedTensor` inputs and `fuse_bgrad_accum_pattern` run outside it, as a graph break.
 
-For selective activation checkpointing of a compiled model, `turbo.ops.GEMM_FP8_KEPT_OPS` and `turbo.ops.GEMM_FP4_KEPT_OPS` name the custom ops whose outputs a keep policy saves instead of recomputing (the GEMM outputs of `gemm_fp8` and `gemm_fp4`).
+For selective activation checkpointing of a compiled model, `turbo.ops.GEMM_FP8_KEPT_OPS` and `turbo.ops.GEMM_FP4_KEPT_OPS` name the custom ops whose outputs a keep policy saves instead of recomputing (the GEMM outputs of `gemm_fp8` and `gemm_fp4`). For a whole tensorwise FP8 linear, bias included, `turbo.ops.linear_fp8(x, weight, bias, config)` runs as one operator, `turbo.ops.LINEAR_FP8_KEPT_OPS`: a policy that keeps it recomputes none of the linear's casts or its GEMM, and its output is the linear's output.
 
 The same `gemm_fp8` entry point also supports `BLOCKWISE` granularity. Just swap the
 `Float8QuantConfig` and keep the rest of the call site unchanged:
