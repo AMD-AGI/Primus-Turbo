@@ -41,13 +41,14 @@ def _gate2d(gate: torch.Tensor, B: int, D: int) -> torch.Tensor:
     return gate.reshape(B, D).to(torch.float32).contiguous()
 
 
-def _forward_impl(a, weight, bias, resid, gate):
+def _gated_residual(resid, y, gate):
+    """(resid.float() + y.float() * gate).to(resid.dtype) for resid and y [B, S, D], gate [B, 1, D] (or [B, D])."""
     B, S, D = resid.shape
     # the residual kernel addresses resid, y and out as contiguous [B * S, D] rows
     resid = resid.contiguous()
-    y = F.linear(a, weight, bias).contiguous()
+    y = y.contiguous()
     gate2 = _gate2d(gate, B, D)
-    if a.is_cuda and HAS_TRITON:
+    if resid.is_cuda and HAS_TRITON:
         out = torch.empty((B, S, D), dtype=resid.dtype, device=resid.device)
         block = min(RESIDUAL_BLOCK, triton.next_power_of_2(D))
         ffn_down_residual_kernel[(B * S, triton.cdiv(D, block))](
@@ -55,6 +56,10 @@ def _forward_impl(a, weight, bias, resid, gate):
         )
         return out
     return (resid.float() + y.float() * gate2[:, None, :]).to(resid.dtype)
+
+
+def _forward_impl(a, weight, bias, resid, gate):
+    return _gated_residual(resid, F.linear(a, weight, bias), gate)
 
 
 _BMM_HAS_OUT_DTYPE = True  # cleared on the first torch without torch.bmm(..., out_dtype=)
@@ -209,3 +214,156 @@ def _backward(ctx, grad):
 
 
 ffn_down_gated_residual_op.register_autograd(_backward, setup_context=_setup_context)
+
+
+# FP8 mode (``ffn_down_gated_residual(..., config=)``): the same identities with tensorwise FP8 GEMMs, those of
+# ``linear_fp8`` (dynamic scales, forward operands in the config's forward format, gradients in its backward format,
+# NN or NT input gradient). y = linear_fp8(a, W, b); the per-batch products P_b = g_b^T a_b are FP8 GEMMs with a
+# bf16 output (the FP8 GEMMs write no fp32), combined in fp32 by the reduce kernels; da = bf16(gate * g) @ W is the
+# FP8 dgrad GEMM of the unfused block. a and W are cast again in the backward: a kept op does not run in the recompute.
+
+
+def _forward_fp8_impl(a, weight, bias, resid, gate, fwd_dtype, default_backend):
+    from primus_turbo.pytorch.kernels.gemm.linear_fp8_impl import linear_fp8_forward
+
+    y = linear_fp8_forward(a, weight, bias, None, None, fwd_dtype, default_backend)
+    return _gated_residual(resid, y, gate)
+
+
+def _backward_fp8_impl(g, a, weight, bias, gate, fwd_dtype, bwd_dtype, default_backend, dgrad_nt):
+    from primus_turbo.pytorch.core.low_precision import ScalingGranularity
+    from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import gemm_fp8_impl
+    from primus_turbo.pytorch.kernels.gemm.linear_fp8_impl import _cast
+
+    B, S, D = g.shape
+    Fdim = a.shape[-1]
+    gate2 = _gate2d(gate, B, D)
+    opts = dict(granularity=ScalingGranularity.TENSORWISE.value, default_backend=default_backend)
+    dy = torch.empty_like(g)
+    nsb = triton.cdiv(S, BR)
+    sg_part = torch.empty(B, nsb, D, dtype=torch.float32, device=g.device)
+    sdy_part = torch.empty(B, nsb, D, dtype=torch.float32, device=g.device)
+    ffn_down_dy_kernel[(nsb, B, triton.cdiv(D, BD))](
+        g, gate2, dy, sg_part, sdy_part, S, D, nsb, BR=BR, BD=BD, num_warps=4
+    )
+    sg = sg_part.sum(1)
+    db = sdy_part.sum((0, 1))
+    del sg_part, sdy_part
+    # one tensorwise scale for each of g and a; one TN GEMM per batch element, reduced before the next one runs
+    g8, g_scale_inv = _cast(g, bwd_dtype, None)
+    a8, a_scale_inv = _cast(a, fwd_dtype, None)
+    dgate_w = torch.empty(B, D, dtype=torch.float32, device=g.device)
+    dw_acc = None
+    block_k = triton.next_power_of_2(Fdim)
+    for b in range(B):
+        rows = slice(b * S, (b + 1) * S)
+        P = gemm_fp8_impl(
+            g8[rows], g_scale_inv, True, a8[rows], a_scale_inv, False, torch.bfloat16, False, **opts
+        )
+        if B == 1:
+            dw_acc = torch.empty(D, Fdim, dtype=torch.bfloat16, device=g.device)
+            ffn_down_reduce_kernel[(D,)](
+                P, weight, gate2, dw_acc, dgate_w, B=1, D=D, Fdim=Fdim, BLOCK_K=block_k, num_warps=8
+            )
+        else:
+            if dw_acc is None:
+                dw_acc = torch.empty(D, Fdim, dtype=torch.float32, device=g.device)
+            ffn_down_reduce_acc_kernel[(D,)](
+                P,
+                weight,
+                gate2[b : b + 1],
+                dw_acc,
+                dgate_w[b : b + 1],
+                B=1,
+                D=D,
+                Fdim=Fdim,
+                FIRST=(b == 0),
+                BLOCK_K=block_k,
+                num_warps=8,
+            )
+        del P
+    del g8, a8
+    dw = dw_acc.to(weight.dtype)
+    dy8, dy_scale_inv = _cast(dy, bwd_dtype, None)
+    w8, w_scale_inv = _cast(weight, fwd_dtype, None)
+    if dgrad_nt:
+        # [B * S, D] @ ([F, D])^T, the FP8 weight transposed here
+        w_t = w8.t().contiguous()
+        da = gemm_fp8_impl(dy8, dy_scale_inv, False, w_t, w_scale_inv, True, a.dtype, False, **opts)
+    else:
+        # [B * S, D] @ [D, F]
+        da = gemm_fp8_impl(dy8, dy_scale_inv, False, w8, w_scale_inv, False, a.dtype, False, **opts)
+    dgate = dgate_w + (bias.float()[None, :] * sg if bias is not None else 0.0)
+    db_out = db.to(bias.dtype) if bias is not None else None
+    return da.reshape(a.shape), dw, db_out, dgate.reshape(B, 1, D).to(gate.dtype)
+
+
+@torch.library.custom_op("primus_turbo::ffn_down_gated_residual_fp8", mutates_args=(), device_types="cuda")
+def ffn_down_gated_residual_fp8_op(
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    resid: torch.Tensor,
+    gate: torch.Tensor,
+    fwd_dtype: torch.dtype,
+    bwd_dtype: torch.dtype,
+    default_backend: int,
+    dgrad_nt: bool,
+) -> torch.Tensor:
+    # bwd_dtype and dgrad_nt are used by the backward only
+    return _forward_fp8_impl(a, weight, bias, resid, gate, fwd_dtype, default_backend)
+
+
+@ffn_down_gated_residual_fp8_op.register_fake
+def _(a, weight, bias, resid, gate, fwd_dtype, bwd_dtype, default_backend, dgrad_nt):
+    return resid.new_empty(resid.shape)
+
+
+@torch.library.custom_op(
+    "primus_turbo::ffn_down_gated_residual_fp8_bwd", mutates_args=(), device_types="cuda"
+)
+def ffn_down_gated_residual_fp8_bwd_op(
+    g: torch.Tensor,
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    gate: torch.Tensor,
+    fwd_dtype: torch.dtype,
+    bwd_dtype: torch.dtype,
+    default_backend: int,
+    dgrad_nt: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    da, dw, db, dgate = _backward_fp8_impl(
+        g.contiguous(), a, weight.contiguous(), bias, gate, fwd_dtype, bwd_dtype, default_backend, dgrad_nt
+    )
+    if db is None:
+        db = g.new_empty(0)
+    return da, dw, db, dgate
+
+
+@ffn_down_gated_residual_fp8_bwd_op.register_fake
+def _(g, a, weight, bias, gate, fwd_dtype, bwd_dtype, default_backend, dgrad_nt):
+    B, S, D = g.shape
+    return (
+        a.new_empty(a.shape),
+        weight.new_empty(weight.shape),
+        (bias.new_empty(bias.shape) if bias is not None else g.new_empty(0)),
+        gate.new_empty((B, 1, D)),
+    )
+
+
+def _setup_context_fp8(ctx, inputs, output):
+    a, weight, bias, resid, gate = inputs[:5]
+    ctx.save_for_backward(a, weight, bias, gate)
+    ctx.fp8 = inputs[5:]
+
+
+def _backward_fp8(ctx, grad):
+    a, weight, bias, gate = ctx.saved_tensors
+    da, dw, db, dgate = torch.ops.primus_turbo.ffn_down_gated_residual_fp8_bwd(
+        grad, a, weight, bias, gate, *ctx.fp8
+    )
+    return (da, dw, (db if bias is not None else None), grad, dgate) + (None,) * 4
+
+
+ffn_down_gated_residual_fp8_op.register_autograd(_backward_fp8, setup_context=_setup_context_fp8)
