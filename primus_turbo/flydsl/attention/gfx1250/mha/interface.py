@@ -26,7 +26,7 @@ The supported range is ``unsupported_reason``'s: head_dim in ``HEAD_DIMS``, Hq /
 causal, and a window only with causal. Both entry points raise ValueError outside it.
 
 Importing this module raises ImportError unless flydsl satisfies
-``flydsl_version.FLYDSL_REQUIREMENT`` (``>=0.3.4.1,<0.3.5``).
+``flydsl_version.FLYDSL_REQUIREMENT`` (``>=0.3.4.1,!=0.4.*,<0.6``).
 """
 
 import math

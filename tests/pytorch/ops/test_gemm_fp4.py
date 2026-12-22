@@ -1024,35 +1024,33 @@ def test_preshuffle_accepts_quantiser_padded_scales(K, monkeypatch):
     assert (seen["sc_row"], seen["src_pitch"], seen["k128"]) == (K // 32, pad, (K + 255) // 256 * 2)
 
 
-def test_row_pitch_keys_the_preshuffle_jit_cache():
-    """The source row stride is baked into the packer; two strides must not share a kernel.
+def _assert_preshuffle_variants_kept_apart(variants):
+    """Each preshuffle variant gets its own launch, and with it its own kernel.
 
-    FlyDSL keys its JIT cache on the source and the closure's scalars (nested kernels
-    included). Host-side only (no compile, no device)."""
+    flydsl 0.3 keys its JIT cache on a launch's source and closure scalars (nested kernels
+    included), so those must differ too; 0.5 keys it on the traced IR, which a baked value
+    changes by itself. Host-side only (no compile, no device)."""
     G = _pk_flydsl_mxfp4_stock()
-    jit_function = pytest.importorskip("flydsl.compiler.jit_function")
+    from flydsl.compiler import jit_function
 
-    def key(pitch):
-        G._MXFP4_PRESHUF_LAUNCH_CACHE.clear()
-        launch = G._get_mxfp4_preshuffle_launch(b_ilv=0, sc_row=6314, src_unit=2, k128=1580, src_pitch=pitch)
-        return jit_function._jit_function_cache_key(launch.func)
+    G._MXFP4_PRESHUF_LAUNCH_CACHE.clear()
+    launches = [G._get_mxfp4_preshuffle_launch(b_ilv=0, sc_row=6314, k128=1580, **kw) for kw in variants]
+    assert len(set(map(id, launches))) == len(variants)
+    cache_key = getattr(jit_function, "_jit_function_cache_key", None)
+    if cache_key is not None:
+        assert len({cache_key(launch.func) for launch in launches}) == len(variants)
 
-    assert len({key(0), key(6316), key(6320)}) == 3
+
+def test_row_pitch_keys_the_preshuffle_jit_cache():
+    """The source row stride is baked into the packer; two strides must not share a kernel."""
+    _assert_preshuffle_variants_kept_apart([dict(src_unit=2, src_pitch=pitch) for pitch in (0, 6316, 6320)])
 
 
 def test_tail_mask_keys_the_preshuffle_jit_cache():
     """Dword loads with ``tail_mask`` are a different kernel from the 2-byte loads at the same pitch."""
-    G = _pk_flydsl_mxfp4_stock()
-    jit_function = pytest.importorskip("flydsl.compiler.jit_function")
-
-    def key(unit, tail):
-        G._MXFP4_PRESHUF_LAUNCH_CACHE.clear()
-        launch = G._get_mxfp4_preshuffle_launch(
-            b_ilv=0, sc_row=6314, src_unit=unit, k128=1580, src_pitch=6316, tail_mask=tail
-        )
-        return jit_function._jit_function_cache_key(launch.func)
-
-    assert key(2, False) != key(4, True)
+    _assert_preshuffle_variants_kept_apart(
+        [dict(src_unit=2, src_pitch=6316, tail_mask=False), dict(src_unit=4, src_pitch=6316, tail_mask=True)]
+    )
 
 
 @pytest.mark.parametrize("K", [_PK_VOCAB_K, 2880, 1088])
