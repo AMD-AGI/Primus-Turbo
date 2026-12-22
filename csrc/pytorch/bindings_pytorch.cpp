@@ -8,8 +8,12 @@
 
 #include "extensions.h"
 #include "zero_collective/zero_collective.hpp"
+#include "zero_collective_gemm/zero_collective_gemm.hpp"
 #include "zero_ep/zero_ep.hpp"
 #include "zero_gemm/zero_gemm.hpp"
+#ifdef PRIMUS_TURBO_V2_SDMA_QUEUES
+#include "primus_turbo/deep_ep/v2_sdma.h"
+#endif
 
 namespace primus_turbo::pytorch {
 
@@ -88,6 +92,17 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
     m.def("quantize_mxfp6_dual(Tensor input, int row_layout=0, int col_layout=0) -> Tensor[]");
     m.def("quantize_mxfp6_fused_dual(Tensor input, Tensor? aux, Tensor? bias, int prologue, "
           "bool want_col_sum, int row_layout=0, int col_layout=0) -> Tensor[]");
+    // Dual pack of the QK-norm + RoPE backward of a QKV projection output (d(mixed_qkv) is never
+    // written): row / col blobs, the QKV bias-gradient partials, the two norm-weight partials.
+    m.def("quantize_mxfp6_qk_norm_rope_bwd(Tensor input, Tensor dq, Tensor dk, Tensor dv, "
+          "Tensor cos, Tensor sin, Tensor wq, Tensor wk, Tensor rstd_q, Tensor rstd_k, "
+          "bool want_col_sum, int row_layout=0, int col_layout=0, bool rotary_interleaved=True) "
+          "-> Tensor[]");
+    // Dual pack of input * gate[row % B] (sbhd) or gate[row / S] (bshd) (a gated residual's
+    // gradient; the product is never written): row / col blobs and the column-sum partials of the
+    // product.
+    m.def("quantize_mxfp6_gate_mul(Tensor input, Tensor gate, bool want_col_sum, int row_layout=0, "
+          "int col_layout=0, bool bshd=False) -> Tensor[]");
 #endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********
@@ -228,6 +243,8 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, CUDA, m) {
     m.impl("quantize_mxfp6", quantize_mxfp6);
     m.impl("quantize_mxfp6_dual", quantize_mxfp6_dual);
     m.impl("quantize_mxfp6_fused_dual", quantize_mxfp6_fused_dual);
+    m.impl("quantize_mxfp6_qk_norm_rope_bwd", quantize_mxfp6_qk_norm_rope_bwd);
+    m.impl("quantize_mxfp6_gate_mul", quantize_mxfp6_gate_mul);
 #endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********
@@ -302,6 +319,8 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, Meta, m) {
     m.impl("quantize_mxfp6", quantize_mxfp6_meta);
     m.impl("quantize_mxfp6_dual", quantize_mxfp6_dual_meta);
     m.impl("quantize_mxfp6_fused_dual", quantize_mxfp6_fused_dual_meta);
+    m.impl("quantize_mxfp6_qk_norm_rope_bwd", quantize_mxfp6_qk_norm_rope_bwd_meta);
+    m.impl("quantize_mxfp6_gate_mul", quantize_mxfp6_gate_mul_meta);
 #endif // BUILD_MXFP6_BACKEND
 
     // ********* MXFP8 Quantization *********
@@ -480,6 +499,58 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                          pybind11::arg("b"), pybind11::arg("dw"), pybind11::arg("split"),
                          pybind11::arg("workspace"), pybind11::arg("counters"),
                          pybind11::arg("segments") = std::vector<int64_t>{});
+
+    // ********* Zero collective GEMMs (GEMM tiles fused with the SDMA pushes) *********
+    auto zero_collective_gemm_module =
+        m.def_submodule("zero_collective_gemm", "Zero collective GEMMs: AG/RS/A2A fused with GEMM");
+    zero_collective_gemm_module.def(
+        "ag_gemm", &zero_collective_gemm::ag_gemm, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("seg_swizzle"), pybind11::arg("tile"), pybind11::arg("epoch_word") = 0,
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0);
+    zero_collective_gemm_module.def(
+        "gemm_rs", &zero_collective_gemm::gemm_rs, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("stage"), pybind11::arg("bank"), pybind11::arg("flags"),
+        pybind11::arg("counters"), pybind11::arg("epoch"), pybind11::arg("num_ranks"),
+        pybind11::arg("rank"), pybind11::arg("chunks"), pybind11::arg("tile"),
+        pybind11::arg("first_tile") = 0, pybind11::arg("num_tiles") = 0,
+        pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+        pybind11::arg("epoch_floor") = 0);
+    zero_collective_gemm_module.def(
+        "a2a_gemm", &zero_collective_gemm::a2a_gemm, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("bank"), pybind11::arg("flags"), pybind11::arg("epoch"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("stagger"), pybind11::arg("tile"), pybind11::arg("epoch_word") = 0,
+        pybind11::arg("bank_bytes") = 0, pybind11::arg("epoch_floor") = 0);
+    zero_collective_gemm_module.def(
+        "gemm_a2a", &zero_collective_gemm::gemm_a2a, pybind11::arg("a"), pybind11::arg("b"),
+        pybind11::arg("out"), pybind11::arg("stage"), pybind11::arg("counters"),
+        pybind11::arg("num_ranks"), pybind11::arg("rank"), pybind11::arg("chunks"),
+        pybind11::arg("tile"), pybind11::arg("epoch_word") = 0, pybind11::arg("bank_bytes") = 0,
+        pybind11::arg("epoch_floor") = 0);
+#endif
+
+#ifdef PRIMUS_TURBO_V2_SDMA_QUEUES
+    // ********* SDMA queues of the FlyDSL DeepEP V2 kernels *********
+    auto v2_sdma_module =
+        m.def_submodule("deep_ep_v2_sdma",
+                        "Per-device user-mode SDMA queues driven by the FlyDSL DeepEP V2 kernels");
+    using primus_turbo::deep_ep::v2_sdma::QueuePool;
+    pybind11::class_<QueuePool, std::shared_ptr<QueuePool>>(v2_sdma_module, "QueuePool")
+        .def_readonly("device_queues", &QueuePool::device_queues)
+        .def_readonly("num_queues", &QueuePool::num_queues)
+        .def_readonly("ring_bytes", &QueuePool::ring_bytes)
+        .def_readonly("engines", &QueuePool::engines);
+    v2_sdma_module.def("kfd_node", &primus_turbo::deep_ep::v2_sdma::kfd_node,
+                       pybind11::arg("device"));
+    v2_sdma_module.def(
+        "queue_pool",
+        [](int device, const std::vector<int> &peer_nodes) {
+            return std::const_pointer_cast<QueuePool>(
+                primus_turbo::deep_ep::v2_sdma::queue_pool(device, peer_nodes));
+        },
+        pybind11::arg("device"), pybind11::arg("peer_nodes"));
 #endif
 
     // ********* Runtime *********

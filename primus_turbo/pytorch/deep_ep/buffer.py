@@ -31,6 +31,7 @@ from .flydsl_intranode import (
     v2_heap_bytes,
 )
 from .utils import EventOverlap, check_nvlink_connections
+from .v2_sdma import V2SdmaConfig
 
 
 def _require_deep_ep_cpp(what: str):
@@ -102,6 +103,7 @@ class Buffer:
         allow_mnnvl: bool = False,
         explicitly_destroy: bool = False,
         intranode_backend: Optional[str] = None,
+        v2_sdma: Optional[V2SdmaConfig] = None,
     ) -> None:
         """
         Initialize the communication buffer.
@@ -131,6 +133,11 @@ class Buffer:
                 with the most tokens (`get_token_buffer_size_hint` with the same `num_max_tokens_per_rank` on
                 every rank; `moe_dispatch` sizes it itself). The internode and low-latency paths always use
                 the C++ `"v1"`. `buffer.intranode_backend` is the version a buffer runs.
+            v2_sdma: `"v2"` only (gfx1250, experimental): a `V2SdmaConfig` makes the kernels send their
+                rows to the other ranks with the SDMA engines instead of the CUs; unset, they do not. Every
+                rank passes the same config (ranks whose configs differ raise; a config on only some ranks
+                hangs), and every DeepEP call of the process that uses the queues has to come from one
+                stream.
 
         Note:
             Controlled by ``PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM`` (default ``0``).
@@ -158,6 +165,10 @@ class Buffer:
         )
         if not use_flydsl:
             self.intranode_backend = "v1"
+        if v2_sdma is not None and self.intranode_backend != "v2":
+            raise ValueError(
+                f"v2_sdma takes the intranode backend 'v2', this buffer runs '{self.intranode_backend}'"
+            )
 
         if use_flydsl:
             # intranode only: the FlyDSL runtime owns the NVL heap, and nothing needs the C++ one
@@ -169,7 +180,8 @@ class Buffer:
             runtime_cls = (
                 FlyDSLIntranodeV2Runtime if self.intranode_backend == "v2" else FlyDSLIntranodeV1Runtime
             )
-            self.intranode_runtime = runtime_cls(group, num_nvl_bytes, self._comm_stream)
+            sdma = {} if v2_sdma is None else {"sdma": v2_sdma}
+            self.intranode_runtime = runtime_cls(group, num_nvl_bytes, self._comm_stream, **sdma)
             return
 
         self.runtime = _require_deep_ep_cpp("the C++ DeepEP runtime").Buffer(

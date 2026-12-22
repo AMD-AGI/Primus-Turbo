@@ -16,7 +16,7 @@ Zero is a family of modules over one shared SDMA layer:
 | [ZeroEP](#zeroep) | MoE expert-parallel dispatch, replay and combine through a shared staging pool (`ZeroEPPool`) | yes | yes | available |
 | [Zero collectives](#zero-collectives) | standalone all-gather, reduce-scatter, all-reduce, all-to-all; the SDMA pusher and workspace the fused ops share | yes | pusher only | available |
 | [Zero GEMM](#zero-gemm) | the Zero GEMM tile (HipKittens-based, HIP) and its split-K weight gradient | GEMM | GEMM, weight gradient | available |
-| Zero collective GEMMs | fused AG+GEMM, GEMM+RS, A2A+GEMM, GEMM+A2A and their group variants | yes | yes | planned |
+| [Zero collective GEMMs](#zero-collective-gemms) | fused AG+GEMM, GEMM+RS, A2A+GEMM, GEMM+A2A and their group variants | yes | yes, with in-op weight gradients | available |
 
 Modules depend on `common` and on each other only downward: collective GEMMs on collectives and the
 GEMM, the others on `common` alone. No module is available on gfx942.
@@ -36,6 +36,7 @@ csrc/kernels/zero/
   ep/       ZeroEP kernels (see ZeroEP below)
   collective/  the collective poster and the reduce (see Zero collectives below)
   gemm/     the GEMM tile and the weight gradient (see Zero GEMM below)
+  collective_gemm/  the fused ops' schedules and epilogues (see Zero collective GEMMs below)
   <module>/ one directory per module; what the two archs do differently is under <module>/<arch>/
 csrc/include/primus_turbo/zero_*.h                          C++ APIs
 csrc/pytorch/zero_*/                                        primus_turbo.pytorch._C.zero_* bindings
@@ -408,6 +409,97 @@ faster on the smallest (llama3-8b qkv) and on par at the largest K.
 pytest tests/pytorch/ops/test_zero_gemm.py tests/pytorch/ops/test_zero_gemm_wgrad.py
 python benchmark/ops/training/bench_zero_gemm.py [--tp 4] [--seq 16384 32768]
 ```
+
+## Zero collective GEMMs
+
+One op runs a collective and the GEMM that consumes or produces it, overlapped: the copies go on the
+SDMA engines (posted by the GPU through the Zero collectives' pusher and workspace), the GEMM on the
+Zero GEMM tile, and they meet through flags and counters in memory rather than at a kernel boundary.
+
+| Op | Computes | Overlap |
+| --- | --- | --- |
+| `zero_ag_gemm` | `all_gather(a) @ b.T` (column-parallel QKV / gate-up under sequence parallelism) | each of `chunks` pieces of `a` goes to every peer's bank followed by a FENCE raising the flag `(src, piece)`; the GEMM computes this rank's rows first, then each peer tile waits for its piece's flag and reads its rows from the bank |
+| `zero_gemm_rs` | `reduce_scatter(a @ b.T)` (row-parallel o_proj / down) | the GEMM computes the peers' rows first and stages them, bumping a counter per row chunk; an engine held by a POLL_REGMEM on that counter sends the chunk as soon as it is complete; this rank's own tiles come last, wait for the peers' partials and add them in fp32 |
+| `zero_a2a_gemm` | `all_to_all(a) @ b.T` (Ulysses attention out to o_proj) | each peer's row block goes to that peer's bank in pieces, each raising a flag; a tile walks K from its own columns on and waits for a peer's piece before its columns (`stagger` spreads the arrivals one K step apart) |
+| `zero_gemm_a2a` | `all_to_all(a @ b.T)` (Ulysses qkv_proj to attention in) | the GEMM stages the peers' columns in its bank and bumps a row chunk's counter; an engine then raises the chunk's flag on every peer, and each receiver's engines, held by a POLL_REGMEM on it, pull the piece straight into the output (gfx950: pushed into the receiver's bank, copied out there) |
+| `zero_ag_gemm_group`, `zero_gemm_rs_group` | several AG / RS GEMMs as one op (e.g. the MLA q and kv projections) | every op's copies are posted first, then the GEMMs, so the later ops' rows move while the earlier GEMMs run |
+
+A join kernel after the GEMM waits until this rank's copies are complete, so `a` may be reused and the
+output is complete once the stream moves on. On gfx950, `zero_gemm_rs`, `zero_gemm_a2a`,
+`zero_a2a_gemm` and the RS group also take `wgrad=`: the layer's weight gradient (`zero_gemm_wgrad`)
+runs inside the op while the copies are in flight. The fused ops share the workspace, pusher and
+epochs with the Zero collectives and with the FlyDSL GEMM backend
+(`primus_turbo.flydsl.fused_collective_gemm.gfx1250.zero_collective_gemm`, the same protocol with a
+FlyDSL GEMM), so all may be mixed on one group.
+
+| Code | What it does |
+| --- | --- |
+| `csrc/kernels/zero/collective_gemm/{schedule,epilogue,operand}.cuh` | which tile a workgroup computes, where its A rows come from and what it waits for; the stage-and-count, add-partials and a2a epilogues; the a2a operand walks |
+| `csrc/kernels/zero/collective_gemm/launch.cuh`, `<arch>/zero_collective_gemm.cu` | the launchers of the four ops on the Zero GEMM tile, per architecture |
+| `csrc/include/primus_turbo/zero_collective_gemm.h`, `csrc/pytorch/zero_collective_gemm/` | the C++ API, `primus_turbo.pytorch._C.zero_collective_gemm` |
+| `primus_turbo/pytorch/ops/zero_collective_gemm.py` | the ops and the static plans of their copies |
+| `primus_turbo/flydsl/fused_collective_gemm/gfx1250/` | the FlyDSL GEMM backend of the same ops, and the host-issued SDMA AG / RS GEMMs (`ag_gemm_sdma`, `gemm_rs_sdma`) |
+
+### Use
+
+```python
+from primus_turbo.pytorch.ops import zero_a2a_gemm, zero_ag_gemm, zero_gemm_a2a, zero_gemm_rs
+
+y = zero_ag_gemm(x, w_qkv, group)  # x [M, K] per rank -> [R * M, N]
+y = zero_gemm_rs(h, w_down, group)  # h [R * M, K] -> this rank's [M, N] of the sum
+y = zero_a2a_gemm(attn_out, w_o, group)  # [R * M, K] -> [M, N]
+qkv = zero_gemm_a2a(x, w_qkv, group)  # [M, K] -> [R * M, N]
+```
+
+Shapes: bf16, M a multiple of `chunks * 256` (AG / RS / GEMM-A2A), K of 8, N even. Environment as for
+the Zero collectives (`HSA_ENABLE_SDMA=0`).
+
+### Performance
+
+4x MI455X (gfx1250), `HSA_ENABLE_SDMA=0`; µs (ranks aligned by a barrier, the launch queued behind a GPU
+sleep, median, max over the ranks). Serial is the RCCL collective, then the hipBLASLt GEMM (for
+`zero_gemm_rs`, the GEMM then the reduce-scatter). AG / RS: the tensor-parallel layers at TP 4,
+sequence 16K and 32K (`bench_ag_gemm_gfx1250.py`, `bench_gemm_rs_gfx1250.py`, `--op zero_hip`); A2A:
+Ulysses at 32K tokens (`bench_zero_a2a_gemm.py`).
+
+| Op | Shapes | Serial (geomean) | Zero (geomean) | Speedup (geomean) | Range |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `zero_ag_gemm` | 10 | 948.1 | 692.5 | 1.37x | 1.19x (llama3-70b gate_up, 32K) - 1.62x (llama3-8b gate_up, 32K) |
+| `zero_gemm_rs` | 10 | 704.0 | 530.2 | 1.33x | 1.04x (llama3-70b down, 32K) - 1.68x (llama3-8b o_proj, 32K) |
+| `zero_a2a_gemm` | 7 | 432.1 | 256.7 | 1.68x | 1.43x (llama3.1-70b) - 1.94x (qwen3-30b-a3b) |
+| `zero_gemm_a2a` | 6 | 495.9 | 276.4 | 1.79x | 1.46x (llama3.1-8b) - 2.12x (minimax-m2.5) |
+
+| Layer (M x N x K per rank) | Serial | Zero | Speedup |
+| --- | ---: | ---: | ---: |
+| AG llama3-70b qkv, 32K (8192 x 2560 x 8192) | 1012.6 | 679.9 | 1.49x |
+| AG llama3-8b gate_up, 32K (8192 x 7168 x 4096) | 1212.8 | 747.5 | 1.62x |
+| RS llama3-70b o_proj, 32K (8192 x 8192 x 2048) | 1149.5 | 704.1 | 1.63x |
+| RS qwen2.5-32b down, 32K (8192 x 5120 x 6912) | 1350.5 | 1055.8 | 1.28x |
+| A2A-GEMM deepseek-v3 (8192 x 7168 x 16384) | 1186.1 | 795.0 | 1.49x |
+| GEMM-A2A glm-4.7 (8192 x 14336 x 5120) | 912.4 | 509.9 | 1.79x |
+
+The speedup has two parts: the collective runs under the GEMM, and the Zero GEMM is faster than
+hipBLASLt on most of these shapes (llama3-8b gate_up: 708 vs 966 µs on one GPU, see Zero GEMM). It is
+smallest where hipBLASLt is on par and the GEMM long: on llama3-70b down at 32K (GEMM 1418 µs,
+reduce-scatter 340 µs) the fused op takes 1712 µs, the reduce-scatter's copies and the staging of the
+peer tiles slowing the GEMM by about as much as they hide. With the FlyDSL GEMM backend (`--op zero`)
+the same protocol gives 1.40x on AG and 1.60x on RS (llama3-70b down 32K: 1516 µs); its RS GEMM
+stages the peer tiles faster than the HIP epilogue.
+
+### Tests and benchmarks
+
+```bash
+HSA_ENABLE_SDMA=0 pytest tests/pytorch/ops/test_zero_collective_gemm.py tests/pytorch/ops/test_zero_a2a_gemm.py \
+    tests/pytorch/ops/test_zero_ag_gemm_group.py tests/pytorch/ops/test_zero_gemm_rs_group.py \
+    tests/pytorch/ops/test_zero_collective_gemm_wgrad.py tests/pytorch/ops/test_zero_ep_collective_interleave.py
+HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 4 benchmark/ops/training/bench_ag_gemm_gfx1250.py --op zero_hip
+HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 4 benchmark/ops/training/bench_gemm_rs_gfx1250.py --op zero_hip
+HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 4 benchmark/ops/training/bench_zero_a2a_gemm.py --op a2a_gemm
+HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 4 benchmark/ops/training/bench_zero_collective_gemm.py  # Zero vs the CU-pushed ops
+```
+
+`test_ag_gemm_gfx1250.py` and `test_gemm_rs_gfx1250.py` cover the host-issued SDMA ops, whose copies run
+on ROCr's own SDMA queues (the AG test sets `HSA_ENABLE_SDMA=1` for its ranks).
 
 ## Known limits
 

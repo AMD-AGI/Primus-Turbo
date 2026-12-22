@@ -20,6 +20,7 @@ from primus_turbo.pytorch.kernels.zero import plan as P
 from primus_turbo.pytorch.kernels.zero.pusher import ZeroPusher
 from primus_turbo.pytorch.kernels.zero.workspace import COLLECTIVES_FLAG_REGION, MAX_CHUNKS
 from primus_turbo.pytorch.ops import zero_collective as C
+from primus_turbo.pytorch.ops import zero_collective_gemm as O
 
 # Host only; runs on gfx1250 machines too.
 pytestmark = pytest.mark.gfx1250
@@ -101,6 +102,23 @@ def test_all_reduce_pass(R, one_hop):
     for b, chunks in [(256, 4), (5000, 3), (24 * MiB, 3), (3 * MiB, 64)]:
         _check_op(C._ar_plan, R, 2 * b, b, chunks, one_hop)
         _check_op(C._ar_plan, R, 2 * b, b, chunks, one_hop, num_queues=3)
+
+
+@pytest.mark.parametrize("R", RANKS)
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx950"], indirect=True)
+@pytest.mark.parametrize("parts", ["all", "comm"])
+def test_collective_gemms_pass(R, arch, parts):
+    p, wait = FakePusher(R, num_queues=8 if arch == "gfx1250" else R - 1), parts == "all"
+    P.get_plan(p, O._ag_plan, ((1024, 512, 0, 0),), 2, wait)
+    P.get_plan(p, O._ag_plan, ((512, 256, 0, 0), (1024, 256, 1 << 22, 4)), 4, wait)
+    P.get_plan(p, O._rs_plan, ((2048, 768, 4, 0, 0),), 256, 256, wait)
+    P.get_plan(p, O._rs_plan, ((1024, 384, 2, 0, 0), (2048, 768, 8, 1 << 24, 2)), 256, 256, wait)
+    for M, chunks in [(2048, 8), (2048, 3), (1792, 5)]:
+        P.get_plan(p, O._a2a_plan, M, 512, chunks, 256, False, wait)
+    if R > 2:
+        P.get_plan(p, O._a2a_plan, 256 * 2 * (R - 1), 512, 2 * (R - 1), 256, True, wait)
+    P.get_plan(p, O._gemm_a2a_plan, 2048, 384, 4, 7 if wait else 0, arch == "gfx950")
+    assert len(P._PLANS) == 8 + (R > 2)
 
 
 def _ag_push(r, R, flag_chunk=0, signal=True):
@@ -217,3 +235,12 @@ def test_launch_resolves(device):
     p._epoch += 1  # the other bank (eager), the same (device)
     P.launch(p, {"x": 0, "out": 0}, C._bank_plan, *args)
     assert len(p.plans) == (1 if device else 2) and len(P._PLANS) == 1
+
+
+def test_launch_push_kwargs():
+    p = FakePusher(3, rank=2)
+    P.launch(p, {0: 7 << 30}, O._rs_plan, ((1024, 256, 2, 0, 0),), 256, 256, True)
+    ((method, kw),) = p.calls
+    assert method == "push"
+    assert kw["src"] == 7 << 30 and kw["src_peer_stride"] == 1024 * 256 * 2 and kw["counter_add"] == 2 * 2 * 1
+    assert kw["dst_off"] == 2 * 1024 * 256 * 2 and kw["chain"] is False and kw["signal"] is True

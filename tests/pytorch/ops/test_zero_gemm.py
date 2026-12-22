@@ -6,8 +6,12 @@
 
 """The Zero* GEMM tile (``csrc/kernels/zero/gemm``) on one GPU, against fp32 references.
 
-``zero_gemm`` covers the tile itself: every compiled geometry, N tails, long K, GROUP_M orders.
-Outputs start as NaN, so an element the kernel does not write fails.
+``zero_gemm`` covers the tile itself: every compiled geometry, N tails, long K, GROUP_M orders. The
+ZeroAG and ZeroRS launches run with a bank this test fills by hand and flags it raises beforehand, so
+their schedules and epilogues (peer rows from the bank, staging slots, partial sums, tile counters)
+are checked for several ranks without a second GPU or the SDMA pushes; the full ops are
+test_zero_collective_gemm.py's. Outputs start as NaN, so an element the kernel does not
+write fails.
 
     pytest tests/pytorch/ops/test_zero_gemm.py
 """
@@ -17,6 +21,7 @@ import torch
 
 from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 from primus_turbo.pytorch.kernels.zero.runtime import module as _module
+from primus_turbo.pytorch.kernels.zero.workspace import MAX_CHUNKS
 
 pytestmark = [
     pytest.mark.gfx1250,
@@ -137,3 +142,109 @@ def test_gemm_rejects(M, N, K, tile, match):
     a, b = _randn(M, K, seed=5), _randn(N, K, seed=6)
     with pytest.raises(RuntimeError, match=match):
         _module("gemm").gemm(a, b, _nan(M, N), [*tile, 16])
+
+
+# ---- ZeroAG / ZeroRS launches over a hand-filled bank ----
+
+
+def _flags(R, chunks, epoch):
+    """Every (src, chunk) flag, at src * MAX_CHUNKS + chunk, already raised to ``epoch`` and the other
+    slots 0: the launch must not wait, and waits forever on a slot of another layout."""
+    flags = torch.zeros(R, MAX_CHUNKS, dtype=torch.int64, device="cuda")
+    flags[:, :chunks] = epoch
+    return flags.view(-1)
+
+
+@pytest.mark.parametrize("tile", TILES, ids=TILE_IDS)
+@pytest.mark.parametrize(
+    "R, rank, chunks, seg_swizzle",
+    [(1, 0, 1, True), (2, 1, 2, True), (4, 2, 2, True), (4, 3, 4, False), (8, 5, 1, True)],
+)
+@pytest.mark.parametrize("epoch", [0, 3])
+def test_ag_gemm_bank(tile, R, rank, chunks, seg_swizzle, epoch):
+    M, N, K = 4 * tile[0], 1000, 576
+    rows = [_randn(M, K, seed=10 + r) for r in range(R)]
+    b = _randn(N, K, seed=9, scale=K**-0.5)
+    bank = _nan(R * M, K)  # the own rows must come from a
+    for src in range(R):
+        if src != rank:
+            bank[src * M : (src + 1) * M] = rows[src]
+    flags = _flags(R, chunks, epoch)
+    out = _nan(R * M, N)
+    _module("collective_gemm").ag_gemm(
+        rows[rank],
+        b,
+        out,
+        bank.data_ptr(),
+        flags.data_ptr(),
+        epoch,
+        R,
+        rank,
+        chunks,
+        seg_swizzle,
+        [*tile, 16],
+    )
+    torch.cuda.synchronize()
+    _assert_close(out, torch.cat(rows).float() @ b.float().t(), f"ag_gemm {tile} R={R} rank={rank}")
+
+
+@pytest.mark.parametrize("tile", TILES, ids=TILE_IDS)
+@pytest.mark.parametrize("R, rank, chunks", [(1, 0, 1), (2, 0, 2), (4, 1, 2), (4, 3, 4), (8, 6, 1)])
+@pytest.mark.parametrize("epoch", [0, 5])
+def test_gemm_rs_bank(tile, R, rank, chunks, epoch):
+    M, N, K = 4 * tile[0], 1000, 576
+    a = _randn(R * M, K, seed=20)
+    b = _randn(N, K, seed=21, scale=K**-0.5)
+    # rank src's partial of this rank's rows, as its copy engine would have delivered it
+    bank = _nan(R * M, N)
+    partials = []
+    for src in range(R):
+        if src != rank:
+            p = _randn(M, N, seed=30 + src)
+            bank[src * M : (src + 1) * M] = p
+            partials.append(p.float())
+    flags = _flags(R, chunks, epoch)
+    counters = torch.zeros(chunks, dtype=torch.int64, device="cuda")
+    stage = _nan((R - 1) * M, N) if R > 1 else None
+    out = _nan(M, N)
+    _module("collective_gemm").gemm_rs(
+        a,
+        b,
+        out,
+        stage,
+        bank.data_ptr(),
+        flags.data_ptr(),
+        counters.data_ptr(),
+        epoch,
+        R,
+        rank,
+        chunks,
+        [*tile, 16],
+    )
+    torch.cuda.synchronize()
+    full = a.float() @ b.float().t()
+    own = full[rank * M : (rank + 1) * M]
+    tag = f"gemm_rs {tile} R={R} rank={rank} chunks={chunks}"
+    _assert_close(out, own + sum(partials, torch.zeros_like(own)), tag, slack=_ulp_slack([own, *partials]))
+    for s in range(R - 1):
+        dst = (rank + 1 + s) % R
+        _assert_close(stage[s * M : (s + 1) * M], full[dst * M : (dst + 1) * M], f"{tag} stage slot {s}")
+    tiles_per_chunk = (R - 1) * (M // chunks // tile[0]) * -(-N // tile[1])
+    assert counters.tolist() == [tiles_per_chunk] * chunks, f"{tag}: counters {counters.tolist()}"
+
+
+def test_gemm_rs_no_counters():
+    """counters = 0 (a ``parts="gemm"`` launch): the peer tiles count nothing."""
+    tile, R, rank, chunks = TILES[0], 2, 0, 2
+    M, N, K = 4 * tile[0], 256, 128
+    a, b = _randn(R * M, K, seed=40), _randn(N, K, seed=41, scale=K**-0.5)
+    bank = torch.zeros(R * M, N, dtype=torch.bfloat16, device="cuda")
+    out, stage = _nan(M, N), _nan(M, N)
+    flags = _flags(R, chunks, 0)
+    _module("collective_gemm").gemm_rs(
+        a, b, out, stage, bank.data_ptr(), flags.data_ptr(), 0, 0, R, rank, chunks, [*tile, 16]
+    )
+    torch.cuda.synchronize()
+    full = a.float() @ b.float().t()
+    _assert_close(out, full[:M], "gemm_rs no counters")
+    _assert_close(stage, full[M:], "gemm_rs no counters stage")
