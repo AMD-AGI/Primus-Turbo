@@ -43,6 +43,7 @@ Primus-Turbo/
 │   ├── jax/               # JAX Python frontend
 │   ├── triton/            # Triton kernel implementations
 │   ├── kernels/           # Kernel Cells: independent kernels, <operator>/<arch>/<cell>/
+│   ├── ops/               # Operator harnesses for Kernel Cells: reference, tolerances, timing
 │   └── common/            # Shared utilities and kernel components
 ├── tests/                 # Unit & Integration Tests
 └── benchmark/             # Performance benchmarks

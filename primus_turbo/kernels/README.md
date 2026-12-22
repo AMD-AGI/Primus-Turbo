@@ -27,8 +27,10 @@ technologies (HIP, FlyDSL, Triton, a library adapter, ...). A Cell for a single 
 legitimate as a general one: write a new specialized Cell rather than another shape branch in an
 existing kernel.
 
-This is the foundation only (tracking issue #879). No public operator dispatches to a Cell yet,
-nothing here builds or loads one, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
+This is the foundation and a pilot (tracking issue #879): one Cell,
+[`gemm/gfx950/triton_persistent`](gemm/gfx950/triton_persistent/manifest.yaml), a copy of the
+production Triton GEMM judged by the GEMM [operator harness](../ops/README.md). No public operator
+dispatches to a Cell yet, nothing here builds or loads one, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
 `pytorch/kernels/`, `jax/`, `csrc/`) are unchanged and remain where existing kernels live. See the
 [migration guide](../../docs/design/kernel_cells.md).
 
@@ -80,11 +82,13 @@ provenance: {kind: new}             # optional: new | migrated | external-librar
 | `common_deps` | Component paths relative to [`primus_turbo/common/`](../common/README.md). Every component the Cell imports, includes or builds against must be listed. |
 | `legacy_deps` | Modules of `primus_turbo` outside `kernels/` and outside the components that the implementation imports (`primus_turbo.flydsl.utils.buffer_ops`). Every one must be listed; a listed package covers its submodules. See [Dependencies](#rules). |
 
-`contract`, `tests` and `benchmarks` are provisional. They exist because there is no shared harness
-yet: each Cell states its own contract and judges itself with its own tests and benchmark. When the
-per-operator harness arrives (a later phase: one definition per operator of the shape fields, the
-reference, the tolerances and the timing protocol), these keys are expected to narrow to what the
-harness does not define.
+Where an operator has a [harness](../ops/README.md) (`primus_turbo/ops/<operator>.py`; GEMM has
+one), it defines the shape fields, the layouts and the precisions of the operator, and `check`
+holds the manifests to them: `layout` is then required and one of the harness's, and a `precision`
+the harness does not define is an error until the harness is extended. The Cell's `contract` then
+states the harness signature it implements plus what is specific to the Cell, and its `tests` and
+`benchmarks` call the harness. For an operator without a harness these three keys carry the whole
+definition, and they remain provisional: they narrow as harnesses arrive.
 
 Unknown keys are errors. `python -m primus_turbo.kernels check` verifies all of the above.
 
@@ -259,10 +263,13 @@ avoid it by not having one. It reports:
   exist, and cycles between components;
 - implementation code that imports other `primus_turbo` code not listed in `legacy_deps`, and a
   listed module that does not exist;
-- Cells of one operator whose `shapes` use different fields (the Cells that differ from the fields
-  most Cells of the operator use);
+- a Cell whose shape fields, layout or precisions are not the ones its operator's harness
+  defines; without a harness, Cells of one operator whose `shapes` use different fields (the Cells
+  that differ from the fields most Cells of the operator use);
 - anything under `primus_turbo/common/` that depends on a Cell;
-- a `results.jsonl` that is not one JSON object per line.
+- a `results.jsonl` line that is not a JSON object, lacks a required key (`kind`, `time`,
+  `kernel`, `source`, `commit`, `command`, `shape`, `environment`, `result`) or is a record of
+  another kernel.
 
 A damaged file (binary garbage, truncated YAML or JSON, unparsable Python) is reported as an error
 of that file; it does not stop the check of the others.
@@ -296,22 +303,24 @@ python -m primus_turbo.kernels.<operator>.<arch>.<cell>.benchmark.bench
   does not apply here: a Cell's tests select their devices themselves and skip, with the reason, on
   an architecture the Cell does not claim or without a framework they need.
 - Tests compare with an independent reference on every claimed exact shape, and for a range on its
-  boundaries and on the shapes consumers use. They cover each framework in `frameworks` (an
+  boundaries and on the shapes consumers use. Where the operator has a harness, the comparison is
+  the harness's `check`, not a tolerance of the Cell's own. They cover each framework in `frameworks` (an
   `independent` Cell is exercised through at least one binding or a raw-pointer harness), what the
   contract says about inputs outside the domain, and for a Cell with a runtime context its
   creation, reuse and release.
 - A benchmark times the Cell and the applicable baselines (other Cells of the same contract, the
   current production path, the vendor library) in one run, on the same devices and inputs, after a
-  correctness check, and prints per-shape results. A single-GPU kernel is timed on one GPU; a
+  correctness check, and prints per-shape results. Where the operator has a harness, that run is
+  the harness's `bench`. A single-GPU kernel is timed on one GPU; a
   multi-GPU Cell on the rank count and topology it claims, stating both. Numbers from different
   runs, GPUs, rank counts, frameworks or software stacks are not compared.
 - `results.jsonl` is where measurements worth citing are kept: one JSON object per line, appended
-  by the benchmark (never typed or edited by hand), with at least the kind (`validate` or
-  `bench`), UTC time, commit, command, shape, framework, environment (GPU model and count, gfx
-  arch, ROCm, framework and backend library versions) and the result with the baselines of the
-  same run. The shared build, validate and benchmark tooling that will write these records
-  uniformly is a later phase; until then a Cell's benchmark writes them, and the PR quotes the
-  command and its output.
+  by the benchmark through `primus_turbo.ops.records.append` (never typed or edited by hand), with
+  the kind (`validate` or `bench`), UTC time, kernel ID, a hash of the Cell's source, commit,
+  command, shape, environment (GPU model and count, gfx arch, ROCm, framework and backend library
+  versions) and the result with the baselines of the same run. A record describes the source its
+  hash names; after the implementation changes, measure again. The PR quotes the command and its
+  output.
 
 HIP sources in a Cell use the repository's source extensions (`.cu`, `.cpp`, `.h`); `*.hip` is
 git-ignored as hipify output.

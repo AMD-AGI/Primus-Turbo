@@ -28,6 +28,12 @@ COMMON = "common"
 MANIFEST = "manifest.yaml"
 COMPONENT = "component.yaml"
 RESULTS = "results.jsonl"
+# The operator harnesses: ops/<operator>.py states the shape fields, layouts and precisions of an
+# operator as literal constants, and the Cells of that operator are held to them.
+OPS = "ops"
+# A line of results.jsonl (written by primus_turbo.ops.records.append) has these keys.
+RECORD_KEYS = ("kind", "time", "kernel", "source", "commit", "command", "shape", "environment", "result")
+RECORD_KINDS = ("validate", "bench")
 
 REQUIRED = (
     "operator",
@@ -811,12 +817,82 @@ def _results_errors(cell):
     errors = []
     for n, line in enumerate(lines, 1):
         try:
-            ok = isinstance(json.loads(line), dict)
+            record = json.loads(line)
         except (ValueError, RecursionError):
-            ok = False
-        if not ok:
+            record = None
+        if not isinstance(record, dict):
             errors.append(f"{cell.kernel_id}: {RESULTS} line {n} is not a JSON object")
+            continue
+        missing = [k for k in RECORD_KEYS if k not in record]
+        if missing:
+            errors.append(f"{cell.kernel_id}: {RESULTS} line {n} lacks {', '.join(missing)}")
+        elif record["kind"] not in RECORD_KINDS:
+            errors.append(f"{cell.kernel_id}: {RESULTS} line {n}: kind must be one of {list(RECORD_KINDS)}")
+        elif record["kernel"] != cell.kernel_id:
+            errors.append(f"{cell.kernel_id}: {RESULTS} line {n} is a record of {record['kernel']!r}")
     return errors
+
+
+def harness_constants(root, operator):
+    """``(constants, error)`` of the harness ``ops/<operator>.py`` under ``root``: its module-level
+    ``FIELDS``, ``LAYOUTS`` and ``PRECISIONS`` as lists of names, read from the source without
+    importing it. ``(None, None)`` when the operator has no harness."""
+    path = Path(root) / OPS / f"{operator}.py"
+    if not path.is_file():
+        return None, None
+    label = f"{OPS}/{operator}.py"
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, SyntaxError, RecursionError, MemoryError) as e:
+        return None, f"{label}: cannot be parsed ({type(e).__name__})"
+    found = {}
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else []
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id in ("FIELDS", "LAYOUTS", "PRECISIONS"):
+                try:
+                    value = ast.literal_eval(node.value)
+                except (ValueError, SyntaxError, RecursionError, MemoryError):
+                    return None, f"{label}: {target.id} must be a literal"
+                names = list(value) if isinstance(value, (tuple, list, dict)) else None
+                if not names or not all(isinstance(n, str) for n in names):
+                    return None, f"{label}: {target.id} must be a nonempty literal of names"
+                found[target.id] = names
+    if "FIELDS" not in found:
+        return None, f"{label}: a harness states the operator's shape fields as a literal FIELDS"
+    return found, None
+
+
+def harness_errors(root, cells):
+    """``(errors, operators)``: where an operator has a harness, each of its Cells whose shape
+    fields, layout or precisions are not the harness's; and the operators that have one."""
+    errors, with_harness = [], set()
+    for operator in sorted({c.operator for c in cells}):
+        constants, error = harness_constants(root, operator)
+        if error:
+            errors.append(error)
+        if not constants:
+            continue
+        with_harness.add(operator)
+        where = f"{OPS}/{operator}.py"
+        for cell in sorted((c for c in cells if c.operator == operator), key=lambda c: c.kernel_id):
+            fields = sorted(cell.manifest["shapes"][0])
+            if fields != sorted(constants["FIELDS"]):
+                errors.append(
+                    f"{cell.kernel_id}: shapes use the fields {fields}, but {where} defines "
+                    f"{sorted(constants['FIELDS'])}"
+                )
+            if "LAYOUTS" in constants and cell.layout not in constants["LAYOUTS"]:
+                errors.append(
+                    f"{cell.kernel_id}: layout must be one of {constants['LAYOUTS']} ({where}), not {cell.layout!r}"
+                )
+            unknown = [p for p in cell.precisions if p not in constants.get("PRECISIONS", cell.precisions)]
+            if unknown:
+                errors.append(
+                    f"{cell.kernel_id}: precision {', '.join(unknown)} is not one {where} defines "
+                    f"({constants['PRECISIONS']}); extend the harness first"
+                )
+    return errors, with_harness
 
 
 def shape_field_errors(cells):
@@ -845,15 +921,18 @@ def check(root=PACKAGE_ROOT):
     """Every violation of the Cell and component contracts under ``root``, as error strings: files
     under ``kernels/`` that are in no Cell, Cells without a manifest, invalid manifests, undeclared,
     missing or cyclic components, implementation code reaching into another Cell (Python imports and
-    native includes) or into undeclared legacy code, Cells of one operator with different shape
-    fields, unreadable records, and anything under ``common/`` depending on a Cell."""
+    native includes) or into undeclared legacy code, Cells that do not use the shape fields, layouts
+    and precisions of their operator's harness (or, without one, the shape fields of the operator's
+    other Cells), unreadable or incomplete records, and anything under ``common/`` depending on a
+    Cell."""
     root = Path(root).resolve()
     errors = layout_errors(root)
     cells, invalid = discover(root)
     errors += invalid
     for cell in cells:
         errors += boundary_errors(cell) + _results_errors(cell)
-    errors += shape_field_errors(cells)
+    harness, with_harness = harness_errors(root, cells)
+    errors += harness + shape_field_errors([c for c in cells if c.operator not in with_harness])
     components, graph = component_paths(root), {}
     for path in components:
         try:

@@ -32,7 +32,9 @@ measurements.
 | Request check `supports(request)` | design note in the Cell README | documented only; not a manifest key yet |
 | Component boundary and convention | `primus_turbo/common/README.md` | defined; no component yet |
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | none yet |
+| Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/gemm.py` (GEMM, PyTorch, bf16 and fp16) | implemented; called by a Cell's tests and benchmark |
+| Records (`results.jsonl`) | `primus_turbo/ops/records.py`; required keys checked | implemented |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | one pilot: `gemm/gfx950/triton_persistent`, a copy of the production Triton GEMM that nothing dispatches to |
 
 Not changed: every public API of PyTorch and JAX, the dispatchers and `BackendType`, the default
 execution path, the build (`setup.py`, `csrc/`), packaging, the CI workflows, the DeepEP, ZeroEP
@@ -50,6 +52,23 @@ are added (`check-kernel-cells`, `test-kernel-cells`); CI's lint job runs them w
 | Sharing a helper between kernels | Keep it in the Cell until a second Cell needs it; then propose a component in its own PR. Do not move existing helpers. |
 | Changing a public operator, a dispatcher or the build | Out of scope for Cells; the existing process applies. |
 
+## The pilot Cell
+
+`primus_turbo/kernels/gemm/gfx950/triton_persistent/` is the first real Cell and the worked
+example: the persistent Triton GEMM that production uses for `BackendType.TRITON`, with its gfx950
+launch configuration, reduced to the NT layout, for bf16 and fp16. The device kernel is unchanged;
+the production file is untouched and remains what `turbo.ops.gemm` runs.
+
+```bash
+pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/triton_persistent       # one gfx950 GPU
+python -m primus_turbo.kernels.gemm.gfx950.triton_persistent.benchmark.bench [--record]
+```
+
+Its `results.jsonl` holds the recorded runs: the Cell matches the production Triton launcher it
+copies, and the production hipBLASLt backend is faster on every measured shape. The Cell is
+therefore not a candidate to replace the default path; it is here to exercise the contract, the
+harness and the records with real code.
+
 ## Adding a Cell
 
 1. Pick the operation, target architecture, precision, layout and shapes, and write the contract
@@ -59,7 +78,8 @@ are added (`check-kernel-cells`, `test-kernel-cells`); CI's lint job runs them w
    and `benchmark/`. `<arch>` is the gfx ID the code is written for, or `generic` (with `archs`)
    when the source does not depend on the architecture. Name your team as `owner`.
 3. Implement, test against an independent reference, benchmark against the applicable baselines
-   in one run.
+   in one run. If the operator has a harness (`primus_turbo/ops/<operator>.py`), both go through
+   it.
 4. `python -m primus_turbo.kernels check`, then open a PR that touches only that directory.
 
 The [kernel-develop skill](../../agent/skills/kernel-develop/SKILL.md) is the full procedure; PRs
@@ -154,8 +174,15 @@ any toolchain exists:
   arrive with dispatch. `covers()` is a shape prefilter only.
 - That a kernel ID's contract never changes, and that a Cell's tests keep an independent
   reference, are review rules, not tool checks.
-- Cells of one operator are only known to be comparable as far as their shape fields: `contract`
-  is free text, and each Cell is still judged by its own tests and benchmark.
+- Only GEMM has a harness. Cells of another operator are only known to be comparable as far as
+  their shape fields: `contract` is free text, and each such Cell is judged by its own tests and
+  benchmark.
+- The pilot Cell is a copy. Until it is migrated in a planned phase, a change to the production
+  Triton GEMM does not reach it, and the reverse.
+- The pilot's helpers (`primus_turbo.triton.utils.origami`, `triton_knobs_helper`) can only be
+  imported after `primus_turbo.pytorch`, because of an import cycle in the existing tree, so the
+  Cell lists the frontend package in `legacy_deps`. Extracting those helpers into a common
+  component removes that.
 - `legacy_deps` is checked for implementation imports of Python modules. Native includes of the
   existing trees are not covered.
 - PyYAML is needed to read manifests. It is a development requirement (`requirements.txt`), not an
@@ -165,13 +192,13 @@ any toolchain exists:
 
 These are intentions recorded so that Cells written now do not paint them out; none is implemented.
 
-- **Operator harness (phase 2).** One definition per operator of the shape fields, the reference
-  implementation, the tolerances and the timing protocol, which every Cell's tests and benchmark
-  call. It is what makes "the same contract" checkable and results comparable. The manifest keys
-  `contract`, `tests` and `benchmarks` are provisional until then and are expected to narrow.
-- **Evidence (phase 2).** Required fields for `results.jsonl`, written by shared tooling, and the
-  checks that need the base revision: a kernel ID's contract does not change, records are only
-  appended.
+- **Operator harnesses (phase 2, started).** GEMM has one for PyTorch entries in bf16 and fp16.
+  Still to come: harnesses for the other operators as their first Cells arrive, JAX and
+  framework-independent entries, fp8 and the MX formats. The manifest keys `contract`, `tests` and
+  `benchmarks` narrow as harnesses take over what they define.
+- **Evidence (phase 2, started).** Records have required keys and a source hash. Still to come:
+  the checks that need the base revision (a kernel ID's contract does not change, records are only
+  appended) and a check that a Cell's latest records match its current source.
 - **Packaging (with the first production Cell).** The operator and architecture levels stay
   without `__init__.py`; Cells are installed as namespace packages with their `manifest.yaml` as
   package data, rather than by adding package files that would become central lists.

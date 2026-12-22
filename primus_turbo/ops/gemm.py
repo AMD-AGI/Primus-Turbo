@@ -1,0 +1,242 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""GEMM harness for Kernel Cells: ``out[m, n] = op(a) @ op(b)``, in and out in one precision.
+
+Kernel signature (``frameworks: [pytorch]``, ``abi: python``)::
+
+    fn(a, b, out) -> None
+
+``a``, ``b`` and ``out`` are 2-D torch tensors on one GPU, of the dtype of the precision, with the
+shapes of the layout (``LAYOUTS``); ``out`` is preallocated and overwritten. The kernel is enqueued
+on torch's current stream and does not synchronize.
+
+Correctness (``check``): the reference is the same product computed in fp64 from the same inputs.
+Every element must be finite and within ``rtol * |ref| + atol_rms_fraction * rms(ref)`` of it, and
+the signal-to-noise ratio of the whole output must reach ``min_snr_db``. ``out`` is handed to the
+kernel filled with NaN, so an element that is not written fails, between two guard regions that
+must come back untouched. Whether a second call gives the same bits is recorded, not required.
+
+Timing (``bench``, protocol ``gemm-latency-v1``): back-to-back calls from Python on one stream,
+with reused inputs; device-side events around batches of about 2 ms (3 to 200 calls) after 5
+warmup calls; 9 rounds, the kernels interleaved and their order reversed every round; median, p25
+and p75 per call in integer nanoseconds. The time includes the Python launch. Numbers are only
+comparable within one call of ``bench``.
+
+The constants below are literals: ``python -m primus_turbo.kernels check`` reads them without
+importing this module, and holds the manifests of the GEMM Cells to them.
+"""
+
+import math
+
+FIELDS = ("m", "n", "k")
+# The shapes of a and b for an [m, n] output.
+LAYOUTS = {
+    "NT": {"a": ("m", "k"), "b": ("n", "k")},  # out = a @ b.T, the forward of a linear layer
+    "NN": {"a": ("m", "k"), "b": ("k", "n")},  # out = a @ b
+    "TN": {"a": ("k", "m"), "b": ("k", "n")},  # out = a.T @ b
+}
+PRECISIONS = ("bf16", "fp16")
+# A bf16 result carries 8 significant bits and an fp16 result 11; the bounds leave about 4 ulp for
+# the rounding of the result and the order of the fp32 accumulation.
+TOLERANCE = {
+    "bf16": {"rtol": 1 / 128, "atol_rms_fraction": 1 / 128, "min_snr_db": 40.0},
+    "fp16": {"rtol": 1 / 1024, "atol_rms_fraction": 1 / 1024, "min_snr_db": 58.0},
+}
+PROTOCOL = {
+    "name": "gemm-latency-v1",
+    "warmup_calls": 5,
+    "target_batch_ns": 2000000,
+    "min_batch": 3,
+    "max_batch": 200,
+    "rounds": 9,
+    "order": "interleaved, reversed every other round",
+}
+GUARD = 4096  # elements on each side of the output
+_GUARD_BITS = 0x7FA5  # a NaN payload no kernel computes
+_QUIET_NAN = {"bf16": 0x7FC0, "fp16": 0x7E00}  # what the output holds before the kernel runs
+
+
+def _dtype(precision):
+    import torch
+
+    if precision not in PRECISIONS:
+        raise ValueError(f"precision must be one of {list(PRECISIONS)}, not {precision!r}")
+    return {"bf16": torch.bfloat16, "fp16": torch.float16}[precision]
+
+
+def _dims(shape, layout):
+    if layout not in LAYOUTS:
+        raise ValueError(f"layout must be one of {list(LAYOUTS)}, not {layout!r}")
+    if sorted(shape) != sorted(FIELDS) or not all(isinstance(shape[f], int) and shape[f] > 0 for f in FIELDS):
+        raise ValueError(f"a GEMM shape gives a positive integer for each of {list(FIELDS)}, not {shape!r}")
+    return ([shape[f] for f in LAYOUTS[layout][operand]] for operand in ("a", "b"))
+
+
+def flops(shape):
+    return 2 * shape["m"] * shape["n"] * shape["k"]
+
+
+def inputs(shape, layout="NT", precision="bf16", seed=0, device=None):
+    """The operands ``(a, b)`` of one shape: normally distributed values rounded to the precision.
+    The same arguments give the same operands."""
+    import torch
+
+    device = torch.device("cuda" if device is None else device)
+    a_dims, b_dims = _dims(shape, layout)
+    g = torch.Generator(device=device)
+    g.manual_seed(seed * 1000003 + shape["m"] * 10007 + shape["n"] * 101 + shape["k"])
+    dtype = _dtype(precision)
+    a = torch.randn(a_dims, generator=g, device=device, dtype=torch.float32).to(dtype)
+    b = torch.randn(b_dims, generator=g, device=device, dtype=torch.float32).to(dtype)
+    return a, b
+
+
+def reference(a, b, layout="NT"):
+    """``op(a) @ op(b)`` in fp64: the product every kernel is compared with."""
+    a, b = a.double(), b.double()
+    if layout == "NT":
+        return a @ b.t()
+    if layout == "NN":
+        return a @ b
+    if layout == "TN":
+        return a.t() @ b
+    raise ValueError(f"layout must be one of {list(LAYOUTS)}, not {layout!r}")
+
+
+def _sci(x):
+    return "nan" if x != x else f"{x:.6e}"
+
+
+def compare(out, ref, precision="bf16"):
+    """The checks and metrics of one output against its reference (``reference(a, b, layout)``)."""
+    import torch
+
+    tolerance = TOLERANCE[precision]
+    got = out.double()
+    nonfinite = int((~torch.isfinite(got)).sum())
+    err = got - ref
+    rms_ref = float(ref.pow(2).mean().sqrt())
+    if nonfinite:
+        rms_err, violations, max_abs_err = math.inf, out.numel(), math.inf
+    else:
+        rms_err = float(err.pow(2).mean().sqrt())
+        bound = tolerance["rtol"] * ref.abs() + tolerance["atol_rms_fraction"] * rms_ref
+        violations, max_abs_err = int((err.abs() > bound).sum()), float(err.abs().max())
+    if rms_err == 0:
+        snr = math.inf
+    elif rms_err == math.inf or rms_ref == 0:
+        snr = -math.inf
+    else:
+        snr = 20 * math.log10(rms_ref / rms_err)
+    checks = {
+        "all_finite": nonfinite == 0,
+        "elementwise_bound": violations == 0,
+        "snr": snr >= tolerance["min_snr_db"],
+    }
+    metrics = {
+        "elements": out.numel(),
+        "nonfinite": nonfinite,
+        "violations": violations,
+        "snr_db": _sci(snr),
+        "max_abs_err": _sci(max_abs_err),
+        "rms_err_over_rms_ref": _sci(rms_err / rms_ref if rms_ref else math.inf),
+    }
+    return checks, metrics
+
+
+def guarded_out(m, n, precision="bf16", device=None):
+    """``(buffer, out)``: an [m, n] output filled with NaN inside a buffer with a guard region on
+    each side. Give ``out`` to a kernel, then ask ``guard_intact(buffer, m * n)``."""
+    import torch
+
+    device = torch.device("cuda" if device is None else device)
+    buf = torch.full((m * n + 2 * GUARD,), _GUARD_BITS, dtype=torch.int16, device=device)
+    buf[GUARD : GUARD + m * n] = _QUIET_NAN[precision]
+    return buf, buf[GUARD : GUARD + m * n].view(_dtype(precision)).view(m, n)
+
+
+def guard_intact(buf, elements):
+    return bool((buf[:GUARD] == _GUARD_BITS).all() and (buf[GUARD + elements :] == _GUARD_BITS).all())
+
+
+def check(fn, shape, layout="NT", precision="bf16", seed=20261222, device=None):
+    """Run ``fn`` on the operands of ``shape`` and compare it with the reference.
+
+    Returns ``{"status": "pass" | "fail", "checks": {...}, "metrics": {...}, "observations": {...}}``;
+    an exception of the kernel propagates."""
+    import torch
+
+    a, b = inputs(shape, layout, precision, seed, device)
+    ref = reference(a, b, layout)
+    m, n = shape["m"], shape["n"]
+    buf, out = guarded_out(m, n, precision, a.device)
+    fn(a, b, out)
+    torch.cuda.synchronize(a.device)
+    checks, metrics = compare(out, ref, precision)
+    checks = {"guard_intact": guard_intact(buf, m * n), **checks}
+    _, again = guarded_out(m, n, precision, a.device)
+    fn(a, b, again)
+    torch.cuda.synchronize(a.device)
+    return {
+        "status": "pass" if all(checks.values()) else "fail",
+        "checks": checks,
+        "metrics": metrics,
+        "observations": {
+            "bitwise_repeatable": bool(torch.equal(out.view(torch.int16), again.view(torch.int16)))
+        },
+    }
+
+
+def _time_batch(fn, a, b, out, calls):
+    import torch
+
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(calls):
+        fn(a, b, out)
+    end.record()
+    end.synchronize()
+    return int(start.elapsed_time(end) * 1e6 / calls)
+
+
+def _quantile(ordered, fraction):
+    return ordered[min(len(ordered) - 1, int(round(fraction * (len(ordered) - 1))))]
+
+
+def bench(fns, shape, layout="NT", precision="bf16", seed=7, device=None):
+    """Time the kernels ``{name: fn}`` on the same operands in one interleaved run.
+
+    Returns ``{name: {"median_ns", "p25_ns", "p75_ns", "samples_ns", "batch"}}`` per call. Check the
+    kernels first: this function does not look at what they compute."""
+    import torch
+
+    p = PROTOCOL
+    a, b = inputs(shape, layout, precision, seed, device)
+    dtype = _dtype(precision)
+    outs = {name: torch.empty((shape["m"], shape["n"]), dtype=dtype, device=a.device) for name in fns}
+    order, batch = sorted(fns), {}
+    for name in order:
+        for _ in range(p["warmup_calls"]):
+            fns[name](a, b, outs[name])
+        torch.cuda.synchronize(a.device)
+        estimate = max(_time_batch(fns[name], a, b, outs[name], p["min_batch"]), 1)
+        batch[name] = max(p["min_batch"], min(p["max_batch"], p["target_batch_ns"] // estimate))
+    samples = {name: [] for name in order}
+    for r in range(p["rounds"]):
+        for name in order if r % 2 == 0 else order[::-1]:
+            samples[name].append(_time_batch(fns[name], a, b, outs[name], batch[name]))
+    stats = {}
+    for name in order:
+        s = sorted(samples[name])
+        stats[name] = {
+            "median_ns": _quantile(s, 0.5),
+            "p25_ns": _quantile(s, 0.25),
+            "p75_ns": _quantile(s, 0.75),
+            "samples_ns": samples[name],
+            "batch": batch[name],
+        }
+    return stats

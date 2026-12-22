@@ -33,14 +33,14 @@ repos:
         entry: python -m primus_turbo.kernels check
         language: python
         additional_dependencies: [pyyaml]
-        files: ^primus_turbo/(kernels|common)/
+        files: ^primus_turbo/(kernels|common|ops)/
         pass_filenames: false
       - id: test-kernel-cells
         name: Tests of the Kernel Cell checker
         entry: python -m pytest --noconftest -q -p no:cacheprovider tests/pytorch/core/test_kernel_cell.py
         language: python
         additional_dependencies: [pyyaml, pytest]
-        files: ^(primus_turbo/kernels/[^/]+\.py|tests/pytorch/core/test_kernel_cell\.py)$
+        files: ^(primus_turbo/(kernels|ops)/[^/]+\.py|tests/pytorch/core/test_kernel_cell\.py)$
         pass_filenames: false
       - id: check-env-docs
         name: Keep docs/env.md in sync with primus_turbo/common/envs.py

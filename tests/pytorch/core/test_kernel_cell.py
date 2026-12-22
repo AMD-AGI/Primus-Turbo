@@ -518,10 +518,109 @@ def test_component_metadata_and_dependencies(tmp_path):
 
 def test_recorded_results_are_json_lines(tmp_path):
     path = make_cell(tmp_path)
-    (path / "results.jsonl").write_text('{"kind": "bench", "median_ns": 1}\n')
-    assert kernels.check(tmp_path) == []
-    (path / "results.jsonl").write_text('{"kind": "bench"}\n3.5 ms\n')
+    record = {
+        "kind": "bench",
+        "time": "2026-12-22T00:00:00Z",
+        "kernel": "gemm/gfx950/exact_4096",
+        "source": "0" * 64,
+        "commit": "unknown",
+        "command": "bench.py --record",
+        "shape": {"m": 4096, "n": 4096, "k": 4096},
+        "environment": {"gpu": "a GPU", "arch": "gfx950"},
+        "result": {"cell": {"median_ns": 1}},
+        "protocol": "gemm-latency-v1",  # more keys are fine
+    }
+
+    def lines(*records):
+        (path / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+        return kernels.check(tmp_path)
+
+    assert lines(record, {**record, "kind": "validate"}) == []
+    (path / "results.jsonl").write_text(json.dumps(record) + "\n3.5 ms\n")
     assert kernels.check(tmp_path) == ["gemm/gfx950/exact_4096: results.jsonl line 2 is not a JSON object"]
+    incomplete = {k: v for k, v in record.items() if k not in ("source", "environment")}
+    assert lines(record, incomplete) == [
+        "gemm/gfx950/exact_4096: results.jsonl line 2 lacks source, environment"
+    ]
+    assert lines({**record, "kind": "guess"}) == [
+        "gemm/gfx950/exact_4096: results.jsonl line 1: kind must be one of ['validate', 'bench']"
+    ]
+    assert lines({**record, "kernel": "gemm/gfx950/another"}) == [
+        "gemm/gfx950/exact_4096: results.jsonl line 1 is a record of 'gemm/gfx950/another'"
+    ]
+
+
+HARNESS = '''
+"""A harness."""
+import math
+
+FIELDS = ("m", "n", "k")
+LAYOUTS = {"NT": {"a": ("m", "k"), "b": ("n", "k")}, "NN": {"a": ("m", "k"), "b": ("k", "n")}}
+PRECISIONS = ("bf16", "fp16")
+TOLERANCE = {"bf16": {"rtol": 1 / 128}}
+'''
+
+
+def test_cells_follow_the_harness_of_their_operator(tmp_path):
+    _write(tmp_path, "ops/gemm.py", HARNESS)
+    make_cell(tmp_path, "gemm/gfx950/a", precision=["bf16", "fp16"])
+    make_cell(tmp_path, "gemm/gfx950/b", layout="NN")
+    assert kernels.check(tmp_path) == []
+    assert _cell.harness_constants(tmp_path, "gemm") == (
+        {"FIELDS": ["m", "n", "k"], "LAYOUTS": ["NT", "NN"], "PRECISIONS": ["bf16", "fp16"]},
+        None,
+    )
+    make_cell(tmp_path, "gemm/gfx950/c", shapes=[{"rows": 1, "cols": 1, "inner": 1}])
+    make_cell(tmp_path, "gemm/gfx950/d", layout="TT")
+    make_cell(tmp_path, "gemm/gfx950/e", layout=None)
+    make_cell(tmp_path, "gemm/gfx950/f", precision=["bf16", "fp8"])
+    assert kernels.check(tmp_path) == [
+        "gemm/gfx950/c: shapes use the fields ['cols', 'inner', 'rows'], but ops/gemm.py defines ['k', 'm', 'n']",
+        "gemm/gfx950/d: layout must be one of ['NT', 'NN'] (ops/gemm.py), not 'TT'",
+        "gemm/gfx950/e: layout must be one of ['NT', 'NN'] (ops/gemm.py), not None",
+        "gemm/gfx950/f: precision fp8 is not one ops/gemm.py defines (['bf16', 'fp16']); extend the harness first",
+    ]
+
+
+def test_the_harness_replaces_the_majority_rule_and_only_for_its_operator(tmp_path):
+    _write(
+        tmp_path, "ops/gemm.py", 'FIELDS = ("m", "n", "k")\n'
+    )  # no LAYOUTS, no PRECISIONS: not held to any
+    make_cell(tmp_path, "gemm/gfx950/a", shapes=[{"rows": 1, "cols": 1}], layout=None, precision="fp8")
+    make_cell(tmp_path, "gemm/gfx950/b", shapes=[{"rows": 1, "cols": 1}], layout=None)
+    make_cell(tmp_path, "gemm/gfx950/c", layout="whatever")
+    make_cell(tmp_path, "moe/gfx950/x", shapes=[{"tokens": 1, "experts": 8}])
+    make_cell(tmp_path, "moe/gfx950/y", shapes=[{"tokens": 1, "groups": 8}])
+    assert kernels.check(tmp_path) == [
+        "gemm/gfx950/a: shapes use the fields ['cols', 'rows'], but ops/gemm.py defines ['k', 'm', 'n']",
+        "gemm/gfx950/b: shapes use the fields ['cols', 'rows'], but ops/gemm.py defines ['k', 'm', 'n']",
+        "moe/gfx950/y: shapes use the fields ['groups', 'tokens'], but the Cells of operator moe use "
+        "['experts', 'tokens'] (as moe/gfx950/x)",
+    ]
+
+
+@pytest.mark.parametrize(
+    "source, error",
+    [
+        ("def f(:\n", "ops/gemm.py: cannot be parsed (SyntaxError)"),
+        (
+            "LAYOUTS = {'NT': 1}\n",
+            "ops/gemm.py: a harness states the operator's shape fields as a literal FIELDS",
+        ),
+        ("FIELDS = tuple('mnk')\n", "ops/gemm.py: FIELDS must be a literal"),
+        ("FIELDS = ()\n", "ops/gemm.py: FIELDS must be a nonempty literal of names"),
+        ("FIELDS = ('m', 2)\n", "ops/gemm.py: FIELDS must be a nonempty literal of names"),
+        (
+            "FIELDS = ('m', 'n', 'k')\nPRECISIONS = 'bf16'\n",
+            "ops/gemm.py: PRECISIONS must be a nonempty literal",
+        ),
+    ],
+)
+def test_a_damaged_harness_is_an_error_not_an_exception(tmp_path, source, error):
+    _write(tmp_path, "ops/gemm.py", source)
+    make_cell(tmp_path)
+    errors = kernels.check(tmp_path)
+    assert len(errors) == 1 and errors[0].startswith(error)
 
 
 # ---- frameworks, entry ABI and Cells of several kernels ----
@@ -1065,3 +1164,51 @@ def test_importing_the_foundation_needs_no_yaml(tmp_path):
     )
     result = _run_child(body, blocked=(*_BLOCKED, "yaml"))
     assert result.returncode == 0 and result.stdout.endswith("ok\n"), result.stderr
+
+
+# ---- the operator harnesses and the records ----
+
+
+def test_importing_a_harness_needs_no_gpu_and_no_framework():
+    """The harness modules import, and the checker reads the real one, where torch cannot be imported."""
+    body = (
+        "from primus_turbo.ops import gemm, records\n"
+        "assert gemm.FIELDS == ('m', 'n', 'k') and gemm.flops({'m': 2, 'n': 3, 'k': 5}) == 60\n"
+        "from primus_turbo.kernels import _cell\n"
+        "constants, error = _cell.harness_constants(_cell.PACKAGE_ROOT, 'gemm')\n"
+        "assert error is None and constants == {'FIELDS': list(gemm.FIELDS), 'LAYOUTS': list(gemm.LAYOUTS),\n"
+        "                                       'PRECISIONS': list(gemm.PRECISIONS)}, (constants, error)\n"
+        "assert set(gemm.TOLERANCE) == set(gemm.PRECISIONS)\n"
+    )
+    result = _run_child(body)
+    assert result.returncode == 0 and result.stdout.endswith("ok\n"), result.stderr
+
+
+def test_records_are_appended_with_the_hash_of_the_source_they_measured(tmp_path):
+    from primus_turbo.ops import records
+
+    path = make_cell(tmp_path)
+    before = records.source_hash(path)
+    assert before == records.source_hash(path) and len(before) == 64
+    environment = {"gpu": "a GPU", "arch": "gfx950"}
+    shape = {"m": 4096, "n": 4096, "k": 4096}
+    first = records.append(path, "validate", "gemm/gfx950/exact_4096", shape, {"status": "pass"}, environment)
+    assert set(records.REQUIRED) <= set(first) and first["source"] == before
+    (path / "tests/test_correctness.py").write_text("# tests are not the implementation\n")
+    (path / "results.jsonl").touch()
+    assert records.source_hash(path) == before
+    (path / "src/entry.py").write_text("def gemm_nt(a, b, out):\n    pass\n")
+    second = records.append(
+        path, "bench", "gemm/gfx950/exact_4096", shape, {"cell": {"median_ns": 5}}, environment, protocol="p"
+    )
+    assert second["source"] != before and second["protocol"] == "p"
+    written = [json.loads(line) for line in (path / "results.jsonl").read_text().splitlines()]
+    assert written == [first, second]  # appended, the earlier record untouched
+    assert kernels.check(tmp_path) == []
+    with pytest.raises(ValueError, match="kind must be one of"):
+        records.append(path, "guess", "gemm/gfx950/exact_4096", shape, {}, environment)
+
+
+def test_the_cells_of_the_repository_are_valid():
+    """Whatever Cells the repository holds pass the check; this is what the pre-commit hook runs."""
+    assert kernels.check() == []

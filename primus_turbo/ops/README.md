@@ -1,0 +1,60 @@
+# Operator harnesses
+
+A harness is what all [Kernel Cells](../kernels/README.md) of one operator have in common. It lives
+in one module, `primus_turbo/ops/<operator>.py`, and defines:
+
+| | In the module | Used for |
+|---|---|---|
+| Shape fields | `FIELDS` | the keys of `shapes` in every manifest of the operator |
+| Operand layouts | `LAYOUTS` | the values `layout` may take, and the operand shapes of each |
+| Precisions | `PRECISIONS`, `TOLERANCE` | the values `precision` may take, and the bounds of each |
+| Kernel signature | the module docstring | what `entry` is called with |
+| Reference | `reference(...)` | the result every kernel is compared with; shares no code with any kernel |
+| Correctness | `check(fn, shape, ...)` | one verdict, the same for every Cell |
+| Timing | `PROTOCOL`, `bench(fns, shape, ...)` | times in one interleaved run, which is what makes them comparable |
+
+A Cell's tests call `check` on the shapes it claims, and its benchmark calls `check` and then
+`bench` with the Cell and its baselines. A Cell therefore no longer decides by itself what correct
+means or how time is measured. It still owns everything specific to it: which shapes it tests, the
+conditions of its contract the harness does not cover (operands that are views, what it refuses),
+and which baselines it is compared with.
+
+`python -m primus_turbo.kernels check` reads `FIELDS`, `LAYOUTS` and `PRECISIONS` from the source of
+the harness, without importing it, and reports a Cell of that operator whose manifest uses other
+shape fields, another layout or a precision the harness does not define. The constants are
+therefore literals. An operator without a harness is only held to what its Cells agree on (the
+same shape fields).
+
+[`records.py`](records.py) writes the lines of a Cell's `results.jsonl`: `append(...)` adds one
+record with the kernel ID, a hash of the Cell's `manifest.yaml` and `src/`, the commit, the
+command, the shape, the environment and what the harness returned. `check` requires those keys on
+every line.
+
+## Rules
+
+- **One harness per operator, for all teams.** It is named after the operation, as the operator
+  directory under `kernels/` is.
+- **Importing a harness is free.** No framework import, no GPU, no compilation at import; the
+  functions import what they need when called.
+- **A harness is a contract, so it changes rarely and never silently.** Adding a layout or a
+  precision is an addition. Changing a tolerance, the inputs or the timing protocol changes what
+  every existing record of the operator means: it is a PR of its own, the protocol gets a new name
+  (`gemm-latency-v2`), and records of different protocol names are not compared.
+- **A harness does not select, build or load kernels**, and it knows no Cell. It is given
+  callables.
+- **Thresholds have a stated reason and a tested margin.** The harness's own tests show that a
+  correct kernel passes with room to spare and that each kind of wrong kernel fails
+  (`tests/pytorch/core/test_kernel_harness.py`).
+
+## What exists
+
+| Operator | Module | Frameworks | Layouts | Precisions |
+|---|---|---|---|---|
+| `gemm` | [`gemm.py`](gemm.py) | PyTorch (`fn(a, b, out)` on torch tensors) | NT, NN, TN | bf16, fp16 |
+
+Not covered yet: JAX and framework-independent entries (a harness per ABI of the same operator
+contract), fp8 and the MX formats (their operands carry scales, which is a different signature),
+accumulation into `out`, and operators other than GEMM. Shared build, load and selection tooling
+is a later phase of #879; a Cell's own tests and benchmark are what call the harness.
+
+`primus_turbo.ops` is unrelated to `primus_turbo.pytorch.ops`, the public PyTorch operators.

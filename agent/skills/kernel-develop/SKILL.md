@@ -68,8 +68,12 @@ Decide and record:
   source per architecture is one Cell per architecture;
 - `precision` (a list when one implementation handles several formats, each of them tested), and
   `layout` if the operation has several;
+- the operator's harness, if it has one (`primus_turbo/ops/<operator>.py`,
+  [README](../../../primus_turbo/ops/README.md)): it fixes the shape fields, the layouts, the
+  precisions and the kernel signature, and your tests and benchmark will call it. If you need a
+  layout or precision it does not define, extending the harness is a separate PR that comes first;
 - `shapes`: an exact shape, a few shapes, a range, or a general fallback. Use the shape fields
-  the operator's existing Cells use (`python -m primus_turbo.kernels list --operator <op>`); the
+  the operator's harness defines, or without one those the operator's existing Cells use (`python -m primus_turbo.kernels list --operator <op>`); the
   first Cell of an operator chooses them (`m, n, k`; `ranks, tokens, hidden, experts`). `shapes`
   is a prefilter for candidates; the conditions it cannot express go in `contract`;
 - `frameworks` and `abi`:
@@ -235,8 +239,13 @@ pytest --import-mode=importlib primus_turbo/kernels/<op>/<arch>/<cell> -v       
 
 - **An independent reference is mandatory**: a plain fp32 or fp64 computation that shares no code
   with any kernel. Comparing with another Cell or the production operator is welcome in addition,
-  never instead. Tolerances and SNR thresholds per precision:
-  [verify-accuracy](../primus-turbo-develop/verify-accuracy/SKILL.md).
+  never instead. Where the operator has a harness, call its `check` (it holds the reference, the
+  tolerances, the unwritten-output and out-of-bounds detection); do not define tolerances of your
+  own, and do not loosen the harness to pass. Without a harness, tolerances and SNR thresholds per
+  precision: [verify-accuracy](../primus-turbo-develop/verify-accuracy/SKILL.md). The harness
+  covers the common contract only: test what is specific to your Cell (operands that are views,
+  every refusal the contract promises) yourself. `kernels/gemm/gfx950/triton_persistent/` is a
+  worked example.
 - Cover every exact shape claimed; for a range, both boundaries of each field, a shape that is not
   a tile multiple, and the shapes of the motivating workload. A finite sample does not prove a
   range: say which shapes were run.
@@ -298,7 +307,9 @@ For each result you will cite, keep what lets someone else reproduce it:
   backend library versions, and whether the GPUs were otherwise idle;
 - per shape: correctness result, median and spread, and each baseline's number from the same run.
 
-Have the benchmark append one JSON object per result to the Cell's `results.jsonl` (see the
+Where the operator has a harness, time with its `bench`: the Cell and all baselines in one call,
+after `check` passed for each of them. Have the benchmark append the results to the Cell's
+`results.jsonl` with `primus_turbo.ops.records.append` (see the
 [contract](../../../primus_turbo/kernels/README.md#tests-benchmarks-and-evidence)), commit it, and
 quote the command and its output in the PR. Never write or edit these lines by hand, and never
 delete earlier ones: a wrong record is superseded by a new run. Evidence is per framework and per

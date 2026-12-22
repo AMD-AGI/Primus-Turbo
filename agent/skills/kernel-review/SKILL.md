@@ -114,7 +114,11 @@ Each item lists what to verify and the usual severity of a violation.
 4. **Numerical correctness.** Tests keep an independent reference that shares no code with any
    kernel, at the tolerance or SNR appropriate to the precision
    ([verify-accuracy](../primus-turbo-develop/verify-accuracy/SKILL.md)); comparisons with other
-   Cells or the production path are additional, never the only check. Every claimed exact shape
+   Cells or the production path are additional, never the only check. Where the operator has a
+   harness (`primus_turbo/ops/<operator>.py`), the tests use its `check` unchanged, the benchmark
+   its `bench`, and the PR does not edit the harness: a change to a tolerance, the inputs or the
+   timing protocol is a PR of its own, because it changes what every record of the operator
+   means. The latest records in `results.jsonl` carry the hash of the current source. Every claimed exact shape
    and the sampled range are covered, in every claimed framework; multi-GPU Cells check every rank
    and skewed, empty and minimal distributions; unwritten output is detected; criteria were not
    loosened to pass. Results on the target hardware are present. *Blocking* for a failure, a
