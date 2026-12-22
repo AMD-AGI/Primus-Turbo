@@ -149,7 +149,7 @@ to the order of work and the judgment calls; the rules themselves are in
 | DeepEP / ZeroEP / MegaMoE: a runtime plus the kernels that use it | one Cell with named entries and an explicit runtime context |
 | `primus_turbo/pytorch/ops`, `primus_turbo/jax`, autograd, `csrc/pytorch`, `csrc/jax` (XLA FFI) | unchanged, outside Cells: the frontends call Cells |
 | `benchmark/ops/training/bench_<op>_turbo.py` | the Cell's `benchmark/` (operator-level benchmarks stay) |
-| Primitives in `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` (instruction wrappers, buffer and LDS access, barriers) | components under `primus_turbo/common/<technology>/` once moved (`flydsl/buffer_ops` and `flydsl/prims` are; the old module names are aliases of them); until then, listed in the Cell's `legacy_deps` |
+| Primitives in `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` (instruction wrappers, buffer and LDS access, barriers) | components under `primus_turbo/common/<technology>/` (`flydsl/buffer_ops` and `flydsl/prims` exist, as copies; the originals stay in place for the existing kernels); a primitive that is not a component yet is listed in the Cell's `legacy_deps` |
 | Algorithm in those trees: tiles, main loops, pipelines, tile selection and tuning heuristics | copied into each Cell that uses it, with `provenance`; never a component |
 | `primus_turbo/pytorch/kernels/**/_impl.py` dispatch | unchanged; opt-in Cell selection is phase 4 |
 

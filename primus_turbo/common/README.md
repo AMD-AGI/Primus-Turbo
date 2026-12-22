@@ -8,10 +8,10 @@ Code shared across Primus-Turbo. Two kinds of things live here:
   a directory of its own with a `component.yaml`. Directories are created by the first component
   that needs them, not ahead of time.
 
-| Component | Provides | Legacy name that still resolves to it |
+| Component | Provides | Copied from (unchanged, still used by the existing kernels) |
 |---|---|---|
-| `flydsl/buffer_ops` | buffer resources, raw buffer load and store, pointer helpers | `primus_turbo.flydsl.utils.buffer_ops` |
-| `flydsl/prims` | clock, casts, fences, atomics, element-pointer load and store, integer helpers, wave-level DPP reductions, wait counters, LDS barrier | `primus_turbo.flydsl.utils.prims` |
+| `flydsl/buffer_ops` | buffer resources, raw buffer load and store, pointer helpers | `primus_turbo/flydsl/utils/buffer_ops.py` |
+| `flydsl/prims` | clock, casts, fences, atomics, element-pointer load and store, integer helpers, wave-level DPP reductions, wait counters, LDS barrier | `primus_turbo/flydsl/utils/prims.py` |
 
 ```text
 primus_turbo/common/
@@ -114,17 +114,20 @@ incompatible change is better made as a new component, leaving the Cells on the 
 A record's source hash covers the components a Cell uses, directly or through another component,
 so a component change makes the earlier records of those Cells visibly stale.
 
-## Moving an existing helper here
+## Bringing an existing helper here
 
 The shared helpers under `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` and `csrc/`
-move here one at a time, only the primitives among them, each move coordinated with their
-maintainers (tracking issue #879):
+are used by the existing kernels and stay where they are, unchanged. Only the primitives among
+them become components, one at a time (tracking issue #879), and without touching the existing
+tree:
 
-- the file moves unchanged, apart from its own imports of other moved helpers, so the move is
-  reviewable as a rename;
-- the old module becomes a compatibility alias of the component module, the same module object, so
-  every existing import keeps working, private names included, and no kernel file is edited;
-- Cells import the component path and list it in `common_deps`; existing kernels switch to the
-  component path when they migrate, and the alias is deleted with the last of them;
-- a helper that an open PR is changing is moved with that PR's author's agreement: the PR then
-  applies its change to the component file instead.
+- the component is a **copy** of the helper at a stated revision (`provenance` in its
+  `component.yaml`), changed only in its own imports of other components. The original file, and
+  every existing kernel that imports it, is not edited: adding a component cannot change the
+  build or the behavior of anything that exists;
+- Cells import the component and list it in `common_deps`. Existing kernels keep importing the
+  original;
+- for a while a primitive therefore exists twice. A change to the original does not reach the
+  component, and the reverse: a component is updated in a PR of its own, as described above;
+- when the kernels that use the original have migrated to Cells, the original is removed in the
+  planned migration PR that moves the last of them.
