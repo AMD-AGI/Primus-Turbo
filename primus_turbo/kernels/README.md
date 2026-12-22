@@ -32,6 +32,30 @@ nothing here builds or loads one, and the existing trees (`primus_turbo/flydsl/`
 `pytorch/kernels/`, `jax/`, `csrc/`) are unchanged and remain where existing kernels live. See the
 [migration guide](../../docs/design/kernel_cells.md).
 
+## Principles
+
+**Share primitives and knowledge, not kernel implementations.** A kernel library used to be
+organized to reduce duplicated code, because writing and maintaining code was the expensive part.
+With coding agents that cost is small. What is expensive is a change whose effect cannot be
+predicted, work that cannot proceed in parallel, and a measurement that no longer describes the
+code. So where they conflict, **kernel independence takes precedence over code reuse**:
+
+1. **Cell independence first.** A Cell holds its complete algorithm: its tile loops, main loop,
+   software pipeline, epilogue, scheduling and shape strategy are files of the Cell. It can be
+   developed, optimized, validated and replaced without reading or touching another kernel.
+2. **Duplication is acceptable.** A Cell may start as a copy of another Cell's or an existing
+   kernel's algorithm (with its origin, copyright and license kept, see `provenance`) and then
+   change it freely. Similar implementations in different Cells are not kept in sync, and nothing
+   is extracted into a shared component only to remove duplication.
+3. **Explicit change propagation.** A change to one Cell never changes the behavior of another. A
+   bug fix or an optimization reaches other Cells by someone deciding, per Cell, that it applies.
+4. **Independent validation.** Every Cell has its own correctness and performance evidence, for
+   its current source. Evidence is never borrowed from a similar Cell.
+5. **Knowledge sharing over implementation sharing.** What is reused across Cells is what was
+   learned: why a technique works, when it applies, what was measured, what failed.
+
+Only stable low-level primitives are shared as code ([`common/`](../common/README.md)).
+
 ## manifest.yaml
 
 ```yaml
@@ -199,17 +223,23 @@ Native code follows the same rule: a Cell's implementation sources include their
 headers of declared components and external headers reached through an include path, and never a
 header of another Cell. `check` reads `#include` lines and the `$COMMON/...` references of `build`
 to catch the obvious violations; it does not resolve include paths, macros or link lines, so
-reviewers still read the build. A helper two Cells need is copied until it has proved stable, then
-proposed as a common component in a PR of its own. Every file of a Cell is a real file: no
-symlinks.
+reviewers still read the build. Every file of a Cell is a real file: no symlinks.
+
+What two Cells both need is copied, and stays copied if it is algorithm: a tile implementation, a
+main loop, a pipeline, an epilogue, a scheduling or selection strategy belongs to each Cell
+however many Cells have one like it. Only a stable low-level primitive is a candidate for a
+[common component](../common/README.md), in a PR of its own. The test is not how many kernels use
+a piece of code but what it is: if a Cell that wanted a different performance strategy would have
+to change it, it is not a primitive.
 
 `legacy_deps` makes the remaining coupling to the existing trees visible instead of implicit: an
 implementation file that imports `primus_turbo.<anything>` outside its Cell and the components
 fails `check` unless the module is listed. The list is what the Cell still shares with code that
-has no owner contract, and across Cells it is the list of candidates for common components. It
-permits shared helpers only: a legacy kernel module is not imported in order to reuse its main
-loop, and reviewers treat a dependency on legacy internals as a finding to justify. Tests and
-benchmarks may import the production operator to compare with and need not list it.
+has no owner contract. It is for the transition and for primitives only: code that would qualify
+as a common component but has not been moved yet (instruction wrappers, buffer and LDS access,
+barriers, address computation). Algorithm that lives in the existing trees (a kernel module, a
+tile, a pipeline, a tile-selection or tuning heuristic) is copied into the Cell, not listed here.
+Tests and benchmarks may import the production operator to compare with and need not list it.
 
 **No implicit work or state.** Importing `primus_turbo`, `primus_turbo.kernels` or a Cell's modules
 must not initialize a GPU, compile, build, autotune, allocate device or communication resources,
@@ -226,6 +256,57 @@ what it claims, regressions reported against it, review of changes to it, its ar
 hand-over. Another team that wants a different approach adds its own Cell next to it rather than
 editing this one. An owner change is an explicit hand-over stated in the PR that makes it.
 Ownership never affects which kernel is considered faster.
+
+## Changes that concern several Cells
+
+Cells that started from the same code, or implement the same technique, do not change together.
+When a bug or an optimization is found in one of them:
+
+```text
+discover a bug or an optimization
+  -> identify the Cells it may concern        (parent, provenance, the same technique)
+  -> decide for each Cell whether it applies  (the code may have diverged; the bug may not exist there)
+  -> change the Cells where it does, each on its own
+  -> validate each changed Cell               (its own tests)
+  -> benchmark each changed Cell              (its own run, new records)
+  -> focused PRs
+```
+
+- Nothing synchronizes similar code automatically, and a fix is never assumed to apply to every
+  related Cell. There is no propagation tool or service, and none is planned.
+- `parent` and `provenance` are how related Cells are found, so code that was copied always says
+  where it came from: the kernel ID or the upstream paths and revision.
+- **Propagate the test rather than the code.** When a bug is found, add the case that exposes it
+  to the operator's shared tests or harness where there is one. Every Cell of the operator then
+  meets that case in its next validation, whether or not anyone thought of it as related.
+- Correctness and performance results of one Cell are never evidence for another, and results of a
+  Cell before a change are not evidence for it after the change.
+- A Cell with a confirmed correctness problem is not a valid candidate for automatic selection
+  until it is fixed and validated again. Nothing selects Cells automatically yet; until selection
+  exists and defines how it excludes a Cell, such a Cell is set to `status: archived` in the PR
+  that reports the problem and back to `active` in the PR that fixes it.
+
+A change to a common component is the one case where several Cells change at once, so it is
+handled as such: the PR names every Cell that lists the component in `common_deps`, their earlier
+performance records are not evidence for the new version, the affected Cells are validated and
+measured again, and a component update that has not been validated in this way does not reach a
+production path.
+
+## Knowledge
+
+Record what is reusable as knowledge, where the next agent will look:
+
+- in the Cell: the manifest's `description` (approach, required libraries, known limits) and
+  comments at the code they explain;
+- across Cells: the existing kernel optimization knowledge base and skills
+  ([`agent/skills/kernel-optimize`](../../agent/skills/kernel-optimize/SKILL.md)): architecture
+  characteristics, tile design and selection, MMA scheduling, memory access patterns, LDS layout
+  and swizzling, pipeline and synchronization strategies, bottlenecks, attempts that failed,
+  known bugs and their fixes.
+
+A finding worth reusing states the principle, the conditions under which it applies, what was
+measured, and where an implementation can be read. Another agent then applies it to its own Cell
+and measures it there. No separate knowledge system is added for this.
 
 ## Discovery and checking
 

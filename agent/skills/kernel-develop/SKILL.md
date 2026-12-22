@@ -21,6 +21,19 @@ Cells are not dispatched by the public operators yet: a kernel that must serve
 `primus_turbo.pytorch.ops` or `primus_turbo.jax` today follows
 [develop-feature](../primus-turbo-develop/develop-feature/SKILL.md) instead.
 
+**Independence before reuse.** Share primitives and knowledge, not kernel implementations
+([principles](../../../primus_turbo/kernels/README.md#principles)):
+
+- Independence is more important than code deduplication. Creating a new local implementation is
+  acceptable, and so is copying an existing algorithm into your Cell, with its origin, copyright
+  and license kept.
+- Keep tile loops, main loops, pipelines and optimization strategies local to the Cell.
+- Do not modify a shared component merely to reduce duplication, and do not introduce a generic
+  abstraction for reuse that might come later.
+- Finding similar code in two Cells is not a reason to refactor them or to extract a component.
+  Leave it.
+- Optimize and validate each Cell independently, and record what you learned for other agents.
+
 **Honesty.** Never report a test or benchmark you did not run, and never present a CPU check as GPU
 evidence, a single-GPU run as multi-GPU evidence, or a PyTorch run as JAX evidence. If the hardware
 or framework is not available, say so and leave the evidence missing.
@@ -105,7 +118,14 @@ python -m primus_turbo.kernels list --operator <op> [--arch <arch>]     # existi
 Also look at the legacy trees (`primus_turbo/flydsl/<op>/`, `primus_turbo/triton/<op>/`,
 `primus_turbo/jax/`, `csrc/kernels/<op>/`, the code map in
 [primus-turbo-develop](../primus-turbo-develop/SKILL.md)) and at open PRs for the same operation.
-These are your baselines, and possibly your starting point.
+These are your baselines, and possibly your starting point: you may copy an algorithm from a
+Cell or from the existing trees into your Cell and change it from there. Record where it came
+from in `provenance` (the kernel ID in `parent`, or the upstream paths and revision), keep the
+file headers, and add the `LICENSE` when the copied code is under another license than the
+repository's. You never depend on the original afterwards, and you are not asked to keep your copy
+in step with it. Read the knowledge base for the operation and the architecture
+([kernel-optimize](../kernel-optimize/SKILL.md)) before designing: it holds what other agents
+already measured.
 
 ## 4. Decide: a new Cell?
 
@@ -188,11 +208,13 @@ Rules while writing the code:
 
 - **Implementation code is isolated.** `src/` (and any file that is not a test or a benchmark)
   imports and includes only the Cell's own files, components listed in `common_deps`, and external
-  libraries. A shared helper of the existing trees (`primus_turbo.flydsl.utils...`) may be used
-  during the transition, and each such module must be listed in `legacy_deps`, or `check` fails;
-  never import a legacy kernel module to reuse its main loop. **Never another Cell**, and do not
-  edit one. If you need a helper another Cell has,
-  copy it; propose a common component later, in its own PR, once it is stable and really shared
+  libraries. **Never another Cell**, and do not edit one. A low-level primitive of the existing
+  trees (an instruction wrapper, buffer or LDS access, a barrier, address computation) may be
+  used during the transition, and each such module must be listed in `legacy_deps`, or `check`
+  fails. Everything that is algorithm is yours: a tile, a main loop, a pipeline, an epilogue, a
+  tile-selection or tuning heuristic is copied into the Cell, whether it comes from another Cell
+  or from a legacy kernel module, and is never imported from there. Do not propose a common
+  component because two Cells have the same code; only a stable primitive qualifies
   ([`common/README.md`](../../../primus_turbo/common/README.md)). Tests may import other
   implementations to compare with, and benchmarks other Cells as baselines.
 - **No implicit work or state.** Nothing at import: no GPU initialization, compilation,
@@ -302,8 +324,21 @@ Have the benchmark append one JSON object per result to the Cell's `results.json
 [contract](../../../primus_turbo/kernels/README.md#tests-benchmarks-and-evidence)), commit it, and
 quote the command and its output in the PR. Never write or edit these lines by hand, and never
 delete earlier ones: a wrong record is superseded by a new run. Evidence is per framework and per
-device configuration: label each record, and do not let one stand for another. Put failed attempts
-and known limits in the manifest's `description` or the PR; they are evidence too.
+device configuration: label each record, and do not let one stand for another. Evidence is also
+per Cell and per source: results of a similar Cell, or of this Cell before your change, are not
+evidence for it now.
+
+**Record reusable findings.** What another agent could apply to its own Cell goes into the
+knowledge base of [kernel-optimize](../kernel-optimize/SKILL.md) (or the Cell's `description` and
+code comments when it only concerns this Cell): the principle, the conditions under which it
+applies, what you measured, where the implementation can be read, and also what you tried that
+did not work. Do not apply your finding to other Cells yourself as part of this PR.
+
+**A bug that may exist elsewhere.** If you fix a bug in code that other Cells copied or that you
+copied from somewhere, say so in the PR and name the Cells that may be concerned (`parent`,
+`provenance`). Add the case that exposes it to the operator's shared tests or harness when there
+is one, so that every Cell meets it. Fixing the other Cells is separate work: each one is
+analyzed, changed, validated and benchmarked on its own, in its own PR.
 
 ## 9. Submit a focused PR
 
