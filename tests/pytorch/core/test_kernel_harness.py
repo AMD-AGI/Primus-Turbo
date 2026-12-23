@@ -14,6 +14,8 @@ import torch
 from primus_turbo.kernels import _records as records
 from primus_turbo.kernels.gemm._harness import gemm as harness
 from primus_turbo.kernels.gemm._harness import gemm_fp8_tensorwise as fp8
+from primus_turbo.kernels.gemm._harness import gemm_mxfp8 as mx
+from primus_turbo.kernels.gemm._harness import gemm_mxfp8_blocked as blocked
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -242,3 +244,78 @@ def test_fp8_bench_times_every_kernel():
     assert sorted(stats) == ["one", "two"]
     for s in stats.values():
         assert len(s["samples_ns"]) == fp8.PROTOCOL["rounds"] and s["p25_ns"] <= s["median_ns"] <= s["p75_ns"]
+
+
+def _unblocked(x, scale):
+    """The fp64 values of a blocked operand and its packed scales, element by element as the contract
+    indexes them."""
+    rows, k = x.shape
+    r, c = torch.meshgrid(
+        torch.arange(rows, device=x.device), torch.arange(k, device=x.device), indexing="ij"
+    )
+    storage = torch.empty(0, dtype=torch.uint8, device=x.device).set_(x.untyped_storage())
+    codes = storage[(r // 16 * (k // 16) + c // 16) * 256 + r % 16 * 16 + c % 16].view(torch.float8_e4m3fn)
+    bits = scale.view(torch.uint8)[r // 32, c // 128, r % 32, c % 128 // 32]
+    return codes.double() * torch.exp2(bits.double() - 127)
+
+
+def _blocked_kernel(change):
+    def kernel(a, a_scale, b, b_scale, out):
+        x, y = _unblocked(a, a_scale), _unblocked(b, b_scale)
+        change(x, y, out, (x @ y.T).to(out.dtype))
+
+    return kernel
+
+
+def _past_the_end(x, y, out, res):
+    out.copy_(res)
+    out.as_strided((1,), (1,), out.storage_offset() + out.numel()).fill_(0.0)
+
+
+BLOCKED_SHAPE = {"m": 40, "n": 48, "k": 256}
+
+
+@pytest.mark.gfx1250
+@pytest.mark.parametrize("slack", [blocked.SLACK, 0])
+def test_blocked_a_correct_kernel_passes(slack):
+    kernel = _blocked_kernel(lambda x, y, out, res: out.copy_(res))
+    result = blocked.check(kernel, BLOCKED_SHAPE, slack=slack)
+    assert result["status"] == "pass", result
+
+
+@pytest.mark.gfx1250
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        lambda x, y, out, res: out.copy_(res * 1.02),
+        lambda x, y, out, res: out[:-1].copy_(res[:-1]),  # a row not written
+        lambda x, y, out, res: out.copy_((x[:, :-32] @ y[:, :-32].T).to(out.dtype)),  # a block of k left out
+        _past_the_end,
+    ],
+    ids=["scaled", "unwritten", "short_k", "past_the_end"],
+)
+def test_blocked_a_wrong_kernel_fails(wrong):
+    assert blocked.check(_blocked_kernel(wrong), BLOCKED_SHAPE)["status"] == "fail"
+
+
+@pytest.mark.gfx1250
+def test_blocked_operands_are_what_the_quantizers_write():
+    """The layout against the recipe reference of the gfx1250 MX quantizers, and NaN in the rows of a's last block
+    past m."""
+    from tests.pytorch.ref.mxfp8_ref import pack_scales, preshuffle_b16
+
+    a, a_scale, b, b_scale = mx.inputs(BLOCKED_SHAPE)
+    x, x_scale, y, y_scale = blocked.arrange(a, a_scale, b, b_scale)
+    assert torch.equal(y.view(torch.uint8), preshuffle_b16(b).view(torch.uint8))
+    for got, plain in ((x_scale, a_scale), (y_scale, b_scale)):
+        assert torch.equal(got.view(torch.uint8), pack_scales(plain.view(torch.uint8)).view(torch.uint8))
+    whole = torch.empty(0, dtype=torch.uint8, device=x.device).set_(x.untyped_storage())[: 48 * 256]
+    rows = whole.view(3, 16, 16, 16).transpose(1, 2).reshape(48, 256)
+    assert torch.equal(rows[:40], a.view(torch.uint8)) and (rows[40:] == 0x7F).all()
+
+
+@pytest.mark.gfx1250
+def test_blocked_bench_times_every_kernel():
+    kernel = _blocked_kernel(lambda x, y, out, res: out.copy_(res))
+    timed = blocked.bench({"one": kernel, "two": kernel}, BLOCKED_SHAPE)
+    assert set(timed) == {"one", "two"} and all(t["median_ns"] > 0 for t in timed.values())
