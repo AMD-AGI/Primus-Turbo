@@ -69,7 +69,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import ArithValue
 
-from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import (
+from primus_turbo.flydsl.quantization.mxfp4_h16_quant_kernel import (
     _SR_COL_SALT,
     MB,
     _compute_scale_native,

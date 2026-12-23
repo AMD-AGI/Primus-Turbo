@@ -30,7 +30,7 @@ def main():
         ("flydsl/gemm/gemm_mxfp4_kernel_p3.py", "gemm_mxfp4_flydsl_kernel"),
         ("pytorch/kernels/gemm/gemm_fp4_impl_stock.py", "gemm_fp4_impl"),
         ("pytorch/kernels/gemm/gemm_fp4_impl_p3.py", "gemm_fp4_impl"),
-        ("flydsl/quantization/mxfp4_quant_kernel_flux.py", "flydsl_quant_mxfp4_h16_dual"),
+        ("flydsl/quantization/mxfp4_h16_quant_kernel.py", "flydsl_quant_mxfp4_h16_dual"),
         ("flydsl/quantization/mxfp4_quant_kernel_pre_dual.py", "flydsl_quant_mxfp4_h16"),
         ("flydsl/gemm/gemm_a6w4_kernel_tuned.py", "gemm_a6w4"),
         ("flydsl/gemm/gemm_a6w4_kernel_v0.py", "gemm_a6w4"),

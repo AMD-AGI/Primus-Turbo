@@ -18,7 +18,8 @@ from primus_turbo.common.flux import enabled, mxfp4_enabled
 if mxfp4_enabled() and enabled("FLUX_FP4_H16_STOCK"):
     from . import mxfp4_quant_kernel_pre_dual as _implementation
 elif mxfp4_enabled():
-    from . import mxfp4_quant_kernel_flux as _implementation
+    # The H16 packers with their five switches taken from the legacy environment variables (mxfp4_h16_legacy_env).
+    from .mxfp4_h16_legacy_env import view as _implementation
 else:
     from . import mxfp4_quant_kernel_stock as _implementation
 
