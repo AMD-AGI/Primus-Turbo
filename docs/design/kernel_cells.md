@@ -2,8 +2,8 @@
 
 Primus-Turbo is moving, incrementally, from kernels grouped by backend (`flydsl/`, `triton/`,
 `csrc/kernels/`) to independent **Kernel Cells** grouped by operation and architecture. The plan
-and its phases are in tracking issue #879. This page says what exists after the first step, what a
-contributor does differently, and what has deliberately not changed.
+and its phases are in tracking issue #879. This page says what exists, where a change goes, how a
+kernel in production moves to a Cell, and what has deliberately not changed.
 
 - Contract: [`primus_turbo/kernels/README.md`](../../primus_turbo/kernels/README.md)
 - Shared components: [`primus_turbo/common/README.md`](../../primus_turbo/common/README.md)
@@ -58,55 +58,67 @@ day they are written.
 | Framework compatibility and entry ABI (`frameworks`, `abi`) | manifest | defined and validated |
 | Architecture-independent Cells (`generic` with `archs`), several precisions, per-entry ABI | manifest | defined and validated |
 | Declared coupling to the existing trees (`legacy_deps`) | manifest; enforced on `src/` imports | defined and checked |
-| Request check `supports(request)` | design note in the Cell README | documented only; not a manifest key yet |
-| Component boundary and convention | `primus_turbo/common/README.md` | defined; components `flydsl/buffer_ops`, `flydsl/prims` |
+| Request check `supports(request)` | manifest key | implemented; asked by the dispatcher before a Cell is a candidate |
+| Component boundary and convention | `primus_turbo/common/README.md` | defined; components `flydsl/buffer_ops`, `flydsl/prims`, `hip/base`, `hip/dtype`, `hip/device` |
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
-| Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/gemm.py` (GEMM, PyTorch, bf16 and fp16) | implemented; called by a Cell's tests and benchmark |
-| Records (`results.jsonl`) | `primus_turbo/ops/records.py`; required keys checked | implemented |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to by default: `gemm/gfx950/bf16_nt_persistent_triton` (a copy of the production Triton GEMM), `gemm/gfx950/bf16_nt_one_group_flydsl` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/general_hipblaslt` (native: hipBLASLt behind a library the Cell builds), `gemm/gfx950/bf16_nt_hipkittens` (native: a copy of the Zero* GEMM tile on HipKittens) and `gemm/gfx950/fp8_nt_tensorwise_persistent_triton` |
-| Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by source hash; an entry is returned as a callable |
-| Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM each Cell is a candidate of its own: pinned by kernel ID, timed by itself in auto-tune, or run by the backend of its technology before that backend's existing kernel. Off by default (`PRIMUS_TURBO_KERNEL_CELLS`), except a pinned kernel ID |
+| Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/` (four GEMM contracts, PyTorch) | implemented; called by a Cell's tests and benchmark |
+| Records (`results.jsonl`) and evidence | `primus_turbo/ops/records.py`, `python -m primus_turbo.kernels evidence` | implemented; a Cell without evidence for its current source is not an automatic candidate |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | ten GEMM Cells on gfx950 ([the list](../../primus_turbo/kernels/gemm/README.md#cells)). One is in production: `gemm/gfx950/bf16_nt_persistent_triton`. The others run only when asked for |
+| Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by everything it depends on; an entry is returned as a callable |
+| Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM: [three modes](../../primus_turbo/kernels/README.md#using-cells-from-a-public-operator), auto, backend pin and kernel pin. Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS`, except a pinned one and a migrated one |
 
-Not changed: every public API of PyTorch and JAX, the default execution path, the build
-(`setup.py`, `csrc/`), packaging, the CI workflows, the DeepEP, ZeroEP and JAX runtimes, and every
-existing kernel, test and benchmark file. Changed additively, off by default: the backends of the
-bf16 GEMM dispatcher are wrapped so that they can offer Cells (while Cells are off a wrapped
-backend is the class it wraps), `BackendType.HIPKITTENS` is registered there as a backend made of
-Cells, `primus_turbo/pytorch/core/backend.py` lets a backend choice name a kernel ID (a
-dispatcher without Cells refuses one) and lets the dumped dispatch report carry further sections,
-and `primus_turbo/common/envs.py` declares `PRIMUS_TURBO_KERNEL_CACHE` and
-`PRIMUS_TURBO_KERNEL_CELLS`.
+Not changed: every public API of PyTorch and JAX, which backend runs by default, the default build
+(`setup.py` compiles Cells only with `PRIMUS_TURBO_BUILD_KERNEL_CELLS=1`), the CI workflows, the
+DeepEP, ZeroEP and JAX runtimes, and every kernel that has not been migrated. Changed for everyone:
+
+- the `TRITON` backend of the bf16 / fp16 GEMM runs a Cell for NT products on gfx950
+  ([below](#the-first-production-migration));
+- `primus_turbo/pytorch/core/backend.py` resolves a call to one implementation before it runs it,
+  and the dispatch report carries a kernel ID next to the backend. A backend choice may name a
+  kernel ID; a dispatcher without Cells refuses one;
+- auto-tune requested for the GEMM alone no longer times an accumulating GEMM on the caller's `out`.
+
 `tools/check_arch_layout.py` skips `primus_turbo/kernels/`, because a Cell declares its
 architecture in its own manifest; it checks everything else exactly as before. Two pre-commit hooks
 are added (`check-kernel-cells`, `test-kernel-cells`); CI's lint job runs them with the others.
 
 ## Where does my change go?
 
-| You are | Do this |
-|---|---|
-| Fixing or tuning an existing kernel | Work in its current location, as before. Do not move it. |
-| Adding a kernel for a new shape, format or architecture | Prefer a new Cell over a new branch in an existing kernel, once the pilot (issue #879, phase 3) has landed. A Cell serves the public operator through the backend of its technology once `PRIMUS_TURBO_KERNEL_CELLS` is on, so far for the bf16 / fp16 / fp32 GEMM; for every other operator a kernel that must serve the public operators now still goes in the existing trees. |
-| Sharing a helper between kernels | Keep it in the Cell. Only a stable low-level primitive becomes a component, in a PR of its own; how many kernels use a piece of code does not decide it. |
-| Changing a public operator, a dispatcher or the build | Out of scope for Cells; the existing process applies. |
+Every kernel change is one of these kinds. Each has its own scope and its own acceptance; a PR is
+one kind. The two skills use the same names.
+
+| Kind | You are | May change | Must not change | Accepted when |
+|---|---|---|---|---|
+| **New Cell** | adding a kernel for a shape, format, architecture or technology | the new Cell's directory; its row in the family README | any other kernel, dispatcher, harness, component, the build | the harness passes on what it claims; it is timed against the family's baselines in one run; `evidence` passes |
+| **Existing Cell** | optimizing or fixing a Cell you own | that Cell's directory | its contract; any other Cell, even one with the same code | the same, recorded again on the final source, **and** timed against its own previous version in one run: every shape reported, no claimed shape lost. For a Cell in production, also the public operator's tests |
+| **Legacy migration** | moving a kernel that production runs into a Cell | that legacy file, the frontend lines that call it, the Cell, their tests | public API, autograd, default backend, runtimes; variants that are not moving | [the migration acceptance](#migrating-an-existing-kernel): same results and no slower than the code it replaces, which is then deleted |
+| **Common component** | changing `primus_turbo/common/` | the component | a Cell's algorithm; the kernels of the existing trees | every Cell that depends on it, directly or not, is validated and recorded again, one result per Cell |
+
+What fits none of them:
+
+- fixing or tuning a kernel that is not a Cell: work in its current location, as before, and do not
+  move it on the side;
+- a harness (`primus_turbo/ops/`), a dispatcher, the tools or the build: a PR of its own. A harness
+  edit makes the evidence of the Cells it judges stale, so that PR records them again;
+- a kernel that a public operator must run today, where the dispatcher does not take Cells yet
+  (everything but the bf16 / fp16 / fp32 GEMM): the existing trees.
 
 ## The pilot Cell
 
-`primus_turbo/kernels/gemm/gfx950/bf16_nt_persistent_triton/` is the first real Cell and the worked
-example: the persistent Triton GEMM that production uses for `BackendType.TRITON`, with its gfx950
-launch configuration, reduced to the NT layout, for bf16 and fp16. It is a complete copy: the
-device kernel (unchanged), the launch configuration, the origami tile selection and the compiler
-knob helper are all files of the Cell, and it imports nothing from the rest of `primus_turbo`. The
-production files are untouched and remain what `turbo.ops.gemm` runs.
+`primus_turbo/kernels/gemm/gfx950/bf16_nt_persistent_triton/` is the first real Cell, the worked
+example, and the first one in production: the persistent Triton GEMM of `BackendType.TRITON` with
+its gfx950 launch configuration, for the NT layout, bf16 and fp16. The device kernel, the launch
+configuration, the origami tile selection and the compiler knob helper are all files of the Cell,
+and it imports nothing from the rest of `primus_turbo`.
 
 ```bash
 pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/bf16_nt_persistent_triton       # one gfx950 GPU
 python -m primus_turbo.kernels.gemm.gfx950.bf16_nt_persistent_triton.benchmark.bench [--record]
 ```
 
-Its `results.jsonl` holds the recorded runs: the Cell matches the production Triton launcher it
-copies, and the production hipBLASLt backend is faster on every measured shape. The Cell is
-therefore not a candidate to replace the default path; it is here to exercise the contract, the
-harness and the records with real code.
+Its `results.jsonl` holds the recorded runs. hipBLASLt is faster on every recorded shape (the Cell
+takes 1.17x to 1.7x its time on the large ones), so the default backend stays `HIPBLASLT`: the
+migration replaced what `TRITON` runs, not what callers get by default.
 
 ### A second Cell of the same operator
 
@@ -165,25 +177,24 @@ to the order of work and the judgment calls; the rules themselves are in
 | `benchmark/ops/training/bench_<op>_turbo.py` | the Cell's `benchmark/` (operator-level benchmarks stay) |
 | Primitives in `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` (instruction wrappers, buffer and LDS access, barriers) | components under `primus_turbo/common/<technology>/` (`flydsl/buffer_ops` and `flydsl/prims` exist, as copies; the originals stay in place for the existing kernels); a primitive that is not a component yet is listed in the Cell's `legacy_deps` |
 | Algorithm in those trees: tiles, main loops, pipelines, tile selection and tuning heuristics | copied into each Cell that uses it, with `provenance`; never a component |
-| `primus_turbo/pytorch/kernels/**/_impl.py` dispatch | unchanged by default; the backends of the bf16 GEMM dispatcher offer their Cells when `PRIMUS_TURBO_KERNEL_CELLS` is on, the others not yet |
+| `primus_turbo/pytorch/kernels/**/_impl.py` dispatch | stays; the backends of the bf16 GEMM dispatcher offer their Cells when `PRIMUS_TURBO_KERNEL_CELLS` is on, the others not yet |
 
 `primus_turbo/kernels/` holds kernel implementations. It is unrelated to
 `primus_turbo/pytorch/kernels/`, the frontend's dispatch layer, which keeps its name and role.
 
-## Migrating an existing kernel (later phases)
+## Migrating an existing kernel
 
-Nothing is migrated yet, and no kernel should be moved outside a planned phase of issue #879. A
-**migration PR** is a different kind of PR from an ordinary kernel PR: an ordinary one adds a Cell
-and touches nothing else, while a planned migration necessarily edits or removes the legacy
-implementation and the frontend code that called it. It is allowed to, under these constraints:
+A kernel moves only as a planned phase of issue #879. A **migration PR** is a different kind of PR
+from an ordinary kernel PR: it edits or removes the legacy implementation and the frontend code that
+called it. It is allowed to, under these constraints:
 
 - check open PRs that touch it and agree the move with its maintainers first;
-- one kernel family per PR, with a single source of truth afterwards (a thin wrapper at the old
-  location if something still imports it);
+- one kernel family per PR, with a single source of truth afterwards for what moved (a thin wrapper
+  at the old location if something still imports it);
 - record where it came from in `provenance` (`kind: migrated`, the old paths and revision) and keep
   license headers;
 - establish numerical and performance parity with the original before optimizing, and optimize in
-  a separate Cell;
+  a separate PR;
 - the frontend, autograd and dispatch stay outside the Cell, for PyTorch and for JAX; a kernel
   both frameworks use is validated with both before the old path is removed;
 - a runtime (DeepEP, ZeroEP, a JAX runtime) is not restructured as a side effect of moving a
@@ -191,6 +202,49 @@ implementation and the frontend code that called it. It is allowed to, under the
 - kernels that share an algorithm today (several kernel families built on one tile) each take
   their own copy of it into their Cell. The shared file is not turned into a common component,
   and it is removed from the old tree only when its last user has migrated.
+
+In order:
+
+1. **Find every caller** of the legacy entry, not only the dispatcher: other kernels, tests,
+   benchmarks, JAX. Write down what they rely on that the harness contract does not say
+   (accumulation, a wider output dtype, views, how operands are classified). The pilot's legacy code
+   chose its configuration by strides, not by the transpose flags, so `gemm(x, w.T)` had to move
+   with the flagged NT calls.
+2. **Decide what moves**: whole variants, by a condition the wrapper can test before the call. What
+   production needs beyond the harness becomes a second named entry of the Cell, not a second copy.
+3. **Keep a copy of the old file outside the tree** for the comparison, switch the wrapper, delete
+   the branches nothing reaches any more.
+4. **Accept** on the architecture that moved, with Cells off, because that is what users run:
+   - results against the old code in one process: bit-identical where the device kernel is the same;
+   - time against the old code in one interleaved run: large shapes and a small one, where the cost
+     of the call shows. State the small-shape cost even when it is accepted;
+   - forward, backward, autograd, non-contiguous operands, accumulation, graph capture;
+   - backend pin, kernel pin, auto-tune, and the dispatcher's own time per call;
+   - the operator's whole test file with the backend pinned, against the same run on `main`: the
+     same tests fail, by name, or none;
+   - an installed wheel, outside the checkout.
+5. **Write down** what was deleted, what stays and why.
+
+### The first production migration
+
+`gemm/gfx950/bf16_nt_persistent_triton`, from `primus_turbo/triton/gemm/gemm_kernel.py`.
+
+| | |
+|---|---|
+| Moved | the NT product of `gemm_triton_kernel` on gfx950, bf16 and fp16, with accumulation into `out` and bf16 / fp16 / fp32 output (entry `nt_into`). NT is decided by the flags, or by the inner dimension being contiguous in both operands, as before |
+| Unchanged for callers | `turbo.ops.gemm`, `gemm_triton_kernel` and its signature, autograd, the default backend (`HIPBLASLT`) |
+| Deleted | the gfx950 NT launch configuration (`BLK_K=64`, two stages) and its occupancy branch in the legacy launcher |
+| Stays | the legacy device kernel and launcher, for NN, TN and TT on gfx950 and for gfx942, which the Cell does not claim; `NUM_XCDS` and `_chiplet_transform_chunked`, which `gemm_fp8_kernel.py` imports |
+
+The device kernel source therefore exists in both places, each for calls the other never gets: a
+fix to one is considered for the other, as between any two Cells. The legacy one goes when NN, TN,
+TT and gfx942 have Cells. The wrapper imports the Cell directly, so this path needs neither PyYAML
+nor the Cell tools nor `PRIMUS_TURBO_KERNEL_CELLS`.
+
+Measured on MI355X against the code it replaced, same process: 11 shapes in bf16 and fp16 are
+bit-identical, and so are fp32 output and accumulation. Shapes from 1000x3000x500 up take 0.98x to
+1.01x the old time. At 256x256x256 a call takes about 2 to 3 us more (27.7 to 30 us, 1.08x to
+1.10x), most of it the Cell checking its contract.
 
 ## Teams and concurrent agents
 
@@ -212,7 +266,7 @@ any toolchain exists:
 
 | | TurboHive | Here |
 |---|---|---|
-| Correctness and timing | a shared operator harness judges every Cell | not ported yet; each Cell declares its own `tests` and `benchmarks` |
+| Correctness and timing | a shared operator harness judges every Cell | the same for the GEMM (`primus_turbo/ops/`), called by the Cell's own `tests` and `benchmarks` |
 | I/O contract | implied by the harness | `contract:` in the manifest |
 | Frameworks | torch only | `frameworks:` and `abi:`; PyTorch and JAX, or framework-independent |
 | Architecture | always one gfx ID | a gfx ID, or the reserved directory `generic` with `archs:` for source that does not depend on it |
@@ -223,7 +277,7 @@ any toolchain exists:
 | Tests and benchmarks | the harness; Cells never import each other | `src/` never imports another Cell; a Cell's tests and benchmarks may, to compare |
 | Names | may contain `-` and `.`, loaded under a synthetic module name | Python identifiers, imported as `primus_turbo.kernels.<operator>.<arch>.<cell>` |
 | Components | `kernel_common/<path>/` | `primus_turbo/common/<path>/` |
-| Build, load, bench, records, source hashes, `find_best` | implemented | later phases |
+| Build, load, bench, records, source hashes, `find_best` | implemented | implemented, except `find_best` |
 
 ## Known limitations
 
@@ -237,15 +291,15 @@ any toolchain exists:
   the existing GPU suite.
 - The dependency check is static and shallow by design: imports built from strings at run time,
   include paths, macros and link lines are not resolved.
-- `supports(request)` is a documented design, not a manifest key; the key and the request type
-  arrive with dispatch. `covers()` is a shape prefilter only.
 - That a kernel ID's contract never changes, and that a Cell's tests keep an independent
   reference, are review rules, not tool checks.
 - Only GEMM has a harness. Cells of another operator are only known to be comparable as far as
   their shape fields: `contract` is free text, and each such Cell is judged by its own tests and
   benchmark.
-- The Triton pilot is a copy. Until it is migrated in a planned phase, a change to the production
-  Triton GEMM does not reach it, and the reverse.
+- Every Cell but the Triton pilot is a copy of code that production still runs: a change to one does
+  not reach the other.
+- Evidence covers the recorded shapes on the machine that recorded them. The driver and the versions
+  of triton and flydsl are in each record's `environment` but do not make it stale.
 - A record's source hash covers the Cell's own files and the components it uses, not its
   `legacy_deps`: a change there is not visible in the hash, and the record's commit is what
   identifies that code.
@@ -261,21 +315,18 @@ any toolchain exists:
 
 These are intentions recorded so that Cells written now do not paint them out. Each item says how far it is.
 
-- **Operator harnesses (phase 2, started).** GEMM has one for PyTorch entries in bf16, fp16 and fp32, with the C signature of a native entry, and FP8 tensorwise has one.
-  Still to come: harnesses for the other operators as their first Cells arrive, JAX and
-  framework-independent entries, fp8 and the MX formats. The manifest keys `contract`, `tests` and
-  `benchmarks` narrow as harnesses take over what they define.
-- **Evidence (phase 2, started).** Records have required keys and a source hash. Still to come:
-  the checks that need the base revision (a kernel ID's contract does not change, records are only
-  appended) and a check that a Cell's latest records match its current source.
+- **Operator harnesses (phase 2, started).** The GEMM has four for PyTorch entries, with the C
+  signature of a native entry. Still to come: other operators as their first Cells arrive, JAX and
+  framework-independent entries. The manifest keys `contract`, `tests` and `benchmarks` narrow as
+  harnesses take over what they define.
+- **Evidence (phase 2, done for selection).** Still to come: the checks that need the base revision
+  (a kernel ID's contract does not change, records are only appended).
 - **Packaging (done).** The operator and architecture levels stay without `__init__.py`; the
   files of the Cells are package data (`KERNEL_CELL_PACKAGE_DATA` in `setup.py`), rather than
   package files that would become central lists. Native builds are shipped on request.
-- **CI for Cell-local tests (phase 3, with the pilot migration).** A GPU job that runs the tests
-  of the Cells a PR touches, on the architectures they claim.
-- **Dispatch (phase 4, started).** For the bf16 / fp16 / fp32 GEMM a Cell can be pinned by its
-  kernel ID, is an auto-tune candidate of its own, and is run by the backend of its technology,
-  filtered by `shapes` and its `supports` function. Still to come: the same for the other GEMM
-  precisions and operators, accumulation into `out`, a persisted tune result or a selection
-  from recorded results (auto-tune pays for every candidate at the first call of a shape),
-  strides in the tune key, and turning Cells on by default.
+- **CI for Cell-local tests.** A GPU job that runs the tests of the Cells a PR touches, on the
+  architectures they claim. Until then they are run by hand, also for the Cell in production.
+- **Dispatch (phase 4, started).** Still to come: the other GEMM precisions and operators,
+  accumulation into `out` as a harness contract, a persisted tune result or a selection from
+  recorded results (auto-tune pays for every candidate at the first call of a shape), and turning
+  Cells on by default.

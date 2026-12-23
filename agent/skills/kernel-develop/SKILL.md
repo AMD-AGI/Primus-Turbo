@@ -1,15 +1,15 @@
 ---
 name: kernel-develop
-description: Develop a new independent Kernel Cell in Primus-Turbo (primus_turbo/kernels/<operator>/<arch>/<cell>/) - contract, search, implementation, correctness, benchmark against baselines, recorded evidence, focused PR. Covers single kernels and multi-kernel implementations with a runtime context (DeepEP, ZeroEP, MegaMoE style), PyTorch, JAX and framework-independent kernels, single- and multi-GPU. Use when adding a kernel implementation for a new shape, precision, layout, architecture, framework or technology (HIP, FlyDSL, Triton), instead of adding a branch to an existing kernel.
+description: Develop a Kernel Cell in Primus-Turbo (primus_turbo/kernels/<operator>/<arch>/<cell>/) - a new Cell, an optimization or fix of an existing one, the migration of a kernel production runs into a Cell, or a change to a common component - with contract, correctness, benchmark against baselines, recorded evidence, focused PR. Covers single kernels and multi-kernel implementations with a runtime context (DeepEP, ZeroEP, MegaMoE style), PyTorch, JAX and framework-independent kernels, single- and multi-GPU. Use when adding a kernel implementation for a new shape, precision, layout, architecture, framework or technology (HIP, FlyDSL, Triton), instead of adding a branch to an existing kernel, or when changing or migrating one.
 ---
 
 # Developing a Kernel Cell
 
 This skill is a guide: the order of work and the judgment calls. It does not restate the rules.
-The specification is in three documents; read the first before starting and look things up there:
+The specification is in four documents; read the first before starting and look things up there:
 
 - [`primus_turbo/kernels/README.md`](../../../primus_turbo/kernels/README.md): what a Cell is,
-  every manifest key, frameworks and ABI, dependency rules, tests, benchmarks and evidence;
+  every manifest key, frameworks and ABI, dependency rules, build, dispatch, tests and evidence;
 - [`primus_turbo/common/README.md`](../../../primus_turbo/common/README.md): what may be shared;
 - [`primus_turbo/ops/README.md`](../../../primus_turbo/ops/README.md): the operator harnesses
   that judge every Cell of an operator the same way, and the records they write;
@@ -20,15 +20,23 @@ The specification is in three documents; read the first before starting and look
 your attention on what it cannot see. Build and environment:
 [primus-turbo-develop](../primus-turbo-develop/SKILL.md).
 
-## What you are producing
+## First: which kind of change is this?
 
-One new Cell, in one directory, in one PR. Not a change to an existing kernel, a public operator,
-a dispatcher, a runtime, the build or `primus_turbo/common/`; if the task needs one of those, stop
-and raise it as a separate change. Cells are not dispatched by the public operators yet: a kernel
-that must serve `primus_turbo.pytorch.ops` or `primus_turbo.jax` today follows
-[develop-feature](../primus-turbo-develop/develop-feature/SKILL.md) instead. Moving an existing
-kernel into a Cell is a planned migration, done only as a phase of tracking issue #879
-([guide](../../../docs/design/kernel_cells.md#migrating-an-existing-kernel-later-phases)).
+Decide before writing code, and do one kind per PR. The full table, with what each may and must not
+change, is in [the design page](../../../docs/design/kernel_cells.md#where-does-my-change-go).
+
+| Kind | Scope | You are done when |
+|---|---|---|
+| **New Cell** | one new directory (and its row in the family README) | the harness passes, it is timed against the baselines in one run, `evidence` says pass |
+| **Existing Cell** | that Cell's directory, contract unchanged | the same on the final source, plus old against new version in one run, no claimed shape lost. If production runs the Cell, also the public operator's tests |
+| **Legacy migration** | the legacy file, the lines that call it, the Cell | same results and no slower than the old code, which is then deleted. Only as a phase of #879 |
+| **Common component** | `primus_turbo/common/<component>/` | every dependent Cell is validated and recorded again |
+
+The path below is written for a new Cell; [what differs](#the-other-kinds) for the others follows it.
+If the task turns out to need a harness, a dispatcher, a runtime, the build or a public operator,
+stop and raise that as a separate change. Cells reach a public operator so far only for the bf16 /
+fp16 / fp32 GEMM; a kernel that must serve another operator today follows
+[develop-feature](../primus-turbo-develop/develop-feature/SKILL.md) instead.
 
 ## Three things to hold on to
 
@@ -58,7 +66,7 @@ Each step is a question to answer before moving on.
    These are your baselines and possibly your starting point.
 4. **Is this a new Cell?** A different shape family, precision, layout, architecture, framework,
    algorithm or technology: yes. A faster variant of someone else's Cell: yes, with `parent`. A
-   bug in an existing Cell: no, fix it with its owner. Kernels that only work together: one Cell;
+   bug in an existing Cell, or tuning your own within its contract: no, change that Cell. Kernels that only work together: one Cell;
    kernels that are independently replaceable: separate Cells. Do not add a shape branch to an
    existing kernel to avoid creating files, and do not generalize beyond what was asked.
 5. **Implement.** Fill in the manifest from the
@@ -76,15 +84,41 @@ Each step is a question to answer before moving on.
    with the harness's `bench` when there is one
    ([verify-performance](../primus-turbo-develop/verify-performance/SKILL.md)). Report every
    shape, regressions included; do not add or drop shapes after seeing results.
-8. **Can someone else reproduce it?** Have the benchmark append its records to `results.jsonl`;
-   never write them by hand
-   ([evidence](../../../primus_turbo/kernels/README.md#tests-benchmarks-and-evidence)). Put what
+8. **Can someone else reproduce it?** Run the benchmark with `--record` on the final source; never
+   write a record by hand. Then `python -m primus_turbo.kernels evidence <kernel id>` must say
+   `pass`: any later edit to the manifest, `src/`, a component or the harness makes it stale, and
+   a stale Cell is left out of automatic selection
+   ([evidence](../../../primus_turbo/kernels/README.md#evidence)). Put what
    another agent could reuse (what worked, under which conditions, and what did not) in the
    [knowledge base](../../../primus_turbo/kernels/README.md#knowledge).
-9. **Submit.** One Cell, nothing else in the diff. `check`, `pre-commit`, the Cell's tests on GPU.
+9. **Does it run where it will be used?** For a Cell of the `gemm` harness, pin it
+   (`PRIMUS_TURBO_GEMM_BACKEND="BF16:<kernel id>"`) and call `turbo.ops.gemm`; `dispatch_report()`
+   must name it. A pin never falls back, so a `RuntimeError` here means that `supports` accepts what
+   the kernel refuses: fix the Cell. A native Cell also builds alone, from an empty
+   `PRIMUS_TURBO_KERNEL_CACHE`.
+10. **Submit.** One Cell, nothing else in the diff. `check`, `pre-commit`, the Cell's tests on GPU.
    Self-review with [kernel-review](../kernel-review/SKILL.md). In the PR: the kernel ID and its
    claims, the commands and their real output, what was not run and why, known limits, and
    `Part of #879`. Do not merge your own PR.
+
+## The other kinds
+
+**An existing Cell.** Keep the previous version (a worktree at the base commit) and time both in one
+interleaved run; two `results.jsonl` lines from different days are not a comparison. A changed
+contract, algorithm or technology is a new Cell. Claims may widen with their tests, never narrow
+for callers. Leave Cells with similar code alone.
+
+**A legacy migration.** Follow the
+[five steps](../../../docs/design/kernel_cells.md#migrating-an-existing-kernel). What goes wrong:
+callers other than the dispatcher; behaviour the harness has no word for (accumulation, output
+dtype, views); a "same failures as before" that compared counts, not test names; a small-shape cost
+that large shapes hide; and measuring stale code, so print the revision the GPU machine really
+runs. Moving one variant leaves the others where they are: say what stays and why. No tuning in the
+same PR.
+
+**A common component.** Name every Cell that depends on it (`list --json`, and components that
+include it), then validate, benchmark and record each. If only one Cell wants the change, it belongs
+in that Cell.
 
 ## Judgment calls that go wrong most often
 

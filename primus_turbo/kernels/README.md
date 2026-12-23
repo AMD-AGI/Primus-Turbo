@@ -46,8 +46,8 @@ are shared by every team; an operation that really is specific to one workload (
 block, a MoE dispatch-plus-GEMM) is a family of its own, named after the operation, not after the
 team or the model.
 
-The existing trees (`primus_turbo/flydsl/`, `triton/`, `pytorch/kernels/`, `jax/`, `csrc/`) are
-unchanged and remain where existing kernels live; see the
+The existing trees (`primus_turbo/flydsl/`, `triton/`, `pytorch/kernels/`, `jax/`, `csrc/`) remain
+where every kernel lives that has not been migrated; see the
 [migration guide](../../docs/design/kernel_cells.md) (tracking issue #879).
 
 ## Principles
@@ -212,8 +212,9 @@ def supports(request) -> bool:
 because it is a path, and a manifest that names another operator or arch than its directory is
 invalid. A kernel ID is never renamed or reused, and `operator`, `arch`, `backend`, `frameworks`,
 `abi`, `layout` and `contract` do not change for it: a different contract, algorithm or technology
-is a new Cell (with `parent:` when derived). `precision` and the `archs` of a generic Cell may gain
-entries when the tests are extended to them; they never lose one without a new Cell. Nothing in a manifest says that a kernel
+is a new Cell (with `parent:` when derived). A claim may widen when the tests are extended to it:
+`precision`, the `archs` of a generic Cell, `shapes`, or a further named entry. It never narrows for
+callers without a new Cell. Nothing in a manifest says that a kernel
 is better than another; that is what measurements are for.
 
 **Naming.** A Cell name says what distinguishes the Cell, in this order, each part used only when
@@ -334,9 +335,8 @@ discover a bug or an optimization
 - Correctness and performance results of one Cell are never evidence for another, and results of a
   Cell before a change are not evidence for it after the change.
 - A Cell with a confirmed correctness problem is not a valid candidate for automatic selection
-  until it is fixed and validated again. Nothing selects Cells automatically yet; until selection
-  exists and defines how it excludes a Cell, such a Cell is set to `status: archived` in the PR
-  that reports the problem and back to `active` in the PR that fixes it.
+  until it is fixed and validated again. It is set to `status: archived` in the PR that reports the
+  problem, which takes it out of every selection, and back to `active` in the PR that fixes it.
 
 A change to a common component is the one case where several Cells change at once, so it is
 handled as such: the PR names every Cell that lists the component in `common_deps`, their earlier
@@ -375,8 +375,11 @@ fn = kernels.entry("<operator>/<arch>/<cell>", "<entry name>")   # a callable wi
   Cell directory) into a directory of its own. A Cell that does not compile fails alone: nothing
   else is rebuilt or broken, and the package's own extension (`setup.py`, `csrc/`) is not involved.
 - **Cached by source.** The result is kept under `~/.cache/primus_turbo/kernels/<kernel id>/<key>/`
-  (`PRIMUS_TURBO_KERNEL_CACHE` moves it), where the key is the Cell's source hash (manifest,
-  `src/`, the components it uses) and the compiler version. A command writes to `$OUT`, which
+  (`PRIMUS_TURBO_KERNEL_CACHE` moves it). The key covers everything the result depends on: the
+  Cell's source hash (manifest, `src/`, the components it uses), the compiler version, the ROCm and
+  hipBLASLt versions, the content of the `$THIRD_PARTY` directories the build names, the C
+  signature of the harness, and `HIPCC_COMPILE_FLAGS_APPEND` / `HIPCC_LINK_FLAGS_APPEND`. A change
+  of any of them is another build, never a stale one. A command writes to `$OUT`, which
   becomes the cached build only when every command succeeded; a failed build leaves nothing and
   raises `BuildError` with the end of its log.
 - **`kernels.entry(cell, name=None)`** returns an entry as a callable. A Python entry is imported.
@@ -389,9 +392,11 @@ fn = kernels.entry("<operator>/<arch>/<cell>", "<entry name>")   # a callable wi
   `KERNEL_CELL_PACKAGE_DATA`), so `list`, `check`, Python entries and native builds on first use
   work from an installed package. `PRIMUS_TURBO_BUILD_KERNEL_CELLS=1` at install time also
   compiles the native Cells of the build's architectures into `<cell>/_built/` and ships them;
-  a shipped build of the Cell's current source is used before the cache and needs no compiler
-  where it runs. It is off by default, and a Cell that does not build is reported and left out,
+  a shipped build of the Cell's current source is used before the cache and needs neither a
+  compiler nor a source checkout where it runs; use the ROCm version it was built with. It is off by default, and a Cell that does not build is reported and left out,
   never failing the install. A Cell whose build needs `$THIRD_PARTY` can only be shipped this way.
+  Delete `build/lib*` before building a wheel from a tree that was built before: setuptools never
+  removes files from it, so a Cell that was renamed or deleted since would be shipped as well.
 - **Own symbols.** A Cell's library exports its entries only (`-fvisibility=hidden`) and links
   with `-Wl,-Bsymbolic`. Device kernels are exported weak symbols whatever the visibility flag,
   and a Cell copied from production code defines the same names as the package's own library:
@@ -403,22 +408,35 @@ fn = kernels.entry("<operator>/<arch>/<cell>", "<entry name>")   # a callable wi
 ## Using Cells from a public operator
 
 Callers of `primus_turbo.pytorch.ops` (and later `primus_turbo.jax`) change nothing: a family's
-existing dispatcher takes its Cells as candidates, next to its existing kernels and in its
-existing order (user choice, auto-tune, default, fallback). The unit that competes is the
-implementation, not the technology: every Cell is a candidate of its own.
+existing dispatcher takes its Cells as candidates next to its existing kernels. The unit that
+competes is the implementation, not the technology. The dispatcher resolves a call to one
+implementation, records it, and runs it; there are three ways to select:
 
-- **Off by default.** Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS=1` (or a
-  comma-separated list of kernel IDs); while it is off, every dispatcher handles and runs exactly
-  what it did before.
-- **A pin may name a Cell.** The family's backend variable accepts a kernel ID as well as a
-  backend name, and then that Cell alone runs (no switch needed; a call it does not take raises).
+| Mode | What may run | A call it does not take |
+|---|---|---|
+| **Auto** (nothing pinned) | any implementation. With auto-tune, the fastest of all that take the call, each timed by itself; otherwise the default backend | another backend's implementation |
+| **Backend pin** (`BF16:TRITON`) | the Cells of that backend, then its existing kernel | raises |
+| **Kernel pin** (`BF16:<kernel id>`) | that Cell only | raises |
+
+- **Off by default.** Auto and a backend pin include Cells only with `PRIMUS_TURBO_KERNEL_CELLS`;
+  while it is off a dispatcher runs its existing kernels and nothing else. A kernel pin needs no
+  switch. The exception is a [migrated kernel](../../docs/design/kernel_cells.md#migrating-an-existing-kernel):
+  its Cell *is* the backend's existing kernel for the calls that moved.
+- **`PRIMUS_TURBO_KERNEL_CELLS=1` takes only Cells with [evidence](#evidence)** for their current
+  source that can be loaded here (built, or buildable). The others are left out with one warning.
+  A Cell named in a list of kernel IDs, or pinned, is taken as named: that is how a Cell under
+  development is tried.
 - **Which Cells can run a call** is decided before any is called: the device's architecture, the
-  manifest's `backend`, harness, layout, precision and `shapes`, then the Cell's `supports`.
-- **Auto-tune** times every Cell that can run the call by itself, together with the existing
-  kernels; a pinned backend runs its Cells in a fixed order (the listed order, otherwise the
-  narrowest `shapes` first), which measures nothing.
-- **Reports** name the Cell that served the calls, not only the backend.
-- Nothing picks a Cell from recorded results yet.
+  manifest's `backend`, harness, layout, precision and `shapes`, then the Cell's `supports`. A Cell
+  that refuses a call all of these accept contradicts its own contract. That raises
+  `RuntimeError`; no other kernel runs in its place, so a timing or a report is always of the
+  implementation it names.
+- **Auto-tune** caches its winner per architecture, shape, dtypes, transpositions, strides,
+  alignment and accumulation. Without auto-tune a backend takes its Cells in a fixed order (the
+  listed order, otherwise the narrowest `shapes` first), which measures nothing.
+- **Reports** (`dispatch_report()`) give the kernel ID that ran, `legacy/<backend>` for a kernel
+  that is not a Cell.
+- Nothing picks a Cell from recorded timings.
 
 Which families and which of their variants are wired this way, with their variables and what
 does not go through Cells, is in each family's README.
@@ -507,9 +525,24 @@ python -m primus_turbo.kernels.<operator>.<arch>.<cell>.benchmark.bench
   by the benchmark through `primus_turbo.ops.records.append` (never typed or edited by hand), with
   the kind (`validate` or `bench`), UTC time, kernel ID, a hash of the Cell's source, commit,
   command, shape, environment (GPU model and count, gfx arch, ROCm, framework and backend library
-  versions) and the result with the baselines of the same run. A record describes the source its
-  hash names; after the implementation changes, measure again. The PR quotes the command and its
-  output.
+  versions), a hash of the harness that judged it, for a native Cell the build key, and the result
+  with the baselines of the same run. A record describes the source its hash names; after the
+  implementation changes, measure again. The PR quotes the command and its output.
+
+### Evidence
+
+A Cell has correctness evidence when, for every layout and precision it claims, its
+`results.jsonl` holds `validate` records of its **current source** and **current harness**, and the
+latest one of every shape passed. Records of other code are kept as history and count for nothing.
+
+```bash
+python -m primus_turbo.kernels evidence [<kernel id> ...]   # pass | fail | stale | missing; exit 1 unless all pass
+```
+
+Any edit to the manifest, `src/`, a component the Cell uses, or `primus_turbo/ops/<harness>.py`
+makes the evidence stale. Until it is recorded again the Cell is not a candidate of
+`PRIMUS_TURBO_KERNEL_CELLS=1`. So the last step of a change is `benchmark.bench --record`, on the
+final source. Evidence says the Cell was correct on the recorded shapes; it does not say it is fast.
 
 HIP sources in a Cell use the repository's source extensions (`.cu`, `.cpp`, `.h`); `*.hip` is
 git-ignored as hipify output.

@@ -26,9 +26,13 @@ therefore literals. An operator without a harness is only held to what its Cells
 same shape fields).
 
 [`records.py`](records.py) writes the lines of a Cell's `results.jsonl`: `append(...)` adds one
-record with the kernel ID, a hash of the Cell's `manifest.yaml` and `src/`, the commit, the
-command, the shape, the environment and what the harness returned. `check` requires those keys on
-every line.
+record with the kernel ID, a hash of the Cell's `manifest.yaml`, `src/` and components, a hash of
+the harness, the commit, the command, the shape, the environment and what the harness returned.
+`evidence(cell)` reads them back: which of a Cell's claims passed with the source and the harness
+as they are now ([what counts](../kernels/README.md#evidence)).
+
+**An edit to a harness makes the evidence of every Cell it judges stale**, and one to `gemm.py`
+that of every GEMM Cell, because the other three import it. The PR records those Cells again.
 
 ## Rules
 
@@ -58,6 +62,8 @@ every line.
 |---|---|---|---|---|
 | `gemm` | [`gemm.py`](gemm.py) | PyTorch (`fn(a, b, out)` on torch tensors) | NT, NN, TN | bf16, fp16, fp32 |
 | `gemm_fp8_tensorwise` | [`gemm_fp8_tensorwise.py`](gemm_fp8_tensorwise.py) | PyTorch (`fn(a, a_scale_inv, b, b_scale_inv, out)`: E4M3 operands with one float32 scale each, bfloat16 output) | NT, NN, TN | fp8_e4m3 |
+| `gemm_fp8_rowwise` | [`gemm_fp8_rowwise.py`](gemm_fp8_rowwise.py) | PyTorch (the same, scales float32 `[m]` and `[n]`) | NT, NN, TN | fp8_e4m3 |
+| `gemm_mxfp8` | [`gemm_mxfp8.py`](gemm_mxfp8.py) | PyTorch (`fn(a, a_scale, b, b_scale, out)`, E8M0 scales per row and block of 32) | NT | mxfp8_e4m3 |
 
 **Native entries.** `gemm.py` also defines the C signature of a native GEMM entry
 (`NATIVE_SIGNATURE`: buffers, `m`, `n`, `k`, a precision index, the stream, an error buffer;
@@ -66,8 +72,7 @@ PyTorch. `primus_turbo.kernels.entry` uses it for Cells with `abi: c`. A harness
 `bind_native` has no native Cells yet.
 
 Not covered yet: JAX and framework-independent callers of the same operator contract, the MX
-formats and FP8 with other scale granularities (their operands carry scales, which is a
-different signature), accumulation into `out`, and operators other than GEMM. Selection of a
-Cell for a request is a later phase of #879.
+formats other than MXFP8, FP8 with block-wise scales, accumulation into `out`, and operators other
+than GEMM.
 
 `primus_turbo.ops` is unrelated to `primus_turbo.pytorch.ops`, the public PyTorch operators.

@@ -156,8 +156,8 @@ JAX hipBLASLt grouped GEMM (csrc/jax/grouped_gemm/hipblaslt_grouped_gemm.cpp).
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_KERNEL_CACHE` | `str \| None` | unset | Directory where the native code of Kernel Cells (`primus_turbo/kernels`) is built and cached, one subdirectory per Cell and source version. Unset: `~/.cache/primus_turbo/kernels`. Read at the first build or load of a Cell. |
-| `PRIMUS_TURBO_KERNEL_CELLS` | `str \| None` | unset | Kernel Cells (primus_turbo/kernels) in the dispatch. Unset or "0": off, every backend runs its existing kernel. "1": each Cell that can run a call is an auto-tune candidate of its own, and a backend (HIPBLASLT, TRITON, FLYDSL, HIPKITTENS) runs the Cells of its technology before its existing kernel. A comma-separated list of kernel IDs: only those Cells. One Cell is pinned with its kernel ID in PRIMUS_TURBO_GEMM_BACKEND ("BF16:&lt;kernel id&gt;"), which needs no switch. So far for the bf16 / fp16 / fp32 GEMM. |
+| `PRIMUS_TURBO_KERNEL_CACHE` | `str \| None` | unset | Directory where the native code of Kernel Cells (`primus_turbo/kernels`) is built and cached, one subdirectory per Cell and build key (source, toolchain, libraries). Unset: `~/.cache/primus_turbo/kernels`. Read at the first build or load of a Cell. |
+| `PRIMUS_TURBO_KERNEL_CELLS` | `str \| None` | unset | Kernel Cells (primus_turbo/kernels) in the dispatch. Unset or "0": off, every backend runs its existing kernel. "1": each Cell that can run a call is an auto-tune candidate of its own, and a backend (HIPBLASLT, TRITON, FLYDSL, HIPKITTENS) runs the Cells of its technology before its existing kernel; only Cells with a passing correctness record for their current source that can be loaded here. A comma-separated list of kernel IDs: only those Cells, as named. One Cell is pinned with its kernel ID in PRIMUS_TURBO_GEMM_BACKEND ("BF16:&lt;kernel id&gt;"), which needs no switch and never falls back to another kernel. So far for the bf16 / fp16 / fp32 GEMM. |
 
 ## Build-time variables
 

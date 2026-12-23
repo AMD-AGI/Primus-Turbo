@@ -28,14 +28,16 @@ an independent review.
 
 ## Procedure
 
-1. Pin the base and head SHA, list the changed files, and decide what kind of PR it is: one new
-   or changed Cell, a common component, a planned migration (a phase of #879), or a shared change
-   (tools, docs, build, CI). The kind decides which paths may change; a PR that mixes kinds is
-   split.
+1. Pin the base and head SHA, list the changed files, and decide what kind of PR it is: **new
+   Cell**, **existing Cell**, **legacy migration** (a phase of #879), **common component**, or a
+   shared change (harness, dispatcher, tools, docs, build, CI). The kind decides which paths may
+   change and what must be shown ([table](../../../docs/design/kernel_cells.md#where-does-my-change-go));
+   a PR that mixes kinds is split.
 2. Let the tools do their part first:
 
    ```bash
    python -m primus_turbo.kernels check
+   python -m primus_turbo.kernels evidence     # stale or missing: the PR did not record its final source
    pre-commit run --from-ref <base> --to-ref <head>
    ```
 
@@ -59,15 +61,31 @@ an independent review.
    protocol assigns.
 4. **Do the performance claims follow from the evidence?** Cell and baselines timed in the same
    run on idle devices, for the framework and device configuration the claim is about; every
-   shape reported, regressions included; records produced by the benchmark, not typed, the
-   latest ones carrying the hash of the current source.
+   shape reported, regressions included; records produced by the benchmark, not typed, only
+   appended, the latest ones carrying the hash of the current source.
 5. **Is the Cell independent, and is the PR isolated?** Implementation code depends only on its
    own files, declared components and external libraries; algorithm is local, only primitives are
    shared; the diff stays within what this kind of PR may change; nothing was edited in another
    Cell, a legacy kernel, a frontend, a runtime or the build as a side effect; public APIs,
    autograd and default backends are unchanged.
-6. **Who owns it, and where did it come from?** A real owner; for copied or migrated code, its
+6. **Does selection stay honest?** `supports` agrees with what the kernel refuses; a pinned kernel
+   or backend raises instead of running something else; a candidate is timed as itself; the report
+   names the kernel that ran; with Cells off, only a migrated kernel changes what runs.
+7. **Who owns it, and where did it come from?** A real owner; for copied or migrated code, its
    origin, headers and license.
+
+## What each kind must show in addition
+
+- **Existing Cell**: old and new version timed in one run; the contract and the claims not
+  narrowed; the public operator's tests when production runs the Cell.
+- **Legacy migration**: every caller of the old entry accounted for; results and time against the
+  code it replaces, in one run, small shapes included; accumulation, views, autograd and graph
+  capture; the operator's tests against the same run on the base branch, failures compared by
+  name; the replaced code really deleted, and what stays listed with its reason; an installed
+  wheel. No tuning mixed in.
+- **Common component**: one result per dependent Cell, transitive ones included.
+- **Harness**: every Cell it judges recorded again; tolerances not loosened; a new protocol name
+  if timing changed.
 
 ## Severity
 
@@ -78,7 +96,10 @@ an independent review.
   - a shared dependency change that introduces production behavior nobody validated;
   - correctness or performance evidence from one Cell presented as evidence for another Cell
     that was modified;
-  - copied code whose origin, ownership or licensing is unclear.
+  - copied code whose origin, ownership or licensing is unclear;
+  - a silent run of another kernel where a kernel or backend was pinned;
+  - a migration that leaves two live implementations of the same calls, or changes a public
+    operator's results or default backend.
 - **Major**: maintainability, unnecessary generalization, missing evidence, or a significant
   performance concern. Resolved or explicitly accepted by the owner before merge. In particular:
   - an unnecessary shared abstraction that couples independent Cells;
@@ -86,6 +107,7 @@ an independent review.
   - a change to a shared primitive without an analysis of the affected Cells or an adequate
     validation plan;
   - a dependency on legacy kernel internals;
+  - stale or missing evidence for a claim of an active Cell;
   - a change propagated to several Cells without checking that it applies to each.
 - **Minor**: non-blocking documentation and code-quality improvements.
 
@@ -111,7 +133,7 @@ can be asked for is each Cell's own evidence, and the origin of copied code.
 
 ```text
 PR <number> - <title>     Base <sha>  Head <sha>     Role: independent | self-review
-Kind: Cell | common component | planned migration (phase <n>) | shared change
+Kind: new Cell | existing Cell | legacy migration (phase <n>) | common component | shared change
 Kernel: <operator>/<arch>/<cell>, owner, frameworks, devices claimed
 
 Checks
