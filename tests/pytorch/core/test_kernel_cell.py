@@ -655,6 +655,115 @@ def test_a_harness_directory_holds_python_modules_only(tmp_path):
     ]
 
 
+_H = "primus_turbo.kernels.gemm._harness"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"from {_H} import _s",
+        f"from {_H} import _s as s",
+        f"from {_H} import _extra, _s",
+        f"from {_H} import (\n    _extra,\n    _s,\n)",
+        f"from {_H}._s import A",
+        f"import {_H}._s",
+        f"import math, {_H}._s as s",
+        "from . import _s",
+        "from . import _extra, _s as s",
+        "from ._s import A as B",
+        "from .._harness import _s",
+        "from .._harness._s import A",
+        f"def f():\n    from {_H} import _s",
+        "if True:\n    from . import _s",
+        "from . import _via",  # which imports _s, and this module again
+    ],
+)
+def test_the_harness_hash_follows_every_spelling_of_an_import(tmp_path, text):
+    from primus_turbo.kernels import _records as records
+
+    make_cell(tmp_path)
+    files = {
+        "gemm": 'FIELDS = ("m", "n", "k")\n' + text + "\n",
+        "_via": "from . import _s, gemm\n",
+        "_s": "from . import _deep\nA = 1\n",
+        "_deep": "B = 1\n",
+        "_extra": "",
+        "other": 'FIELDS = ("m", "n", "k")\nfrom . import _own\n',
+        "_own": "",
+    }
+    for name, content in files.items():
+        _write(tmp_path, f"kernels/gemm/_harness/{name}.py", content)
+    assert kernels.check(tmp_path) == []
+    cell = kernels.by_id("gemm/gfx950/exact_4096", tmp_path)
+
+    def changes(name):
+        before = records.harness_hash(cell)
+        assert before == records.harness_hash(cell)
+        _write(tmp_path, f"kernels/gemm/_harness/{name}.py", files[name] + "# edited\n")
+        return records.harness_hash(cell) != before
+
+    assert all(changes(name) for name in ("gemm", "_s", "_deep"))
+    assert not changes("other") and not changes("_own")
+    assert changes("_extra") == ("_extra" in text) and changes("_via") == ("_via" in text)
+
+
+@pytest.mark.parametrize(
+    "text, error",
+    [
+        (
+            "from primus_turbo.kernels.gemm.gfx950.exact_4096.src.entry import gemm_nt",
+            "imports primus_turbo.k",
+        ),
+        ("from ..gfx950.exact_4096.src import entry", "imports primus_turbo.kernels.gemm.gfx950"),
+        ("from .. import gfx950", "imports primus_turbo.kernels.gemm.gfx950"),
+        ("from primus_turbo.kernels import gemm", "imports primus_turbo.kernels.gemm"),
+        ("from primus_turbo.kernels import _build", "imports primus_turbo.kernels._build"),
+        ("import primus_turbo.pytorch as turbo", "imports primus_turbo.pytorch"),
+        (
+            "from primus_turbo.triton.gemm.gemm_kernel import f",
+            "imports primus_turbo.triton.gemm.gemm_kernel",
+        ),
+        ("from primus_turbo.common import envs", "imports primus_turbo.common"),
+        ("import numpy as np", "imports numpy"),
+        ("from . import missing", "imports primus_turbo.kernels.gemm._harness.missing, which is no module"),
+        ("from . import *", "imports * from"),
+        ("import primus_turbo.kernels.gemm._harness as h", "imports the package"),
+        ("import importlib", "imports importlib"),
+        ("from importlib import import_module as load", "imports importlib"),
+        ("m = __import__('x')", "uses __import__"),
+        ("exec('import x')", "uses exec"),
+        ("import sys\nm = sys.modules['x']", "uses modules"),
+    ],
+)
+def test_an_import_a_harness_must_not_have_is_reported(tmp_path, text, error):
+    make_cell(tmp_path)
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", 'FIELDS = ("m", "n", "k")\n' + text + "\n")
+    errors = kernels.check(tmp_path)
+    assert len(errors) == 1 and errors[0].startswith(f"kernels/gemm/_harness/gemm.py: {error}"), errors
+
+
+def test_what_a_harness_may_import(tmp_path):
+    make_cell(tmp_path)
+    text = """
+import ctypes, math
+import torch.nn.functional as F
+import primus_turbo.kernels
+from primus_turbo import kernels
+from primus_turbo.kernels import supports
+from os import path
+
+def f(model):
+    return model.eval()
+"""
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", 'FIELDS = ("m", "n", "k")\n' + text)
+    _write(tmp_path, "kernels/gemm/_harness/__init__.py", '"""Only a docstring."""\n')
+    assert kernels.check(tmp_path) == []
+    _write(tmp_path, "kernels/gemm/_harness/__init__.py", '"""A docstring."""\nLIMIT = 1\n')
+    assert kernels.check(tmp_path) == [
+        "kernels/gemm/_harness/__init__.py: holds a docstring only; put code in a module"
+    ]
+
+
 def test_an_operator_without_a_harness_builds_and_has_no_c_signature(tmp_path):
     cell = kernels.load(make_cell(tmp_path, "moe/gfx950/x", shapes=[{"tokens": 1}]), tmp_path)
     assert _build._harness(cell) is None

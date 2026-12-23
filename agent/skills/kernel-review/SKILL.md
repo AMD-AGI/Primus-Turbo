@@ -30,8 +30,8 @@ an independent review.
 ## Procedure
 
 1. Pin the base and head SHA, list the changed files, and decide what kind of PR it is: **new
-   Cell**, **existing Cell**, **legacy migration** (a phase of #879), **common component**, or a
-   shared change (harness, dispatcher, tools, docs, build, CI). The kind decides which paths may
+   Cell**, **existing Cell**, **legacy migration** (a phase of #879), **common component**,
+   **new operator**, **harness**, or another shared change (dispatcher, tools, docs, build, CI). The kind decides which paths may
    change and what must be shown ([table](../../../docs/design/kernel_cells.md#where-does-my-change-go));
    a PR that mixes kinds is split.
 2. Let the tools do their part first:
@@ -86,7 +86,10 @@ an independent review.
   wheel. No tuning mixed in.
 - **Common component**: one result per dependent Cell, transitive ones included.
 - **Harness**: every Cell it judges recorded again; tolerances not loosened; a new protocol name
-  if timing changed.
+  if timing changed. `check` finds imports of Cells, of other package code and dynamic ones. Look
+  for what it cannot see: tile, main loop, pipeline or schedule code; a rule that picks a kernel by
+  speed; `kernels.entry` on another Cell in place of the one under test; code loaded by other means.
+- **New operator**: its README, harness and routing row only, without a Cell or dispatch.
 
 ## Severity
 

@@ -93,13 +93,14 @@ one kind. The two skills use the same names.
 | **Existing Cell** | optimizing or fixing a Cell you own | that Cell's directory | its contract; any other Cell, even one with the same code | the same, recorded again on the final source, **and** timed against its own previous version in one run: every shape reported, no claimed shape lost. For a Cell in production, also the public operator's tests |
 | **Legacy migration** | moving a kernel that production runs into a Cell | that legacy file, the frontend lines that call it, the Cell, their tests | public API, autograd, default backend, runtimes; variants that are not moving | [the migration acceptance](#migrating-an-existing-kernel): same results and no slower than the code it replaces, which is then deleted |
 | **Common component** | changing `primus_turbo/common/` | the component | a Cell's algorithm; the kernels of the existing trees | every Cell that depends on it, directly or not, is validated and recorded again, one result per Cell |
+| **New operator** | adding an operator that has no Cells yet | `kernels/<operator>/README.md` and `_harness/`, its row in `kernels/README.md`, the harness's tests | other operators, any dispatcher, the build | the harness passes a correct kernel and fails each kind of wrong one. Cells follow, one PR each |
+| **Harness** | changing what an operator's Cells are judged by | `kernels/<operator>/_harness/` and its tests | any Cell's `src/`; a tolerance only to make a Cell pass | every Cell it judges is recorded again |
 
 What fits none of them:
 
 - fixing or tuning a kernel that is not a Cell: work in its current location, as before, and do not
   move it on the side;
-- a harness (`kernels/<operator>/_harness/`), a dispatcher, the tools or the build: a PR of its own. A harness
-  edit makes the evidence of the Cells it judges stale, so that PR records them again;
+- a dispatcher (also to take an operator's Cells into production), the tools or the build: a PR of its own;
 - a kernel that a public operator must run today, where the dispatcher does not take Cells yet
   (everything but the bf16 / fp16 / fp32 GEMM): the existing trees.
 
@@ -282,7 +283,18 @@ is a tool (`kernels/_records.py`). `ops` therefore means one thing in this packa
 
 `kernels/<operator>/` has no `__init__.py`, so `find_packages` does not see a harness: it is shipped by
 the `kernels/*/_harness/*.py` line of `KERNEL_CELL_PACKAGE_DATA`, and a test holds that list to the files
-on disk. Moving or editing a harness changes its hash, which makes the evidence of every Cell it judges
+on disk. **What a harness holds:** the call and its native binding; shape fields, layouts and precisions; the
+compatibility check; an independent reference, bounds and verdict; the timing protocol. **What it does
+not:** kernel algorithm (tiles, main loops, pipelines, schedules), a particular Cell, a choice between
+Cells. It may read manifests and call a Cell's `supports` through `primus_turbo.kernels`.
+
+**Its hash** covers the module a Cell names and every module beside it that it imports, however the
+import is spelled. `check` allows a harness only these imports: modules beside it, the standard library,
+torch, and the names `primus_turbo.kernels` offers. Imports by other means are errors, so a dependency
+is either in the hash or reported. `_harness/__init__.py` is not in the hash and holds a docstring only.
+Whether a harness contains algorithm or selection is for the reviewer.
+
+Moving or editing a harness changes its hash, which makes the evidence of every Cell it judges
 stale: they are recorded again in the same PR.
 
 ## Teams and concurrent agents

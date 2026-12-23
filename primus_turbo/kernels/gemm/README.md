@@ -30,6 +30,29 @@ A Cell implements one harness: its call signature, operand layouts, reference re
 timing. The manifest names it with `harness`, by default `gemm`. They are the `gemm*.py` modules of
 [`_harness/`](_harness/__init__.py); each module's docstring is the contract.
 
+## Direct Kernel Invocation
+
+```python
+import torch
+from primus_turbo import kernels
+
+a = torch.randn(512, 768, dtype=torch.bfloat16, device="cuda")  # [m, k]
+b = torch.randn(384, 768, dtype=torch.bfloat16, device="cuda")  # [n, k]
+out = torch.empty(512, 384, dtype=torch.bfloat16, device="cuda")  # [m, n]
+
+gemm_nt = kernels.entry("gemm/gfx950/bf16_nt_persistent_triton", "nt")
+gemm_nt(a, b, out)  # out = a @ b.T
+```
+
+This runs the Cell with that kernel ID and nothing else: there is no operator dispatch and no fallback.
+The names of its entries and their contract are in its manifest; a Cell with one entry needs no name.
+
+- **The caller** allocates `out`, puts all operands on one GPU, and synchronizes: the kernel is
+  enqueued on torch's current stream. A native Cell may compile on its first use.
+- **A request outside the contract** (dtype, shape, device) raises `ValueError` and writes nothing.
+- **Not checked by `entry`:** that the GPU is of the Cell's architecture, and that the Cell has
+  current evidence. Compare the manifest's `arch` with the device, and run `evidence` below.
+
 ## Developing and validating
 
 Start with the [kernel-develop](../../../agent/skills/kernel-develop/SKILL.md) skill and the

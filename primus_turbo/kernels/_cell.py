@@ -18,6 +18,7 @@ import json
 import os
 import posixpath
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -32,6 +33,11 @@ RESULTS = "results.jsonl"
 # The operator harnesses: kernels/<operator>/_harness/<harness>.py states the shape fields, layouts and
 # precisions of a contract as literal constants, and the Cells that implement it are held to them.
 HARNESS = "_harness"
+# What a harness may import besides the modules beside it, the standard library and the names
+# primus_turbo.kernels offers; and what would hide an import from harness_modules.
+HARNESS_FRAMEWORKS = ("torch",)
+_IMPORT_MODULES = ("builtins", "importlib", "pkgutil", "runpy", "zipimport")
+_IMPORT_NAMES = ("__import__", "eval", "exec", "import_module")
 # A line of results.jsonl (written by primus_turbo.kernels._records.append) has these keys.
 RECORD_KEYS = ("kind", "time", "kernel", "source", "commit", "command", "shape", "environment", "result")
 RECORD_KINDS = ("validate", "bench")
@@ -884,6 +890,92 @@ def harness_module(operator, harness=None):
     return ".".join([PACKAGE, KERNELS, operator, HARNESS, *([harness] if harness else [])])
 
 
+def _harness_imports(path, operator):
+    """``(modules, errors)`` of a harness module: the modules beside it that it imports, and every import
+    a harness must not have. All spellings of the import statement count, wherever they are in the
+    file; imports by other means are errors, so nothing the module depends on is left out silently."""
+    package, tools = harness_module(operator), f"{PACKAGE}.{KERNELS}"
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError) as e:
+        return set(), [f"cannot be parsed ({type(e).__name__})"]
+    modules, errors = set(), []
+
+    def imported(name, imports_from=False):
+        parts = name.split(".")
+        if name.startswith(package + "."):
+            module = name[len(package) + 1 :].split(".")[0]
+            if (path.parent / f"{module}.py").is_file():
+                modules.add(module)
+            else:
+                errors.append(f"imports {name}, which is no module of its {HARNESS}/")
+        elif name == package:
+            errors.append(f"imports the package {package}; import its modules")
+        elif parts[0] == PACKAGE:
+            public = name.startswith(tools + ".") and imports_from and len(parts) == 3
+            public = public and not parts[2].startswith("_") and not (path.parents[2] / parts[2]).exists()
+            if name != tools and not public:
+                errors.append(f"imports {name}: of {PACKAGE}, a harness uses only what {tools} offers")
+        elif parts[0] in _IMPORT_MODULES:
+            errors.append(f"imports {parts[0]}: a harness imports with import statements only")
+        elif parts[0] not in HARNESS_FRAMEWORKS and parts[0] not in sys.stdlib_module_names:
+            errors.append(f"imports {name}: not the standard library or one of {HARNESS_FRAMEWORKS}")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = package.split(".")[: max(0, 5 - node.level)] if node.level else []
+            base = ".".join(base + ([node.module] if node.module else []))
+            if any(alias.name == "*" for alias in node.names):
+                errors.append(f"imports * from {base}: name what is imported")
+            elif base in (PACKAGE, tools, package) or package.startswith(base + "."):
+                for alias in node.names:  # a name of a package: a module of it, or what it offers
+                    imported(f"{base}.{alias.name}", imports_from=True)
+            else:
+                imported(base)
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            name = getattr(node, "id", None) or getattr(node, "attr", None)
+            of_sys = isinstance(node, ast.Attribute) and getattr(node.value, "id", None) == "sys"
+            if (name in _IMPORT_NAMES and (isinstance(node, ast.Name) or name == "import_module")) or (
+                of_sys and name == "modules"
+            ):
+                errors.append(f"uses {name}: a harness imports with import statements only")
+    return modules, errors
+
+
+def harness_modules(root, operator, harness):
+    """The names of the modules a harness consists of: itself and the ones beside it that it imports,
+    directly or through another. Empty when there is no such harness."""
+    todo, seen = [harness], set()
+    while todo:
+        name = todo.pop()
+        path = harness_path(root, operator, name)
+        if name not in seen and path.is_file():
+            seen.add(name)
+            todo += _harness_imports(path, operator)[0]
+    return seen
+
+
+def harness_import_errors(root):
+    """The imports no harness may have: of a Cell, of other code of the package than the names
+    ``primus_turbo.kernels`` offers, and any that ``harness_modules`` cannot follow. An
+    ``__init__.py`` is a docstring only, because the hash of a harness does not include it."""
+    errors = []
+    for path in sorted(Path(root).glob(f"{KERNELS}/*/{HARNESS}/*.py")):
+        label = path.relative_to(root).as_posix()
+        errors += [f"{label}: {e}" for e in _harness_imports(path, path.parents[1].name)[1]]
+        if path.name == "__init__.py":
+            try:
+                body = ast.parse(path.read_text(encoding="utf-8")).body
+            except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+                continue  # reported above
+            if body and (len(body) > 1 or ast.get_docstring(ast.Module(body, [])) is None):
+                errors.append(f"{label}: holds a docstring only; put code in a module")
+    return errors
+
+
 def harness_constants(root, operator, harness):
     """``(constants, error)`` of a harness (``harness_path``) under ``root``: its module-level
     ``FIELDS``, ``LAYOUTS`` and ``PRECISIONS`` as lists of names, read from the source without
@@ -985,7 +1077,7 @@ def check(root=PACKAGE_ROOT):
     missing or cyclic components, implementation code reaching into another Cell (Python imports and
     native includes) or into undeclared legacy code, Cells that do not use the shape fields, layouts
     and precisions of their operator's harness (or, without one, the shape fields of the operator's
-    other Cells), unreadable or incomplete records, and anything under ``common/`` depending on a
+    other Cells), harnesses with an import they must not have, unreadable or incomplete records, and anything under ``common/`` depending on a
     Cell."""
     root = Path(root).resolve()
     errors = layout_errors(root)
@@ -994,6 +1086,7 @@ def check(root=PACKAGE_ROOT):
     for cell in cells:
         errors += boundary_errors(cell) + _results_errors(cell)
     harness, with_harness = harness_errors(root, cells)
+    errors += harness_import_errors(root)
     errors += harness + shape_field_errors([c for c in cells if (c.operator, c.harness) not in with_harness])
     components, graph = component_paths(root), {}
     for path in components:

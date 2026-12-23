@@ -13,7 +13,8 @@ reference, the verdict (``check``), the timing protocol (``PROTOCOL``, ``bench``
 of a native entry (``NATIVE_SIGNATURE``, ``bind_native``). Its docstring is the contract. A Cell's
 tests and benchmark call it, so that Cells are judged the same way and their times can be compared.
 
-A harness is handed callables: it selects, builds and loads nothing, and knows no Cell. Importing one
-imports no framework and touches no GPU. The rules for changing one are in
+A harness is given a Cell's entry as a callable. It may read any Cell's manifest and ask its ``supports``
+through ``primus_turbo.kernels``, but it depends on no particular Cell, holds no kernel algorithm, and
+does not decide which Cell runs. Importing one imports no framework and touches no GPU. The rules for changing one are in
 ``primus_turbo/kernels/README.md``. This is internal; to call a GEMM, use ``primus_turbo.pytorch.ops``.
 """

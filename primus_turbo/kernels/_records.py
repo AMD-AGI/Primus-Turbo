@@ -18,7 +18,6 @@ record for the source and the harness of today.
 
 import hashlib
 import json
-import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -32,7 +31,7 @@ from primus_turbo.kernels._cell import (
     RESULTS,
     CellError,
     _yaml,
-    harness_module,
+    harness_modules,
     harness_path,
     load,
     load_component,
@@ -87,17 +86,11 @@ def source_hash(cell_dir, root=None):
 
 def harness_hash(cell):
     """sha256 over the harness that judges a Cell (``_harness/<harness>.py`` and the modules beside
-    it that it imports): what "correct" and the operands of a call mean. None for a Cell without one."""
-    todo, files = [cell.harness], {}
-    imports = re.compile(rf"^from {re.escape(harness_module(cell.operator))} import (\w+)", re.MULTILINE)
-    while todo:
-        name = todo.pop()
-        path = harness_path(cell.root, cell.operator, name)
-        if name not in files and path.is_file():
-            files[name] = path.read_bytes()
-            todo += imports.findall(files[name].decode())
-    if not files:
+    it that it imports, directly or through another): what "correct" and the operands of a call mean. None for a Cell without one."""
+    names = harness_modules(cell.root, cell.operator, cell.harness)
+    if not names:
         return None
+    files = {name: harness_path(cell.root, cell.operator, name).read_bytes() for name in names}
     digest = hashlib.sha256()
     for name in sorted(files):
         digest.update(name.encode() + b"\0" + files[name] + b"\0")

@@ -52,6 +52,18 @@ FLYDSL = "gemm/gfx950/bf16_nt_one_group_flydsl"
 
 
 @pytest.fixture(autouse=True)
+def only_the_cells_of_this_file(monkeypatch):
+    """The tests name the Cell they expect. A Cell added later, maybe with narrower shapes, is no
+    candidate here, so adding one edits nothing in this file."""
+    real = gemm_cell._automatic
+    monkeypatch.setattr(
+        gemm_cell,
+        "_automatic",
+        lambda cell: cell.kernel_id in (HIPBLASLT, HIPKITTENS, TRITON, FLYDSL) and real(cell),
+    )
+
+
+@pytest.fixture(autouse=True)
 def restore_backend_settings():
     yield
     set_kernel_cells(None)  # also clears the tune caches

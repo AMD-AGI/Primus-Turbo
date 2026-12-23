@@ -54,11 +54,13 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
 6. **Its own evidence.** Each Cell is checked against a reference that shares no code with a kernel,
    and timed with its baselines in one run. Records count for the source they were made from, never
    for another Cell; after a change, record again.
-7. **One harness per contract, for all teams.** The Cells of one signature call the same harness, so
-   nobody defines alone what correct means or how time is measured. A harness knows no Cell. It
-   changes in a PR of its own that records every Cell it judges again. Changed timing gets a new
-   protocol name, and times of different protocols are not compared. A bug found in one Cell
-   becomes a case of the harness: the code of the Cells is not shared, the case is.
+7. **One harness per contract, for all teams.** The Cells of one signature call the same harness,
+   so nobody defines alone what correct means or how time is measured. It holds the signature and
+   its native binding, layouts, precisions, the compatibility check, reference, bounds and timing.
+   It may read manifests, but imports no Cell, holds no kernel algorithm and does not choose which
+   Cell runs. It changes in a PR of its own that records every Cell it judges again. Changed timing
+   gets a new protocol name, and times of different protocols are not compared. A bug found in one
+   Cell becomes a case of the harness: the code of the Cells is not shared, the case is.
 8. **No hidden work or state.** Importing compiles, allocates and initializes nothing. State between
    calls is an explicit context that the caller creates and releases.
 9. **Isolated PRs.** One Cell per PR: no other Cell, dispatcher, build or public API on the side.

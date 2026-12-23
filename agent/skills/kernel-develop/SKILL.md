@@ -33,9 +33,12 @@ change, is in [the design page](../../../docs/design/kernel_cells.md#where-does-
 | **Existing Cell** | that Cell's directory, contract unchanged | the same on the final source, plus old against new version in one run, no claimed shape lost. If production runs the Cell, also the public operator's tests |
 | **Legacy migration** | the legacy file, the lines that call it, the Cell | same results and no slower than the old code, which is then deleted. Only as a phase of #879 |
 | **Common component** | `primus_turbo/common/<component>/` | every dependent Cell is validated and recorded again |
+| **New operator** | `kernels/<operator>/README.md` and `_harness/`, its row in `kernels/README.md`, the harness's tests | the harness accepts a correct kernel and rejects each kind of wrong one; its Cells follow, one PR each |
+| **Harness** | `kernels/<operator>/_harness/` and its tests | every Cell it judges is recorded again |
 
 The path below is written for a new Cell; [what differs](#the-other-kinds) for the others follows it.
-If the task turns out to need a harness, a dispatcher, a runtime, the build or a public operator,
+Taking an operator's Cells into production dispatch is a separate change too. If the task turns out
+to need a harness, a dispatcher, a runtime, the build or a public operator,
 stop and raise that as a separate change. Cells reach a public operator so far only for the bf16 /
 fp16 / fp32 GEMM; a kernel that must serve another operator today follows
 [develop-feature](../primus-turbo-develop/develop-feature/SKILL.md) instead.
@@ -101,14 +104,16 @@ Each step is a question to answer before moving on.
    `pass`: any later edit to the manifest, `src/`, a component or the harness makes it stale, and
    a stale Cell is left out of automatic selection
    ([what counts](../../../primus_turbo/kernels/_records.py)). Put what
-   another agent could reuse (what worked, under which conditions, and what did not) in the
-   [knowledge base](../kernel-optimize/knowledge/).
+   another agent could reuse (what worked, under which conditions, and what did not) in the PR
+   description. The [knowledge base](../kernel-optimize/knowledge/) is shared: it is updated in a
+   PR of its own.
 9. **Does it run where it will be used?** For a Cell of the `gemm` harness, pin it
    (`PRIMUS_TURBO_GEMM_BACKEND="BF16:<kernel id>"`) and call `turbo.ops.gemm`; `dispatch_report()`
    must name it. A pin never falls back, so a `RuntimeError` here means that `supports` accepts what
    the kernel refuses: fix the Cell. A native Cell also builds alone, from an empty
    `PRIMUS_TURBO_KERNEL_CACHE`.
-10. **Submit.** One Cell, nothing else in the diff, READMEs included: `list` finds it by its manifest. `check`, `pre-commit`, the Cell's tests on GPU.
+10. **Submit.** One Cell, nothing else in the diff, READMEs included: `list` finds it by its
+   manifest. `check`, `pre-commit`, the Cell's tests on GPU.
    Self-review with [kernel-review](../kernel-review/SKILL.md). In the PR: the kernel ID and its
    claims, the commands and their real output, what was not run and why, known limits, and
    `Part of #879`. Do not merge your own PR.
@@ -149,10 +154,13 @@ in that Cell.
 - **A bug that may exist elsewhere.** Fix it in your Cell, say in the PR which Cells may share it
   (`parent` and `provenance` show the relatives), set one that is confirmed wrong to
   `status: archived` until it is fixed,
-  and add the case that exposes it to the operator's shared tests so every Cell meets it. Changing
+  and propose the case that exposes it for the operator's harness, as a PR of its own, so every
+  Cell meets it. Changing
   the other Cells is separate work, validated per Cell.
 - **The harness does not fit.** A layout, precision or shape field it does not define is added
-  to the harness in a PR of its own, first; it changes what every record of the operator means.
+  to the harness in a PR of its own, first; it changes what every record of the operator means. A
+  harness defines the call, what is correct and how time is measured. It never holds kernel
+  algorithm, imports a Cell, calls another Cell in place of the one under test, or picks a kernel.
 - **Name.** `<precision>_<layout>_<specialization>_<backend>[_<variant>]`, each part only when it
   helps: `bf16_nt_persistent_triton`, `bf16_nt_small_m_flydsl`, `bf16_nt_4096x4096x4096_hip`
   ([naming](../../../primus_turbo/kernels/README.md#layout-and-names)).
