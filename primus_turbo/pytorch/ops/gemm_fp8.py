@@ -552,7 +552,9 @@ def _mx1250_gemm(a, a_scale_inv, trans_a, b, b_scale_inv, trans_b, out_dtype, tr
     accum = kwargs.get("inplace_add_to_out", False)
     out = kwargs.get("out") if accum else None
     assert not trans_a and trans_b and not trans_c and (out is not None or not accum)
-    res = mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out)
+    # allow_overwrite: a fused weight's main_grad has this wgrad as its only writer, so the first write of a step
+    # may replace it (PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT); the custom op's path always adds.
+    res = mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out, allow_overwrite=accum)
     if res is None:
         kwargs["default_backend"] = BackendType.FLYDSL.value
         args = (a, a_scale_inv, trans_a, b, b_scale_inv, trans_b, out_dtype, trans_c)
