@@ -23,7 +23,10 @@ from primus_turbo.pytorch.core.backend import (
 )
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity, float4_e2m1fn_x2
 from primus_turbo.pytorch.core.utils import is_gfx942, is_gfx950
-from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_stock import aiter_gemm_a4w4
+from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_stock import (
+    aiter_gemm_a4w4,
+    fp4_gemm_out_fits,
+)
 
 
 def ceil_div(a, b):
@@ -99,6 +102,8 @@ class GEMMFP4HipBLASLtBackend(KernelBackend):
         # reject rather than silently drop the bias, so dispatch falls through instead.
         supported &= kwargs.get("bias") is None
         supported &= not is_gfx942()
+        written_dtype = out.dtype if inplace_add_to_out and out is not None else out_dtype
+        supported &= fp4_gemm_out_fits(a, b, written_dtype)  # see FP4_GEMM_MAX_OUT_BYTES
         # check ScalingGranularity
         supported &= granularity in GEMMFP4HipBLASLtBackend.SUPPORTED_GRANULARITIES
         # check dtype
@@ -193,6 +198,7 @@ class GEMMFP4AITERBackend(KernelBackend):
         supported &= kwargs.get("bias") is None
         # TODO(ruibin): add gfx1250 support for aiter backend.
         supported &= is_gfx950()
+        supported &= fp4_gemm_out_fits(a, b, out_dtype)  # see FP4_GEMM_MAX_OUT_BYTES
         # check ScalingGranularity
         supported &= granularity in GEMMFP4AITERBackend.SUPPORTED_GRANULARITIES
         # check dtype

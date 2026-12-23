@@ -161,15 +161,26 @@ Constraints of this mode:
   the FlyDSL kernel only when `M` and `N` are multiples of 64, and the op's padded `M` always is one. So the bytes
   match when `M` is a multiple of 64; otherwise the gradients can be another stochastic rounding of the same
   values.
-- A call whose `M` is already a multiple of 128 is not copied; an
-  unaligned one copies `x`, the output gradient and the output, and runs the GEMMs on up to 127 extra rows, which
-  matters only for small `M`.
-- Size limit: `x` (`M * K`, with `M` rounded up to 128) must have fewer than 2**31 elements. At that size the
-  backward GEMMs on `x`'s side fail: hipBLASLt finds no FP4 algorithm, and AITER's FP4 GEMM writes wrong rows into
-  dX (FlyDSL is correct, but default dispatch can pick either of the others). Checked in forward (same conditions
-  as above), with either `use_preshuffle` value: a larger call raises `ValueError` before any kernel runs. There is
-  no setting that avoids it; split the micro-batch (fewer tokens per call). For example `M = 131072` with
-  `K = 16384` is refused and `M = 130048` is accepted. The gradient (`M * N`) has no such limit.
+- A call whose `M` is already a multiple of 128 is not copied. An unaligned one copies `x`, the output gradient
+  and the output, which costs memory traffic in proportion to their size, and runs the GEMMs on up to 127 extra
+  rows, which matters only for small `M`. Keep token counts multiples of 128 where the model allows it.
+- Size limits: the backward GEMMs write dX (`M * K`, with `M` rounded up to 128) and dW (`N * K`). An FP4 GEMM
+  output of 2**32 bytes or more (2**31 elements of `bfloat16` or `float16`, 2**30 of `float32`) is refused by the
+  hipBLASLt backend (it finds no algorithm) and the AITER backend (it writes wrong rows), in `gemm_fp4` too, so
+  dispatch runs it on FlyDSL. Where FlyDSL cannot take it,
+  the call is refused in forward (same conditions as above) with `ValueError`, before any kernel runs:
+  - with `fp4_backward.use_preshuffle=True` (only AITER takes preshuffled operands), when dX or dW reaches
+    2**31 elements: for example `M = 131072` with `K = 16384`. Use `use_preshuffle=False`, or split the
+    micro-batch (fewer tokens per call);
+  - with `fuse_bgrad_accum_pattern` into a `main_grad` whose dtype is not the output's, fp32 for example
+    (FlyDSL accumulates only into the output's 16-bit dtype, so only hipBLASLt takes it), when dW reaches
+    2**32 bytes of `main_grad`: 2**30 elements of `float32`.
+
+  Operand sizes are not limited: the output gradient (`M * N`) past 2**31 elements runs on every backend.
+- The one-read quantizer (`quantize_fp8_with_fp4_trans`, which quantizes `x` and the weight in forward) runs its
+  fused FlyDSL kernel for `bfloat16` inputs on gfx950 whose two dimensions are multiples of 64, without
+  `use_preshuffle` (shuffled recipes). Every other input runs two quantizer calls, the MXFP8 row copy and the
+  MXFP4 column copy, so it reads its input twice; the op logs this once per shape at INFO level.
 - Only the dense `gemm_fp8` reads these fields. `grouped_gemm_fp8` and `grouped_mlp_fp8` raise `ValueError` for a
   config that sets them, so a config shared with grouped layers cannot give MXFP4 gradients on dense layers and
   MXFP8 on experts.

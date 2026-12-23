@@ -630,10 +630,11 @@ def quantize_fp8_with_fp4_trans(
            is quantized to zeros.
         7. NaN and Inf inputs are outside the byte-exact contract (the one-read kernel and the HIP kernel may
            differ on them).
-        8. With ``use_sr`` on the column recipe the op advances a hidden seed counter: it is not safe under
-           ``torch.compile`` (identical calls may be merged) or CUDA graph capture (the seed is frozen).
-        9. ``x`` must be a CUDA tensor on the current device. Under ``torch.compile`` a CPU tensor is
-           rejected by the custom-op dispatcher instead of raising ``ValueError``.
+        8. With ``use_sr`` on the column recipe the op advances a hidden seed counter, so it raises under
+           ``torch.compile`` (identical calls could be merged) and during CUDA graph capture (the seed would be
+           frozen). Call it eagerly, outside capture, as ``gemm_fp8`` does for gradient stochastic rounding.
+        9. ``x`` must be a CUDA tensor on the current device (``ValueError`` otherwise). Under ``torch.compile``
+           a CPU tensor is rejected by the custom-op dispatcher instead.
     """
     if granularity != ScalingGranularity.MX_BLOCKWISE:
         raise NotImplementedError(
@@ -647,7 +648,24 @@ def quantize_fp8_with_fp4_trans(
     )
     if scaling_recipe.use_rht or scaling_recipe.use_sr:
         raise ValueError("MXFP8 row-wise quantization supports neither use_rht nor use_sr")
+    if scaling_recipe_for_trans.use_sr and (
+        torch.compiler.is_compiling()
+        or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+    ):
+        raise RuntimeError(
+            "quantize_fp8_with_fp4_trans with use_sr on the column recipe draws a new host-side seed per call: "
+            "it cannot run under torch.compile (identical calls could be merged) or CUDA graph capture (the seed "
+            "would be frozen). Call it eagerly, outside capture."
+        )
     _check_mxfp8_mxfp4_dual_args(x, out_dtype, scale_rounding_mode)  # before the device dispatch
+    if not (torch.compiler.is_compiling() or is_fake(x) or x.is_meta):
+        if not x.is_cuda:
+            raise ValueError(f"The input tensor must be a CUDA tensor but got device {x.device}.")
+        if x.device.index != torch.cuda.current_device():
+            raise ValueError(
+                "The input tensor must be a CUDA tensor on the current device "
+                f"(cuda:{torch.cuda.current_device()}), but got device {x.device}."
+            )
     # Eager calls skip the custom-op dispatch, whose host overhead dominates small inputs; tracing
     # (torch.compile, fake tensors) goes through the registered op.
     op = (

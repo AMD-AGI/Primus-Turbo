@@ -300,34 +300,119 @@ def test_unservable_shape_raises_in_forward_not_in_backward(m, n):
         gemm_fp8(x, w, trans_b=True, out_dtype=x0.dtype, config=_mx8_fp4_bwd())
 
 
-@pytest.mark.parametrize("use_preshuffle", [False, True])
-def test_x_of_2p31_elements_is_refused_in_forward(use_preshuffle):
-    """x [M, K] of 2**31 elements: the backward GEMMs on x's side cannot run it (hipBLASLt finds no algorithm,
-    AITER writes wrong dX rows). The forward raises a ValueError first, with either setting, before any kernel
-    runs (meta tensors: no kernel could), and the message does not suggest turning the preshuffle off."""
-    m, n, k, operand = 131072, 2048, 16384, "a [M, K]"
+@pytest.mark.parametrize(
+    "m, n, k, output",
+    [(131072, 2048, 16384, "dX [M, K]"), (1024, 131072, 16384, "dW [N, K]")],
+    ids=["dX_2p31", "dW_2p31"],
+)
+def test_preshuffled_backward_output_of_2p31_elements_is_refused_in_forward(m, n, k, output):
+    """With use_preshuffle only AITER can run the backward GEMMs, and it refuses an output of 2**31 elements: the
+    forward raises a ValueError first, before any kernel runs (meta tensors: no kernel could), naming the output
+    and the way round it."""
     x = torch.empty((m, k), dtype=torch.bfloat16, device="meta", requires_grad=True)
     w = torch.empty((n, k), dtype=torch.bfloat16, device="meta", requires_grad=True)
-    config = _mx8_fp4_bwd(Float4QuantConfig(use_preshuffle=use_preshuffle))
+    config = _mx8_fp4_bwd(Float4QuantConfig(use_preshuffle=True))
     with pytest.raises(ValueError, match=r"2\*\*31") as info:
         gemm_fp8(x, w, trans_b=True, out_dtype=torch.bfloat16, config=config)
     message = str(info.value)
-    assert operand in message
-    assert "use_preshuffle=False" not in message and "without" not in message  # no way round it
-    assert "Split the micro-batch" in message
+    assert output in message
+    assert "use_preshuffle=False" in message and "split the micro-batch" in message
+
+
+@pytest.mark.parametrize("use_preshuffle", [False, True])
+@pytest.mark.parametrize(
+    "m, n, k",
+    [(130048, 2048, 16384), (130048, 16384, 2048), (131072, 16384, 2048), (1024, 131008, 16384)],
+    ids=["x_below", "dY_below", "dY_2p31", "dW_below"],
+)
+def test_shapes_the_size_check_accepts(m, n, k, use_preshuffle):
+    """130048 x 16384 = 2,130,706,432 elements is below 2**31, and grad_out [M, N] has no limit: the size check
+    raises nothing (shape-only), with either setting."""
+    x = torch.empty((m, k), dtype=torch.bfloat16, device="meta")
+    w = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
+    _gemm_fp8_module._check_fp4_backward_servable(x, w, use_preshuffle)
 
 
 @pytest.mark.parametrize(
-    "m, n, k",
-    [(130048, 2048, 16384), (130048, 16384, 2048), (131072, 16384, 2048)],
-    ids=["x_below", "dY_below", "dY_2p31"],
+    "m, n, k", [(131072, 2048, 16384), (1024, 131072, 16384)], ids=["dX_2p31", "dW_2p31"]
 )
-def test_shapes_the_size_check_accepts(m, n, k):
-    """130048 x 16384 = 2,130,706,432 elements is below 2**31, and grad_out [M, N] has no limit: the size guard
-    raises nothing (shape-only)."""
+def test_backward_outputs_of_2p31_elements_pass_the_forward_check_without_preshuffle(m, n, k):
+    """Without use_preshuffle the dispatcher runs such an output on FlyDSL, so the forward does not refuse it."""
     x = torch.empty((m, k), dtype=torch.bfloat16, device="meta")
     w = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
-    _gemm_fp8_module._check_fp4_backward_servable(x, w)
+    _gemm_fp8_module._check_fp4_backward_servable(x, w, False)
+
+
+def test_size_check_reads_the_layout_first():
+    """A layout the MX path does not take (trans_b=False) gets the layout error, not a misleading N error from
+    reading b [K, N] as [N, K]."""
+    x = torch.empty((256, 272), dtype=torch.bfloat16, device="meta", requires_grad=True)
+    w = torch.empty((272, 256), dtype=torch.bfloat16, device="meta", requires_grad=True)
+    # trans_b=False: no N error
+    _gemm_fp8_module._check_fp4_backward_call(x, w, False, False, _mx8_fp4_bwd(), torch.bfloat16)
+    with pytest.raises(ValueError, match="multiple of 32"):
+        _gemm_fp8_module._check_fp4_backward_call(x, w, False, True, _mx8_fp4_bwd(), torch.bfloat16)
+
+
+def test_fp4_backends_refuse_outputs_of_2p31_elements():
+    """hipBLASLt and AITER refuse an FP4 GEMM whose output has 2**31 elements or more (FlyDSL does not), in the
+    stock implementation and in the one the selector loaded. Importing the other packaged implementation would
+    register ``primus_turbo::gemm_fp4_impl`` again and switch the process to it, so it is not imported here."""
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as selector
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl_stock
+
+    impls = {gemm_fp4_impl_stock, selector._implementation}
+
+    def ops(m, n, k=8192):
+        a = torch.empty((m, k // 2), dtype=torch.float4_e2m1fn_x2, device="meta")
+        b = torch.empty((n, k // 2), dtype=torch.float4_e2m1fn_x2, device="meta")
+        return a, b
+
+    for impl in impls:
+        assert impl.fp4_gemm_out_fits(*ops(262144 - 128, 8192), torch.bfloat16)
+        assert not impl.fp4_gemm_out_fits(*ops(262144, 8192), torch.bfloat16)
+        assert impl.fp4_gemm_out_fits(*ops(131072 - 128, 8192), torch.float32)
+        assert not impl.fp4_gemm_out_fits(*ops(131072, 8192), torch.float32)
+    if not torch.cuda.is_available():
+        return
+    require_mxfp4()
+    args = dict(trans_a=False, trans_b=True, out_dtype=torch.bfloat16, trans_c=False)
+    for impl in impls:
+        for backend in (impl.GEMMFP4HipBLASLtBackend, impl.GEMMFP4AITERBackend):
+            for m, fits in ((262144 - 128, True), (262144, False)):
+                a, b = ops(m, 8192)
+                scale = torch.empty((1, 1), dtype=torch.uint8, device="meta")
+                got = backend.can_handle(
+                    a, scale, b=b, b_scale_inv=scale, granularity=ScalingGranularity.MX_BLOCKWISE, **args
+                )
+                if fits:
+                    continue  # other conditions (the device) decide; only the refusal is pinned
+                assert got is False, (impl.__name__, backend.__name__)
+        # hipBLASLt accumulating into an fp32 buffer: the limit is on its bytes, 2**30 elements
+        a, b = ops(131072, 8192)
+        acc = torch.empty((131072, 8192), dtype=torch.float32, device="meta")
+        scale = torch.empty((1, 1), dtype=torch.uint8, device="meta")
+        got = impl.GEMMFP4HipBLASLtBackend.can_handle(
+            a,
+            scale,
+            b=b,
+            b_scale_inv=scale,
+            granularity=ScalingGranularity.MX_BLOCKWISE,
+            inplace_add_to_out=True,
+            out=acc,
+            **args,
+        )
+        assert got is False, impl.__name__
+
+
+def _free_gib() -> float:
+    """Free GPU memory, after returning this process's cached blocks (earlier tests on the same worker would
+    otherwise count as used)."""
+    import gc
+
+    gc.collect()
+    torch.cuda.empty_cache()
+    return torch.cuda.mem_get_info()[0] / 2**30
 
 
 def test_grad_out_past_2p31_elements_runs():
@@ -336,8 +421,7 @@ def test_grad_out_past_2p31_elements_runs():
     summation order."""
     require_mxfp4()
     require_mxfp8()
-    free, _ = torch.cuda.mem_get_info()
-    if free < 48 * 2**30:
+    if _free_gib() < 48:
         pytest.skip("needs about 48 GiB of free GPU memory")
     m, n, k = 262144 + 1024, 8192, 1024  # 2**31 + 2**23 elements in grad_out; halves of 131584 rows
     assert m * n > 2**31
@@ -352,6 +436,102 @@ def test_grad_out_past_2p31_elements_runs():
         dw_sum += dw_h.float()
         del out_h, dx_h, dw_h
     assert ((dw.float() - dw_sum).norm() / dw_sum.norm()).item() < 1e-2
+
+
+def test_x_past_2p31_elements_runs_on_flydsl():
+    """x [M, K] past 2**31 elements without preshuffle: dX [M, K] has 2**31 elements or more, which hipBLASLt and
+    AITER refuse, so dispatch runs it on FlyDSL. The output and dX equal the same call on the two row halves, with
+    the backward pinned to FlyDSL (the halves fit every backend), byte for byte, and dW the sum of the halves' dW to
+    within the summation order."""
+    require_mxfp4()
+    require_mxfp8()
+    if _free_gib() < 48:
+        pytest.skip("needs about 48 GiB of free GPU memory")
+    m, n, k = 262144 + 1024, 1024, 8192  # x and dX: 2**31 + 2**23 elements; halves of 131584 rows
+    assert m * k > 2**31
+    x0, w0, dy = _inputs(m, n, k, seed=6)
+    out, dx, dw = _fwd_bwd(gemm_fp8, _mx8_fp4_bwd(), x0, w0, dy)
+    flydsl = _mx8_fp4_bwd(Float4QuantConfig(default_backend=BackendType.FLYDSL))
+    h = m // 2
+    dw_sum = torch.zeros_like(dw, dtype=torch.float32)
+    for rows in (slice(0, h), slice(h, m)):
+        out_h, dx_h, dw_h = _fwd_bwd(gemm_fp8, flydsl, x0[rows], w0, dy[rows])
+        assert torch.equal(out[rows], out_h) and torch.equal(dx[rows], dx_h)
+        dw_sum += dw_h.float()
+        del out_h, dx_h, dw_h
+    assert ((dw.float() - dw_sum).norm() / dw_sum.norm()).item() < 1e-2
+
+
+def test_weight_gradient_past_2p31_elements_runs_on_flydsl():
+    """w and dW [N, K] past 2**31 elements without preshuffle: hipBLASLt and AITER refuse the dW GEMM, so dispatch
+    runs it on FlyDSL. The output columns and dW rows equal the same call on the two halves of the weight's rows,
+    with the backward pinned to FlyDSL, byte for byte (they are independent), and dX the sum of the halves' dX to
+    within the summation order."""
+    require_mxfp4()
+    require_mxfp8()
+    if _free_gib() < 48:
+        pytest.skip("needs about 48 GiB of free GPU memory")
+    m, n, k = 1024, 131072 + 1024, 16384  # w and dW: 2**31 + 2**24 elements; halves of 66048 rows
+    assert n * k > 2**31
+    x0, w0, dy = _inputs(m, n, k, seed=7)
+    out, dx, dw = _fwd_bwd(gemm_fp8, _mx8_fp4_bwd(), x0, w0, dy)
+    flydsl = _mx8_fp4_bwd(Float4QuantConfig(default_backend=BackendType.FLYDSL))
+    h = n // 2
+    dx_sum = torch.zeros_like(dx, dtype=torch.float32)
+    for rows in (slice(0, h), slice(h, n)):
+        out_h, dx_h, dw_h = _fwd_bwd(gemm_fp8, flydsl, x0, w0[rows], dy[:, rows].contiguous())
+        assert torch.equal(out[:, rows], out_h) and torch.equal(dw[rows], dw_h)
+        dx_sum += dx_h.float()
+        del out_h, dx_h, dw_h
+    assert ((dx.float() - dx_sum).norm() / dx_sum.norm()).item() < 1e-2
+
+
+def test_gemm_fp4_output_past_2p31_elements_is_correct():
+    """gemm_fp4 with an output of 2**31 elements or more, on default dispatch: hipBLASLt and AITER refuse it (AITER
+    would write wrong rows), and the result equals FlyDSL's on the two row halves byte for byte."""
+    require_mxfp4()
+    if _free_gib() < 32:
+        pytest.skip("needs about 32 GiB of free GPU memory")
+    m, n, k = 262144 + 1024, 8192, 1024  # out: 2**31 + 2**23 elements
+    x0, w0, _ = _inputs(m, n, k, seed=8)
+    # The halves fit every backend: pin the one the full-size call dispatches to
+    flydsl = Float4QuantConfig(default_backend=BackendType.FLYDSL)
+    with torch.no_grad():
+        out = gemm_fp4(x0, w0, trans_b=True, out_dtype=x0.dtype, config=Float4QuantConfig())
+        h = m // 2
+        for rows in (slice(0, h), slice(h, m)):
+            assert torch.equal(
+                out[rows], gemm_fp4(x0[rows], w0, trans_b=True, out_dtype=x0.dtype, config=flydsl)
+            )
+
+
+@pytest.mark.parametrize(
+    "n, dtype, refused",
+    [
+        (131072, torch.float32, True),
+        (131072, torch.float16, True),
+        (131072, torch.bfloat16, False),
+        (65536 + 1024, torch.float32, True),
+        (65536 - 64, torch.float32, False),
+    ],
+    ids=["fp32_2p31", "fp16_2p31", "bf16_2p31", "fp32_2p30", "fp32_below_2p30"],
+)
+def test_fused_accumulation_of_a_large_dw(n, dtype, refused):
+    """With fuse_bgrad_accum_pattern, a dW [N, K] accumulated into a main_grad of another dtype than the (bf16)
+    output runs on hipBLASLt only (FlyDSL accumulates only into the output's dtype), which refuses an output of
+    2**32 bytes or more: 2**31 fp16 or 2**30 fp32 elements. The forward raises first. Into a main_grad of the
+    output's dtype FlyDSL can, so the forward check passes it (shape-only)."""
+    x = torch.empty((256, 16384), dtype=torch.bfloat16, device="meta", requires_grad=True)
+    w = torch.empty((n, 16384), dtype=torch.bfloat16, device="meta", requires_grad=True)
+    w.main_grad = torch.empty(w.shape, dtype=dtype, device="meta")
+    check = lambda: _gemm_fp8_module._check_fp4_backward_call(  # noqa: E731
+        x, w, False, True, _mx8_fp4_bwd(), torch.bfloat16, fuse_bgrad_accum_pattern="megatron"
+    )
+    if refused:
+        with pytest.raises(ValueError, match="main_grad"):
+            check()
+    else:
+        check()
 
 
 def test_shape_limits_do_not_apply_without_a_backward():

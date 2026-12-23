@@ -675,6 +675,39 @@ def _emit_dual_body(
         ob = arith.select(gcmb < (dpad >> 5), ob, fx.Int32(_OOB))
         return ob, arith.select(gcmb < (cpad >> 5), sc, fx.Int32(_OOB))
 
+    def _store_row_microblock(r_row, gcmb, rwords, rbiased):
+        """Store one row micro-block (FP4: 16 B, or row FP8: 32 B as two 16 B stores) and its E8M0 scale byte,
+        for tile row ``r_row`` and global micro-block column ``gcmb``."""
+        grow = _row0 + r_row
+        ob = grow * (dpad >> 3) + gcmb * 4 + gro if row_fp8 is None else grow * (dpad >> 2) + gcmb * 8 + gro
+        sc = (
+            grow * (cpad >> 5) + gcmb + grsc
+            if pack_row is None
+            # The canonical store is tile-relative (its SRD is re-based per tile); the
+            # packed slab is addressed whole, so this one needs the global row.
+            else mxfp4_packed_scale_byte(
+                r0 + r_row,
+                gcmb,
+                k128=pack_row["k128"],
+                kk=C >> 8,  # (C // 128) // 2, traced
+                b_ilv=pack_row["b_ilv"],
+                is_b=pack_row["is_b"],
+            )
+        )
+        if row_fp8 is not None:
+            ob_hi = ob + 4  # second 16 B of the micro-block's 32 fp8 bytes
+        if padded:
+            rwords, rbiased = _zero_pad_cmb(gcmb, rwords, rbiased)
+            ob, sc = _row_store_offs(gcmb, ob, sc)
+            if row_fp8 is not None:
+                ob_hi = arith.select(gcmb < (dpad >> 5), ob_hi, fx.Int32(_OOB))
+        if row_fp8 is None:
+            _store_words_vec4(orsrc, ob, rwords)
+        else:
+            _store_words_vec4(orsrc, ob, rwords[0:4])
+            _store_words_vec4(orsrc, ob_hi, rwords[4:8])
+        buffer_ops.buffer_store(arith.trunci(T.i8, rbiased & 0xFF), rscrsrc, sc)
+
     # ---- ROW phase: 32-elem microblocks along C, contiguous LDS (vec4 reads) ----
     if row_2d:
         # 2D-block amax: the scale spans a whole 32x32 tile = the 32 rows that
@@ -721,40 +754,7 @@ def _emit_dual_body(
                 rexp = _mxfp8_exponent(tile_amax, row_fp8)
                 rbiased = rexp + 127
                 rwords = _cvt_microblock_to_fp8(vf, rexp, row_fp8)
-            grow = _row0 + r_row
-            gcmb = cblk * _RMBC + cmb
-            ob = (
-                grow * (dpad >> 3) + gcmb * 4 + gro
-                if row_fp8 is None
-                else grow * (dpad >> 2) + gcmb * 8 + gro
-            )
-            sc = (
-                grow * (cpad >> 5) + gcmb + grsc
-                if pack_row is None
-                # The canonical store is tile-relative (its SRD is re-based per tile); the
-                # packed slab is addressed whole, so this one needs the global row.
-                else mxfp4_packed_scale_byte(
-                    r0 + r_row,
-                    gcmb,
-                    k128=pack_row["k128"],
-                    kk=C >> 8,  # (C // 128) // 2, traced
-                    b_ilv=pack_row["b_ilv"],
-                    is_b=pack_row["is_b"],
-                )
-            )
-            if row_fp8 is not None:
-                ob_hi = ob + 4  # second 16 B of the micro-block's 32 fp8 bytes
-            if padded:
-                rwords, rbiased = _zero_pad_cmb(gcmb, rwords, rbiased)
-                ob, sc = _row_store_offs(gcmb, ob, sc)
-                if row_fp8 is not None:
-                    ob_hi = arith.select(gcmb < (dpad >> 5), ob_hi, fx.Int32(_OOB))
-            if row_fp8 is None:
-                _store_words_vec4(orsrc, ob, rwords)
-            else:
-                _store_words_vec4(orsrc, ob, rwords[0:4])
-                _store_words_vec4(orsrc, ob_hi, rwords[4:8])
-            buffer_ops.buffer_store(arith.trunci(T.i8, rbiased & 0xFF), rscrsrc, sc)
+            _store_row_microblock(r_row, cblk * _RMBC + cmb, rwords, rbiased)
     else:
         for k in range_constexpr(_RROWTASK):
             task = k * BLK + tid
@@ -781,40 +781,7 @@ def _emit_dual_body(
                 rexp = _mxfp8_exponent(_microblock_amax_f(vf), row_fp8)
                 rbiased = rexp + 127
                 rwords = _cvt_microblock_to_fp8(vf, rexp, row_fp8)
-            grow = _row0 + r_row
-            gcmb = cblk * (_TC // 32) + cmb
-            ob = (
-                grow * (dpad >> 3) + gcmb * 4 + gro
-                if row_fp8 is None
-                else grow * (dpad >> 2) + gcmb * 8 + gro
-            )
-            sc = (
-                grow * (cpad >> 5) + gcmb + grsc
-                if pack_row is None
-                # The canonical store is tile-relative (its SRD is re-based per tile); the
-                # packed slab is addressed whole, so this one needs the global row.
-                else mxfp4_packed_scale_byte(
-                    r0 + r_row,
-                    gcmb,
-                    k128=pack_row["k128"],
-                    kk=C >> 8,  # (C // 128) // 2, traced
-                    b_ilv=pack_row["b_ilv"],
-                    is_b=pack_row["is_b"],
-                )
-            )
-            if row_fp8 is not None:
-                ob_hi = ob + 4  # second 16 B of the micro-block's 32 fp8 bytes
-            if padded:
-                rwords, rbiased = _zero_pad_cmb(gcmb, rwords, rbiased)
-                ob, sc = _row_store_offs(gcmb, ob, sc)
-                if row_fp8 is not None:
-                    ob_hi = arith.select(gcmb < (dpad >> 5), ob_hi, fx.Int32(_OOB))
-            if row_fp8 is None:
-                _store_words_vec4(orsrc, ob, rwords)
-            else:
-                _store_words_vec4(orsrc, ob, rwords[0:4])
-                _store_words_vec4(orsrc, ob_hi, rwords[4:8])
-            buffer_ops.buffer_store(arith.trunci(T.i8, rbiased & 0xFF), rscrsrc, sc)
+            _store_row_microblock(r_row, cblk * (_TC // 32) + cmb, rwords, rbiased)
 
     # ---- COL phase: thread = column, 32-row microblocks (strided LDS reads) ----
     c_col = tid

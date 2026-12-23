@@ -9,6 +9,7 @@ from typing import Optional, Tuple, Union
 import torch
 import triton
 
+from primus_turbo.common.logger import logger
 from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import (
     grouped_quant_mxfp8_raw,
     quant_mxfp8_raw,
@@ -1398,28 +1399,27 @@ def _mxfp8_mxfp4_dual_shapes(
     return (rows, cols_pad), s_row, (cols, rows_pad // 2), s_col
 
 
-def _mxfp8_mxfp4_dual_fused_eligible(
+def _mxfp8_mxfp4_dual_unfused_reason(
     x: torch.Tensor,
     row_shuffle_scale: bool,
     row_shuffle_out: bool,
     col_shuffle_scale: bool,
     col_shuffle_out: bool,
-) -> bool:
-    """True when the one-read FlyDSL kernel can produce all four tensors: bf16 on gfx950, both dims multiples
-    of 64 (the stock dual's tiling) and no shuffled (AITER-layout) output on either side."""
-    if (
-        x.dtype != torch.bfloat16
-        or is_gfx1250()
-        or row_shuffle_scale
-        or row_shuffle_out
-        or col_shuffle_scale
-        or col_shuffle_out
-    ):
-        return False
+) -> Optional[str]:
+    """None when the one-read FlyDSL kernel can produce all four tensors: bf16 on gfx950, both dims multiples
+    of 64 (the stock dual's tiling) and no shuffled (AITER-layout) output on either side. Otherwise why not."""
+    if x.dtype != torch.bfloat16:
+        return f"{x.dtype} input (the one-read kernel takes bfloat16)"
+    if is_gfx1250():
+        return "gfx1250 (the one-read kernel is gfx950 only)"
+    if row_shuffle_scale or row_shuffle_out or col_shuffle_scale or col_shuffle_out:
+        return "a shuffled (preshuffle) recipe"
     # The stock module itself, not the ``mxfp4_quant_kernel`` selector: ``FLUX_*`` settings must not swap the kernel.
     from primus_turbo.flydsl.quantization.mxfp4_quant_kernel_stock import dual_eligible
 
-    return dual_eligible(x.shape[0], x.shape[1], ScalingRecipe(), ScalingRecipe())
+    if not dual_eligible(x.shape[0], x.shape[1], ScalingRecipe(), ScalingRecipe()):
+        return "dimensions that are not both multiples of 64"
+    return None
 
 
 def _mxfp8_mxfp4_dual_fused(
@@ -1472,10 +1472,17 @@ def quantize_mxfp8_mxfp4_dual_eager(
     mxfp4_support, reason = check_mxfp4_support()
     assert mxfp4_support, reason
 
-    if _mxfp8_mxfp4_dual_fused_eligible(
+    unfused = _mxfp8_mxfp4_dual_unfused_reason(
         x, row_shuffle_scale, row_shuffle_out, col_shuffle_scale, col_shuffle_out
-    ):
+    )
+    if unfused is None:
         return _mxfp8_mxfp4_dual_fused(x, out_dtype, row_2d, col_2d, col_rht, col_sr, scale_rounding_mode)
+    # Once per shape and reason, so a caller can see that this input reads x twice (two quantizer calls).
+    logger.info(
+        f"quantize_fp8_with_fp4_trans: x {tuple(x.shape)} runs two quantizer calls, not the one-read kernel: "
+        f"{unfused}",
+        once=True,
+    )
 
     col_recipe = ScalingRecipe(
         use_2d_block=col_2d,
@@ -1488,9 +1495,24 @@ def quantize_mxfp8_mxfp4_dual_eager(
         use_2d_block=row_2d, shuffle_scale=row_shuffle_scale, shuffle_out=row_shuffle_out
     )
     x_fp8, s_row = quantize_mxfp8_impl(x, out_dtype, 1, MXFP8_BLOCK_SIZE, False, row_recipe)
-    _, _, x_fp4_col, s_col = quantize_mxfp4_impl(
-        x, float4_e2m1fn_x2, None, MXFP4_BLOCK_SIZE, True, ScalingRecipe(), col_recipe, scale_rounding_mode
-    )
+    if col_sr:
+        # The dual call, whose column random draws are the ones quantize_fp4_with_trans makes
+        _, _, x_fp4_col, s_col = quantize_mxfp4_impl(
+            x,
+            float4_e2m1fn_x2,
+            None,
+            MXFP4_BLOCK_SIZE,
+            True,
+            ScalingRecipe(),
+            col_recipe,
+            scale_rounding_mode,
+        )
+    else:
+        # The column copy alone ([C, R_pad / 2], as the dual writes it), without the FP4 row copy the dual would
+        # also make and this op would drop
+        x_fp4_col, s_col = quantize_mxfp4_impl(
+            x, float4_e2m1fn_x2, 0, MXFP4_BLOCK_SIZE, False, col_recipe, None, scale_rounding_mode
+        )
     return x_fp8, s_row, x_fp4_col, s_col
 
 

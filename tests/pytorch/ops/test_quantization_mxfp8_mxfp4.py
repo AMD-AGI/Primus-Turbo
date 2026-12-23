@@ -177,8 +177,10 @@ def test_forced_fallback_equals_fused(shape, r4, r8, monkeypatch):
 
     x = _data(shape, seed=6)
     fused = _fused(x, float8_e4m3, r8, r4, 1)
-    monkeypatch.setattr(impl, "_mxfp8_mxfp4_dual_fused_eligible", lambda *a, **k: False)
+    monkeypatch.setattr(impl, "_mxfp8_mxfp4_dual_unfused_reason", lambda *a, **k: "forced by the test")
+    calls = _spy(monkeypatch)
     _assert_bytes_equal(fused, _fused(x, float8_e4m3, r8, r4, 1), "fused vs forced fallback")
+    assert calls == []  # the fallback ran, not the one-read kernel
 
 
 def _edge_input():
@@ -255,6 +257,10 @@ def test_det_quantize_fp8_with_fp4_trans(request, det_seed, r8, r4, shape):
 
 
 def _free_gib():
+    import gc
+
+    gc.collect()
+    torch.cuda.empty_cache()  # this process's cached blocks (earlier tests on the same worker) count as free
     return torch.cuda.mem_get_info()[0] / 2**30
 
 
@@ -488,6 +494,33 @@ def test_validation_arguments():
     for bad_dt in (torch.float16, torch.float8_e4m3fnuz, torch.int8):
         with pytest.raises(ValueError, match="out_dtype"):
             quantize_fp8_with_fp4_trans(x, bad_dt, MX, **ok)
+
+
+def test_column_sr_is_refused_under_compile_and_capture(monkeypatch):
+    """With use_sr on the column recipe the op draws a host-side seed per call, so it raises while torch.compile
+    traces it or a CUDA graph is captured, before any other check or device work."""
+    sr = dict(block_size=32, scaling_recipe_for_trans=ScalingRecipe(use_sr=True))
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    with pytest.raises(RuntimeError, match="torch.compile"):
+        quantize_fp8_with_fp4_trans(_cpu(), MX_E4M3, MX, **sr)
+    monkeypatch.undo()
+    if torch.cuda.is_available():
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        with pytest.raises(RuntimeError, match="CUDA graph capture"):
+            quantize_fp8_with_fp4_trans(_cpu(), MX_E4M3, MX, **sr)
+        monkeypatch.undo()
+    # without use_sr neither applies: the CPU input gets as far as the device check
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    with pytest.raises(ValueError, match="CUDA tensor"):
+        quantize_fp8_with_fp4_trans(_cpu(), MX_E4M3, MX, block_size=32)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_input_on_another_device_is_refused():
+    x = torch.zeros((64, 64), dtype=torch.bfloat16, device="cuda:1")
+    with torch.cuda.device(0):
+        with pytest.raises(ValueError, match="current device"):
+            quantize_fp8_with_fp4_trans(x, MX_E4M3, MX, block_size=32)
 
 
 def test_meta_tensor_shapes():
