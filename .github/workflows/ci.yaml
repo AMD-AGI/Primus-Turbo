@@ -271,7 +271,7 @@ jobs:
           command: >
             timeout -k 60s 130m
             bash -lc
-            "exec python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
+            "exec python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --timeout=600 --timeout-method=thread --max-worker-restart=8 --store-triton-picks --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Run deterministic tests (parallel)
@@ -283,7 +283,7 @@ jobs:
           command: >
             timeout -k 60s 55m
             bash -lc
-            "exec python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --deterministic-only --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
+            "exec python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --deterministic-only --timeout=600 --timeout-method=thread --max-worker-restart=8 --store-triton-picks --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Run distributed tests
@@ -508,7 +508,7 @@ jobs:
           command: >
             bash .github/scripts/safe_job.sh run
             'timeout -k 60s 130m python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --timeout=600
-            --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch
+            --timeout-method=thread --max-worker-restart=8 --store-triton-picks --log-cli-level=INFO --cov=primus_turbo --cov-branch
             --cov-append'
       - name: Run deterministic tests (parallel)
         uses: nick-fields/retry@v3
@@ -520,7 +520,7 @@ jobs:
           command: >
             bash .github/scripts/safe_job.sh run
             'timeout -k 60s 55m python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --deterministic-only
-            --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO
+            --timeout=600 --timeout-method=thread --max-worker-restart=8 --store-triton-picks --log-cli-level=INFO
             --cov=primus_turbo --cov-branch --cov-append'
       - name: Run distributed tests
         uses: nick-fields/retry@v3
