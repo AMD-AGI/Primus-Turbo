@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND: str | None = None
     PRIMUS_TURBO_AUTO_TUNE: bool = False
     PRIMUS_TURBO_FUSED_GEMM_CONFIG: str | None = None
+    PRIMUS_TURBO_KERNEL_CACHE: str | None = None
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
@@ -536,6 +537,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Flex attention (Triton) debug level: 0 off, 1 shapes / stats / kernel parameters and the
     # autotune results, 2 also the Triton interpreter's in-kernel prints. Read at import.
     "PRIMUS_TURBO_FLEX_ATTENTION_DEBUG": lambda: int(os.getenv("PRIMUS_TURBO_FLEX_ATTENTION_DEBUG", "0")),
+    # ================== Kernel Cells ==================
+    # Directory where the native code of Kernel Cells (``primus_turbo/kernels``) is built and
+    # cached, one subdirectory per Cell and source version. Unset: ``~/.cache/primus_turbo/kernels``.
+    # Read at the first build or load of a Cell.
+    "PRIMUS_TURBO_KERNEL_CACHE": lambda: os.getenv("PRIMUS_TURBO_KERNEL_CACHE") or None,
 }
 
 

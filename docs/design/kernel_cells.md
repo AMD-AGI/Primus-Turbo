@@ -63,7 +63,8 @@ day they are written.
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
 | Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/gemm.py` (GEMM, PyTorch, bf16 and fp16) | implemented; called by a Cell's tests and benchmark |
 | Records (`results.jsonl`) | `primus_turbo/ops/records.py`; required keys checked | implemented |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | two pilots that nothing dispatches to: `gemm/gfx950/triton_persistent` (a copy of the production Triton GEMM) and `gemm/gfx950/flydsl_one_group` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group) |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to: `gemm/gfx950/triton_persistent` (a copy of the production Triton GEMM), `gemm/gfx950/flydsl_one_group` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/hipblaslt` (native: hipBLASLt behind a library the Cell builds) and `gemm_fp8_tensorwise/gfx950/triton_persistent` |
+| Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by source hash; an entry is returned as a callable |
 
 Not changed: every public API of PyTorch and JAX, the dispatchers and `BackendType`, the default
 execution path, the build (`setup.py`, `csrc/`), packaging, the CI workflows, the DeepEP, ZeroEP
@@ -219,8 +220,9 @@ any toolchain exists:
 
 ## Known limitations
 
-- No shared build, load, validation or benchmark tooling: a Cell is exercised by its own tests and
-  benchmark. A HIP Cell's `build` is declared but run by nothing shared.
+- No shared validation or benchmark runner: a Cell is exercised by its own tests and benchmark.
+  A native Cell is built on first use into a cache in the user's home directory; nothing builds
+  Cells when the package is installed yet.
 - Cells are not wired into packaging: `manifest.yaml` and directories without `__init__.py` are not
   installed by a non-editable `pip install`. They work from a source checkout or an editable
   install.

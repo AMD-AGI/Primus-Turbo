@@ -145,6 +145,12 @@ class Cell:
         return list(precision) if isinstance(precision, list) else [precision]
 
     @property
+    def layouts(self):
+        """The operand layouts of the Cell (empty where the operation has only one)."""
+        layout = self.manifest.get("layout")
+        return [] if layout is None else list(layout) if isinstance(layout, list) else [layout]
+
+    @property
     def legacy_deps(self):
         return list(self.manifest.get("legacy_deps") or [])
 
@@ -238,10 +244,8 @@ def validate(manifest, path, root=PACKAGE_ROOT):
         or len(set(names)) != len(names)
     ):
         errors.append("precision must be a lowercase name, or a nonempty list of distinct ones")
-    if "layout" in manifest and not (
-        isinstance(manifest["layout"], str) and _LAYOUT.fullmatch(manifest["layout"])
-    ):
-        errors.append("layout must be a short name (for example NT)")
+    if "layout" in manifest:
+        errors += _layout_errors(manifest)
     errors += _framework_errors(manifest) + _shapes_errors(manifest["shapes"])
     if not isinstance(manifest["contract"], str) or not manifest["contract"].strip():
         errors.append("contract must state the entry's inputs, outputs and calling convention")
@@ -284,6 +288,22 @@ def _arch_errors(manifest):
         return [f"arch must be a gfx ID (for example gfx942, gfx950, gfx1250) or {GENERIC!r}"]
     if archs is not None:
         return [f"archs belongs to a {GENERIC} Cell; this one is for {arch}"]
+    return []
+
+
+def _layout_errors(manifest):
+    """``layout`` is one name, or a list of names with one entry named after each (lowercase)."""
+    layout, entry = manifest["layout"], manifest.get("entry")
+    if isinstance(layout, str):
+        return [] if _LAYOUT.fullmatch(layout) else ["layout must be a short name (for example NT)"]
+    ok = _strings(layout) and len(layout) > 1 and len(set(layout)) == len(layout)
+    if not ok or not all(_LAYOUT.fullmatch(name) for name in layout):
+        return ["layout must be a short name (for example NT) or a list of distinct ones"]
+    if not isinstance(entry, dict) or sorted(entry) != sorted(name.lower() for name in layout):
+        return [
+            "a Cell of several layouts has one entry named after each layout, in lowercase "
+            f"({sorted(name.lower() for name in layout)})"
+        ]
     return []
 
 
@@ -882,7 +902,9 @@ def harness_errors(root, cells):
                     f"{cell.kernel_id}: shapes use the fields {fields}, but {where} defines "
                     f"{sorted(constants['FIELDS'])}"
                 )
-            if "LAYOUTS" in constants and cell.layout not in constants["LAYOUTS"]:
+            if "LAYOUTS" in constants and (
+                not cell.layouts or any(name not in constants["LAYOUTS"] for name in cell.layouts)
+            ):
                 errors.append(
                     f"{cell.kernel_id}: layout must be one of {constants['LAYOUTS']} ({where}), not {cell.layout!r}"
                 )

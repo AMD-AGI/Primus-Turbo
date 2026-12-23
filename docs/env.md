@@ -152,6 +152,12 @@ JAX hipBLASLt grouped GEMM (csrc/jax/grouped_gemm/hipblaslt_grouped_gemm.cpp).
 | `PRIMUS_TURBO_FLEX_ATTENTION_FWD_CONFIG_JSON` | `str \| None` | unset | JSON of one Triton forward config (block sizes, waves_per_eu, num_stages, num_warps) that replaces the flex forward's table when autotuning is off. Read at import, like the above. |
 | `PRIMUS_TURBO_FLEX_ATTENTION_DEBUG` | `int` | `0` | Flex attention (Triton) debug level: 0 off, 1 shapes / stats / kernel parameters and the autotune results, 2 also the Triton interpreter's in-kernel prints. Read at import. |
 
+### Kernel Cells
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `PRIMUS_TURBO_KERNEL_CACHE` | `str \| None` | unset | Directory where the native code of Kernel Cells (`primus_turbo/kernels`) is built and cached, one subdirectory per Cell and source version. Unset: `~/.cache/primus_turbo/kernels`. Read at the first build or load of a Cell. |
+
 ## Build-time variables
 
 Read by `setup.py` and `tools/` when the extension is built, not at run time.

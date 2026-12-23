@@ -57,9 +57,15 @@ every line.
 | `gemm` | [`gemm.py`](gemm.py) | PyTorch (`fn(a, b, out)` on torch tensors) | NT, NN, TN | bf16, fp16 |
 | `gemm_fp8_tensorwise` | [`gemm_fp8_tensorwise.py`](gemm_fp8_tensorwise.py) | PyTorch (`fn(a, a_scale_inv, b, b_scale_inv, out)`: E4M3 operands with one float32 scale each, bfloat16 output) | NT, NN, TN | fp8_e4m3 |
 
-Not covered yet: JAX and framework-independent entries (a harness per ABI of the same operator
-contract), fp8 and the MX formats (their operands carry scales, which is a different signature),
-accumulation into `out`, and operators other than GEMM. Shared build, load and selection tooling
-is a later phase of #879; a Cell's own tests and benchmark are what call the harness.
+**Native entries.** `gemm.py` also defines the C signature of a native GEMM entry
+(`NATIVE_SIGNATURE`: buffers, `m`, `n`, `k`, a precision index, the stream, an error buffer;
+one function per layout) and `bind_native`, which turns such a function into `fn(a, b, out)` for
+PyTorch. `primus_turbo.kernels.entry` uses it for Cells with `abi: c`. A harness without
+`bind_native` has no native Cells yet.
+
+Not covered yet: JAX and framework-independent callers of the same operator contract, the MX
+formats and FP8 with other scale granularities (their operands carry scales, which is a
+different signature), accumulation into `out`, and operators other than GEMM. Selection of a
+Cell for a request is a later phase of #879.
 
 `primus_turbo.ops` is unrelated to `primus_turbo.pytorch.ops`, the public PyTorch operators.

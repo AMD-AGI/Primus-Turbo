@@ -1235,3 +1235,124 @@ def test_the_source_hash_covers_the_components_a_cell_uses(tmp_path):
 def test_the_cells_of_the_repository_are_valid():
     """Whatever Cells the repository holds pass the check; this is what the pre-commit hook runs."""
     assert kernels.check() == []
+
+
+# ---- several layouts, the build tool -----------------------------------------------------------
+
+import primus_turbo.common.envs as envs  # noqa: E402
+from primus_turbo.kernels import BuildError, _build  # noqa: E402
+
+LAYOUT_ENTRIES = {
+    "nt": "src/entry.py:gemm_nt",
+    "nn": "src/entry.py:gemm_nt",
+    "tn": "src/entry.py:gemm_nt",
+}
+
+
+def test_a_cell_of_several_layouts_names_an_entry_for_each(tmp_path):
+    cell = kernels.load(make_cell(tmp_path, layout=["NT", "NN", "TN"], entry=LAYOUT_ENTRIES), tmp_path)
+    assert cell.layouts == ["NT", "NN", "TN"] and sorted(cell.entries) == ["nn", "nt", "tn"]
+    assert kernels.load(make_cell(tmp_path, "gemm/gfx950/one"), tmp_path).layouts == ["NT"]
+    assert kernels.load(make_cell(tmp_path, "gemm/gfx950/none", layout=None), tmp_path).layouts == []
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"layout": ["NT", "NN"]},  # one entry for two layouts
+        {"layout": ["NT", "NN"], "entry": {"nt": "src/entry.py:gemm_nt", "tn": "src/entry.py:gemm_nt"}},
+        {"layout": ["NT", "NT"], "entry": {"nt": "src/entry.py:gemm_nt"}},
+        {"layout": ["NT"], "entry": {"nt": "src/entry.py:gemm_nt"}},  # one layout is a name, not a list
+        {"layout": []},
+        {"layout": ["N T", "NN"], "entry": LAYOUT_ENTRIES},
+    ],
+)
+def test_layouts_and_entries_that_do_not_match_are_rejected(tmp_path, changes):
+    with pytest.raises(CellError, match="layout"):
+        kernels.load(make_cell(tmp_path, **changes), tmp_path)
+
+
+def _native_cell(root, build, name="built", **changes):
+    files = {"src/k.c": "int answer(void) { return 42; }\n"}
+    changes = {"abi": "c", "entry": "libk.so:answer", "build": build, **changes}
+    return kernels.load(make_cell(root, f"gemm/gfx950/{name}", files=files, **changes), root)
+
+
+@pytest.fixture
+def cache(tmp_path, monkeypatch):
+    monkeypatch.setenv(_build.CACHE_ENV, str(tmp_path / "cache"))
+    envs.reset_cache(_build.CACHE_ENV)
+    yield tmp_path / "cache"
+    envs.reset_cache(_build.CACHE_ENV)
+
+
+def test_build_runs_in_the_cell_and_is_cached_by_source(tmp_path, cache):
+    counter = tmp_path / "runs"
+    cell = _native_cell(
+        tmp_path, [f"echo run >> {counter}", 'cp src/k.c "$OUT/copy.c"', 'echo "$ARCH_FLAGS" > "$OUT/arch"']
+    )
+    assert _build.built(cell) is None
+    out = _build.build(cell)
+    assert out.is_relative_to(cache / "gemm" / "gfx950" / "built") and _build.built(cell) == out
+    assert (out / "copy.c").read_text() == "int answer(void) { return 42; }\n"
+    assert (out / "arch").read_text().strip() == "--offload-arch=gfx950"
+    info = json.loads((out / _build.INFO).read_text())
+    assert info["kernel"] == "gemm/gfx950/built" and info["source"] == _build.source_hash(cell)
+    assert _build.build(cell) == out and counter.read_text().count("run") == 1  # cached
+    assert _build.build(cell, force=True) == out and counter.read_text().count("run") == 2
+    (cell.path / "src" / "k.c").write_text("int answer(void) { return 43; }\n")
+    again = _build.build(cell)  # the source changed: another build, the old one untouched
+    assert again != out and (out / "copy.c").read_text() != (again / "copy.c").read_text()
+
+
+def test_a_failed_build_reports_the_log_and_publishes_nothing(tmp_path, cache):
+    cell = _native_cell(tmp_path, ["echo compiling", "echo the-error-text >&2; exit 3", "echo never"])
+    with pytest.raises(BuildError, match="exit 3") as error:
+        _build.build(cell)
+    assert "the-error-text" in str(error.value) and "never" not in str(error.value).split("$ echo never")[-1]
+    assert _build.built(cell) is None
+    assert not any((cache / "gemm" / "gfx950" / "built").iterdir())  # no partial directory is left
+    with pytest.raises(BuildError, match="no build step"):
+        _build.build(kernels.load(make_cell(tmp_path, "gemm/gfx950/python_only"), tmp_path))
+
+
+def test_a_build_shipped_in_the_package_is_used_before_the_cache(tmp_path, cache):
+    cell = _native_cell(tmp_path, 'touch "$OUT/libk.so"')
+    shipped = _build.build(cell, into=cell.path / _build.PREBUILT)
+    assert shipped.parent == cell.path / _build.PREBUILT and _build.built(cell) == shipped
+    assert not cache.exists()
+    assert _cell.check(tmp_path) == []  # the shipped build is not a stray file of the Cell
+
+
+def test_the_build_command_builds_cells_and_reports_failures(tmp_path, cache, capsys):
+    _native_cell(tmp_path, 'touch "$OUT/libk.so"', name="good")
+    _native_cell(tmp_path, "exit 1", name="bad")
+    make_cell(tmp_path, "gemm/gfx950/python_only")
+    assert main(["--root", str(tmp_path), "build", "gemm/gfx950/good"]) == 0
+    assert "1 built, 0 failed" in capsys.readouterr().out
+    assert main(["--root", str(tmp_path), "build"]) == 1  # every Cell with a build step
+    assert "1 built, 1 failed" in capsys.readouterr().out
+
+
+def test_a_native_entry_is_built_and_loaded(tmp_path, cache):
+    compiler = next((c for c in ("cc", "gcc", "clang") if _build.shutil.which(c)), None)
+    if compiler is None:
+        pytest.skip("needs a C compiler")
+    cell = _native_cell(tmp_path, f'{compiler} -shared -fPIC src/k.c -o "$OUT/libk.so"')
+    library = _build.library(cell, "libk.so")
+    assert library.answer() == 42 and _build.library(cell, "libk.so") is library
+    with pytest.raises(BuildError, match="not a file of its build output"):
+        _build.library(cell, "missing.so")
+    with pytest.raises(BuildError, match="no entry"):
+        _build.entry(cell, "other")
+
+
+def test_importing_the_tools_imports_no_framework():
+    code = "import sys, primus_turbo.kernels, primus_turbo.ops.gemm; print('torch' in sys.modules, 'triton' in sys.modules)"
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        cwd=Path(primus_turbo.__file__).parents[1],
+    )
+    assert out.stdout.split() == ["False", "False"], out.stderr[-500:]

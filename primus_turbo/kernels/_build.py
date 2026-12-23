@@ -1,0 +1,250 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Build a Kernel Cell's native code and load a Cell's entry.
+
+``build(cell)`` runs the commands of the manifest's ``build`` key in the Cell directory and
+returns the directory they wrote to. The output is cached: a Cell is rebuilt only when its source
+hash (manifest, ``src/``, the components it uses) or the toolchain changes. One Cell builds into
+one directory of its own; a Cell that does not compile fails alone.
+
+``entry(cell)`` returns a Cell's entry as a callable with its operator's calling convention: a
+Python entry is imported, a native entry is built if needed, loaded with ctypes and bound by the
+operator's harness (``primus_turbo/ops/<operator>.py: bind_native``).
+
+Nothing here chooses a Cell, checks a request against it, or is called by a public operator unless
+that operator was asked to use a Cell. Importing this module imports no framework.
+"""
+
+import ctypes
+import hashlib
+import importlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+import primus_turbo.common.envs as envs
+
+from . import _cell
+
+CACHE_ENV = "PRIMUS_TURBO_KERNEL_CACHE"
+PREBUILT = "_built"  # <cell>/_built/<key>/: a build shipped inside an installed package
+INFO = "build.json"
+LOG = "build.log"
+_ROCM_FALLBACK = "/opt/rocm"
+_TOOLCHAIN = {}
+_LIBRARIES = {}
+
+
+class BuildError(RuntimeError):
+    """A Cell's build failed, or a Cell cannot be built or loaded here."""
+
+
+def rocm_home():
+    """The ROCm installation: ``ROCM_HOME`` / ``ROCM_PATH``, else the ROCm SDK Python packages,
+    else the directory above ``hipcc``, else ``/opt/rocm``. None when there is none."""
+    home = os.environ.get("ROCM_HOME") or os.environ.get("ROCM_PATH")  # envs: allow (ROCm's variables)
+    if home:
+        return home
+    for package in ("_rocm_sdk_devel", "_rocm_sdk_core"):
+        spec = importlib.util.find_spec(package)
+        if spec is not None and spec.origin is not None:
+            return str(Path(spec.origin).parent.resolve())
+    hipcc = shutil.which("hipcc")
+    if hipcc:
+        home = Path(os.path.realpath(hipcc)).parent.parent
+        return str(home.parent if home.name == "hip" else home)
+    return _ROCM_FALLBACK if os.path.isdir(_ROCM_FALLBACK) else None
+
+
+def hipcc():
+    """The path of ``hipcc`` (``HIPCC`` overrides), or None."""
+    override = os.environ.get("HIPCC")  # envs: allow (the toolchain's variable)
+    if override:
+        return override
+    home = rocm_home()
+    path = os.path.join(home, "bin", "hipcc") if home else None
+    return path if path and os.path.isfile(path) else shutil.which("hipcc")
+
+
+def toolchain():
+    """What identifies the compiler for the build cache: the text of ``hipcc --version``."""
+    compiler = hipcc()
+    if compiler not in _TOOLCHAIN:
+        text = "no hipcc"
+        if compiler:
+            try:
+                run = subprocess.run([compiler, "--version"], capture_output=True, text=True, timeout=120)
+                text = f"{compiler}\n{run.stdout.strip()}"
+            except (OSError, subprocess.SubprocessError) as e:
+                text = f"{compiler}\n{e}"
+        _TOOLCHAIN[compiler] = text
+    return _TOOLCHAIN[compiler]
+
+
+def source_hash(cell):
+    from primus_turbo.ops import records  # no framework is imported by this
+
+    return records.source_hash(cell.path, cell.root)
+
+
+def steps(cell):
+    """The build commands of a Cell, as a list (empty for a Cell without native code)."""
+    build_ = cell.manifest.get("build")
+    return [] if build_ is None else [build_] if isinstance(build_, str) else list(build_)
+
+
+def build_key(cell):
+    """The name of a Cell's build: its source hash and the toolchain."""
+    text = "\0".join((source_hash(cell), toolchain()))
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def cache_dir():
+    return Path(envs.PRIMUS_TURBO_KERNEL_CACHE or Path.home() / ".cache" / "primus_turbo" / "kernels")
+
+
+def _complete(directory):
+    return (Path(directory) / INFO).is_file()
+
+
+def built(cell):
+    """The directory holding the current build of a Cell, or None: one shipped with the package
+    (``<cell>/_built/<key>``) first, then the cache."""
+    key = build_key(cell)
+    for directory in (cell.path / PREBUILT / key, cache_dir().joinpath(*cell.kernel_id.split("/")) / key):
+        if _complete(directory):
+            return directory
+    return None
+
+
+def environment(cell, out):
+    """The variables a build command sees besides the caller's: ``OUT`` (where to write),
+    ``COMMON`` (the components), ``CELL``, ``HIPCC``, ``ROCM_HOME`` and ``ARCH_FLAGS``
+    (``--offload-arch=...`` for each architecture of the Cell)."""
+    env = dict(os.environ)  # envs: allow (a build command sees the caller's environment)
+    env.update(
+        OUT=str(out),
+        CELL=str(cell.path),
+        COMMON=str(cell.root / _cell.COMMON),
+        ARCH_FLAGS=" ".join(f"--offload-arch={arch}" for arch in cell.archs),
+    )
+    if hipcc():
+        env["HIPCC"] = hipcc()
+    if rocm_home():
+        env["ROCM_HOME"] = rocm_home()
+    return env
+
+
+def build(cell, force=False, into=None):
+    """Build a Cell and return the directory of the result.
+
+    The commands run with ``bash -euo pipefail`` in the Cell directory and write to ``$OUT``, a new
+    directory that becomes the cached build only when every command succeeded. ``into`` names the
+    parent directory to publish under instead of the cache (``<cell>/_built`` when packaging).
+    Raises ``BuildError`` with the end of the log when a command fails."""
+    commands = steps(cell)
+    if not commands:
+        raise BuildError(f"{cell.kernel_id}: no build step in its manifest")
+    if not force and into is None and built(cell) is not None:
+        return built(cell)
+    key = build_key(cell)
+    parent = Path(into) if into is not None else cache_dir().joinpath(*cell.kernel_id.split("/"))
+    final = parent / key
+    if not force and _complete(final):
+        return final
+    parent.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix=f"{key}.tmp.", dir=parent))
+    try:
+        env = environment(cell, out)
+        with open(out / LOG, "w", encoding="utf-8") as log:
+            for command in commands:
+                log.write(f"$ {command}\n")
+                log.flush()
+                run = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", command],
+                    cwd=cell.path,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                )
+                if run.returncode:
+                    log.flush()
+                    tail = (out / LOG).read_text(encoding="utf-8", errors="replace")[-4000:]
+                    raise BuildError(f"{cell.kernel_id}: build failed (exit {run.returncode}):\n{tail}")
+        info = {
+            "kernel": cell.kernel_id,
+            "source": source_hash(cell),
+            "toolchain": toolchain(),
+            "commands": commands,
+            "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        (out / INFO).write_text(json.dumps(info, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if force and final.exists():
+            shutil.rmtree(final)
+        try:
+            os.rename(out, final)
+        except OSError:  # another process published the same build first
+            if not _complete(final):
+                raise
+            shutil.rmtree(out, ignore_errors=True)
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
+    return final
+
+
+def library(cell, file):
+    """The built library ``file`` of a Cell, loaded once per process (building it if needed)."""
+    out = built(cell) or build(cell)
+    path = (out / file).resolve()
+    if not path.is_relative_to(out.resolve()) or not path.is_file():
+        raise BuildError(f"{cell.kernel_id}: {file} is not a file of its build output {out}")
+    if path not in _LIBRARIES:
+        _LIBRARIES[path] = ctypes.CDLL(str(path), mode=os.RTLD_LOCAL)
+    return _LIBRARIES[path]
+
+
+def entry(cell, name=None):
+    """The entry ``name`` of a Cell (its only entry by default) as a callable.
+
+    ``cell`` is a ``Cell`` or a kernel ID of this package. A Python entry is the function itself.
+    A native entry with ``abi: c`` is bound by the operator's harness, which defines the C
+    signature; the framework that owns the GPU runtime must already be imported."""
+    if isinstance(cell, str):
+        cell = _cell.by_id(cell)
+    entries = cell.entries
+    if name is None:
+        if len(entries) != 1:
+            raise BuildError(f"{cell.kernel_id}: name one of its entries {sorted(entries)}")
+        name = next(iter(entries))
+    if name not in entries:
+        raise BuildError(f"{cell.kernel_id}: no entry {name!r} (it has {sorted(entries)})")
+    file, symbol = entries[name].rsplit(":", 1)
+    if file.endswith(".py"):
+        if cell.root.resolve() != _cell.PACKAGE_ROOT.resolve():
+            raise BuildError(f"{cell.kernel_id}: a Python entry is imported from this package only")
+        module = ".".join((cell.module, *Path(file).with_suffix("").parts))
+        return getattr(importlib.import_module(module), symbol)
+    abi = cell.abis[name]
+    if abi != "c":
+        raise BuildError(
+            f"{cell.kernel_id}: entry {name} has abi {abi}, which its framework loads, not this tool"
+        )
+    harness = importlib.import_module(f"{_cell.PACKAGE}.{_cell.OPS}.{cell.operator}")
+    if not hasattr(harness, "bind_native"):
+        raise BuildError(
+            f"{cell.kernel_id}: the harness of {cell.operator} defines no C signature (bind_native)"
+        )
+    function = getattr(library(cell, file), symbol, None)
+    if function is None:
+        raise BuildError(f"{cell.kernel_id}: {file} exports no symbol {symbol}")
+    return harness.bind_native(function, cell, name)

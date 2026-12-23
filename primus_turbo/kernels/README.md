@@ -27,13 +27,17 @@ technologies (HIP, FlyDSL, Triton, a library adapter, ...). A Cell for a single 
 legitimate as a general one: write a new specialized Cell rather than another shape branch in an
 existing kernel.
 
-This is the foundation and a pilot (tracking issue #879): two Cells judged by the GEMM
-[operator harness](../ops/README.md),
+This is the foundation and the GEMM Cells (tracking issue #879), judged by the GEMM
+[operator harnesses](../ops/README.md):
 [`gemm/gfx950/triton_persistent`](gemm/gfx950/triton_persistent/manifest.yaml) (a copy of the
-production Triton GEMM) and
+production Triton GEMM),
 [`gemm/gfx950/flydsl_one_group`](gemm/gfx950/flydsl_one_group/manifest.yaml) (a copy of the
-production FlyDSL grouped NT kernel and its GEMM tile, run with one group). No public operator
-dispatches to a Cell yet, nothing here builds or loads one, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
+production FlyDSL grouped NT kernel and its GEMM tile, run with one group),
+[`gemm/gfx950/hipblaslt`](gemm/gfx950/hipblaslt/manifest.yaml) (the first native Cell: hipBLASLt
+behind a library the Cell builds) and
+[`gemm_fp8_tensorwise/gfx950/triton_persistent`](gemm_fp8_tensorwise/gfx950/triton_persistent/manifest.yaml).
+Native Cells are [built and loaded](#building-and-loading) by a shared tool. No public operator
+dispatches to a Cell yet, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
 `pytorch/kernels/`, `jax/`, `csrc/`) are unchanged and remain where existing kernels live. See the
 [migration guide](../../docs/design/kernel_cells.md).
 
@@ -99,13 +103,13 @@ provenance: {kind: new}             # optional: new | migrated | external-librar
 | `backend`, `precision` | Lowercase names with no central list: a new technology or format is a new name in a new Cell. `backend` is an attribute to filter by, never a directory level and never a dispatch unit. `precision` is one name, or a list when one implementation handles several formats (`[bf16, fp16]`); each is a claim its tests cover. |
 | `frameworks` | A nonempty list from `pytorch`, `jax`, `independent`. See [Frameworks](#frameworks-and-entry-abi). |
 | `abi` | `python`, `c` or `xla_ffi`: one name for the Cell, or a mapping with exactly the names of `entry` when its entries differ (`{create: python, dispatch: c}`). See [Frameworks](#frameworks-and-entry-abi). |
-| `layout` | Only where the operation has more than one operand layout. |
+| `layout` | Only where the operation has more than one operand layout. One name, or a list of names for a Cell that implements several: its `entry` is then a mapping with one entry named after each layout in lowercase (`layout: [NT, NN, TN]`, `entry: {nt: ..., nn: ..., tn: ...}`). |
 | `shapes` | A nonempty list. Every item gives the same fields, each an exact positive integer or `[min, max]`. One exact item is an exact-shape Cell, several items a small set, ranges a shape family, wide ranges on every field a general fallback. The fields are the operation's: `m, n, k` for a GEMM, `ranks, tokens, hidden, experts` for a MoE dispatch. All Cells of one operator use the same fields, so that their claims can be compared; the first Cell of an operator chooses them. |
 | `contract` | The entry's arguments with their types, dtypes and dimensions in terms of the shape fields; what is written where; every execution condition the shapes cannot express (strides and contiguity, alignment, divisibility, quantization format and scale granularity); stream and synchronization behavior; for a Cell with a runtime context, how it is created, used and released; and what happens outside the supported domain. Cells of one operator that state the same contract are interchangeable and comparable. |
 | `entry` | `src/<file>.py:<function>` for an entry with `abi: python`, `<built library>:<symbol>` for one with a native ABI (which needs `build`). Either one reference, or a mapping of entry names to references for a Cell of several kernels: `{create: ..., dispatch: ..., combine: ..., destroy: ...}`. Relative, inside the Cell, no `..`. |
 | `owner` | A stable lowercase team name, never a person and never a placeholder. |
 | `tests`, `benchmarks` | Nonempty lists of files inside the Cell. |
-| `build` | A command or list of commands run in the Cell directory, writing to `$OUT`. It may use the Cell's own files, `$COMMON/<component>` for components listed in `common_deps`, and external dependencies the toolchain provides (ROCm, hipBLASLt, ...). No `..`. It is declared so that a native Cell is self-describing; no shared tool runs it yet, the Cell's own tests and benchmark do. |
+| `build` | A command or list of commands run in the Cell directory, writing to `$OUT`. It may use the Cell's own files, `$COMMON/<component>` for components listed in `common_deps`, and external dependencies the toolchain provides (ROCm, hipBLASLt, ...). No `..`. Run by [`python -m primus_turbo.kernels build`](#building-and-loading), which also sets `$HIPCC`, `$ROCM_HOME`, `$ARCH_FLAGS` (`--offload-arch=` for each architecture of the Cell) and `$CELL`. |
 | `common_deps` | Component paths relative to [`primus_turbo/common/`](../common/README.md). Every component the Cell imports, includes or builds against must be listed. |
 | `legacy_deps` | Modules of `primus_turbo` outside `kernels/` and outside the components that the implementation imports (`primus_turbo.flydsl.utils.asm_block`). Every one must be listed; a listed package covers its submodules. See [Dependencies](#rules). |
 
@@ -314,6 +318,35 @@ Record what is reusable as knowledge, where the next agent will look:
 A finding worth reusing states the principle, the conditions under which it applies, what was
 measured, and where an implementation can be read. Another agent then applies it to its own Cell
 and measures it there. No separate knowledge system is added for this.
+
+## Building and loading
+
+```bash
+python -m primus_turbo.kernels build [<kernel id> ...] [--force]   # default: every Cell with a build step
+```
+
+```python
+from primus_turbo import kernels
+gemm_nt = kernels.entry("gemm/gfx950/hipblaslt", "nt")   # a callable with the operator's signature
+gemm_nt(a, b, out)
+```
+
+- **One Cell, one build.** `build` runs the Cell's `build` commands (`bash -euo pipefail`, in the
+  Cell directory) into a directory of its own. A Cell that does not compile fails alone: nothing
+  else is rebuilt or broken, and the package's own extension (`setup.py`, `csrc/`) is not involved.
+- **Cached by source.** The result is kept under `~/.cache/primus_turbo/kernels/<kernel id>/<key>/`
+  (`PRIMUS_TURBO_KERNEL_CACHE` moves it), where the key is the Cell's source hash (manifest,
+  `src/`, the components it uses) and the compiler version. A command writes to `$OUT`, which
+  becomes the cached build only when every command succeeded; a failed build leaves nothing and
+  raises `BuildError` with the end of its log.
+- **`kernels.entry(cell, name=None)`** returns an entry as a callable. A Python entry is imported.
+  A native entry with `abi: c` is built if needed, loaded with ctypes and bound by the operator's
+  harness, whose `bind_native` defines the C signature of the operator
+  (see [the harnesses](../ops/README.md)); an operator without one has no native Cells yet.
+  The framework that owns the GPU runtime is imported first: the Cell's library uses the ROCm
+  libraries already loaded in the process and carries no path to another copy.
+- **Not selection.** `entry` loads the Cell it is given. It does not choose a Cell, check a
+  request against the contract, or fall back to another implementation.
 
 ## Discovery and checking
 

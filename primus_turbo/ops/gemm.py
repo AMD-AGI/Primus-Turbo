@@ -240,3 +240,77 @@ def bench(fns, shape, layout="NT", precision="bf16", seed=7, device=None):
             "batch": batch[name],
         }
     return stats
+
+
+# A native GEMM entry (``abi: c``) of a Cell has this C signature; one function per layout:
+#
+#   int32_t f(const void *a, const void *b, void *out, int64_t m, int64_t n, int64_t k,
+#             int32_t precision, void *stream, char *error, int64_t error_size);
+#
+# a, b and out are dense row-major device buffers with the dimensions LAYOUTS gives for the layout
+# of that entry and out [m, n]; precision is an index into PRECISIONS; stream is the hipStream_t to
+# enqueue on, on the calling thread's current device. It returns 0 after enqueueing the work, or a
+# nonzero status after writing nothing, with a message in error (NUL-terminated, at most
+# error_size bytes).
+NATIVE_SIGNATURE = (
+    "int32_t f(const void *a, const void *b, void *out, int64_t m, int64_t n, int64_t k, "
+    "int32_t precision, void *stream, char *error, int64_t error_size)"
+)
+_ERROR_SIZE = 512
+
+
+def bind_native(function, cell, name="entry"):
+    """``fn(a, b, out)``, the GEMM kernel signature, for the C function of a Cell's native entry.
+
+    The binding does what a C function cannot ask a framework: it takes the layout from the entry
+    name (or the Cell's only layout), checks that the operands are dense 2-D tensors of one of the
+    Cell's precisions on one GPU with agreeing shapes (``ValueError``, nothing written), and passes
+    their addresses and torch's current stream. A nonzero status becomes ``RuntimeError``."""
+    import ctypes
+
+    import torch
+
+    layouts = {layout.lower(): layout for layout in cell.layouts}
+    layout = layouts.get(name) if len(layouts) > 1 else next(iter(layouts.values()), None)
+    if layout not in LAYOUTS:
+        raise ValueError(f"{cell.kernel_id}: entry {name} names no layout of {list(LAYOUTS)}")
+    codes = {_dtype(p): PRECISIONS.index(p) for p in cell.precisions}
+    a_fields, b_fields = LAYOUTS[layout]["a"], LAYOUTS[layout]["b"]
+    function.restype = ctypes.c_int32
+    function.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 3 + [ctypes.c_int32, ctypes.c_void_p]
+    function.argtypes += [ctypes.c_char_p, ctypes.c_int64]
+    label = f"{cell.kernel_id} ({layout})"
+
+    def fn(a, b, out):
+        tensors = (a, b, out)
+        if not all(isinstance(t, torch.Tensor) and t.dim() == 2 for t in tensors):
+            raise ValueError(f"{label}: a, b and out are 2-D torch tensors")
+        if not a.is_cuda or a.device != b.device or a.device != out.device:
+            raise ValueError(f"{label}: a, b and out are on one GPU")
+        if a.dtype not in codes or b.dtype != a.dtype or out.dtype != a.dtype:
+            raise ValueError(f"{label}: a, b and out have one dtype of {cell.precisions}")
+        if not all(t.is_contiguous() for t in tensors):
+            raise ValueError(f"{label}: a, b and out are contiguous")
+        dims = dict(zip(a_fields, a.shape))
+        if any(dims.setdefault(f, size) != size for f, size in zip(b_fields, b.shape)):
+            raise ValueError(f"{label}: the shapes of a {tuple(a.shape)} and b {tuple(b.shape)} do not agree")
+        if tuple(out.shape) != (dims["m"], dims["n"]) or min(dims.values()) < 1:
+            raise ValueError(f"{label}: out is [m, n] = [{dims['m']}, {dims['n']}], not {tuple(out.shape)}")
+        error = ctypes.create_string_buffer(_ERROR_SIZE)
+
+        def call():
+            return function(
+                a.data_ptr(), b.data_ptr(), out.data_ptr(), dims["m"], dims["n"], dims["k"],
+                codes[a.dtype], torch.cuda.current_stream(a.device).cuda_stream, error, _ERROR_SIZE,
+            )  # fmt: skip
+
+        if torch.cuda.current_device() == a.device.index:
+            status = call()
+        else:  # the C function works on the calling thread's current device
+            with torch.cuda.device(a.device):
+                status = call()
+        if status:
+            raise RuntimeError(f"{label}: status {status}: {error.value.decode(errors='replace')}")
+
+    fn.__name__ = f"gemm_{layout.lower()}"
+    return fn
