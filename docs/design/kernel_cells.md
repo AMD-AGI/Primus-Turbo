@@ -63,9 +63,9 @@ day they are written.
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
 | Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/` (four GEMM contracts, PyTorch) | implemented; called by a Cell's tests and benchmark |
 | Records (`results.jsonl`) and evidence | `primus_turbo/ops/records.py`, `python -m primus_turbo.kernels evidence` | implemented; a Cell without evidence for its current source is not an automatic candidate |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | ten GEMM Cells on gfx950 ([the list](../../primus_turbo/kernels/gemm/README.md#kernels-you-can-pin)). One is in production: `gemm/gfx950/bf16_nt_persistent_triton`. The others run only when asked for |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | GEMM Cells on gfx950 (`python -m primus_turbo.kernels list`). One is in production: `gemm/gfx950/bf16_nt_persistent_triton`. The others run only when asked for |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by everything it depends on; an entry is returned as a callable |
-| Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM: [three modes](../../primus_turbo/kernels/gemm/README.md#choosing-the-kernel), auto, backend pin and kernel pin. Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS`, except a pinned one and a migrated one |
+| Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM: [three modes](../operators/gemm.md#choosing-the-kernel), auto, backend pin and kernel pin. Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS`, except a pinned one and a migrated one |
 
 Not changed: every public API of PyTorch and JAX, which backend runs by default, the default build
 (`setup.py` compiles Cells only with `PRIMUS_TURBO_BUILD_KERNEL_CELLS=1`), the CI workflows, the
@@ -89,7 +89,7 @@ one kind. The two skills use the same names.
 
 | Kind | You are | May change | Must not change | Accepted when |
 |---|---|---|---|---|
-| **New Cell** | adding a kernel for a shape, format, architecture or technology | the new Cell's directory; its row in the operator's README, if callers can pin it | any other kernel, dispatcher, harness, component, the build | the harness passes on what it claims; it is timed against the family's baselines in one run; `evidence` passes |
+| **New Cell** | adding a kernel for a shape, format, architecture or technology | the new Cell's directory | any other kernel, README, dispatcher, harness, component, the build | the harness passes on what it claims; it is timed against the family's baselines in one run; `evidence` passes |
 | **Existing Cell** | optimizing or fixing a Cell you own | that Cell's directory | its contract; any other Cell, even one with the same code | the same, recorded again on the final source, **and** timed against its own previous version in one run: every shape reported, no claimed shape lost. For a Cell in production, also the public operator's tests |
 | **Legacy migration** | moving a kernel that production runs into a Cell | that legacy file, the frontend lines that call it, the Cell, their tests | public API, autograd, default backend, runtimes; variants that are not moving | [the migration acceptance](#migrating-an-existing-kernel): same results and no slower than the code it replaces, which is then deleted |
 | **Common component** | changing `primus_turbo/common/` | the component | a Cell's algorithm; the kernels of the existing trees | every Cell that depends on it, directly or not, is validated and recorded again, one result per Cell |
@@ -259,6 +259,53 @@ bit-identical, and so are fp32 output and accumulation. Shapes from 1000x3000x50
 | every migrated low-precision Cell | E5M2 and mixed operands, fp16 output: production instantiates them, the Cells take E4M3 and bf16 only |
 
 Then the low-precision dispatcher offers its Cells the same way as the bf16 one.
+
+## Documentation layers
+
+| Layer | Document | Says | Changes with |
+|---|---|---|---|
+| Public operator | `docs/operators/<operator>.md` | how to call it, how to choose what runs | the public API or its backends |
+| All kernels | `primus_turbo/kernels/README.md` | routing, names, rules | a new operator, a rule |
+| One operator's kernels | `primus_turbo/kernels/<operator>/README.md` | scope, how to find Cells, contract, how to validate | its harnesses |
+| One Cell | its `manifest.yaml` | everything about that kernel | that Cell |
+
+Links go from the public operator down to the kernels, and a kernel README has one link back for
+readers who came to the wrong place. Adding a Cell edits the last row only.
+
+## Proposal: harnesses next to their operator
+
+Evaluated, not done. `primus_turbo/ops/gemm*.py` would move to `primus_turbo/kernels/gemm/_harness/`.
+
+**Feasible, and worth doing before a second operator gets a harness.** An operator's contract would sit
+beside its Cells, teams would stop sharing one directory, and `ops` would only mean
+`primus_turbo.pytorch.ops`. The four GEMM harnesses import only each other and `_fp8.py`, so nothing is
+shared across operators except `records.py`, which is a tool.
+
+| Now | Then |
+|---|---|
+| `ops/gemm.py`, `gemm_fp8_tensorwise.py`, `gemm_fp8_rowwise.py`, `gemm_mxfp8.py`, `_fp8.py` | `kernels/gemm/_harness/`, same file names |
+| `ops/records.py` | `kernels/_records.py`, next to `_cell.py` and `_build.py` |
+| `ops/README.md` | general rules to `kernels/README.md` and the skill, the rest to the module docstrings |
+
+What has to change with it:
+
+- **checker** (`_cell.py`): find a harness by operator and name; allow `_harness/` beside the architecture
+  directories, which it reports as an error today. A leading underscore can never be an architecture;
+- **build and records**: the module path in `_build.py`, the import pattern that `harness_hash` follows;
+- **dispatch** (`gemm_cell.py`): two imports. Behaviour stays;
+- **packaging** (`setup.py`): `kernels/gemm/` has no `__init__.py`, so `find_packages` would silently leave
+  the harness out of the wheel. It needs a `kernels/*/_harness/*.py` package-data line and a test;
+- **tests and benchmarks** of every Cell, and three test files: imports;
+- **manifests and native sources**: every manifest, and the source of every native Cell, names the old path
+  in text.
+
+**The cost is evidence.** The last item changes each Cell's source hash and the imports change the harness
+hash, so every GEMM Cell is rebuilt, validated and recorded again, on an idle GPU. Until then
+`PRIMUS_TURBO_KERNEL_CELLS=1` takes none of them. So it is one PR, in this order: move the files and update
+the tools with their CPU tests; switch the imports and texts; record all Cells once; test an installed
+wheel without a source tree. No compatibility module is left in `primus_turbo/ops/`: `main` does not
+have that directory yet, so nothing outside this branch can import it. That is also the reason to do it
+before the branch is merged. Nothing else goes into that PR, and no Cell PR should be open while it lands.
 
 ## Teams and concurrent agents
 

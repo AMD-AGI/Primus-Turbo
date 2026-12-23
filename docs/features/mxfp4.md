@@ -75,7 +75,7 @@ Already-quantized operands: every GEMM op also takes a `QuantizedTensor` (or a
 `QuantizedTensorPair` with its column-wise copy), and then skips that quantization. This is how a
 framework caches the quantized weights across micro-batches.
 
-Dense GEMM usage and backends: [Dense GEMM](../../primus_turbo/kernels/gemm/README.md#mxfp4).
+Dense GEMM usage and backends: [Dense GEMM](../operators/gemm.md#mxfp4).
 
 ### Weight de-oscillation
 
@@ -178,7 +178,7 @@ is not recorded yet.
 ## Further reading
 
 - MoE gather fused into MXFP4 quantization: [MoE gather quantization](../moe_gather_quantization.md)
-- Usage: [Dense GEMM § MXFP4](../../primus_turbo/kernels/gemm/README.md#mxfp4)
+- Usage: [Dense GEMM § MXFP4](../operators/gemm.md#mxfp4)
 - Tests: `tests/pytorch/ops/test_gemm_fp4.py`, `test_grouped_gemm_fp4.py`,
   `test_grouped_mlp_fp4.py`, `test_rmsnorm_mxfp4_fusion.py`, `test_deoscillation.py`
 - Benchmark: `benchmark/ops/training/bench_gemm_turbo.py`

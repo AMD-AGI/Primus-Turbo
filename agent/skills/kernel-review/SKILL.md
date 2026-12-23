@@ -117,6 +117,9 @@ raise or lower a finding to reach an outcome.
 
 ## Not a finding
 
+A new Cell that no README mentions is complete: Cells are found by their manifests. The reverse is one
+(Minor): a README that lists Cells or repeats what a manifest states.
+
 These are intended by the architecture and are not reported, at any severity:
 
 - duplicated tile GEMM code;

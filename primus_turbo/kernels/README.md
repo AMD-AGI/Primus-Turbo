@@ -10,9 +10,9 @@ implement the same operation, for one shape or for many; measurements decide bet
 `kernels/` routes by operator, then by architecture. Precision, layout, backend, framework and team
 are properties of a Cell, never directories.
 
-| Operator | Cells | Public operator | Details |
-|---|---|---|---|
-| Dense GEMM, every operand format | `gemm/gfx950/` | `primus_turbo.pytorch.ops.gemm` | [`gemm/README.md`](gemm/README.md) |
+| Operator | Directory |
+|---|---|
+| Dense GEMM, every operand format | [`gemm/`](gemm/README.md) |
 
 `python -m primus_turbo.kernels list` prints the Cells. A kernel that is not here is in the existing
 trees (`primus_turbo/flydsl/`, `triton/`, `csrc/`) and is changed there.
@@ -20,7 +20,7 @@ trees (`primus_turbo/flydsl/`, `triton/`, `csrc/`) and is changed there.
 ## Layout and names
 
 ```text
-kernels/<operator>/README.md            # the operator's documentation, for its callers
+kernels/<operator>/README.md            # scope, how to find its Cells, their contract
 kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for source that fits several
   manifest.yaml     # what the Cell is and claims
   src/              # all of its implementation
@@ -31,9 +31,9 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
 - The path `<operator>/<arch>/<cell>` is the **kernel ID**. It is never renamed or reused.
 - A Cell is named `<precision>_<layout>_<specialization>_<backend>[_<variant>]`, in lowercase, each
   part only where it helps: `bf16_nt_persistent_triton`, `fp8_tensorwise_ck`, `general_hipblaslt`.
-- A manifest is the whole registration: there is no central list and no `__init__.py` to edit. An
-  operator's directory and its `README.md` come with its first Cell. It says how to call the
-  operator, not how its kernels are built or tested, and replaces a page under `docs/`.
+- A manifest is the whole registration, and the only place where a kernel's properties are written. A
+  new Cell edits nothing outside its directory: no list, no `__init__.py`, no README. Only a new
+  operator adds its `README.md`, which routes to its Cells and harness, and a row above.
 
 ## Rules
 

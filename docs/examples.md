@@ -28,7 +28,7 @@ This page shows usage of **Primus-Turbo**.
 
 ### 1.1 Gemm
 
-See [Dense GEMM](../primus_turbo/kernels/gemm/README.md#usage).
+See [Dense GEMM](./operators/gemm.md#usage).
 
 ### 1.2 Attention
 
@@ -335,7 +335,7 @@ FP4 (i.e. **MXFP4**) quantization is configured through `Float4QuantConfig`:
 
 ### 3.2 FP8 GEMM
 
-See [Dense GEMM § FP8](../primus_turbo/kernels/gemm/README.md#fp8).
+See [Dense GEMM § FP8](./operators/gemm.md#fp8).
 
 ### 3.3 FP8 GroupedGEMM
 
@@ -376,11 +376,11 @@ print(c.shape)  # [128, 256]
 
 ### 3.4 MXFP8 GEMM
 
-See [Dense GEMM § MXFP8](../primus_turbo/kernels/gemm/README.md#mxfp8).
+See [Dense GEMM § MXFP8](./operators/gemm.md#mxfp8).
 
 ### 3.5 MXFP4 GEMM
 
-See [Dense GEMM § MXFP4](../primus_turbo/kernels/gemm/README.md#mxfp4) and [MXFP4 training](./features/mxfp4.md).
+See [Dense GEMM § MXFP4](./operators/gemm.md#mxfp4) and [MXFP4 training](./features/mxfp4.md).
 
 ## 4. DeepEP
 
