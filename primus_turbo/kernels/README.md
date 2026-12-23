@@ -34,7 +34,9 @@ production Triton GEMM),
 [`gemm/gfx950/flydsl_one_group`](gemm/gfx950/flydsl_one_group/manifest.yaml) (a copy of the
 production FlyDSL grouped NT kernel and its GEMM tile, run with one group),
 [`gemm/gfx950/hipblaslt`](gemm/gfx950/hipblaslt/manifest.yaml) (the first native Cell: hipBLASLt
-behind a library the Cell builds) and
+behind a library the Cell builds),
+[`gemm/gfx950/hipkittens_zero`](gemm/gfx950/hipkittens_zero/manifest.yaml) (a copy of the Zero*
+GEMM tile on HipKittens, a HIP kernel the Cell compiles) and
 [`gemm_fp8_tensorwise/gfx950/triton_persistent`](gemm_fp8_tensorwise/gfx950/triton_persistent/manifest.yaml).
 Native Cells are [built and loaded](#building-and-loading) by a shared tool. No public operator
 dispatches to a Cell yet, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
@@ -109,7 +111,7 @@ provenance: {kind: new}             # optional: new | migrated | external-librar
 | `entry` | `src/<file>.py:<function>` for an entry with `abi: python`, `<built library>:<symbol>` for one with a native ABI (which needs `build`). Either one reference, or a mapping of entry names to references for a Cell of several kernels: `{create: ..., dispatch: ..., combine: ..., destroy: ...}`. Relative, inside the Cell, no `..`. |
 | `owner` | A stable lowercase team name, never a person and never a placeholder. |
 | `tests`, `benchmarks` | Nonempty lists of files inside the Cell. |
-| `build` | A command or list of commands run in the Cell directory, writing to `$OUT`. It may use the Cell's own files, `$COMMON/<component>` for components listed in `common_deps`, and external dependencies the toolchain provides (ROCm, hipBLASLt, ...). No `..`. Run by [`python -m primus_turbo.kernels build`](#building-and-loading), which also sets `$HIPCC`, `$ROCM_HOME`, `$ARCH_FLAGS` (`--offload-arch=` for each architecture of the Cell) and `$CELL`. |
+| `build` | A command or list of commands run in the Cell directory, writing to `$OUT`. It may use the Cell's own files, `$COMMON/<component>` for components listed in `common_deps`, and external dependencies the toolchain provides (ROCm, hipBLASLt, ...). No `..`. Run by [`python -m primus_turbo.kernels build`](#building-and-loading), which also sets `$HIPCC`, `$ROCM_HOME`, `$ARCH_FLAGS` (`--offload-arch=` for each architecture of the Cell), `$CELL` and `$THIRD_PARTY` (the `3rdparty/` directory of a source checkout, for a Cell that needs a submodule's headers; an installed package has none, so such a Cell is built from a checkout). |
 | `common_deps` | Component paths relative to [`primus_turbo/common/`](../common/README.md). Every component the Cell imports, includes or builds against must be listed. |
 | `legacy_deps` | Modules of `primus_turbo` outside `kernels/` and outside the components that the implementation imports (`primus_turbo.flydsl.utils.asm_block`). Every one must be listed; a listed package covers its submodules. See [Dependencies](#rules). |
 
@@ -345,6 +347,11 @@ gemm_nt(a, b, out)
   (see [the harnesses](../ops/README.md)); an operator without one has no native Cells yet.
   The framework that owns the GPU runtime is imported first: the Cell's library uses the ROCm
   libraries already loaded in the process and carries no path to another copy.
+- **Own symbols.** A Cell's library exports its entries only (`-fvisibility=hidden`) and links
+  with `-Wl,-Bsymbolic`. Device kernels are exported weak symbols whatever the visibility flag,
+  and a Cell copied from production code defines the same names as the package's own library:
+  without `-Bsymbolic` the Cell would launch whichever copy the process loaded first, and a
+  change to the Cell's kernel would silently not run.
 - **Not selection.** `entry` loads the Cell it is given. It does not choose a Cell, check a
   request against the contract, or fall back to another implementation.
 

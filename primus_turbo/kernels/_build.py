@@ -128,13 +128,15 @@ def built(cell):
 
 def environment(cell, out):
     """The variables a build command sees besides the caller's: ``OUT`` (where to write),
-    ``COMMON`` (the components), ``CELL``, ``HIPCC``, ``ROCM_HOME`` and ``ARCH_FLAGS``
-    (``--offload-arch=...`` for each architecture of the Cell)."""
+    ``COMMON`` (the components), ``CELL``, ``HIPCC``, ``ROCM_HOME``, ``ARCH_FLAGS``
+    (``--offload-arch=...`` for each architecture of the Cell) and ``THIRD_PARTY`` (the
+    ``3rdparty`` directory of a source checkout, which an installed package does not have)."""
     env = dict(os.environ)  # envs: allow (a build command sees the caller's environment)
     env.update(
         OUT=str(out),
         CELL=str(cell.path),
         COMMON=str(cell.root / _cell.COMMON),
+        THIRD_PARTY=str(cell.root.parent / "3rdparty"),
         ARCH_FLAGS=" ".join(f"--offload-arch={arch}" for arch in cell.archs),
     )
     if hipcc():

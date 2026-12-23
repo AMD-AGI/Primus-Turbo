@@ -63,7 +63,7 @@ day they are written.
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
 | Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/gemm.py` (GEMM, PyTorch, bf16 and fp16) | implemented; called by a Cell's tests and benchmark |
 | Records (`results.jsonl`) | `primus_turbo/ops/records.py`; required keys checked | implemented |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to: `gemm/gfx950/triton_persistent` (a copy of the production Triton GEMM), `gemm/gfx950/flydsl_one_group` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/hipblaslt` (native: hipBLASLt behind a library the Cell builds) and `gemm_fp8_tensorwise/gfx950/triton_persistent` |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to: `gemm/gfx950/triton_persistent` (a copy of the production Triton GEMM), `gemm/gfx950/flydsl_one_group` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/hipblaslt` (native: hipBLASLt behind a library the Cell builds), `gemm/gfx950/hipkittens_zero` (native: a copy of the Zero* GEMM tile on HipKittens) and `gemm_fp8_tensorwise/gfx950/triton_persistent` |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by source hash; an entry is returned as a callable |
 
 Not changed: every public API of PyTorch and JAX, the dispatchers and `BackendType`, the default
