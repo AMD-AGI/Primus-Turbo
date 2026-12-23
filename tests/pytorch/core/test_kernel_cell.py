@@ -829,6 +829,8 @@ def test_a_cell_without_a_manifest_is_reported(tmp_path):
         ("kernels/gemm/__init__.py", "kernels/gemm/__init__.py: not inside a Cell"),
         ("kernels/gemm/gfx950/shared.h", "kernels/gemm/gfx950/shared.h: not inside a Cell"),
         ("kernels/gemm/gfx950/__init__.py", "kernels/gemm/gfx950/__init__.py: not inside a Cell"),
+        ("kernels/gemm/gfx950/README.md", "kernels/gemm/gfx950/README.md: not inside a Cell"),
+        ("kernels/gemm/NOTES.md", "kernels/gemm/NOTES.md: not inside a Cell"),
         (
             "kernels/gemm/flydsl/x/src/k.py",
             "kernels/gemm/flydsl/: the level below an operator is a gfx ID or",
@@ -857,6 +859,7 @@ def test_the_package_files_and_caches_are_not_kernels(tmp_path):
     _write(tmp_path, "kernels/gemm/gfx950/removed/src/__pycache__/entry.cpython-312.pyc")
     _write(tmp_path, "kernels/attention/__pycache__/x.pyc")
     _write(tmp_path, "kernels/gemm/gfx950/.pytest_cache/README.md")
+    _write(tmp_path, "kernels/gemm/README.md")  # a family's README
     (tmp_path / "kernels" / "moe" / "gfx942" / "empty").mkdir(parents=True)
     assert kernels.check(tmp_path) == []
 

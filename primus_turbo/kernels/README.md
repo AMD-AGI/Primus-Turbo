@@ -6,6 +6,7 @@ metadata, its correctness tests and its benchmark in one directory. Cells are or
 operation and target architecture, not by backend, framework or team:
 
 ```text
+primus_turbo/kernels/<operator>/README.md              # the family: its Cells, harnesses, routing
 primus_turbo/kernels/<operator>/<arch>/<cell>/        # <arch>: a gfx ID, or "generic"
   manifest.yaml     # what the Cell is: identity, contract, entry, owner, tests, benchmarks
   src/              # all of its implementation
@@ -27,22 +28,27 @@ technologies (HIP, FlyDSL, Triton, a library adapter, ...). A Cell for a single 
 legitimate as a general one: write a new specialized Cell rather than another shape branch in an
 existing kernel.
 
-This is the foundation and the GEMM Cells (tracking issue #879), judged by the GEMM
-[operator harnesses](../ops/README.md):
-[`gemm/gfx950/bf16_nt_persistent_triton`](gemm/gfx950/bf16_nt_persistent_triton/manifest.yaml) (a copy of the
-production Triton GEMM),
-[`gemm/gfx950/bf16_nt_one_group_flydsl`](gemm/gfx950/bf16_nt_one_group_flydsl/manifest.yaml) (a copy of the
-production FlyDSL grouped NT kernel and its GEMM tile, run with one group),
-[`gemm/gfx950/general_hipblaslt`](gemm/gfx950/general_hipblaslt/manifest.yaml) (the first native Cell: hipBLASLt
-behind a library the Cell builds),
-[`gemm/gfx950/bf16_nt_hipkittens`](gemm/gfx950/bf16_nt_hipkittens/manifest.yaml) (a copy of the Zero*
-GEMM tile on HipKittens, a HIP kernel the Cell compiles) and
-[`gemm/gfx950/fp8_nt_tensorwise_persistent_triton`](gemm/gfx950/fp8_nt_tensorwise_persistent_triton/manifest.yaml).
-Native Cells are [built and loaded](#building-and-loading) by a shared tool. The public bf16 /
-fp16 / fp32 GEMM runs on Cells [when asked to](#using-cells-from-a-public-operator) and not
-otherwise, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
-`pytorch/kernels/`, `jax/`, `csrc/`) are unchanged and remain where existing kernels live. See the
-[migration guide](../../docs/design/kernel_cells.md).
+## Kernel families
+
+`kernels/` routes by kernel family first, then by architecture. A family is an operation that
+callers know (`gemm`, `grouped_gemm`, `attention`, a MoE dispatch); precision, quantization
+scheme, layout, backend and framework are properties of a Cell, never directories. Each family has
+a `README.md` next to its architecture directories: which Cells it has, the harnesses they
+implement, how its public operator reaches them, what is known about them and what is still to
+migrate.
+
+| Family | Directory | Public operator | Harnesses |
+|---|---|---|---|
+| Dense GEMM | [`gemm/`](gemm/README.md) | `primus_turbo.pytorch.ops.gemm` and its low-precision variants | `gemm`, `gemm_fp8_tensorwise`, `gemm_fp8_rowwise`, `gemm_mxfp8` |
+
+A family directory is created by its first Cell, together with its `README.md`. General operations
+are shared by every team; an operation that really is specific to one workload (a fused diffusion
+block, a MoE dispatch-plus-GEMM) is a family of its own, named after the operation, not after the
+team or the model.
+
+The existing trees (`primus_turbo/flydsl/`, `triton/`, `pytorch/kernels/`, `jax/`, `csrc/`) are
+unchanged and remain where existing kernels live; see the
+[migration guide](../../docs/design/kernel_cells.md) (tracking issue #879).
 
 ## Principles
 
@@ -118,18 +124,16 @@ provenance: {kind: new}             # optional: new | migrated | external-librar
 | `common_deps` | Component paths relative to [`primus_turbo/common/`](../common/README.md). Every component the Cell imports, includes or builds against must be listed. |
 | `legacy_deps` | Modules of `primus_turbo` outside `kernels/` and outside the components that the implementation imports (`primus_turbo.flydsl.utils.asm_block`). Every one must be listed; a listed package covers its submodules. See [Dependencies](#rules). |
 
-The directory under `kernels/` is the kernel family, not a precision or a quantization scheme:
-every dense GEMM is under `kernels/gemm/`, whatever its operand format, and the format is part of
-the Cell (its `precision`, its `harness`, its name).
-
-A Cell's [harness](../ops/README.md) is `primus_turbo/ops/<harness>.py`, by default
-`ops/<operator>.py` (the GEMM has `gemm` for bf16 / fp16 / fp32, `gemm_fp8_tensorwise`,
-`gemm_fp8_rowwise` and `gemm_mxfp8`). Where it exists it defines the shape fields, the layouts
-and the precisions, and `check` holds the manifests to them: `layout` is then required and one of the harness's, and a `precision`
-the harness does not define is an error until the harness is extended. The Cell's `contract` then
-states the harness signature it implements plus what is specific to the Cell, and its `tests` and
-`benchmarks` call the harness. For an operator without a harness these three keys carry the whole
-definition, and they remain provisional: they narrow as harnesses arrive.
+`operator` is the kernel family (see [Kernel families](#kernel-families)). A Cell's
+[harness](../ops/README.md) is `primus_turbo/ops/<harness>.py`, by default `ops/<operator>.py`; a
+variant of the family with another signature (another scale layout, another operand format)
+names its own with `harness`. Where the harness exists it defines the shape fields, the layouts
+and the precisions, and `check` holds the manifests to them: `layout` is then required and one of
+the harness's, and a `precision` the harness does not define is an error until the harness is
+extended. The Cell's `contract` then states the harness signature it implements plus what is
+specific to the Cell, and its `tests` and `benchmarks` call the harness. Without a harness these
+three keys carry the whole definition, and they remain provisional: they narrow as harnesses
+arrive.
 
 Unknown keys are errors. `python -m primus_turbo.kernels check` verifies all of the above.
 
@@ -186,12 +190,11 @@ supports: src/supports.py:supports
 
 ```python
 def supports(request) -> bool:
-    return request["contiguous"] and request["k"] % 64 == 0
+    return request["contiguous"] and request["k"] % 64 == 0   # fields of the harness's request
 ```
 
-- `request` describes one call without the data. Its form belongs to the operator and is defined
-  by the operator's harness: for the GEMM, `primus_turbo.ops.gemm.request` gives `layout`,
-  `precision`, `m`, `n`, `k` and `contiguous` (both operands).
+- `request` describes one call without the data. Its form is defined by the Cell's harness
+  (`harness.request(...)`); the family README lists its fields.
 - The dispatcher asks before it calls: a Cell is a candidate when it declares the layout and
   precision, its `shapes` cover the call, and `supports` agrees (`harness.supported`). A Cell
   without the key is a candidate for everything its `shapes` cover.
@@ -233,7 +236,7 @@ it helps and none of them required. A scale layout that the precision does not a
 | `bf16_nt_general_hip` | general implementation |
 
 `precision` and `layout` are left out when the Cell covers several or the operator has none
-(`general_hipblaslt` handles three layouts and three precisions); with several precisions and one
+(a library adapter for three layouts and three precisions); with several precisions and one
 main one, the name carries the main one. A Cell for one framework may end in `_jax` or `_torch`.
 The name is a description for people: the manifest is what tools read, and the operator and the
 architecture are not repeated in the name because they are directories.
@@ -244,10 +247,10 @@ operator and must not become one: callers of `primus_turbo.pytorch.ops` or `prim
 pass an architecture.
 
 - Code written for one architecture (its instructions, its tile sizes, its tuning) lives under
-  that gfx ID: `kernels/gemm/gfx950/<cell>/`.
+  that gfx ID: `kernels/<operator>/gfx950/<cell>/`.
 - Code whose source does not depend on the architecture (a Triton kernel, a FlyDSL kernel that
   takes the architecture as a parameter) lives under the reserved directory `generic`:
-  `kernels/gemm/generic/<cell>/`, with `archs` listing the gfx IDs it was validated on. `generic`
+  `kernels/<operator>/generic/<cell>/`, with `archs` listing the gfx IDs it was validated on. `generic`
   is not a fallback and not a claim to run everywhere: the Cell claims exactly `archs`, and its
   evidence is given for each of them separately.
 - `discover(arch="gfx950")` and `list --arch gfx950` return the gfx950 Cells and the generic Cells
@@ -365,8 +368,7 @@ python -m primus_turbo.kernels build [<kernel id> ...] [--force]   # default: ev
 
 ```python
 from primus_turbo import kernels
-gemm_nt = kernels.entry("gemm/gfx950/general_hipblaslt", "nt")   # a callable with the operator's signature
-gemm_nt(a, b, out)
+fn = kernels.entry("<operator>/<arch>/<cell>", "<entry name>")   # a callable with the harness's signature
 ```
 
 - **One Cell, one build.** `build` runs the Cell's `build` commands (`bash -euo pipefail`, in the
@@ -378,9 +380,9 @@ gemm_nt(a, b, out)
   becomes the cached build only when every command succeeded; a failed build leaves nothing and
   raises `BuildError` with the end of its log.
 - **`kernels.entry(cell, name=None)`** returns an entry as a callable. A Python entry is imported.
-  A native entry with `abi: c` is built if needed, loaded with ctypes and bound by the operator's
-  harness, whose `bind_native` defines the C signature of the operator
-  (see [the harnesses](../ops/README.md)); an operator without one has no native Cells yet.
+  A native entry with `abi: c` is built if needed, loaded with ctypes and bound by the Cell's
+  harness, whose `bind_native` defines the C signature (see [the harnesses](../ops/README.md));
+  a contract without a harness has no native Cells yet.
   The framework that owns the GPU runtime is imported first: the Cell's library uses the ROCm
   libraries already loaded in the process and carries no path to another copy.
 - **Installed packages.** The files of every Cell are part of the wheel (`setup.py`:
@@ -400,38 +402,26 @@ gemm_nt(a, b, out)
 
 ## Using Cells from a public operator
 
-The unit that competes is the implementation, not the technology: every Cell is a candidate of
-its own, next to the existing kernels. Callers of `primus_turbo.pytorch.ops` change nothing, and
-the dispatcher's order is the existing one. So far for the bf16 / fp16 / fp32 GEMM
-(`primus_turbo/pytorch/kernels/gemm/gemm_cell.py`).
+Callers of `primus_turbo.pytorch.ops` (and later `primus_turbo.jax`) change nothing: a family's
+existing dispatcher takes its Cells as candidates, next to its existing kernels and in its
+existing order (user choice, auto-tune, default, fallback). The unit that competes is the
+implementation, not the technology: every Cell is a candidate of its own.
 
-| Selection | What runs |
-|---|---|
-| A pinned kernel ID: `PRIMUS_TURBO_GEMM_BACKEND="BF16:gemm/gfx950/bf16_nt_small_m_flydsl"`, or `set_gemm_backend(kernel=..., precision=...)` | that one Cell; a call it does not take raises. Needs no switch. |
-| A pinned backend: `BF16:FLYDSL` | the Cells of that technology in a fixed order, then the backend's existing kernel |
-| Auto-tune: `PRIMUS_TURBO_AUTO_TUNE=1` | every Cell that can run the call is timed by itself, together with the existing kernels; the fastest is cached for the shape |
-| Default and fallback | as a pinned backend, for the operator's default backend |
+- **Off by default.** Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS=1` (or a
+  comma-separated list of kernel IDs); while it is off, every dispatcher handles and runs exactly
+  what it did before.
+- **A pin may name a Cell.** The family's backend variable accepts a kernel ID as well as a
+  backend name, and then that Cell alone runs (no switch needed; a call it does not take raises).
+- **Which Cells can run a call** is decided before any is called: the device's architecture, the
+  manifest's `backend`, harness, layout, precision and `shapes`, then the Cell's `supports`.
+- **Auto-tune** times every Cell that can run the call by itself, together with the existing
+  kernels; a pinned backend runs its Cells in a fixed order (the listed order, otherwise the
+  narrowest `shapes` first), which measures nothing.
+- **Reports** name the Cell that served the calls, not only the backend.
+- Nothing picks a Cell from recorded results yet.
 
-Cells take part in the last three only when they are turned on, which is off by default:
-
-```bash
-export PRIMUS_TURBO_KERNEL_CELLS=1        # every Cell found; or a comma-separated list of kernel IDs
-```
-
-- **Which Cells can run a call** is decided before any is called: the device's architecture,
-  the manifest's `backend`, layout, precision and `shapes`, then the Cell's `supports`. A Cell
-  that still refuses passes the call on.
-- **The fixed order** of a backend's Cells is the order of the list when Cells are named,
-  otherwise the narrowest declared `shapes` first. It measures nothing: use auto-tune or a pin
-  to choose between two strategies on evidence.
-- **A technology that had no kernel in the dispatcher** (HipKittens for the GEMM) is a backend
-  made of Cells only.
-- **While Cells are off** every backend handles and runs exactly what it did before.
-- **Reports.** `dispatch_report()` names the backend (the technology); `cell_calls()`, and the
-  `cells` section of the dumped report, name the Cell that served the calls.
-- **Not through Cells:** accumulation into `out` (the fused weight-gradient pattern), which runs
-  on the existing kernels whatever is pinned, and the low-precision GEMMs. Nothing picks a Cell
-  from recorded results yet.
+Which families and which of their variants are wired this way, with their variables and what
+does not go through Cells, is in each family's README.
 
 ## Discovery and checking
 
@@ -441,23 +431,23 @@ no `__init__.py` to edit. Adding a Cell changes only files inside its own direct
 concurrently by different agents or teams do not conflict.
 
 ```bash
-python -m primus_turbo.kernels list [--operator gemm] [--arch gfx950] [--json]
+python -m primus_turbo.kernels list [--operator <operator>] [--arch <gfx id>] [--json]
 python -m primus_turbo.kernels check        # exit 1 on any violation
 ```
 
 ```python
 from primus_turbo import kernels
-cells, errors = kernels.discover(operator="gemm", arch="gfx950")   # reads manifests only
-cell = kernels.by_id("gemm/gfx950/exact_4096")
-cell.archs, cell.precisions, cell.frameworks, cell.abis, cell.entries
-cell.covers({"m": 4096, "n": 4096, "k": 4096})                     # the shape prefilter
+cells, errors = kernels.discover(operator="<operator>", arch="<gfx id>")   # reads manifests only
+cell = kernels.by_id("<operator>/<arch>/<cell>")
+cell.archs, cell.precisions, cell.harness, cell.frameworks, cell.abis, cell.entries
+cell.covers(shape)                                                         # the shape prefilter
 ```
 
 `check` walks the whole `kernels/` tree rather than only the manifests it finds, so code cannot
 avoid it by not having one. It reports:
 
-- a directory at the Cell level without a `manifest.yaml`, a file at the operator or architecture
-  level (including an `__init__.py`), a level below an operator that is neither a gfx ID nor
+- a directory at the Cell level without a `manifest.yaml`, a file at the operator level other than
+  its `README.md` or at the architecture level (including an `__init__.py`), a level below an operator that is neither a gfx ID nor
   `generic`, and a manifest inside a Cell;
 - an invalid manifest or `component.yaml`, each with the Cell or component it belongs to;
 - implementation code that imports or includes another Cell, a relative import or include that
@@ -465,9 +455,9 @@ avoid it by not having one. It reports:
   exist, and cycles between components;
 - implementation code that imports other `primus_turbo` code not listed in `legacy_deps`, and a
   listed module that does not exist;
-- a Cell whose shape fields, layout or precisions are not the ones its operator's harness
-  defines; without a harness, Cells of one operator whose `shapes` use different fields (the Cells
-  that differ from the fields most Cells of the operator use);
+- a Cell whose shape fields, layout or precisions are not the ones its harness defines, or that
+  names a harness that does not exist; without a harness, Cells of one operator whose `shapes` use
+  different fields (the Cells that differ from the fields most Cells of the operator use);
 - anything under `primus_turbo/common/` that depends on a Cell;
 - a `results.jsonl` line that is not a JSON object, lacks a required key (`kind`, `time`,
   `kernel`, `source`, `commit`, `command`, `shape`, `environment`, `result`) or is a record of
@@ -486,11 +476,6 @@ pytest --noconftest tests/pytorch/core/test_kernel_cell.py        # no build, no
 ```
 
 An import assembled from strings at run time is not seen, so reviewers still read the code.
-
-Operator namespaces are created by the first Cell that needs one. General operations (`gemm`,
-`grouped_gemm`, `attention`) are shared by every team; an operation that really is specific to one
-workload (a fused diffusion block, a MoE dispatch-plus-GEMM) gets an operator namespace of its own,
-named after the operation, not after the team or the model.
 
 ## Tests, benchmarks and evidence
 

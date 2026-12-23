@@ -25,6 +25,7 @@ PACKAGE = "primus_turbo"
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent  # the directory holding kernels/ and common/
 KERNELS = "kernels"
 COMMON = "common"
+FAMILY_README = "README.md"  # the one file a family directory (kernels/<operator>/) may hold
 MANIFEST = "manifest.yaml"
 COMPONENT = "component.yaml"
 RESULTS = "results.jsonl"
@@ -593,7 +594,7 @@ def layout_errors(root=PACKAGE_ROOT):
         if not _IDENT.fullmatch(operator):
             errors.append(f"{KERNELS}/{operator}/: an operator directory is a lowercase identifier")
         arch_dirs, files = _children(op_dir)
-        errors += stray(op_dir, files)
+        errors += stray(op_dir, [f for f in files if f != FAMILY_README])
         for arch in arch_dirs:
             arch_dir = op_dir / arch
             if not _has_files(arch_dir):

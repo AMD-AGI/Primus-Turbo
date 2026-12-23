@@ -140,6 +140,7 @@ def build_hk_mla_hsaco(offload_arch_list):
 # primus_turbo/. tests/pytorch/core/test_kernel_cell.py holds this list to the files on disk.
 KERNEL_CELL_PACKAGE_DATA = [
     "kernels/README.md",
+    "kernels/*/README.md",
     "kernels/*/*/*/manifest.yaml",
     "kernels/*/*/*/LICENSE",
     "kernels/*/*/*/results.jsonl",
