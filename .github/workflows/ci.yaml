@@ -266,11 +266,12 @@ jobs:
         with:
           timeout_minutes: 135
           max_attempts: 2
-          # use timeout to terminate pytest and its workers on timeout
+          # use timeout to terminate pytest and its workers on timeout; the second attempt runs only the
+          # tests that failed when the first ran them all (run_pytest.py)
           command: >
             timeout -k 60s 130m
             bash -lc
-            "exec pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
+            "exec python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Run deterministic tests (parallel)
@@ -282,7 +283,7 @@ jobs:
           command: >
             timeout -k 60s 55m
             bash -lc
-            "exec pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --deterministic-only --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
+            "exec python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --deterministic-only --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Run distributed tests
@@ -290,7 +291,7 @@ jobs:
         with:
           timeout_minutes: 60
           max_attempts: 2
-          command: pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} --dist-only --timeout=600 --timeout-method=thread --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
+          command: python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} --dist-only --timeout=600 --timeout-method=thread --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Combine and stage coverage data
@@ -506,7 +507,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 130m pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --timeout=600
+            'timeout -k 60s 130m python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --timeout=600
             --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch
             --cov-append'
       - name: Run deterministic tests (parallel)
@@ -518,7 +519,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 55m pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --deterministic-only
+            'timeout -k 60s 55m python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --deterministic-only
             --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO
             --cov=primus_turbo --cov-branch --cov-append'
       - name: Run distributed tests
@@ -530,7 +531,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 55m pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} --dist-only --timeout=600 --timeout-method=thread
+            'timeout -k 60s 55m python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} --dist-only --timeout=600 --timeout-method=thread
             --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
       - name: Combine and stage coverage data
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
@@ -639,7 +640,7 @@ jobs:
         with:
           timeout_minutes: 60
           max_attempts: 2
-          command: pytest -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
+          command: python3 tools/ci/run_pytest.py -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       # Keep in-process multi-GPU tests and distributed/per-process tests in
@@ -652,7 +653,7 @@ jobs:
         with:
           timeout_minutes: 30
           max_attempts: 2
-          command: pytest -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
+          command: python3 tools/ci/run_pytest.py -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Run distributed tests
@@ -660,7 +661,7 @@ jobs:
         with:
           timeout_minutes: 30
           max_attempts: 2
-          command: pytest -v tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
+          command: python3 tools/ci/run_pytest.py -v tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Combine and stage coverage data
@@ -773,7 +774,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 55m pytest -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal
+            'timeout -k 60s 55m python3 tools/ci/run_pytest.py -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal
             -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO
             --cov=primus_turbo --cov-branch --cov-append'
       # In-process multi-GPU tests and the per-process MP tests stay in separate pytest invocations;
@@ -787,7 +788,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 25m pytest -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py
+            'timeout -k 60s 25m python3 tools/ci/run_pytest.py -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py
             --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true
             --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
       - name: Run distributed tests
@@ -799,7 +800,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 25m pytest -v tests/jax/lax/test_mp_dispatch_combine.py --timeout=600
+            'timeout -k 60s 25m python3 tools/ci/run_pytest.py -v tests/jax/lax/test_mp_dispatch_combine.py --timeout=600
             --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true
             --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
       - name: Combine and stage coverage data

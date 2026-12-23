@@ -190,6 +190,9 @@ On a pull request, CI runs the PyTorch test files that import what the PR change
 unit test, and so does a manual run of the workflow on a branch. The selection reads imports, so a test should import the
 module it covers rather than reach it by a path or a name built at run time.
 
+When tests fail, CI retries only those (`tools/ci/run_pytest.py`) and names them in a warning on the run. A test that passes
+on the retry may be flaky, or depend on the tests that ran before it.
+
 
 ## 🌿 Branch Naming Convention
 Please follow this branch naming convention for all feature and bug fix branches:
