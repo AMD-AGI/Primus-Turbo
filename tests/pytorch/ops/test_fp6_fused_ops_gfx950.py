@@ -27,6 +27,15 @@ gradient) and a fourth: finite, and within a bound of the split op (``w_2`` give
 weight, since the joined op is not bitwise the split one (one fp32 accumulation over Ko + F rounded once, where the split
 op rounds its two halves to bf16 and adds them).
 
+An A6W4 row may carry ``prequant_kind``: its weights are then pre-quantized A6W4 weights (``MXFP6A6W4PrequantizedWeight``, built from the
+range-closed planes of a flat bucket, one range per weight), the packs being the bytes ``quant_w_a6w4`` and ``flydsl_quant_mxfp4_h16_col`` write
+for the bf16 weight. Such a row is
+checked three ways as well, against the same row on the bf16 weights:
+
+* **bitwise the bf16 weights' result**: ``out`` and every gradient but fc1's bias gradient, byte for byte;
+* **compiled == eager** with the weights as parameters;
+* **kernel-call counts**: the row's own list with no weight pack (``quant_w`` and ``w_col`` are zero).
+
 A later stage adds rows (and, for a new op, one driver); it adds no per-stage GPU kit. The module skips as a whole off gfx950.
 
 ``linear_act_fp6`` feeding ``mlp_proj_fp6`` (the fused first linear of a single block with its activation pending) is one
@@ -153,6 +162,8 @@ class Row:
     # torch.compile nothing copies it first (the producer's backward must not read a gradient's strides: Dynamo then adds a
     # ``.contiguous()`` to every gradient)
     head_grad_strided: bool = False
+    # A6W4 rows on pre-quantized weights ("planes": one range each); None: bf16 weights
+    prequant_kind: Optional[str] = None
 
     @property
     def id(self) -> str:
@@ -173,6 +184,8 @@ class Row:
             parts.append("head_grad_strided")
         if self.main_grad:
             parts.append("main_grad_" + self.main_grad)
+        if self.prequant_kind is not None:
+            parts.append(self.prequant_kind)
         return "-".join(parts)
 
 
@@ -297,6 +310,29 @@ ROWS = (
         (4096, 1024, 3072, 2048, 1024, 1024),
         bias=True,
         cfg="hybrid",
+    ),
+)
+
+# the same ops on pre-quantized weights: a double-block stream and a single block of FLUX.1, the store-declined shape, and the
+# single block with the per-leg legs pack
+PREQUANT_ROWS = (
+    Row("a6w4", "mlp_fp6", (8192, 3072, 12288, 3072), bias=True, store=True, prequant_kind="planes"),
+    Row("a6w4", "mlp_fp6", (1024, 2048, 2048, 1024), bias=True, store=False, prequant_kind="planes"),
+    Row(
+        "a6w4",
+        "mlp_proj_fp6",
+        (16384, 3072, 12288, 3072, 3072),
+        bias=True,
+        merged=True,
+        prequant_kind="planes",
+    ),
+    Row(
+        "a6w4",
+        "mlp_proj_fp6",
+        (16384, 3072, 12288, 3072, 3072),
+        bias=False,
+        merged=False,
+        prequant_kind="planes",
     ),
 )
 
@@ -441,6 +477,8 @@ class MlpFp6A6W4:
     def counter(monkeypatch, row: Row) -> Counter:
         return count_kernels(monkeypatch)
 
+    weight_slots = (1, 3)  # the leaves that are weights: w1, w2
+
     @staticmethod
     def inputs(row: Row, seed: int = 0):
         m, k, f, h = row.shape
@@ -535,6 +573,8 @@ class MlpProjFp6A6W4:
     @staticmethod
     def counter(monkeypatch, row: Row) -> Counter:
         return count_kernels(monkeypatch)
+
+    weight_slots = (1, 4)  # the leaves that are weights: w1, w_o
 
     @staticmethod
     def inputs(row: Row, seed: int = 0):
@@ -1530,3 +1570,79 @@ def test_the_gemms_the_op_runs(row, monkeypatch):
     leaves, g = driver.inputs(row)
     run(driver.op(row), leaves, g)
     assert seen == driver.gemm_shapes(row), f"{row.id}: GEMM sizes"
+
+
+# ── rows on pre-quantized weights ────────────────────────────────────────────────────────────────────────────
+
+
+def prequant_weight(w: torch.Tensor) -> torch.nn.Parameter:
+    """``w`` as a pre-quantized A6W4 weight, a parameter: the planes a flat bucket's owner rank writes (one range)."""
+    from tests.pytorch.ops.test_mxfp6_a6w4_planes import _weight_from_planes
+
+    return torch.nn.Parameter(_weight_from_planes(w.detach(), [0, w.shape[0]]))
+
+
+def prequant_params(driver, row: Row, leaves):
+    """The call's arguments with every weight pre-quantized and the other leaves fresh leaves that require a gradient."""
+    params = []
+    for i, t in enumerate(leaves):
+        if t is None:
+            params.append(None)
+        elif i in driver.weight_slots:
+            params.append(prequant_weight(t))
+        else:
+            params.append(t.clone().requires_grad_())
+    return params
+
+
+def run_prequant(call: Callable, params, g):
+    """Forward and backward of ``call(*params)``: ``(out, *gradients)`` of every parameter, in the order ``run`` returns them."""
+    out = call(*params)
+    out.backward(g)
+    return (out.detach(), *(p.grad if p is not None else None for p in params))
+
+
+@pytest.fixture(params=PREQUANT_ROWS, ids=lambda row: row.id)
+def prequant_row_and_driver(request):
+    row = request.param
+    driver = driver_of(row)
+    driver.check_row(row)
+    return row, driver
+
+
+def test_pre_quantized_weights_give_the_bytes_of_the_bf16_weights(prequant_row_and_driver):
+    row, driver = prequant_row_and_driver
+    leaves, g = driver.inputs(row)
+    want = run(driver.op(row), leaves, g)
+    got = run_prequant(driver.op(row), prequant_params(driver, row, leaves), g)
+    assert_same(driver, row, got, want, row.id + " pre-quantized vs bf16 weights")
+    for slot, grad in zip(driver.weight_slots, [got[1 + i] for i in driver.weight_slots]):
+        assert type(grad) is torch.Tensor and grad.shape == leaves[slot].shape  # a plain bf16 weight gradient
+
+
+def test_pre_quantized_compiled_equals_eager(prequant_row_and_driver):
+    row, driver = prequant_row_and_driver
+    leaves, g = driver.inputs(row)
+    eager = run_prequant(driver.op(row), prequant_params(driver, row, leaves), g)
+    torch._dynamo.reset()
+    try:
+        compiled = run_prequant(
+            torch.compile(driver.op(row), fullgraph=True), prequant_params(driver, row, leaves), g
+        )
+    finally:
+        torch._dynamo.reset()
+    assert_same(driver, row, compiled, eager, row.id + " compiled vs eager")
+
+
+def test_the_kernels_the_op_runs_on_pre_quantized_weights(prequant_row_and_driver, monkeypatch):
+    row, driver = prequant_row_and_driver
+    leaves, g = driver.inputs(row)
+    params = prequant_params(driver, row, leaves)  # built before the kernels are counted
+    counts = driver.counter(monkeypatch, row)
+    run_prequant(driver.op(row), params, g)
+    # the row's own list, but nothing packs a weight: the two forward packs and the two dgrad packs of the plain op
+    want = dict(driver.expected_counts(row), quant_w=0, w_col=0)
+    assert {name: counts[name] for name in want} == want, f"{row.id}: kernel calls"
+    assert set(counts) <= set(want), (
+        f"{row.id}: kernels outside the row's list ran: {set(counts) - set(want)}"
+    )

@@ -65,8 +65,17 @@ device; M, F and H multiples of 256, K and F multiples of 1024 (each linear is a
 and the backward packs their column direction again, as ``gemm_fp6`` does under this recipe; the backward saves
 the weights themselves (the caller's tensors, no copy) and not their packs.
 
-The bodies are plain functions (``_mlp_fp6_a6w4_fwd`` / ``_mlp_fp6_a6w4_bwd``) so that CPU tests can call them with the
-packers and the GEMMs stubbed; the custom ops are thin wrappers with fakes.
+A pre-quantized weight (``gemm_fp6_a6w4_prequant_impl.MXFP6A6W4PrequantizedWeight``: the packs of an FSDP2 gather or of the planes
+of a flat bucket, no bf16 copy) is served by two more ops, ``mlp_fp6_a6w4_planes_{fwd,bwd}_impl``: the weight's dispatch routes
+``mlp_fp6_a6w4_{fwd,bwd}_impl`` to them with the weights' packs as plain uint8 tensors (``w1q [F, K/2]``, ``w1s [F*K/32]``, ``w2q
+[H, F/2]``, ``w2s [H*F/32]`` for the forward; ``w1_col [K, F/2]``, ``w1_col_s [K, F/32]``, ``w2_col [F, H/2]``, ``w2_col_s [F, H/32]`` for
+the backward), so a compiled graph holds ops that have fakes. Both bodies run the same composition as the plain ones, on the same kernel set, with the
+weights' ``WeightOperand`` built from the bytes: no weight pack launches (the plain forward launches two, the plain backward two more), and the
+result is the bytes of the plain op on the bf16 weight, since the packs are the same bytes. Both weights must be pre-quantized: a call that mixes
+them with a bf16 weight is refused by the dispatch.
+
+The bodies are plain functions (``_mlp_fp6_a6w4_fwd`` / ``_mlp_fp6_a6w4_bwd`` and the ``_planes`` ones) so that CPU tests can call them
+with the packers and the GEMMs stubbed; the custom ops are thin wrappers with fakes.
 """
 
 from typing import Optional, Tuple
@@ -81,7 +90,12 @@ from primus_turbo.pytorch.kernels.gemm.fp6_halves import (
     compose_mlp_bwd,
     compose_mlp_fwd,
 )
-from primus_turbo.pytorch.kernels.gemm.fp6_kernel_set import ActKind, ActLeg
+from primus_turbo.pytorch.kernels.gemm.fp6_kernel_set import (
+    ActKind,
+    ActLeg,
+    Packed,
+    WeightOperand,
+)
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl import (
     A6W4_K_ALIGN,
     A6W4_M_ALIGN,
@@ -91,6 +105,9 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl import (
 __all__ = [
     "mlp_fp6_a6w4_bwd_impl",
     "mlp_fp6_a6w4_fwd_impl",
+    "mlp_fp6_a6w4_planes_bwd_impl",
+    "mlp_fp6_a6w4_planes_fwd_impl",
+    "mlp_fp6_a6w4_planes_shape_error",
     "mlp_fp6_a6w4_shape_error",
 ]
 
@@ -114,6 +131,11 @@ def mlp_fp6_a6w4_shape_error(
         return f"F mismatch: w1 is {tuple(w1.shape)} and w2 is {tuple(w2.shape)} (expected [H, F])"
     m, k = x.shape
     f, h = w1.shape[0], w2.shape[0]
+    return _dims_error(m, k, f, h) or _bias_error(b1, f, x)
+
+
+def _dims_error(m: int, k: int, f: int, h: int) -> Optional[str]:
+    """Why ``M``, ``K``, ``F`` and ``H`` do not fit the A6W4 MLP's tiles, or None."""
     if m <= 0 or m % A6W4_M_ALIGN:
         return f"M must be a positive multiple of {A6W4_M_ALIGN} (the epilogue's packs cover whole tiles), got M={m}"
     if f % A6W4_N_ALIGN or h % A6W4_N_ALIGN or k % A6W4_K_ALIGN or f % A6W4_K_ALIGN:
@@ -121,6 +143,10 @@ def mlp_fp6_a6w4_shape_error(
             f"F and H must be multiples of {A6W4_N_ALIGN} and K and F of {A6W4_K_ALIGN} (each linear: N a multiple of "
             f"{A6W4_N_ALIGN}, K of {A6W4_K_ALIGN}), got K={k} F={f} H={h}"
         )
+    return None
+
+
+def _bias_error(b1: Optional[torch.Tensor], f: int, x: torch.Tensor) -> Optional[str]:
     if b1 is not None:
         if b1.ndim != 1 or b1.shape[0] != f:
             return f"b1 must be [F] = [{f}], got {tuple(b1.shape)}"
@@ -131,10 +157,58 @@ def mlp_fp6_a6w4_shape_error(
     return None
 
 
+def mlp_fp6_a6w4_planes_shape_error(
+    x: torch.Tensor,
+    w1q: torch.Tensor,
+    w1s: torch.Tensor,
+    b1: Optional[torch.Tensor],
+    w2q: torch.Tensor,
+    w2s: torch.Tensor,
+) -> Optional[str]:
+    """Why ``x [M, K]``, the forward packs of a pre-quantized ``w1 [F, K]`` (``w1q`` uint8 ``[F, K/2]``, ``w1s`` uint8
+    ``[F*K/32]``: the two outputs of ``a6w4_quant.quant_w_a6w4``), ``b1 [F]`` and the packs of a pre-quantized ``w2 [H, F]``
+    (``w2q`` ``[H, F/2]``, ``w2s`` ``[H*F/32]``) do not fit the A6W4 MLP, or None."""
+    if x.ndim != 2 or w1q.ndim != 2 or w2q.ndim != 2:
+        return (
+            f"expected 2D x [M, K], w1q [F, K/2] and w2q [H, F/2], got {x.ndim}D, {w1q.ndim}D and {w2q.ndim}D"
+        )
+    if x.dtype != torch.bfloat16:
+        return f"operands must be bf16, got x={x.dtype}"
+    for name, t in (("w1q", w1q), ("w1s", w1s), ("w2q", w2q), ("w2s", w2s)):
+        if t.dtype != torch.uint8:
+            return f"the weights' packs must be uint8, got {name}={t.dtype}"
+    for name, t in (("x", x), ("w1q", w1q), ("w1s", w1s), ("w2q", w2q), ("w2s", w2s)):
+        if t.device != x.device:
+            return f"operands must share one device, got x on {x.device} and {name} on {t.device}"
+        if not t.is_contiguous():
+            return f"x and the weights' packs must be contiguous ({name} is not)"
+    m, k = x.shape
+    f, h = w1q.shape[0], w2q.shape[0]
+    if tuple(w1q.shape) != (f, k // 2) or k % 2 or w1s.numel() != f * k // 32:
+        return (
+            f"K mismatch: x is {tuple(x.shape)}, w1q is {tuple(w1q.shape)} (expected [F, K/2]) and w1s has {w1s.numel()} "
+            f"elements (expected F*K/32 = {f * k // 32})"
+        )
+    if tuple(w2q.shape) != (h, f // 2) or f % 2 or w2s.numel() != h * f // 32:
+        return (
+            f"F mismatch: w1q is {tuple(w1q.shape)}, w2q is {tuple(w2q.shape)} (expected [H, F/2]) and w2s has "
+            f"{w2s.numel()} elements (expected H*F/32 = {h * f // 32})"
+        )
+    return _dims_error(m, k, f, h) or _bias_error(b1, f, x)
+
+
 def _check(x: torch.Tensor, w1: torch.Tensor, b1: Optional[torch.Tensor], w2: torch.Tensor) -> None:
     err = mlp_fp6_a6w4_shape_error(x, w1, b1, w2)
     if err is not None:
         raise ValueError(f"A6W4 MLP (Float6QuantConfig fprop_weight_format=E2M1_X2): {err}")
+
+
+def _check_planes(x, w1q, w1s, b1, w2q, w2s) -> None:
+    err = mlp_fp6_a6w4_planes_shape_error(x, w1q, w1s, b1, w2q, w2s)
+    if err is not None:
+        raise ValueError(
+            f"A6W4 MLP on pre-quantized weights (Float6QuantConfig fprop_weight_format=E2M1_X2): {err}"
+        )
 
 
 def _unsaved(like: torch.Tensor):
@@ -158,13 +232,50 @@ def _mlp_fp6_a6w4_fwd(
     # so the op returns nothing for them: the autograd function keeps its inputs.
     w1_op = ks.pack_weight(w1, want_bwd=False)
     w2_op = ks.pack_weight(w2, want_bwd=False)
+    return _fwd_on_packed_weights(ks, x, w1_op, b1, w2_op, w1.shape[0], w2.shape[0], want_grad)
+
+
+def _fwd_on_packed_weights(
+    ks: A6W4KernelSet,
+    x: torch.Tensor,
+    w1_op: WeightOperand,
+    b1: Optional[torch.Tensor],
+    w2_op: WeightOperand,
+    f: int,
+    h: int,
+    want_grad: bool,
+):
+    """The forward from the weights' forward operands: what the plain body does after it has packed the weights, and all a
+    pre-quantized weight's body does."""
     (x_op,) = ks.pack_act((ActLeg(x, ActKind.NONE, None),), joined=False, want_col=want_grad)
-    out, saved = compose_mlp_fwd(
-        ks, x_op, w1_op, w2_op, b1, k=x.shape[1], f=w1.shape[0], h=w2.shape[0], want_grad=want_grad
-    )
+    out, saved = compose_mlp_fwd(ks, x_op, w1_op, w2_op, b1, k=x.shape[1], f=f, h=h, want_grad=want_grad)
     if saved is None:
         return out, *_unsaved(x)
     return out, saved.producer.pre, *ks.saved(saved.producer.x_col), *ks.saved(saved.consumer.a_col)
+
+
+def _mlp_fp6_a6w4_fwd_planes(
+    x: torch.Tensor,
+    w1q: torch.Tensor,
+    w1s: torch.Tensor,
+    b1: Optional[torch.Tensor],
+    w2q: torch.Tensor,
+    w2s: torch.Tensor,
+    want_grad: bool,
+):
+    """Body of ``mlp_fp6_a6w4_planes_fwd_impl``: ``_mlp_fp6_a6w4_fwd`` on the weights' forward packs (nothing packs a weight)."""
+    _check_planes(x, w1q, w1s, b1, w2q, w2s)
+    ks = A6W4KernelSet()
+    return _fwd_on_packed_weights(
+        ks,
+        x,
+        WeightOperand(Packed(w1q, w1s), None),
+        b1,
+        WeightOperand(Packed(w2q, w2s), None),
+        w1q.shape[0],
+        w2q.shape[0],
+        want_grad,
+    )
 
 
 def _check_bwd(
@@ -198,6 +309,11 @@ def _check_bwd(
             f"A6W4 MLP backward: grad_out is {tuple(grad_out.shape)}, preact {tuple(preact.shape)}, w1 "
             f"{tuple(w1.shape)} and w2 {tuple(w2.shape)}, which are not one forward's shapes"
         )
+    _check_bwd_alignment_and_packs(m, k, f, h, x_col, x_col_s, a_col, a_col_s)
+
+
+def _check_bwd_alignment_and_packs(m: int, k: int, f: int, h: int, x_col, x_col_s, a_col, a_col_s) -> None:
+    """The backward's tile rules and the saved packs' shapes for one forward's ``M, K, F, H``."""
     if m % A6W4_M_ALIGN or f % A6W4_K_ALIGN or k % A6W4_K_ALIGN or h % A6W4_N_ALIGN:
         raise ValueError(
             f"A6W4 MLP backward: M must be a multiple of {A6W4_M_ALIGN}, K and F of {A6W4_K_ALIGN} and H of "
@@ -216,6 +332,40 @@ def _check_bwd(
             )
 
 
+def _check_bwd_planes(
+    grad_out, preact, x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s
+) -> None:
+    """Raise ``ValueError`` unless ``grad_out [M, H]``, the saved ``preact [M, F]`` and packs, and the dgrad packs of a
+    pre-quantized ``w1 [F, K]`` (``w1_col`` ``[K, F/2]``, ``w1_col_s`` ``[K, F/32]``) and ``w2 [H, F]`` (``w2_col`` ``[F, H/2]``,
+    ``w2_col_s`` ``[F, H/32]``, all uint8) fit one forward."""
+    packs = (x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s)
+    if any(t.ndim != 2 for t in (grad_out, preact, *packs)):
+        raise ValueError("A6W4 MLP backward: every operand must be 2D")
+    if grad_out.dtype != torch.bfloat16 or preact.dtype != torch.bfloat16:
+        raise ValueError(
+            f"A6W4 MLP backward: grad_out and preact must be bf16, got {grad_out.dtype} and {preact.dtype}"
+        )
+    if any(t.dtype != torch.uint8 for t in packs):
+        raise ValueError("A6W4 MLP backward: the saved packs and the weights' dgrad packs are uint8 bytes")
+    if not all(t.is_contiguous() for t in (grad_out, preact, *packs)):
+        raise ValueError("A6W4 MLP backward: every operand must be contiguous")
+    m, f = preact.shape
+    k, h = w1_col.shape[0], w2_col.shape[1] * 2
+    if (
+        tuple(grad_out.shape) != (m, h)
+        or tuple(w1_col.shape) != (k, f // 2)
+        or tuple(w1_col_s.shape) != (k, f // 32)
+        or tuple(w2_col.shape) != (f, h // 2)
+        or tuple(w2_col_s.shape) != (f, h // 32)
+    ):
+        raise ValueError(
+            f"A6W4 MLP backward: grad_out is {tuple(grad_out.shape)}, preact {tuple(preact.shape)}, w1's dgrad pack "
+            f"{tuple(w1_col.shape)} and {tuple(w1_col_s.shape)} and w2's {tuple(w2_col.shape)} and "
+            f"{tuple(w2_col_s.shape)}, which are not one forward's shapes"
+        )
+    _check_bwd_alignment_and_packs(m, k, f, h, x_col, x_col_s, a_col, a_col_s)
+
+
 def _mlp_fp6_a6w4_bwd(
     grad_out: torch.Tensor,
     preact: torch.Tensor,
@@ -228,12 +378,29 @@ def _mlp_fp6_a6w4_bwd(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Body of ``mlp_fp6_a6w4_bwd_impl``; returns ``(grad_x, grad_w1, grad_b1, grad_w2)``."""
     _check_bwd(grad_out, preact, x_col, x_col_s, a_col, a_col_s, w1, w2)
+    return _bwd_on_saved_weights(grad_out, preact, x_col, x_col_s, a_col, a_col_s, (w1,), (w2,))
+
+
+def _bwd_on_saved_weights(grad_out, preact, x_col, x_col_s, a_col, a_col_s, w1_saved, w2_saved):
+    """The backward from what ``save_weight`` returns for each weight (the weight itself, or the two bytes tensors of a
+    pre-quantized weight's dgrad pack)."""
     ks = A6W4KernelSet()
     # the saved pre-activation includes b1 (no bias left for the dGELU pack to add)
     saved = MlpSaved(
         ProducerSaved(preact, None, ks.restore((x_col, x_col_s))), ConsumerSaved(ks.restore((a_col, a_col_s)))
     )
-    return compose_mlp_bwd(ks, grad_out, saved, (w1,), (w2,))
+    return compose_mlp_bwd(ks, grad_out, saved, w1_saved, w2_saved)
+
+
+def _mlp_fp6_a6w4_bwd_planes(
+    grad_out, preact, x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s
+):
+    """Body of ``mlp_fp6_a6w4_planes_bwd_impl``: ``_mlp_fp6_a6w4_bwd`` with the weights' dgrad packs as they arrived (nothing
+    packs a weight); returns ``(grad_x, grad_w1, grad_b1, grad_w2)``."""
+    _check_bwd_planes(grad_out, preact, x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s)
+    return _bwd_on_saved_weights(
+        grad_out, preact, x_col, x_col_s, a_col, a_col_s, (w1_col, w1_col_s), (w2_col, w2_col_s)
+    )
 
 
 @torch.library.custom_op("primus_turbo::mlp_fp6_a6w4_fwd_impl", mutates_args=(), device_types="cuda")
@@ -301,6 +468,93 @@ def _mlp_fp6_a6w4_bwd_impl_fake(
     _check_bwd(grad_out, preact, x_col, x_col_s, a_col, a_col_s, w1, w2)
     m, f = preact.shape
     h, k = w2.shape[0], w1.shape[1]
+    return (
+        grad_out.new_empty((m, k), dtype=torch.bfloat16),
+        grad_out.new_empty((f, k), dtype=torch.bfloat16),
+        grad_out.new_empty((f,), dtype=torch.bfloat16),
+        grad_out.new_empty((h, f), dtype=torch.bfloat16),
+    )
+
+
+@torch.library.custom_op("primus_turbo::mlp_fp6_a6w4_planes_fwd_impl", mutates_args=(), device_types="cuda")
+def mlp_fp6_a6w4_planes_fwd_impl(
+    x: torch.Tensor,
+    w1q: torch.Tensor,
+    w1s: torch.Tensor,
+    b1: Optional[torch.Tensor],
+    w2q: torch.Tensor,
+    w2s: torch.Tensor,
+    want_grad: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``mlp_fp6_a6w4_fwd_impl`` for pre-quantized weights: ``w1q`` (uint8 ``[F, K/2]``) and ``w1s`` (uint8 ``[F*K/32]``) are the bytes
+    of ``a6w4_quant.quant_w_a6w4(w1)``, ``w2q`` ``[H, F/2]`` and ``w2s`` ``[H*F/32]`` those of ``quant_w_a6w4(w2)``, typically views
+    of the gathered planes of a pre-quantized weight (``gemm_fp6_a6w4_prequant_impl``). Same outputs as the plain op."""
+    return _mlp_fp6_a6w4_fwd_planes(x, w1q, w1s, b1, w2q, w2s, want_grad)
+
+
+@mlp_fp6_a6w4_planes_fwd_impl.register_fake
+def _mlp_fp6_a6w4_planes_fwd_impl_fake(
+    x: torch.Tensor,
+    w1q: torch.Tensor,
+    w1s: torch.Tensor,
+    b1: Optional[torch.Tensor],
+    w2q: torch.Tensor,
+    w2s: torch.Tensor,
+    want_grad: bool,
+):
+    _check_planes(x, w1q, w1s, b1, w2q, w2s)
+    m, k = x.shape
+    f, h = w1q.shape[0], w2q.shape[0]
+    out = x.new_empty((m, h))
+    if not want_grad:
+        return out, *_unsaved(x)
+    return (
+        out,
+        x.new_empty((m, f)),
+        x.new_empty((k, m // 2), dtype=torch.uint8),
+        x.new_empty((k, m // 32), dtype=torch.uint8),
+        x.new_empty((f, m // 2), dtype=torch.uint8),
+        x.new_empty((f, m // 32), dtype=torch.uint8),
+    )
+
+
+@torch.library.custom_op("primus_turbo::mlp_fp6_a6w4_planes_bwd_impl", mutates_args=(), device_types="cuda")
+def mlp_fp6_a6w4_planes_bwd_impl(
+    grad_out: torch.Tensor,
+    preact: torch.Tensor,
+    x_col: torch.Tensor,
+    x_col_s: torch.Tensor,
+    a_col: torch.Tensor,
+    a_col_s: torch.Tensor,
+    w1_col: torch.Tensor,
+    w1_col_s: torch.Tensor,
+    w2_col: torch.Tensor,
+    w2_col_s: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``mlp_fp6_a6w4_bwd_impl`` for pre-quantized weights: ``w1_col`` (uint8 ``[K, F/2]``) and ``w1_col_s`` (``[K, F/32]``) are the
+    bytes of ``flydsl_quant_mxfp4_h16_col(w1)``, ``w2_col`` ``[F, H/2]`` and ``w2_col_s`` ``[F, H/32]`` those of
+    ``flydsl_quant_mxfp4_h16_col(w2)``. Returns ``(grad_x, grad_w1, grad_b1, grad_w2)`` as the plain op does."""
+    return _mlp_fp6_a6w4_bwd_planes(
+        grad_out, preact, x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s
+    )
+
+
+@mlp_fp6_a6w4_planes_bwd_impl.register_fake
+def _mlp_fp6_a6w4_planes_bwd_impl_fake(
+    grad_out: torch.Tensor,
+    preact: torch.Tensor,
+    x_col: torch.Tensor,
+    x_col_s: torch.Tensor,
+    a_col: torch.Tensor,
+    a_col_s: torch.Tensor,
+    w1_col: torch.Tensor,
+    w1_col_s: torch.Tensor,
+    w2_col: torch.Tensor,
+    w2_col_s: torch.Tensor,
+):
+    _check_bwd_planes(grad_out, preact, x_col, x_col_s, a_col, a_col_s, w1_col, w1_col_s, w2_col, w2_col_s)
+    m, f = preact.shape
+    k, h = w1_col.shape[0], w2_col.shape[1] * 2
     return (
         grad_out.new_empty((m, k), dtype=torch.bfloat16),
         grad_out.new_empty((f, k), dtype=torch.bfloat16),

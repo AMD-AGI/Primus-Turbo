@@ -32,21 +32,33 @@ Planes of a format (weight elements per byte of the plane; a plane of ``n`` weig
 bytes):
 
 ========= ====== ====== ====== ====== ====== ===========
-format    c0     c1     rs     cc     cs
+format    c0     c1     r4     rs     cc     cs
 ========= ====== ====== ====== ====== ====== ===========
-a6w6      2      4      32     2      32     1.3125 B/el
+a6w6      2      4      -      32     2      32          1.3125 B/el
+a6w4h16   -      -      2      32     2      32          1.0625 B/el
 ========= ====== ====== ====== ====== ====== ===========
 
-``c0`` / ``c1``: the forward MXFP6 codes; ``rs``: the forward scale slab; ``cc`` / ``cs``: the dgrad codes and scale
-slab (range order, see above). The MXFP6 forward format (``a6w6``) is the only one: the packer writes the ``ts_b`` row
-layout and the ``fp4_b`` dgrad layout.
+``c0`` / ``c1``: the forward MXFP6 codes; ``r4``: the forward MXFP4 codes (``a6w4h16`` only); ``rs``: the forward scale
+slab; ``cc`` / ``cs``: the dgrad codes and scale slab (range order, see above). ``a6w6`` is the MXFP6 forward format the C++
+packer writes (the ``ts_b`` row layout and the ``fp4_b`` dgrad layout).
+
+``a6w4h16`` is the weight of the A6W4 recipe (``Float6QuantConfig(fprop_weight_format=Format.E2M1_X2)``,
+``gemm_fp6_a6w4``): ``r4`` / ``rs`` are the two outputs of ``a6w4_quant.quant_w_a6w4`` (the MXFP4 weight and its scales on
+the 16-point Hadamard, in the layout ``gemm_a6w4`` reads: both are laid out with groups of 16 rows (codes) and 32 rows
+(scales) outermost, so a cut at a multiple of 32 rows is a byte range, as it is for ``a6w6``) and ``cc`` / ``cs`` those of
+``flydsl_quant_mxfp4_h16_col`` (the dgrad operand, canonical ``[K, N/2]`` and ``[K, N/32]``: a range of ``R`` rows is a
+column slab ``[K, R/2]`` / ``[K, R/32]`` of the full pack, with no permutation of the scales). Every plane is the pack's
+bytes, which the A6W4 GEMMs read in place as views (``MXFP6A6W4PrequantizedWeight``,
+``gemm_fp6_a6w4_prequant_impl``). The owner pack writes them by running those two packers into
+temporaries and copying (:func:`quantize_a6w4h16_dual_out_impl`). It needs ``K`` a multiple of 1024 (the packers' tile).
 """
 
 from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
-from primus_turbo.pytorch.core.low_precision import MXFP6_TILE_SIZE
+from primus_turbo.pytorch.core.low_precision import MXFP6_TILE_SIZE, float4_e2m1fn_x2
+from primus_turbo.pytorch.core.utils import is_gfx950_device
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     _layout_code,
     _require_supported,
@@ -62,11 +74,16 @@ __all__ = [
     "mxfp6_range_plane_bytes",
     "mxfp6_range_plane_views",
     "mxfp6_range_unsupported",
+    "quantize_a6w4h16_dual_out_impl",
     "quantize_mxfp6_dual_out",
 ]
 
 #: the unit a cut must be a multiple of: the planes are closed under cuts at this many rows
 RANGE_ROWS = MXFP6_TILE_SIZE
+#: the K the ``a6w4h16`` owner pack takes (the A6W4 packers' K chunk; ``gemm_fp6_a6w4_impl.A6W4_K_ALIGN``)
+A6W4H16_K_MULTIPLE = 1024
+#: the ``row_layout`` of the plane formats written by the A6W4 packers
+_A6W4_ROW_LAYOUT = "a6w4_w"
 
 
 class MXFP6PlaneFormat(NamedTuple):
@@ -105,6 +122,11 @@ PLANE_FORMATS: Dict[str, MXFP6PlaneFormat] = {
     "a6w6": MXFP6PlaneFormat(
         "a6w6", "ts_b", "fp4_b", (("c0", 2), ("c1", 4), ("rs", 32), ("cc", 2), ("cs", 32))
     ),
+    # the A6W4 recipe's weight (MXFP4 forward in gemm_a6w4's shuffled layout, MXFP4 dgrad col pack on the 16-point Hadamard),
+    # 1.0625 B/el
+    "a6w4h16": MXFP6PlaneFormat(
+        "a6w4h16", _A6W4_ROW_LAYOUT, "h16_col", (("r4", 2), ("rs", 32), ("cc", 2), ("cs", 32))
+    ),
 }
 
 
@@ -118,9 +140,11 @@ def _format(fmt) -> MXFP6PlaneFormat:
 
 def mxfp6_range_unsupported(rows: int, k: int, fmt="a6w6") -> Optional[str]:
     """Why a ``[rows, k]`` row range cannot be packed into planes of ``fmt``, or ``None``. Plain arithmetic."""
-    _format(fmt)
+    fmt = _format(fmt)
     if rows <= 0 or k <= 0 or rows % RANGE_ROWS or k % RANGE_ROWS:
         return f"rows and K must be positive multiples of {RANGE_ROWS}, got rows={rows} K={k}"
+    if fmt.row_layout == _A6W4_ROW_LAYOUT and k % A6W4H16_K_MULTIPLE:
+        return f"K must be a multiple of {A6W4H16_K_MULTIPLE} for the A6W4 packers (format {fmt.name!r}), got K={k}"
     return None
 
 
@@ -246,6 +270,61 @@ def _quantize_mxfp6_dual_out_impl_fake(
     return None
 
 
+def _check_a6w4h16_operands(x, r4, rs, cc, cs) -> Tuple[int, int]:
+    """The operand checks of the ``a6w4h16`` owner pack: a contiguous bf16 / fp16 ``[rows, k]`` range (``rows`` a multiple of
+    256, ``k`` of 1024) and four disjoint uint8 planes of the range's byte counts; returns ``(rows, k)``."""
+    if x.ndim != 2:
+        raise ValueError(f"the rows of a range pack must be 2D, got {x.ndim}D")
+    if x.dtype != torch.bfloat16:
+        raise TypeError(f"the a6w4h16 range pack takes a bf16 range (the A6W4 packers' input), got {x.dtype}")
+    if not x.is_contiguous():
+        raise ValueError("a range pack takes a contiguous range (a row slice of a contiguous weight)")
+    rows, k = x.shape
+    reason = mxfp6_range_unsupported(rows, k, "a6w4h16")
+    if reason is not None:
+        raise ValueError(f"A6W4 range pack: {reason}")
+    dev, el = x.device, rows * k
+    _check_plane("r4", r4, el // 2, dev, 16)
+    _check_plane("rs", rs, el // 32, dev, 1)
+    _check_plane("cc", cc, el // 2, dev, 16)
+    _check_plane("cs", cs, el // 32, dev, 1)
+    _check_disjoint(x=x, r4=r4, rs=rs, cc=cc, cs=cs)
+    return rows, k
+
+
+@torch.library.custom_op(
+    "primus_turbo::quantize_a6w4h16_dual_out_impl",
+    mutates_args=("r4", "rs", "cc", "cs"),
+    device_types="cuda",
+)
+def quantize_a6w4h16_dual_out_impl(
+    x: torch.Tensor, r4: torch.Tensor, rs: torch.Tensor, cc: torch.Tensor, cs: torch.Tensor
+) -> None:
+    """Pack the row range ``x[R, K]`` of a weight into the four ``a6w4h16`` planes of the caller's: ``r4`` (``R*K/2``
+    bytes) and ``rs`` (``R*K/32``) are the two outputs of ``a6w4_quant.quant_w_a6w4(x)``, ``cc`` (``R*K/2``) and ``cs``
+    (``R*K/32``) those of ``flydsl_quant_mxfp4_h16_col(x)``, as bytes: what the A6W4 forward and dgrad GEMMs read of the
+    weight. The packers allocate their outputs, so this runs them into temporaries and copies (a first version: the
+    bytes are the contract, not the copies). ``R`` is a multiple of 256, ``K`` of 1024: at a 256-row cut the forward planes
+    are the byte ranges of the same rows of the full weight's pack and ``cc`` / ``cs`` the range's column slab of its
+    dgrad pack."""
+    _check_a6w4h16_operands(x, r4, rs, cc, cs)
+    if not is_gfx950_device(x.device):
+        raise RuntimeError(f"the A6W4 packers are FlyDSL kernels of gfx950, got {x.device}")
+    from primus_turbo.flydsl.quantization import a6w4_quant, mxfp4_h16_quant_kernel
+
+    wq, sb = a6w4_quant.quant_w_a6w4(x)
+    r4.copy_(wq.view(-1))
+    rs.copy_(sb.view(-1))
+    col_q, col_s = mxfp4_h16_quant_kernel.flydsl_quant_mxfp4_h16_col(x, float4_e2m1fn_x2)
+    cc.copy_(col_q.view(torch.uint8).view(-1))
+    cs.copy_(col_s.view(torch.uint8).view(-1))
+
+
+@quantize_a6w4h16_dual_out_impl.register_fake
+def _quantize_a6w4h16_dual_out_impl_fake(x, r4, rs, cc, cs):
+    return None
+
+
 def quantize_mxfp6_dual_out(
     x: torch.Tensor,
     planes: Mapping[str, torch.Tensor],
@@ -253,7 +332,8 @@ def quantize_mxfp6_dual_out(
     stage: Optional[torch.Tensor] = None,
 ) -> None:
     """Pack the row range ``x[R, K]`` of a weight into ``planes`` (plane name -> its 1-D uint8 slice for this range, see
-    :func:`mxfp6_range_plane_views`) in format ``fmt``, in one launch. ``x`` may be fp32 (a master shard): it is rounded to
+    :func:`mxfp6_range_plane_views`) in format ``fmt``: one launch for ``a6w6``; ``a6w4h16`` runs its two packers
+    (forward rows, dgrad columns) into temporaries, then four copies into the plane views. ``x`` may be fp32 (a master shard): it is rounded to
     bf16 first, into ``stage`` (a bf16 tensor of ``x``'s shape; allocated when omitted: pass one, or use
     :class:`MXFP6RangePacker`, in a loop or under a CUDA graph), as the bf16 weight the gather
     would have carried. A range packed here equals, plane for plane, the same rows of the full weight's pack
@@ -272,6 +352,9 @@ def quantize_mxfp6_dual_out(
         raise ValueError(
             f"planes of format {fmt.name!r} are {list(fmt.planes)}; missing {missing}, unexpected {extra}"
         )
+    if fmt.row_layout == _A6W4_ROW_LAYOUT:
+        quantize_a6w4h16_dual_out_impl(x, planes["r4"], planes["rs"], planes["cc"], planes["cs"])
+        return
     quantize_mxfp6_dual_out_impl(
         x,
         planes["c0"],
@@ -299,6 +382,10 @@ class MXFP6RangePacker:
             raise ValueError(f"MXFP6 range pack: {reason}")
         if dtype not in (torch.bfloat16, torch.float16, torch.float32):
             raise TypeError(f"a range pack takes a bf16, fp16 or fp32 range, got {dtype}")
+        if self.fmt.row_layout == _A6W4_ROW_LAYOUT and dtype == torch.float16:
+            raise TypeError(
+                f"the A6W4 packers take bf16 (or an fp32 master, rounded to bf16 first), got {dtype}"
+            )
         device = torch.device(device)
         if device.type == "cuda" and device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())

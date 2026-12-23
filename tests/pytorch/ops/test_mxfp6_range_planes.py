@@ -85,7 +85,8 @@ def _cut_sets(n: int):
 
 
 def test_plane_formats_have_the_densities_of_their_codes_and_slabs():
-    assert list(PLANE_FORMATS) == ["a6w6"]
+    # a6w4h16, the A6W4 recipe's weight, is the second format (tests/pytorch/ops/test_mxfp6_a6w4_planes.py)
+    assert list(PLANE_FORMATS) == ["a6w6", "a6w4h16"]
     a6w6 = PLANE_FORMATS["a6w6"]
     assert dict(a6w6.density) == {"c0": 2, "c1": 4, "rs": 32, "cc": 2, "cs": 32}
     assert a6w6.bytes_per_element == pytest.approx(1.3125)

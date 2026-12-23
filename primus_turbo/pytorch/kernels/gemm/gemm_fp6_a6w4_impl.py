@@ -30,6 +30,11 @@ dispatch report counts the pin as ``user``; an explicit setting other than FLYDS
 called directly rather than through ``primus_turbo::gemm_fp4_impl``, whose registration depends on which FP4 module was
 imported first.
 
+A weight that arrives pre-quantized (``gemm_fp6_a6w4_prequant_impl``: the planes of a flat bucket's gather) is not packed here:
+its packs are the bytes the two packers above write, held as views of the gathered planes, and ``gemm_fp6_a6w4_planes_fwd_impl`` /
+``gemm_fp6_a6w4_planes_bwd_impl`` run the same GEMMs on them in place of ``w`` (the plain bodies below with the weight's pack
+step left out; two thin custom ops so that ``torch.compile`` traces them).
+
 Operands: ``x [M, K]`` and ``w [N, K]`` bf16, contiguous, on one CUDA device, ``bias [N]`` optional (bf16); N a multiple of
 256 and K of 1024 (the packers' and the GEMM's tiles). M may be anything: it is zero-padded to ``A6W4_M_ALIGN`` (256) rows,
 which the GEMMs and both packs then cover, and the output rows are sliced back. The two custom ops are thin wrappers (with
@@ -54,9 +59,12 @@ __all__ = [
     "A6W4_K_ALIGN",
     "A6W4_M_ALIGN",
     "A6W4_N_ALIGN",
+    "a6w4_planes_shape_error",
     "a6w4_shape_error",
     "gemm_fp6_a6w4_bwd_impl",
     "gemm_fp6_a6w4_fwd_impl",
+    "gemm_fp6_a6w4_planes_bwd_impl",
+    "gemm_fp6_a6w4_planes_fwd_impl",
 ]
 
 #: Output features must be a multiple of this (the GEMM's N tile and the packers' row blocks).
@@ -99,10 +107,57 @@ def a6w4_shape_error(x: torch.Tensor, w: torch.Tensor, bias: Optional[torch.Tens
     return None
 
 
+def a6w4_planes_shape_error(
+    x: torch.Tensor, wq: torch.Tensor, sb: torch.Tensor, bias: Optional[torch.Tensor] = None
+) -> Optional[str]:
+    """Why ``x [M, K]`` and a pre-quantized weight's forward pack (``wq`` uint8 ``[N, K/2]``, ``sb`` uint8 ``[N*K/32]``: the
+    two outputs of ``a6w4_quant.quant_w_a6w4``) do not fit the A6W4 forward, or None."""
+    if x.ndim != 2 or wq.ndim != 2:
+        return f"expected 2D x [M, K] and wq [N, K/2], got {x.ndim}D and {wq.ndim}D"
+    if x.dtype != torch.bfloat16:
+        return f"x must be bf16, got {x.dtype}"
+    if wq.dtype != torch.uint8 or sb.dtype != torch.uint8:
+        return f"the weight's packs must be uint8, got wq={wq.dtype} and sb={sb.dtype}"
+    if not (x.device == wq.device == sb.device):
+        return f"operands must share one device, got x on {x.device}, wq on {wq.device} and sb on {sb.device}"
+    if not (x.is_contiguous() and wq.is_contiguous() and sb.is_contiguous()):
+        return "x, wq and sb must be contiguous"
+    m, k = x.shape
+    n = wq.shape[0]
+    if m <= 0:
+        return f"M must be positive, got M={m}"
+    if n % A6W4_N_ALIGN or k % A6W4_K_ALIGN:
+        return (
+            f"N must be a multiple of {A6W4_N_ALIGN} and K of {A6W4_K_ALIGN} (the A6W4 packers' and GEMM's tiles), "
+            f"got N={n} K={k}"
+        )
+    if tuple(wq.shape) != (n, k // 2) or sb.numel() != n * k // 32:
+        return (
+            f"the weight's packs must be wq [N, K/2] = {(n, k // 2)} and sb with N*K/32 = {n * k // 32} elements, "
+            f"got wq {tuple(wq.shape)} and sb with {sb.numel()}"
+        )
+    if bias is not None:
+        if bias.ndim != 1 or bias.shape[0] != n:
+            return f"bias must be [N] = [{n}], got {tuple(bias.shape)}"
+        if bias.dtype != torch.bfloat16 or bias.device != x.device or not bias.is_contiguous():
+            return f"bias must be a contiguous bf16 tensor on the operands' device, got {bias.dtype} on {bias.device}"
+    return None
+
+
 def _check(x: torch.Tensor, w: torch.Tensor, bias: Optional[torch.Tensor] = None) -> None:
     err = a6w4_shape_error(x, w, bias)
     if err is not None:
         raise ValueError(f"A6W4 forward (Float6QuantConfig fprop_weight_format=E2M1_X2): {err}")
+
+
+def _check_planes(
+    x: torch.Tensor, wq: torch.Tensor, sb: torch.Tensor, bias: Optional[torch.Tensor] = None
+) -> None:
+    err = a6w4_planes_shape_error(x, wq, sb, bias)
+    if err is not None:
+        raise ValueError(
+            f"A6W4 forward on a pre-quantized weight (Float6QuantConfig fprop_weight_format=E2M1_X2): {err}"
+        )
 
 
 def _padded_rows(m: int) -> int:
@@ -117,14 +172,27 @@ def _a6w4_fwd(
     x: torch.Tensor, w: torch.Tensor, bias: Optional[torch.Tensor], want_wgrad: bool
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     _check(x, w, bias)
+    from primus_turbo.flydsl.quantization import a6w4_quant
+
+    wq, sb = a6w4_quant.quant_w_a6w4(w)
+    return _a6w4_fwd_packed(x, wq, sb, w.shape[0], bias, want_wgrad)
+
+
+def _a6w4_fwd_packed(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    sb: torch.Tensor,
+    n: int,
+    bias: Optional[torch.Tensor],
+    want_wgrad: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The forward from the weight's packs (``wq``, ``sb``: ``quant_w_a6w4``'s outputs or views of their bytes)."""
     from primus_turbo.flydsl.gemm import gemm_a6w4_kernel_tuned
     from primus_turbo.flydsl.quantization import a6w4_quant, mxfp4_h16_quant_kernel
 
     m, k = x.shape
-    n = w.shape[0]
     mp = _padded_rows(m)
     xp = _pad_rows(x, mp)
-    wq, sb = a6w4_quant.quant_w_a6w4(w)
     if want_wgrad:
         # One read of x for the forward pack and the wgrad col pack.
         aq, sa, x_col, x_col_s = mxfp4_h16_quant_kernel.flydsl_quant_a6w4_act_dual(xp)
@@ -163,7 +231,19 @@ def _check_bwd(
         raise ValueError(f"A6W4 backward: grad_out and w must be bf16, got {grad_out.dtype} and {w.dtype}")
     if not (grad_out.is_contiguous() and w.is_contiguous()):
         raise ValueError("A6W4 backward: grad_out and w must be contiguous")
-    n, k = w.shape
+    return _check_bwd_saved(grad_out, w.shape[0], w.shape[1], x_col, x_col_s, want_wgrad)
+
+
+def _check_bwd_saved(
+    grad_out: torch.Tensor,
+    n: int,
+    k: int,
+    x_col: torch.Tensor,
+    x_col_s: torch.Tensor,
+    want_wgrad: bool = True,
+) -> int:
+    """The part of the backward's checks that does not read the weight: ``grad_out [M, N]`` and the saved ``x_col`` /
+    ``x_col_s`` against ``N`` and ``K``; returns ``Mp``. Without ``want_wgrad`` the two saved packs are empty and not read."""
     m = grad_out.shape[0]
     if m <= 0 or n % A6W4_N_ALIGN or k % A6W4_K_ALIGN:
         raise ValueError(
@@ -172,9 +252,7 @@ def _check_bwd(
         )
     if not want_wgrad:
         if grad_out.shape[1] != n:
-            raise ValueError(
-                f"A6W4 backward: grad_out is {tuple(grad_out.shape)} but w is {tuple(w.shape)} (N={n})"
-            )
+            raise ValueError(f"A6W4 backward: grad_out is {tuple(grad_out.shape)} but w is {(n, k)} (N={n})")
         return _padded_rows(m)
     mp = x_col.shape[1] * 2
     if grad_out.shape[1] != n or x_col.shape[0] != k or _padded_rows(m) != mp:
@@ -228,6 +306,28 @@ def _a6w4_bwd(
     want_wgrad: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     mp = _check_bwd(grad_out, w, x_col, x_col_s, want_dgrad, want_wgrad, want_bias_grad)
+
+    def w_col_pack():
+        from primus_turbo.flydsl.quantization import mxfp4_h16_quant_kernel as h16
+
+        return h16.flydsl_quant_mxfp4_h16_col(w, float4_e2m1fn_x2)
+
+    return _a6w4_bwd_core(grad_out, x_col, x_col_s, want_bias_grad, mp, w_col_pack, want_dgrad, want_wgrad)
+
+
+def _a6w4_bwd_core(
+    grad_out: torch.Tensor,
+    x_col: torch.Tensor,
+    x_col_s: torch.Tensor,
+    want_bias_grad: bool,
+    mp: int,
+    w_col_pack,
+    want_dgrad: bool = True,
+    want_wgrad: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The backward from the checked operands; ``w_col_pack()`` returns the weight's dgrad pack ``(w_col [K, N/2],
+    w_col_s [K, N/32])`` (``flydsl_quant_mxfp4_h16_col`` of the weight, or views of a pre-quantized weight's planes), called
+    after the pack of ``grad_out`` as the weight's pack always was, and only for ``want_dgrad``."""
     if not (want_dgrad or want_wgrad):
         # Only the bias gradient (a frozen weight and an input that needs none): the column sum of grad_out, which is all
         # it is. No pack and no GEMM, and the saved packs are not read.
@@ -235,7 +335,6 @@ def _a6w4_bwd(
         return empty, empty.clone(), grad_out.sum(dim=0, dtype=torch.float32).to(torch.bfloat16)
     from primus_turbo.flydsl.quantization import mxfp4_h16_quant_kernel as h16
 
-    n, k = w.shape
     m = grad_out.shape[0]
     g = _pad_rows(grad_out, mp)
     fp4 = float4_e2m1fn_x2
@@ -251,7 +350,7 @@ def _a6w4_bwd(
     grad_x = grad_out.new_empty((0,), dtype=torch.bfloat16)
     grad_w = grad_out.new_empty((0,), dtype=torch.bfloat16)
     if want_dgrad:
-        w_col, w_col_s = h16.flydsl_quant_mxfp4_h16_col(w, fp4)
+        w_col, w_col_s = w_col_pack()
         grad_x = _mxfp4_gemm(g_row, g_row_s, w_col, w_col_s)
         if mp != m:
             grad_x = grad_x[:m]
@@ -321,6 +420,151 @@ def _gemm_fp6_a6w4_bwd_impl_fake(
 ):
     _check_bwd(grad_out, w, x_col, x_col_s, want_dgrad, want_wgrad, want_bias_grad)
     n, k = w.shape
+    return (
+        grad_out.new_empty((grad_out.shape[0], k) if want_dgrad else (0,), dtype=torch.bfloat16),
+        grad_out.new_empty((n, k) if want_wgrad else (0,), dtype=torch.bfloat16),
+        grad_out.new_empty((n,) if want_bias_grad else (0,), dtype=torch.bfloat16),
+    )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# a pre-quantized weight: the same bodies on the weight's packs as views of the gathered planes
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def _check_bwd_planes(
+    grad_out: torch.Tensor,
+    w_col: torch.Tensor,
+    w_col_s: torch.Tensor,
+    x_col: torch.Tensor,
+    x_col_s: torch.Tensor,
+    want_dgrad: bool = True,
+    want_wgrad: bool = True,
+    want_bias_grad: bool = False,
+) -> Tuple[int, int, int]:
+    """Raise ``ValueError`` unless ``grad_out [M, N]``, the weight's dgrad pack (``w_col`` uint8 ``[K, N/2]``, ``w_col_s``
+    uint8 ``[K, N/32]``) and, for the weight gradient, the saved ``x_col`` / ``x_col_s`` fit; returns ``(Mp, N, K)``. As
+    ``_check_bwd``: without ``want_wgrad`` the saved packs are empty and not read, and a call that wants no gradient raises."""
+    if not (want_dgrad or want_wgrad or want_bias_grad):
+        raise ValueError(
+            "A6W4 backward: want_dgrad, want_wgrad and want_bias_grad are all False, so there is nothing to compute"
+        )
+    if grad_out.ndim != 2 or w_col.ndim != 2 or (want_wgrad and x_col.ndim != 2):
+        raise ValueError(
+            "A6W4 backward on a pre-quantized weight: grad_out [M, N], w_col [K, N/2] and x_col [K, Mp/2] must be 2D, "
+            f"got {grad_out.ndim}D, {w_col.ndim}D and {x_col.ndim}D"
+        )
+    if grad_out.dtype != torch.bfloat16:
+        raise ValueError(f"A6W4 backward: grad_out must be bf16, got {grad_out.dtype}")
+    if not grad_out.is_contiguous():
+        raise ValueError("A6W4 backward: grad_out must be contiguous")
+    k, n = w_col.shape[0], w_col.shape[1] * 2
+    if (
+        w_col.dtype != torch.uint8
+        or w_col_s.dtype != torch.uint8
+        or tuple(w_col_s.shape) != (k, n // 32)
+        or not (w_col.is_contiguous() and w_col_s.is_contiguous())
+    ):
+        raise ValueError(
+            "A6W4 backward on a pre-quantized weight: the dgrad pack must be contiguous uint8 w_col [K, N/2] and "
+            f"w_col_s [K, N/32], got {w_col.dtype} {tuple(w_col.shape)} and {w_col_s.dtype} {tuple(w_col_s.shape)}"
+        )
+    return _check_bwd_saved(grad_out, n, k, x_col, x_col_s, want_wgrad), n, k
+
+
+def _a6w4_fwd_planes(
+    x: torch.Tensor, wq: torch.Tensor, sb: torch.Tensor, bias: Optional[torch.Tensor], want_wgrad: bool
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    _check_planes(x, wq, sb, bias)
+    return _a6w4_fwd_packed(x, wq, sb, wq.shape[0], bias, want_wgrad)
+
+
+def _a6w4_bwd_planes(
+    grad_out: torch.Tensor,
+    w_col: torch.Tensor,
+    w_col_s: torch.Tensor,
+    x_col: torch.Tensor,
+    x_col_s: torch.Tensor,
+    want_bias_grad: bool,
+    want_dgrad: bool = True,
+    want_wgrad: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    mp, _, _ = _check_bwd_planes(
+        grad_out, w_col, w_col_s, x_col, x_col_s, want_dgrad, want_wgrad, want_bias_grad
+    )
+    fp4 = float4_e2m1fn_x2
+    return _a6w4_bwd_core(
+        grad_out,
+        x_col,
+        x_col_s,
+        want_bias_grad,
+        mp,
+        lambda: (w_col.view(fp4), w_col_s.view(torch.float8_e8m0fnu)),
+        want_dgrad,
+        want_wgrad,
+    )
+
+
+@torch.library.custom_op("primus_turbo::gemm_fp6_a6w4_planes_fwd_impl", mutates_args=(), device_types="cuda")
+def gemm_fp6_a6w4_planes_fwd_impl(
+    x: torch.Tensor, wq: torch.Tensor, sb: torch.Tensor, bias: Optional[torch.Tensor], want_wgrad: bool
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``gemm_fp6_a6w4_fwd_impl`` on a weight that is already packed: ``wq`` (uint8 ``[N, K/2]``) and ``sb`` (uint8
+    ``[N*K/32]``) are the bytes of ``a6w4_quant.quant_w_a6w4(w)``, typically views of the gathered planes of a pre-quantized
+    weight. The same GEMM and the same activation packs; the result is bitwise ``gemm_fp6_a6w4_fwd_impl(x, w, ...)``."""
+    return _a6w4_fwd_planes(x, wq, sb, bias, want_wgrad)
+
+
+@gemm_fp6_a6w4_planes_fwd_impl.register_fake
+def _gemm_fp6_a6w4_planes_fwd_impl_fake(
+    x: torch.Tensor, wq: torch.Tensor, sb: torch.Tensor, bias: Optional[torch.Tensor], want_wgrad: bool
+):
+    _check_planes(x, wq, sb, bias)
+    m, k = x.shape
+    mp = _padded_rows(m)
+    out = x.new_empty((m, wq.shape[0]))
+    if not want_wgrad:
+        return out, x.new_empty((0,), dtype=torch.uint8), x.new_empty((0,), dtype=torch.uint8)
+    return (
+        out,
+        x.new_empty((k, mp // 2), dtype=torch.uint8),
+        x.new_empty((k, mp // 32), dtype=torch.uint8),
+    )
+
+
+@torch.library.custom_op("primus_turbo::gemm_fp6_a6w4_planes_bwd_impl", mutates_args=(), device_types="cuda")
+def gemm_fp6_a6w4_planes_bwd_impl(
+    grad_out: torch.Tensor,
+    w_col: torch.Tensor,
+    w_col_s: torch.Tensor,
+    x_col: torch.Tensor,
+    x_col_s: torch.Tensor,
+    want_bias_grad: bool,
+    want_dgrad: bool = True,
+    want_wgrad: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``gemm_fp6_a6w4_bwd_impl`` on a weight that is already packed: ``w_col`` (uint8 ``[K, N/2]``) and ``w_col_s`` (uint8
+    ``[K, N/32]``) are the bytes of ``flydsl_quant_mxfp4_h16_col(w)``, typically views of the gathered planes of a
+    pre-quantized weight. Bitwise ``gemm_fp6_a6w4_bwd_impl(grad_out, w, ...)``, with its ``want_dgrad`` / ``want_wgrad``
+    (what is skipped, and what is empty); the weight gradient does not read the weight, so it is the same GEMM of the
+    same packs."""
+    return _a6w4_bwd_planes(grad_out, w_col, w_col_s, x_col, x_col_s, want_bias_grad, want_dgrad, want_wgrad)
+
+
+@gemm_fp6_a6w4_planes_bwd_impl.register_fake
+def _gemm_fp6_a6w4_planes_bwd_impl_fake(
+    grad_out: torch.Tensor,
+    w_col: torch.Tensor,
+    w_col_s: torch.Tensor,
+    x_col: torch.Tensor,
+    x_col_s: torch.Tensor,
+    want_bias_grad: bool,
+    want_dgrad: bool = True,
+    want_wgrad: bool = True,
+):
+    _, n, k = _check_bwd_planes(
+        grad_out, w_col, w_col_s, x_col, x_col_s, want_dgrad, want_wgrad, want_bias_grad
+    )
     return (
         grad_out.new_empty((grad_out.shape[0], k) if want_dgrad else (0,), dtype=torch.bfloat16),
         grad_out.new_empty((n, k) if want_wgrad else (0,), dtype=torch.bfloat16),

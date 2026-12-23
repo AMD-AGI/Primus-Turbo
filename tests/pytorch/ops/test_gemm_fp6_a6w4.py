@@ -832,6 +832,20 @@ def test_the_main_grad_arguments_are_refused_with_or_without_a_gradient_to_compu
     assert b.grad_added_to_main_grad is False
 
 
+def test_the_route_refuses_the_main_grad_pattern_before_it_claims_main_grad(host_gfx950):
+    """A weight without a ``main_grad`` and ``wgrad_overwrite``: the refusal names the A6W4 forward, not the main_grad contract."""
+    b = _t(256, 1024).requires_grad_(True)
+    with pytest.raises(ValueError, match="not supported by the A6W4 forward"):
+        fp6_ops.gemm_fp6(
+            _t(256, 1024),
+            b,
+            trans_b=True,
+            config=A6W4,
+            fuse_bgrad_accum_pattern="megatron",
+            wgrad_overwrite=True,
+        )
+
+
 def test_the_route_refuses_fp16_a_non_gfx950_device_and_unfit_shapes(monkeypatch):
     monkeypatch.setattr(fp6_ops, "is_gfx950_device", lambda device: True)
     with pytest.raises(TypeError, match="bf16"):
@@ -944,20 +958,30 @@ def test_no_public_gemm_a6w4_no_public_h16_quantizer_and_no_flux_name():
         assert not [n for n in dir(module) if "flux" in n.lower() and not n.startswith("__")], module.__name__
     assert not hasattr(torch.ops.primus_turbo, "gemm_a6w4_fwd_impl")
     assert [n for n in impl.__all__ if "flux" in n.lower()] == []
-    # the A6W4 ops: gemm_fp6's two, mlp_fp6's two (test_mlp_fp6_a6w4.py), mlp_proj_fp6's two (test_mlp_proj_fp6_a6w4.py), the two it
-    # has for a pending activation and linear_act_fp6's two (test_linear_act_fp6.py), and no other
+    # the A6W4 ops: gemm_fp6's route ops and the two that read the flat-sharded planes, mlp_fp6's and mlp_proj_fp6's route ops
+    # (test_mlp_fp6_a6w4.py, test_mlp_proj_fp6_a6w4.py) and the two each that read pre-quantized weights
+    # (test_mxfp6_a6w4_fused_prequant.py), the two mlp_proj_fp6 has for a pending activation and linear_act_fp6's two
+    # (test_linear_act_fp6.py), the owner pack, the per-rank shard pack, and no other
     registered = [n for n in dir(torch.ops.primus_turbo) if "a6w4" in n or "h16" in n]
     assert sorted(registered) == [
         "gemm_fp6_a6w4_bwd_impl",
         "gemm_fp6_a6w4_fwd_impl",
+        "gemm_fp6_a6w4_planes_bwd_impl",
+        "gemm_fp6_a6w4_planes_fwd_impl",
         "linear_act_fp6_a6w4_bwd_impl",
         "linear_act_fp6_a6w4_fwd_impl",
         "mlp_fp6_a6w4_bwd_impl",
         "mlp_fp6_a6w4_fwd_impl",
+        "mlp_fp6_a6w4_planes_bwd_impl",
+        "mlp_fp6_a6w4_planes_fwd_impl",
         "mlp_proj_fp6_a6w4_act_bwd_impl",
         "mlp_proj_fp6_a6w4_act_fwd_impl",
         "mlp_proj_fp6_a6w4_bwd_impl",
         "mlp_proj_fp6_a6w4_fwd_impl",
+        "mlp_proj_fp6_a6w4_planes_bwd_impl",
+        "mlp_proj_fp6_a6w4_planes_fwd_impl",
+        "quantize_a6w4_weight_shard_impl",
+        "quantize_a6w4h16_dual_out_impl",
     ], registered
 
 
