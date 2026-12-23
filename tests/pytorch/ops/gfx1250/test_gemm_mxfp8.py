@@ -246,7 +246,8 @@ def _vk_lens(G):
 @pytest.mark.parametrize(
     "G, N, kinds",
     [
-        (32, 2560, ((BF16, True), (BF16, False), (F32, True))),  # 2x2 clusters; fp32: not persistent
+        # 2x2 clusters; fp32: not persistent, and its plain store (the first write of a main_grad)
+        (32, 2560, ((BF16, True), (BF16, False), (F32, True), (F32, False))),
         (32, 2048, ((BF16, True), (BF16, False))),  # a narrow N into bf16: no cluster, 2 tiles per workgroup
         (40, 2560, ((BF16, True),)),  # more than 32 experts: offsets read per tile, not from a lane table
     ],
@@ -268,21 +269,22 @@ def test_grouped_gemm_mxfp8_variable_k(G, N, kinds):
 
 # The routed experts with tuned configs in ``pick_grouped_config``, at micro-batch 1 / 2 / 4: Kimi K3.1 Pro's 224
 # local experts (896 at EP 4), fc1 (6144, 3584), fc2 (3584, 3072), 293 / 585 / 1170 rows per expert; MiniMax-M3's 32
-# local experts, fc1 (6144, 6144), fc2 (6144, 3072), 512 / 1024 rows per expert (2048 rows take the rule's pick).
+# local experts, fc1 (6144, 6144), fc2 (6144, 3072), 512 / 1024 / 2048 rows per expert.
 KIMI_G = 224
 KIMI_LINEARS = ((6144, 3584), (3584, 3072))
 KIMI_ROWS = (293, 585, 1170)
 MINIMAX_G = 32
 MINIMAX_LINEARS = ((6144, 6144), (6144, 3072))
-MINIMAX_ROWS = (512, 1024)
+MINIMAX_ROWS = (512, 1024, 2048)
 
 
 def _table_kernels(G, linears, all_rows, k):
     """[(mode, config, N, K / out rows, rows per expert)]: the distinct kernels (by constexprs) the configs of G
     experts' ``linears`` compile to at ``all_rows``, each with the smallest whole-tile N (variable-K: and out rows)
-    that compiles to the production call's constexprs. Grouped-M K is cut to ``k`` K steps of 128, past the slot
-    ring, so the refills carry over to the next tile (a multiple of 3 for the 256 x 384 tiles: whole revolutions of
-    their 3 slots, as in production)."""
+    that compiles to the production call's constexprs (``SCHED_CONST_SHAPE``: the production out [G, N_out, K_in]
+    itself, whose shape they hold). Grouped-M K is cut to ``k`` K steps of 128, past the slot ring, so the refills
+    carry over to the next tile (a multiple of 3 for the 256 x 384 tiles: whole revolutions of their 3 slots, as in
+    production)."""
     kernels = {}
     for rows in all_rows:
         for n_out, k_in in linears:
@@ -298,19 +300,21 @@ def _table_kernels(G, linears, all_rows, k):
             # wgrad into [G, n_out, k_in] over the column copies' 128-padded tokens (the table's rows: T // G)
             T = G * (-(-rows // 128) * 128)
             cfg = pick_grouped_config(VARIABLE_K, k_in, T, True, n_out, G=G)
-            const = KM.constexprs(VARIABLE_K, cfg, n_out, k_in, G, True, False, False)
+            const = KM.constexprs(VARIABLE_K, cfg, n_out, k_in, G, True, False, False, ldc=k_in)
             m, n = next(
                 (mt * 256, nt * 256)
                 for mt in range(1, n_out // 256 + 1)
                 for nt in range(1, k_in // 256 + 1)
-                if KM.constexprs(VARIABLE_K, cfg, mt * 256, nt * 256, G, True, False, False) == const
+                if KM.constexprs(VARIABLE_K, cfg, mt * 256, nt * 256, G, True, False, False, ldc=nt * 256)
+                == const
             )
             kernels.setdefault(const, (VARIABLE_K, cfg, n, m, rows))
     return sorted(kernels.values(), key=lambda c: (c[0], c[4], c[2], c[3], c[1]))
 
 
 KIMI = _table_kernels(KIMI_G, KIMI_LINEARS, KIMI_ROWS, 8) if is_gfx1250() else []
-MINIMAX = _table_kernels(MINIMAX_G, MINIMAX_LINEARS, MINIMAX_ROWS, 12) if is_gfx1250() else []
+# (MiniMax: 27 K steps, the persistent 256 x 384 tiles' steady loop past a cluster sync)
+MINIMAX = _table_kernels(MINIMAX_G, MINIMAX_LINEARS, MINIMAX_ROWS, 27) if is_gfx1250() else []
 
 
 def _table_kernel_ids(kernels):
@@ -370,6 +374,17 @@ def test_grouped_gemm_mxfp8_kimi(mode, cfg, N, km, rows):
 @pytest.mark.parametrize("mode, cfg, N, km, rows", MINIMAX, ids=_table_kernel_ids(MINIMAX))
 def test_grouped_gemm_mxfp8_minimax(mode, cfg, N, km, rows):
     """Every kernel the MiniMax-M3 configs compile to, at its production constexprs (32 experts)."""
+    _run_table_kernel(MINIMAX_G, mode, cfg, N, km, rows)
+
+
+# the persistent 256 x 384 kernels (SCHED_P384) on the shortest K they run: 6 K steps, two revolutions of their 3 slots
+P384_SHORT = [(m, c, n, 6 * 128, r) for m, c, n, _, r in MINIMAX if c.persist and c.sched & SCHED_P384]
+
+
+@pytest.mark.parametrize("mode, cfg, N, km, rows", P384_SHORT, ids=_table_kernel_ids(P384_SHORT))
+def test_grouped_gemm_mxfp8_384_two_revolutions(mode, cfg, N, km, rows):
+    """The persistent 256 x 384 kernels on 6 K steps: one steady revolution (``SCHED_P384_FIRST_SETS_C``: the peeled
+    one, no loop), then the drain."""
     _run_table_kernel(MINIMAX_G, mode, cfg, N, km, rows)
 
 

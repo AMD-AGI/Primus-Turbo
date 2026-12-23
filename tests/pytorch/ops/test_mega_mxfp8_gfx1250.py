@@ -326,6 +326,44 @@ def test_repeat_bitwise_ep1(ep1_group):
             _eq(got, w, f"run {run} {what}")
 
 
+def test_weight_refresh_in_place_ep1(ep1_group):
+    """The expert weights' MX operands are allocated once: a later step requantizes the updated weight into the
+    same four tensors (no temporary, no copy), with the bytes ``quantize_fp8_with_trans`` gives for it, and
+    within a step they are served as they are."""
+    from primus_turbo.pytorch.core.low_precision import MXFP8_BLOCK_SIZE, ScalingGranularity
+    from primus_turbo.pytorch.kernels.fused_mega_moe import advance_weight_generation
+    from primus_turbo.pytorch.kernels.fused_mega_moe import fused_mega_moe_gfx1250_fp8_impl as MX
+    from primus_turbo.pytorch.ops.quantization import quantize_fp8_with_trans
+    from primus_turbo.pytorch.ops.utils import MX_W
+
+    def fresh(w):
+        return quantize_fp8_with_trans(
+            w,
+            torch.float8_e4m3fn,
+            ScalingGranularity.MX_BLOCKWISE,
+            block_size=MXFP8_BLOCK_SIZE,
+            scaling_recipe=MX_W,
+            scaling_recipe_for_trans=MX_W,
+        )
+
+    names = ("W", "W scales", "W^T", "W^T scales")
+    for w in _inputs(512, 1024, 512, 8, 4, 41)[3:5]:  # fc1 [8, 1024, 1024], fc2 [8, 1024, 512]
+        advance_weight_generation()
+        first = MX._weights(w)
+        ptrs = [t.data_ptr() for t in first]
+        for got, want, what in zip(first, fresh(w), names):
+            _eq(got, want, f"step 1 {what}")
+        update = torch.randn_like(w)
+        for step in (2, 3):
+            w.data.add_(update, alpha=0.01 * step)  # an optimizer's update: through .data, no version bump
+            assert MX._weights(w) is first  # the same generation: served, not requantized
+            advance_weight_generation()
+            got = MX._weights(w)
+            assert got is first and [t.data_ptr() for t in got] == ptrs, f"step {step}: new operands"
+            for g, want, what in zip(got, fresh(w), names):
+                _eq(g, want, f"step {step} {what}")
+
+
 def test_interleaved_layers_ep1(ep1_group):
     """Two layers on one heap, forward A, forward B, backward B, backward A (A's backward after B's prologue and
     dispatches): each layer bit for bit as it is alone."""

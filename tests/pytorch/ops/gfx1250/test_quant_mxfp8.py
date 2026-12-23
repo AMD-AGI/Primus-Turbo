@@ -81,6 +81,14 @@ def _same(got, ref, lay, what):
         assert torch.equal(a, b), f"{what}: lens / offsets"
 
 
+def _row_blocks(q):
+    """The rows a dense call wrote of a 2-D row copy in 16x16 blocks, row-major, on the CPU. With M % 16 != 0 the
+    tensor is the first M rows of its whole 16-row blocks, so its own bytes are not the M rows: the blocks are read
+    from its storage, and their rows past M, which the kernel does not write, are left out."""
+    M, Kp = q.shape
+    return R.unpreshuffle_b16(torch.as_strided(q, (-(-M // 16) * 16, Kp), (Kp, 1)).cpu())[:M]
+
+
 # K: 1 / 33 / 300 (K % 8 != 0: the input gets storage past its end), 336 / 576 (K % 128 != 0: the last row's partial
 # k-tile by masked loads), 7168; M: 1, 100, 130, 160, 257, 300 (M % 128 / 32 / 16).
 @gpu
@@ -101,8 +109,7 @@ def test_dense(M, K, lay):
     x = _x(M, K, seed=M * 7 + K)
     got = list(Q.quant_mxfp8(x, layout=lay))
     if lay & 4:
-        q, Mb = got[0], -(-M // 16) * 16
-        got[0] = R.unpreshuffle_b16(torch.as_strided(q, (Mb, q.shape[1]), (q.shape[1], 1)).cpu())[:M]
+        got[0] = _row_blocks(got[0])
     for g, ref, what in zip(got, _dense_ref(x, lay & ~4), NAMES):
         _eq(g, ref, what)
 
@@ -133,6 +140,52 @@ def test_single_copy(M, K, lay, blk_2d):
     assert rows[2:] == (None, None) and cols[:2] == (None, None)
     for got, ref, what in zip(rows[:2] + cols[2:], both, NAMES):
         _eq(got, ref, what)
+
+
+@gpu
+def test_into():
+    """``into``: an input of the same shape is quantized into the tensors an earlier call returned (the same
+    objects, the same storage), with the bytes of a call of its own; a tuple of another shape, copy set or
+    allocation (another layout's with the same shapes, tensors without the operands' storage slack), or no tuple
+    of four, are refused."""
+    for kw, shape in (
+        (dict(blk_2d=True, layout=OPND), (2, 64, 256)),
+        (dict(), (48, 300)),
+        (dict(cols=False), (40, 96)),
+        (dict(layout=OPND), (100, 336)),  # M % 16 != 0: the row copy is the first rows of its whole blocks
+    ):
+        a, b = _x(*shape, seed=5), _x(*shape, seed=6)
+        # a 2-D row copy in blocks: the M rows are a call's bytes, not the tensor's own (_row_blocks)
+        blocks = len(shape) == 2 and kw.get("layout", ROWS) & 4
+        first = Q.quant_mxfp8(a, **kw)
+        ptrs = [None if t is None else t.data_ptr() for t in first]
+        fresh = Q.quant_mxfp8(b, **kw)
+        want = [
+            None if t is None else _row_blocks(t) if blocks and i == 0 else t.clone()
+            for i, t in enumerate(fresh)
+        ]
+        got = Q.quant_mxfp8(b, **kw, into=first)
+        for i, (g, f, w, ptr, what) in enumerate(zip(got, first, want, ptrs, NAMES)):
+            assert g is f, f"{kw} {what}: not the tensor handed in"
+            if g is not None:
+                assert g.data_ptr() == ptr, f"{kw} {what}: moved"
+                _eq(_row_blocks(g) if blocks and i == 0 else g, w, f"{kw} {what}")
+    w, odd = _x(2, 64, 256, seed=7), _x(100, 336, seed=9)
+    kw = dict(blk_2d=True, layout=OPND)
+    first = Q.quant_mxfp8(w, **kw)
+    refused = {
+        "another shape": lambda: Q.quant_mxfp8(_x(2, 64, 384, seed=8), **kw, into=first),
+        "a copy the call does not write": lambda: Q.quant_mxfp8(w, cols=False, **kw, into=first),
+        "a copy the tuple does not hold": lambda: Q.quant_mxfp8(w, **kw, into=(*first[:2], None, None)),
+        "no storage slack": lambda: Q.quant_mxfp8(w, **kw, into=tuple(t.clone() for t in first)),
+        "three tensors": lambda: Q.quant_mxfp8(w, **kw, into=first[:3]),
+        "not a tuple": lambda: Q.quant_mxfp8(w, **kw, into=first[0]),
+        # the same shapes, but row-major rows end at M: the blocks' last 16-row block would run into the scales
+        "another layout": lambda: Q.quant_mxfp8(odd, layout=OPND, into=Q.quant_mxfp8(odd)),
+    }
+    for what, call in refused.items():
+        with pytest.raises(ValueError, match="into"):
+            call()
 
 
 @gpu
