@@ -17,6 +17,11 @@ its casts nor its GEMM. Two choices follow from that:
 * The backward casts the input and the weight again, from the high-precision tensors it saves, rather than saving the
   FP8 operands: a kept operator is not run in the recompute, so no FP8 operand made by it would exist there.
 
+The backward GEMMs take the layouts ``gemm_fp8``'s tensorwise backward takes on the same device
+(``_deter_use_nt_layout_gemm_in_bwd``): NT input- and weight-gradient GEMMs against transposed FP8 operands where that
+helper asks for them, NN and TN otherwise. With the same scales the gradients are those of ``gemm_fp8`` followed by
+the bias.
+
 Its autograd formula is plain Python over the public ``quantize_fp8`` and the ``gemm_fp8_impl`` operator, so
 ``torch.compile`` traces the backward into the graph.
 """
@@ -89,10 +94,12 @@ def linear_fp8_check(x, weight, bias, scales) -> None:
             )
 
 
-def _cast(
+def linear_fp8_cast(
     t: torch.Tensor, fp8_dtype: torch.dtype, scale: Optional[torch.Tensor], plain_ops: bool = False
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``(t_fp8, scale_inv)`` of ``t`` as a 2-D operand: dynamic without ``scale``, else cast with it.
+    """``(t_fp8, scale_inv)``: ``t`` as a 2-D ``[-1, t.shape[-1]]`` tensorwise FP8 GEMM operand, the cast of
+    ``linear_fp8``. Dynamic without ``scale`` (``quantize_fp8``); with ``scale``, a one-element float32 tensor, cast
+    with it and no amax pass (values beyond the FP8 range saturate), ``scale_inv`` its reciprocal.
 
     ``plain_ops`` writes the scaled cast as plain tensor ops (the same bytes as ``quantize_fp8(scale=)``), which
     Inductor can fuse into the kernel that produced ``t``; it applies only where the cast is traced.
@@ -107,6 +114,25 @@ def _cast(
     return quantize_fp8(t_2d, fp8_dtype, _TENSORWISE, scale=scale)
 
 
+def _transposed(t_fp8: torch.Tensor, plain_ops: bool) -> torch.Tensor:
+    """The transpose of a 2-D tensorwise FP8 operand (exact: one scale for the whole tensor); as a plain copy where
+    the casts are plain ops, so Inductor can write it from the cast's kernel."""
+    if plain_ops:
+        return t_fp8.t().contiguous()
+    from primus_turbo.pytorch.ops.gemm_fp8 import _transpose_tensorwise
+
+    return _transpose_tensorwise(t_fp8)
+
+
+def linear_fp8_use_nt_layout_in_bwd() -> bool:
+    """Whether the backward runs NT GEMMs against transposed FP8 operands: the layout ``gemm_fp8``'s tensorwise
+    backward takes for ``x @ weight.T`` on this device (``_deter_use_nt_layout_gemm_in_bwd``), looked up at each call
+    so both follow the same choice."""
+    from primus_turbo.pytorch.ops.gemm_fp8 import _deter_use_nt_layout_gemm_in_bwd
+
+    return _deter_use_nt_layout_gemm_in_bwd(False, True)
+
+
 def linear_fp8_forward(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -118,8 +144,8 @@ def linear_fp8_forward(
 ) -> torch.Tensor:
     """The forward of ``linear_fp8_impl`` as a plain function, for operators that run the linear inside their own
     forward (``ffn_down_gated_residual`` in FP8)."""
-    x_fp8, x_scale_inv = _cast(x, fwd_dtype, scale_x)
-    w_fp8, w_scale_inv = _cast(weight, fwd_dtype, scale_w)
+    x_fp8, x_scale_inv = linear_fp8_cast(x, fwd_dtype, scale_x)
+    w_fp8, w_scale_inv = linear_fp8_cast(weight, fwd_dtype, scale_w)
     out = gemm_fp8_impl(
         x_fp8,
         x_scale_inv,
@@ -147,13 +173,12 @@ def linear_fp8_impl(
     fwd_dtype: torch.dtype,
     bwd_dtype: torch.dtype,
     default_backend: int,
-    dgrad_nt: bool,
     plain_scaled_casts: bool,
 ) -> torch.Tensor:
     """``x @ weight.T + bias`` with tensorwise FP8 operands; the bias is added after the GEMM, in ``x``'s dtype.
 
     ``scale_x`` / ``scale_w``: cast with these scales instead of measuring the operand (``None``: dynamic).
-    ``scale_grad``, ``bwd_dtype``, ``dgrad_nt`` and ``plain_scaled_casts`` are read by the backward only.
+    ``scale_grad``, ``bwd_dtype`` and ``plain_scaled_casts`` are read by the backward only.
     """
     return linear_fp8_forward(x, weight, bias, scale_x, scale_w, fwd_dtype, default_backend)
 
@@ -169,7 +194,6 @@ def _linear_fp8_impl_fake(
     fwd_dtype,
     bwd_dtype,
     default_backend,
-    dgrad_nt,
     plain_scaled_casts,
 ):
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
@@ -179,39 +203,48 @@ def _setup_context(ctx, inputs, output):
     x, weight, bias, scale_x, scale_w, scale_grad = inputs[:6]
     ctx.save_for_backward(x, weight, scale_x, scale_w, scale_grad)
     ctx.bias_shape = None if bias is None else bias.shape
-    ctx.fwd_dtype, ctx.bwd_dtype, ctx.default_backend, ctx.dgrad_nt, ctx.plain_scaled_casts = inputs[6:]
+    ctx.fwd_dtype, ctx.bwd_dtype, ctx.default_backend, ctx.plain_scaled_casts = inputs[6:]
 
 
 def _backward(ctx, grad):
-    """The input gradient (NN, or NT against a transpose of the FP8 weight), the weight gradient (TN) and the bias
-    gradient, each only if autograd asks for it. The input and the weight are cast again, with the forward's scales."""
+    """The input, weight and bias gradients, each only if autograd asks for it, in ``gemm_fp8``'s layouts for this
+    device (``linear_fp8_use_nt_layout_in_bwd``). The input and the weight are cast again, with the forward's scales."""
     x, weight, scale_x, scale_w, scale_grad = ctx.saved_tensors
     need_x, need_weight, need_bias = ctx.needs_input_grad[:3]
     plain = ctx.plain_scaled_casts
+    nt = linear_fp8_use_nt_layout_in_bwd()
     opts = dict(granularity=_TENSORWISE.value, default_backend=ctx.default_backend)
     grad_x = grad_w = grad_b = None
     if need_x or need_weight:
-        g_fp8, g_scale_inv = _cast(grad.contiguous(), ctx.bwd_dtype, scale_grad, plain)
+        g_fp8, g_scale_inv = linear_fp8_cast(grad.contiguous(), ctx.bwd_dtype, scale_grad, plain)
     if need_x:
-        w_fp8, w_scale_inv = _cast(weight, ctx.fwd_dtype, scale_w, plain)
-        if ctx.dgrad_nt:
-            # [M, N] @ ([K, N])^T, the FP8 weight transposed here
-            w_t = w_fp8.t().contiguous()
-            grad_x = gemm_fp8_impl(g_fp8, g_scale_inv, False, w_t, w_scale_inv, True, x.dtype, False, **opts)
-        else:
-            # [M, N] @ [N, K]
-            grad_x = gemm_fp8_impl(
-                g_fp8, g_scale_inv, False, w_fp8, w_scale_inv, False, x.dtype, False, **opts
-            )
+        w_fp8, w_scale_inv = linear_fp8_cast(weight, ctx.fwd_dtype, scale_w, plain)
+        # NT: [M, N] @ ([K, N])^T; NN: [M, N] @ [N, K]
+        w_op = _transposed(w_fp8, plain) if nt else w_fp8
+        grad_x = gemm_fp8_impl(g_fp8, g_scale_inv, False, w_op, w_scale_inv, nt, x.dtype, False, **opts)
         grad_x = grad_x.reshape(x.shape)
     if need_weight:
-        # [M, N]^T @ [M, K]
-        x_fp8, x_scale_inv = _cast(x, ctx.fwd_dtype, scale_x, plain)
-        grad_w = gemm_fp8_impl(g_fp8, g_scale_inv, True, x_fp8, x_scale_inv, False, x.dtype, False, **opts)
+        x_fp8, x_scale_inv = linear_fp8_cast(x, ctx.fwd_dtype, scale_x, plain)
+        if nt:
+            # ([K, M] @ ([N, M])^T)^T
+            grad_w = gemm_fp8_impl(
+                _transposed(x_fp8, plain),
+                x_scale_inv,
+                False,
+                _transposed(g_fp8, plain),
+                g_scale_inv,
+                True,
+                x.dtype,
+                True,
+                **opts,
+            )
+        else:
+            # ([M, K]^T @ [M, N])^T
+            grad_w = gemm_fp8_impl(x_fp8, x_scale_inv, True, g_fp8, g_scale_inv, False, x.dtype, True, **opts)
     if need_bias and ctx.bias_shape is not None:
         # reduced as autograd reduces the broadcast ``out + bias``
         grad_b = grad.sum_to_size(ctx.bias_shape)
-    return (grad_x, grad_w, grad_b) + (None,) * 8
+    return (grad_x, grad_w, grad_b) + (None,) * 7
 
 
 linear_fp8_impl.register_autograd(_backward, setup_context=_setup_context)

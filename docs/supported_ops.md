@@ -50,7 +50,7 @@ notes; the kernel backend behind each cell is in
 | | FP8 rowwise | ✅ | ✅ | ✅ | |
 | | FP8 blockwise | ✅ | ✅ | ✅ | |
 | | MXFP8 | — | ✅ | ✅ | gfx1250: E4M3, BF16 inputs and output, weight dims multiples of 16. gfx950: torch.compile traceable for plain BF16 / FP16 inputs and output |
-| `linear_fp8` | FP8 tensorwise | ✅ | ✅ | — | `x @ W^T + b` on the tensorwise `gemm_fp8` GEMMs as one operator, bias included, whose output an activation-checkpoint keep list saves (`LINEAR_FP8_KEPT_OPS`); dynamic scales, or stored per-operand scales (delayed scaling, kept by the caller); NN or NT input-gradient GEMM; torch.compile traceable |
+| `linear_fp8` | FP8 tensorwise | ✅ | ✅ | — | `x @ W^T + b` on the tensorwise `gemm_fp8` GEMMs as one operator, bias included, whose output an activation-checkpoint keep list saves (`LINEAR_FP8_KEPT_OPS`). For kept linears: it saves `x` and `W` in high precision and casts them again in each backward; other linears use `gemm_fp8` or `Float8Linear`. DYNAMIC strategy only; stored per-operand scales can be passed as tensors (`scales=`). Backward GEMMs in `gemm_fp8`'s layouts; torch.compile traceable |
 | `gemm_fp4` | MXFP4 | — | ✅ | — | torch.compile traceable for plain BF16 / FP16 inputs and output, without stochastic rounding or a fused gradient accumulation. See [MXFP4 training](./features/mxfp4.md) |
 | `gemm_fp6` | MXFP6 (E2M3) | — | ✅ | — | M, N, K multiples of 256 |
 | `mlp_fp4` | MXFP4 | — | ✅ | — | Dense GLU MLP with fused activation. See [MXFP4 training](./features/mxfp4.md) |
