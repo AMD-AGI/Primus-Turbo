@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from primus_turbo.ops import gemm as harness
+from primus_turbo.ops import gemm_fp8_tensorwise as fp8
 from primus_turbo.ops import records
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -159,3 +160,79 @@ def test_the_environment_of_a_record_names_the_gpu():
     assert environment["arch"].startswith(("gfx", "capability"))
     assert environment["versions"]["torch"] == torch.__version__
     assert environment["versions"]["a_module_that_does_not_exist"] is None
+
+
+# ---- the FP8 GEMM harness with per-tensor scales ----
+
+
+def _fp8_correct(layout):
+    def fn(a, a_scale_inv, b, b_scale_inv, out):
+        out.copy_(fp8.reference(a, a_scale_inv, b, b_scale_inv, layout).to(out.dtype))
+
+    return fn
+
+
+@pytest.mark.parametrize("layout", sorted(fp8.LAYOUTS))
+def test_fp8_operands_are_quantized_per_tensor(layout):
+    a, sa, b, sb = fp8.inputs(SHAPE, layout)
+    assert tuple(a.shape) == tuple(SHAPE[f] for f in fp8.LAYOUTS[layout]["a"])
+    assert tuple(b.shape) == tuple(SHAPE[f] for f in fp8.LAYOUTS[layout]["b"])
+    assert a.dtype == b.dtype == torch.float8_e4m3fn
+    for s in (sa, sb):
+        assert s.dtype == torch.float32 and tuple(s.shape) == (1,) and float(s) > 0
+    assert float(a.float().abs().max()) == fp8.FP8_MAX  # the whole range of E4M3 is used
+    again = fp8.inputs(SHAPE, layout)
+    assert all(torch.equal(x, y) for x, y in zip((a, sa, b, sb), again))
+    assert tuple(fp8.reference(a, sa, b, sb, layout).shape) == (SHAPE["m"], SHAPE["n"])
+
+
+@pytest.mark.parametrize("layout", sorted(fp8.LAYOUTS))
+def test_fp8_a_correct_kernel_passes(layout):
+    result = fp8.check(_fp8_correct(layout), SHAPE, layout)
+    assert result["status"] == "pass", result
+    assert float(result["metrics"]["snr_db"]) > fp8.TOLERANCE["fp8_e4m3"]["min_snr_db"] + 6
+
+
+def _fp8_wrong_kernels():
+    correct = _fp8_correct("NT")
+
+    def ignores_a_scale(a, a_scale_inv, b, b_scale_inv, out):
+        correct(a, torch.ones_like(a_scale_inv), b, b_scale_inv, out)
+
+    def ignores_b_scale(a, a_scale_inv, b, b_scale_inv, out):
+        correct(a, a_scale_inv, b, torch.ones_like(b_scale_inv), out)
+
+    def scaled(a, a_scale_inv, b, b_scale_inv, out):
+        correct(a, a_scale_inv, b, b_scale_inv, out)
+        out.mul_(1.03)
+
+    def unwritten_tail(a, a_scale_inv, b, b_scale_inv, out):
+        tail = out.clone()
+        correct(a, a_scale_inv, b, b_scale_inv, out)
+        out[-1, :] = tail[-1, :]
+
+    def writes_after_the_output(a, a_scale_inv, b, b_scale_inv, out):
+        correct(a, a_scale_inv, b, b_scale_inv, out)
+        out.as_strided((1,), (1,), out.storage_offset() + out.numel()).zero_()
+
+    return {
+        "ignores_a_scale": (ignores_a_scale, "elementwise_bound"),
+        "ignores_b_scale": (ignores_b_scale, "elementwise_bound"),
+        "scaled": (scaled, "elementwise_bound"),
+        "unwritten_tail": (unwritten_tail, "all_finite"),
+        "writes_after_the_output": (writes_after_the_output, "guard_intact"),
+    }
+
+
+@pytest.mark.parametrize("wrong", sorted(_fp8_wrong_kernels()))
+def test_fp8_a_wrong_kernel_fails(wrong):
+    fn, failed_check = _fp8_wrong_kernels()[wrong]
+    result = fp8.check(fn, SHAPE, "NT")
+    assert result["status"] == "fail" and result["checks"][failed_check] is False, result
+
+
+def test_fp8_bench_times_every_kernel():
+    stats = fp8.bench({"one": _fp8_correct("NT"), "two": _fp8_correct("NT")}, SHAPE)
+    assert sorted(stats) == ["one", "two"]
+    for s in stats.values():
+        assert len(s["samples_ns"]) == fp8.PROTOCOL["rounds"] and s["p25_ns"] <= s["median_ns"] <= s["p75_ns"]

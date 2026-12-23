@@ -115,6 +115,12 @@ itself it uses only two common components of low-level primitives, `flydsl/buffe
 collective kernels keep their tile in the existing tree; a change there no longer reaches this
 Cell, and the reverse.
 
+`primus_turbo/kernels/gemm_fp8_tensorwise/gfx950/triton_persistent/` is the first Cell of a second
+operator, with its own harness (`primus_turbo/ops/gemm_fp8_tensorwise.py`): the persistent Triton
+FP8 GEMM with one scale per tensor, E4M3 operands and a bfloat16 output, NT layout. It claims `k`
+from 2: with `k = 1` the device kernel, like the production kernel it is a copy of, faults and the
+GPU queue aborts, so the Cell refuses that shape instead of launching it.
+
 ## Adding a Cell
 
 1. Pick the operation, target architecture, precision, layout and shapes, and write the contract
