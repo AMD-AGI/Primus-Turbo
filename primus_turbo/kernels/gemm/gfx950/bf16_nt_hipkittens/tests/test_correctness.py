@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Correctness of gemm/gfx950/bf16_nt_zero_hipkittens against the GEMM harness (fp64 reference).
+"""Correctness of gemm/gfx950/bf16_nt_hipkittens against the GEMM harness (fp64 reference).
 
-    pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/bf16_nt_zero_hipkittens
+    pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/bf16_nt_hipkittens
 
 Needs one gfx950 GPU and torch, and either a shipped build of the Cell or hipcc and the
 3rdparty/hipkittens submodule (the library is then built on first use); skipped with the reason
@@ -28,7 +28,7 @@ from primus_turbo import kernels  # noqa: E402
 from primus_turbo.kernels import _build  # noqa: E402
 from primus_turbo.ops import gemm as harness  # noqa: E402
 
-KERNEL = "gemm/gfx950/bf16_nt_zero_hipkittens"
+KERNEL = "gemm/gfx950/bf16_nt_hipkittens"
 CELL = kernels.by_id(KERNEL)
 _HEADERS = CELL.root.parent / "3rdparty" / "hipkittens" / "include" / "cdna4" / "includes.cuh"
 if _build.built(CELL) is None and (_build.hipcc() is None or not _HEADERS.is_file()):
@@ -121,7 +121,7 @@ def test_refuses_what_is_outside_the_contract():
 
 
 def test_the_library_reports_a_status_and_a_message():
-    function = _build.library(CELL, "libgemm_hipkittens_zero.so").gemm_nt
+    function = _build.library(CELL, "libgemm_hipkittens.so").gemm_nt
     function.restype = ctypes.c_int32
     function.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 3 + [ctypes.c_int32, ctypes.c_void_p]
     function.argtypes += [ctypes.c_char_p, ctypes.c_int64]

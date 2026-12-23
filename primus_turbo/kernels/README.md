@@ -35,7 +35,7 @@ production Triton GEMM),
 production FlyDSL grouped NT kernel and its GEMM tile, run with one group),
 [`gemm/gfx950/general_hipblaslt`](gemm/gfx950/general_hipblaslt/manifest.yaml) (the first native Cell: hipBLASLt
 behind a library the Cell builds),
-[`gemm/gfx950/bf16_nt_zero_hipkittens`](gemm/gfx950/bf16_nt_zero_hipkittens/manifest.yaml) (a copy of the Zero*
+[`gemm/gfx950/bf16_nt_hipkittens`](gemm/gfx950/bf16_nt_hipkittens/manifest.yaml) (a copy of the Zero*
 GEMM tile on HipKittens, a HIP kernel the Cell compiles) and
 [`gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton`](gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton/manifest.yaml).
 Native Cells are [built and loaded](#building-and-loading) by a shared tool. The public bf16 /

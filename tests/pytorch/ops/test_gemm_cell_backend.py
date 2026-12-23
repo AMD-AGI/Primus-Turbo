@@ -39,7 +39,7 @@ if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
 if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("the GEMM Cells are validated for gfx950", allow_module_level=True)
-HIPBLASLT, HIPKITTENS = "gemm/gfx950/general_hipblaslt", "gemm/gfx950/bf16_nt_zero_hipkittens"
+HIPBLASLT, HIPKITTENS = "gemm/gfx950/general_hipblaslt", "gemm/gfx950/bf16_nt_hipkittens"
 if _build.hipcc() is None and _build.built(kernels.by_id(HIPBLASLT)) is None:
     pytest.skip("needs hipcc to build the native Cells, or a shipped build", allow_module_level=True)
 _HK = kernels.by_id(HIPKITTENS)

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build of gemm/gfx950/bf16_nt_zero_hipkittens, run by `python -m primus_turbo.kernels build` in the Cell
+# Build of gemm/gfx950/bf16_nt_hipkittens, run by `python -m primus_turbo.kernels build` in the Cell
 # directory. The flags are those setup.py gives the device sources of csrc/kernels, for one arch.
 set -euo pipefail
 
@@ -30,4 +30,4 @@ rm -f "$probe"
     -mllvm -amdgpu-early-inline-all=true "${OPTIONAL[@]}" -Wno-unknown-warning-option \
     -DKITTENS_CDNA4 -DPRIMUS_TURBO_GFX950 -I"$HK" -Isrc \
     -Wl,-Bsymbolic \
-    src/gemm.cu -o "$OUT/libgemm_hipkittens_zero.so"
+    src/gemm.cu -o "$OUT/libgemm_hipkittens.so"

@@ -18,7 +18,7 @@ contract: >-
   harness, which refuses tensors that are not contiguous, not 2-D, not bf16, on different
   devices, or of shapes that do not agree. No state. Written for gfx950 (CDNA4) and validated
   there only.
-entry: libgemm_hipkittens_zero.so:gemm_nt
+entry: libgemm_hipkittens.so:gemm_nt
 build: bash src/build.sh
 supports: src/supports.py:supports
 owner: turbo-core

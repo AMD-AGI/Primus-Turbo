@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Benchmark of gemm/gfx950/bf16_nt_zero_hipkittens with the GEMM harness (protocol gemm-latency-v1).
+"""Benchmark of gemm/gfx950/bf16_nt_hipkittens with the GEMM harness (protocol gemm-latency-v1).
 
-    python -m primus_turbo.kernels.gemm.gfx950.bf16_nt_zero_hipkittens.benchmark.bench [--record]
+    python -m primus_turbo.kernels.gemm.gfx950.bf16_nt_hipkittens.benchmark.bench [--record]
 
 One GPU (gfx950). For each shape the Cell is checked against the reference, then timed in one
 interleaved run with the baselines:
@@ -30,7 +30,7 @@ from primus_turbo.ops import gemm as harness
 from primus_turbo.ops import records
 from primus_turbo.pytorch.ops.zero_gemm import zero_gemm
 
-KERNEL = "gemm/gfx950/bf16_nt_zero_hipkittens"
+KERNEL = "gemm/gfx950/bf16_nt_hipkittens"
 CELL_DIR = Path(__file__).resolve().parents[1]
 LAYOUTS = ("NT",)
 SHAPES = [  # (m, n, k)
@@ -75,7 +75,7 @@ def main():
         sys.exit("this Cell is written and validated for gfx950")
     environment = records.environment()
     command = " ".join(
-        ["python -m primus_turbo.kernels.gemm.gfx950.bf16_nt_zero_hipkittens.benchmark.bench", *sys.argv[1:]]
+        ["python -m primus_turbo.kernels.gemm.gfx950.bf16_nt_hipkittens.benchmark.bench", *sys.argv[1:]]
     )
     print(f"{KERNEL} on {environment['gpu']} ({environment['arch']}), {environment['versions']}")
     print(f"protocol {harness.PROTOCOL['name']}; median ns per call, and TFLOP/s")
