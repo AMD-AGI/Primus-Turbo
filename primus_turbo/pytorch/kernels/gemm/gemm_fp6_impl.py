@@ -81,13 +81,15 @@ MXFP6, with its operands taken from the same dual packs. M, N and K multiples of
 reads them as they are (no repack per call) where it tiles the shape that way. These GEMMs launch with the
 contention-aware N tile (``allow_narrow_n_tile=False``, the launch ``Float4QuantConfig.use_contention_aware_launch``
 asks for): a backward GEMM runs alongside its gradient reduce-scatter, and the packers write the 256-wide tile that
-launch always takes. No backend takes a shape it would tile otherwise; ``mxfp6_linear_plan`` plans such a backward
-GEMM in MXFP6 instead (``_backward_precision``, with a one-time warning), so ``gemm_fp6`` never reaches a
-``layout="fp4"`` GEMM no backend can run. An MXFP4 GEMM
-backend set explicitly to anything but FLYDSL (``PRIMUS_TURBO_GEMM_BACKEND=fp4:hipblaslt``, ``fp4:aiter``, or
-``set_gemm_backend(..., PrecisionType.FP4)``) cannot read these operands: planning an ``E2M1_X2`` backward GEMM, and
-a direct ``layout="fp4"`` call, raise ``ValueError`` naming the setting (no silent fallback). It has no bias
-epilogue, so a bias is added in a second pass.
+launch always takes. No backend takes a shape it would tile otherwise; ``mxfp6_linear_plan`` raises
+``ValueError`` for such a backward GEMM (``_backward_precision``), in forward and before any pack is made, so
+``gemm_fp6`` never reaches a ``layout="fp4"`` GEMM no backend can run. It does not run that GEMM in MXFP6
+instead: a precision change is not a backend fallback (the warned fallbacks above swap a kernel at the same
+precision), so it is the caller's choice (``E2M3`` for that backward GEMM). An MXFP4 GEMM backend set
+explicitly to anything but FLYDSL (``PRIMUS_TURBO_GEMM_BACKEND=fp4:hipblaslt``, ``fp4:aiter``, or
+``set_gemm_backend(..., PrecisionType.FP4)``) cannot read these operands: planning an ``E2M1_X2`` backward
+GEMM, and a direct ``layout="fp4"`` call, raise ``ValueError`` naming the setting (no silent fallback). It has
+no bias epilogue, so a bias is added in a second pass.
 """
 
 import collections
@@ -99,9 +101,7 @@ from typing import Dict, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
-import primus_turbo.common.envs as envs
 from primus_turbo.common.aiter_utils import get_aiter
-from primus_turbo.common.logger import logger
 
 # The stock module, not the selector: FLUX_* settings must not swap a Flux fork or the P3 backend under the MXFP6 paths.
 from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import (
@@ -629,8 +629,8 @@ def mxfp6_linear_plan(
     fwd = mxfp6_gemm_layout(m, n, k, bias=bias, **plan_kw)
     dgrad_mnk = (k, m, n) if trans_a else (m, k, n)
     wgrad_mnk = (n, k, m) if trans_b else (k, n, m)
-    dgrad_prec = _backward_precision(None if config is None else config.dgrad_format, dgrad_mnk)
-    wgrad_prec = _backward_precision(None if config is None else config.wgrad_format, wgrad_mnk)
+    dgrad_prec = _backward_precision(None if config is None else config.dgrad_format, dgrad_mnk, "dgrad")
+    wgrad_prec = _backward_precision(None if config is None else config.wgrad_format, wgrad_mnk, "wgrad")
     dgrad = mxfp6_gemm_layout(*dgrad_mnk, precision=dgrad_prec, **plan_kw)
     wgrad = mxfp6_gemm_layout(*wgrad_mnk, precision=wgrad_prec, **plan_kw)
     packs = {
@@ -644,40 +644,40 @@ def mxfp6_linear_plan(
     return Mxfp6Plan(fwd, dgrad, wgrad, packs)
 
 
-def _backward_precision(fmt: Optional[Format], mnk: Tuple[int, int, int]) -> str:
-    """The precision a backward GEMM of ``mxfp6_linear_plan`` runs in: ``"fp4"`` for an ``E2M1_X2`` format, except
-    where the FLYDSL MXFP4 GEMM (the only reader of the packers' MXFP4 directions) would tile the shape other than
-    256 x 256 (``_flydsl_reads_tilescale``): that GEMM runs in MXFP6 (``"fp6"``) instead, with a one-time warning
-    per shape. The MXFP6 fallback is the GEMM ``E2M3`` would plan (same packs, same kernels, same bits), so a
-    model trains on, slightly more precisely, rather than raising in backward after its forward. A shape that
-    fails ``mxfp6_fp4_gemm_supported`` stays ``"fp4"`` and raises in ``mxfp6_gemm_layout`` as before.
+def _backward_precision(fmt: Optional[Format], mnk: Tuple[int, int, int], role: str) -> str:
+    """The precision a backward GEMM of ``mxfp6_linear_plan`` runs in: ``"fp4"`` for an ``E2M1_X2`` format, ``"fp6"``
+    otherwise. ``role`` (``"dgrad"`` / ``"wgrad"``) only names the GEMM in an error.
 
-    An explicit MXFP4 GEMM backend setting other than FLYDSL raises here, in the plan (``_check_fp4_backend``):
-    the user asked for a backend that cannot read these operands, so nothing falls back silently. Under
-    ``PRIMUS_TURBO_STRICT_DISPATCH=1`` the MXFP6 fallback raises as well (it changes the GEMM's precision).
+    An ``E2M1_X2`` GEMM raises ``ValueError`` where the FlyDSL MXFP4 GEMM (the only reader of the packers' MXFP4
+    directions) would tile the shape other than 256 x 256 (``_flydsl_reads_tilescale``): no backend can read the
+    packers' operands there. It is never run in MXFP6 instead, with or without a warning: a precision change is not a
+    backend fallback (a backend swap runs another kernel at the same precision, and warns or, under
+    ``PRIMUS_TURBO_STRICT_DISPATCH=1``, raises, in ``backend.py``). The plan raises in forward, before any pack is
+    made, not in backward after a forward that ran; the message names the GEMM and the two ways out (``E2M3`` for that
+    backward GEMM, or a shape the FlyDSL MXFP4 GEMM tiles 256 x 256). A shape that fails ``mxfp6_fp4_gemm_supported``
+    stays ``"fp4"`` and raises in ``mxfp6_gemm_layout`` as before. An explicit MXFP4 GEMM backend setting other than
+    FLYDSL raises here as well (``_check_fp4_backend``).
 
-    Reads the FLYDSL MXFP4 GEMM's tile choice (host arithmetic on the shape and the device's CU count, cached),
-    so it may run inside compiled regions; the warning is skipped while compiling."""
+    With today's tile rule (every ``layout="fp4"`` GEMM launches with ``allow_narrow_n_tile=False``) the narrow-tile
+    branch cannot be reached for a shape ``mxfp6_fp4_gemm_supported`` accepts. It guards the rule that is spread over
+    three modules (that launch option, FlyDSL's tile policy, the interleave of ``core.tilescale.ts_b_ilv``): a change
+    in any of them raises in forward, with an action for the user, rather than failing in backward.
+
+    Reads the FLYDSL MXFP4 GEMM's tile choice (host arithmetic on the shape, cached), so it may run inside compiled
+    regions."""
     if fmt != Format.E2M1_X2:
         return "fp6"
     _check_fp4_backend()
     m, n, k = mnk
     if mxfp6_fp4_gemm_supported(m, n, k) and not _flydsl_reads_tilescale(m, n, k):
-        if (
-            envs.PRIMUS_TURBO_STRICT_DISPATCH
-        ):  # a precision change is a fallback like any other: strict mode forbids it
-            raise RuntimeError(
-                f"MXFP6 backward GEMM {m}x{n}x{k}: the FlyDSL MXFP4 GEMM tiles this shape narrower than the packers' "
-                "256 x 256 MXFP4 layout, so it would run in MXFP6 instead of MXFP4, and "
-                "PRIMUS_TURBO_STRICT_DISPATCH=1 forbids falling back"
-            )
-        if not torch.compiler.is_compiling():
-            logger.warning(
-                f"MXFP6 backward GEMM {m}x{n}x{k}: the FlyDSL MXFP4 GEMM tiles this shape narrower than the "
-                "packers' 256 x 256 MXFP4 layout, so this GEMM runs in MXFP6 instead of MXFP4",
-                once=True,
-            )
-        return "fp6"
+        field = f"{role}_format"
+        raise ValueError(
+            f"MXFP6 {role} GEMM {m}x{n}x{k} is set to MXFP4 (Float6QuantConfig.{field} = E2M1_X2), but the FlyDSL "
+            "MXFP4 GEMM tiles this shape other than 256 x 256 and the packers' MXFP4 operands use the 256 x 256 "
+            "tilescale layout, so no backend can read them. Running it in MXFP6 instead would change the GEMM's "
+            f"precision. Use E2M3 for this backward GEMM ({field} = Format.E2M3), or a shape the "
+            "FlyDSL MXFP4 GEMM tiles 256 x 256."
+        )
     return "fp4"
 
 

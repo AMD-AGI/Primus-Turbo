@@ -40,8 +40,9 @@ which every backend checks in ``can_handle``.
 ``Float6QuantConfig(dgrad_format=Format.E2M1_X2)`` / ``wgrad_format`` run that backward GEMM in MXFP4 (A4W4)
 instead: the dual packers write its operands' directions as MXFP4 (``"fp4_a"`` / ``"fp4_b"``) next to the MXFP6
 forward ones, and it runs on ``gemm_fp6_impl(layout="fp4")``. The forward is MXFP6 either way. Where the FlyDSL
-MXFP4 GEMM (the reader of those directions) would tile the backward GEMM narrower than 256 x 256, the plan runs that
-GEMM in MXFP6 instead, with a one-time warning (``gemm_fp6_impl._backward_precision``). An MXFP4 GEMM backend set
+MXFP4 GEMM (the reader of those directions) would tile the backward GEMM other than 256 x 256, the plan raises
+``ValueError`` in forward (``gemm_fp6_impl._backward_precision``): running that GEMM in MXFP6 instead would change its
+precision, so use ``E2M3`` for that backward GEMM or a shape that tiles 256 x 256. An MXFP4 GEMM backend set
 explicitly to anything but FLYDSL (e.g. ``fp4:hipblaslt``) cannot read those directions: ``E2M1_X2`` then raises.
 
 With ``fuse_bgrad_accum_pattern="megatron"`` the weight gradient goes to ``b.main_grad``
