@@ -21,7 +21,9 @@ from primus_turbo.pytorch.core.backend import (
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.gemm.gemm_cell import (
     kernel_backend,
+    kernel_cells,
     tune_candidates,
+    tune_key,
     with_cells,
 )
 from primus_turbo.triton.gemm.gemm_kernel import gemm_triton_kernel
@@ -31,6 +33,10 @@ _HIPBLASLT_SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 class GEMMHipBLASLtBackend(KernelBackend):
+    @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/hipblaslt"
+
     @staticmethod
     def can_handle(
         a: torch.Tensor,
@@ -75,6 +81,10 @@ class GEMMHipBLASLtBackend(KernelBackend):
 
 class GEMMTritonBackend(KernelBackend):
     @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/triton"
+
+    @staticmethod
     def can_handle(
         a: torch.Tensor,
         trans_a: bool,
@@ -112,6 +122,10 @@ class GEMMFlyDSLBackend(KernelBackend):
     The backward's NN (dgrad) and TN (wgrad) are declined, so pinning this backend for a whole
     training step fails there; auto-tune picks it per shape where it is the fastest.
     """
+
+    @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/flydsl"
 
     @staticmethod
     def can_handle(
@@ -173,7 +187,9 @@ class GEMMKernelDispatcher(AutoKernelDispatcher):
         M = a.shape[1] if trans_a else a.shape[0]
         Ka = a.shape[0] if trans_a else a.shape[1]
         N = b.shape[0] if trans_b else b.shape[1]
-        return (M, N, Ka, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c)
+        key = (M, N, Ka, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c)
+        # A Cell may take a call of this shape and not another one of it, so with Cells on the key has the rest.
+        return key if kernel_cells() is None else key + tune_key(a, b, **kwargs)
 
     # Kernel Cells (see gemm_cell.py). With Cells off these are the base class's behaviour.
     @classmethod
@@ -276,7 +292,11 @@ def gemm_accum_impl(
     # iteration. Prime the cache on a scratch buffer first: the tune key ignores `out`,
     # so the dispatch below hits that cache and runs exactly once on the real buffer.
     # Zeroed, not empty -- beta=1 reads the buffer back and NaNs would skew the timings.
-    if GlobalBackendManager.auto_tune_enabled() and not GEMMKernelDispatcher._is_graph_capturing():
+    # Auto-tune may be on for this op alone (set_gemm_backend(auto_tune=True), "BF16:autotune").
+    auto_tune = user_backend_choice is not None and user_backend_choice.auto_tune
+    if (
+        auto_tune or GlobalBackendManager.auto_tune_enabled()
+    ) and not GEMMKernelDispatcher._is_graph_capturing():
         GEMMKernelDispatcher.tune(**{**kwargs, "out": torch.zeros_like(out)})
 
     GEMMKernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)

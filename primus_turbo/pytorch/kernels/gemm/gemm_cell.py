@@ -6,62 +6,59 @@
 
 """Kernel Cells in the GEMM dispatch.
 
-The unit that competes is the implementation, not the technology. Every Cell is a candidate of
-its own, next to the existing kernel of each backend, and the dispatcher's order is kept:
+The unit that competes is the implementation, not the technology. The dispatcher resolves a call to
+one implementation, records it, and runs it. There are three ways to select, and each has one rule
+about what may run:
 
-1. **Pinned.** ``PRIMUS_TURBO_GEMM_BACKEND="BF16:<kernel id>"`` (or
-   ``set_gemm_backend(kernel=...)``) runs that one Cell. A backend name (``BF16:FLYDSL``) still
-   pins the technology: its Cells, then its existing kernel.
-2. **Auto-tune.** Each Cell that can run the call is timed by itself, with the existing kernels,
-   and the fastest is cached for the shape.
-3. **Default and fallback.** The backend runs the Cells of its technology in a fixed order (as
-   named, or the narrowest declared shapes first), then its existing kernel. Nothing is measured
-   here: auto-tune or a pin is how a particular Cell is chosen on evidence.
+- **Auto** (nothing pinned): any implementation that takes the call, a Cell or an existing kernel.
+  With auto-tune on, every one of them is timed by itself and the fastest is cached; otherwise the
+  default backend runs, and another backend only when the default one does not take the call.
+- **Backend pin** (``PRIMUS_TURBO_GEMM_BACKEND="BF16:TRITON"``): an implementation of that backend,
+  its Cells (as named, or the narrowest declared shapes first) before its existing kernel. A call
+  none of them takes raises.
+- **Kernel pin** (``"BF16:<kernel id>"`` or ``set_gemm_backend(kernel=...)``): that Cell. A call it
+  does not take raises, accumulation into ``out`` included. Needs no switch.
 
-Which Cells can run a call is decided before any of them is called: architecture, layout,
-precision and ``shapes`` from the manifest, then the Cell's own ``supports(request)``. A Cell
-that still refuses (``ValueError``, nothing written) passes the call on.
+What an implementation takes is known before it runs: architecture, layout, precision and
+``shapes`` from the manifest, then the Cell's ``supports(request)``. A Cell that refuses a call
+after that contradicts its own contract: this is an error (``RuntimeError``), never a silent run of
+another kernel, so a timing or a report is always of the implementation it names.
 
-Off by default: ``PRIMUS_TURBO_KERNEL_CELLS`` (or :func:`set_kernel_cells`) turns Cells on,
-``1`` for every Cell found, or a comma-separated list of kernel IDs for only those. While off,
-a wrapped backend is its existing kernel and nothing else. A pinned kernel ID needs no switch.
+``PRIMUS_TURBO_KERNEL_CELLS`` (or :func:`set_kernel_cells`) makes Cells candidates of the first two
+modes: ``1`` for every Cell whose correctness is on record for its current source and that can be
+loaded here, or a comma-separated list of kernel IDs, which are taken as named. While it is off
+(the default) a backend is its existing kernel and nothing else.
 
-Not done through Cells: accumulation into ``out`` (the fused weight-gradient pattern); those
-calls run on the existing kernels whatever is pinned.
+A legacy kernel that has been migrated runs a Cell whatever the switch says: the Cell is then the
+implementation of that backend for those calls (``kernel_id`` of the backend names it).
 """
 
-import collections
 import functools
 import math
-from typing import Dict, Iterable, List, Optional, Tuple, Type, Union
+from typing import Iterable, List, Optional, Tuple, Type, Union
 
 import torch
 
 import primus_turbo.common.envs as envs
-from primus_turbo.pytorch.core.backend import (
-    AutoKernelDispatcher,
-    KernelBackend,
-    register_report_section,
-)
+from primus_turbo.common.logger import logger
+from primus_turbo.pytorch.core.backend import AutoKernelDispatcher, KernelBackend
 
 __all__ = [
     "cell_backend",
-    "cell_calls",
     "kernel_backend",
     "kernel_cells",
-    "reset_cell_calls",
     "set_kernel_cells",
     "tune_candidates",
+    "tune_key",
     "with_cells",
 ]
 
 _PRECISION = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
 _LAYOUT = {(False, True): "NT", (False, False): "NN", (True, False): "TN"}
 _OFF, _ALL = ("", "0", "off", "false", "no"), ("1", "on", "true", "yes", "all")
+_REQUEST = ("layout", "precision", "m", "n", "k", "contiguous")
 _UNSET = object()
 _setting = _UNSET
-_calls: Dict[str, int] = collections.Counter()
-_wrapped: List[Type[KernelBackend]] = []  # the dispatcher's backends, in their fallback order
 
 
 def set_kernel_cells(cells: Union[None, bool, Iterable[str]]) -> None:
@@ -96,20 +93,6 @@ def kernel_cells() -> Union[None, bool, Tuple[str, ...]]:
     return tuple(item.strip() for item in value.split(",") if item.strip()) or None
 
 
-def cell_calls() -> Dict[str, int]:
-    """Calls each Cell has served since the last reset, by kernel ID. ``dispatch_report()`` names
-    the backend; this names the implementation under it. Also the ``cells`` section of the
-    dumped dispatch report."""
-    return dict(_calls)
-
-
-def reset_cell_calls() -> None:
-    _calls.clear()
-
-
-register_report_section("cells", cell_calls)
-
-
 @functools.lru_cache(maxsize=None)
 def _arch(device_index: int) -> str:
     from primus_turbo.arch import device_arch
@@ -133,6 +116,7 @@ def _span(cell) -> float:
 
 
 def _usable(cell, arch: str) -> bool:
+    """Whether a Cell implements this operator on this architecture, whatever the shape."""
     return (
         cell.operator == "gemm"
         and cell.harness == "gemm"
@@ -140,6 +124,22 @@ def _usable(cell, arch: str) -> bool:
         and cell.status == "active"
         and "pytorch" in cell.frameworks
     )
+
+
+def _automatic(cell) -> bool:
+    """Whether a Cell may be a candidate without being named: its correctness is on record for the
+    source it has now, and it can be loaded here."""
+    from primus_turbo import kernels
+    from primus_turbo.ops import records
+
+    if not records.validated(cell):
+        reason = "no passing correctness record for its current source"
+    elif not kernels.available(cell):
+        reason = "its native code is not built and cannot be built here"
+    else:
+        return True
+    logger.warning(f"Kernel Cell {cell.kernel_id} is not a candidate: {reason}.", once=True)
+    return False
 
 
 @functools.lru_cache(maxsize=None)
@@ -150,6 +150,9 @@ def _of_backend(selection, backend: str, arch: str) -> Tuple[str, ...]:
 
     if selection is True:
         cells, _ = kernels.discover(operator="gemm", arch=arch)
+        cells = [
+            cell for cell in cells if cell.backend == backend and _usable(cell, arch) and _automatic(cell)
+        ]
         cells = sorted(cells, key=lambda cell: (_span(cell), cell.kernel_id))
     else:
         cells = [_cell(kernel_id) for kernel_id in selection]
@@ -176,13 +179,13 @@ def _entry(kernel_id: str, layout: str):
     from primus_turbo import kernels
 
     cell = _cell(kernel_id)
-    return kernels.entry(cell, layout.lower() if len(cell.layouts) > 1 else None)
+    return kernels.entry(cell, layout.lower() if layout.lower() in cell.entries else None)
 
 
 def _request(a, trans_a, b, trans_b, out_dtype, trans_c, inplace_add_to_out=False, **kwargs):
     """``(a, b, (layout, precision, m, n, k, contiguous))`` of the GEMM as a Cell sees it, or
-    None for a call no Cell takes: accumulation into ``out``, operands off the GPU, a dtype or a
-    transposition no layout names. ``trans_c`` is the same product with the operands exchanged:
+    None for a call no Cell takes: accumulation into ``out``, operands off the GPU, an empty or
+    inconsistent shape, a dtype or a transposition no layout names. ``trans_c`` is the same product with the operands exchanged:
     ``(A B)^T = B^T A^T``."""
     if inplace_add_to_out or a.ndim != 2 or b.ndim != 2 or not a.is_cuda:
         return None
@@ -194,74 +197,36 @@ def _request(a, trans_a, b, trans_b, out_dtype, trans_c, inplace_add_to_out=Fals
     if layout is None:
         return None
     m, k = (a.shape[1], a.shape[0]) if trans_a else (a.shape[0], a.shape[1])
-    n = b.shape[0] if trans_b else b.shape[1]
+    n, b_k = (b.shape[0], b.shape[1]) if trans_b else (b.shape[1], b.shape[0])
+    if b_k != k or min(m, n, k) < 1:
+        return None
     return a, b, (layout, _PRECISION[a.dtype], m, n, k, a.is_contiguous() and b.is_contiguous())
 
 
-def _run(kernel_id: str, a, b, request) -> Optional[torch.Tensor]:
-    """The product by one Cell, or None when the Cell refuses the call (nothing written)."""
-    out = torch.empty((request[2], request[3]), dtype=a.dtype, device=a.device)
-    try:
-        _entry(kernel_id, request[0])(a, b, out)
-    except ValueError:  # outside the Cell's contract after all
-        return None
-    _calls[kernel_id] += 1
-    return out
+def _aligned(t) -> bool:
+    """Whether the data starts at a multiple of 16 elements, on which launch configurations depend."""
+    return t.data_ptr() % (16 * t.element_size()) == 0
 
 
-def _elsewhere(skip, **kwargs):
-    """A call the chosen implementation turned out not to take: the first backend of the
-    dispatcher that handles it, as the dispatcher's own fallback would pick."""
-    for backend in _wrapped:
-        if backend is not skip and backend.can_handle(**kwargs):
-            return backend.execute(**kwargs)
-    raise ValueError("no GEMM backend takes this call")
-
-
-def with_cells(existing: Optional[Type[KernelBackend]], backend: str) -> Type[KernelBackend]:
-    """The GEMM backend of one technology: its Cells in a fixed order, then its existing kernel
-    (``existing``; None for a technology that has only Cells). While Cells are off it handles
-    and runs exactly what ``existing`` does."""
-
-    def offer(kwargs):
-        selection = kernel_cells()
-        if selection is None:
-            return None, ()
-        request = _request(**kwargs)
-        if request is None:
-            return None, ()
-        return request, _candidates(selection, backend, _arch(request[0].device.index), *request[2])
-
-    class _WithCells(existing or KernelBackend):
-        technology = backend
-        existing_kernel = existing
-
-        @staticmethod
-        def can_handle(**kwargs) -> bool:
-            if existing is not None and existing.can_handle(**kwargs):
-                return True
-            return bool(offer(kwargs)[1])
-
-        @staticmethod
-        def execute(**kwargs):
-            request, cells = offer(kwargs)
-            for kernel_id in cells:
-                out = _run(kernel_id, request[0], request[1], request[2])
-                if out is not None:
-                    return out
-            if existing is not None and (not cells or existing.can_handle(**kwargs)):
-                return existing.execute(**kwargs)
-            return _elsewhere(_WithCells, **kwargs)
-
-    name = existing.__name__ if existing is not None else f"GEMM{backend.title()}Backend"
-    _WithCells.__name__ = _WithCells.__qualname__ = f"{name}WithCells"
-    _wrapped.append(_WithCells)
-    return _WithCells
+def tune_key(a, b, inplace_add_to_out=False, out=None, **kwargs) -> tuple:
+    """What the dispatcher's own key (shape, dtypes, transpositions) leaves out and which
+    implementation can run a call, or is the fastest, depends on: the architecture, the strides and
+    alignment of the operands, and accumulation into ``out`` with its dtype and strides."""
+    into = (out.dtype, tuple(out.stride())) if inplace_add_to_out and out is not None else None
+    return (
+        _arch(a.device.index) if a.is_cuda else "",
+        tuple(a.stride()),
+        tuple(b.stride()),
+        _aligned(a),
+        _aligned(b),
+        bool(inplace_add_to_out),
+        into,
+    )
 
 
 @functools.lru_cache(maxsize=None)
 def cell_backend(kernel_id: str) -> Type[KernelBackend]:
-    """One Cell as a backend of its own: what auto-tune times and what a pinned kernel ID runs."""
+    """One Cell as an implementation the dispatcher can time, record and run."""
 
     class _Cell(KernelBackend):
         kernel = kernel_id
@@ -279,49 +244,99 @@ def cell_backend(kernel_id: str) -> Type[KernelBackend]:
         @staticmethod
         def execute(**kwargs):
             request = _request(**kwargs)
-            if request is not None and _supported(kernel_id, *request[2]):
-                out = _run(kernel_id, request[0], request[1], request[2])
-                if out is not None:
-                    return out
-            # The tune cache is keyed by shape, not by strides: a later call of the shape this
-            # Cell won may be one it does not take.
-            return _elsewhere(None, **kwargs)
+            if request is None:
+                raise ValueError(f"Kernel Cell {kernel_id} does not take this kind of GEMM call")
+            a, b, (layout, _, m, n, _, _) = request
+            out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+            try:
+                _entry(kernel_id, layout)(a, b, out)
+            except ValueError as e:
+                raise RuntimeError(
+                    f"Kernel Cell {kernel_id} refused a call that its manifest and its supports function "
+                    f"accept ({dict(zip(_REQUEST, request[2]))}): {e}"
+                ) from e
+            return out
 
+    _Cell.kernel_id = staticmethod(lambda **kwargs: kernel_id)
     _Cell.__name__ = _Cell.__qualname__ = f"GEMMCell[{kernel_id}]"
     return _Cell
 
 
+def with_cells(existing: Optional[Type[KernelBackend]], backend: str) -> Type[KernelBackend]:
+    """The GEMM backend of one technology: its Cells in a fixed order, then its existing kernel
+    (``existing``; None for a technology that has only Cells). While Cells are off it handles and
+    runs exactly what ``existing`` does."""
+
+    def choose(kwargs) -> Optional[Type[KernelBackend]]:
+        """The implementation of this backend for a call it takes; None when no Cell does and there
+        is no existing kernel."""
+        selection = kernel_cells()
+        request = _request(**kwargs) if selection is not None else None
+        if request is not None:
+            cells = _candidates(selection, backend, _arch(request[0].device.index), *request[2])
+            if cells:
+                return cell_backend(cells[0])
+        return existing
+
+    class _WithCells(existing or KernelBackend):
+        technology = backend
+        existing_kernel = existing
+
+        @staticmethod
+        def can_handle(**kwargs) -> bool:
+            if existing is not None and existing.can_handle(**kwargs):
+                return True
+            return choose(kwargs) not in (None, existing)
+
+        @classmethod
+        def select(cls, **kwargs):
+            return choose(kwargs)
+
+        @staticmethod
+        def execute(**kwargs):
+            impl = choose(kwargs)
+            if impl is None:
+                raise ValueError(f"no Kernel Cell of {backend} takes this GEMM call")
+            return impl.execute(**kwargs)
+
+    name = existing.__name__ if existing is not None else f"GEMM{backend.title()}Backend"
+    _WithCells.__name__ = _WithCells.__qualname__ = f"{name}WithCells"
+    return _WithCells
+
+
 def tune_candidates(backends, **kwargs) -> List[Type[KernelBackend]]:
-    """What auto-tune times for a call. While Cells are off, the registered backends, as always.
-    With Cells on, every implementation by itself: the existing kernel of each backend, and each
-    Cell that can run the call."""
-    entries = [entry for entry in backends.values() if entry.autotune]
+    """What auto-tune times for a call: every implementation that takes it, once and by itself. The
+    existing kernel of each backend and, with Cells on, each Cell. An existing kernel that runs a
+    Cell already in the race (it was migrated to it) is not timed a second time."""
     selection = kernel_cells()
     request = _request(**kwargs) if selection is not None else None
-    if request is None:
-        return [entry.impl for entry in entries if entry.impl.can_handle(**kwargs)]
-    arch, candidates = _arch(request[0].device.index), []
-    for entry in entries:
+    candidates = []
+    for entry in backends.values():
+        if not entry.autotune:
+            continue
+        cells = ()
+        if request is not None:
+            arch = _arch(request[0].device.index)
+            cells = _candidates(selection, entry.impl.technology, arch, *request[2])
         existing = entry.impl.existing_kernel
         if existing is not None and existing.can_handle(**kwargs):
-            candidates.append(existing)
-        candidates += [
-            cell_backend(kernel_id)
-            for kernel_id in _candidates(selection, entry.impl.technology, arch, *request[2])
-        ]
+            if existing.kernel_id(**kwargs) not in cells:
+                candidates.append(existing)
+        candidates += [cell_backend(kernel_id) for kernel_id in cells]
     return candidates
 
 
-def kernel_backend(kernel_id: str, **kwargs) -> Optional[Type[KernelBackend]]:
-    """The backend for a pinned kernel ID: None for a call Cells never take (accumulation into
-    ``out``), which is then dispatched as if nothing were pinned; raises for a call this Cell
-    does not take."""
-    if kwargs.get("inplace_add_to_out"):
-        return None
+def kernel_backend(kernel_id: str, **kwargs) -> Type[KernelBackend]:
+    """The implementation for a pinned kernel ID. Raises for a call this Cell does not take."""
     cell = _cell(kernel_id)  # raises for an ID that names no Cell
     if cell.operator != "gemm" or cell.harness != "gemm":
         raise ValueError(
             f"{kernel_id} is a Cell of {cell.operator} ({cell.harness}), not of the bf16 / fp16 / fp32 GEMM"
+        )
+    if kwargs.get("inplace_add_to_out"):
+        raise ValueError(
+            f"The pinned Kernel Cell {kernel_id} does not accumulate into an existing output (the fused "
+            f"weight gradient, fuse_bgrad_accum_pattern). Turn the fusion off, or pin a backend."
         )
     backend = cell_backend(kernel_id)
     if not backend.can_handle(**kwargs):

@@ -439,6 +439,18 @@ class KernelBackend(ABC):
     def execute(**kwargs):
         raise NotImplementedError("execute is not implemented")
 
+    @classmethod
+    def select(cls, **kwargs) -> Type["KernelBackend"]:
+        """The implementation that runs these arguments, once ``can_handle`` has accepted them. The backend itself,
+        unless it offers several (Kernel Cells): the dispatcher records and executes what this returns."""
+        return cls
+
+    @staticmethod
+    def kernel_id(**kwargs) -> Optional[str]:
+        """Which kernel ``execute`` runs for these arguments, for ``dispatch_report()``. None: the backend does not
+        say, and the report names the backend only."""
+        return None
+
     @staticmethod
     def tuning_kwargs(**kwargs):
         """Arguments to TIME this backend with, which need not be the ones it will run on.
@@ -550,12 +562,13 @@ class DispatchSource(Enum):
     FALLBACK = "fallback"  # the default could not handle the inputs
 
 
-# (dispatcher, backend, source) -> calls. Always kept: one dict update per dispatch.
+# (dispatcher, backend, source, kernel) -> calls. Always kept: one dict update per dispatch.
+# ``kernel`` is KernelBackend.kernel_id, None for a backend that does not say.
 # Keyed by names, not members: Enum.__hash__ is Python code, and hashing two of them would cost
 # more than the rest of the update.
-_dispatch_counts: Dict[Tuple[type, str, str], int] = {}
-# (dispatcher, make_key(), backend, source) -> calls. Only under PRIMUS_TURBO_DISPATCH_REPORT.
-_dispatch_shapes: Dict[Tuple[type, Hashable, str, str], int] = {}
+_dispatch_counts: Dict[Tuple[type, str, str, Optional[str]], int] = {}
+# (dispatcher, make_key(), backend, source, kernel) -> calls. Only under PRIMUS_TURBO_DISPATCH_REPORT.
+_dispatch_shapes: Dict[Tuple[type, Hashable, str, str, Optional[str]], int] = {}
 # Shape-varying ops (varlen attention, MoE) mint a key per batch; past this, keep counting
 # totals but stop adding shapes rather than grow without bound.
 _DISPATCH_SHAPES_CAPACITY = 10000
@@ -567,6 +580,7 @@ def _record_dispatch(
     backend: BackendType,
     source: DispatchSource,
     kwargs: Union[dict, Callable[[], dict]],
+    impl: Optional[Type[KernelBackend]] = None,
 ) -> None:
     # ``kwargs`` may be a zero-argument callable: it is only called when the by-shape report is on, so a caller's own
     # fast path does not build a dict per call for a report nobody asked for.
@@ -574,7 +588,8 @@ def _record_dispatch(
     if torch.compiler.is_compiling():
         return
     backend_name, source_name = backend._name_, source._value_
-    counts_key = (dispatcher, backend_name, source_name)
+    kernel = impl.kernel_id(**kwargs) if impl is not None else None
+    counts_key = (dispatcher, backend_name, source_name, kernel)
     _dispatch_counts[counts_key] = _dispatch_counts.get(counts_key, 0) + 1
 
     if envs.PRIMUS_TURBO_DISPATCH_REPORT is None:
@@ -584,7 +599,7 @@ def _record_dispatch(
         shape = dispatcher.make_key(**(kwargs() if callable(kwargs) else kwargs))
     except Exception:  # noqa: BLE001 -- a diagnostic must never fail the op it describes
         shape = None
-    shape_key = (dispatcher, shape, backend_name, source_name)
+    shape_key = (dispatcher, shape, backend_name, source_name, kernel)
     seen = _dispatch_shapes.get(shape_key)
     if seen is not None:
         _dispatch_shapes[shape_key] = seen + 1
@@ -597,16 +612,7 @@ def _record_dispatch(
         )
         return
     _dispatch_shapes[shape_key] = 1
-    logger.info(f"[dispatch] {dispatcher.__name__} {shape!r} -> {backend_name} ({source_name})")
-
-
-# Further sections of the dumped report, by name: e.g. which Kernel Cell served the calls of a backend.
-_report_sections: Dict[str, Callable[[], Any]] = {}
-
-
-def register_report_section(name: str, section: Callable[[], Any]) -> None:
-    """Add ``section()`` to the JSON that ``dump_dispatch_report`` writes, under ``name``."""
-    _report_sections[name] = section
+    logger.info(f"[dispatch] {dispatcher.__name__} {shape!r} -> {kernel or backend_name} ({source_name})")
 
 
 def _register_dispatch_atexit() -> None:
@@ -631,19 +637,24 @@ def dispatch_report(by_shape: bool = False) -> List[Dict[str, Any]]:
     """Return the backend choices made so far, most-called first.
 
     Each row is ``{"dispatcher", "backend", "source", "calls"}``; ``source`` is one of the
-    ``DispatchSource`` values. With ``by_shape=True`` the rows are per input shape (the
-    dispatcher's ``make_key``, as a string) and need PRIMUS_TURBO_DISPATCH_REPORT to have been
+    ``DispatchSource`` values. A backend that says which kernel it ran (``KernelBackend.kernel_id``)
+    adds ``"kernel"``: a Kernel Cell's ID, or ``legacy/<backend>`` for a kernel outside Cells.
+    With ``by_shape=True`` the rows are per input shape (the dispatcher's ``make_key``, as a string) and need PRIMUS_TURBO_DISPATCH_REPORT to have been
     set while dispatching -- without it there are none.
     """
+
+    def named(kernel):
+        return {} if kernel is None else {"kernel": kernel}
+
     if by_shape:
         rows = [
-            {"dispatcher": d.__name__, "shape": repr(s), "backend": b, "source": src, "calls": n}
-            for (d, s, b, src), n in _dispatch_shapes.items()
+            {"dispatcher": d.__name__, "shape": repr(s), "backend": b, "source": src, "calls": n, **named(k)}
+            for (d, s, b, src, k), n in _dispatch_shapes.items()
         ]
     else:
         rows = [
-            {"dispatcher": d.__name__, "backend": b, "source": src, "calls": n}
-            for (d, b, src), n in _dispatch_counts.items()
+            {"dispatcher": d.__name__, "backend": b, "source": src, "calls": n, **named(k)}
+            for (d, b, src, k), n in _dispatch_counts.items()
         ]
     rows.sort(key=lambda r: (-r["calls"], r["dispatcher"]))
     return rows
@@ -652,8 +663,6 @@ def dispatch_report(by_shape: bool = False) -> List[Dict[str, Any]]:
 def dump_dispatch_report(path: str) -> None:
     """Write ``dispatch_report()`` and its per-shape rows to ``path`` as JSON."""
     report = {"totals": dispatch_report(), "shapes": dispatch_report(by_shape=True)}
-    for name, section in _report_sections.items():
-        report[name] = section()
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -804,14 +813,10 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         # 0. User specified kernel: one Kernel Cell, for a dispatcher that has Cells
         if user_backend_choice is not None and user_backend_choice.kernel is not None:
             kernel_impl = cls._kernel_backend(user_backend_choice.kernel, **kwargs)
-            if kernel_impl is not None:
-                kernel_enum = cls._enum_for_impl(kernel_impl)
-                if kernel_enum is not None:
-                    _record_dispatch(cls, kernel_enum, DispatchSource.USER, kwargs)
-                return kernel_impl.execute(**kwargs)
-            user_backend_choice = (
-                None  # a call the pin does not apply to: dispatched as if nothing were pinned
-            )
+            kernel_enum = cls._enum_for_impl(kernel_impl)
+            if kernel_enum is not None:
+                _record_dispatch(cls, kernel_enum, DispatchSource.USER, kwargs, kernel_impl)
+            return kernel_impl.execute(**kwargs)
 
         # 1. User specified backend (env or code) - highest priority
         if user_backend_choice is not None and user_backend_choice.backend is not None:
@@ -827,8 +832,9 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
                     f"User specified backend {user_backend_enum.name} cannot handle the given inputs: {_format_kwargs(kwargs)}. "
                     f"Please check input constraints or choose a different backend."
                 )
-            _record_dispatch(cls, user_backend_enum, DispatchSource.USER, kwargs)
-            return entry.impl.execute(**kwargs)
+            impl = entry.impl.select(**kwargs)
+            _record_dispatch(cls, user_backend_enum, DispatchSource.USER, kwargs, impl)
+            return impl.execute(**kwargs)
 
         # 2. Auto tune
         # NOTE: Skip autotune during cuda graph capture.
@@ -842,31 +848,32 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
             if backend_cls is not None:
                 tuned_enum = cls._enum_for_impl(backend_cls)
                 if tuned_enum is not None:
-                    _record_dispatch(cls, tuned_enum, DispatchSource.AUTOTUNE, kwargs)
+                    _record_dispatch(cls, tuned_enum, DispatchSource.AUTOTUNE, kwargs, backend_cls)
                 return backend_cls.execute(**kwargs)
 
         # 3. Default backend
         default_entry = cls._backends.get(default_backend_choice.backend)
         if default_entry is not None and default_entry.impl.can_handle(**kwargs):
-            _record_dispatch(cls, default_backend_choice.backend, DispatchSource.DEFAULT, kwargs)
-            return default_entry.impl.execute(**kwargs)
+            impl = default_entry.impl.select(**kwargs)
+            _record_dispatch(cls, default_backend_choice.backend, DispatchSource.DEFAULT, kwargs, impl)
+            return impl.execute(**kwargs)
 
         # 4. Fallback: try all backends
         for fallback_backend_enum, fallback_backend_entry in cls._backends.items():
             if fallback_backend_entry.impl.can_handle(**kwargs):
                 _on_fallback(cls.__name__, default_backend_choice.backend, fallback_backend_enum, kwargs)
-                _record_dispatch(cls, fallback_backend_enum, DispatchSource.FALLBACK, kwargs)
-                return fallback_backend_entry.impl.execute(**kwargs)
+                impl = fallback_backend_entry.impl.select(**kwargs)
+                _record_dispatch(cls, fallback_backend_enum, DispatchSource.FALLBACK, kwargs, impl)
+                return impl.execute(**kwargs)
 
         raise ValueError(
             f"No compatible backend found for {cls.__name__} with inputs: {_format_kwargs(kwargs)}"
         )
 
     @classmethod
-    def _kernel_backend(cls, kernel: str, **kwargs) -> Optional[Type[KernelBackend]]:
-        """The backend that runs the Kernel Cell ``kernel`` for these arguments, when the user pinned that Cell.
-        None for a call the pin does not apply to (it is then dispatched as if nothing were pinned); raises when the
-        Cell cannot run a call it applies to. A dispatcher that has Cells overrides this."""
+    def _kernel_backend(cls, kernel: str, **kwargs) -> Type[KernelBackend]:
+        """The backend that runs the Kernel Cell ``kernel`` for these arguments, when the user pinned that Cell. Raises
+        when the Cell cannot run them: a pinned kernel never falls back. A dispatcher that has Cells overrides this."""
         raise ValueError(f"{cls.__name__} has no Kernel Cells: {kernel!r} cannot be pinned for it.")
 
     @classmethod
