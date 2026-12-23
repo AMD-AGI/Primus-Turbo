@@ -173,3 +173,88 @@ def bench(fns, shape, layout="NT", precision="fp8_e4m3", seed=7, device=None):
             "batch": batch[name],
         }
     return stats
+
+
+def request(shape, layout="NT", precision="fp8_e4m3", contiguous=True):
+    """One call without its data, as a Cell's ``supports`` function receives it: the layout, the
+    precision, the shape fields, and whether both operands are contiguous."""
+    _precision(precision)
+    _gemm._dims(shape, layout)
+    return {"layout": layout, "precision": precision, **shape, "contiguous": bool(contiguous)}
+
+
+supported = _gemm.supported
+
+# The C signature of a native entry (``abi: c``), one function per layout: ``a`` and ``b`` are
+# dense row-major FP8 E4M3 device buffers, ``a_scale_inv`` and ``b_scale_inv`` each one fp32 on
+# the device, ``out`` a preallocated bfloat16 ``[m, n]``. The work is enqueued on ``stream`` and
+# not synchronized. Returns 0, 1 (an argument is wrong) or 2 (outside the contract), nothing
+# written in either case, or another value for a failure at run time; ``error`` gets a message.
+NATIVE_SIGNATURE = (
+    "int32_t f(const void *a, const void *b, void *out, const void *a_scale_inv, "
+    "const void *b_scale_inv, int64_t m, int64_t n, int64_t k, void *stream, char *error, "
+    "int64_t error_size)"
+)
+
+
+def bind_native(function, cell, name="entry"):
+    """``fn(a, a_scale_inv, b, b_scale_inv, out)``, the kernel signature of this operator, for
+    the C function of a Cell's native entry. The binding takes the layout from the entry name,
+    checks the tensors (``ValueError``, nothing written) and passes their addresses and torch's
+    current stream. A nonzero status becomes ``ValueError`` (outside the contract) or
+    ``RuntimeError`` (a failure)."""
+    import ctypes
+
+    import torch
+
+    layouts = {layout.lower(): layout for layout in cell.layouts}
+    layout = layouts.get(name) if len(layouts) > 1 else next(iter(layouts.values()), None)
+    if layout not in LAYOUTS:
+        raise ValueError(f"{cell.kernel_id}: entry {name} names no layout of {list(LAYOUTS)}")
+    a_fields, b_fields = LAYOUTS[layout]["a"], LAYOUTS[layout]["b"]
+    function.restype = ctypes.c_int32
+    function.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 3 + [ctypes.c_void_p]
+    function.argtypes += [ctypes.c_char_p, ctypes.c_int64]
+    label = f"{cell.kernel_id} ({layout})"
+    fp8, error_size = torch.float8_e4m3fn, 512
+
+    def fn(a, a_scale_inv, b, b_scale_inv, out):
+        tensors = (a, b, out)
+        if not all(isinstance(t, torch.Tensor) and t.dim() == 2 for t in tensors):
+            raise ValueError(f"{label}: a, b and out are 2-D torch tensors")
+        scales = (a_scale_inv, b_scale_inv)
+        if not all(
+            isinstance(s, torch.Tensor) and s.numel() == 1 and s.dtype == torch.float32 for s in scales
+        ):
+            raise ValueError(f"{label}: a_scale_inv and b_scale_inv are one float32 each")
+        if not a.is_cuda or any(t.device != a.device for t in (b, out, *scales)):
+            raise ValueError(f"{label}: the operands, the scales and out are on one GPU")
+        if a.dtype != fp8 or b.dtype != fp8 or out.dtype != torch.bfloat16:
+            raise ValueError(f"{label}: a and b are float8_e4m3fn and out is bfloat16")
+        if not all(t.is_contiguous() for t in tensors):
+            raise ValueError(f"{label}: a, b and out are contiguous")
+        dims = dict(zip(a_fields, a.shape))
+        if any(dims.setdefault(f, size) != size for f, size in zip(b_fields, b.shape)):
+            raise ValueError(f"{label}: the shapes of a {tuple(a.shape)} and b {tuple(b.shape)} do not agree")
+        if tuple(out.shape) != (dims["m"], dims["n"]) or min(dims.values()) < 1:
+            raise ValueError(f"{label}: out is [m, n] = [{dims['m']}, {dims['n']}], not {tuple(out.shape)}")
+        error = ctypes.create_string_buffer(error_size)
+
+        def call():
+            return function(
+                a.data_ptr(), b.data_ptr(), out.data_ptr(), a_scale_inv.data_ptr(), b_scale_inv.data_ptr(),
+                dims["m"], dims["n"], dims["k"], torch.cuda.current_stream(a.device).cuda_stream,
+                error, error_size,
+            )  # fmt: skip
+
+        if torch.cuda.current_device() == a.device.index:
+            status = call()
+        else:  # the C function works on the calling thread's current device
+            with torch.cuda.device(a.device):
+                status = call()
+        if status:
+            message = f"{label}: status {status}: {error.value.decode(errors='replace')}"
+            raise ValueError(message) if status in (1, 2) else RuntimeError(message)
+
+    fn.__name__ = f"gemm_fp8_{layout.lower()}"
+    return fn
