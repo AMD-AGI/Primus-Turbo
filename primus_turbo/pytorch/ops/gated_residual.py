@@ -21,8 +21,9 @@ WHY:
 
   The GEMM count of the block's backward + recompute drops from three (y, dgrad, wgrad) to two (dgrad, per-batch wgrad).
 
-FP8 (``config=``): the same identities with the tensorwise FP8 GEMMs of ``linear_fp8``; P_b are FP8 GEMMs too, so dW
-is computed from g in FP8 where the unfused FP8 block quantizes gate * g. y, da and dresid are the unfused FP8 block's.
+FP8 (``config=``): the same identities with the tensorwise FP8 GEMMs of ``linear_fp8`` (dynamic scales only); P_b are
+FP8 GEMMs too, so dW is computed from g in FP8 where the unfused FP8 block quantizes gate * g. y, da and dresid are the
+unfused FP8 block's.
 
 Layouts: a [B, S, F] bf16, W [D, F] bf16, b [D] bf16 or None, resid [B, S, D] bf16, gate [B, 1, D] fp32 (or [B, D]);
 the result is bf16 [B, S, D]. Rounding matches the unfused sequence  (resid.float() + y.float() * gate).to(bf16)  with
@@ -41,6 +42,7 @@ from primus_turbo.pytorch.kernels.gated_residual.ffn_down_gated_residual_impl im
     ffn_down_gated_residual_fp8_op,
     ffn_down_gated_residual_op,
 )
+from primus_turbo.pytorch.kernels.gemm.linear_fp8_impl import linear_fp8_check
 from primus_turbo.pytorch.ops.utils import _get_fp8_dtype
 
 __all__ = ["ffn_down_gated_residual", "FFN_DOWN_GATED_RESIDUAL_KEPT_OPS"]
@@ -63,7 +65,6 @@ def ffn_down_gated_residual(
     wgrad_dtype: Optional[torch.dtype] = None,
     *,
     config: Optional[Float8QuantConfig] = None,
-    dgrad_nt: bool = False,
 ) -> torch.Tensor:
     """resid + gate * (a @ weight^T + bias), bf16; see the module docstring. ``gate`` is [B, 1, D] (or [B, D]) fp32.
 
@@ -72,12 +73,15 @@ def ffn_down_gated_residual(
     error). With ``config`` the products are FP8 GEMMs, which write bf16: ``torch.bfloat16`` (the default) only.
 
     ``config``: run the GEMMs in FP8, as ``linear_fp8`` runs them: TENSORWISE granularity with the DYNAMIC strategy
-    (delayed scaling is not supported here), the forward operands in ``format``'s forward dtype and the gradients in its
-    backward dtype, ``default_backend`` for every GEMM (hipBLASLt when unset). y = linear_fp8(a, W, b) and
-    da = bf16(gate * g) @ W are the unfused FP8 block's; dW and dgate come from FP8 products P_b = g_b^T a_b, so dW is
-    computed from g in FP8 rather than from gate * g as in the unfused block, and dgate carries the FP8 cast of g,
-    which the unfused block's dgate (from the bf16 g and y) does not. ``dgrad_nt``: run the input-gradient GEMM
-    as NT against a transpose of the FP8 weight (default NN); FP8 only."""
+    and FP32 scales, the forward operands in ``format``'s forward dtype and the gradients in its backward dtype,
+    ``default_backend`` for every GEMM (hipBLASLt when unset), the input-gradient GEMM in ``gemm_fp8``'s layout for
+    the device. Any other granularity or strategy raises, a delayed-scaling one included, and the op takes no stored
+    scales. y = linear_fp8(a, W, b) and da = bf16(gate * g) @ W are the unfused FP8 block's; dW and dgate come from
+    FP8 products P_b = g_b^T a_b, so dW is computed from g in FP8 rather than from gate * g as in the unfused block,
+    and dgate carries the FP8 cast of g, which the unfused block's dgate (from the bf16 g and y) does not.
+
+    The FP8 backward runs only what the needed gradients ask for: the per-batch products and their reduce when the
+    weight or the gate needs a gradient, the input-gradient GEMM when ``a`` does."""
     fp8 = config is not None
     if wgrad_dtype is None:
         wgrad_dtype = torch.bfloat16 if fp8 else torch.float32
@@ -91,8 +95,6 @@ def ffn_down_gated_residual(
             )
             + f", got {wgrad_dtype}"
         )
-    if dgrad_nt and not fp8:
-        raise ValueError("ffn_down_gated_residual: dgrad_nt applies to the FP8 GEMMs only (pass config)")
     if fp8 and not config.tensorwise_scaling():
         raise ValueError(
             "ffn_down_gated_residual: config must be TENSORWISE with the DYNAMIC strategy and FP32 scales, got "
@@ -113,12 +115,20 @@ def ffn_down_gated_residual(
         raise ValueError(
             "ffn_down_gated_residual: gate must be [B, 1, D] (one gate per batch element and channel)"
         )
+    if bias is not None and (not isinstance(bias, torch.Tensor) or bias.shape != (resid.shape[2],)):
+        raise ValueError(
+            f"ffn_down_gated_residual: bias must be None or [{resid.shape[2]}], got "
+            + (f"{tuple(bias.shape)}" if isinstance(bias, torch.Tensor) else type(bias).__name__)
+        )
     gate = gate.reshape(resid.shape[0], 1, resid.shape[2])
     if not fp8:
         return ffn_down_gated_residual_op(a, weight, bias, resid, gate, wgrad_dtype)
-    if bias is not None and bias.dtype != torch.bfloat16:
-        raise ValueError(f"ffn_down_gated_residual: bias must be bf16 with config, got {bias.dtype}")
-    if any(t is not None and (not t.is_cuda or t.device != a.device) for t in (weight, bias, resid, gate, a)):
+    # the checks of linear_fp8, whose GEMMs this mode runs: operand types, dtypes, shapes, bias, devices
+    try:
+        linear_fp8_check(a, weight, bias, (None, None, None))
+    except ValueError as e:
+        raise ValueError(f"ffn_down_gated_residual: {e}") from None
+    if any(not t.is_cuda or t.device != a.device for t in (a, resid, gate)):
         raise ValueError(
             "ffn_down_gated_residual: with config, a, weight, bias, resid and gate must be on one GPU"
         )
@@ -131,5 +141,4 @@ def ffn_down_gated_residual(
         _get_fp8_dtype(config.format, True),
         _get_fp8_dtype(config.format, False),
         (config.default_backend or BackendType.HIPBLASLT).value,
-        bool(dgrad_nt),
     )

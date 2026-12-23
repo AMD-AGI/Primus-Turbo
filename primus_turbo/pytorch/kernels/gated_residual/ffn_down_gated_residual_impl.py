@@ -217,10 +217,14 @@ ffn_down_gated_residual_op.register_autograd(_backward, setup_context=_setup_con
 
 
 # FP8 mode (``ffn_down_gated_residual(..., config=)``): the same identities with tensorwise FP8 GEMMs, those of
-# ``linear_fp8`` (dynamic scales, forward operands in the config's forward format, gradients in its backward format,
-# NN or NT input gradient). y = linear_fp8(a, W, b); the per-batch products P_b = g_b^T a_b are FP8 GEMMs with a
-# bf16 output (the FP8 GEMMs write no fp32), combined in fp32 by the reduce kernels; da = bf16(gate * g) @ W is the
-# FP8 dgrad GEMM of the unfused block. a and W are cast again in the backward: a kept op does not run in the recompute.
+# ``linear_fp8`` (dynamic scales, forward operands in the config's forward format, gradients in its backward format).
+# y = linear_fp8(a, W, b); the per-batch products P_b = g_b^T a_b are TN FP8 GEMMs with a bf16 output (the FP8 GEMMs
+# write no fp32), combined in fp32 by the reduce kernels; da = bf16(gate * g) @ W is the FP8 dgrad GEMM of the unfused
+# block, in ``gemm_fp8``'s layout for the device (NT against the transposed FP8 weight, or NN). The products stay TN
+# on every device: their K is a batch element's token count, and against transposed rows the NT GEMM plus the
+# transposes was not faster at most DiT sizes. a and W are cast again in the backward: a kept op does not run in the
+# recompute. The backward runs only what the needed gradients ask for: the per-batch products and their reduce when
+# the weight or the gate needs a gradient, the dgrad GEMM when a does.
 
 
 def _forward_fp8_impl(a, weight, bias, resid, gate, fwd_dtype, default_backend):
@@ -230,10 +234,14 @@ def _forward_fp8_impl(a, weight, bias, resid, gate, fwd_dtype, default_backend):
     return _gated_residual(resid, y, gate)
 
 
-def _backward_fp8_impl(g, a, weight, bias, gate, fwd_dtype, bwd_dtype, default_backend, dgrad_nt):
+def _backward_fp8_impl(g, a, weight, bias, gate, fwd_dtype, bwd_dtype, default_backend, need_a, need_wgate):
+    """(da, dW, db, dgate); da is None unless ``need_a``, dW and dgate are None unless ``need_wgate``."""
     from primus_turbo.pytorch.core.low_precision import ScalingGranularity
     from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import gemm_fp8_impl
-    from primus_turbo.pytorch.kernels.gemm.linear_fp8_impl import _cast
+    from primus_turbo.pytorch.kernels.gemm.linear_fp8_impl import (
+        linear_fp8_cast,
+        linear_fp8_use_nt_layout_in_bwd,
+    )
 
     B, S, D = g.shape
     Fdim = a.shape[-1]
@@ -249,53 +257,56 @@ def _backward_fp8_impl(g, a, weight, bias, gate, fwd_dtype, bwd_dtype, default_b
     sg = sg_part.sum(1)
     db = sdy_part.sum((0, 1))
     del sg_part, sdy_part
-    # one tensorwise scale for each of g and a; one TN GEMM per batch element, reduced before the next one runs
-    g8, g_scale_inv = _cast(g, bwd_dtype, None)
-    a8, a_scale_inv = _cast(a, fwd_dtype, None)
-    dgate_w = torch.empty(B, D, dtype=torch.float32, device=g.device)
-    dw_acc = None
-    block_k = triton.next_power_of_2(Fdim)
-    for b in range(B):
-        rows = slice(b * S, (b + 1) * S)
-        P = gemm_fp8_impl(
-            g8[rows], g_scale_inv, True, a8[rows], a_scale_inv, False, torch.bfloat16, False, **opts
-        )
-        if B == 1:
-            dw_acc = torch.empty(D, Fdim, dtype=torch.bfloat16, device=g.device)
-            ffn_down_reduce_kernel[(D,)](
-                P, weight, gate2, dw_acc, dgate_w, B=1, D=D, Fdim=Fdim, BLOCK_K=block_k, num_warps=8
+    da = dw = dgate = None
+    if need_wgate:
+        # one tensorwise scale for each of g and a; one GEMM per batch element, reduced before the next one runs
+        g8, g_scale_inv = linear_fp8_cast(g, bwd_dtype, None)
+        a8, a_scale_inv = linear_fp8_cast(a, fwd_dtype, None)
+        dgate_w = torch.empty(B, D, dtype=torch.float32, device=g.device)
+        dw_acc = None
+        block_k = triton.next_power_of_2(Fdim)
+        for b in range(B):
+            rows = slice(b * S, (b + 1) * S)
+            # ([S, F]^T @ [S, D])^T: the TN weight-gradient GEMM of gemm_fp8 and linear_fp8
+            P = gemm_fp8_impl(
+                a8[rows], a_scale_inv, True, g8[rows], g_scale_inv, False, torch.bfloat16, True, **opts
             )
-        else:
-            if dw_acc is None:
-                dw_acc = torch.empty(D, Fdim, dtype=torch.float32, device=g.device)
-            ffn_down_reduce_acc_kernel[(D,)](
-                P,
-                weight,
-                gate2[b : b + 1],
-                dw_acc,
-                dgate_w[b : b + 1],
-                B=1,
-                D=D,
-                Fdim=Fdim,
-                FIRST=(b == 0),
-                BLOCK_K=block_k,
-                num_warps=8,
-            )
-        del P
-    del g8, a8
-    dw = dw_acc.to(weight.dtype)
-    dy8, dy_scale_inv = _cast(dy, bwd_dtype, None)
-    w8, w_scale_inv = _cast(weight, fwd_dtype, None)
-    if dgrad_nt:
-        # [B * S, D] @ ([F, D])^T, the FP8 weight transposed here
-        w_t = w8.t().contiguous()
-        da = gemm_fp8_impl(dy8, dy_scale_inv, False, w_t, w_scale_inv, True, a.dtype, False, **opts)
-    else:
-        # [B * S, D] @ [D, F]
-        da = gemm_fp8_impl(dy8, dy_scale_inv, False, w8, w_scale_inv, False, a.dtype, False, **opts)
-    dgate = dgate_w + (bias.float()[None, :] * sg if bias is not None else 0.0)
+            if B == 1:
+                dw_acc = torch.empty(D, Fdim, dtype=torch.bfloat16, device=g.device)
+                ffn_down_reduce_kernel[(D,)](
+                    P, weight, gate2, dw_acc, dgate_w, B=1, D=D, Fdim=Fdim, BLOCK_K=block_k, num_warps=8
+                )
+            else:
+                if dw_acc is None:
+                    dw_acc = torch.empty(D, Fdim, dtype=torch.float32, device=g.device)
+                ffn_down_reduce_acc_kernel[(D,)](
+                    P,
+                    weight,
+                    gate2[b : b + 1],
+                    dw_acc,
+                    dgate_w[b : b + 1],
+                    B=1,
+                    D=D,
+                    Fdim=Fdim,
+                    FIRST=(b == 0),
+                    BLOCK_K=block_k,
+                    num_warps=8,
+                )
+            del P
+        del g8, a8
+        dw = dw_acc.to(weight.dtype)
+        dgate = dgate_w + (bias.float()[None, :] * sg if bias is not None else 0.0)
+        dgate = dgate.reshape(B, 1, D).to(gate.dtype)
+    if need_a:
+        nt = linear_fp8_use_nt_layout_in_bwd()
+        dy8, dy_scale_inv = linear_fp8_cast(dy, bwd_dtype, None)
+        w8, w_scale_inv = linear_fp8_cast(weight, fwd_dtype, None)
+        # NT: [B * S, D] @ ([F, D])^T against the transposed FP8 weight; NN: [B * S, D] @ [D, F]
+        w_op = w8.t().contiguous() if nt else w8
+        da = gemm_fp8_impl(dy8, dy_scale_inv, False, w_op, w_scale_inv, nt, a.dtype, False, **opts)
+        da = da.reshape(a.shape)
     db_out = db.to(bias.dtype) if bias is not None else None
-    return da.reshape(a.shape), dw, db_out, dgate.reshape(B, 1, D).to(gate.dtype)
+    return da, dw, db_out, dgate
 
 
 @torch.library.custom_op("primus_turbo::ffn_down_gated_residual_fp8", mutates_args=(), device_types="cuda")
@@ -308,14 +319,13 @@ def ffn_down_gated_residual_fp8_op(
     fwd_dtype: torch.dtype,
     bwd_dtype: torch.dtype,
     default_backend: int,
-    dgrad_nt: bool,
 ) -> torch.Tensor:
-    # bwd_dtype and dgrad_nt are used by the backward only
+    # bwd_dtype is used by the backward only
     return _forward_fp8_impl(a, weight, bias, resid, gate, fwd_dtype, default_backend)
 
 
 @ffn_down_gated_residual_fp8_op.register_fake
-def _(a, weight, bias, resid, gate, fwd_dtype, bwd_dtype, default_backend, dgrad_nt):
+def _(a, weight, bias, resid, gate, fwd_dtype, bwd_dtype, default_backend):
     return resid.new_empty(resid.shape)
 
 
@@ -331,24 +341,39 @@ def ffn_down_gated_residual_fp8_bwd_op(
     fwd_dtype: torch.dtype,
     bwd_dtype: torch.dtype,
     default_backend: int,
-    dgrad_nt: bool,
+    need_a: bool,
+    need_wgate: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(da, dW, db, dgate); a gradient that is not computed (``need_a``, ``need_wgate``, no bias) is an empty
+    tensor."""
     da, dw, db, dgate = _backward_fp8_impl(
-        g.contiguous(), a, weight.contiguous(), bias, gate, fwd_dtype, bwd_dtype, default_backend, dgrad_nt
+        g.contiguous(),
+        a,
+        weight.contiguous(),
+        bias,
+        gate,
+        fwd_dtype,
+        bwd_dtype,
+        default_backend,
+        need_a,
+        need_wgate,
     )
-    if db is None:
-        db = g.new_empty(0)
-    return da, dw, db, dgate
+    return (
+        da if da is not None else a.new_empty(0),
+        dw if dw is not None else weight.new_empty(0),
+        db if db is not None else g.new_empty(0),
+        dgate if dgate is not None else gate.new_empty(0),
+    )
 
 
 @ffn_down_gated_residual_fp8_bwd_op.register_fake
-def _(g, a, weight, bias, gate, fwd_dtype, bwd_dtype, default_backend, dgrad_nt):
+def _(g, a, weight, bias, gate, fwd_dtype, bwd_dtype, default_backend, need_a, need_wgate):
     B, S, D = g.shape
     return (
-        a.new_empty(a.shape),
-        weight.new_empty(weight.shape),
+        a.new_empty(a.shape if need_a else (0,)),
+        weight.new_empty(weight.shape if need_wgate else (0,)),
         (bias.new_empty(bias.shape) if bias is not None else g.new_empty(0)),
-        gate.new_empty((B, 1, D)),
+        gate.new_empty((B, 1, D) if need_wgate else (0,)),
     )
 
 
@@ -360,10 +385,17 @@ def _setup_context_fp8(ctx, inputs, output):
 
 def _backward_fp8(ctx, grad):
     a, weight, bias, gate = ctx.saved_tensors
+    need_a, need_weight, need_bias, _, need_gate = ctx.needs_input_grad[:5]
     da, dw, db, dgate = torch.ops.primus_turbo.ffn_down_gated_residual_fp8_bwd(
-        grad, a, weight, bias, gate, *ctx.fp8
+        grad, a, weight, bias, gate, *ctx.fp8, need_a, need_weight or need_gate
     )
-    return (da, dw, (db if bias is not None else None), grad, dgate) + (None,) * 4
+    return (
+        da if need_a else None,
+        dw if need_weight else None,
+        db if bias is not None and need_bias else None,
+        grad,
+        dgate if need_gate else None,
+    ) + (None,) * 3
 
 
 ffn_down_gated_residual_fp8_op.register_autograd(_backward_fp8, setup_context=_setup_context_fp8)
