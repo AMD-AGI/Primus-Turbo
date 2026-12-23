@@ -270,7 +270,7 @@ jobs:
           command: >
             timeout -k 60s 130m
             bash -lc
-            "exec pytest -v tests/pytorch -n 8 --dist worksteal --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
+            "exec pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Run deterministic tests (parallel)
@@ -282,7 +282,7 @@ jobs:
           command: >
             timeout -k 60s 55m
             bash -lc
-            "exec pytest -v tests/pytorch -n 8 --dist worksteal --deterministic-only --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
+            "exec pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --deterministic-only --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Run distributed tests
@@ -290,7 +290,7 @@ jobs:
         with:
           timeout_minutes: 60
           max_attempts: 2
-          command: pytest -v tests/pytorch --dist-only --timeout=600 --timeout-method=thread --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
+          command: pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} --dist-only --timeout=600 --timeout-method=thread --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Combine and stage coverage data
@@ -380,7 +380,9 @@ jobs:
       pytorch-gfx950: ${{ steps.scope.outputs.pytorch-gfx950 }}
       jax-gfx942: ${{ steps.scope.outputs.jax-gfx942 }}
       jax-gfx950: ${{ steps.scope.outputs.jax-gfx950 }}
+      pytorch-tests: ${{ steps.scope.outputs.pytorch-tests }}
     steps:
+      - uses: actions/checkout@v4
       - id: scope
         env:
           GH_TOKEN: ${{ github.token }}
@@ -407,6 +409,9 @@ jobs:
           scope pytorch-gfx950 '_gfx942\.(cu|hip)$|^(csrc|primus_turbo|tests)/jax/'
           scope jax-gfx942 "${gfx950}|^(csrc|primus_turbo|tests)/pytorch/"
           scope jax-gfx950 '_gfx942\.(cu|hip)$|^(csrc|primus_turbo|tests)/pytorch/'
+          # The PyTorch jobs run the test files that import what changed; no changed files, or an error, is all.
+          tests=$(grep -vP "${skip}|^(csrc|primus_turbo|tests)/jax/" <<< "${files}" | python3 tools/ci/select_tests.py) || tests=
+          echo "pytorch-tests=${tests:-tests/pytorch}" >> "$GITHUB_OUTPUT"
 
   unittest-pytorch-gfx950:
     needs: [code-lint, unittest-scope]
@@ -501,7 +506,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 130m pytest -v tests/pytorch -n 8 --dist worksteal --timeout=600
+            'timeout -k 60s 130m pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --timeout=600
             --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch
             --cov-append'
       - name: Run deterministic tests (parallel)
@@ -513,7 +518,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 55m pytest -v tests/pytorch -n 8 --dist worksteal --deterministic-only
+            'timeout -k 60s 55m pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --deterministic-only
             --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO
             --cov=primus_turbo --cov-branch --cov-append'
       - name: Run distributed tests
@@ -525,7 +530,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 55m pytest -v tests/pytorch --dist-only --timeout=600 --timeout-method=thread
+            'timeout -k 60s 55m pytest -v ${{ needs.unittest-scope.outputs.pytorch-tests }} --dist-only --timeout=600 --timeout-method=thread
             --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
       - name: Combine and stage coverage data
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}

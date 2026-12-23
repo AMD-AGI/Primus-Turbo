@@ -183,6 +183,14 @@ ruff format .        # format code
 Ruff rules live in `pyproject.toml`; tool versions are pinned in `.pre-commit-config.yaml` and `requirements.txt`.
 
 
+## 🧪 Unit Tests in CI
+
+On a pull request, CI runs the PyTorch test files that import what the PR changes, directly or through other modules
+(`tools/ci/select_tests.py`), and all of them when it changes C++, the build or shared code. A push to `main` runs every
+unit test, and so does a manual run of the workflow on a branch. The selection reads imports, so a test should import the
+module it covers rather than reach it by a path or a name built at run time.
+
+
 ## 🌿 Branch Naming Convention
 Please follow this branch naming convention for all feature and bug fix branches:
 ```
