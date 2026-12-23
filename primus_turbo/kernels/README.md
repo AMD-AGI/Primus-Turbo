@@ -21,6 +21,7 @@ trees (`primus_turbo/flydsl/`, `triton/`, `csrc/`) and is changed there.
 
 ```text
 kernels/<operator>/README.md            # scope, how to find its Cells, their contract
+kernels/<operator>/_harness/<name>.py   # the contracts its Cells implement: layouts, reference, bounds, timing
 kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for source that fits several
   manifest.yaml     # what the Cell is and claims
   src/              # all of its implementation
@@ -53,9 +54,14 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
 6. **Its own evidence.** Each Cell is checked against a reference that shares no code with a kernel,
    and timed with its baselines in one run. Records count for the source they were made from, never
    for another Cell; after a change, record again.
-7. **No hidden work or state.** Importing compiles, allocates and initializes nothing. State between
+7. **One harness per contract, for all teams.** The Cells of one signature call the same harness, so
+   nobody defines alone what correct means or how time is measured. A harness knows no Cell. It
+   changes in a PR of its own that records every Cell it judges again. Changed timing gets a new
+   protocol name, and times of different protocols are not compared. A bug found in one Cell
+   becomes a case of the harness: the code of the Cells is not shared, the case is.
+8. **No hidden work or state.** Importing compiles, allocates and initializes nothing. State between
    calls is an explicit context that the caller creates and releases.
-8. **Isolated PRs.** One Cell per PR: no other Cell, dispatcher, build or public API on the side.
+9. **Isolated PRs.** One Cell per PR: no other Cell, dispatcher, build or public API on the side.
    Migrating a production kernel is a planned PR of its own kind. The manifest's `owner` team
    maintains the Cell; another team adds its own Cell instead of editing it.
 
@@ -76,5 +82,6 @@ the other commands.
 |---|---|
 | write, change or migrate a kernel | [kernel-develop](../../agent/skills/kernel-develop/SKILL.md) |
 | review a kernel PR | [kernel-review](../../agent/skills/kernel-review/SKILL.md) |
-| know what correct means, and how time is measured and recorded | [operator harnesses](../ops/README.md) |
+| know what correct means and how time is measured | the operator's `_harness/`, for the GEMM [`gemm/_harness/`](gemm/_harness/__init__.py) |
+| know what a record holds and when it counts | [`_records.py`](_records.py) |
 | know why it is built this way, and how a migration works | [architecture](../../docs/design/kernel_cells.md) |

@@ -4,16 +4,16 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``primus_turbo.ops.gemm``, the GEMM harness for Kernel Cells: it accepts a correct kernel in every
+"""``kernels/gemm/_harness/gemm.py``, the GEMM harness for Kernel Cells: it accepts a correct kernel in every
 layout and precision, and fails each kind of wrong one. Needs one GPU of any architecture; the
 kernels here are torch expressions, not Cells."""
 
 import pytest
 import torch
 
-from primus_turbo.ops import gemm as harness
-from primus_turbo.ops import gemm_fp8_tensorwise as fp8
-from primus_turbo.ops import records
+from primus_turbo.kernels import _records as records
+from primus_turbo.kernels.gemm._harness import gemm as harness
+from primus_turbo.kernels.gemm._harness import gemm_fp8_tensorwise as fp8
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 

@@ -25,7 +25,7 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
 
 from primus_turbo import kernels  # noqa: E402
 from primus_turbo.kernels import _build  # noqa: E402
-from primus_turbo.ops import gemm as harness  # noqa: E402
+from primus_turbo.kernels.gemm._harness import gemm as harness  # noqa: E402
 
 if _build.hipcc() is None and _build.built(kernels.by_id("gemm/gfx950/general_hipblaslt")) is None:
     pytest.skip("needs hipcc to build the Cell, or a shipped build", allow_module_level=True)

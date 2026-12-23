@@ -55,7 +55,7 @@ an independent review.
 2. **Is it correct, and is that shown?** An independent reference that shares no code with any
    kernel; criteria not loosened to pass; the claimed ranges, conditions and frameworks covered;
    results on the target hardware present. Where the operator has a harness
-   (`primus_turbo/ops/`), the tests use it unchanged and the PR does not edit it.
+   (`kernels/<operator>/_harness/`), the tests use it unchanged and the PR does not edit it.
 3. **Is it safe?** Bounds and tails, 32-bit overflow, writes outside the operands; work on the
    caller's stream without hidden synchronization; resources released, also after a failure, and
    never while a kernel may still use them; for multi-GPU, no write outside the region the

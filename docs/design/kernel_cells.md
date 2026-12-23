@@ -61,8 +61,8 @@ day they are written.
 | Request check `supports(request)` | manifest key | implemented; asked by the dispatcher before a Cell is a candidate |
 | Component boundary and convention | `primus_turbo/common/README.md` | defined; components `flydsl/buffer_ops`, `flydsl/prims`, `hip/base`, `hip/dtype`, `hip/device` |
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
-| Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/` (four GEMM contracts, PyTorch) | implemented; called by a Cell's tests and benchmark |
-| Records (`results.jsonl`) and evidence | `primus_turbo/ops/records.py`, `python -m primus_turbo.kernels evidence` | implemented; a Cell without evidence for its current source is not an automatic candidate |
+| Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/kernels/<operator>/_harness/` (four GEMM contracts, PyTorch) | implemented; called by a Cell's tests and benchmark |
+| Records (`results.jsonl`) and evidence | `primus_turbo/kernels/_records.py`, `python -m primus_turbo.kernels evidence` | implemented; a Cell without evidence for its current source is not an automatic candidate |
 | Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | GEMM Cells on gfx950 (`python -m primus_turbo.kernels list`). One is in production: `gemm/gfx950/bf16_nt_persistent_triton`. The others run only when asked for |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by everything it depends on; an entry is returned as a callable |
 | Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM: [three modes](../operators/gemm.md#choosing-the-kernel), auto, backend pin and kernel pin. Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS`, except a pinned one and a migrated one |
@@ -98,7 +98,7 @@ What fits none of them:
 
 - fixing or tuning a kernel that is not a Cell: work in its current location, as before, and do not
   move it on the side;
-- a harness (`primus_turbo/ops/`), a dispatcher, the tools or the build: a PR of its own. A harness
+- a harness (`kernels/<operator>/_harness/`), a dispatcher, the tools or the build: a PR of its own. A harness
   edit makes the evidence of the Cells it judges stale, so that PR records them again;
 - a kernel that a public operator must run today, where the dispatcher does not take Cells yet
   (everything but the bf16 / fp16 / fp32 GEMM): the existing trees.
@@ -136,7 +136,7 @@ collective kernels keep their tile in the existing tree; a change there no longe
 Cell, and the reverse.
 
 `primus_turbo/kernels/gemm/gfx950/fp8_nt_tensorwise_persistent_triton/` is the first Cell of a second
-operator, with its own harness (`primus_turbo/ops/gemm_fp8_tensorwise.py`): the persistent Triton
+operator, with its own harness (`gemm/_harness/gemm_fp8_tensorwise.py`): the persistent Triton
 FP8 GEMM with one scale per tensor, E4M3 operands and a bfloat16 output, NT layout. It claims `k`
 from 2: with `k = 1` the device kernel, like the production kernel it is a copy of, faults and the
 GPU queue aborts, so the Cell refuses that shape instead of launching it.
@@ -150,7 +150,7 @@ GPU queue aborts, so the Cell refuses that shape instead of launching it.
    and `benchmark/`. `<arch>` is the gfx ID the code is written for, or `generic` (with `archs`)
    when the source does not depend on the architecture. Name your team as `owner`.
 3. Implement, test against an independent reference, benchmark against the applicable baselines
-   in one run. If the operator has a harness (`primus_turbo/ops/<operator>.py`), both go through
+   in one run. If the operator has a harness (`kernels/<operator>/_harness/`), both go through
    it.
 4. `python -m primus_turbo.kernels check`, then open a PR that touches only that directory.
 
@@ -272,40 +272,18 @@ Then the low-precision dispatcher offers its Cells the same way as the bf16 one.
 Links go from the public operator down to the kernels, and a kernel README has one link back for
 readers who came to the wrong place. Adding a Cell edits the last row only.
 
-## Proposal: harnesses next to their operator
+## Harnesses are next to their operator
 
-Evaluated, not done. `primus_turbo/ops/gemm*.py` would move to `primus_turbo/kernels/gemm/_harness/`.
+`kernels/<operator>/_harness/` holds the contracts of that operator's Cells. The leading underscore can
+never be an architecture, and the checker allows only Python modules in it. Harnesses are found by
+operator and name, so two operators never share a file or a name; what all of them need, the records,
+is a tool (`kernels/_records.py`). `ops` therefore means one thing in this package: the public
+`primus_turbo.pytorch.ops`.
 
-**Feasible, and worth doing before a second operator gets a harness.** An operator's contract would sit
-beside its Cells, teams would stop sharing one directory, and `ops` would only mean
-`primus_turbo.pytorch.ops`. The four GEMM harnesses import only each other and `_fp8.py`, so nothing is
-shared across operators except `records.py`, which is a tool.
-
-| Now | Then |
-|---|---|
-| `ops/gemm.py`, `gemm_fp8_tensorwise.py`, `gemm_fp8_rowwise.py`, `gemm_mxfp8.py`, `_fp8.py` | `kernels/gemm/_harness/`, same file names |
-| `ops/records.py` | `kernels/_records.py`, next to `_cell.py` and `_build.py` |
-| `ops/README.md` | general rules to `kernels/README.md` and the skill, the rest to the module docstrings |
-
-What has to change with it:
-
-- **checker** (`_cell.py`): find a harness by operator and name; allow `_harness/` beside the architecture
-  directories, which it reports as an error today. A leading underscore can never be an architecture;
-- **build and records**: the module path in `_build.py`, the import pattern that `harness_hash` follows;
-- **dispatch** (`gemm_cell.py`): two imports. Behaviour stays;
-- **packaging** (`setup.py`): `kernels/gemm/` has no `__init__.py`, so `find_packages` would silently leave
-  the harness out of the wheel. It needs a `kernels/*/_harness/*.py` package-data line and a test;
-- **tests and benchmarks** of every Cell, and three test files: imports;
-- **manifests and native sources**: every manifest, and the source of every native Cell, names the old path
-  in text.
-
-**The cost is evidence.** The last item changes each Cell's source hash and the imports change the harness
-hash, so every GEMM Cell is rebuilt, validated and recorded again, on an idle GPU. Until then
-`PRIMUS_TURBO_KERNEL_CELLS=1` takes none of them. So it is one PR, in this order: move the files and update
-the tools with their CPU tests; switch the imports and texts; record all Cells once; test an installed
-wheel without a source tree. No compatibility module is left in `primus_turbo/ops/`: `main` does not
-have that directory yet, so nothing outside this branch can import it. That is also the reason to do it
-before the branch is merged. Nothing else goes into that PR, and no Cell PR should be open while it lands.
+`kernels/<operator>/` has no `__init__.py`, so `find_packages` does not see a harness: it is shipped by
+the `kernels/*/_harness/*.py` line of `KERNEL_CELL_PACKAGE_DATA`, and a test holds that list to the files
+on disk. Moving or editing a harness changes its hash, which makes the evidence of every Cell it judges
+stale: they are recorded again in the same PR.
 
 ## Teams and concurrent agents
 
@@ -327,7 +305,7 @@ any toolchain exists:
 
 | | TurboHive | Here |
 |---|---|---|
-| Correctness and timing | a shared operator harness judges every Cell | the same for the GEMM (`primus_turbo/ops/`), called by the Cell's own `tests` and `benchmarks` |
+| Correctness and timing | a shared operator harness judges every Cell | the same for the GEMM (`kernels/gemm/_harness/`), called by the Cell's own `tests` and `benchmarks` |
 | I/O contract | implied by the harness | `contract:` in the manifest |
 | Frameworks | torch only | `frameworks:` and `abi:`; PyTorch and JAX, or framework-independent |
 | Architecture | always one gfx ID | a gfx ID, or the reserved directory `generic` with `archs:` for source that does not depend on it |

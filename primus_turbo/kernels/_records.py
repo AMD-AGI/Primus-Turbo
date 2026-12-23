@@ -27,13 +27,13 @@ from pathlib import Path
 from primus_turbo.kernels._cell import (
     COMMON,
     MANIFEST,
-    OPS,
-    PACKAGE,
     RECORD_KEYS,
     RECORD_KINDS,
     RESULTS,
     CellError,
     _yaml,
+    harness_module,
+    harness_path,
     load,
     load_component,
 )
@@ -85,19 +85,17 @@ def source_hash(cell_dir, root=None):
     return digest.hexdigest()
 
 
-_OPS_IMPORT = re.compile(rf"^from {PACKAGE}\.{OPS} import (\w+)", re.MULTILINE)
-
-
 def harness_hash(cell):
-    """sha256 over the harness that judges a Cell (``ops/<harness>.py`` and the modules of ``ops/``
-    it imports): what "correct" and the operands of a call mean. None for a Cell without one."""
+    """sha256 over the harness that judges a Cell (``_harness/<harness>.py`` and the modules beside
+    it that it imports): what "correct" and the operands of a call mean. None for a Cell without one."""
     todo, files = [cell.harness], {}
+    imports = re.compile(rf"^from {re.escape(harness_module(cell.operator))} import (\w+)", re.MULTILINE)
     while todo:
         name = todo.pop()
-        path = cell.root / OPS / f"{name}.py"
+        path = harness_path(cell.root, cell.operator, name)
         if name not in files and path.is_file():
             files[name] = path.read_bytes()
-            todo += _OPS_IMPORT.findall(files[name].decode())
+            todo += imports.findall(files[name].decode())
     if not files:
         return None
     digest = hashlib.sha256()

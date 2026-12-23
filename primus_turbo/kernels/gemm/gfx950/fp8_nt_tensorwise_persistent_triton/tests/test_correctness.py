@@ -21,10 +21,10 @@ if not torch.cuda.is_available():
 if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("this Cell is written and validated for gfx950", allow_module_level=True)
 
+from primus_turbo.kernels.gemm._harness import gemm_fp8_tensorwise as harness  # noqa: E402
 from primus_turbo.kernels.gemm.gfx950.fp8_nt_tensorwise_persistent_triton.src.entry import (  # noqa: E402
     gemm_fp8_nt,
 )
-from primus_turbo.ops import gemm_fp8_tensorwise as harness  # noqa: E402
 
 LAYOUT = "NT"
 FP8 = torch.float8_e4m3fn

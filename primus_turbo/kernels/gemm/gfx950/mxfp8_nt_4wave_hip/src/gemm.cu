@@ -5,7 +5,7 @@
  **************************************************************************************************/
 
 // MXFP8 GEMM (NT) on the Turbo 256x256x128 4-wave MFMA kernel, with the C signature of
-// primus_turbo/ops/gemm_mxfp8.py (NATIVE_SIGNATURE). The device kernels are the copy in
+// gemm/_harness/gemm_mxfp8.py (NATIVE_SIGNATURE). The device kernels are the copy in
 // turbo_gemm_mxfp8_kernel.h; this file is the launch of csrc/kernels/gemm/turbo_gemm.cu.
 //
 // State, for the life of the process: one workspace per (device, stream) for the two preshuffled

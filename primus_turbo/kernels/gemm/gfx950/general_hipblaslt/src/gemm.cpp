@@ -4,7 +4,7 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// Dense GEMM through hipBLASLt, with the C signature of primus_turbo/ops/gemm.py
+// Dense GEMM through hipBLASLt, with the C signature of gemm/_harness/gemm.py
 // (NATIVE_SIGNATURE): one exported function per operand layout. Host code only: hipBLASLt owns the
 // device kernels.
 //

@@ -14,7 +14,7 @@ that does not compile fails alone.
 
 ``entry(cell)`` returns a Cell's entry as a callable with its operator's calling convention: a
 Python entry is imported, a native entry is built if needed, loaded with ctypes and bound by the
-operator's harness (``primus_turbo/ops/<operator>.py: bind_native``).
+operator's harness (``kernels/<operator>/_harness/<harness>.py: bind_native``).
 
 Nothing here chooses a Cell, checks a request against it, or is called by a public operator unless
 that operator was asked to use a Cell. Importing this module imports no framework.
@@ -97,7 +97,7 @@ def toolchain():
 
 
 def source_hash(cell):
-    from primus_turbo.ops import records  # no framework is imported by this
+    from primus_turbo.kernels import _records as records  # no framework is imported by this
 
     return records.source_hash(cell.path, cell.root)
 
@@ -131,6 +131,13 @@ def third_party(cell):
     return {p: _tree_hash(root / p) if here else None for p, here in present.items()}
 
 
+def _harness(cell):
+    """The module of the harness a Cell implements, from this package, or None when there is none."""
+    if not _cell.harness_path(_cell.PACKAGE_ROOT, cell.operator, cell.harness).is_file():
+        return None
+    return importlib.import_module(_cell.harness_module(cell.operator, cell.harness))
+
+
 def external(cell):
     """What a build depends on besides the Cell's source and the compiler: the ROCm and hipBLASLt
     versions it links to, third-party sources, the C signature its harness calls it with, and the
@@ -142,8 +149,7 @@ def external(cell):
         if text and name == "hipblaslt":
             text = " ".join(_VERSION_DEFINE.findall(text))
         found[name] = text and text.strip()
-    harness = f"{_cell.PACKAGE}.{_cell.OPS}.{cell.harness}"
-    harness = importlib.import_module(harness) if importlib.util.find_spec(harness) else None
+    harness = _harness(cell)
     return {
         **found,
         "third_party": third_party(cell),
@@ -317,7 +323,7 @@ def entry(cell, name=None):
         raise BuildError(
             f"{cell.kernel_id}: entry {name} has abi {abi}, which its framework loads, not this tool"
         )
-    harness = importlib.import_module(f"{_cell.PACKAGE}.{_cell.OPS}.{cell.harness}")
+    harness = _harness(cell)
     if not hasattr(harness, "bind_native"):
         raise BuildError(f"{cell.kernel_id}: the harness {cell.harness} defines no C signature (bind_native)")
     function = getattr(library(cell, file), symbol, None)

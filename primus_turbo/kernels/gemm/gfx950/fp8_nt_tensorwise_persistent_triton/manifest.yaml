@@ -10,7 +10,7 @@ shapes:
   - {m: [1, 16384], n: [1, 16384], k: [2, 16384]}
 contract: >-
   gemm_fp8_nt(a, a_scale_inv, b, b_scale_inv, out) -> None, the kernel signature of
-  primus_turbo/ops/gemm_fp8_tensorwise.py: 2-D torch tensors on one GPU, a [m, k] and b [n, k] of
+  gemm/_harness/gemm_fp8_tensorwise.py: 2-D torch tensors on one GPU, a [m, k] and b [n, k] of
   dtype float8_e4m3fn, a_scale_inv and b_scale_inv float32 of shape (1,), out [m, n] bfloat16 and
   preallocated; out = (a @ b.T) * a_scale_inv * b_scale_inv, accumulated in fp32, every element
   of out overwritten. a and b may be views with any strides (an expanded operand is copied first);

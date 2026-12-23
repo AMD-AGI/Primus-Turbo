@@ -4,7 +4,7 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// MXFP8 GEMM through hipBLASLt, with the C signature of primus_turbo/ops/gemm_mxfp8.py
+// MXFP8 GEMM through hipBLASLt, with the C signature of gemm/_harness/gemm_mxfp8.py
 // (NATIVE_SIGNATURE). FP8 E4M3 operands with E8M0 scales per row and block of 32 along k, a
 // bfloat16 output, NT; the scales are applied by hipBLASLt. Host code
 // only: hipBLASLt owns the device kernels.

@@ -49,7 +49,7 @@ def _build_command(args) -> int:
 
 
 def _evidence_command(args) -> int:
-    from primus_turbo.ops import records
+    from primus_turbo.kernels import _records as records
 
     cells = [_cell.by_id(k, args.root) for k in args.kernel_id] or _cell.discover(args.root)[0]
     lacking = 0

@@ -141,6 +141,7 @@ def build_hk_mla_hsaco(offload_arch_list):
 KERNEL_CELL_PACKAGE_DATA = [
     "kernels/README.md",
     "kernels/*/README.md",
+    "kernels/*/_harness/*.py",
     "kernels/*/*/*/manifest.yaml",
     "kernels/*/*/*/LICENSE",
     "kernels/*/*/*/results.jsonl",
@@ -154,7 +155,6 @@ KERNEL_CELL_PACKAGE_DATA = [
     "common/*/*/LICENSE",
     "common/*/*/*.h",
     "common/*/*/*.cuh",
-    "ops/README.md",
 ]
 
 

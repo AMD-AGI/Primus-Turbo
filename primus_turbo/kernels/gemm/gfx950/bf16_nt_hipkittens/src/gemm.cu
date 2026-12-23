@@ -5,7 +5,7 @@
  **************************************************************************************************/
 
 // The host side of this Cell: the C entry of the bf16 NT GEMM on the Zero* GEMM tile (HipKittens'
-// CDNA4 bf16 GEMM), with the native GEMM signature of primus_turbo/ops/gemm.py. It replaces the
+// CDNA4 bf16 GEMM), with the native GEMM signature of gemm/_harness/gemm.py. It replaces the
 // production launcher (csrc/kernels/zero/gemm/launch.cuh, gfx950/zero_gemm.cu): one compiled tile
 // configuration, the grouped schedule and the store epilogue, and a status instead of an exception.
 #include "target.h"

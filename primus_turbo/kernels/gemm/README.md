@@ -12,6 +12,7 @@ This directory is for people who write kernels. To call the GEMM, see
 ```text
 gemm/<gfx ID>/<cell>/     # Cells written for one architecture
 gemm/generic/<cell>/      # Cells whose source fits several; the manifest names them
+gemm/_harness/            # the contracts the Cells implement and are judged by
 ```
 
 ## Finding a kernel
@@ -26,8 +27,8 @@ are stated. A new Cell shows up by itself: nothing in this file or above it is e
 ## Contract
 
 A Cell implements one harness: its call signature, operand layouts, reference result, tolerances and
-timing. The manifest names it with `harness`, by default `gemm`. The GEMM's are the `gemm*.py` modules of
-[`primus_turbo/ops/`](../../ops/README.md); each module's docstring is the contract.
+timing. The manifest names it with `harness`, by default `gemm`. They are the `gemm*.py` modules of
+[`_harness/`](_harness/__init__.py); each module's docstring is the contract.
 
 ## Developing and validating
 

@@ -28,9 +28,9 @@ from pathlib import Path
 import torch
 
 import primus_turbo.pytorch  # noqa: F401  loads the extension that provides hipblaslt_gemm
+from primus_turbo.kernels import _records as records
+from primus_turbo.kernels.gemm._harness import gemm as harness
 from primus_turbo.kernels.gemm.gfx950.bf16_nt_persistent_triton.src.entry import gemm_nt
-from primus_turbo.ops import gemm as harness
-from primus_turbo.ops import records
 
 KERNEL = "gemm/gfx950/bf16_nt_persistent_triton"
 CELL_DIR = Path(__file__).resolve().parents[1]

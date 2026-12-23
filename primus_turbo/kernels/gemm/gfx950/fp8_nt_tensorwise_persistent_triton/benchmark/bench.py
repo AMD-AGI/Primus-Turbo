@@ -21,11 +21,11 @@ from pathlib import Path
 import torch
 
 import primus_turbo.pytorch  # noqa: F401  loads the extension that provides hipblaslt_gemm_fp8
+from primus_turbo.kernels import _records as records
+from primus_turbo.kernels.gemm._harness import gemm_fp8_tensorwise as harness
 from primus_turbo.kernels.gemm.gfx950.fp8_nt_tensorwise_persistent_triton.src.entry import (
     gemm_fp8_nt,
 )
-from primus_turbo.ops import gemm_fp8_tensorwise as harness
-from primus_turbo.ops import records
 from primus_turbo.triton.gemm.gemm_fp8_kernel import gemm_fp8_tensorwise_triton_kernel
 
 KERNEL = "gemm/gfx950/fp8_nt_tensorwise_persistent_triton"

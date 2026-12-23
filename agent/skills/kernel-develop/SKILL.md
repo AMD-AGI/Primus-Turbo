@@ -13,8 +13,8 @@ The specification is in these files; read the first before starting and look thi
 - [`primus_turbo/kernels/_cell.py`](../../../primus_turbo/kernels/_cell.py): the manifest's schema
   and validator, the source of truth for every field;
 - [`primus_turbo/common/README.md`](../../../primus_turbo/common/README.md): what may be shared;
-- [`primus_turbo/ops/README.md`](../../../primus_turbo/ops/README.md): the operator harnesses
-  that judge every Cell of an operator the same way, and the records they write;
+- `primus_turbo/kernels/<operator>/_harness/`: the contracts that judge every Cell of an operator the
+  same way (for the GEMM, [here](../../../primus_turbo/kernels/gemm/_harness/__init__.py));
 - [`docs/design/kernel_cells.md`](../../../docs/design/kernel_cells.md): where a change goes, how
   existing kernels migrate.
 
@@ -100,7 +100,7 @@ Each step is a question to answer before moving on.
    write a record by hand. Then `python -m primus_turbo.kernels evidence <kernel id>` must say
    `pass`: any later edit to the manifest, `src/`, a component or the harness makes it stale, and
    a stale Cell is left out of automatic selection
-   ([what counts](../../../primus_turbo/ops/README.md)). Put what
+   ([what counts](../../../primus_turbo/kernels/_records.py)). Put what
    another agent could reuse (what worked, under which conditions, and what did not) in the
    [knowledge base](../kernel-optimize/knowledge/).
 9. **Does it run where it will be used?** For a Cell of the `gemm` harness, pin it

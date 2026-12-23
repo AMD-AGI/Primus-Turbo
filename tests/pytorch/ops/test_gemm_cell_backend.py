@@ -362,7 +362,7 @@ def test_a_kernel_id_pins_one_cell():
 
 
 def test_cells_need_current_correctness_evidence_unless_named(monkeypatch):
-    from primus_turbo.ops import records
+    from primus_turbo.kernels import _records as records
 
     real = records.validated
     monkeypatch.setattr(records, "validated", lambda cell: cell.kernel_id != HIPBLASLT and real(cell))

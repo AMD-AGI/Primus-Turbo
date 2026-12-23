@@ -23,7 +23,7 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
 
 from primus_turbo import kernels  # noqa: E402
 from primus_turbo.kernels import _build  # noqa: E402
-from primus_turbo.ops import gemm_fp8_tensorwise as harness  # noqa: E402
+from primus_turbo.kernels.gemm._harness import gemm_fp8_tensorwise as harness  # noqa: E402
 
 KERNEL = "gemm/gfx950/fp8_tensorwise_hipblaslt"
 CELL = kernels.by_id(KERNEL)

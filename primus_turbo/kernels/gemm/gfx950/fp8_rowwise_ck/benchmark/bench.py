@@ -24,8 +24,8 @@ import torch
 
 import primus_turbo.pytorch  # noqa: F401  loads the extension that provides the baselines
 from primus_turbo import kernels
-from primus_turbo.ops import gemm_fp8_rowwise as harness
-from primus_turbo.ops import records
+from primus_turbo.kernels import _records as records
+from primus_turbo.kernels.gemm._harness import gemm_fp8_rowwise as harness
 
 KERNEL = "gemm/gfx950/fp8_rowwise_ck"
 MODULE = "primus_turbo.kernels.gemm.gfx950.fp8_rowwise_ck.benchmark.bench"

@@ -6,7 +6,7 @@
 
 // The host side of this Cell: the C entries of the FP8 E4M3 GEMM with per-tensor scales on the
 // Composable Kernel (ck_tile) quantized GEMM, with the native signature of
-// primus_turbo/ops/gemm_fp8_tensorwise.py. It replaces production's launcher
+// gemm/_harness/gemm_fp8_tensorwise.py. It replaces production's launcher
 // (csrc/kernels/gemm/ck_gemm.cu, csrc/pytorch/gemm/ck_gemm.cpp) for TensorQuant and a bf16 output:
 // the same instance selection (ck_gemm_kernel_instance_factory.cu) and kernel arguments, and a
 // status instead of an exception.

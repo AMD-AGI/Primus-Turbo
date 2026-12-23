@@ -25,8 +25,8 @@ import torch
 
 import primus_turbo.pytorch  # noqa: F401  loads the extension that provides hipblaslt_gemm
 from primus_turbo import kernels
-from primus_turbo.ops import gemm as harness
-from primus_turbo.ops import records
+from primus_turbo.kernels import _records as records
+from primus_turbo.kernels.gemm._harness import gemm as harness
 
 KERNEL = "gemm/gfx950/general_hipblaslt"
 CELL_DIR = Path(__file__).resolve().parents[1]

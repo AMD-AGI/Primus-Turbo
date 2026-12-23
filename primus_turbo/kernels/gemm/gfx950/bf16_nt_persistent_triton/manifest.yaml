@@ -8,7 +8,7 @@ layout: NT
 shapes:
   - {m: [1, 16777216], n: [1, 16777216], k: [1, 16777216]}
 contract: >-
-  gemm_nt(a, b, out) -> None, the GEMM kernel signature of primus_turbo/ops/gemm.py: 2-D torch
+  gemm_nt(a, b, out) -> None, the GEMM kernel signature of gemm/_harness/gemm.py: 2-D torch
   tensors on one GPU, a [m, k], b [n, k], out [m, n] preallocated, all three bfloat16 or all three
   float16; out = a @ b.T, accumulated in fp32, every element of out overwritten. a and b may be
   views with any strides (an expanded operand is copied first); out is any view with positive

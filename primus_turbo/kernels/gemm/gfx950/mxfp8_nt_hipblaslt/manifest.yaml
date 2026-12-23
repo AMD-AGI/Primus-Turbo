@@ -9,7 +9,7 @@ layout: NT
 shapes:
   - {m: [16, 16384], n: [16, 16384], k: [128, 16384]}
 contract: >-
-  gemm_nt, a C function with the native signature of primus_turbo/ops/gemm_mxfp8.py: a [m, k]
+  gemm_nt, a C function with the native signature of gemm/_harness/gemm_mxfp8.py: a [m, k]
   and b [n, k] are dense row-major FP8 E4M3 device buffers, a_scale [m, k / 32] and b_scale
   [n, k / 32] dense row-major E8M0 device buffers, out a preallocated bfloat16 [m, n] that
   overlaps no input; out = the product of the dequantized operands, accumulated in fp32 by

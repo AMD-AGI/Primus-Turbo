@@ -10,7 +10,7 @@ shapes:
   - {m: [1, 16384], n: [1, 16384], k: [1, 16384]}
 contract: >-
   gemm_nt, gemm_nn and gemm_tn, C functions with the native signature of
-  primus_turbo/ops/gemm_fp8_tensorwise.py: a and b are dense row-major FP8 E4M3 device buffers
+  gemm/_harness/gemm_fp8_tensorwise.py: a and b are dense row-major FP8 E4M3 device buffers
   ([m, k] and [n, k]; [m, k] and [k, n]; [k, m] and [k, n]), a_scale_inv and b_scale_inv each one
   fp32 on the device, out a preallocated bf16 [m, n] overlapping no operand;
   out = (op(a) * a_scale_inv) @ (op(b) * b_scale_inv), every element of out overwritten. m, n and

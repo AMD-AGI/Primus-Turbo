@@ -5,7 +5,7 @@
  **************************************************************************************************/
 
 // FP8 GEMM with one scale per tensor through hipBLASLt, with the C signature of
-// primus_turbo/ops/gemm_fp8_tensorwise.py (NATIVE_SIGNATURE): one exported function per operand
+// gemm/_harness/gemm_fp8_tensorwise.py (NATIVE_SIGNATURE): one exported function per operand
 // layout. FP8 E4M3 operands, a bfloat16 output, the two scales applied by hipBLASLt. Host code
 // only: hipBLASLt owns the device kernels.
 //

@@ -130,7 +130,7 @@ def _automatic(cell) -> bool:
     """Whether a Cell may be a candidate without being named: its correctness is on record for the
     source it has now, and it can be loaded here."""
     from primus_turbo import kernels
-    from primus_turbo.ops import records
+    from primus_turbo.kernels import _records as records
 
     if not records.validated(cell):
         reason = "no passing correctness record for its current source"
@@ -161,7 +161,7 @@ def _of_backend(selection, backend: str, arch: str) -> Tuple[str, ...]:
 
 @functools.lru_cache(maxsize=8192)
 def _supported(kernel_id: str, layout: str, precision: str, m: int, n: int, k: int, contiguous: bool) -> bool:
-    from primus_turbo.ops import gemm as harness
+    from primus_turbo.kernels.gemm._harness import gemm as harness
 
     request = harness.request({"m": m, "n": n, "k": k}, layout, precision, contiguous)
     return harness.supported(_cell(kernel_id), request)

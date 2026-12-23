@@ -8,7 +8,7 @@ layout: [NT, NN, TN]
 shapes:
   - {m: [1, 16384], n: [1, 16384], k: [1, 16384]}
 contract: >-
-  Three C functions with the native GEMM signature of primus_turbo/ops/gemm.py, one per layout:
+  Three C functions with the native GEMM signature of gemm/_harness/gemm.py, one per layout:
   gemm_nt (a [m, k], b [n, k], out = a @ b.T), gemm_nn (a [m, k], b [k, n], out = a @ b) and
   gemm_tn (a [k, m], b [k, n], out = a.T @ b). a, b and out are dense row-major device buffers
   of one precision (bf16, fp16 or fp32), out [m, n] preallocated and overlapping neither operand;

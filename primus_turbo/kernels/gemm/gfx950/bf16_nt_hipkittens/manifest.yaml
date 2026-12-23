@@ -8,7 +8,7 @@ layout: NT
 shapes:
   - {m: [256, 16384], n: [2, 16384], k: [8, 16384]}
 contract: >-
-  gemm_nt, a C function with the native GEMM signature of primus_turbo/ops/gemm.py: a [m, k],
+  gemm_nt, a C function with the native GEMM signature of gemm/_harness/gemm.py: a [m, k],
   b [n, k] and out [m, n] are dense row-major bf16 device buffers, out preallocated and
   overlapping neither operand; out = a @ b.T, accumulated in fp32, every element of out
   overwritten. m is a multiple of 256, n is even, k is a multiple of 8, all at most 16384. The

@@ -26,8 +26,8 @@ import torch
 
 import primus_turbo.pytorch  # noqa: F401  loads the extension that provides hipblaslt_gemm
 from primus_turbo import kernels
-from primus_turbo.ops import gemm as harness
-from primus_turbo.ops import records
+from primus_turbo.kernels import _records as records
+from primus_turbo.kernels.gemm._harness import gemm as harness
 from primus_turbo.pytorch.ops.zero_gemm import zero_gemm
 
 KERNEL = "gemm/gfx950/bf16_nt_hipkittens"

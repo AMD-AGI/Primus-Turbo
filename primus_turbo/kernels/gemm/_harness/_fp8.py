@@ -13,7 +13,7 @@ FP8 operands and their scales, so the quantization error is not in it. The outpu
 kernel filled with NaN between two guard regions. Timing follows ``gemm-latency-v1``.
 """
 
-from primus_turbo.ops import gemm as _gemm
+from primus_turbo.kernels.gemm._harness import gemm as _gemm
 
 FP8_MAX = 448.0  # the largest finite E4M3 value
 OUT_PRECISION = "bf16"
