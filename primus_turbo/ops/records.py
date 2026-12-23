@@ -9,11 +9,16 @@
 A record is one JSON object with at least the keys of ``REQUIRED``. A Cell's benchmark and validation
 append records with ``append``; they are never typed or edited by hand. ``source`` is a hash of
 the Cell's implementation, so a record says which code it measured even when the checkout was not
-committed.
+committed; ``harness`` is a hash of the harness that judged it, and ``build`` names the build that
+ran, for a Cell with native code.
+
+``evidence(cell)`` reads the records back: which of the Cell's claims have a passing correctness
+record for the source and the harness of today.
 """
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -22,10 +27,14 @@ from pathlib import Path
 from primus_turbo.kernels._cell import (
     COMMON,
     MANIFEST,
+    OPS,
+    PACKAGE,
     RECORD_KEYS,
     RECORD_KINDS,
+    RESULTS,
     CellError,
     _yaml,
+    load,
     load_component,
 )
 
@@ -76,6 +85,60 @@ def source_hash(cell_dir, root=None):
     return digest.hexdigest()
 
 
+_OPS_IMPORT = re.compile(rf"^from {PACKAGE}\.{OPS} import (\w+)", re.MULTILINE)
+
+
+def harness_hash(cell):
+    """sha256 over the harness that judges a Cell (``ops/<harness>.py`` and the modules of ``ops/``
+    it imports): what "correct" and the operands of a call mean. None for a Cell without one."""
+    todo, files = [cell.harness], {}
+    while todo:
+        name = todo.pop()
+        path = cell.root / OPS / f"{name}.py"
+        if name not in files and path.is_file():
+            files[name] = path.read_bytes()
+            todo += _OPS_IMPORT.findall(files[name].decode())
+    if not files:
+        return None
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(name.encode() + b"\0" + files[name] + b"\0")
+    return digest.hexdigest()
+
+
+def evidence(cell):
+    """``{(layout, precision): state}`` for what a Cell claims, from the ``validate`` records of its
+    ``results.jsonl``. Only records of the Cell's current source and current harness count; the
+    latest one of each shape does.
+
+    ``pass``    every shape on record passed        ``fail``     one of them did not
+    ``stale``   there are records, of other code    ``missing``  there is none"""
+    source, harness = source_hash(cell.path, cell.root), harness_hash(cell)
+    states = {(layout, p): "missing" for layout in cell.layouts or [None] for p in cell.precisions}
+    path, latest = cell.path / RESULTS, {}
+    for line in path.read_text(encoding="utf-8").splitlines() if path.is_file() else []:
+        record = json.loads(line)
+        claim = (record.get("layout"), record.get("precision"))
+        if record["kind"] != "validate" or claim not in states:
+            continue
+        if record["source"] == source and record.get("harness") == harness:
+            latest[claim, json.dumps(record["shape"], sort_keys=True)] = record["result"]["status"]
+        else:
+            states[claim] = "stale"
+    for claim in {claim for claim, _ in latest}:
+        passed = all(status == "pass" for (c, _), status in latest.items() if c == claim)
+        states[claim] = "pass" if passed else "fail"
+    return states
+
+
+def validated(cell):
+    """Whether every claim of a Cell has passing correctness evidence for its current source."""
+    try:
+        return set(evidence(cell).values()) == {"pass"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):  # a damaged file is no evidence
+        return False
+
+
 def _commit(cell_dir):
     try:
         out = subprocess.run(
@@ -111,11 +174,16 @@ def append(cell_dir, kind, kernel, shape, result, environment, command=None, **e
     measurement again; by default the command line of this process."""
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {list(KINDS)}, not {kind!r}")
+    from primus_turbo.kernels import _build
+
+    cell_dir = Path(cell_dir).resolve()
+    cell = load(cell_dir, cell_dir.parents[3])
     record = {
         "kind": kind,
         "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "kernel": kernel,
-        "source": source_hash(cell_dir),
+        "source": source_hash(cell.path, cell.root),
+        "harness": harness_hash(cell),
         "commit": _commit(cell_dir),
         "command": " ".join(sys.argv) if command is None else command,
         "shape": shape,
@@ -123,6 +191,9 @@ def append(cell_dir, kind, kernel, shape, result, environment, command=None, **e
         "result": result,
         **extra,
     }
+    if _build.steps(cell):
+        out = _build.built(cell)
+        record["build"] = json.loads((out / _build.INFO).read_text(encoding="utf-8")) if out else None
     with open(Path(cell_dir) / "results.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(record, sort_keys=True) + "\n")
     return record

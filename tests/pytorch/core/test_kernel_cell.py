@@ -1372,6 +1372,102 @@ def test_a_shipped_build_is_found_whatever_the_compiler(tmp_path, cache, monkeyp
     assert _build.built(cell) is None  # but never for another source
 
 
+def test_the_build_key_covers_what_comes_from_outside_the_cell(tmp_path, cache, monkeypatch):
+    root = tmp_path / "primus_turbo"
+    root.mkdir()
+    headers = tmp_path / "3rdparty" / "lib" / "include"
+    headers.mkdir(parents=True)
+    (headers / "k.h").write_text("#define K 1\n")
+    rocm = tmp_path / "rocm"
+    (rocm / ".info").mkdir(parents=True)
+    (rocm / ".info" / "version").write_text("10.1.0\n")
+    monkeypatch.setenv("ROCM_HOME", str(rocm))
+    monkeypatch.setattr(_build, "toolchain", lambda: "a compiler")
+    script = 'INC="$THIRD_PARTY/lib/include"\ncat "$INC/k.h" > "$OUT/libk.so"\n'
+    path = make_cell(
+        root,
+        "gemm/gfx950/outside",
+        files={"src/build.sh": script},
+        abi="c",
+        entry="libk.so:answer",
+        build="bash src/build.sh",
+    )
+    cell = kernels.load(path, root)
+    first = _build.build(cell)
+    outside = json.loads((first / _build.INFO).read_text())["external"]
+    assert outside["rocm"] == "10.1.0" and set(outside["third_party"]) == {"lib/include"}
+    assert "int32_t f(" in outside["signature"]  # the C signature of the gemm harness
+    keys = {_build.build_key(cell)}
+
+    def changed():
+        _build._tree_hash.cache_clear()  # content is read once per process
+        key = _build.build_key(cell)
+        assert key not in keys
+        keys.add(key)
+
+    shipped = _build.build(cell, into=path / _build.PREBUILT)
+    assert _build.built(cell) == shipped
+    (headers / "k.h").write_text("#define K 2\n")
+    changed()
+    assert _build.built(cell) is None  # neither the shipped nor the cached build is of these headers
+    (rocm / ".info" / "version").write_text("10.2.0\n")
+    changed()
+    monkeypatch.setenv("HIPCC_COMPILE_FLAGS_APPEND", "-O1")
+    changed()
+    # without the third-party sources (an installed package) the shipped build is the one there is
+    (headers / "k.h").unlink()
+    assert _build.third_party(cell) == {"lib/include": None}
+    assert _build.built(cell) == shipped and kernels.available(cell)
+    _build.shutil.rmtree(path / _build.PREBUILT)
+    monkeypatch.setenv("HIPCC", sys.executable)  # some compiler, but nothing to compile
+    assert not kernels.available(cell)
+    assert kernels.available(kernels.load(make_cell(root, "gemm/gfx950/python_only"), root))
+
+
+def test_evidence_is_the_validation_of_the_current_source_and_harness(tmp_path, capsys):
+    from primus_turbo.ops import records
+
+    (tmp_path / "ops").mkdir()
+    harness = tmp_path / "ops" / "gemm.py"
+    text = 'FIELDS = ("m", "n", "k")\nLAYOUTS = {"NT": 0}\nPRECISIONS = ("bf16", "fp16")\n'
+    harness.write_text("from primus_turbo.ops import _shared\n" + text)
+    (tmp_path / "ops" / "_shared.py").write_text("A = 1\n")
+    path = make_cell(tmp_path, precision=["bf16", "fp16"])
+    cell, kernel_id = kernels.load(path, tmp_path), "gemm/gfx950/exact_4096"
+
+    def record(precision, status="pass", m=4096, kind="validate"):
+        shape = {"m": m, "n": 4096, "k": 4096}
+        extra = {"layout": "NT", "precision": precision}
+        records.append(path, kind, kernel_id, shape, {"status": status}, {}, **extra)
+
+    def states():
+        return [records.evidence(cell)["NT", p] for p in ("bf16", "fp16")]
+
+    assert states() == ["missing", "missing"] and not records.validated(cell)
+    record("bf16")
+    record("fp16", kind="bench")  # a benchmark is no correctness evidence
+    assert states() == ["pass", "missing"] and not records.validated(cell)
+    record("fp16")
+    assert states() == ["pass", "pass"] and records.validated(cell)
+    assert main(["--root", str(tmp_path), "evidence"]) == 0
+    record("bf16", "fail", m=1)
+    assert states() == ["fail", "pass"] and not records.validated(cell)
+    record("bf16", "pass", m=1)  # the latest record of a shape is the one that counts
+    assert records.validated(cell)
+    for file in (path / "src/entry.py", harness, tmp_path / "ops" / "_shared.py"):
+        file.write_text(file.read_text() + "# changed\n")
+        assert states() == ["stale", "stale"] and not records.validated(cell), file
+        record("bf16"), record("fp16")
+        assert records.validated(cell)
+    (path / "tests/test_correctness.py").write_text("# not the implementation\n")
+    assert records.validated(cell)
+    capsys.readouterr()
+    (path / "results.jsonl").write_text("{not json\n")
+    assert not records.validated(cell)
+    assert main(["--root", str(tmp_path), "evidence", kernel_id]) == 1
+    assert "LACKING" in capsys.readouterr().out
+
+
 def test_a_cell_names_the_harness_of_its_variant(tmp_path):
     ops = tmp_path / "ops"
     ops.mkdir()

@@ -12,13 +12,14 @@ Cell's native code and return a Cell's entry as a callable when they are called.
 ``python -m primus_turbo.kernels check`` verifies it.
 """
 
-from ._build import BuildError, build, entry, supports
+from ._build import BuildError, available, build, entry, supports
 from ._cell import Cell, CellError, by_id, check, discover, load, validate
 
 __all__ = [
     "BuildError",
     "Cell",
     "CellError",
+    "available",
     "build",
     "by_id",
     "check",

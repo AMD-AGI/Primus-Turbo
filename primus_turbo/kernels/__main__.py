@@ -4,10 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``python -m primus_turbo.kernels check | list | build``: no GPU is used.
+"""``python -m primus_turbo.kernels check | list | evidence | build``: no GPU is used.
 
 check                                  the Cell and component contracts; exit 1 on any violation
 list [--operator O] [--arch A] [--json]  the Cells found, from their manifests
+evidence [KERNEL_ID ...]                 what each Cell has on record for its current source; exit 1
+                                         when an active Cell lacks correctness evidence
 build [KERNEL_ID ...] [--force]          compile the native code of the named Cells (default: every
                                          Cell with a build step) into the build cache
 """
@@ -46,6 +48,26 @@ def _build_command(args) -> int:
     return 1 if failed else 0
 
 
+def _evidence_command(args) -> int:
+    from primus_turbo.ops import records
+
+    cells = [_cell.by_id(k, args.root) for k in args.kernel_id] or _cell.discover(args.root)[0]
+    lacking = 0
+    for cell in cells:
+        try:
+            states = records.evidence(cell)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            states = {("results.jsonl", type(e).__name__): "unreadable"}
+        ok = set(states.values()) == {"pass"}
+        lacking += not ok and cell.status == "active"
+        text = "  ".join(f"{' '.join(filter(None, claim))}={state}" for claim, state in states.items())
+        print(f"{'ok     ' if ok else 'LACKING'} {cell.kernel_id}  {text}")
+    print(
+        f"{len(cells) - lacking} of {len(cells)} Cell(s) with correctness evidence for their current source"
+    )
+    return 1 if lacking else 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m primus_turbo.kernels", description=__doc__.split("\n")[0]
@@ -59,6 +81,8 @@ def main(argv=None) -> int:
     listing.add_argument("--operator")
     listing.add_argument("--arch")
     listing.add_argument("--json", action="store_true")
+    showing = commands.add_parser("evidence", help="correctness records against the current source")
+    showing.add_argument("kernel_id", nargs="*")
     building = commands.add_parser("build", help="compile the native code of Cells")
     building.add_argument("kernel_id", nargs="*")
     building.add_argument("--force", action="store_true", help="rebuild even when the cache is current")
@@ -78,6 +102,8 @@ def main(argv=None) -> int:
             return 1 if errors else 0
         if args.command == "build":
             return _build_command(args)
+        if args.command == "evidence":
+            return _evidence_command(args)
         cells, errors = _cell.discover(args.root, args.operator, args.arch)
     except (_cell.CellError, OSError) as e:
         print(e, file=sys.stderr)
