@@ -29,7 +29,7 @@ change, is in [the design page](../../../docs/design/kernel_cells.md#where-does-
 
 | Kind | Scope | You are done when |
 |---|---|---|
-| **New Cell** | one new directory (and its row in the family README) | the harness passes, it is timed against the baselines in one run, `evidence` says pass |
+| **New Cell** | one new directory (and its row in the operator's README, if callers can pin it) | the harness passes, it is timed against the baselines in one run, `evidence` says pass |
 | **Existing Cell** | that Cell's directory, contract unchanged | the same on the final source, plus old against new version in one run, no claimed shape lost. If production runs the Cell, also the public operator's tests |
 | **Legacy migration** | the legacy file, the lines that call it, the Cell | same results and no slower than the old code, which is then deleted. Only as a phase of #879 |
 | **Common component** | `primus_turbo/common/<component>/` | every dependent Cell is validated and recorded again |

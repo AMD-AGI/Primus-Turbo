@@ -1,5 +1,8 @@
 # Operator harnesses
 
+**Internal.** This is how Kernel Cells are tested, timed and called by the dispatcher. It is not an
+API for users: the public operators are `primus_turbo.pytorch.ops`.
+
 A harness is what all [Kernel Cells](../kernels/README.md) of one operator have in common. It lives
 in one module, `primus_turbo/ops/<operator>.py`, and defines:
 
@@ -71,10 +74,12 @@ that of every GEMM Cell, because the other three import it. The PR records those
 (`NATIVE_SIGNATURE`: buffers, `m`, `n`, `k`, a precision index, the stream, an error buffer;
 one function per layout) and `bind_native`, which turns such a function into `fn(a, b, out)` for
 PyTorch. `primus_turbo.kernels.entry` uses it for Cells with `abi: c`. A harness without
-`bind_native` has no native Cells yet.
+`bind_native` has no native Cells yet. A native entry returns 0, 1 (bad argument), 2 (outside the
+contract) or 3 (failure at run time).
+
+**`supports`.** The `request` a GEMM Cell's `supports` receives has `layout`, `precision`, `m`, `n`,
+`k` and `contiguous` (both operands).
 
 Not covered yet: JAX and framework-independent callers of the same operator contract, the MX
 formats other than MXFP8, FP8 with block-wise scales, accumulation into `out`, and operators other
 than GEMM.
-
-`primus_turbo.ops` is unrelated to `primus_turbo.pytorch.ops`, the public PyTorch operators.

@@ -2,14 +2,14 @@
 
 `out = op(a) @ op(b)` for one pair of matrices, forward and backward, in BF16 / FP16 / FP32, FP8,
 MXFP8, MXFP6 and MXFP4. This page is the documentation of the GEMM: how to call it, how to choose
-what runs, and, [for kernel developers](#kernels), which kernels there are.
+what runs.
 
 - [Usage](#usage): [BF16](#bf16--fp16--fp32), [FP8](#fp8), [MXFP8](#mxfp8), [MXFP6](#mxfp6),
   [MXFP4](#mxfp4), [gradient accumulation](#fused-gradient-accumulation),
   [torch.compile](#torchcompile-and-checkpointing)
 - [Choosing the kernel](#choosing-the-kernel)
 - [Limits and known problems](#limits-and-known-problems)
-- [Kernels](#kernels): Cells, harnesses, how to build, test and benchmark them
+- [Kernels you can pin](#kernels-you-can-pin)
 
 ## Usage
 
@@ -136,7 +136,7 @@ To choose, use an environment variable or code; code wins.
 | let every shape find its fastest kernel | `PRIMUS_TURBO_AUTO_TUNE=1` (every operator), or `PRIMUS_TURBO_GEMM_BACKEND=autotune` | `set_auto_tune(True)`, or `set_gemm_backend(auto_tune=True)` |
 | pin a backend | `PRIMUS_TURBO_GEMM_BACKEND=BF16:TRITON,FP8:CK` | `set_gemm_backend(BackendType.TRITON, PrecisionType.BF16_FP16_FP32)` |
 | pin one kernel (`gemm` only) | `PRIMUS_TURBO_GEMM_BACKEND=BF16:gemm/gfx950/general_hipblaslt` | `set_gemm_backend(kernel="gemm/gfx950/general_hipblaslt", precision=...)` |
-| add the [Kernel Cells](#cells) to auto-tune and to the backends (`gemm` only) | `PRIMUS_TURBO_KERNEL_CELLS=1`, or a list of kernel IDs | `gemm_cell.set_kernel_cells(True)` |
+| add [these kernels](#kernels-you-can-pin) to auto-tune and to the backends (`gemm` only) | `PRIMUS_TURBO_KERNEL_CELLS=1`, or a list of kernel IDs | `gemm_cell.set_kernel_cells(True)` |
 
 ```python
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType, dispatch_report
@@ -163,106 +163,41 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
 
 | Operator | Backends |
 |---|---|
-| `gemm` | HIPBLASLT, TRITON (no FP32), FLYDSL (gfx1250, NT), HIPKITTENS (Cells only) |
+| `gemm` | HIPBLASLT, TRITON (no FP32), FLYDSL (gfx1250, NT), HIPKITTENS (gfx950, NT; pinned, or with `PRIMUS_TURBO_KERNEL_CELLS`) |
 | `gemm_fp8` | HIPBLASLT (`TENSORWISE`; MXFP8 on gfx950), CK (not MXFP8, not gfx1250), TRITON (not MXFP8), TURBO (MXFP8, gfx950), FLYDSL (`TENSORWISE` on gfx950; MXFP8) |
 | `gemm_fp6` | FLYDSL, AITER, FLYDSL_HYBRID (only when named) |
 | `gemm_fp4` | HIPBLASLT, AITER, FLYDSL |
 
-**With Cells on**, a backend runs its Cells before its existing kernel, and auto-tune times each Cell
-by itself. `1` takes the Cells with a passing correctness record for their current source that load
-here; a list takes the Cells as named. FLYDSL then also serves NT BF16 / FP16 on gfx950. Fused
-accumulation stays on the existing kernels, and so do the low-precision operators, whose Cells are
-not dispatched yet.
-
-**One Cell always runs.** On gfx950 `TRITON` runs `gemm/gfx950/bf16_nt_persistent_triton` for every NT
-product, accumulation included, whatever the switch says
-([why](../../../docs/design/kernel_cells.md#the-first-production-migration)).
+With `PRIMUS_TURBO_KERNEL_CELLS=1` a backend prefers its kernels from
+[the list below](#kernels-you-can-pin), auto-tune times each of them by itself, and FLYDSL also serves
+NT BF16 / FP16 on gfx950. It changes `gemm` only, and not its fused gradient accumulation.
 
 ## Limits and known problems
 
+- **Contiguous operands.** HIPBLASLT asserts on a non-contiguous operand, and other backends are not
+  tried in its place. See the note on `y.sum().backward()` [above](#bf16--fp16--fp32).
+- **TRITON, BF16 / FP16:** no FP32. One BF16 and one FP16 operand do not work together.
+- **CK, FP8 with a scale per tensor or row, gfx950: wrong results on some shapes.** Pin it only when
+  `N` is a multiple of 8 and, with `trans_a=True`, `M` a multiple of 4. The backward has other
+  shapes (`K` takes the place of `N` or `M`), so for training this holds for `M`, `N` and `K`.
+- **TRITON, FP8, gfx950:** `K = 1` aborts the GPU queue.
 
-- **CK FP8 GEMM, gfx950** (`ck_gemm_fp8`, TENSORWISE and ROWWISE): with an odd `n` the last output
-  element is never written, and on many other shapes whose `n` is no multiple of 8 (for TN also
-  whose `m` is no multiple of 4) the result is wrong and differs between two calls. Inside those
-  limits every swept shape is right (4800 tensorwise, 5174 rowwise). The CK Cells claim only that
-  range; the production backend accepts the rest.
-- **Triton FP8 GEMM, gfx950**: `k = 1` aborts the GPU queue (`HSA_STATUS_ERROR_EXCEPTION`). The
-  Triton FP8 Cell claims `k >= 2`.
-- **hipBLASLt GEMM binding**: asserts on a non-contiguous `a` although its backend's `can_handle`
-  accepts it. The hipBLASLt Cells declare `contiguous` in `supports`.
-- **Triton bf16 GEMM backend**: does not handle fp32; pinning `TRITON` fails fp32 calls. Its
-  `can_handle` accepts one bf16 and one fp16 operand, which the kernel cannot compile.
+## Kernels you can pin
 
-## Kernels
+On gfx950, for `gemm`. Pin one by its ID, or add them all with `PRIMUS_TURBO_KERNEL_CELLS=1`
+([how](#choosing-the-kernel)).
 
-For developers. The rules every Cell follows are in [`kernels/README.md`](../README.md).
-
-### Cells
-
-All under `gfx950/`, validated on MI355X only.
-
-| Cell | Backend | Harness | Precision | Layouts | Shapes | Copied from |
-|---|---|---|---|---|---|---|
-| [`bf16_nt_persistent_triton`](gfx950/bf16_nt_persistent_triton/manifest.yaml) | triton | `gemm` | bf16, fp16 | NT | all `m, n, k` >= 1 | migrated from `primus_turbo/triton/gemm/gemm_kernel.py`; **production** for `TRITON` on gfx950 |
-| [`bf16_nt_one_group_flydsl`](gfx950/bf16_nt_one_group_flydsl/manifest.yaml) | flydsl | `gemm` | bf16, fp16 | NT | `k` >= 128, multiple of 64; contiguous | the FlyDSL grouped NT kernel and GEMM tile, run with one group |
-| [`general_hipblaslt`](gfx950/general_hipblaslt/manifest.yaml) | hipblaslt | `gemm` | bf16, fp16, fp32 | NT, NN, TN | [1, 16384]; contiguous | `csrc/kernels/gemm/hipblaslt_gemm.cu` |
-| [`bf16_nt_hipkittens`](gfx950/bf16_nt_hipkittens/manifest.yaml) | hipkittens | `gemm` | bf16 | NT | `m` multiple of 256, `n` even, `k` multiple of 8 | `csrc/kernels/zero/gemm/` (HipKittens) |
-| [`fp8_nt_tensorwise_persistent_triton`](gfx950/fp8_nt_tensorwise_persistent_triton/manifest.yaml) | triton | `gemm_fp8_tensorwise` | fp8_e4m3 | NT | `k` >= 2 | `primus_turbo/triton/gemm/gemm_fp8_kernel.py` |
-| [`fp8_tensorwise_hipblaslt`](gfx950/fp8_tensorwise_hipblaslt/manifest.yaml) | hipblaslt | `gemm_fp8_tensorwise` | fp8_e4m3 | NT, NN, TN | [1, 16384]; contiguous | `csrc/kernels/gemm/hipblaslt_gemm.cu` |
-| [`fp8_tensorwise_ck`](gfx950/fp8_tensorwise_ck/manifest.yaml) | ck | `gemm_fp8_tensorwise` | fp8_e4m3 | NT, NN, TN | `n` multiple of 8; NT / NN `k` multiple of 32; TN `m` multiple of 4 | `csrc/kernels/gemm/ck/` |
-| [`fp8_rowwise_ck`](gfx950/fp8_rowwise_ck/manifest.yaml) | ck | `gemm_fp8_rowwise` | fp8_e4m3 | NT, NN, TN | as `fp8_tensorwise_ck` | `csrc/kernels/gemm/ck/` |
-| [`mxfp8_nt_hipblaslt`](gfx950/mxfp8_nt_hipblaslt/manifest.yaml) | hipblaslt | `gemm_mxfp8` | mxfp8_e4m3 | NT | `m, n` multiples of 16, `k` of 128 | `csrc/kernels/gemm/hipblaslt_gemm.cu` |
-| [`mxfp8_nt_4wave_hip`](gfx950/mxfp8_nt_4wave_hip/manifest.yaml) | hip | `gemm_mxfp8` | mxfp8_e4m3 | NT | as above, `k` >= 384 | `csrc/kernels/gemm/turbo/` |
-
-The manifests are authoritative; the table is a summary. Measurements are in each Cell's
-`results.jsonl`. The native Cells (`abi: c`) build their own library; the CK Cells need the
-`3rdparty/composable_kernel` submodule and the HipKittens Cell `3rdparty/hipkittens`, so they are
-built from a source checkout. The HIP Cells use the components `hip/base`, `hip/dtype` and
-`hip/device`, the FlyDSL Cell `flydsl/buffer_ops` and `flydsl/prims`
-([common](../../common/README.md)).
-
-### Harnesses
-
-Every GEMM Cell implements one of these contracts (manifest key `harness`; `gemm` when absent).
-All four use the shape fields `m`, `n`, `k`, compare against an fp64 reference computed from the
-same (quantized) operands, hand the kernel a NaN-filled output between two guard regions, and
-time with the protocol `gemm-latency-v1`.
-
-| Harness | Kernel signature | Layouts | Precisions | Output |
+| Kernel ID | Backend | Precision | Layouts | Takes |
 |---|---|---|---|---|
-| [`gemm`](../../ops/gemm.py) | `fn(a, b, out)` | NT, NN, TN | `bf16`, `fp16`, `fp32` | the operands' precision |
-| [`gemm_fp8_tensorwise`](../../ops/gemm_fp8_tensorwise.py) | `fn(a, a_scale_inv, b, b_scale_inv, out)`, one fp32 scale per tensor | NT, NN, TN | `fp8_e4m3` | bf16 |
-| [`gemm_fp8_rowwise`](../../ops/gemm_fp8_rowwise.py) | the same, scales fp32 `[m]` and `[n]` | NT, NN, TN | `fp8_e4m3` | bf16 |
-| [`gemm_mxfp8`](../../ops/gemm_mxfp8.py) | `fn(a, a_scale, b, b_scale, out)`, E8M0 scales per row and block of 32 along `k` | NT | `mxfp8_e4m3` | bf16 |
+| `gemm/gfx950/general_hipblaslt` | HIPBLASLT | BF16, FP16, FP32 | NT, NN, TN | dimensions up to 16384; contiguous |
+| `gemm/gfx950/bf16_nt_persistent_triton` | TRITON | BF16, FP16 | NT | every shape |
+| `gemm/gfx950/bf16_nt_one_group_flydsl` | FLYDSL | BF16, FP16 | NT | `K` a multiple of 64, at least 128; contiguous |
+| `gemm/gfx950/bf16_nt_hipkittens` | HIPKITTENS | BF16 | NT | `M` a multiple of 256, `N` even, `K` a multiple of 8 |
 
-The `request` a Cell's `supports` receives has `layout`, `precision`, `m`, `n`, `k` and
-`contiguous` (both operands). Each harness also defines the C signature of a native entry
-(`NATIVE_SIGNATURE`): the device pointers, then `m, n, k`, the stream and an error buffer; the
-returned status is 0, 1 (bad argument), 2 (outside the contract) or 3 (failure at run time).
+NT is `trans_b=True`, NN no transpose, TN `trans_a=True`. Native kernels compile at their first use,
+which needs `hipcc`, unless Primus-Turbo was installed with `PRIMUS_TURBO_BUILD_KERNEL_CELLS=1`.
+`bf16_nt_hipkittens` also needs a source checkout for that.
 
-### Build, test, benchmark
-
-```bash
-python -m primus_turbo.kernels list --operator gemm
-python -m primus_turbo.kernels build gemm/gfx950/fp8_tensorwise_ck           # native Cells; built on first use otherwise
-pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/<cell>        # one gfx950 GPU
-python -m primus_turbo.kernels.gemm.gfx950.<cell>.benchmark.bench [--record]  # one gfx950 GPU nothing else uses
-python -m primus_turbo.kernels evidence                                      # which Cells have evidence for their source
-pytest tests/pytorch/ops/test_gemm_cell_backend.py                           # the dispatch through Cells
-```
-
-`python benchmark/ops/training/bench_gemm_turbo.py --dtype bf16|fp8|fp4` times the public operators.
-
-### Still to migrate
-
-| Source | What |
-|---|---|
-| `primus_turbo/triton/gemm/gemm_kernel.py` | NN, TN and TT on gfx950 and every layout on gfx942; the device kernel stays there for them |
-| `csrc/kernels/gemm/ck/` | FP8 BLOCKWISE (needs a `gemm_fp8_blockwise` harness) |
-| `csrc/kernels/gemm/hipblaslt_gemm.cu` | MXFP4 (needs a `gemm_mxfp4` harness) |
-| `primus_turbo/triton/gemm/gemm_fp8_kernel.py` | FP8 ROWWISE and BLOCKWISE |
-| `primus_turbo/flydsl/gemm/` | FP8 tensorwise, MXFP8, MXFP4, MXFP6, a6w4 (gfx950) |
-| `primus_turbo/flydsl/gemm/gfx1250/`, `csrc/kernels/zero/gemm/gfx1250/` | gfx1250 kernels; cannot be validated on the hardware available |
-| every migrated low-precision Cell | E5M2 and mixed operands, fp16 output: production instantiates them, the Cells take E4M3 and bf16 only |
-
-Then the low-precision dispatcher offers its Cells the same way as the bf16 one.
+`python -m primus_turbo.kernels list --operator gemm` lists every kernel, including the FP8 and MXFP8
+ones that `gemm_fp8` does not use yet. To write or change one, start at
+[`kernels/README.md`](../README.md).

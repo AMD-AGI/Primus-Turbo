@@ -63,7 +63,7 @@ day they are written.
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
 | Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/` (four GEMM contracts, PyTorch) | implemented; called by a Cell's tests and benchmark |
 | Records (`results.jsonl`) and evidence | `primus_turbo/ops/records.py`, `python -m primus_turbo.kernels evidence` | implemented; a Cell without evidence for its current source is not an automatic candidate |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | ten GEMM Cells on gfx950 ([the list](../../primus_turbo/kernels/gemm/README.md#cells)). One is in production: `gemm/gfx950/bf16_nt_persistent_triton`. The others run only when asked for |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | ten GEMM Cells on gfx950 ([the list](../../primus_turbo/kernels/gemm/README.md#kernels-you-can-pin)). One is in production: `gemm/gfx950/bf16_nt_persistent_triton`. The others run only when asked for |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by everything it depends on; an entry is returned as a callable |
 | Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM: [three modes](../../primus_turbo/kernels/gemm/README.md#choosing-the-kernel), auto, backend pin and kernel pin. Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS`, except a pinned one and a migrated one |
 
@@ -89,7 +89,7 @@ one kind. The two skills use the same names.
 
 | Kind | You are | May change | Must not change | Accepted when |
 |---|---|---|---|---|
-| **New Cell** | adding a kernel for a shape, format, architecture or technology | the new Cell's directory; its row in the family README | any other kernel, dispatcher, harness, component, the build | the harness passes on what it claims; it is timed against the family's baselines in one run; `evidence` passes |
+| **New Cell** | adding a kernel for a shape, format, architecture or technology | the new Cell's directory; its row in the operator's README, if callers can pin it | any other kernel, dispatcher, harness, component, the build | the harness passes on what it claims; it is timed against the family's baselines in one run; `evidence` passes |
 | **Existing Cell** | optimizing or fixing a Cell you own | that Cell's directory | its contract; any other Cell, even one with the same code | the same, recorded again on the final source, **and** timed against its own previous version in one run: every shape reported, no claimed shape lost. For a Cell in production, also the public operator's tests |
 | **Legacy migration** | moving a kernel that production runs into a Cell | that legacy file, the frontend lines that call it, the Cell, their tests | public API, autograd, default backend, runtimes; variants that are not moving | [the migration acceptance](#migrating-an-existing-kernel): same results and no slower than the code it replaces, which is then deleted |
 | **Common component** | changing `primus_turbo/common/` | the component | a Cell's algorithm; the kernels of the existing trees | every Cell that depends on it, directly or not, is validated and recorded again, one result per Cell |
@@ -245,6 +245,20 @@ Measured on MI355X against the code it replaced, same process: 11 shapes in bf16
 bit-identical, and so are fp32 output and accumulation. Shapes from 1000x3000x500 up take 0.98x to
 1.01x the old time. At 256x256x256 a call takes about 2 to 3 us more (27.7 to 30 us, 1.08x to
 1.10x), most of it the Cell checking its contract.
+
+### GEMM: still to migrate
+
+| Source | What |
+|---|---|
+| `primus_turbo/triton/gemm/gemm_kernel.py` | NN, TN and TT on gfx950 and every layout on gfx942; the device kernel stays there for them |
+| `csrc/kernels/gemm/ck/` | FP8 BLOCKWISE (needs a `gemm_fp8_blockwise` harness) |
+| `csrc/kernels/gemm/hipblaslt_gemm.cu` | MXFP4 (needs a `gemm_mxfp4` harness) |
+| `primus_turbo/triton/gemm/gemm_fp8_kernel.py` | FP8 ROWWISE and BLOCKWISE |
+| `primus_turbo/flydsl/gemm/` | FP8 tensorwise, MXFP8, MXFP4, MXFP6, a6w4 (gfx950) |
+| `primus_turbo/flydsl/gemm/gfx1250/`, `csrc/kernels/zero/gemm/gfx1250/` | gfx1250 kernels; cannot be validated on the hardware available |
+| every migrated low-precision Cell | E5M2 and mixed operands, fp16 output: production instantiates them, the Cells take E4M3 and bf16 only |
+
+Then the low-precision dispatcher offers its Cells the same way as the bf16 one.
 
 ## Teams and concurrent agents
 
