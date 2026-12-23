@@ -14,6 +14,7 @@ import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.kernels import _build
 from primus_turbo.pytorch.core.backend import (
+    BackendChoice,
     BackendType,
     GlobalBackendManager,
     PrecisionType,
@@ -29,6 +30,7 @@ from primus_turbo.pytorch.kernels.gemm.gemm_cell import (
 from primus_turbo.pytorch.kernels.gemm.gemm_impl import (
     _GEMM_BACKENDS,
     GEMMHipBLASLtBackend,
+    GEMMKernelDispatcher,
     GEMMTritonBackend,
 )
 from tests.pytorch.test_utils import get_tolerances
@@ -55,7 +57,7 @@ FLYDSL = "gemm/gfx950/bf16_nt_one_group_flydsl"
 @pytest.fixture(autouse=True)
 def restore_backend_settings():
     yield
-    set_kernel_cells(None)
+    set_kernel_cells(None)  # also clears the tune caches
     GlobalBackendManager.reset()
     reset_dispatch_report()
     reset_cell_calls()
@@ -214,15 +216,123 @@ def test_named_cells_are_the_only_ones_used():
         turbo.ops.gemm(a, b, False, True, torch.bfloat16)
 
 
-def test_auto_tune_races_the_backends_with_their_cells():
+def names(candidates):
+    return sorted(getattr(c, "kernel", c.__name__) for c in candidates)
+
+
+def test_auto_tune_times_every_implementation_by_itself():
+    """Cells on: the candidates are the existing kernels and each Cell that can run the call, not
+    one entry per backend. Cells off: the registered backends, as before."""
+    a, b = operands(512, 258, 256, "NT", torch.bfloat16)
+    cells(True)
+    assert names(GEMMKernelDispatcher._tune_candidates(**kw(a, b))) == sorted(
+        ["GEMMHipBLASLtBackend", "GEMMTritonBackend", FLYDSL, HIPBLASLT, HIPKITTENS, TRITON]
+    )
+    # k = 100: below the FlyDSL Cell's range, and not a multiple of 8 for the HipKittens Cell
+    x, y = operands(512, 258, 100, "NT", torch.bfloat16)
+    assert names(GEMMKernelDispatcher._tune_candidates(**kw(x, y))) == sorted(
+        ["GEMMHipBLASLtBackend", "GEMMTritonBackend", HIPBLASLT, TRITON]
+    )
+    # NN: only the hipBLASLt Cell has the layout
+    x, y = operands(512, 258, 256, "NN", torch.bfloat16)
+    assert names(GEMMKernelDispatcher._tune_candidates(**kw(x, y, "NN"))) == sorted(
+        ["GEMMHipBLASLtBackend", "GEMMTritonBackend", HIPBLASLT]
+    )
+    cells(None)
+    off = GEMMKernelDispatcher._tune_candidates(**kw(a, b))
+    assert off == [e.impl for e in _GEMM_BACKENDS.values() if e.autotune and e.impl.can_handle(**kw(a, b))]
+    assert names(off) == ["GEMMHipBLASLtBackendWithCells", "GEMMTritonBackendWithCells"]
+
+
+def test_auto_tune_runs_the_winner_and_reports_its_backend():
     cells(True)
     GlobalBackendManager.set_auto_tune(True)
-    a, b = operands(512, 258, 136, "NT", torch.bfloat16)
-    for _ in range(2):  # the second call is served from the tune cache
+    a, b = operands(512, 258, 256, "NT", torch.bfloat16)
+    for _ in range(3):  # the later calls are served from the tune cache
         out = turbo.ops.gemm(a, b, False, True, torch.bfloat16)
         torch.testing.assert_close(out, a @ b.T, **get_tolerances(torch.bfloat16))
-    assert backends_used() <= {"HIPBLASLT", "TRITON", "FLYDSL", "HIPKITTENS"}
-    assert sum(cell_calls().values()) > 0
+    winner = GEMMKernelDispatcher._cache.get(GEMMKernelDispatcher.make_key(**kw(a, b)))
+    assert winner in GEMMKernelDispatcher._tune_candidates(**kw(a, b))
+    rows = [r for r in dispatch_report() if r["dispatcher"] == "GEMMKernelDispatcher"]
+    assert {r["source"] for r in rows} == {"autotune"} and sum(r["calls"] for r in rows) == 3
+    assert backends_used() == {GEMMKernelDispatcher._enum_for_impl(winner).name}
+    if hasattr(winner, "kernel"):  # a Cell won: it served the calls after the race
+        assert cell_calls()[winner.kernel] >= 3
+
+
+def test_a_cached_winner_that_refuses_a_later_call_is_not_the_end(monkeypatch):
+    """The tune cache is keyed by shape, so a Cell that won a shape can meet a call of that shape
+    it does not take: the call goes to the first backend that handles it."""
+    cells(True)
+    GlobalBackendManager.set_auto_tune(True)
+    a, b = operands(512, 258, 256, "NT", torch.bfloat16)
+    GEMMKernelDispatcher._cache.put(
+        GEMMKernelDispatcher.make_key(**kw(a, b)), gemm_cell.cell_backend(HIPKITTENS)
+    )
+
+    def refuse(kernel_id, layout):
+        def entry(a, b, out):
+            raise ValueError(f"{kernel_id} refuses")
+
+        return entry
+
+    monkeypatch.setattr(gemm_cell, "_entry", refuse)
+    out = turbo.ops.gemm(a, b, False, True, torch.bfloat16)
+    torch.testing.assert_close(out, a @ b.T, **get_tolerances(torch.bfloat16))
+    assert cell_calls() == {}
+
+
+def test_a_kernel_id_pins_one_cell():
+    """Without the switch: naming a Cell is explicit enough."""
+    cells(None)
+    assert GlobalBackendManager._parse_backend_choice(TRITON.upper()).kernel == TRITON
+    GlobalBackendManager.set_gemm_backend(kernel=TRITON, precision=BF16_GROUP)
+    a, b = operands(512, 258, 256, "NT", torch.bfloat16)
+    forward = turbo.ops.gemm(a, b, False, True, torch.bfloat16)
+    torch.testing.assert_close(forward, a @ b.T, **get_tolerances(torch.bfloat16))
+    assert backends_used() == {"TRITON"} and cell_calls() == {TRITON: 1}
+
+    # the pin is that Cell and nothing else: a call it does not take is refused
+    x, y = operands(512, 258, 256, "NN", torch.bfloat16)
+    with pytest.raises(ValueError, match="bf16_nt_persistent_triton"):
+        turbo.ops.gemm(x, y, False, False, torch.bfloat16)
+    GlobalBackendManager.set_gemm_backend(kernel="gemm/gfx950/no_such_cell", precision=BF16_GROUP)
+    with pytest.raises(Exception, match="no_such_cell"):
+        turbo.ops.gemm(a, b, False, True, torch.bfloat16)
+
+    # accumulation into out is not a call Cells take: dispatched as if nothing were pinned
+    GlobalBackendManager.set_gemm_backend(kernel=TRITON, precision=BF16_GROUP)
+    out = torch.zeros((512, 258), dtype=torch.bfloat16, device="cuda")
+    GEMMKernelDispatcher.dispatch(
+        BackendChoice(backend=BackendType.HIPBLASLT),
+        GlobalBackendManager.get_gemm_backend(BF16_GROUP),
+        **kw(a, b),
+        inplace_add_to_out=True,
+        out=out,
+    )
+    torch.testing.assert_close(out, a @ b.T, **get_tolerances(torch.bfloat16))
+    assert cell_calls() == {TRITON: 1}
+
+
+def test_a_kernel_pin_is_refused_by_a_dispatcher_without_cells():
+    from primus_turbo.pytorch.core.backend import AutoKernelDispatcher
+
+    with pytest.raises(ValueError, match="has no Kernel Cells"):
+        AutoKernelDispatcher.dispatch(
+            BackendChoice(backend=BackendType.HIPBLASLT), BackendChoice(kernel=TRITON)
+        )
+
+
+def test_supports_keeps_a_cell_out_before_it_is_called(monkeypatch):
+    def never(kernel_id, layout):
+        raise AssertionError(f"{kernel_id} was called")
+
+    cells(True, BackendType.FLYDSL)
+    monkeypatch.setattr(gemm_cell, "_entry", never)
+    a, b = operands(512, 258, 200, "NT", torch.bfloat16)  # inside the Cell's shapes, k not a multiple of 64
+    assert not _GEMM_BACKENDS[BackendType.FLYDSL].impl.can_handle(**kw(a, b))
+    with pytest.raises(ValueError, match="cannot handle"):
+        turbo.ops.gemm(a, b, False, True, torch.bfloat16)
 
 
 def test_accumulation_into_out_runs_on_the_existing_kernel():

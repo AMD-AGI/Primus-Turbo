@@ -139,3 +139,21 @@ def test_the_library_reports_a_status_and_a_message():
         assert function(*arguments, error, 256) == expected and error.value, what
     torch.cuda.synchronize()
     assert (out == 7.0).all()
+
+
+def test_supports_agrees_with_the_kernel():
+    request = harness.request
+    harness.check_supports(
+        CELL,
+        gemm_nt,
+        [
+            request({"m": 256, "n": 48, "k": 32}),
+            request({"m": 512, "n": 258, "k": 136}),
+            request({"m": 255, "n": 48, "k": 32}),  # m is not a multiple of 256
+            request({"m": 256, "n": 47, "k": 32}),  # an odd n
+            request({"m": 256, "n": 48, "k": 36}),  # k is not a multiple of 8
+            request({"m": 256, "n": 48, "k": 32}, contiguous=False),
+        ],
+    )
+    assert not harness.supported(CELL, request({"m": 256, "n": 48, "k": 32}, precision="fp16"))
+    assert not harness.supported(CELL, request({"m": 256, "n": 48, "k": 32}, layout="NN"))

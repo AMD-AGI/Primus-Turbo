@@ -19,7 +19,11 @@ from primus_turbo.pytorch.core.backend import (
     TuneCache,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.gemm.gemm_cell import with_cells
+from primus_turbo.pytorch.kernels.gemm.gemm_cell import (
+    kernel_backend,
+    tune_candidates,
+    with_cells,
+)
 from primus_turbo.triton.gemm.gemm_kernel import gemm_triton_kernel
 
 _COMMON_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
@@ -170,6 +174,26 @@ class GEMMKernelDispatcher(AutoKernelDispatcher):
         Ka = a.shape[0] if trans_a else a.shape[1]
         N = b.shape[0] if trans_b else b.shape[1]
         return (M, N, Ka, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c)
+
+    # Kernel Cells (see gemm_cell.py). With Cells off these are the base class's behaviour.
+    @classmethod
+    def _tune_candidates(cls, **kwargs):
+        return tune_candidates(cls._backends, **kwargs)
+
+    @classmethod
+    def _kernel_backend(cls, kernel, **kwargs):
+        return kernel_backend(kernel, **kwargs)
+
+    @classmethod
+    def _enum_for_impl(cls, impl):
+        # An implementation timed or pinned by itself is reported under the backend of its technology.
+        technology = getattr(impl, "technology", None)
+        for backend_enum, entry in cls._backends.items():
+            if entry.impl is impl or entry.impl.existing_kernel is impl:
+                return backend_enum
+            if technology is not None and entry.impl.technology == technology:
+                return backend_enum
+        return None
 
 
 @_torch_custom_op_wrapper("primus_turbo::gemm_impl", mutates_args=(), device_types="cuda")

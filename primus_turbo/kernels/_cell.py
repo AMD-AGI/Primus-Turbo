@@ -55,6 +55,7 @@ OPTIONAL = (
     "build",
     "common_deps",
     "legacy_deps",
+    "supports",
     "description",
     "status",
     "parent",
@@ -259,6 +260,8 @@ def validate(manifest, path, root=PACKAGE_ROOT):
             if os.path.islink(os.path.join(dirpath, n))
         ]
     errors += _entry_errors(manifest, path) + _build_errors(manifest)
+    if "supports" in manifest and _python_ref_error(manifest["supports"], path):
+        errors.append("supports " + _python_ref_error(manifest["supports"], path))
     for key in ("tests", "benchmarks"):
         errors += _files_errors(key, manifest[key], path)
     errors += _owner_errors(manifest["owner"]) + _deps_errors(manifest) + _legacy_errors(manifest)

@@ -103,6 +103,7 @@ provenance: {kind: new}             # optional: new | migrated | external-librar
 |---|---|
 | `operator`, `arch` | Must equal the directory names. `operator` and the Cell name are lowercase Python identifiers (`[a-z][a-z0-9_]*`), `arch` is a gfx ID or `generic`. Product names (`mi355x`) are not architectures. |
 | `archs` | Required for `arch: generic`, not allowed otherwise: the distinct gfx IDs the Cell was validated on. See [Architecture](#rules). |
+| `supports` | Optional: `src/<file>.py:<function>`, the Cell's answer to whether it can execute a request its `shapes` cover. See [Shape matching](#shape-matching). |
 | `backend`, `precision` | Lowercase names with no central list: a new technology or format is a new name in a new Cell. `backend` is an attribute to filter by, never a directory level and never a dispatch unit. `precision` is one name, or a list when one implementation handles several formats (`[bf16, fp16]`); each is a claim its tests cover. |
 | `frameworks` | A nonempty list from `pytorch`, `jax`, `independent`. See [Frameworks](#frameworks-and-entry-abi). |
 | `abi` | `python`, `c` or `xla_ffi`: one name for the Cell, or a mapping with exactly the names of `entry` when its entries differ (`{create: python, dispatch: c}`). See [Frameworks](#frameworks-and-entry-abi). |
@@ -170,28 +171,31 @@ contiguity, alignment, layout, divisibility of a dimension by a tile or block si
 format and scale granularity, the framework and device. Those conditions are stated in `contract`,
 and the kernel itself refuses what it cannot run.
 
-For dispatch (a later phase) each Cell is expected to answer the full question with a function of
-its own. This is a design note, not part of the schema: there is no manifest key for it yet
-(`supports:` is rejected like any unknown key), and the key is added together with the request
-type and the code that calls it. The intended shape:
+A Cell that cannot run everything inside its `shapes` answers the full question with a function
+of its own, named by the optional manifest key `supports`:
+
+```yaml
+supports: src/supports.py:supports
+```
 
 ```python
 def supports(request) -> bool:
-    """Whether this Cell can execute `request`. `covers(request shape)` is already true."""
+    return request["contiguous"] and request["k"] % 64 == 0
 ```
 
-- `request` describes one call without the data: operation, shape fields, dtypes and precision,
-  layout, per-operand strides or contiguity and alignment, quantization format and granularity,
-  framework, device architecture. Its exact form is defined with dispatch.
+- `request` describes one call without the data. Its form belongs to the operator and is defined
+  by the operator's harness: for the GEMM, `primus_turbo.ops.gemm.request` gives `layout`,
+  `precision`, `m`, `n`, `k` and `contiguous` (both operands).
+- The dispatcher asks before it calls: a Cell is a candidate when it declares the layout and
+  precision, its `shapes` cover the call, and `supports` agrees (`harness.supported`). A Cell
+  without the key is a candidate for everything its `shapes` cover.
 - The function is deterministic and pure: the same request gives the same answer, on any machine.
   It does not touch a GPU, time anything, read environment variables or tuning state, or import a
-  framework.
-- It is ordinary code, not a constraint language: `k % 64 == 0 and a_contiguous` is written as
-  that. No constraint DSL is planned.
+  framework. Keep it in a file of its own so that asking does not import the kernel.
+- It is ordinary code, not a constraint language. No constraint DSL is planned.
 - It never widens the claim: a request outside `shapes` is not supported whatever it returns, and
-  the kernel still refuses unsupported input by itself.
-
-Until dispatch exists, a caller of a Cell reads `contract`.
+  the kernel still refuses unsupported input by itself. The Cell's tests check that the two agree
+  (`harness.check_supports`).
 
 ## Rules
 
@@ -389,37 +393,38 @@ gemm_nt(a, b, out)
 
 ## Using Cells from a public operator
 
-Cells are not a backend of their own. A Cell belongs to the backend its manifest names
-(`backend: triton` is `BackendType.TRITON`, `hipblaslt` is `HIPBLASLT`, `flydsl` is `FLYDSL`,
-`hipkittens` is `HIPKITTENS`) and is reached the way that backend always was: pinned
-(`PRIMUS_TURBO_GEMM_BACKEND`, `GlobalBackendManager.set_gemm_backend`), raced by auto-tune, as the
-operator's default, or as a fallback. Callers of `primus_turbo.pytorch.ops` change nothing.
+The unit that competes is the implementation, not the technology: every Cell is a candidate of
+its own, next to the existing kernels. Callers of `primus_turbo.pytorch.ops` change nothing, and
+the dispatcher's order is the existing one. So far for the bf16 / fp16 / fp32 GEMM
+(`primus_turbo/pytorch/kernels/gemm/gemm_cell.py`).
 
-So far for the bf16 / fp16 / fp32 GEMM (`primus_turbo/pytorch/kernels/gemm/gemm_cell.py`), and off
-by default:
+| Selection | What runs |
+|---|---|
+| A pinned kernel ID: `PRIMUS_TURBO_GEMM_BACKEND="BF16:gemm/gfx950/bf16_nt_small_m_flydsl"`, or `set_gemm_backend(kernel=..., precision=...)` | that one Cell; a call it does not take raises. Needs no switch. |
+| A pinned backend: `BF16:FLYDSL` | the Cells of that technology in a fixed order, then the backend's existing kernel |
+| Auto-tune: `PRIMUS_TURBO_AUTO_TUNE=1` | every Cell that can run the call is timed by itself, together with the existing kernels; the fastest is cached for the shape |
+| Default and fallback | as a pinned backend, for the operator's default backend |
+
+Cells take part in the last three only when they are turned on, which is off by default:
 
 ```bash
 export PRIMUS_TURBO_KERNEL_CELLS=1        # every Cell found; or a comma-separated list of kernel IDs
 ```
 
-```python
-set_kernel_cells(True)                    # from primus_turbo.pytorch.kernels.gemm.gemm_cell
-```
-
-- For a call, the selected backend first offers the Cells of its technology and the device's
-  architecture that declare the layout and precision and whose `shapes` cover the call, the
-  most specialized (the narrowest declared shapes) first, or in the order of the list when Cells
-  are named. A Cell that refuses the call (outside its contract, nothing written) passes it on.
-  When no Cell takes it, the backend's existing kernel runs.
-- A technology that had no kernel in the dispatcher (HipKittens for the GEMM) is a backend made
-  of Cells only: it can be pinned or raced once Cells are on, and handles nothing while they are
-  off.
-- While Cells are off, every backend handles and runs exactly what it did before.
-- `dispatch_report()` names the backend; `cell_calls()` names the Cell under it.
-- Auto-tune races backends, each with its Cells in front. It does not yet race the Cells of one
-  backend against each other, and nothing picks a Cell from recorded results.
-- Not through Cells: accumulation into `out` (the fused weight-gradient pattern) and the
-  low-precision GEMMs, which run on the existing kernels.
+- **Which Cells can run a call** is decided before any is called: the device's architecture,
+  the manifest's `backend`, layout, precision and `shapes`, then the Cell's `supports`. A Cell
+  that still refuses passes the call on.
+- **The fixed order** of a backend's Cells is the order of the list when Cells are named,
+  otherwise the narrowest declared `shapes` first. It measures nothing: use auto-tune or a pin
+  to choose between two strategies on evidence.
+- **A technology that had no kernel in the dispatcher** (HipKittens for the GEMM) is a backend
+  made of Cells only.
+- **While Cells are off** every backend handles and runs exactly what it did before.
+- **Reports.** `dispatch_report()` names the backend (the technology); `cell_calls()`, and the
+  `cells` section of the dumped report, name the Cell that served the calls.
+- **Not through Cells:** accumulation into `out` (the fused weight-gradient pattern), which runs
+  on the existing kernels whatever is pinned, and the low-precision GEMMs. Nothing picks a Cell
+  from recorded results yet.
 
 ## Discovery and checking
 

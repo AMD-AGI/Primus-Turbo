@@ -155,3 +155,11 @@ def test_the_library_refuses_what_is_outside_the_contract():
             assert status != 0 and error.value, f"{symbol} accepted {what}"
     torch.cuda.synchronize()
     assert (out == 7.0).all()
+
+
+def test_supports_agrees_with_the_kernel():
+    cell = kernels.by_id(KERNEL)
+    shape = {"m": 300, "n": 520, "k": 100}
+    requests = [harness.request(shape, layout, precision) for layout in LAYOUTS for precision in PRECISIONS]
+    requests += [harness.request(shape, layout, contiguous=False) for layout in LAYOUTS]
+    harness.check_supports(cell, ENTRY, requests)

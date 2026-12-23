@@ -64,11 +64,16 @@ _GUARD_BITS = {"bf16": 0x7FA5, "fp16": 0x7FA5, "fp32": 0x7FA5A5A5}
 _QUIET_NAN = {"bf16": 0x7FC0, "fp16": 0x7E00, "fp32": 0x7FC00000}
 
 
+def _dtype_name(precision):
+    if precision not in PRECISIONS:
+        raise ValueError(f"precision must be one of {list(PRECISIONS)}, not {precision!r}")
+    return precision
+
+
 def _dtype(precision):
     import torch
 
-    if precision not in PRECISIONS:
-        raise ValueError(f"precision must be one of {list(PRECISIONS)}, not {precision!r}")
+    _dtype_name(precision)
     return {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
 
 
@@ -85,6 +90,63 @@ def _dims(shape, layout):
     if sorted(shape) != sorted(FIELDS) or not all(isinstance(shape[f], int) and shape[f] > 0 for f in FIELDS):
         raise ValueError(f"a GEMM shape gives a positive integer for each of {list(FIELDS)}, not {shape!r}")
     return ([shape[f] for f in LAYOUTS[layout][operand]] for operand in ("a", "b"))
+
+
+REQUEST_FIELDS = ("layout", "precision", *FIELDS, "contiguous")
+
+
+def request(shape, layout="NT", precision="bf16", contiguous=True):
+    """One GEMM call without its data, as a Cell's ``supports`` function receives it: the layout,
+    the precision, the shape fields, and whether both operands are contiguous."""
+    _dims(shape, layout)
+    _dtype_name(precision)
+    return {"layout": layout, "precision": precision, **shape, "contiguous": bool(contiguous)}
+
+
+def supported(cell, request):
+    """Whether ``cell`` is a candidate for ``request``: it declares the layout and the precision,
+    its ``shapes`` cover the shape, and its ``supports`` function, if it has one, agrees. Reads
+    the manifest and that function only: no framework and no GPU."""
+    from primus_turbo import kernels
+
+    if request["layout"] not in cell.layouts or request["precision"] not in cell.precisions:
+        return False
+    if not cell.covers({field: request[field] for field in FIELDS}):
+        return False
+    supports = kernels.supports(cell)
+    return supports is None or bool(supports(request))
+
+
+def check_supports(cell, entry, requests):
+    """A Cell's answers against what its kernel does: for each request, ``supported`` must be
+    true exactly when the entry takes a call of that request, and false exactly when it refuses
+    it (``ValueError``). ``entry`` is the callable, or one per layout. Raises ``AssertionError``
+    naming the requests where the two disagree."""
+    import torch
+
+    wrong = []
+    for item in requests:
+        shape = {field: item[field] for field in FIELDS}
+        try:
+            a, b = inputs(shape, item["layout"], item["precision"])
+        except ValueError:  # a precision or layout the operator does not have
+            assert not supported(cell, item), f"{cell.kernel_id} supports {item}"
+            continue
+        if not item["contiguous"]:  # the same values behind a stride of 2
+            wide = torch.zeros((a.shape[0], 2 * a.shape[1]), dtype=a.dtype, device=a.device)
+            wide[:, ::2] = a
+            a = wide[:, ::2]
+        out = torch.empty((shape["m"], shape["n"]), dtype=a.dtype, device=a.device)
+        call = entry[item["layout"]] if isinstance(entry, dict) else entry
+        try:
+            call(a, b, out)
+            taken = True
+        except ValueError:
+            taken = False
+        torch.cuda.synchronize()
+        if taken != supported(cell, item):
+            wrong.append(f"{item}: the kernel {'takes' if taken else 'refuses'} it")
+    assert not wrong, f"{cell.kernel_id}: supports disagrees with the kernel on " + "; ".join(wrong)
 
 
 def flops(shape):

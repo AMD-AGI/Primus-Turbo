@@ -19,6 +19,7 @@ contract: >-
   that is not a multiple of 64, m or n outside [1, 16384] and k outside [128, 16384]. Written and validated for
   gfx950; on another architecture it is outside its claim.
 entry: src/entry.py:gemm_nt
+supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]

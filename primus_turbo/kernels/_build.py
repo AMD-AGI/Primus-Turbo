@@ -264,3 +264,18 @@ def entry(cell, name=None):
     if function is None:
         raise BuildError(f"{cell.kernel_id}: {file} exports no symbol {symbol}")
     return harness.bind_native(function, cell, name)
+
+
+def supports(cell):
+    """The Cell's ``supports`` function (see the contract), or None when it declares none: then
+    every request its ``shapes`` cover is one to try."""
+    if isinstance(cell, str):
+        cell = _cell.by_id(cell)
+    ref = cell.manifest.get("supports")
+    if ref is None:
+        return None
+    if cell.root.resolve() != _cell.PACKAGE_ROOT.resolve():
+        raise BuildError(f"{cell.kernel_id}: supports is imported from this package only")
+    file, symbol = ref.rsplit(":", 1)
+    module = ".".join((cell.module, *Path(file).with_suffix("").parts))
+    return getattr(importlib.import_module(module), symbol)

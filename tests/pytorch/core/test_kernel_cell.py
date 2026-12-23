@@ -220,7 +220,9 @@ def test_shapes_exact_set_range_and_fallback(tmp_path, shapes, covered, not_cove
         ({"entry": {}}, "entry must be one reference, or a nonempty mapping"),
         ({"entry": {"Dispatch": "src/entry.py:f"}}, "entry must be one reference, or a nonempty mapping"),
         ({"entry": {"dispatch": "src/entry.py:f", "combine": "src/missing.py:g"}}, "entry.combine file"),
-        ({"supports": "src/entry.py:supports"}, "unknown key 'supports'"),
+        ({"supports": "src/missing.py:supports"}, "supports file src/missing.py not found"),
+        ({"supports": "supports"}, "supports must be 'src/<file>.py:<function>'"),
+        ({"supports": "tests/test_correctness.py:supports"}, "supports must be a Python file under src/"),
         (
             {"build": "hipcc -I$COMMON/hip/mfma src/k.cu -o $OUT/libcell.so"},
             "build uses $COMMON/hip/mfma without declaring the component",
@@ -1395,3 +1397,9 @@ def test_packaging_covers_every_file_of_the_cells_and_components():
             if path.is_file() and "__pycache__" not in path.parts and not packaged and path not in covered:
                 missing.append(path.relative_to(root).as_posix())
     assert missing == [], missing
+
+
+def test_supports_is_an_optional_reference_to_a_function_of_the_cell(tmp_path):
+    path = make_cell(tmp_path, supports="src/entry.py:gemm_nt")
+    assert kernels.load(path, tmp_path).manifest["supports"] == "src/entry.py:gemm_nt"  # load validates
+    assert "supports" not in kernels.load(make_cell(tmp_path, "gemm/gfx950/other"), tmp_path).manifest

@@ -91,6 +91,9 @@ class BackendType(Enum):
 class BackendChoice:
     backend: Optional[BackendType] = None
     auto_tune: bool = False
+    # A Kernel Cell (primus_turbo/kernels) by its kernel ID, "<operator>/<arch>/<cell>": the one implementation to
+    # run, where ``backend`` names a technology. Only for dispatchers that have Cells (``_kernel_backend``).
+    kernel: Optional[str] = None
 
 
 class GlobalBackendManager:
@@ -124,6 +127,8 @@ class GlobalBackendManager:
         name = name.strip().upper()
         if name == _AUTO_TUNE_HOLDER:
             return BackendChoice(auto_tune=True)
+        if "/" in name:  # a kernel ID; they are lowercase, and the env parser upper-cased it
+            return BackendChoice(kernel=name.lower())
         return BackendChoice(backend=BackendType[name])
 
     @classmethod
@@ -194,6 +199,7 @@ class GlobalBackendManager:
         backend: Optional[BackendType],
         precision: Optional[PrecisionType],
         auto_tune: bool,
+        kernel: Optional[str] = None,
     ) -> Dict[PrecisionType, BackendChoice]:
         """Build the per-precision table produced by one ``set_*_backend`` call.
 
@@ -203,7 +209,10 @@ class GlobalBackendManager:
         if auto_tune:
             assert backend is None, "Backend must be None when auto-tune is enabled"
 
-        choice = BackendChoice(backend=backend, auto_tune=auto_tune)
+        if kernel is not None:
+            assert backend is None and not auto_tune, "A kernel is pinned alone: no backend and no auto-tune"
+
+        choice = BackendChoice(backend=backend, auto_tune=auto_tune, kernel=kernel)
         if precision is None:
             return {p: choice for p in _PRECISION_TYPE_SET}
 
@@ -250,9 +259,12 @@ class GlobalBackendManager:
         backend: Optional[BackendType] = None,
         precision: Optional[PrecisionType] = None,
         auto_tune: bool = False,
+        kernel: Optional[str] = None,
     ) -> None:
-        """Set the GEMM backend in code."""
-        cls._gemm_backend = cls._updated_backend_table(cls._gemm_backend, backend, precision, auto_tune)
+        """Set the GEMM backend in code. ``kernel`` pins one Kernel Cell by its kernel ID instead of a backend."""
+        cls._gemm_backend = cls._updated_backend_table(
+            cls._gemm_backend, backend, precision, auto_tune, kernel
+        )
 
     @classmethod
     def set_grouped_gemm_backend(
@@ -588,6 +600,15 @@ def _record_dispatch(
     logger.info(f"[dispatch] {dispatcher.__name__} {shape!r} -> {backend_name} ({source_name})")
 
 
+# Further sections of the dumped report, by name: e.g. which Kernel Cell served the calls of a backend.
+_report_sections: Dict[str, Callable[[], Any]] = {}
+
+
+def register_report_section(name: str, section: Callable[[], Any]) -> None:
+    """Add ``section()`` to the JSON that ``dump_dispatch_report`` writes, under ``name``."""
+    _report_sections[name] = section
+
+
 def _register_dispatch_atexit() -> None:
     global _dispatch_atexit_registered
     if not _dispatch_atexit_registered:
@@ -631,6 +652,8 @@ def dispatch_report(by_shape: bool = False) -> List[Dict[str, Any]]:
 def dump_dispatch_report(path: str) -> None:
     """Write ``dispatch_report()`` and its per-shape rows to ``path`` as JSON."""
     report = {"totals": dispatch_report(), "shapes": dispatch_report(by_shape=True)}
+    for name, section in _report_sections.items():
+        report[name] = section()
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -778,6 +801,18 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         tuning_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Any:
+        # 0. User specified kernel: one Kernel Cell, for a dispatcher that has Cells
+        if user_backend_choice is not None and user_backend_choice.kernel is not None:
+            kernel_impl = cls._kernel_backend(user_backend_choice.kernel, **kwargs)
+            if kernel_impl is not None:
+                kernel_enum = cls._enum_for_impl(kernel_impl)
+                if kernel_enum is not None:
+                    _record_dispatch(cls, kernel_enum, DispatchSource.USER, kwargs)
+                return kernel_impl.execute(**kwargs)
+            user_backend_choice = (
+                None  # a call the pin does not apply to: dispatched as if nothing were pinned
+            )
+
         # 1. User specified backend (env or code) - highest priority
         if user_backend_choice is not None and user_backend_choice.backend is not None:
             user_backend_enum = user_backend_choice.backend
@@ -826,6 +861,13 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         raise ValueError(
             f"No compatible backend found for {cls.__name__} with inputs: {_format_kwargs(kwargs)}"
         )
+
+    @classmethod
+    def _kernel_backend(cls, kernel: str, **kwargs) -> Optional[Type[KernelBackend]]:
+        """The backend that runs the Kernel Cell ``kernel`` for these arguments, when the user pinned that Cell.
+        None for a call the pin does not apply to (it is then dispatched as if nothing were pinned); raises when the
+        Cell cannot run a call it applies to. A dispatcher that has Cells overrides this."""
+        raise ValueError(f"{cls.__name__} has no Kernel Cells: {kernel!r} cannot be pinned for it.")
 
     @classmethod
     def record_pick(

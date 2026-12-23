@@ -20,6 +20,7 @@ contract: >-
   there only.
 entry: libgemm_hipkittens_zero.so:gemm_nt
 build: bash src/build.sh
+supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]

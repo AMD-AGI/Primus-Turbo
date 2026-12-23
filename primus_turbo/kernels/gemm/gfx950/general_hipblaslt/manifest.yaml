@@ -27,6 +27,7 @@ entry:
 build: >-
   "$HIPCC" $ARCH_FLAGS -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -I"$ROCM_HOME/include" src/gemm.cpp
   -o "$OUT/libgemm_hipblaslt.so" -L"$ROCM_HOME/lib" -lhipblaslt -lamdhip64
+supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]

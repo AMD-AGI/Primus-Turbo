@@ -123,3 +123,23 @@ def test_refuses_what_is_outside_the_contract():
             pytest.fail(f"accepted {what}")
         torch.cuda.synchronize()
         assert (operands[2] == 7.0).all(), f"wrote to the output of {what}"
+
+
+def test_supports_agrees_with_the_kernel():
+    from primus_turbo import kernels
+
+    cell = kernels.by_id("gemm/gfx950/bf16_nt_one_group_flydsl")
+    request = harness.request
+    harness.check_supports(
+        cell,
+        gemm_nt,
+        [
+            request({"m": 300, "n": 520, "k": 128}),
+            request({"m": 1, "n": 7, "k": 192}, precision="fp16"),
+            request({"m": 300, "n": 520, "k": 200}),  # not a multiple of 64
+            request({"m": 300, "n": 520, "k": 64}),  # below the declared range
+            request({"m": 300, "n": 520, "k": 128}, contiguous=False),
+        ],
+    )
+    assert not harness.supported(cell, request({"m": 300, "n": 520, "k": 128}, layout="NN"))
+    assert not harness.supported(cell, request({"m": 300, "n": 520, "k": 128}, precision="fp32"))

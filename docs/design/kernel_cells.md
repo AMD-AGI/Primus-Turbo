@@ -65,14 +65,16 @@ day they are written.
 | Records (`results.jsonl`) | `primus_turbo/ops/records.py`; required keys checked | implemented |
 | Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to by default: `gemm/gfx950/bf16_nt_persistent_triton` (a copy of the production Triton GEMM), `gemm/gfx950/bf16_nt_one_group_flydsl` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/general_hipblaslt` (native: hipBLASLt behind a library the Cell builds), `gemm/gfx950/bf16_nt_zero_hipkittens` (native: a copy of the Zero* GEMM tile on HipKittens) and `gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton` |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by source hash; an entry is returned as a callable |
-| Dispatch, off by default | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | with `PRIMUS_TURBO_KERNEL_CELLS=1` each backend of the bf16 / fp16 / fp32 GEMM dispatcher (HIPBLASLT, TRITON, FLYDSL, and HIPKITTENS, which is Cells only) offers the Cells of its technology before its existing kernel; backend selection (pin, auto-tune, default, fallback) is the existing one |
+| Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM each Cell is a candidate of its own: pinned by kernel ID, timed by itself in auto-tune, or run by the backend of its technology before that backend's existing kernel. Off by default (`PRIMUS_TURBO_KERNEL_CELLS`), except a pinned kernel ID |
 
 Not changed: every public API of PyTorch and JAX, the default execution path, the build
 (`setup.py`, `csrc/`), packaging, the CI workflows, the DeepEP, ZeroEP and JAX runtimes, and every
 existing kernel, test and benchmark file. Changed additively, off by default: the backends of the
 bf16 GEMM dispatcher are wrapped so that they can offer Cells (while Cells are off a wrapped
 backend is the class it wraps), `BackendType.HIPKITTENS` is registered there as a backend made of
-Cells, and `primus_turbo/common/envs.py` declares `PRIMUS_TURBO_KERNEL_CACHE` and
+Cells, `primus_turbo/pytorch/core/backend.py` lets a backend choice name a kernel ID (a
+dispatcher without Cells refuses one) and lets the dumped dispatch report carry further sections,
+and `primus_turbo/common/envs.py` declares `PRIMUS_TURBO_KERNEL_CACHE` and
 `PRIMUS_TURBO_KERNEL_CELLS`.
 `tools/check_arch_layout.py` skips `primus_turbo/kernels/`, because a Cell declares its
 architecture in its own manifest; it checks everything else exactly as before. Two pre-commit hooks
@@ -271,8 +273,9 @@ These are intentions recorded so that Cells written now do not paint them out. E
   package files that would become central lists. Native builds are shipped on request.
 - **CI for Cell-local tests (phase 3, with the pilot migration).** A GPU job that runs the tests
   of the Cells a PR touches, on the architectures they claim.
-- **Dispatch (phase 4, started).** The backends of the bf16 / fp16 / fp32 GEMM offer the Cells
-  of their technology, off by default (`PRIMUS_TURBO_KERNEL_CELLS`). Still to come: the same for
-  the other GEMM precisions and operators, accumulation into `out`, the request type and the
-  `supports` key, racing the Cells of one backend against each other, selection from recorded
-  results, and turning Cells on by default.
+- **Dispatch (phase 4, started).** For the bf16 / fp16 / fp32 GEMM a Cell can be pinned by its
+  kernel ID, is an auto-tune candidate of its own, and is run by the backend of its technology,
+  filtered by `shapes` and its `supports` function. Still to come: the same for the other GEMM
+  precisions and operators, accumulation into `out`, a persisted tune result or a selection
+  from recorded results (auto-tune pays for every candidate at the first call of a shape),
+  strides in the tune key, and turning Cells on by default.
