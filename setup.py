@@ -145,6 +145,7 @@ KERNEL_CELL_PACKAGE_DATA = [
     "kernels/*/*/*/results.jsonl",
     "kernels/*/*/*/src/*",
     "kernels/*/*/*/src/*/*",
+    "kernels/*/*/*/src/*/*/*",
     "kernels/*/*/*/tests/*.py",
     "kernels/*/*/*/benchmark/*.py",
     "common/README.md",
