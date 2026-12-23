@@ -85,6 +85,10 @@ class BackendType(Enum):
     # fallen back to per op (where the two are bit-identical; an op whose FLYDSL entry only matches within tolerance
     # never races them). Accepted wherever a backend name is: "flydsl_hybrid".
     FLYDSL_HYBRID = auto()
+    # Kernel Cells (primus_turbo/kernels). Opt-in: an op that registers it runs a Cell only when this backend is
+    # pinned and the Cells are named (for GEMM: PRIMUS_TURBO_GEMM_CELLS); it is never a default, a fallback or an
+    # auto-tune candidate. Accepted wherever a backend name is: "cell".
+    CELL = auto()
 
 
 @dataclass

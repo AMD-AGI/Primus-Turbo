@@ -38,8 +38,9 @@ behind a library the Cell builds),
 [`gemm/gfx950/hipkittens_zero`](gemm/gfx950/hipkittens_zero/manifest.yaml) (a copy of the Zero*
 GEMM tile on HipKittens, a HIP kernel the Cell compiles) and
 [`gemm_fp8_tensorwise/gfx950/triton_persistent`](gemm_fp8_tensorwise/gfx950/triton_persistent/manifest.yaml).
-Native Cells are [built and loaded](#building-and-loading) by a shared tool. No public operator
-dispatches to a Cell yet, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
+Native Cells are [built and loaded](#building-and-loading) by a shared tool. The public bf16 /
+fp16 / fp32 GEMM runs on Cells [when asked to](#using-cells-from-a-public-operator) and not
+otherwise, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
 `pytorch/kernels/`, `jax/`, `csrc/`) are unchanged and remain where existing kernels live. See the
 [migration guide](../../docs/design/kernel_cells.md).
 
@@ -354,6 +355,33 @@ gemm_nt(a, b, out)
   change to the Cell's kernel would silently not run.
 - **Not selection.** `entry` loads the Cell it is given. It does not choose a Cell, check a
   request against the contract, or fall back to another implementation.
+
+## Using Cells from a public operator
+
+The bf16 / fp16 / fp32 GEMM (`primus_turbo.pytorch.ops.gemm`) has an opt-in backend,
+`BackendType.CELL` (`primus_turbo/pytorch/kernels/gemm/gemm_cell.py`). It is used only when the
+user pins it and names the Cells, in the order to try them:
+
+```bash
+export PRIMUS_TURBO_GEMM_BACKEND="BF16:CELL"
+export PRIMUS_TURBO_GEMM_CELLS="gemm/gfx950/hipkittens_zero,gemm/gfx950/hipblaslt"
+```
+
+```python
+GlobalBackendManager.set_gemm_backend(BackendType.CELL, PrecisionType.BF16_FP16_FP32)
+set_gemm_cells(["gemm/gfx950/hipkittens_zero", "gemm/gfx950/hipblaslt"])   # from ...kernels.gemm.gemm_cell
+```
+
+- For each call, the named Cells that declare its layout and precision and whose `shapes` cover
+  it are tried in order; a Cell that refuses the call (outside its contract, nothing written)
+  passes it to the next. The forward and the two backward GEMMs of the operator are three
+  layouts, so the named Cells must cover NT, NN and TN between them for a training step.
+- A call none of them takes raises. It is never sent to a backend that is not a Cell.
+- Without the pin the backend handles nothing: it is not a default, a fallback or an auto-tune
+  candidate, and the dispatcher behaves exactly as before.
+- The order is the user's. Nothing ranks Cells or picks one from recorded results yet.
+- Not through Cells: accumulation into `out` (the fused weight-gradient pattern), which the
+  backend reports as unsupported, and the low-precision GEMMs, which have no CELL backend yet.
 
 ## Discovery and checking
 

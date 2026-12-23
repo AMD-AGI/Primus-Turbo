@@ -54,7 +54,7 @@ every line.
 
 | Operator | Module | Frameworks | Layouts | Precisions |
 |---|---|---|---|---|
-| `gemm` | [`gemm.py`](gemm.py) | PyTorch (`fn(a, b, out)` on torch tensors) | NT, NN, TN | bf16, fp16 |
+| `gemm` | [`gemm.py`](gemm.py) | PyTorch (`fn(a, b, out)` on torch tensors) | NT, NN, TN | bf16, fp16, fp32 |
 | `gemm_fp8_tensorwise` | [`gemm_fp8_tensorwise.py`](gemm_fp8_tensorwise.py) | PyTorch (`fn(a, a_scale_inv, b, b_scale_inv, out)`: E4M3 operands with one float32 scale each, bfloat16 output) | NT, NN, TN | fp8_e4m3 |
 
 **Native entries.** `gemm.py` also defines the C signature of a native GEMM entry

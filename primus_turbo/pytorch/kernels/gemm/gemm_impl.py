@@ -19,6 +19,7 @@ from primus_turbo.pytorch.core.backend import (
     TuneCache,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.kernels.gemm.gemm_cell import GEMMCellBackend
 from primus_turbo.triton.gemm.gemm_kernel import gemm_triton_kernel
 
 _COMMON_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
@@ -152,6 +153,8 @@ _GEMM_BACKENDS = {
     BackendType.HIPBLASLT: BackendEntry(GEMMHipBLASLtBackend),
     BackendType.TRITON: BackendEntry(GEMMTritonBackend),
     BackendType.FLYDSL: BackendEntry(GEMMFlyDSLBackend),
+    # Opt-in: handles nothing unless CELL is pinned (see gemm_cell.py), so it is not a fallback either.
+    BackendType.CELL: BackendEntry(GEMMCellBackend, autotune=False),
 }
 
 

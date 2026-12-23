@@ -34,7 +34,11 @@ def test_operands_have_the_shapes_of_the_layout(layout, precision):
     a, b = harness.inputs(SHAPE, layout, precision)
     assert tuple(a.shape) == tuple(SHAPE[f] for f in harness.LAYOUTS[layout]["a"])
     assert tuple(b.shape) == tuple(SHAPE[f] for f in harness.LAYOUTS[layout]["b"])
-    assert a.dtype == b.dtype == {"bf16": torch.bfloat16, "fp16": torch.float16}[precision]
+    assert (
+        a.dtype
+        == b.dtype
+        == {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
+    )
     again = harness.inputs(SHAPE, layout, precision)
     assert torch.equal(a, again[0]) and torch.equal(b, again[1])
     assert tuple(harness.reference(a, b, layout).shape) == (SHAPE["m"], SHAPE["n"])
@@ -106,6 +110,8 @@ def _wrong_kernels(layout):
 @pytest.mark.parametrize("precision", harness.PRECISIONS)
 @pytest.mark.parametrize("wrong", sorted(_wrong_kernels("NT")))
 def test_a_wrong_kernel_fails(wrong, precision):
+    if (wrong, precision) == ("low_precision", "fp32"):
+        pytest.skip("accumulating an fp32 GEMM in fp32 is the operation, not a defect")
     fn, failed_check = _wrong_kernels("NT")[wrong]
     result = harness.check(fn, SHAPE, "NT", precision)
     assert result["status"] == "fail" and result["checks"][failed_check] is False, result

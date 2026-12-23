@@ -33,6 +33,7 @@ from primus_turbo.ops import records
 KERNEL = "gemm/gfx950/flydsl_one_group"
 CELL_DIR = Path(__file__).resolve().parents[1]
 LAYOUT = "NT"
+PRECISIONS = ("bf16", "fp16")  # the Cell's, not every precision of the harness
 SHAPES = [  # (m, n, k)
     (2048, 4096, 4096),  # Llama-3 8B at 2048 tokens: attention projections
     (2048, 14336, 4096),  # MLP up
@@ -59,7 +60,7 @@ BASELINES = {"triton_persistent": triton_persistent, "hipblaslt": hipblaslt, "to
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--record", action="store_true", help="append the results to results.jsonl")
-    parser.add_argument("--precision", choices=harness.PRECISIONS, action="append")
+    parser.add_argument("--precision", choices=PRECISIONS, action="append")
     args = parser.parse_args()
     if tuple(torch.cuda.get_device_capability()) != (9, 5):
         sys.exit("this Cell is written and validated for gfx950")
@@ -70,7 +71,7 @@ def main():
     print(f"{KERNEL} on {environment['gpu']} ({environment['arch']}), {environment['versions']}")
     print(f"protocol {harness.PROTOCOL['name']}; median ns per call, and TFLOP/s")
     failed = False
-    for precision in args.precision or harness.PRECISIONS:
+    for precision in args.precision or PRECISIONS:
         for m, n, k in SHAPES:
             shape = {"m": m, "n": n, "k": k}
             verdict = harness.check(gemm_nt, shape, LAYOUT, precision)

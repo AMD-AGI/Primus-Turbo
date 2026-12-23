@@ -1,7 +1,7 @@
 operator: gemm
 arch: gfx950
 backend: hipblaslt
-precision: [bf16, fp16]
+precision: [bf16, fp16, fp32]
 frameworks: [pytorch]
 abi: c
 layout: [NT, NN, TN]
@@ -11,7 +11,7 @@ contract: >-
   Three C functions with the native GEMM signature of primus_turbo/ops/gemm.py, one per layout:
   gemm_nt (a [m, k], b [n, k], out = a @ b.T), gemm_nn (a [m, k], b [k, n], out = a @ b) and
   gemm_tn (a [k, m], b [k, n], out = a.T @ b). a, b and out are dense row-major device buffers
-  of one precision (bf16 or fp16), out [m, n] preallocated and overlapping neither operand;
+  of one precision (bf16, fp16 or fp32), out [m, n] preallocated and overlapping neither operand;
   accumulated in fp32 by hipBLASLt, every element of out overwritten. The work is enqueued on the
   given stream of the calling thread's current device and not synchronized. A nonzero status,
   with nothing written, for a null buffer, an unknown precision (1), m, n or k outside
@@ -44,7 +44,7 @@ provenance:
     - csrc/kernels/gemm/hipblaslt_gemm.cu
     - csrc/pytorch/gemm/hipblaslt_gemm.cpp
   changes: >-
-    bf16 and fp16 only, beta = 0, out always given; C entries per layout instead of transpose
+    bf16, fp16 and fp32 with an output of the operands' precision, beta = 0, out always given; C entries per layout instead of transpose
     flags; own hipBLASLt handle per device and a persistent 64 MiB workspace per (device, stream)
     instead of torch's handle and a workspace tensor allocated per call; errors are returned as a
     status and a message instead of thrown.

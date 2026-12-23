@@ -103,15 +103,15 @@ def test_refuses_what_is_outside_the_contract():
         "operands that are not on a GPU": cpu,
         "an operand that is not contiguous": (wide[:, ::2], b, out),
     }
-    by_the_library = {  # a nonzero status, raised as RuntimeError
+    by_the_library = {  # status 2 (outside the contract), raised as ValueError too
         "m that is not a multiple of 256": _operands(m=255),
         "an odd n": _operands(n=47),
         "k that is not a multiple of 8": _operands(k=36),
         "k above the claimed range": _operands(k=16392),
     }
-    for refused, error in ((by_the_binding, ValueError), (by_the_library, RuntimeError)):
+    for refused in (by_the_binding, by_the_library):
         for what, operands in refused.items():
-            with pytest.raises(error):
+            with pytest.raises(ValueError):
                 gemm_nt(*operands)
                 pytest.fail(f"accepted {what}")
             torch.cuda.synchronize()

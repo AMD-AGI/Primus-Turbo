@@ -100,12 +100,12 @@ struct Matrix {
 // D[rows_d x cols_d] = op(x) * op(y) in hipBLASLt's column-major terms, fp32 accumulation.
 int32_t matmul(const Matrix &x, const Matrix &y, void *out, int64_t rows_d, int64_t cols_d,
                int32_t precision, void *stream_, char *error, int64_t error_size) {
-    if (precision != 0 && precision != 1) {
-        return fail(BAD_ARGUMENT, error, error_size, "precision is 0 (bf16) or 1 (fp16)");
+    if (precision < 0 || precision > 2) {
+        return fail(BAD_ARGUMENT, error, error_size, "precision is 0 (bf16), 1 (fp16) or 2 (fp32)");
     }
-    const hipDataType type      = precision == 0 ? HIP_R_16BF : HIP_R_16F;
-    hipStream_t       stream    = static_cast<hipStream_t>(stream_);
-    hipblasLtHandle_t handle    = nullptr;
+    const hipDataType type   = precision == 0 ? HIP_R_16BF : precision == 1 ? HIP_R_16F : HIP_R_32F;
+    hipStream_t       stream = static_cast<hipStream_t>(stream_);
+    hipblasLtHandle_t handle = nullptr;
     void             *workspace = nullptr;
     if (!state(stream, &handle, &workspace)) {
         return fail(RUNTIME, error, error_size,

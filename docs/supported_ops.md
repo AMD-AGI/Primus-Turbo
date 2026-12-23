@@ -188,7 +188,7 @@ registration order, with the arch / format limits from each backend's `can_handl
 
 | Op | Backends |
 |---|---|
-| `gemm` | HIPBLASLT, TRITON |
+| `gemm` | HIPBLASLT, TRITON; CELL (opt-in: the Kernel Cells named in `PRIMUS_TURBO_GEMM_CELLS`, see `primus_turbo/kernels/README.md`) |
 | `gemm_fp8` | TURBO (MXFP8, gfx950), HIPBLASLT (tensorwise; MXFP8 on gfx950 only), CK (tensorwise / rowwise / blockwise; not gfx1250), TRITON (tensorwise / rowwise / blockwise), FLYDSL (tensorwise / MXFP8 on gfx950; MXFP8 on gfx1250) |
 | `gemm_fp4` | AITER (gfx950, NT layout), HIPBLASLT (not gfx942), FLYDSL (gfx950) |
 | `gemm_fp6` | FLYDSL (default, native kernel; gfx950), FLYDSL_HYBRID (opt-in: FlyDSL kernels with a generated asm hot loop, used and auto-tuned only where a pin, `Float6QuantConfig.default_backend` or an MXFP6 autotune request (`fp6:autotune`) names it; `PRIMUS_TURBO_AUTO_TUNE=1` alone does not; gfx950), AITER (gfx950) |

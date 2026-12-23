@@ -32,7 +32,7 @@ if _build.hipcc() is None:
 
 KERNEL = "gemm/gfx950/hipblaslt"
 LAYOUTS = ("NT", "NN", "TN")
-PRECISIONS = ("bf16", "fp16")
+PRECISIONS = ("bf16", "fp16", "fp32")
 LO, HI = 1, 16384  # the claimed range of m, n and k
 ENTRY = {layout: kernels.entry(KERNEL, layout.lower()) for layout in LAYOUTS}
 
@@ -52,7 +52,7 @@ SHAPES = [
 
 
 def _dtype(precision):
-    return {"bf16": torch.bfloat16, "fp16": torch.float16}[precision]
+    return {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
 
 
 @pytest.mark.parametrize("precision", PRECISIONS)
@@ -101,12 +101,12 @@ def _operands(m=64, n=48, k=32, dtype=torch.bfloat16, device="cuda"):
 
 def test_the_binding_refuses_what_is_outside_the_contract():
     a, b, out = _operands()
-    f32 = _operands(dtype=torch.float32)
+    f64 = _operands(dtype=torch.float64)
     f16 = _operands(dtype=torch.float16)
     cpu = _operands(device="cpu")
     wide = torch.ones((64, 64), dtype=a.dtype, device=a.device)
     refused = {
-        "another dtype": f32,
+        "another dtype": f64,
         "mixed dtypes": (a, f16[1], out),
         "an output of another dtype": (a, b, f16[2]),
         "k that does not agree": (a, b[:, :-1].contiguous(), out),
@@ -145,7 +145,7 @@ def test_the_library_refuses_what_is_outside_the_contract():
         function.argtypes += [ctypes.c_char_p, ctypes.c_int64]
         pointers = (a.data_ptr(), b.data_ptr(), out.data_ptr())
         cases = {
-            "an unknown precision": (*pointers, 64, 48, 32, 2, stream),
+            "an unknown precision": (*pointers, 64, 48, 32, 3, stream),
             "a dimension above the range": (*pointers, 64, 48, HI + 1, 0, stream),
             "a dimension of zero": (*pointers, 0, 48, 32, 0, stream),
             "a null output": (pointers[0], pointers[1], None, 64, 48, 32, 0, stream),

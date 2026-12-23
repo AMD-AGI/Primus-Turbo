@@ -63,12 +63,16 @@ day they are written.
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
 | Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/gemm.py` (GEMM, PyTorch, bf16 and fp16) | implemented; called by a Cell's tests and benchmark |
 | Records (`results.jsonl`) | `primus_turbo/ops/records.py`; required keys checked | implemented |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to: `gemm/gfx950/triton_persistent` (a copy of the production Triton GEMM), `gemm/gfx950/flydsl_one_group` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/hipblaslt` (native: hipBLASLt behind a library the Cell builds), `gemm/gfx950/hipkittens_zero` (native: a copy of the Zero* GEMM tile on HipKittens) and `gemm_fp8_tensorwise/gfx950/triton_persistent` |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to by default: `gemm/gfx950/triton_persistent` (a copy of the production Triton GEMM), `gemm/gfx950/flydsl_one_group` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/hipblaslt` (native: hipBLASLt behind a library the Cell builds), `gemm/gfx950/hipkittens_zero` (native: a copy of the Zero* GEMM tile on HipKittens) and `gemm_fp8_tensorwise/gfx950/triton_persistent` |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by source hash; an entry is returned as a callable |
+| Opt-in dispatch | `BackendType.CELL`, `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | the public bf16 / fp16 / fp32 GEMM runs on the Cells the user names (`PRIMUS_TURBO_GEMM_BACKEND="BF16:CELL"`, `PRIMUS_TURBO_GEMM_CELLS`) and only then |
 
-Not changed: every public API of PyTorch and JAX, the dispatchers and `BackendType`, the default
-execution path, the build (`setup.py`, `csrc/`), packaging, the CI workflows, the DeepEP, ZeroEP
-and JAX runtimes, and every existing kernel, test and benchmark file.
+Not changed: every public API of PyTorch and JAX, the default execution path, the build
+(`setup.py`, `csrc/`), packaging, the CI workflows, the DeepEP, ZeroEP and JAX runtimes, and every
+existing kernel, test and benchmark file. Changed additively, off by default: `BackendType` has a
+new last member `CELL`, the bf16 GEMM dispatcher registers the opt-in Cell backend (which handles
+no call unless pinned), and `primus_turbo/common/envs.py` declares `PRIMUS_TURBO_KERNEL_CACHE` and
+`PRIMUS_TURBO_GEMM_CELLS`.
 `tools/check_arch_layout.py` skips `primus_turbo/kernels/`, because a Cell declares its
 architecture in its own manifest; it checks everything else exactly as before. Two pre-commit hooks
 are added (`check-kernel-cells`, `test-kernel-cells`); CI's lint job runs them with the others.
@@ -158,7 +162,7 @@ to the order of work and the judgment calls; the rules themselves are in
 | `benchmark/ops/training/bench_<op>_turbo.py` | the Cell's `benchmark/` (operator-level benchmarks stay) |
 | Primitives in `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` (instruction wrappers, buffer and LDS access, barriers) | components under `primus_turbo/common/<technology>/` (`flydsl/buffer_ops` and `flydsl/prims` exist, as copies; the originals stay in place for the existing kernels); a primitive that is not a component yet is listed in the Cell's `legacy_deps` |
 | Algorithm in those trees: tiles, main loops, pipelines, tile selection and tuning heuristics | copied into each Cell that uses it, with `provenance`; never a component |
-| `primus_turbo/pytorch/kernels/**/_impl.py` dispatch | unchanged; opt-in Cell selection is phase 4 |
+| `primus_turbo/pytorch/kernels/**/_impl.py` dispatch | unchanged by default; the bf16 GEMM dispatcher has the opt-in `CELL` backend, the others not yet |
 
 `primus_turbo/kernels/` holds kernel implementations. It is unrelated to
 `primus_turbo/pytorch/kernels/`, the frontend's dispatch layer, which keeps its name and role.

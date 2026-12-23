@@ -39,12 +39,14 @@ LAYOUTS = {
     "NN": {"a": ("m", "k"), "b": ("k", "n")},  # out = a @ b
     "TN": {"a": ("k", "m"), "b": ("k", "n")},  # out = a.T @ b
 }
-PRECISIONS = ("bf16", "fp16")
+PRECISIONS = ("bf16", "fp16", "fp32")
 # A bf16 result carries 8 significant bits and an fp16 result 11; the bounds leave about 4 ulp for
-# the rounding of the result and the order of the fp32 accumulation.
+# the rounding of the result and the order of the fp32 accumulation. An fp32 result is the fp32
+# accumulation itself: its bound is for the rounding of up to 16384 products in any order.
 TOLERANCE = {
     "bf16": {"rtol": 1 / 128, "atol_rms_fraction": 1 / 128, "min_snr_db": 40.0},
     "fp16": {"rtol": 1 / 1024, "atol_rms_fraction": 1 / 1024, "min_snr_db": 58.0},
+    "fp32": {"rtol": 1 / 16384, "atol_rms_fraction": 1 / 16384, "min_snr_db": 90.0},
 }
 PROTOCOL = {
     "name": "gemm-latency-v1",
@@ -56,8 +58,10 @@ PROTOCOL = {
     "order": "interleaved, reversed every other round",
 }
 GUARD = 4096  # elements on each side of the output
-_GUARD_BITS = 0x7FA5  # a NaN payload no kernel computes
-_QUIET_NAN = {"bf16": 0x7FC0, "fp16": 0x7E00}  # what the output holds before the kernel runs
+# Per precision: the bits of a guard element (a NaN payload no kernel computes) and of an output
+# element before the kernel runs (a quiet NaN).
+_GUARD_BITS = {"bf16": 0x7FA5, "fp16": 0x7FA5, "fp32": 0x7FA5A5A5}
+_QUIET_NAN = {"bf16": 0x7FC0, "fp16": 0x7E00, "fp32": 0x7FC00000}
 
 
 def _dtype(precision):
@@ -65,7 +69,14 @@ def _dtype(precision):
 
     if precision not in PRECISIONS:
         raise ValueError(f"precision must be one of {list(PRECISIONS)}, not {precision!r}")
-    return {"bf16": torch.bfloat16, "fp16": torch.float16}[precision]
+    return {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
+
+
+def _bits(precision):
+    """The integer dtype with the element size of the precision."""
+    import torch
+
+    return torch.int32 if precision == "fp32" else torch.int16
 
 
 def _dims(shape, layout):
@@ -154,13 +165,14 @@ def guarded_out(m, n, precision="bf16", device=None):
     import torch
 
     device = torch.device("cuda" if device is None else device)
-    buf = torch.full((m * n + 2 * GUARD,), _GUARD_BITS, dtype=torch.int16, device=device)
+    buf = torch.full((m * n + 2 * GUARD,), _GUARD_BITS[precision], dtype=_bits(precision), device=device)
     buf[GUARD : GUARD + m * n] = _QUIET_NAN[precision]
     return buf, buf[GUARD : GUARD + m * n].view(_dtype(precision)).view(m, n)
 
 
 def guard_intact(buf, elements):
-    return bool((buf[:GUARD] == _GUARD_BITS).all() and (buf[GUARD + elements :] == _GUARD_BITS).all())
+    bits = _GUARD_BITS["fp32" if buf.element_size() == 4 else "bf16"]
+    return bool((buf[:GUARD] == bits).all() and (buf[GUARD + elements :] == bits).all())
 
 
 def check(fn, shape, layout="NT", precision="bf16", seed=20261222, device=None):
@@ -186,7 +198,7 @@ def check(fn, shape, layout="NT", precision="bf16", seed=20261222, device=None):
         "checks": checks,
         "metrics": metrics,
         "observations": {
-            "bitwise_repeatable": bool(torch.equal(out.view(torch.int16), again.view(torch.int16)))
+            "bitwise_repeatable": bool(torch.equal(out.view(_bits(precision)), again.view(_bits(precision))))
         },
     }
 
@@ -251,7 +263,10 @@ def bench(fns, shape, layout="NT", precision="bf16", seed=7, device=None):
 # of that entry and out [m, n]; precision is an index into PRECISIONS; stream is the hipStream_t to
 # enqueue on, on the calling thread's current device. It returns 0 after enqueueing the work, or a
 # nonzero status after writing nothing, with a message in error (NUL-terminated, at most
-# error_size bytes).
+# error_size bytes): 1 for an invalid argument, 2 for a request outside the Cell's contract (both
+# become ValueError, as a Python entry raises), any other value for a failure at run time
+# (RuntimeError).
+STATUS_BAD_ARGUMENT, STATUS_OUT_OF_CONTRACT = 1, 2
 NATIVE_SIGNATURE = (
     "int32_t f(const void *a, const void *b, void *out, int64_t m, int64_t n, int64_t k, "
     "int32_t precision, void *stream, char *error, int64_t error_size)"
@@ -265,7 +280,8 @@ def bind_native(function, cell, name="entry"):
     The binding does what a C function cannot ask a framework: it takes the layout from the entry
     name (or the Cell's only layout), checks that the operands are dense 2-D tensors of one of the
     Cell's precisions on one GPU with agreeing shapes (``ValueError``, nothing written), and passes
-    their addresses and torch's current stream. A nonzero status becomes ``RuntimeError``."""
+    their addresses and torch's current stream. A nonzero status becomes ``ValueError`` (the
+    request is outside the contract, nothing was written) or ``RuntimeError`` (a failure)."""
     import ctypes
 
     import torch
@@ -310,7 +326,9 @@ def bind_native(function, cell, name="entry"):
             with torch.cuda.device(a.device):
                 status = call()
         if status:
-            raise RuntimeError(f"{label}: status {status}: {error.value.decode(errors='replace')}")
+            refused = status in (STATUS_BAD_ARGUMENT, STATUS_OUT_OF_CONTRACT)
+            message = f"{label}: status {status}: {error.value.decode(errors='replace')}"
+            raise ValueError(message) if refused else RuntimeError(message)
 
     fn.__name__ = f"gemm_{layout.lower()}"
     return fn
