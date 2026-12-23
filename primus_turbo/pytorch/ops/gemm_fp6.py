@@ -392,11 +392,7 @@ def _gemm_fp6_a6w4(
             "the A6W4 forward (Float6QuantConfig fprop_weight_format=E2M1_X2) takes a [M, K] by a [N, K] weight: "
             f"needs trans_a=False and trans_b=True, got trans_a={trans_a}, trans_b={trans_b}."
         )
-    if fuse_bgrad_accum_pattern is not None:
-        raise ValueError(
-            f"fuse_bgrad_accum_pattern={fuse_bgrad_accum_pattern!r} is not supported by the A6W4 forward "
-            "(Float6QuantConfig fprop_weight_format=E2M1_X2): its weight gradient is returned, not accumulated into main_grad."
-        )
+    _refuse_a6w4_main_grad(fuse_bgrad_accum_pattern)
     # gfx950 only (the FlyDSL A6W4 GEMM and packers); the A6W6 packer and aiter's a6w6 are not needed.
     if not is_gfx950_device(a.device):
         raise RuntimeError(
