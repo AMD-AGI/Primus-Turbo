@@ -6,16 +6,18 @@
 
 """ffn_down_gated_residual with ``config=``: the FP8 mode, on the tensorwise FP8 GEMMs of ``linear_fp8``.
 
-Checked against the unfused FP8 block, ``linear_fp8`` followed by the gated residual: the output, the input gradient
-and the residual gradient bitwise, the bias gradient to rounding. The weight and gate gradients come from per-batch FP8
-products of the output gradient (not of gate * output gradient, as in the unfused block), so they are checked against
-an fp64 reference: dW with an error no larger than the unfused block's, dgate within the error of the unfused block's
-FP8 gradient product. Also: both reduce paths (one batch element and
-several), the operators' fakes, ``torch.compile`` (one graph, bitwise equal to eager), selective activation
-checkpointing (the kept operator's GEMM is not recomputed), what the backward saves, the backend from the config, and
-the input checks.
+Checked against the unfused FP8 block, ``linear_fp8`` followed by the gated residual, in both backward layouts
+(``gemm_fp8``'s NT and NN / TN, forced through its layout helper), at the default shape and at one with S not a
+multiple of 32 or 16 and a larger non-power-of-two F, for one to five batch elements: the output, the input gradient
+and the residual gradient bitwise, the bias gradient to rounding, and with one batch element and a unit gate the weight
+gradient bitwise. The weight and gate gradients come from per-batch FP8 products of the output gradient (not of
+gate * output gradient, as in the unfused block), so they are checked against an fp64 reference. Also: the backward
+runs only the GEMMs the needed gradients ask for, the operators' fakes, ``torch.compile`` (one graph, bitwise equal to
+eager), selective activation checkpointing (the kept operator's GEMM is not recomputed), what the backward saves, the
+backend from the config, and the input checks.
 """
 
+import importlib
 import sys
 
 import pytest
@@ -41,25 +43,37 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 
 S, Fd, D = 256, 512, 384
 NAMES = ("a", "weight", "bias", "resid", "gate")
+_gemm_fp8_module = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
 
 
-def _inputs(B=3, bias=True, seed=0):
+@pytest.fixture(params=[False, True], ids=["nn_tn", "nt"])
+def nt_bwd(request, monkeypatch):
+    """The backward layout of ``gemm_fp8``, and so of ``linear_fp8`` and of this operator, forced through
+    ``gemm_fp8``'s helper: NT GEMMs against transposed FP8 operands (gfx950's choice) or NN and TN (gfx942's)."""
+    monkeypatch.setattr(
+        _gemm_fp8_module, "_deter_use_nt_layout_gemm_in_bwd", lambda trans_a, trans_b: request.param
+    )
+    return request.param
+
+
+def _inputs(B=3, bias=True, seed=0, shape=(S, Fd, D)):
+    S_, F_, D_ = shape
     g = torch.Generator(device="cuda").manual_seed(seed)
 
     def mk(*shape, scale=1.0, dtype=torch.bfloat16):
         return (torch.randn(*shape, generator=g, device="cuda") * scale).to(dtype)
 
-    a = mk(B, S, Fd)
-    w = mk(D, Fd, scale=Fd**-0.5)
-    b = mk(D, scale=0.1) if bias else None
-    resid = mk(B, S, D)
-    gate = mk(B, 1, D, dtype=torch.float32)
-    grad = mk(B, S, D)
+    a = mk(B, S_, F_)
+    w = mk(D_, F_, scale=F_**-0.5)
+    b = mk(D_, scale=0.1) if bias else None
+    resid = mk(B, S_, D_)
+    gate = mk(B, 1, D_, dtype=torch.float32)
+    grad = mk(B, S_, D_)
     return (a, w, b, resid, gate), grad
 
 
-def _unfused(a, w, b, resid, gate, config=None, dgrad_nt=False):
-    y = linear_fp8(a, w, b, config, dgrad_nt=dgrad_nt)
+def _unfused(a, w, b, resid, gate, config=None):
+    y = linear_fp8(a, w, b, config)
     return (resid.float() + y.float() * gate).to(resid.dtype)
 
 
@@ -79,15 +93,20 @@ def _config(fmt=Format.HYBRID, backend=None):
     return Float8QuantConfig(format=fmt, default_backend=backend)
 
 
-@pytest.mark.parametrize("B", [1, 3])
+# (S, F, D): the default; S not a multiple of 32 (the dy kernel's row tile) or 16, which is the K of the per-batch
+# products; a non-power-of-two F well above the default (the reduce kernels hold a row padded to a power of two)
+SHAPES = [(S, Fd, D), (300, 2896, 384)]
+
+
+@pytest.mark.parametrize("B", [1, 3, 5])
 @pytest.mark.parametrize("fmt", [Format.E4M3, Format.HYBRID], ids=["e4m3", "hybrid"])
 @pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
-@pytest.mark.parametrize("dgrad_nt", [False, True], ids=["dgrad_nn", "dgrad_nt"])
-def test_output_and_input_gradients_match_the_unfused_fp8_block(B, fmt, bias, dgrad_nt):
-    ins, grad = _inputs(B=B, bias=bias)
+@pytest.mark.parametrize("shape", SHAPES, ids=["default", "odd"])
+def test_output_and_input_gradients_match_the_unfused_fp8_block(B, fmt, bias, shape, nt_bwd):
+    ins, grad = _inputs(B=B, bias=bias, shape=shape)
     config = _config(fmt)
-    out, got = _run(ffn_down_gated_residual, ins, grad, config=config, dgrad_nt=dgrad_nt)
-    out_ref, want = _run(_unfused, ins, grad, config=config, dgrad_nt=dgrad_nt)
+    out, got = _run(ffn_down_gated_residual, ins, grad, config=config)
+    out_ref, want = _run(_unfused, ins, grad, config=config)
     # the residual kernel's  r + y * g  may be contracted to a fused multiply-add: each element is either rounding
     a, w, b, resid, gate = ins
     with torch.no_grad():
@@ -104,6 +123,20 @@ def test_output_and_input_gradients_match_the_unfused_fp8_block(B, fmt, bias, dg
     assert got["gate"].shape == gate.shape
 
 
+@pytest.mark.parametrize("shape", SHAPES, ids=["default", "odd"])
+def test_one_batch_element_with_a_unit_gate_gives_the_unfused_weight_gradient(shape, monkeypatch):
+    """With B = 1 and gate = 1, gate * g is g, so the one per-batch product is the unfused block's weight-gradient
+    GEMM in the NN / TN layout (forced here; the products are TN GEMMs on every device): the fused dW is the unfused
+    one, bitwise."""
+    monkeypatch.setattr(_gemm_fp8_module, "_deter_use_nt_layout_gemm_in_bwd", lambda trans_a, trans_b: False)
+    (a, w, b, resid, gate), grad = _inputs(B=1, shape=shape)
+    ins = (a, w, b, resid, torch.ones_like(gate))
+    config = _config(Format.HYBRID)
+    _, got = _run(ffn_down_gated_residual, ins, grad, config=config)
+    _, want = _run(_unfused, ins, grad, config=config)
+    assert torch.equal(got["weight"], want["weight"])
+
+
 def _fp64_reference(ins, grad):
     """dW = (gate * g)^T a and dgate = sum_t g * y, in fp64 from the bf16 inputs."""
     a, w, b, resid, gate = (t.double() if t is not None else None for t in ins)
@@ -114,19 +147,46 @@ def _fp64_reference(ins, grad):
     return dw, dgate
 
 
-@pytest.mark.parametrize("B", [1, 3])
+def _dit_like_inputs(B, bias, seed, shape):
+    """Inputs shaped like a DiT block's: post-GELU activations, small heavy-tailed gradients, per-channel gates with a
+    few large ones."""
+    S_, F_, D_ = shape
+    g = torch.Generator(device="cuda").manual_seed(seed)
+
+    def rn(*s):
+        return torch.randn(*s, generator=g, device="cuda")
+
+    a = F.gelu(rn(B, S_, F_) * 1.5, approximate="tanh")
+    w = rn(D_, F_) * F_**-0.5
+    b = rn(D_) * 0.02 if bias else None
+    gate = rn(B, 1, D_) * 0.3
+    gate = torch.where(torch.rand(B, 1, D_, generator=g, device="cuda") < 0.02, gate * 6, gate)
+    grad = rn(B, S_, D_) / rn(B, S_, D_).abs().clamp_min(0.3) * 1e-5
+    bf = torch.bfloat16
+    ins = (a.to(bf), w.to(bf), None if b is None else b.to(bf), rn(B, S_, D_).to(bf), gate)
+    return ins, grad.to(bf)
+
+
+@pytest.mark.parametrize("B", [1, 3, 5])
 @pytest.mark.parametrize("fmt", [Format.E4M3, Format.HYBRID], ids=["e4m3", "hybrid"])
 @pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
-def test_weight_and_gate_gradients_are_no_worse_than_the_unfused_block(B, fmt, bias):
-    """Over several seeds, against fp64. The fused dW (from FP8 products of g) has at most the error of the unfused
-    FP8 block's dW (from the FP8 product of gate * g), with a margin. The fused dgate comes from the same FP8 products;
-    the unfused block's reads the bf16 gradient and the FP8 forward's output, so with a gradient format coarser than
-    the forward's (HYBRID: E5M2 gradients) the fused dgate is the less accurate of the two. It is bounded by the
-    error of the unfused block's FP8 gradient product, its dW, instead."""
+@pytest.mark.parametrize("shape", SHAPES, ids=["default", "odd"])
+@pytest.mark.parametrize("data", ["gaussian", "dit_like"])
+def test_weight_and_gate_gradients_against_fp64(B, fmt, bias, shape, data):
+    """Over several seeds, against fp64, the mean relative error of:
+
+    * the fused dW (from FP8 products of g): that of the unfused FP8 block's dW (from the FP8 product of gate * g),
+      to within a few percent;
+    * the fused dgate (from the same FP8 products): within the error of the unfused block's FP8 weight-gradient
+      product. The unfused block's dgate reads the bf16 gradient and the FP8 forward's output instead, so how the
+      two dgates compare depends on the data: with E4M3 gradients they are alike here, with HYBRID's coarser E5M2
+      gradients the fused one is the less accurate here, while on a real DiT block's activations and gradients the
+      unfused one, which carries the FP8 forward's error, is usually the less accurate."""
     config = _config(fmt)
+    make = _inputs if data == "gaussian" else _dit_like_inputs
     errs = {"fused": {"weight": [], "gate": []}, "unfused": {"weight": [], "gate": []}}
     for seed in range(4):
-        ins, grad = _inputs(B=B, bias=bias, seed=seed)
+        ins, grad = make(B=B, bias=bias, seed=seed, shape=shape)
         dw, dgate = _fp64_reference(ins, grad)
         for name, fn in (("fused", ffn_down_gated_residual), ("unfused", _unfused)):
             _, got = _run(fn, ins, grad, config=config)
@@ -134,16 +194,19 @@ def test_weight_and_gate_gradients_are_no_worse_than_the_unfused_block(B, fmt, b
             errs[name]["gate"].append(_rel(got["gate"], dgate))
     mean = {k: {w: sum(v) / len(v) for w, v in d.items()} for k, d in errs.items()}
     fused, unfused = mean["fused"], mean["unfused"]
-    assert fused["weight"] < 0.1 and fused["gate"] < 0.1, errs
-    assert fused["weight"] <= 1.25 * unfused["weight"], errs
-    assert fused["gate"] <= 1.25 * max(unfused["gate"], unfused["weight"]), errs
+    limit = 0.05 if fmt == Format.E4M3 else 0.075  # about one FP8 rounding of the operands
+    assert fused["weight"] < limit and fused["gate"] < limit, errs
+    assert fused["weight"] <= 1.05 * unfused["weight"], errs
+    assert fused["gate"] <= 1.1 * unfused["weight"], errs
+    if fmt == Format.E4M3:
+        assert fused["gate"] <= 1.1 * unfused["gate"], errs
 
 
 @pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
 def test_operator_fakes(bias):
     ins, grad = _inputs(B=2, bias=bias)
     a, w, b, resid, gate = (t.requires_grad_() if t is not None else None for t in ins)
-    fp8 = (float8_e4m3, float8_e5m2, BackendType.HIPBLASLT.value, False)
+    fp8 = (float8_e4m3, float8_e5m2, BackendType.HIPBLASLT.value)
     utils = ("test_schema", "test_autograd_registration", "test_faketensor")
     torch.library.opcheck(
         torch.ops.primus_turbo.ffn_down_gated_residual_fp8.default,
@@ -151,19 +214,58 @@ def test_operator_fakes(bias):
         test_utils=utils,
     )
     a, w, b, gate = (t.detach() if t is not None else None for t in (a, w, b, gate))
-    torch.library.opcheck(
-        torch.ops.primus_turbo.ffn_down_gated_residual_fp8_bwd.default,
-        (grad, a, w, b, gate) + fp8,
-        test_utils=utils,
-    )
+    for need in ((True, True), (True, False), (False, True)):
+        torch.library.opcheck(
+            torch.ops.primus_turbo.ffn_down_gated_residual_fp8_bwd.default,
+            (grad, a, w, b, gate) + fp8 + need,
+            test_utils=utils,
+        )
+
+
+def _backward_gemms(monkeypatch):
+    """Counts the backward's GEMMs (called from the gated-residual module through the ``gemm_fp8_impl`` module; the
+    forward's run in ``linear_fp8_forward``, which holds its own reference)."""
+    gemm_mod = sys.modules["primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl"]
+    calls = []
+    real = gemm_mod.gemm_fp8_impl
+
+    def counting(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(gemm_mod, "gemm_fp8_impl", counting)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "frozen,gemms",
+    [((), 4), (("weight",), 4), (("weight", "gate"), 1), (("a",), 3), (("a", "weight", "gate"), 0)],
+    ids=["none", "weight", "weight_gate", "a", "a_weight_gate"],
+)
+def test_backward_runs_only_the_gemms_the_needed_gradients_ask_for(monkeypatch, frozen, gemms):
+    """B = 3: one per-batch product per batch element (for the weight or the gate gradient) and the input-gradient
+    GEMM (for a's). The gradients that are computed are those of the run with every input trainable, bitwise."""
+    ins, grad = _inputs(B=3)
+    config = _config()
+    _, want = _run(ffn_down_gated_residual, ins, grad, config=config)
+    calls = _backward_gemms(monkeypatch)
+    leaves = [t.detach().clone().requires_grad_(n not in frozen) for n, t in zip(NAMES, ins)]
+    out = ffn_down_gated_residual(*leaves, config=config)
+    if out.requires_grad:
+        out.backward(grad)
+    assert len(calls) == gemms
+    for name, t in zip(NAMES, leaves):
+        if name in frozen:
+            assert t.grad is None
+        else:
+            assert torch.equal(t.grad, want[name]), name
 
 
 @pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
-@pytest.mark.parametrize("dgrad_nt", [False, True], ids=["dgrad_nn", "dgrad_nt"])
-def test_torch_compile_matches_eager(bias, dgrad_nt):
+def test_torch_compile_matches_eager(bias, nt_bwd):
     """fullgraph compile, one graph; the output and every gradient bitwise equal to eager."""
     ins, grad = _inputs(B=2, bias=bias)
-    kw = dict(config=_config(), dgrad_nt=dgrad_nt)
+    kw = dict(config=_config())
 
     def fn(a, w, b, resid, gate):
         return ffn_down_gated_residual(a, w, b, resid, gate, **kw) * 2
@@ -292,14 +394,21 @@ def test_default_backend_comes_from_the_config(monkeypatch):
     assert seen == [BackendType.HIPBLASLT.value] * (B + 2)
 
 
+class _Sub(torch.Tensor):
+    pass
+
+
 @pytest.mark.parametrize(
     "case,match",
     [
         ("rowwise", "TENSORWISE"),
         ("wgrad_fp32", "wgrad_dtype must be torch.bfloat16 with config"),
-        ("nt_without_config", "dgrad_nt applies to the FP8 GEMMs only"),
         ("a_fp16", "must be bf16"),
-        ("bias_fp32", "bias must be bf16 with config"),
+        ("bias_fp32", "weight and bias must have x's dtype"),
+        ("bias_2d", r"bias must be None or \[384\]"),
+        ("bias_2d_bf16", r"bias must be None or \[384\]"),
+        ("bias_short", r"bias must be None or \[384\]"),
+        ("subclass", "not a plain tensor"),
         ("cpu", "must be on one GPU"),
         ("gate_shape", "gate must be"),
     ],
@@ -314,12 +423,18 @@ def test_refusals_raise_before_any_kernel(case, match, monkeypatch):
         kw["config"] = Float8QuantConfig(granularity=ScalingGranularity.ROWWISE)
     elif case == "wgrad_fp32":
         kw["wgrad_dtype"] = torch.float32
-    elif case == "nt_without_config":
-        kw = dict(dgrad_nt=True)
     elif case == "a_fp16":
         a = a.half()
     elif case == "bias_fp32":
         b = b.float()
+    elif case == "bias_2d":
+        b = b[None]
+    elif case == "bias_2d_bf16":
+        b, kw = b[None], {}
+    elif case == "bias_short":
+        b = b[:-1]
+    elif case == "subclass":
+        w = w.as_subclass(_Sub)
     elif case == "cpu":
         a, w, b, resid, gate = (t.cpu() for t in (a, w, b, resid, gate))
     elif case == "gate_shape":
