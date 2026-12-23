@@ -9,6 +9,9 @@
 // The kernel is built only when gfx950 is an offload arch, so these entry points sit behind the
 // same condition (BUILD_MXFP6_BACKEND); otherwise they would reference a kernel nothing defined.
 
+#include <algorithm>
+#include <vector>
+
 #include "primus_turbo/quantization.h"
 #include "pytorch/extensions.h"
 
@@ -223,6 +226,90 @@ std::vector<at::Tensor> quantize_mxfp6_dual(const at::Tensor input, const int64_
            col_s.data_ptr<uint8_t>(), MXFP6Direction::Dual, row_lay, col_lay);
     return {row_p, row_s, col_p, col_s};
 }
+
+// Plane-view dual pack: the packs of quantize_mxfp6_dual(input, row_layout, col_layout), written
+// into buffers of the caller's (row_c1 is the MXFP6 role-B C1 plane in a buffer of its own). input
+// is a [M, N] range of a weight with M and N multiples of 256, so that nothing is padded and every
+// output is exactly the range's bytes; see quantize_mxfp6_planes_impl.
+void quantize_mxfp6_dual_out(const at::Tensor input, at::Tensor row_c0, at::Tensor row_c1,
+                             at::Tensor row_scale, at::Tensor col_packed, at::Tensor col_scale,
+                             const int64_t row_layout, const int64_t col_layout) {
+    check_input(input);
+    const int64_t M = input.size(0), N = input.size(1);
+    PRIMUS_TURBO_CHECK(M % kTileRows == 0 && N % kTileRows == 0,
+                       "MXFP6 plane pack: both dimensions must be multiples of ", kTileRows,
+                       " (a range of whole 256-row tiles packs no padding), got [", M, ", ", N,
+                       "]");
+    PRIMUS_TURBO_CHECK(row_layout == static_cast<int64_t>(MXFP6PackLayout::TilescaleB),
+                       "MXFP6 plane pack: the row layout must be 2 (MXFP6 tilescale, role B), got ",
+                       row_layout);
+    PRIMUS_TURBO_CHECK(col_layout == static_cast<int64_t>(MXFP6PackLayout::Fp4TilescaleB),
+                       "MXFP6 plane pack: the column layout must be 4 (MXFP4 tilescale, role B), "
+                       "got ",
+                       col_layout);
+    const MXFP6PackLayout row_lay = static_cast<MXFP6PackLayout>(row_layout);
+    const MXFP6PackLayout col_lay = static_cast<MXFP6PackLayout>(col_layout);
+
+    const auto check_plane = [&](const at::Tensor &t, const char *name, const int64_t bytes,
+                                 const bool vec16) {
+        PRIMUS_TURBO_CHECK(t.device() == input.device(), "MXFP6 plane pack: ", name,
+                           " must be on the input's device");
+        PRIMUS_TURBO_CHECK(t.scalar_type() == at::kByte && t.dim() == 1 && t.is_contiguous() &&
+                               t.numel() == bytes,
+                           "MXFP6 plane pack: ", name, " must be a contiguous 1-D uint8 tensor of ",
+                           bytes, " bytes for an [", M, ", ", N, "] input, got ",
+                           c10::toString(t.scalar_type()), " with ", t.numel(), " elements");
+        PRIMUS_TURBO_CHECK(!vec16 || reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
+                           "MXFP6 plane pack: ", name, " must be 16-byte aligned");
+    };
+    check_plane(row_c0, "row_c0", M * N / 2, true);
+    check_plane(row_c1, "row_c1", M * N / 4, true);
+    check_plane(row_scale, "row_scale", M * N / kBlockSize, false);
+    check_plane(col_packed, "col_packed", M * N / 2, true);
+    check_plane(col_scale, "col_scale", M * N / kBlockSize, false);
+    {
+        // the pack writes the planes while it reads the input: no two of them may share a byte
+        struct Span {
+            uintptr_t   begin, end;
+            const char *name;
+        };
+        std::vector<Span> spans;
+        const auto        add = [&](const at::Tensor &t, const char *name) {
+            const auto begin = reinterpret_cast<uintptr_t>(t.data_ptr());
+            spans.push_back({begin, begin + t.numel() * t.element_size(), name});
+        };
+        add(input, "input");
+        add(row_c0, "row_c0");
+        add(row_c1, "row_c1");
+        add(row_scale, "row_scale");
+        add(col_packed, "col_packed");
+        add(col_scale, "col_scale");
+        std::sort(spans.begin(), spans.end(),
+                  [](const Span &a, const Span &b) { return a.begin < b.begin; });
+        for (size_t i = 0; i + 1 < spans.size(); ++i)
+            PRIMUS_TURBO_CHECK(spans[i].end <= spans[i + 1].begin,
+                               "MXFP6 plane pack: ", spans[i].name, " and ", spans[i + 1].name,
+                               " overlap in memory");
+    }
+    const at::cuda::CUDAGuard guard(input.device());
+    uint8_t                  *c1     = row_c1.data_ptr<uint8_t>();
+    auto                      stream = at::cuda::getCurrentCUDAStream();
+    if (input.scalar_type() == at::kBFloat16)
+        quantize_mxfp6_planes_impl<dtype::bfloat16>(
+            reinterpret_cast<const dtype::bfloat16 *>(input.data_ptr()), row_c0.data_ptr<uint8_t>(),
+            c1, row_scale.data_ptr<uint8_t>(), col_packed.data_ptr<uint8_t>(),
+            col_scale.data_ptr<uint8_t>(), static_cast<int>(M), static_cast<int>(N), stream,
+            row_lay, col_lay);
+    else
+        quantize_mxfp6_planes_impl<dtype::float16>(
+            reinterpret_cast<const dtype::float16 *>(input.data_ptr()), row_c0.data_ptr<uint8_t>(),
+            c1, row_scale.data_ptr<uint8_t>(), col_packed.data_ptr<uint8_t>(),
+            col_scale.data_ptr<uint8_t>(), static_cast<int>(M), static_cast<int>(N), stream,
+            row_lay, col_lay);
+}
+
+void quantize_mxfp6_dual_out_meta(const at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                  at::Tensor, const int64_t, const int64_t) {}
 
 std::vector<at::Tensor> quantize_mxfp6_fused_dual(const at::Tensor                input,
                                                   const c10::optional<at::Tensor> aux,

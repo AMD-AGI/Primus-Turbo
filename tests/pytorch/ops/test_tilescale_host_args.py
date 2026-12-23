@@ -47,6 +47,25 @@ def test_generic_args_are_the_plane_addresses(bias):
     assert all(type(x) is int for x in args)
 
 
+@pytest.mark.parametrize("bias", [False, True])
+def test_generic_args_take_b_c1_as_its_own_plane(bias):
+    """A B operand whose planes were gathered apart: ``b`` is its C0 plane and ``b_c1`` its C1 plane, wherever that lives;
+    nothing else in the arguments moves."""
+    m, n, k = 512, 768, 3072
+    a, b = _u8(m * k * 3 // 4), _u8(n * k * 3 // 4)
+    sa, sb = _u8(m * k // 32), _u8(n * k // 32)
+    out = torch.empty(m, n, dtype=torch.bfloat16)
+    bi = torch.empty(n, dtype=torch.bfloat16) if bias else None
+    b0, b1 = _planes(b, n, k)
+    apart = _u8(n * k // 4)  # a C1 plane in a buffer of its own
+    joined = K.generic_args(a, sa, b, sb, out, k, bi)
+    split = K.generic_args(a, sa, b0.reshape(-1), sb, out, k, bi, b_c1=apart)
+    assert split[3] == apart.data_ptr() and split[3] != joined[3]
+    assert split[:3] == joined[:3] and split[4:] == joined[4:]
+    assert K.generic_args(a, sa, b, sb, out, k, bi, b_c1=None) == joined
+    assert split[3] != b1.data_ptr()
+
+
 def _launch_params(launch):
     return list(inspect.signature(launch.func).parameters)
 

@@ -283,12 +283,14 @@ def _run(key: tuple, build, args: tuple) -> None:
     compiled(*args)
 
 
-def generic_args(a, a_scale, b, b_scale, out, k: int, bias=None) -> tuple:
+def generic_args(a, a_scale, b, b_scale, out, k: int, bias=None, b_c1=None) -> tuple:
     """Launch arguments of ``ts_gemm_a6_generic`` (without the stream): the planes' addresses (an FP6 operand's
-    C0 plane [rows, K/2] then its C1 plane [rows, K/4]), C, the scale slabs, M, N, K, the bias, the grid."""
+    C0 plane [rows, K/2] then its C1 plane [rows, K/4]), C, the scale slabs, M, N, K, the bias, the grid. ``b_c1``: B's
+    C1 plane as its own buffer (``b`` is then B's C0 plane only), for a B operand whose planes were gathered apart."""
     m, n = out.shape
     pa, pb = a.data_ptr(), b.data_ptr()
-    args = (pa, pa + m * k // 2, pb, pb + n * k // 2, out.data_ptr(), a_scale.data_ptr(),
+    pb1 = pb + n * k // 2 if b_c1 is None else b_c1.data_ptr()
+    args = (pa, pa + m * k // 2, pb, pb1, out.data_ptr(), a_scale.data_ptr(),
             b_scale.data_ptr(), m, n, k)  # fmt: skip
     if bias is not None:
         args += (bias.data_ptr(),)
@@ -305,10 +307,12 @@ def ts_gemm_a6_generic(
     *,
     kcls: int,
     bias: Optional[torch.Tensor] = None,
+    b_c1: Optional[torch.Tensor] = None,
 ) -> None:
     """``out[M, N] = A @ B^T (+ bias)``, M and N from ``out``: A and B FP6 tilescale buffers (scales at
-    interleave 0); K in class ``kcls`` (K/128 mod 12)."""
+    interleave 0); K in class ``kcls`` (K/128 mod 12). ``b_c1``: B's C1 plane as a separate buffer (``b`` is then
+    its C0 plane); see :func:`generic_args`."""
     dev = out.device
     has_bias = bias is not None
-    args = generic_args(a, a_scale, b, b_scale, out, k, bias) + (current_stream(dev),)
+    args = generic_args(a, a_scale, b, b_scale, out, k, bias, b_c1) + (current_stream(dev),)
     _run((dev.index, "generic", kcls, has_bias), lambda: _generic_launch(kcls, has_bias), args)
