@@ -69,7 +69,7 @@ Each step is a question to answer before moving on.
    reference; through the operator's harness when it has one (its `check` holds the reference
    and the tolerances: do not define your own, and do not edit it in a Cell PR). The harness
    covers the common contract only; what is specific to your Cell you test yourself
-   (`kernels/gemm/gfx950/triton_persistent/` is a worked example). Cover what you claim: range
+   (`kernels/gemm/gfx950/bf16_nt_persistent_triton/` is a worked example). Cover what you claim: range
    boundaries, shapes that are not tile multiples, every execution condition, every framework,
    and for stateful Cells the lifecycle. Correctness comes before any timing.
 7. **Is it faster, and where?** Time the Cell and its baselines in the same run on idle GPUs,
@@ -106,5 +106,8 @@ Each step is a question to answer before moving on.
   ([changes that concern several Cells](../../../primus_turbo/kernels/README.md#changes-that-concern-several-cells)).
 - **The harness does not fit.** A layout, precision or shape field it does not define is added
   to the harness in a PR of its own, first; it changes what every record of the operator means.
+- **Name.** `<precision>_<layout>_<specialization>_<backend>[_<variant>]`, each part only when it
+  helps: `bf16_nt_persistent_triton`, `bf16_nt_small_m_flydsl`, `bf16_nt_4096x4096x4096_hip`
+  ([naming](../../../primus_turbo/kernels/README.md#rules)).
 - **Several agents at once.** Each takes its own branch, Cell name and GPUs. A Cell touches no
   shared file, so concurrent PRs do not conflict.

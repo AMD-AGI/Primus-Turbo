@@ -29,15 +29,15 @@ existing kernel.
 
 This is the foundation and the GEMM Cells (tracking issue #879), judged by the GEMM
 [operator harnesses](../ops/README.md):
-[`gemm/gfx950/triton_persistent`](gemm/gfx950/triton_persistent/manifest.yaml) (a copy of the
+[`gemm/gfx950/bf16_nt_persistent_triton`](gemm/gfx950/bf16_nt_persistent_triton/manifest.yaml) (a copy of the
 production Triton GEMM),
-[`gemm/gfx950/flydsl_one_group`](gemm/gfx950/flydsl_one_group/manifest.yaml) (a copy of the
+[`gemm/gfx950/bf16_nt_one_group_flydsl`](gemm/gfx950/bf16_nt_one_group_flydsl/manifest.yaml) (a copy of the
 production FlyDSL grouped NT kernel and its GEMM tile, run with one group),
-[`gemm/gfx950/hipblaslt`](gemm/gfx950/hipblaslt/manifest.yaml) (the first native Cell: hipBLASLt
+[`gemm/gfx950/general_hipblaslt`](gemm/gfx950/general_hipblaslt/manifest.yaml) (the first native Cell: hipBLASLt
 behind a library the Cell builds),
-[`gemm/gfx950/hipkittens_zero`](gemm/gfx950/hipkittens_zero/manifest.yaml) (a copy of the Zero*
+[`gemm/gfx950/bf16_nt_zero_hipkittens`](gemm/gfx950/bf16_nt_zero_hipkittens/manifest.yaml) (a copy of the Zero*
 GEMM tile on HipKittens, a HIP kernel the Cell compiles) and
-[`gemm_fp8_tensorwise/gfx950/triton_persistent`](gemm_fp8_tensorwise/gfx950/triton_persistent/manifest.yaml).
+[`gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton`](gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton/manifest.yaml).
 Native Cells are [built and loaded](#building-and-loading) by a shared tool. The public bf16 /
 fp16 / fp32 GEMM runs on Cells [when asked to](#using-cells-from-a-public-operator) and not
 otherwise, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
@@ -203,6 +203,30 @@ is a new Cell (with `parent:` when derived). `precision` and the `archs` of a ge
 entries when the tests are extended to them; they never lose one without a new Cell. Nothing in a manifest says that a kernel
 is better than another; that is what measurements are for.
 
+**Naming.** A Cell name says what distinguishes the Cell, in this order, each part used only when
+it helps and none of them required:
+
+```text
+<precision>_<layout>_<specialization>_<backend>[_<variant>]
+```
+
+| Name | Meaning |
+|---|---|
+| `bf16_nt_4096x4096x4096_hip` | one fixed shape |
+| `bf16_nt_small_m_flydsl` | specialized for small M |
+| `bf16_nt_persistent_triton` | persistent GEMM |
+| `mxfp8_nt_splitk_flydsl` | split-K |
+| `bf16_nt_tdm_flydsl` | built on TDM |
+| `bf16_variable_k_flydsl` | grouped GEMM with variable K |
+| `intranode_v2_flydsl` | DeepEP V2 |
+| `bf16_nt_general_hip` | general implementation |
+
+`precision` and `layout` are left out when the Cell covers several or the operator has none
+(`general_hipblaslt` handles three layouts and three precisions); with several precisions and one
+main one, the name carries the main one. A Cell for one framework may end in `_jax` or `_torch`.
+The name is a description for people: the manifest is what tools read, and the operator and the
+architecture are not repeated in the name because they are directories.
+
 **Architecture.** `arch` identifies what the implementation was written and validated for. It is
 metadata for development, review and (later) selection. It is not a parameter of any public
 operator and must not become one: callers of `primus_turbo.pytorch.ops` or `primus_turbo.jax` never
@@ -330,7 +354,7 @@ python -m primus_turbo.kernels build [<kernel id> ...] [--force]   # default: ev
 
 ```python
 from primus_turbo import kernels
-gemm_nt = kernels.entry("gemm/gfx950/hipblaslt", "nt")   # a callable with the operator's signature
+gemm_nt = kernels.entry("gemm/gfx950/general_hipblaslt", "nt")   # a callable with the operator's signature
 gemm_nt(a, b, out)
 ```
 
@@ -371,12 +395,12 @@ user pins it and names the Cells, in the order to try them:
 
 ```bash
 export PRIMUS_TURBO_GEMM_BACKEND="BF16:CELL"
-export PRIMUS_TURBO_GEMM_CELLS="gemm/gfx950/hipkittens_zero,gemm/gfx950/hipblaslt"
+export PRIMUS_TURBO_GEMM_CELLS="gemm/gfx950/bf16_nt_zero_hipkittens,gemm/gfx950/general_hipblaslt"
 ```
 
 ```python
 GlobalBackendManager.set_gemm_backend(BackendType.CELL, PrecisionType.BF16_FP16_FP32)
-set_gemm_cells(["gemm/gfx950/hipkittens_zero", "gemm/gfx950/hipblaslt"])   # from ...kernels.gemm.gemm_cell
+set_gemm_cells(["gemm/gfx950/bf16_nt_zero_hipkittens", "gemm/gfx950/general_hipblaslt"])   # from ...kernels.gemm.gemm_cell
 ```
 
 - For each call, the named Cells that declare its layout and precision and whose `shapes` cover

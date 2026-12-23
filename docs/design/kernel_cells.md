@@ -63,7 +63,7 @@ day they are written.
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
 | Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/gemm.py` (GEMM, PyTorch, bf16 and fp16) | implemented; called by a Cell's tests and benchmark |
 | Records (`results.jsonl`) | `primus_turbo/ops/records.py`; required keys checked | implemented |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to by default: `gemm/gfx950/triton_persistent` (a copy of the production Triton GEMM), `gemm/gfx950/flydsl_one_group` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/hipblaslt` (native: hipBLASLt behind a library the Cell builds), `gemm/gfx950/hipkittens_zero` (native: a copy of the Zero* GEMM tile on HipKittens) and `gemm_fp8_tensorwise/gfx950/triton_persistent` |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to by default: `gemm/gfx950/bf16_nt_persistent_triton` (a copy of the production Triton GEMM), `gemm/gfx950/bf16_nt_one_group_flydsl` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/general_hipblaslt` (native: hipBLASLt behind a library the Cell builds), `gemm/gfx950/bf16_nt_zero_hipkittens` (native: a copy of the Zero* GEMM tile on HipKittens) and `gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton` |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by source hash; an entry is returned as a callable |
 | Opt-in dispatch | `BackendType.CELL`, `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | the public bf16 / fp16 / fp32 GEMM runs on the Cells the user names (`PRIMUS_TURBO_GEMM_BACKEND="BF16:CELL"`, `PRIMUS_TURBO_GEMM_CELLS`) and only then |
 
@@ -88,7 +88,7 @@ are added (`check-kernel-cells`, `test-kernel-cells`); CI's lint job runs them w
 
 ## The pilot Cell
 
-`primus_turbo/kernels/gemm/gfx950/triton_persistent/` is the first real Cell and the worked
+`primus_turbo/kernels/gemm/gfx950/bf16_nt_persistent_triton/` is the first real Cell and the worked
 example: the persistent Triton GEMM that production uses for `BackendType.TRITON`, with its gfx950
 launch configuration, reduced to the NT layout, for bf16 and fp16. It is a complete copy: the
 device kernel (unchanged), the launch configuration, the origami tile selection and the compiler
@@ -96,8 +96,8 @@ knob helper are all files of the Cell, and it imports nothing from the rest of `
 production files are untouched and remain what `turbo.ops.gemm` runs.
 
 ```bash
-pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/triton_persistent       # one gfx950 GPU
-python -m primus_turbo.kernels.gemm.gfx950.triton_persistent.benchmark.bench [--record]
+pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/bf16_nt_persistent_triton       # one gfx950 GPU
+python -m primus_turbo.kernels.gemm.gfx950.bf16_nt_persistent_triton.benchmark.bench [--record]
 ```
 
 Its `results.jsonl` holds the recorded runs: the Cell matches the production Triton launcher it
@@ -107,7 +107,7 @@ harness and the records with real code.
 
 ### A second Cell of the same operator
 
-`primus_turbo/kernels/gemm/gfx950/flydsl_one_group/` implements the same GEMM contract with FlyDSL:
+`primus_turbo/kernels/gemm/gfx950/bf16_nt_one_group_flydsl/` implements the same GEMM contract with FlyDSL:
 the grouped NT forward kernel launched with one group, which makes the bf16 GEMM tile that the
 grouped, MegaMoE and fused collective GEMMs are built on measurable as a dense GEMM. Its
 benchmark times it against the Triton Cell and hipBLASLt in one run.
@@ -120,7 +120,7 @@ itself it uses only two common components of low-level primitives, `flydsl/buffe
 collective kernels keep their tile in the existing tree; a change there no longer reaches this
 Cell, and the reverse.
 
-`primus_turbo/kernels/gemm_fp8_tensorwise/gfx950/triton_persistent/` is the first Cell of a second
+`primus_turbo/kernels/gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton/` is the first Cell of a second
 operator, with its own harness (`primus_turbo/ops/gemm_fp8_tensorwise.py`): the persistent Triton
 FP8 GEMM with one scale per tensor, E4M3 operands and a bfloat16 output, NT layout. It claims `k`
 from 2: with `k = 1` the device kernel, like the production kernel it is a copy of, faults and the
@@ -227,7 +227,7 @@ any toolchain exists:
 - No shared validation or benchmark runner: a Cell is exercised by its own tests and benchmark.
 - A native Cell is built on first use into a cache in the user's home directory, unless the
   package was installed with `PRIMUS_TURBO_BUILD_KERNEL_CELLS=1`, which ships the builds. That
-  switch is off by default. A Cell that needs a submodule's headers (`gemm/gfx950/hipkittens_zero`)
+  switch is off by default. A Cell that needs a submodule's headers (`gemm/gfx950/bf16_nt_zero_hipkittens`)
   cannot build from an installed package and is only usable there when shipped.
 - CI does not run Cell-local tests (they need a GPU of the Cell's architecture). The contract's own
   tests, `tests/pytorch/core/test_kernel_cell.py`, run in the lint job through pre-commit and with

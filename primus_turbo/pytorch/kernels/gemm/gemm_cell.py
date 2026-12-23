@@ -8,7 +8,7 @@
 
 Off unless the user asks for it twice: pins the backend (``PRIMUS_TURBO_GEMM_BACKEND="BF16:CELL"``,
 or ``GlobalBackendManager.set_gemm_backend(BackendType.CELL, PrecisionType.BF16_FP16_FP32)``) and names the Cells to use, in the
-order to try them (``PRIMUS_TURBO_GEMM_CELLS="gemm/gfx950/hipkittens_zero,gemm/gfx950/hipblaslt"``,
+order to try them (``PRIMUS_TURBO_GEMM_CELLS="gemm/gfx950/bf16_nt_zero_hipkittens,gemm/gfx950/general_hipblaslt"``,
 or ``set_gemm_cells([...])``). Without the pin this backend handles nothing, so it is never the
 default, a fallback or an auto-tune candidate, and the dispatcher behaves as it did without it.
 

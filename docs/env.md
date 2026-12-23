@@ -157,7 +157,7 @@ JAX hipBLASLt grouped GEMM (csrc/jax/grouped_gemm/hipblaslt_grouped_gemm.cpp).
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `PRIMUS_TURBO_KERNEL_CACHE` | `str \| None` | unset | Directory where the native code of Kernel Cells (`primus_turbo/kernels`) is built and cached, one subdirectory per Cell and source version. Unset: `~/.cache/primus_turbo/kernels`. Read at the first build or load of a Cell. |
-| `PRIMUS_TURBO_GEMM_CELLS` | `str \| None` | unset | The GEMM Kernel Cells the opt-in CELL backend uses for bf16 / fp16 / fp32, as kernel IDs in the order to try them, e.g. "gemm/gfx950/hipkittens_zero,gemm/gfx950/hipblaslt". Used only when that precision is pinned to CELL (PRIMUS_TURBO_GEMM_BACKEND="BF16:CELL"; a bare "CELL" pins the low-precision GEMMs too, which have no CELL backend yet and then raise). A call none of the Cells takes raises. Read at the first GEMM dispatched to CELL. |
+| `PRIMUS_TURBO_GEMM_CELLS` | `str \| None` | unset | The GEMM Kernel Cells the opt-in CELL backend uses for bf16 / fp16 / fp32, as kernel IDs in the order to try them, e.g. "gemm/gfx950/bf16_nt_zero_hipkittens,gemm/gfx950/general_hipblaslt". Used only when that precision is pinned to CELL (PRIMUS_TURBO_GEMM_BACKEND="BF16:CELL"; a bare "CELL" pins the low-precision GEMMs too, which have no CELL backend yet and then raise). A call none of the Cells takes raises. Read at the first GEMM dispatched to CELL. |
 
 ## Build-time variables
 

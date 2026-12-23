@@ -30,7 +30,7 @@ if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
 if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("the GEMM Cells are validated for gfx950", allow_module_level=True)
-HIPBLASLT, HIPKITTENS = "gemm/gfx950/hipblaslt", "gemm/gfx950/hipkittens_zero"
+HIPBLASLT, HIPKITTENS = "gemm/gfx950/general_hipblaslt", "gemm/gfx950/bf16_nt_zero_hipkittens"
 if _build.hipcc() is None and _build.built(kernels.by_id(HIPBLASLT)) is None:
     pytest.skip("needs hipcc to build the native Cells, or a shipped build", allow_module_level=True)
 _HK = kernels.by_id(HIPKITTENS)
@@ -38,7 +38,7 @@ if _build.built(_HK) is None and not (_HK.root.parent / "3rdparty" / "hipkittens
     pytest.skip(
         "needs a build of the HipKittens Cell, or the 3rdparty/hipkittens submodule", allow_module_level=True
     )
-TRITON = "gemm/gfx950/triton_persistent"
+TRITON = "gemm/gfx950/bf16_nt_persistent_triton"
 BF16_GROUP = PrecisionType.BF16_FP16_FP32
 
 
