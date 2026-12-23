@@ -5,6 +5,7 @@
 ###############################################################################
 
 import copy
+import io
 
 import pytest
 import torch
@@ -246,6 +247,85 @@ def test_float8linear_config_assigned_after_construction_is_used():
         layer.config = e5m2
         assert not torch.equal(before, reference(x))
         assert torch.equal(layer(x), reference(x))
+
+
+def test_float8linear_delayed_config_reassignment():
+    """Assigning ``config`` on a delayed layer validates it again: a delayed config gets a new state
+    from the same recipe and eval casts with its format, a dynamic config drops the state, and a
+    delayed config on a layer without a recipe raises."""
+    torch.manual_seed(0)
+    dtype = torch.bfloat16
+    recipe = DelayedScaling()
+    layer = Float8Linear(
+        1024,
+        1024,
+        bias=False,
+        config=Float8QuantConfig(strategy=ScalingStrategy.DELAYED),
+        delayed_scaling=recipe,
+    ).to("cuda", dtype=dtype)
+    x = torch.randn(512, 1024, dtype=dtype, device="cuda")
+
+    old_state = layer.scaling_state
+    layer.config = Float8QuantConfig(format=Format.HYBRID, strategy=ScalingStrategy.DELAYED)
+    assert layer.scaling_state is not old_state and layer.scaling_state.format == Format.HYBRID
+    assert any(s is layer.scaling_state for s in recipe.states())
+    layer(x.clone().requires_grad_(True)).sum().backward()
+    recipe.step()
+    assert layer.scaling_state.ready
+    hybrid = Float8Linear(1024, 1024, bias=False, config=Float8QuantConfig(format=Format.HYBRID))
+    hybrid = hybrid.to("cuda", dtype=dtype)
+    hybrid.load_state_dict(layer.state_dict())
+    layer.eval()
+    with torch.no_grad():
+        assert torch.equal(layer(x), hybrid(x))
+
+    layer.train()
+    layer.config = Float8QuantConfig(format=Format.HYBRID)
+    assert layer.scaling_state is None
+    with torch.no_grad():
+        assert torch.equal(layer(x), hybrid(x))
+
+    with pytest.raises(ValueError, match="delayed_scaling"):
+        layer.config = Float8QuantConfig(strategy=ScalingStrategy.DELAYED)
+
+
+def test_float8linear_from_float_validates_before_converting():
+    linear = nn.Linear(256, 512, device="cuda")
+    with pytest.raises(ValueError, match="delayed_scaling"):
+        Float8Linear.from_float(linear, Float8QuantConfig(strategy=ScalingStrategy.DELAYED))
+    assert type(linear) is nn.Linear and "_config" not in vars(linear)
+
+
+def test_float8linear_pickles():
+    """torch.save of a whole delayed model works, and the loaded layers cast dynamically until a
+    recipe gives them states; a Float8Linear pickled before ``config`` became a property loads."""
+    torch.manual_seed(0)
+    recipe = DelayedScaling()
+    model = _delayed_mlp(recipe).to(dtype=torch.bfloat16)
+    x = torch.randn(512, 1024, dtype=torch.bfloat16, device="cuda")
+    model(x).sum().backward()
+    recipe.step()
+
+    buffer = io.BytesIO()
+    torch.save(model, buffer)
+    buffer.seek(0)
+    loaded = torch.load(buffer, weights_only=False)
+    assert all(not m.scaling_state.ready and m.scaling_state._recipe is None for m in loaded)
+    with torch.no_grad():
+        trained = loaded(x)
+        loaded.eval()
+        assert torch.equal(trained, loaded(x))
+
+    old = Float8Linear(256, 512).to("cuda", dtype=torch.bfloat16)
+    state = dict(vars(old))
+    state["config"] = state.pop("_config")
+    del state["scaling_state"], state["_eval_config"]
+    unpickled = Float8Linear.__new__(Float8Linear)
+    unpickled.__setstate__(state)
+    assert unpickled.config == old.config and unpickled.scaling_state is None
+    x_old = torch.randn(128, 256, dtype=torch.bfloat16, device="cuda")
+    with torch.no_grad():
+        assert torch.equal(unpickled(x_old), old(x_old))
 
 
 def test_float8linear_delayed_from_float_and_meta_init():

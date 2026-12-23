@@ -7,6 +7,7 @@
 import copy
 import gc
 import importlib
+import pickle
 
 import pytest
 import torch
@@ -20,6 +21,7 @@ from primus_turbo.pytorch.core.delayed_scaling import (
     DelayedScalingState,
 )
 from primus_turbo.pytorch.core.low_precision import (
+    Float4QuantConfig,
     Float8QuantConfig,
     Format,
     ScalingGranularity,
@@ -27,6 +29,7 @@ from primus_turbo.pytorch.core.low_precision import (
 )
 from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensor
 from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8
+from primus_turbo.pytorch.ops.grouped_mlp_fp8 import grouped_mlp_fp8
 from primus_turbo.pytorch.ops.utils import _get_fp8_dtype
 
 _gemm_fp8_module = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
@@ -303,12 +306,16 @@ def test_delayed_same_gemm_twice_before_backward():
         recipe.step()
 
 
-def test_delayed_step_between_forward_and_backward_is_an_error():
+@pytest.mark.parametrize("packs", [False, True])
+def test_delayed_step_between_forward_and_backward_is_an_error(packs):
+    """Reported whether the step updates the scales in place or swaps in new buffers, as the first
+    step, and the first after a state is made, copied or moved, do."""
     recipe = DelayedScaling()
     state = recipe.make_state(_delayed())
     a0, b0, grad_c = _operands(256, 512, 512, False, True)
-    _fwd_bwd(a0, b0, grad_c, False, True, _delayed(), state)
-    recipe.step()
+    if not packs:
+        _fwd_bwd(a0, b0, grad_c, False, True, _delayed(), state)
+        recipe.step()
     a = a0.clone().requires_grad_(True)
     c = gemm_fp8(a, b0, False, True, a0.dtype, _delayed(), scaling_state=state)
     recipe.step()
@@ -363,6 +370,71 @@ def test_delayed_state_from_meta_device_starts_over():
     assert not torch.stack(state.amax).any()
 
 
+def test_delayed_reset_casts_dynamically_until_the_next_step():
+    """After reset() the GEMM is the dynamic one again for new operands (weights loaded into a live
+    model), and the next step gives it their scales."""
+    torch.manual_seed(0)
+    recipe = DelayedScaling()
+    state = recipe.make_state(_delayed())
+    _fwd_bwd(*_operands(512, 1024, 1024, False, True), False, True, _delayed(), state)
+    recipe.step()
+    assert state.ready
+
+    new = _operands(512, 1024, 1024, False, True, scale=8.0)
+    recipe.reset()
+    assert not state.ready and not torch.stack(state.amax).any()
+    dynamic = _fwd_bwd(*new, False, True, Float8QuantConfig())
+    _assert_bitwise_equal(_fwd_bwd(*new, False, True, _delayed(), state), dynamic)
+    recipe.step()
+    assert state.ready
+    assert torch.equal(torch.stack(state.scale), _fp8_max() / torch.stack([_amax(t) for t in new]))
+    _assert_bitwise_equal(_fwd_bwd(*new, False, True, _delayed(), state), dynamic)
+
+
+def test_delayed_state_pickles_without_its_recipe():
+    """A pickled state, as in torch.save of a whole model, comes back unregistered and not ready, and
+    casts dynamically; the recipe keeps only the original."""
+    torch.manual_seed(0)
+    recipe = DelayedScaling()
+    state = recipe.make_state(_delayed())
+    operands = _operands(512, 1024, 1024, False, True)
+    _fwd_bwd(*operands, False, True, _delayed(), state)
+    recipe.step()
+
+    loaded = pickle.loads(pickle.dumps(state))
+    assert state.ready and not loaded.ready and loaded._recipe is None
+    assert loaded.format == state.format and not torch.stack(loaded.amax).any()
+    assert recipe.states() == [state]
+    dynamic = _fwd_bwd(*operands, False, True, Float8QuantConfig())
+    _assert_bitwise_equal(_fwd_bwd(*operands, False, True, _delayed(), loaded), dynamic)
+
+
+def test_delayed_compile_gemm_that_starts_late_adds_a_graph():
+    """A GEMM that first runs a step after the others turns ready a step later, which is one graph
+    more than when every GEMM runs from the start (test_delayed_compile): three here."""
+    torch.manual_seed(0)
+    a0, b0, grad_c = _operands(512, 1024, 1024, False, True)
+    torch._dynamo.reset()
+    counters.clear()
+    config = _delayed()
+    recipe = DelayedScaling()
+    first, late = recipe.make_state(config), recipe.make_state(config)
+
+    @torch.compile(fullgraph=True)
+    def fn(a, b, use_late):
+        out = gemm_fp8(a, b, False, True, a.dtype, config, scaling_state=first)
+        if use_late:
+            out = out + gemm_fp8(a, b, False, True, a.dtype, config, scaling_state=late)
+        return out
+
+    for step in range(5):
+        a, b = a0.clone().requires_grad_(True), b0.clone().requires_grad_(True)
+        fn(a, b, step > 0).backward(grad_c)
+        recipe.step()
+    assert first.ready and late.ready
+    assert counters["stats"]["unique_graphs"] == 3
+
+
 def test_delayed_validation():
     recipe = DelayedScaling()
     state = recipe.make_state(_delayed())
@@ -371,6 +443,8 @@ def test_delayed_validation():
         gemm_fp8(a, b, False, True, a.dtype, _delayed())
     with pytest.raises(ValueError, match="scaling_state"):
         gemm_fp8(a, b, False, True, a.dtype, Float8QuantConfig(), scaling_state=state)
+    with pytest.raises(TypeError, match="DelayedScalingState"):
+        gemm_fp8(a, b, False, True, a.dtype, _delayed(), scaling_state=object())
     a_q = QuantizedTensor.quantize(a, _get_fp8_dtype(Format.E4M3, True), ScalingGranularity.TENSORWISE)
     with pytest.raises(ValueError, match="pre-quantized"):
         gemm_fp8(a_q, b, False, True, a.dtype, _delayed(), scaling_state=state)
@@ -380,9 +454,14 @@ def test_delayed_validation():
         recipe.make_state(Float8QuantConfig())
     with pytest.raises(AssertionError, match="TENSORWISE"):
         Float8QuantConfig(granularity=ScalingGranularity.ROWWISE, strategy=ScalingStrategy.DELAYED)
+    group_lens = torch.tensor([256], dtype=torch.int64, device="cuda")
     with pytest.raises(ValueError, match="DYNAMIC only"):
-        group_lens = torch.tensor([256], dtype=torch.int64, device="cuda")
         grouped_gemm_fp8(a, b.unsqueeze(0), group_lens, config=_delayed())
+    probs = torch.ones(a.shape[0], dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError, match="DYNAMIC only"):
+        grouped_mlp_fp8(a, b.unsqueeze(0), b.unsqueeze(0), group_lens, probs, config=_delayed())
+    with pytest.raises(ValueError, match="DYNAMIC"):
+        Float4QuantConfig(strategy=ScalingStrategy.DELAYED)
 
     source, globals_ = _delayed(Format.HYBRID).__fx_repr__()
     assert eval(source, globals_) == _delayed(Format.HYBRID)

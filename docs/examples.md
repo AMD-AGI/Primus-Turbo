@@ -423,12 +423,14 @@ for step in range(num_steps):
     recipe.step()  # once per optimizer step, after the last backward
 ```
 
+- What it saves is each cast's amax pass, so the gain grows with the rows per GEMM. In end-to-end training the default interval can come out no faster than dynamic scaling; the larger gain needs `refresh_interval > 1` (below). It also raises peak memory when several linears read the same input: dynamic casts of that input are identical and `torch.compile` merges them into one FP8 copy, while delayed casts use each linear's own scale, so every linear keeps its own copy for the backward.
 - Each operand (input, weight, output gradient) casts dynamically, and only records its amax, until a `recipe.step()` has turned a recorded amax into its scale. A GEMM that has not run yet, or ran on no rows, keeps casting dynamically.
 - The amax is a running max since the last step, so gradient accumulation and activation-checkpoint recomputation fold into it. Scales change only in `recipe.step()`.
 - `recipe.step()` uses the dynamic cast's formula, `fp8_max / max(amax, 1e-12)`. An amax that is zero or not finite keeps the previous scale.
-- `DelayedScaling(refresh_interval=n)` records amaxes only in optimizer steps 0, n, 2n, ... The steps in between cast with the stored scales and skip the amax update; under `torch.compile` they are a second graph. The default `n=1` records every step.
+- `DelayedScaling(refresh_interval=n)` records amaxes only in optimizer steps 0, n, 2n, ... The steps in between cast with the stored scales and skip the amax update; under `torch.compile` they are a second graph. The default `n=1` records every step. A cast uses the scale of the last step that recorded, so values above that step's amax saturate at the FP8 maximum: the cast clamps them rather than overflowing.
+- Under `torch.compile`, each change in an operand's readiness is a recompile: normally one, after the first step. A GEMM that first runs later than the others adds one; a model compiled per block can reach Dynamo's recompile limit (`torch._dynamo.config.recompile_limit`), after which that block runs eagerly.
 - Each rank keeps its own scales unless `DelayedScaling(amax_reduction_group=group)` is given. Then every rank of the group must hold the same states. The first `recipe.step()` raises if their number differs; a difference that appears later, such as a deep copy of the model kept on some ranks only (it registers its states with the same recipe), makes the reduction hang or give wrong scales.
-- `Float8Linear` casts dynamically in eval mode. The state is not saved in `state_dict`: a resumed run warms up again.
+- `Float8Linear` casts dynamically in eval mode. The state is not saved in `state_dict`: a resumed run casts dynamically until its first `recipe.step()`, recompiles once, and is not bit-identical to an uninterrupted run. After loading weights into a live model, call `recipe.reset()`: otherwise the new weights cast with the old weights' scales until the next step that records.
 
 The same `gemm_fp8` entry point also supports `BLOCKWISE` granularity. Just swap the
 `Float8QuantConfig` and keep the rest of the call site unchanged:

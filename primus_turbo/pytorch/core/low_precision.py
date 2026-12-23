@@ -411,6 +411,8 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
             f"block_size should be {mx_support_block_size} when granularity is MX_BLOCKWISE"
         )
         assert self.format == Format.E2M1_X2, "Format must be E2M1_X2 for Float4QuantConfig"
+        if self.strategy != ScalingStrategy.DYNAMIC:
+            raise ValueError(f"Float4QuantConfig only supports DYNAMIC scaling, got {self.strategy}")
         assert self.scale_rounding_mode in (0, 1, 2), "scale_rounding_mode must be 0, 1, or 2"
         if self.default_backend is not None and not isinstance(self.default_backend, BackendType):
             raise ValueError(f"default_backend must be a BackendType or None, got {self.default_backend!r}")

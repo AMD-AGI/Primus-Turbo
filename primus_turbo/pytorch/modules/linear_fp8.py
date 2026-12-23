@@ -9,7 +9,7 @@ from typing import Optional
 
 import torch
 
-from primus_turbo.pytorch.core.delayed_scaling import DelayedScaling
+from primus_turbo.pytorch.core.delayed_scaling import DelayedScaling, DelayedScalingState
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     ScalingGranularity,
@@ -57,6 +57,10 @@ class Float8Linear(torch.nn.Linear):
         >>> fp8_linear = Float8Linear.from_float(torch_linear, config, inplace=False)
     """
 
+    # For modules that did not run __init__: swapped in by other code, or pickled before delayed scaling.
+    scaling_state: Optional[DelayedScalingState] = None
+    _eval_config: Optional[Float8QuantConfig] = None
+
     def __init__(
         self,
         in_features: int,
@@ -71,6 +75,18 @@ class Float8Linear(torch.nn.Linear):
             config = Float8QuantConfig(granularity=ScalingGranularity.TENSORWISE)
         self._set_config(config, delayed_scaling)
 
+    @property
+    def config(self) -> Float8QuantConfig:
+        """The quantization config. Assigning one validates it again: a delayed layer keeps its
+        recipe and gets a new state made for the new config."""
+        return self._config
+
+    @config.setter
+    def config(self, config: Float8QuantConfig) -> None:
+        state = self.scaling_state
+        recipe = state._recipe() if state is not None and state._recipe is not None else None
+        self._set_config(config, recipe if config.strategy == ScalingStrategy.DELAYED else None)
+
     def _set_config(self, config: Float8QuantConfig, delayed_scaling: Optional[DelayedScaling]) -> None:
         delayed = config.strategy == ScalingStrategy.DELAYED
         if delayed != (delayed_scaling is not None):
@@ -78,9 +94,16 @@ class Float8Linear(torch.nn.Linear):
                 "Float8Linear takes a delayed_scaling recipe with a ScalingStrategy.DELAYED config "
                 f"and only then, got strategy={config.strategy}"
             )
-        self.config = config
+        self._config = config
         self.scaling_state = delayed_scaling.make_state(config, self.weight.device) if delayed else None
         self._eval_config = dataclasses.replace(config, strategy=ScalingStrategy.DYNAMIC) if delayed else None
+
+    def __setstate__(self, state):
+        # A Float8Linear pickled before ``config`` became a property holds it under that name.
+        if "config" in state and "_config" not in state:
+            state = dict(state)
+            state["_config"] = state.pop("config")
+        super().__setstate__(state)
 
     def _apply(self, fn, recurse=True):
         module = super()._apply(fn, recurse)
@@ -140,9 +163,9 @@ class Float8Linear(torch.nn.Linear):
             config = Float8QuantConfig(granularity=ScalingGranularity.TENSORWISE)
 
         if inplace:
-            # In-place conversion
+            # Validate before changing the class, so a mismatched config and recipe leave a Linear.
+            Float8Linear._set_config(mod, config, delayed_scaling)
             mod.__class__ = Float8Linear
-            mod._set_config(config, delayed_scaling)
             return mod
         else:
             # Create new module

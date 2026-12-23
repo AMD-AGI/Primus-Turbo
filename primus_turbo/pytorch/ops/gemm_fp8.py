@@ -1147,6 +1147,11 @@ def gemm_fp8(
             "gemm_fp8 takes a scaling_state with a ScalingStrategy.DELAYED config and only then, "
             f"got strategy={config.strategy} and scaling_state={scaling_state!r}"
         )
+    if scaling_state is not None and not isinstance(scaling_state, DelayedScalingState):
+        raise TypeError(
+            "gemm_fp8 takes a DelayedScalingState (made by DelayedScaling.make_state) as scaling_state, "
+            f"got {type(scaling_state).__name__}"
+        )
     if scaling_state is not None and not plain_operands:
         raise ValueError("delayed scaling takes plain tensors: pre-quantized operands carry their own scales")
     if scaling_state is not None and scaling_state.format != config.format:

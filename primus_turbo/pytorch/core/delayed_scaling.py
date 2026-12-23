@@ -60,10 +60,15 @@ Semantics:
     kernels however many GEMMs there are. A state made, copied or moved later is packed in at
     the next step.
   - State tensors are plain attributes, not module buffers: ``state_dict`` does not save them (a
-    resumed run warms up again) and DDP's buffer broadcast does not overwrite them.
+    resumed run warms up again: it casts dynamically until its first ``step()``, recompiles once,
+    and is not bit-identical to an uninterrupted run) and DDP's buffer broadcast does not
+    overwrite them. A pickled state (``torch.save`` of a whole model) comes back unregistered and
+    casts dynamically.
+  - ``reset()``, on a state or on the recipe, makes the operands cast dynamically again until the
+    next step that records gives them scales. Call it after loading weights into a live model,
+    whose weights would otherwise cast with the old weights' scales until then.
 """
 
-import copy
 import weakref
 from typing import List, Optional, Tuple
 
@@ -191,8 +196,20 @@ class DelayedScalingState:
                 recipe._repack = True
         return self
 
+    def reset(self) -> None:
+        """Cast every operand dynamically again, recording its amax, until a ``step()`` gives it a
+        new scale. Call it after loading weights into a live module: otherwise the weight casts
+        with the old weight's scale until the next step that records."""
+        for t in self.amax:
+            t.zero_()
+        self._ready = (False, False, False)
+        recipe = self._recipe() if self._recipe is not None else None
+        if recipe is not None:
+            recipe._repack = True
+
     def __deepcopy__(self, memo) -> "DelayedScalingState":
-        new = copy.copy(self)
+        new = object.__new__(type(self))
+        new.__dict__.update(self.__dict__)
         new.scale = tuple(t.clone() for t in self.scale)
         new.amax = tuple(t.clone() for t in self.amax)
         recipe = self._recipe() if self._recipe is not None else None
@@ -200,6 +217,17 @@ class DelayedScalingState:
             recipe._register(new)
         memo[id(self)] = new
         return new
+
+    def __getstate__(self) -> dict:
+        # The recipe is a weakref, which cannot be pickled: an unpickled state belongs to no recipe
+        # and casts dynamically, as before its first step.
+        state = self.__dict__.copy()
+        state["scale"] = tuple(t.clone() for t in self.scale)
+        state["amax"] = tuple(torch.zeros_like(t) for t in self.amax)
+        state["_recipe"] = None
+        state["_schedule"] = _Schedule()
+        state["_ready"] = (False, False, False)
+        return state
 
     def __repr__(self) -> str:
         return f"DelayedScalingState(device={self.device}, format={self.format}, ready={self._ready})"
@@ -254,6 +282,11 @@ class DelayedScaling:
         self._states.append(weakref.ref(state))
         self._repack = True
 
+    def reset(self) -> None:
+        """``reset()`` every state, e.g. after loading a checkpoint into a live model."""
+        for s in self.states():
+            s.reset()
+
     def states(self) -> List[DelayedScalingState]:
         """The live states, in the order they were made."""
         live = [s for s in (r() for r in self._states) if s is not None]
@@ -288,8 +321,13 @@ class DelayedScaling:
                 [m for s in group for m in s.fp8_max], dtype=torch.float32, device=device
             ).unsqueeze(1)
             for i, s in enumerate(group):
+                old_scale = s.scale
                 s.scale = tuple(scale[3 * i + j, 0] for j in range(3))
                 s.amax = tuple(amax[3 * i + j, 0] for j in range(3))
+                # A backward that saved an old scale must still see an in-place change: it would
+                # otherwise record its amax into a buffer the state no longer reads.
+                for t in old_scale:
+                    t.add_(0)
                 if not all(s._ready):
                     self._waiting.append((weakref.ref(s), len(self._buffers), 3 * i))
             self._buffers.append((scale, amax, fp8_max))
