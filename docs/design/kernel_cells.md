@@ -65,14 +65,15 @@ day they are written.
 | Records (`results.jsonl`) | `primus_turbo/ops/records.py`; required keys checked | implemented |
 | Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to by default: `gemm/gfx950/bf16_nt_persistent_triton` (a copy of the production Triton GEMM), `gemm/gfx950/bf16_nt_one_group_flydsl` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/general_hipblaslt` (native: hipBLASLt behind a library the Cell builds), `gemm/gfx950/bf16_nt_zero_hipkittens` (native: a copy of the Zero* GEMM tile on HipKittens) and `gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton` |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by source hash; an entry is returned as a callable |
-| Opt-in dispatch | `BackendType.CELL`, `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | the public bf16 / fp16 / fp32 GEMM runs on the Cells the user names (`PRIMUS_TURBO_GEMM_BACKEND="BF16:CELL"`, `PRIMUS_TURBO_GEMM_CELLS`) and only then |
+| Dispatch, off by default | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | with `PRIMUS_TURBO_KERNEL_CELLS=1` each backend of the bf16 / fp16 / fp32 GEMM dispatcher (HIPBLASLT, TRITON, FLYDSL, and HIPKITTENS, which is Cells only) offers the Cells of its technology before its existing kernel; backend selection (pin, auto-tune, default, fallback) is the existing one |
 
 Not changed: every public API of PyTorch and JAX, the default execution path, the build
 (`setup.py`, `csrc/`), packaging, the CI workflows, the DeepEP, ZeroEP and JAX runtimes, and every
-existing kernel, test and benchmark file. Changed additively, off by default: `BackendType` has a
-new last member `CELL`, the bf16 GEMM dispatcher registers the opt-in Cell backend (which handles
-no call unless pinned), and `primus_turbo/common/envs.py` declares `PRIMUS_TURBO_KERNEL_CACHE` and
-`PRIMUS_TURBO_GEMM_CELLS`.
+existing kernel, test and benchmark file. Changed additively, off by default: the backends of the
+bf16 GEMM dispatcher are wrapped so that they can offer Cells (while Cells are off a wrapped
+backend is the class it wraps), `BackendType.HIPKITTENS` is registered there as a backend made of
+Cells, and `primus_turbo/common/envs.py` declares `PRIMUS_TURBO_KERNEL_CACHE` and
+`PRIMUS_TURBO_KERNEL_CELLS`.
 `tools/check_arch_layout.py` skips `primus_turbo/kernels/`, because a Cell declares its
 architecture in its own manifest; it checks everything else exactly as before. Two pre-commit hooks
 are added (`check-kernel-cells`, `test-kernel-cells`); CI's lint job runs them with the others.
@@ -82,7 +83,7 @@ are added (`check-kernel-cells`, `test-kernel-cells`); CI's lint job runs them w
 | You are | Do this |
 |---|---|
 | Fixing or tuning an existing kernel | Work in its current location, as before. Do not move it. |
-| Adding a kernel for a new shape, format or architecture | Prefer a new Cell over a new branch in an existing kernel, once the pilot (issue #879, phase 3) has landed. Until dispatch integration (phase 4) a Cell is reached only through its own tests and benchmark, so a kernel that must serve the public operators now still goes in the existing trees. |
+| Adding a kernel for a new shape, format or architecture | Prefer a new Cell over a new branch in an existing kernel, once the pilot (issue #879, phase 3) has landed. A Cell serves the public operator through the backend of its technology once `PRIMUS_TURBO_KERNEL_CELLS` is on, so far for the bf16 / fp16 / fp32 GEMM; for every other operator a kernel that must serve the public operators now still goes in the existing trees. |
 | Sharing a helper between kernels | Keep it in the Cell. Only a stable low-level primitive becomes a component, in a PR of its own; how many kernels use a piece of code does not decide it. |
 | Changing a public operator, a dispatcher or the build | Out of scope for Cells; the existing process applies. |
 
@@ -162,7 +163,7 @@ to the order of work and the judgment calls; the rules themselves are in
 | `benchmark/ops/training/bench_<op>_turbo.py` | the Cell's `benchmark/` (operator-level benchmarks stay) |
 | Primitives in `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` (instruction wrappers, buffer and LDS access, barriers) | components under `primus_turbo/common/<technology>/` (`flydsl/buffer_ops` and `flydsl/prims` exist, as copies; the originals stay in place for the existing kernels); a primitive that is not a component yet is listed in the Cell's `legacy_deps` |
 | Algorithm in those trees: tiles, main loops, pipelines, tile selection and tuning heuristics | copied into each Cell that uses it, with `provenance`; never a component |
-| `primus_turbo/pytorch/kernels/**/_impl.py` dispatch | unchanged by default; the bf16 GEMM dispatcher has the opt-in `CELL` backend, the others not yet |
+| `primus_turbo/pytorch/kernels/**/_impl.py` dispatch | unchanged by default; the backends of the bf16 GEMM dispatcher offer their Cells when `PRIMUS_TURBO_KERNEL_CELLS` is on, the others not yet |
 
 `primus_turbo/kernels/` holds kernel implementations. It is unrelated to
 `primus_turbo/pytorch/kernels/`, the frontend's dispatch layer, which keeps its name and role.
@@ -270,7 +271,8 @@ These are intentions recorded so that Cells written now do not paint them out. E
   package files that would become central lists. Native builds are shipped on request.
 - **CI for Cell-local tests (phase 3, with the pilot migration).** A GPU job that runs the tests
   of the Cells a PR touches, on the architectures they claim.
-- **Dispatch (phase 4, started).** The bf16 / fp16 / fp32 GEMM has the opt-in `CELL` backend:
-  the user names the Cells and their order. Still to come: the same for the other GEMM
-  precisions and operators, the request type and the `supports` key, and selection from
-  recorded results instead of a list the user writes.
+- **Dispatch (phase 4, started).** The backends of the bf16 / fp16 / fp32 GEMM offer the Cells
+  of their technology, off by default (`PRIMUS_TURBO_KERNEL_CELLS`). Still to come: the same for
+  the other GEMM precisions and operators, accumulation into `out`, the request type and the
+  `supports` key, racing the Cells of one backend against each other, selection from recorded
+  results, and turning Cells on by default.

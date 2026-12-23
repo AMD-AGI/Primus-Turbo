@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_AUTO_TUNE: bool = False
     PRIMUS_TURBO_FUSED_GEMM_CONFIG: str | None = None
     PRIMUS_TURBO_KERNEL_CACHE: str | None = None
-    PRIMUS_TURBO_GEMM_CELLS: str | None = None
+    PRIMUS_TURBO_KERNEL_CELLS: str | None = None
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
@@ -543,12 +543,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cached, one subdirectory per Cell and source version. Unset: ``~/.cache/primus_turbo/kernels``.
     # Read at the first build or load of a Cell.
     "PRIMUS_TURBO_KERNEL_CACHE": lambda: os.getenv("PRIMUS_TURBO_KERNEL_CACHE") or None,
-    # The GEMM Kernel Cells the opt-in CELL backend uses for bf16 / fp16 / fp32, as kernel IDs in
-    # the order to try them, e.g. "gemm/gfx950/bf16_nt_zero_hipkittens,gemm/gfx950/general_hipblaslt". Used only
-    # when that precision is pinned to CELL (PRIMUS_TURBO_GEMM_BACKEND="BF16:CELL"; a bare "CELL"
-    # pins the low-precision GEMMs too, which have no CELL backend yet and then raise). A call
-    # none of the Cells takes raises. Read at the first GEMM dispatched to CELL.
-    "PRIMUS_TURBO_GEMM_CELLS": lambda: os.getenv("PRIMUS_TURBO_GEMM_CELLS") or None,
+    # Kernel Cells (primus_turbo/kernels) in the dispatch. Unset or "0": off, every backend runs its
+    # existing kernel. "1": each backend first offers the Cells of its technology that cover the
+    # call (HIPBLASLT, TRITON, FLYDSL, HIPKITTENS), then its existing kernel. A comma-separated list
+    # of kernel IDs: only those Cells, in that order. Backend selection itself (pin, auto-tune,
+    # default, fallback) is unchanged. So far for the bf16 / fp16 / fp32 GEMM.
+    "PRIMUS_TURBO_KERNEL_CELLS": lambda: os.getenv("PRIMUS_TURBO_KERNEL_CELLS") or None,
 }
 
 

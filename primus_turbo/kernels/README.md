@@ -389,30 +389,37 @@ gemm_nt(a, b, out)
 
 ## Using Cells from a public operator
 
-The bf16 / fp16 / fp32 GEMM (`primus_turbo.pytorch.ops.gemm`) has an opt-in backend,
-`BackendType.CELL` (`primus_turbo/pytorch/kernels/gemm/gemm_cell.py`). It is used only when the
-user pins it and names the Cells, in the order to try them:
+Cells are not a backend of their own. A Cell belongs to the backend its manifest names
+(`backend: triton` is `BackendType.TRITON`, `hipblaslt` is `HIPBLASLT`, `flydsl` is `FLYDSL`,
+`hipkittens` is `HIPKITTENS`) and is reached the way that backend always was: pinned
+(`PRIMUS_TURBO_GEMM_BACKEND`, `GlobalBackendManager.set_gemm_backend`), raced by auto-tune, as the
+operator's default, or as a fallback. Callers of `primus_turbo.pytorch.ops` change nothing.
+
+So far for the bf16 / fp16 / fp32 GEMM (`primus_turbo/pytorch/kernels/gemm/gemm_cell.py`), and off
+by default:
 
 ```bash
-export PRIMUS_TURBO_GEMM_BACKEND="BF16:CELL"
-export PRIMUS_TURBO_GEMM_CELLS="gemm/gfx950/bf16_nt_zero_hipkittens,gemm/gfx950/general_hipblaslt"
+export PRIMUS_TURBO_KERNEL_CELLS=1        # every Cell found; or a comma-separated list of kernel IDs
 ```
 
 ```python
-GlobalBackendManager.set_gemm_backend(BackendType.CELL, PrecisionType.BF16_FP16_FP32)
-set_gemm_cells(["gemm/gfx950/bf16_nt_zero_hipkittens", "gemm/gfx950/general_hipblaslt"])   # from ...kernels.gemm.gemm_cell
+set_kernel_cells(True)                    # from primus_turbo.pytorch.kernels.gemm.gemm_cell
 ```
 
-- For each call, the named Cells that declare its layout and precision and whose `shapes` cover
-  it are tried in order; a Cell that refuses the call (outside its contract, nothing written)
-  passes it to the next. The forward and the two backward GEMMs of the operator are three
-  layouts, so the named Cells must cover NT, NN and TN between them for a training step.
-- A call none of them takes raises. It is never sent to a backend that is not a Cell.
-- Without the pin the backend handles nothing: it is not a default, a fallback or an auto-tune
-  candidate, and the dispatcher behaves exactly as before.
-- The order is the user's. Nothing ranks Cells or picks one from recorded results yet.
-- Not through Cells: accumulation into `out` (the fused weight-gradient pattern), which the
-  backend reports as unsupported, and the low-precision GEMMs, which have no CELL backend yet.
+- For a call, the selected backend first offers the Cells of its technology and the device's
+  architecture that declare the layout and precision and whose `shapes` cover the call, the
+  most specialized (the narrowest declared shapes) first, or in the order of the list when Cells
+  are named. A Cell that refuses the call (outside its contract, nothing written) passes it on.
+  When no Cell takes it, the backend's existing kernel runs.
+- A technology that had no kernel in the dispatcher (HipKittens for the GEMM) is a backend made
+  of Cells only: it can be pinned or raced once Cells are on, and handles nothing while they are
+  off.
+- While Cells are off, every backend handles and runs exactly what it did before.
+- `dispatch_report()` names the backend; `cell_calls()` names the Cell under it.
+- Auto-tune races backends, each with its Cells in front. It does not yet race the Cells of one
+  backend against each other, and nothing picks a Cell from recorded results.
+- Not through Cells: accumulation into `out` (the fused weight-gradient pattern) and the
+  low-precision GEMMs, which run on the existing kernels.
 
 ## Discovery and checking
 
