@@ -28,9 +28,11 @@ KERNELS = {
     "grouped_gemm.bf16": "primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250",
     # its internals, which that module re-exports: the kernel bodies, the one-launch tile / expert tables, constants
     "grouped_gemm.bf16.internals": "primus_turbo.flydsl.grouped_gemm.gfx1250",
-    # bf16 dense GEMM, NT (gemm's FLYDSL backend): TDM + WMMA tiles on a GROUP_M grid
-    "gemm.bf16": "primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel",
-    # MXFP8 GEMMs: dense and the routed experts' grouped-M and variable-K modes, one mainloop
+    # bf16 dense GEMM, NT (gemm's FLYDSL backend): a Kernel Cell
+    "gemm.bf16": "primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry",
+    # dense MXFP8 GEMM (gemm_fp8): a Kernel Cell
+    "gemm.mxfp8.dense": "primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry",
+    # MXFP8 GEMMs of the routed experts: the grouped-M and variable-K modes, one mainloop
     "gemm.mxfp8": "primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel",
     # their static configs per shape (no runtime autotune)
     "gemm.mxfp8.heuristic": "primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic",
@@ -95,9 +97,9 @@ FEATURES = {
     # implementation still checks each one's pin when it loads it)
     "attention.hipkittens.mla": ("attention.mla.hipkittens", "files:lib/hk_gfx1250_mla/*.hsaco"),
     "mega_moe.bf16": ("mega_moe", "mega_moe.bf16"),
-    "gemm.flydsl.bf16": ("gemm.bf16:gemm_bf16_nt_gfx1250",),
+    "gemm.flydsl.bf16": ("gemm.bf16:gemm_nt",),
     # gemm_fp8 / grouped_gemm_fp8 / grouped_mlp_fp8 in MXFP8: the GEMMs, their configs and the quantizers
-    "gemm.flydsl.mxfp8": ("gemm.mxfp8", "gemm.mxfp8.heuristic", "quantization.mxfp8"),
+    "gemm.flydsl.mxfp8": ("gemm.mxfp8.dense", "gemm.mxfp8", "gemm.mxfp8.heuristic", "quantization.mxfp8"),
     "mega_moe.mxfp8": ("mega_moe", "gemm.mxfp8", "quantization.mxfp8", "mega_moe.mxfp8"),
     # the MXFP8 stages with an alpha in the gate's sigmoid and an offset on up: Megatron's quick_geglu
     # (``GLUActivation.swigluoai``, MiniMax-M3's activation)

@@ -1,0 +1,62 @@
+operator: gemm
+harness: gemm_mxfp8_blocked
+arch: gfx1250
+backend: flydsl
+precision: mxfp8_e4m3
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - {m: [1, 16777216], n: [16, 2097136], k: [128, 16777216]}
+contract: >-
+  gemm_nt(a, a_scale, b, b_scale, out) -> None, the kernel signature and operand layout of
+  gemm/_harness/gemm_mxfp8_blocked.py: a [m, k] and b [n, k] FP8 E4M3 in 16x16 blocks, packed E8M0
+  scales (float8_e8m0fnu, or their bytes as uint8), out a preallocated contiguous bfloat16 [m, n];
+  out = the product of the dequantized operands, accumulated in fp32, every element overwritten.
+  All tensors are on torch's current device; a, b and out start at a multiple of 16 bytes; out
+  overlaps no input. Where k is an odd multiple of 128 and a or b has less than 2048 bytes of
+  storage after its last block, a slower configuration that reads nothing there runs. Enqueued on
+  torch's current stream, not synchronized. The first call for a new configuration compiles with
+  FlyDSL, which takes seconds. Raises ValueError, writing nothing, for anything else, and
+  RuntimeError on a GPU that is not gfx1250. The second entry, gemm_nt_into(a, a_scale, b, b_scale,
+  out, accumulate=False, config=None), is the same product with what the harness has no form for:
+  out may be float32, its row stride any multiple of 8 from n up, and accumulate=True adds the
+  product to out, rounded once. An fp32 output is not accurate to fp32: the scaled dot products of
+  the hardware round, which leaves a relative error (rms) of 3e-5 at k = 128 to 3e-4 at k = 16384.
+  config overrides the static choice of tile, pipeline and cluster.
+  It also takes empty operands.
+entry:
+  nt: src/entry.py:gemm_nt
+  nt_into: src/entry.py:gemm_nt_into
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives only; the algorithm is in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores
+description: >-
+  Dense MXFP8 NT GEMM for MI455X: tiles of up to 256 x 256 on 2 x 2 wave32 waves, 2 to 4 LDS slots
+  filled by the Tensor Data Mover, WMMA 16x16x128 with block scales, workgroup clusters that
+  multicast the shared operand tiles, persistent workgroups where they pay, and a static table of
+  configurations per shape. In production: every MXFP8 turbo.ops.gemm_fp8 on gfx1250, forward,
+  both gradients and the accumulation into main_grad, runs this Cell. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 2875775ce089f7353838f51f1e79dc6a8e788e4d
+  upstream_paths:
+    - primus_turbo/flydsl/gemm/gfx1250/gemm_mxfp8_kernel.py
+    - primus_turbo/flydsl/gemm/gfx1250/gemm_mxfp8_heuristic.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_device_helpers.py
+  changes: >-
+    src/kernel.py is the upstream mainloop with the modes of the grouped GEMMs and the scheduling
+    options only they use removed: what is left compiles to the same machine code. src/config.py is
+    the dense part of the configuration tables, src/entry.py the dense path of the host launcher with
+    a given out, ValueError for every refusal, and a check that a tile's rows of out fit the 32-bit
+    range of a buffer
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team; the mainloop is adapted from aiter (https://github.com/ROCm/aiter, MIT)

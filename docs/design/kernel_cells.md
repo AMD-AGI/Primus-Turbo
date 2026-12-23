@@ -61,9 +61,9 @@ day they are written.
 | Request check `supports(request)` | manifest key | implemented; asked by the dispatcher before a Cell is a candidate |
 | Component boundary and convention | `primus_turbo/common/README.md` | defined; components `flydsl/buffer_ops`, `flydsl/prims`, `hip/base`, `hip/dtype`, `hip/device` |
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
-| Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/kernels/<operator>/_harness/` (four GEMM contracts, PyTorch) | implemented; called by a Cell's tests and benchmark |
+| Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/kernels/<operator>/_harness/` (the GEMM contracts, PyTorch) | implemented; called by a Cell's tests and benchmark |
 | Records (`results.jsonl`) and evidence | `primus_turbo/kernels/_records.py`, `python -m primus_turbo.kernels evidence` | implemented; a Cell without evidence for its current source is not an automatic candidate |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | GEMM Cells on gfx950 (`python -m primus_turbo.kernels list`). One is in production: `gemm/gfx950/bf16_nt_persistent_triton`. The others run only when asked for |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | GEMM Cells on gfx950 and gfx1250 (`python -m primus_turbo.kernels list`). In production: [the migrated ones](#the-first-production-migration). The others run only when asked for |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by everything it depends on; an entry is returned as a callable |
 | Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM: [three modes](../operators/gemm.md#choosing-the-kernel), auto, backend pin and kernel pin. Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS`, except a pinned one and a migrated one |
 
@@ -73,6 +73,8 @@ DeepEP, ZeroEP and JAX runtimes, and every kernel that has not been migrated. Ch
 
 - the `TRITON` backend of the bf16 / fp16 GEMM runs a Cell for NT products on gfx950
   ([below](#the-first-production-migration));
+- on gfx1250 the `FLYDSL` backend of the bf16 GEMM and every dense MXFP8 GEMM run Cells
+  ([below](#the-gfx1250-dense-gemms)), with the same machine code as before;
 - `primus_turbo/pytorch/core/backend.py` resolves a call to one implementation before it runs it,
   and the dispatch report carries a kernel ID next to the backend. A backend choice may name a
   kernel ID; a dispatcher without Cells refuses one;
@@ -247,6 +249,32 @@ bit-identical, and so are fp32 output and accumulation. Shapes from 1000x3000x50
 1.01x the old time. At 256x256x256 a call takes about 2 to 3 us more (27.7 to 30 us, 1.08x to
 1.10x), most of it the Cell checking its contract.
 
+### The gfx1250 dense GEMMs
+
+`gemm/gfx1250/bf16_nt_tdm_flydsl`, from `primus_turbo/flydsl/gemm/gfx1250/gemm_bf16_kernel.py`, and
+`gemm/gfx1250/mxfp8_nt_tdm_flydsl`, from `gemm_mxfp8_kernel.py` and `gemm_mxfp8_heuristic.py` beside it.
+
+| | |
+|---|---|
+| Moved | the bf16 NT GEMM of the `FLYDSL` backend; the dense mode of the MXFP8 GEMM: forward, both gradients and accumulation, bf16 and fp32 output (entry `nt_into`), and its configuration tables |
+| Unchanged for callers | `turbo.ops.gemm`, `turbo.ops.gemm_fp8`, autograd, the default backends |
+| Changed for callers | the dispatch report names the Cells. An MXFP8 output whose row stride times 256 rows passes 2 GiB raises; it wrapped around in a 32-bit offset before. A process may run them on several GPUs: a compiled FlyDSL launcher works on the GPU of its first launch only, so each GPU now compiles its own |
+| Deleted | `gemm_bf16_kernel.py`; the dense entry, tables and branches of the MXFP8 files |
+| Stays | the grouped-M and variable-K modes of the MXFP8 mainloop, which the grouped GEMMs and MegaMoE run |
+
+The MXFP8 mainloop served three modes. The Cell has the dense one only: about 830 lines of the 2700, by
+removing what a constant condition switches off. That is safe to do because the result can be compared: over
+the gfx1250 MXFP8 GEMM test file, dense and grouped, the 76 kernels compiled before and after have the same
+final assembly.
+
+Its operands are in 16x16 blocks with packed scales, as the gfx1250 quantizers write them, so it has a
+harness of its own, `gemm_mxfp8_blocked`. No other MXFP8 GEMM runs on gfx1250: its benchmark is timed next to
+hipBLASLt's bf16 GEMM of the same shape.
+
+Measured on MI455X against the code they replaced, same process: outputs are bit-identical; the time per
+call is 0.98x to 1.02x the old one from 256x256x256 to 8192x8192x8192. `turbo.ops.gemm` with the backend
+pinned takes about 1 to 2 us more per call (22.3 to 23.7 us at 256x256x256).
+
 ### GEMM: still to migrate
 
 | Source | What |
@@ -256,7 +284,8 @@ bit-identical, and so are fp32 output and accumulation. Shapes from 1000x3000x50
 | `csrc/kernels/gemm/hipblaslt_gemm.cu` | MXFP4 (needs a `gemm_mxfp4` harness) |
 | `primus_turbo/triton/gemm/gemm_fp8_kernel.py` | FP8 ROWWISE and BLOCKWISE |
 | `primus_turbo/flydsl/gemm/` | FP8 tensorwise, MXFP8, MXFP4, MXFP6, a6w4 (gfx950) |
-| `primus_turbo/flydsl/gemm/gfx1250/`, `csrc/kernels/zero/gemm/gfx1250/` | gfx1250 kernels; cannot be validated on the hardware available |
+| `csrc/kernels/zero/gemm/gfx1250/` | the Zero GEMM (bf16) on gfx1250 |
+| `csrc/kernels/gemm/hipblaslt_gemm.cu` on gfx1250 | bf16 / fp16 / fp32 and tensorwise FP8: the hipBLASLt Cells claim gfx950 only |
 | every migrated low-precision Cell | E5M2 and mixed operands, fp16 output: production instantiates them, the Cells take E4M3 and bf16 only |
 
 Then the low-precision dispatcher offers its Cells the same way as the bf16 one.

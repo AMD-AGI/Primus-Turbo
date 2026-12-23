@@ -15,12 +15,14 @@
 # aiter/ops/flydsl/kernels/gemm_a8w8_256x256_gfx1250.py, gemm_a8w8_gfx1250.py and gemm_common_gfx1250.py, where
 # aiter is Copyright (C) 2024-2026, Advanced Micro Devices, Inc., under the MIT license.
 
-"""MXFP8 NT GEMMs for gfx1250: one mainloop for three modes, fp32 accumulation, ``out`` bf16 or fp32, optionally
+"""MXFP8 NT GEMMs of the routed experts for gfx1250: one mainloop for two modes,
+fp32 accumulation, ``out`` bf16 or fp32, optionally
 ``out += result`` (beta = 1, rounded once).
 
-* ``gemm_mxfp8_gfx1250``: dense ``out[M, N] (+)= (a * sa)[M, K] @ (b * sb)[N, K]^T``;
 * ``grouped_gemm_mxfp8_gfx1250``: routed experts fwd / dgrad, ``out[offs[g] + i] = a[offs_pad[g] + i] @ b[g]^T``;
 * ``grouped_gemm_mxfp8_variable_k_gfx1250``: routed experts wgrad, ``out[g] (+)= a[:, T_g] @ b[:, T_g]^T``.
+
+The dense GEMM is the Kernel Cell ``gemm/gfx1250/mxfp8_nt_tdm_flydsl``, which has its own copy of this mainloop.
 
 Operands, in the layout the MX quantizers write: E4M3 ``a`` and ``b`` in 16x16 blocks ``[rows/16][K/16][16][16]``
 (each 16x16 block's 256 bytes contiguous: a K step of 16 rows is one 2 KiB TDM row), one E8M0 scale byte per 32 K
@@ -61,7 +63,6 @@ from flydsl.expr.typing import Constexpr, T, as_ir_value
 from flydsl.expr.typing import Vector as Vec
 
 from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
-    DENSE,
     GROUPED_M,
     SCHED_A1_IN_Q0,
     SCHED_ASYNC_STORES,
@@ -115,7 +116,6 @@ from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
     SCHED_WG_DEFER,
     VARIABLE_K,
     MXGemmConfig,
-    pick_config,
     pick_grouped_config,
 )
 from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import _make_lds_copy_ops
@@ -247,7 +247,7 @@ def _launch_gemm_mxfp8(
     acc_batch: Constexpr[int] = 32,
 ):
     """``arg_g0`` / ``arg_g1``: grouped-M: the tight and the 32-padded row offsets of the experts (int64, G + 1);
-    variable-K: the 128-padded token offsets (``arg_g0``). Unused in dense mode. ``c_early`` (beta = 1 into bf16,
+    variable-K: the 128-padded token offsets (``arg_g0``). ``c_early`` (beta = 1 into bf16,
     kpair 2, whole N tiles): the old C tile comes into the free A + B slot during the last K step. ``persist``
     (2 slots of kpair 2, bf16 staging, or ``epi_priv``): ``n_cus`` workgroups, each loading its next tile during the
     stores. ``epi_priv`` (persistent routed experts into bf16, kpair 1): every wave stages its C rows 16 at a time in
@@ -479,7 +479,7 @@ def _launch_gemm_mxfp8(
         _p384_bases((m_rep * GEO[0], n_rep * GEO[0], N_SA * SUPER_K, N_SB * SUPER_K)) if PBASE else None
     )
     kname = (
-        f"gemm_mxfp8_gfx1250_{('dense', f'grouped{G}', f'vark{G}')[mode]}_t{tile_m}x{tile_n}_nb{NB}_kp{KPAIR}"
+        f"gemm_mxfp8_gfx1250_{('', f'grouped{G}', f'vark{G}')[mode]}_t{tile_m}x{tile_n}_nb{NB}_kp{KPAIR}"
         f"_c{cluster_m}x{cluster_n}"
         + ("_kt" if k_tail else "")
         + ("_f32" if out_f32 else "")
@@ -737,13 +737,7 @@ def _launch_gemm_mxfp8(
             bits = ((fx.Int32(1) << run) - 1) << lo
             return dec, (live & (run > fx.Int32(1))).select(bits, zero)
 
-        if const_expr(mode == DENSE and not persist):
-            blk_n = fx.Int32(bid_y) * tile_n
-            blk_m = (fx.Int32(bid_z) * fx.Int32(fx.grid_dim.x) + fx.Int32(bid_x)) * tile_m
-            supers = (i32_k + (SUPER_K - 1)) // SUPER_K
-            # m_valid <= 0 for a workgroup past the edge
-            dec = (blk_m, blk_m, i32_m - blk_m, blk_n, i32_n - blk_n, zero, zero, i32_k, supers)
-        elif const_expr(mode == GROUPED_M and not persist):
+        if const_expr(mode == GROUPED_M and not persist):
             t = fx.Int32(bid_z) * fx.Int32(fx.grid_dim.x) + fx.Int32(bid_x)
             gm_tab = _gm_table()
             acc = gm_tab[1]
@@ -2648,22 +2642,6 @@ def _launch_gemm_mxfp8(
                 def _decode_lin(tau):
                     xg, yg = tau % mtg, (tau // mtg) % ntg
                     return _decode_vk(xg * cluster_m + lxp, yg * cluster_n + lyp, tau // (mtg * ntg))
-            elif const_expr(mode == DENSE):
-                # chunks of 32 m tiles x all n groups (the grid's order), the last short
-                n_tiles = mtg * ntg
-                RX = max(1, 32 // cluster_m)
-                full = mtg // RX * RX
-                rem = mtg - full
-                rem = (rem > zero).select(rem, fx.Int32(1))
-                supers_d = (i32_k + (SUPER_K - 1)) // SUPER_K
-
-                def _decode_lin(tau):
-                    head = tau < full * ntg
-                    tail = tau - full * ntg
-                    xg = head.select(tau // (RX * ntg) * RX + tau % RX, full + tail % rem)
-                    yg = head.select((tau // RX) % ntg, tail // rem)
-                    blk_m, blk_n = (xg * cluster_m + lxp) * tile_m, (yg * cluster_n + lyp) * tile_n
-                    return blk_m, blk_m, i32_m - blk_m, blk_n, i32_n - blk_n, zero, zero, i32_k, supers_d
             elif const_expr(cluster_m == 1):  # GROUPED_M: the same order over the experts' m tiles
                 gm_tab = _tab_park(_gm_table())
                 n_m = gm_tab[1]
@@ -2927,7 +2905,7 @@ _COMPILED: dict = {}  # constexprs -> compiled launcher
 # checks, each tensor's device included.
 _PLANS: dict = {}
 _MAX_PLANS = 4096
-_WHO = ("gemm_mxfp8_gfx1250", "grouped_gemm_mxfp8_gfx1250", "grouped_gemm_mxfp8_variable_k_gfx1250")
+_WHO = {GROUPED_M: "grouped_gemm_mxfp8_gfx1250", VARIABLE_K: "grouped_gemm_mxfp8_variable_k_gfx1250"}
 _NAMES = ("a", "b", "a_scale", "b_scale", "out", "group_offs", "group_offs_padded")
 
 
@@ -2939,10 +2917,10 @@ def _divisor_cluster(tiles: int, c: int) -> int:
 
 
 def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1, ldc=0) -> tuple:
-    """The constexpr tail of ``_launch_gemm_mxfp8`` (the compiled-kernel key) of a call. A dense cluster shrinks to
-    what the tile counts divide (a workgroup wholly past M or N must not sit in a multicast group); a grouped-M one
-    keeps cluster_m (the kernel multicasts B where the m tiles share an expert; past the last m tile, persistent or
-    not, its workgroups run the K steps and store nothing). beta = 1 into bf16 fetches the old C early
+    """The constexpr tail of ``_launch_gemm_mxfp8`` (the compiled-kernel key) of a call. A variable-K cluster
+    shrinks to what the tile counts divide (a workgroup wholly past M or N must not sit in a multicast group); a
+    grouped-M one keeps cluster_m (the kernel multicasts B where the m tiles share an expert; past the last m tile,
+    persistent or not, its workgroups run the K steps and store nothing). beta = 1 into bf16 fetches the old C early
     (``c_early``) with kpair 2 and whole N tiles: the last K step leaves one A + B slot free, and it holds a C tile.
     A persistent config runs persistent for a bf16 out (beta = 1: with c_early); ``epi_priv`` (grouped-M /
     variable-K into bf16 without beta = 1) also allows 2 to 4 slots of kpair 1, else run non-persistent."""
@@ -3156,7 +3134,7 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
             f"{who}: a [rows, K] and b [{'G, ' * grouped}N, K], got {tuple(a.shape)}, {tuple(b.shape)}"
         )
     bad = any(t.dtype != torch.int64 or not t.is_contiguous() or t.numel() != G + 1 for t in tabs)
-    if bad or G < 0 or len(tabs) != (0, 2, 1)[mode]:
+    if bad or G < 0 or len(tabs) != (2 if grouped else 1):
         raise ValueError(f"{who}: group offsets must be contiguous int64 [G + 1]")
     K, N = a.shape[1], b.shape[-2]
     M = m_out if grouped else a.shape[0]
@@ -3207,11 +3185,7 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
     if (a.data_ptr() | b.data_ptr() | out.data_ptr()) % 16:
         raise ValueError(f"{who}: a, b and out must be 16-byte aligned")
     bf16 = out.dtype == torch.bfloat16
-    cfg = config or (
-        pick_config(M, N, K, accumulate and bf16)
-        if mode == DENSE
-        else pick_grouped_config(mode, N, K, bf16, M, G=G, beta1=accumulate)
-    )
+    cfg = config or pick_grouped_config(mode, N, K, bf16, M, G=G, beta1=accumulate)
     # variable-K: any expert may have an odd count of 128 tokens
     cfg, slack = _tail_safe(cfg, WMMA_K if mode == VARIABLE_K else K, a, b)
     if cfg.persist and cfg.sched & SCHED_P384 and (K // WMMA_K % 3 or K // WMMA_K < 6):
@@ -3236,24 +3210,6 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
             _PLANS.clear()
         _PLANS[key] = (fn, ints, const, slack, shape)
     return out
-
-
-def gemm_mxfp8_gfx1250(
-    a: torch.Tensor,
-    a_scale: torch.Tensor,
-    b: torch.Tensor,
-    b_scale: torch.Tensor,
-    out_dtype: torch.dtype = torch.bfloat16,
-    out: torch.Tensor | None = None,
-    config: MXGemmConfig | None = None,
-    accumulate: bool = False,
-) -> torch.Tensor:
-    """``out[M, N] (+)= (a * a_scale) @ (b * b_scale)^T`` with E4M3 ``a [M, K]`` and ``b [N, K]`` dense in the
-    16x16 order ``[rows/16][K/16][16][16]`` (``a``'s storage holding its last, possibly partial, 16-row block) and
-    E8M0 scales (uint8 or float8_e8m0fnu) packed ``[ceil(rows/32), K/128, 32, 4]``; K a multiple of 128, N of 16.
-    ``out`` bf16 or fp32; ``accumulate``: ``out = round(out + fp32 result)``. ``config`` overrides the static
-    per-shape pick."""
-    return _gemm(DENSE, a, a_scale, b, b_scale, out_dtype, out, accumulate, config)
 
 
 def grouped_gemm_mxfp8_gfx1250(

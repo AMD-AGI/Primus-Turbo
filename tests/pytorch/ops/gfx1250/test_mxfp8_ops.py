@@ -186,7 +186,13 @@ def test_direct_path(monkeypatch):
     direct = run() + run("megatron")
     assert not calls, "the eager MX linear went through the custom ops"
     assert dispatch_report() == [
-        {"dispatcher": "GEMMFP8KernelDispatcher", "backend": "FLYDSL", "source": "default", "calls": 6}
+        {
+            "dispatcher": "GEMMFP8KernelDispatcher",
+            "backend": "FLYDSL",
+            "source": "default",
+            "kernel": "gemm/gfx1250/mxfp8_nt_tdm_flydsl",
+            "calls": 6,
+        }
     ]
     GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, PrecisionType.FP8)
     pinned = run() + run("megatron")
@@ -757,12 +763,15 @@ def test_gfx1250_backends_take_mx(arch):
 def test_direct_path_bumps_version(arch, monkeypatch):
     """The direct kernel call's write into ``out`` is one mutation to autograd, as the custom op's is."""
     arch("gfx1250")
-    kernel = types.SimpleNamespace(gemm_mxfp8_gfx1250=lambda *a, **k: k.get("out", "result"))
-    monkeypatch.setitem(sys.modules, "primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel", kernel)
+    outs = []
+    kernel = types.SimpleNamespace(gemm_nt_into=lambda a, sa, b, sb, out, accumulate: outs.append(out))
+    cell = "primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry"
+    monkeypatch.setitem(sys.modules, cell, kernel)
     operands = _mx_operands(torch.float8_e4m3fn, packed=True)
     buffer = torch.zeros(64 * 32)
     main_grad = buffer.view(64, 32)
-    assert gemm_impl.mx1250_gemm_direct(*operands, BF16) == "result" and buffer._version == 0
+    assert gemm_impl.mx1250_gemm_direct(*operands, BF16) is outs[0] and buffer._version == 0
+    assert (tuple(outs[0].shape), outs[0].dtype) == ((64, 32), BF16)
     assert gemm_impl.mx1250_gemm_direct(*operands, BF16, main_grad) is main_grad
     assert (main_grad._version, buffer._version) == (1, 1)
 

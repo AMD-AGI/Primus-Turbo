@@ -151,7 +151,7 @@ paths.
   kernel files).
 * **Names that are looked up at run time do not follow the directory rule.** FlyDSL
   kernel names, `torch.library` op names (`primus_turbo::flash_attn_flydsl_gfx1250_forward`),
-  entry points (`gemm_mxfp8_gfx1250`) and environment variables keep the architecture in
+  entry points (`grouped_gemm_mxfp8_gfx1250`) and environment variables keep the architecture in
   the name.
 * **Tests on gfx1250.** Tests are skipped on gfx1250 unless they opt in: a test under a
   `gfx1250/` directory, or in a file whose name carries the `gfx1250` tag, runs there, and

@@ -406,6 +406,10 @@ class GEMMFP8TurboBackend(KernelBackend):
         )
 
 
+# The Kernel Cell that runs every dense MXFP8 GEMM on gfx1250
+MX1250_CELL = "gemm/gfx1250/mxfp8_nt_tdm_flydsl"
+
+
 def mx1250_operands_ok(a, a_scale_inv, b, b_scale_inv, batch: tuple = ()) -> bool:
     """Operands in gfx1250's MX GEMM layout, the one its FlyDSL MX GEMMs are given: E4M3 ``a [M, K]`` and
     ``b [*batch, N, K]`` in dense 16x16 blocks (K % 128 == 0 as the quantizers pad it, N % 16 == 0; ``a``'s storage
@@ -429,7 +433,7 @@ def mx1250_out_ok(shape: tuple, out_dtype, inplace_add_to_out: bool, out) -> boo
 
 
 def _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to_out, out) -> bool:
-    """Whether gfx1250's ``gemm_mxfp8_gfx1250`` takes this NT GEMM."""
+    """Whether gfx1250's MX GEMM (``MX1250_CELL``) takes this NT GEMM."""
     if a.dim() != 2 or b.dim() != 2:
         return False
     shape = (a.shape[0], b.shape[0])
@@ -452,6 +456,10 @@ class GEMMFP8FlyDSLBackend(KernelBackend):
     SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
 
     @staticmethod
+    def kernel_id(granularity: ScalingGranularity, **kwargs) -> str | None:
+        return MX1250_CELL if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250() else None
+
+    @staticmethod
     def can_handle(
         a: torch.Tensor,
         a_scale_inv: torch.Tensor,
@@ -467,7 +475,7 @@ class GEMMFP8FlyDSLBackend(KernelBackend):
         **kwargs,
     ) -> bool:
         if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-            # ``gemm_mxfp8_gfx1250``: NT, operands in gfx1250's MX GEMM layout
+            # ``MX1250_CELL``: NT, operands in gfx1250's MX GEMM layout
             mx_args = (a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to_out, out)
             return not trans_a and trans_b and not trans_c and _mx1250_can_handle(*mx_args)
         supported = True
@@ -511,13 +519,12 @@ class GEMMFP8FlyDSLBackend(KernelBackend):
         **kwargs,
     ):
         if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-            from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
-                gemm_mxfp8_gfx1250,
-            )
+            from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import gemm_nt_into
 
-            acc = dict(out=out, accumulate=True) if inplace_add_to_out else {}
-            acc["out_dtype"] = out.dtype if inplace_add_to_out else out_dtype
-            return gemm_mxfp8_gfx1250(a, a_scale_inv, b, b_scale_inv, **acc)
+            if not inplace_add_to_out:
+                out = torch.empty((a.shape[0], b.shape[0]), dtype=out_dtype, device=a.device)
+            gemm_nt_into(a, a_scale_inv, b, b_scale_inv, out, inplace_add_to_out)
+            return out
         if granularity == ScalingGranularity.MX_BLOCKWISE:
             res = gemm_mxfp8_flydsl_kernel(
                 a,
@@ -592,16 +599,18 @@ def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, allo
     accumulate = out is not None
     if not _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, accumulate, out):
         return None
-    from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import gemm_mxfp8_gfx1250
+    from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import gemm_nt_into
 
     mx = ScalingGranularity.MX_BLOCKWISE
     key = dict(a=a, b=b, trans_a=False, trans_b=True, trans_c=False, out_dtype=out_dtype, granularity=mx)
-    _record_dispatch(GEMMFP8KernelDispatcher, BackendType.FLYDSL, DispatchSource.DEFAULT, key)
+    _record_dispatch(
+        GEMMFP8KernelDispatcher, BackendType.FLYDSL, DispatchSource.DEFAULT, key, GEMMFP8FlyDSLBackend
+    )
     # The store runs the accumulating kernel's config without the read of ``out``: the first write of a step
     # leaves the bits of an add into a cleared ``out``.
     overwrite = accumulate and grad_ownership.first_write_stores(out, allow_overwrite)
-    acc = dict(out_dtype=out.dtype, out=out, accumulate=not overwrite) if accumulate else {}
-    res = gemm_mxfp8_gfx1250(a, a_scale_inv, b, b_scale_inv, **acc)
+    res = out if accumulate else torch.empty((a.shape[0], b.shape[0]), dtype=out_dtype, device=a.device)
+    gemm_nt_into(a, a_scale_inv, b, b_scale_inv, res, accumulate and not overwrite)
     if accumulate:
         torch.autograd.graph.increment_version(out)  # as the custom op's mutation of ``out`` does
     if overwrite:

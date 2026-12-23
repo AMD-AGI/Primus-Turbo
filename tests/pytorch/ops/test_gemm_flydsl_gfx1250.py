@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""gfx1250's FlyDSL bf16 dense GEMM (``primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel``) and its place in
+"""gfx1250's FlyDSL bf16 dense GEMM (the Kernel Cell ``gemm/gfx1250/bf16_nt_tdm_flydsl``) and its place in
 ``gemm``'s dispatch (``BackendType.FLYDSL``).
 
 The kernel against an exact reference, bitwise: small-integer operands keep every product and partial sum exact
@@ -23,6 +23,7 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.kernels.gemm.gemm_cell import set_kernel_cells
 from primus_turbo.pytorch.kernels.gemm.gemm_impl import GEMMFlyDSLBackend
 from tests.pytorch.test_utils import get_tolerances
 
@@ -31,9 +32,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 if is_gfx1250():
-    from primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel import gemm_bf16_nt_gfx1250
+    from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import gemm_nt
 
 DEV, BF16 = "cuda", torch.bfloat16
+KERNEL = "gemm/gfx1250/bf16_nt_tdm_flydsl"
 GUARD = 3  # NaN rows on either side of ``out``
 
 
@@ -41,6 +43,7 @@ GUARD = 3  # NaN rows on either side of ``out``
 def _backend_state():
     GlobalBackendManager.reset()
     yield
+    set_kernel_cells(None)
     GlobalBackendManager.reset()
 
 
@@ -78,11 +81,10 @@ def test_kernel_bitwise(M, N, K):
     a, b = _int_operands(M, N, K)
     buf = torch.full((M + 2 * GUARD, N), float("nan"), dtype=BF16, device=DEV)
     out = buf[GUARD : GUARD + M]
-    got = gemm_bf16_nt_gfx1250(a, b, out=out)
+    gemm_nt(a, b, out)
     ref = (a.double() @ b.double().T).to(BF16)
     torch.cuda.synchronize()
-    assert got.data_ptr() == out.data_ptr()
-    assert torch.equal(got, ref)
+    assert torch.equal(out, ref)
     assert buf[:GUARD].isnan().all() and buf[GUARD + M :].isnan().all()
 
 
@@ -94,10 +96,29 @@ def test_op_pinned(M, N, K):
     GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
     reset_dispatch_report()
     out = turbo.ops.gemm(a, b, trans_b=True)
-    rows = [(r["dispatcher"], r["backend"], r["source"]) for r in dispatch_report()]
-    assert rows == [("GEMMKernelDispatcher", "FLYDSL", "user")]
+    rows = [(r["dispatcher"], r["backend"], r["source"], r["kernel"]) for r in dispatch_report()]
+    assert rows == [("GEMMKernelDispatcher", "FLYDSL", "user", KERNEL)]
     torch.testing.assert_close(out.float(), a.float() @ b.float().T, **get_tolerances(BF16))
-    assert torch.equal(out, gemm_bf16_nt_gfx1250(a, b))
+    direct = torch.empty_like(out)
+    gemm_nt(a, b, direct)
+    assert torch.equal(out, direct)
+
+
+@pytest.mark.parametrize("cells", [None, (KERNEL,)], ids=["cells_off", "cells_on"])
+def test_pins_of_the_kernel(cells):
+    """The backend pin and the kernel pin run the same Cell, with the Cells switch on or off. An operand that is not
+    16-byte aligned is refused by the backend; the Cell, when it is named, copies it."""
+    a, b = _randn_operands(300, 520, 192)
+    set_kernel_cells(cells)
+    outs = []
+    for pin in ({"backend": BackendType.FLYDSL}, {"kernel": KERNEL}):
+        GlobalBackendManager.set_gemm_backend(**pin, precision=PrecisionType.BF16_FP16_FP32)
+        reset_dispatch_report()
+        outs.append(turbo.ops.gemm(a, b, trans_b=True))
+        assert [r["kernel"] for r in dispatch_report()] == [KERNEL]
+    shifted = torch.cat([a.new_zeros(1), a.reshape(-1)])[1:].view(a.shape)
+    outs.append(turbo.ops.gemm(shifted, b, trans_b=True))
+    assert torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2])
 
 
 def test_autotune_training_step():

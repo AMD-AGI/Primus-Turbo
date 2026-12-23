@@ -116,16 +116,18 @@ class GEMMTritonBackend(KernelBackend):
 
 
 class GEMMFlyDSLBackend(KernelBackend):
-    """FlyDSL bf16 dense GEMM on gfx1250 (``gemm_bf16_nt_gfx1250``): NT only (``a`` ``[M, K]``,
+    """FlyDSL bf16 dense GEMM on gfx1250, the Kernel Cell ``KERNEL``: NT only (``a`` ``[M, K]``,
     ``b`` ``[N, K]``, the forward of a linear layer), bf16 out, no beta=1 accumulate.
 
     The backward's NN (dgrad) and TN (wgrad) are declined, so pinning this backend for a whole
     training step fails there; auto-tune picks it per shape where it is the fastest.
     """
 
+    KERNEL = "gemm/gfx1250/bf16_nt_tdm_flydsl"
+
     @staticmethod
     def kernel_id(**kwargs) -> str:
-        return "legacy/flydsl"
+        return GEMMFlyDSLBackend.KERNEL
 
     @staticmethod
     def can_handle(
@@ -144,11 +146,9 @@ class GEMMFlyDSLBackend(KernelBackend):
         supported &= not inplace_add_to_out and out_dtype == torch.bfloat16
         if not supported:
             return False
-        from primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel import (
-            gemm_bf16_nt_gfx1250_supported,
-        )
+        from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import takes
 
-        return gemm_bf16_nt_gfx1250_supported(a, b)
+        return takes(a, b)
 
     @staticmethod
     def execute(
@@ -162,9 +162,11 @@ class GEMMFlyDSLBackend(KernelBackend):
         out: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        from primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel import gemm_bf16_nt_gfx1250
+        from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import gemm_nt
 
-        return gemm_bf16_nt_gfx1250(a, b)
+        res = torch.empty((a.shape[0], b.shape[0]), dtype=a.dtype, device=a.device)
+        gemm_nt(a, b, res)
+        return res
 
 
 _GEMM_BACKENDS = {

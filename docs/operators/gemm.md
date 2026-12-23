@@ -184,7 +184,7 @@ NT BF16 / FP16 on gfx950. It changes `gemm` only, and not its fused gradient acc
 
 ## Kernels you can pin
 
-`gemm` can run a single kernel by its ID. The IDs that this checkout has, with their backend, precision,
+`gemm` can run a single kernel by its ID. The IDs that this checkout has for an architecture, with their backend, precision,
 layout and shapes:
 
 ```bash
@@ -192,7 +192,8 @@ python -m primus_turbo.kernels list --operator gemm --arch gfx950
 ```
 
 NT is `trans_b=True`, NN no transpose, TN `trans_a=True`. `gemm` takes the kernels for bf16, fp16 and
-fp32; `gemm_fp8` does not use the FP8 and MXFP8 ones yet. The shapes are the outer range: a kernel may
+fp32; `gemm_fp8` takes no kernel ID: on gfx1250 its MXFP8 always runs that architecture's MXFP8 kernel, elsewhere
+it does not use the FP8 and MXFP8 ones yet. The shapes are the outer range: a kernel may
 also need contiguous operands or a multiple of some size, which the `contract` in the `--json` output
 states. A pinned kernel that does not take a call raises.
 

@@ -26,20 +26,14 @@ m-blocks share each run of n-blocks, so a B panel is reused from L2). The tile (
   ``issue_first``): each sub-step's fragment reads one per matrix op of the previous sub-step;
 * the epilogue: accumulators to bf16 in LDS (row-major), then 16-byte buffer stores.
 
-Mega MoE's GEMM tile (``mega/gfx1250/bf16/gemm_nt_tile.py``) runs the same pipeline with a gathered A
-and an NN B on top; the two are kept apart.
-
 Tails: the last m-block's TDM extent and stores stop at ``M`` (any ``M``), the last n-block's at
 ``N`` (a multiple of 8: the epilogue keeps or drops 8-column chunks). ``K`` is a whole number of
 k-tiles, at least two: a multiple of 64 and at least 128 (128-wide k-tiles where 128 divides it,
 from 256 on).
 """
 
-import functools
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-import torch
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
@@ -48,12 +42,10 @@ from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import Constexpr, T
 from flydsl.expr.typing import Vector as Vec
 
-from primus_turbo.flydsl.utils.buffer_ops import (
+from primus_turbo.common.flydsl.buffer_ops.buffer_ops import (
     buffer_store,
     create_buffer_resource_from_addr,
 )
-
-__all__ = ["gemm_bf16_nt_gfx1250", "gemm_bf16_nt_gfx1250_supported"]
 
 WAVE = 32
 WMMA_M = WMMA_N = 16
@@ -380,6 +372,9 @@ def _launch_gemm_bf16_nt(
     group_m: Constexpr[int],
     issue_first: Constexpr[int],
     lds_cosched: Constexpr[int],
+    device: Constexpr[
+        int
+    ],  # not read: a compiled launcher runs on one GPU only, so each GPU compiles its own
 ):
     block = m_warp * n_warp * WAVE
     arena_bytes = tile_geometry(tile_m, tile_n, tile_k)[3]
@@ -432,108 +427,3 @@ def _launch_gemm_bf16_nt(
 
 
 _launch_gemm_bf16_nt.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-mode": True}
-
-_COMPILED: dict = {}
-_CONSTEXPR0 = 5
-
-
-@functools.lru_cache(maxsize=16)
-def _gcn_arch(device_index: int) -> str:
-    props = torch.cuda.get_device_properties(device_index)
-    return str(getattr(props, "gcnArchName", "") or "")
-
-
-def _require_gfx1250(device: torch.device) -> None:
-    if device.type != "cuda":
-        raise RuntimeError(f"the FlyDSL gfx1250 GEMM needs ROCm device tensors, got device '{device}'")
-    index = device.index if device.index is not None else torch.cuda.current_device()
-    arch = _gcn_arch(index)
-    if "gfx1250" not in arch:
-        raise RuntimeError(
-            f"gemm_bf16_nt_gfx1250 is built for gfx1250 only (wave32, WMMA, the TDM engine), but device "
-            f"{index} reports gcnArchName={arch!r}. Dispatch through gemm / BackendType.FLYDSL instead."
-        )
-
-
-def _as_ptr(t: torch.Tensor):
-    return flyc.from_c_void_p(fx.Int8, t.data_ptr(), assumed_align=16)
-
-
-def _tile_k(K: int) -> int:
-    return 128 if K % 128 == 0 and K // 128 >= NUM_BUFFERS else K_TILE_MIN
-
-
-def gemm_bf16_nt_gfx1250_supported(a: torch.Tensor, b: torch.Tensor, tile_m: int = 256) -> bool:
-    """Whether ``gemm_bf16_nt_gfx1250(a, b)`` takes these operands (the device is not checked)."""
-    if a.dim() != 2 or b.dim() != 2:
-        return False
-    if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16:
-        return False
-    M, K = a.shape
-    N = b.shape[0]
-    ok = b.shape[1] == K and M > 0 and N > 0
-    ok = ok and N % N_ALIGN == 0 and K % K_TILE_MIN == 0 and K // _tile_k(K) >= NUM_BUFFERS
-    # the epilogue's buffer resource spans tile_m rows of C in 32-bit bytes
-    ok = ok and tile_m * N * EB < 2**31
-    ok = ok and a.is_contiguous() and b.is_contiguous()
-    return ok and a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
-
-
-def gemm_bf16_nt_gfx1250(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    out: torch.Tensor | None = None,
-    *,
-    tile_m: int = 256,
-    tile_n: int = 256,
-    tile_k: int = 0,
-    m_warp: int = 4,
-    n_warp: int = 2,
-    group_m: int = 16,
-    issue_first: int = 1,
-    lds_cosched: int = -1,
-) -> torch.Tensor:
-    """``a @ b.T`` in bf16 (fp32 accumulation): ``a`` ``[M, K]``, ``b`` ``[N, K]``, both contiguous;
-    the result ``[M, N]``, into ``out`` when given. ``N`` is a multiple of 8, ``K`` of 64 and at least
-    128. ``tile_k`` 0 is 128 when it divides K into two or more k-tiles, else 64. ``issue_first`` and
-    ``lds_cosched`` are ``_nt_tile``'s (``lds_cosched`` -1: wherever the tile allows it)."""
-    _require_gfx1250(a.device)
-    assert gemm_bf16_nt_gfx1250_supported(a, b, tile_m), (
-        f"unsupported operands: a {tuple(a.shape)} {a.dtype}, b {tuple(b.shape)} {b.dtype} "
-        f"(bf16, contiguous, 16-byte aligned, N % {N_ALIGN} == 0, K % {K_TILE_MIN} == 0, K >= {2 * K_TILE_MIN})"
-    )
-    M, K = a.shape
-    N = b.shape[0]
-    tile_k = tile_k or _tile_k(K)
-    assert K % tile_k == 0 and K // tile_k >= NUM_BUFFERS, "K must be a whole number of >= 2 k-tiles"
-    if out is None:
-        out = torch.empty(M, N, dtype=a.dtype, device=a.device)
-    assert out.shape == (M, N) and out.dtype == a.dtype and out.is_contiguous() and out.data_ptr() % 16 == 0
-    args = (
-        _as_ptr(out),
-        _as_ptr(a),
-        _as_ptr(b),
-        torch.cuda.current_stream(),
-        M,
-        (M + tile_m - 1) // tile_m,
-        N,
-        K,
-        tile_m,
-        tile_n,
-        tile_k,
-        m_warp,
-        n_warp,
-        group_m,
-        int(issue_first),
-        resolve_lds_cosched(lds_cosched, issue_first, tile_m, tile_n, m_warp, n_warp),
-    )
-    key = args[_CONSTEXPR0:]
-    fn = _COMPILED.get(key)
-    if fn is None:
-        # flyc.compile runs the launch itself (and returns None under FlyDSL's COMPILE_ONLY)
-        fn = flyc.compile(_launch_gemm_bf16_nt, *args)
-        if fn is not None:
-            _COMPILED[key] = fn
-    else:
-        fn(*args)
-    return out
