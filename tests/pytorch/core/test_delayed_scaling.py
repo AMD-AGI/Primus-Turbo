@@ -382,6 +382,28 @@ def test_delayed_recipe_forgets_dead_states_and_copies_start_unregistered():
     assert kept.ready
 
 
+@pytest.mark.parametrize("format", [Format.E4M3, Format.HYBRID])
+def test_delayed_spike_far_above_the_stored_scale_saturates(format):
+    """An element 1000x above the amax its operand's scale came from is clamped to the FP8 maximum:
+    outputs and gradients stay finite and are bit-identical to those of operands clamped to the
+    scale's range beforehand."""
+    torch.manual_seed(0)
+    a0, b0, grad_c = _operands(512, 1024, 1024, False, True)
+    recipe = DelayedScaling()
+    state = recipe.make_state(_delayed(format))
+    _fwd_bwd(a0, b0, grad_c, False, True, _delayed(format), state)
+    recipe.step()
+
+    spiked = [t.clone() for t in (a0, b0, grad_c)]
+    for t in spiked:
+        t.view(-1)[123] = 1000 * t.abs().max()
+    limits = [fp8_max / scale for fp8_max, scale in zip(_fp8_max(format), state.scale)]
+    clamped = [t.clamp(-limit, limit) for t, limit in zip(spiked, limits)]
+    got = _fwd_bwd(*spiked, False, True, _delayed(format), state)
+    assert all(torch.isfinite(t).all() for t in got)
+    _assert_bitwise_equal(got, _fwd_bwd(*clamped, False, True, _delayed(format), state))
+
+
 def test_delayed_state_from_meta_device_starts_over():
     state = DelayedScaling().make_state(_delayed(), device="meta")
     state.to("cuda")
