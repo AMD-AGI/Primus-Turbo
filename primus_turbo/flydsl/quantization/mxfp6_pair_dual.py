@@ -34,8 +34,19 @@ GELU leg are theirs; the arithmetic and the layouts are those of the MXFP6 packe
 So the eight outputs are those of the two kernels they replace, byte for byte except the row-pack code bytes of a group
 that holds several infinities: the NaN the butterfly makes of two infinities has a sign that depends on the instruction
 that adds them, so such a group can pack to other code bytes (the scales and the column pack are equal). The pair of
-launches reads each input once and writes blobs of the same layouts. The kernel is shape-specialised (the compiled kernel bakes M and both widths in) and
-refuses what it does not take: M and both widths multiples of 256, M / 256 even and at least 4, outputs below 2 GiB.
+launches reads each input once and writes blobs of the same layouts. The kernel is shape-specialised (the compiled
+kernel bakes M, both widths and both input row strides in) and refuses what it does not take: M and both widths
+multiples of 256, M / 256 even and at least 4, outputs below 2 GiB, input rows 16-byte aligned.
+
+``joined=True`` writes the two legs as the two K segments of ONE operand instead of two: the row pack of the
+``[M, W0 + W1]`` matrix ``[x | gelu_tanh(y + bias)]`` in the tilescale A layout (contracting ``W0 + W1``) and its column
+pack in the ``"fp4_b"`` layout (rows ``W0 + W1``, contracting M), four blobs, those of
+``quantize_mxfp6_dual([x | gelu_tanh(y + bias)], "ts_a", "fp4_b")``, byte for byte except the row-pack code bytes of a
+group that holds several infinities (as above). Each 32-wide group of the row direction and each
+column of the column direction is packed from its own values only, so a leg's arithmetic is the one above; only the
+addresses change: the row groups of the second leg are group ``W0 / 32 + g`` of the joined operand, its columns are
+columns ``W0 + c``, and the tilescale address functions take the joined contraction extent. One GEMM over K = W0 + W1 then
+reads the operand where two K-segment GEMMs and a sum read two.
 """
 
 import functools
@@ -167,12 +178,13 @@ def ts_b_ilv(k: int) -> int:
     return 4 if kb >= 4 and kb % 2 == 0 else 0
 
 
-def pair_dual_supported(m: int, w0: int, w1: int) -> Tuple[bool, str]:
-    """Whether the kernel serves ``[m, w0]`` (plain) next to ``[m, w1]`` (the GELU leg), and why not."""
+def pair_dual_supported(m: int, w0: int, w1: int, joined: bool = False) -> Tuple[bool, str]:
+    """Whether the kernel serves ``[m, w0]`` (plain) next to ``[m, w1]`` (the GELU leg), and why not. ``joined``: the
+    two legs are written as one ``[m, w0 + w1]`` operand, whose row pack must stay below 2 GiB."""
     for name, dim in (("M", m), ("first width", w0), ("second width", w1)):
         if dim <= 0 or dim % _TILE:
             return False, f"{name} must be a positive multiple of {_TILE}, got {dim}"
-    for w in (w0, w1):
+    for w in (w0 + w1,) if joined else (w0, w1):
         if m * w * 3 // 4 >= _MAX_BYTES:
             return False, f"the packed row operand of a [{m}, {w}] activation must stay below 2 GiB"
     if ts_b_ilv(m) != 4:
@@ -182,6 +194,17 @@ def pair_dual_supported(m: int, w0: int, w1: int) -> Tuple[bool, str]:
             f"the column pack's scale interleave is built for M / {_TILE} even and at least 4, got M={m}",
         )
     return True, ""
+
+
+def input_stride_error(width: int, row_stride: int, col_stride: int) -> str:
+    """Why an input of ``width`` columns with these element strides cannot be read in place, or ``""``: the kernel loads
+    16 bytes at a time along a row, so columns must be adjacent and every row must start on a 16-byte boundary
+    (``row_stride`` a multiple of 8 elements, at least ``width``)."""
+    if col_stride != 1:
+        return f"columns must be adjacent (stride 1), got column stride {col_stride}"
+    if row_stride < width or row_stride % 8:
+        return f"the row stride must be a multiple of 8 elements and at least the width {width}, got {row_stride}"
+    return ""
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -358,12 +381,15 @@ def _gelu_tanh_hip(x):
 # --------------------------------------------------------------------------------------------------------------------
 # The kernel
 # --------------------------------------------------------------------------------------------------------------------
-def _build_launch(m: int, w0: int, w1: int, order0, order1, has_bias: bool):
-    """The ``@flyc.jit`` launcher for ``[m, w0]`` next to ``gelu([m, w1] + bias)``; ``order*`` are
-    ``(col_locality, xcd_remap)`` per leg."""
+def _build_launch(m: int, w0: int, w1: int, order0, order1, has_bias: bool, joined: bool, sx: int, sy: int):
+    """The ``@flyc.jit`` launcher for ``[m, w0]`` (row stride ``sx`` elements) next to ``gelu([m, w1] + bias)`` (row
+    stride ``sy``); ``order*`` are ``(col_locality, xcd_remap)`` per leg. ``joined``: the second leg's outputs are the
+    first leg's (the caller passes the same four blobs twice) and it writes at K offset ``w0`` of an operand
+    contracting ``w0 + w1``."""
     nblk0 = (m // _TR) * (w0 // _TC)
     nblk1 = (m // _TR) * (w1 // _TC)
     grid = nblk0 + nblk1
+    ktot = w0 + w1  # the contraction extent of a joined operand
 
     @fx.struct
     class _Tile:
@@ -387,7 +413,9 @@ def _build_launch(m: int, w0: int, w1: int, order0, order1, has_bias: bool):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
 
-        def body(X, bid_leg, width, gelu, order, ROW, RSC, COL, CSC):
+        def body(X, xstride, bid_leg, width, koff, ktot_leg, gelu, order, ROW, RSC, COL, CSC):
+            # ``koff``: this leg's K offset in the operand it writes, ``ktot_leg`` that operand's contraction extent
+            # (the leg's own width unless joined)
             col_locality, xcd_remap = order
             ncblk = width // _TC
             nrblk = m // _TR
@@ -403,15 +431,15 @@ def _build_launch(m: int, w0: int, w1: int, order0, order1, has_bias: bool):
             r0 = rblk * _TR
             c0w = cblk * _TCW  # i32-word base along the leg's columns
 
-            orsrc = _srd_at(ROW, arith.index(0), 1, fx.Int32(m * width * 3 // 4))
-            rscrsrc = _srd_at(RSC, arith.index(0), 1, fx.Int32(m * width // 32))
-            corsrc = _srd_at(COL, arith.index(0), 1, fx.Int32(width * m // 2))
-            cscrsrc = _srd_at(CSC, arith.index(0), 1, fx.Int32(width * m // 32))
+            orsrc = _srd_at(ROW, arith.index(0), 1, fx.Int32(m * ktot_leg * 3 // 4))
+            rscrsrc = _srd_at(RSC, arith.index(0), 1, fx.Int32(m * ktot_leg // 32))
+            corsrc = _srd_at(COL, arith.index(0), 1, fx.Int32(ktot_leg * m // 2))
+            cscrsrc = _srd_at(CSC, arith.index(0), 1, fx.Int32(ktot_leg * m // 32))
             rsrc = _srd_at(
                 X,
-                arith.index_cast(T.index, r0) * arith.index(width // 2),
+                arith.index_cast(T.index, r0) * arith.index(xstride // 2),
                 4,
-                fx.Int32(_TR * (width // 2) * 4),
+                fx.Int32(((_TR - 1) * xstride + width) * 2),
             )
             if const_expr(gelu):
                 if const_expr(has_bias):
@@ -422,7 +450,7 @@ def _build_launch(m: int, w0: int, w1: int, order0, order1, has_bias: bool):
                 tw = chunk * (BLK * 4) + tid * 4
                 tr = tw // _TCW
                 wc = tw % _TCW
-                vec = buffer_ops.buffer_load(rsrc, tr * (width // 2) + c0w + wc, vec_width=4, dtype=T.i32)
+                vec = buffer_ops.buffer_load(rsrc, tr * (xstride // 2) + c0w + wc, vec_width=4, dtype=T.i32)
                 if const_expr(gelu):
                     words = []
                     for q in range_constexpr(4):
@@ -460,8 +488,10 @@ def _build_launch(m: int, w0: int, w1: int, order0, order1, has_bias: bool):
                 words, byte, amax = _fp6_group(rbits)
                 out_row = r0 + r_row
                 group = cblk * _RMBC + cmb
-                c0, c1 = ts_row_code_words(out_row, group, width, m)
-                sc = ts_scale_byte_a(out_row, group, width)
+                if const_expr(koff):
+                    group = group + koff // 32  # the leg's first group in the joined operand
+                c0, c1 = ts_row_code_words(out_row, group, ktot_leg, m)
+                sc = ts_scale_byte_a(out_row, group, ktot_leg)
                 if amax < fx.Float32(_GUARD_AMAX):
                     _store_words_vec4(orsrc, c0, words[0:4])
                     buffer_ops.buffer_store(Vec.from_elements([words[4], words[5]], fx.Int32), orsrc, c1)
@@ -485,13 +515,28 @@ def _build_launch(m: int, w0: int, w1: int, order0, order1, has_bias: bool):
                     cbits = [w & fx.Int32(-65536) for w in col_words]
                 cwords, cbyte = _fp4_group(cbits)
                 out_col = cblk * _TC + cw * 2 + half
+                if const_expr(koff):
+                    out_col = out_col + koff  # the leg's first row in the joined column pack
                 _store_words_vec4(corsrc, out_col * (m // 8) + group * 4, cwords)
                 buffer_ops.buffer_store(_i8(cbyte), cscrsrc, ts_scale_byte_b4(out_col, group, m))
 
         if bid < nblk0:
-            body(X0, bid, w0, False, order0, ROW0, RSC0, COL0, CSC0)
+            body(X0, sx, bid, w0, 0, ktot if joined else w0, False, order0, ROW0, RSC0, COL0, CSC0)
         else:
-            body(X1, bid - nblk0, w1, True, order1, ROW1, RSC1, COL1, CSC1)
+            body(
+                X1,
+                sy,
+                bid - nblk0,
+                w1,
+                w0 if joined else 0,
+                ktot if joined else w1,
+                True,
+                order1,
+                ROW1,
+                RSC1,
+                COL1,
+                CSC1,
+            )
 
     @flyc.jit
     def _pair_launch(
@@ -516,46 +561,60 @@ def _build_launch(m: int, w0: int, w1: int, order0, order1, has_bias: bool):
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled(m: int, w0: int, w1: int, has_bias: bool, device_index: int):
+def _compiled(m: int, w0: int, w1: int, has_bias: bool, device_index: int, joined: bool, sx: int, sy: int):
     import torch
 
-    ok, why = pair_dual_supported(m, w0, w1)
+    ok, why = pair_dual_supported(m, w0, w1, joined)
     if not ok:
         raise ValueError(why)
+    for name, w, stride in (("x", w0, sx), ("y", w1, sy)):
+        why = input_stride_error(w, stride, 1)
+        if why:
+            raise ValueError(f"{name}: {why}")
     order0 = _pick_block_order(m, w0, True, True, False, False)
     order1 = _pick_block_order(m, w1, True, True, False, False)
-    raw = _build_launch(m, w0, w1, order0, order1, has_bias)
+    raw = _build_launch(m, w0, w1, order0, order1, has_bias, joined, sx, sy)
     z = functools.partial(torch.zeros, device=torch.device("cuda", device_index), dtype=torch.uint8)
+    # a joined operand is one blob set contracting w0 + w1, passed for both legs
+    k0, k1 = (w0 + w1, w0 + w1) if joined else (w0, w1)
     return flyc.compile(
         raw,
         *_static_layout(
-            z((m, w0 * 2)),
-            z((m, w1 * 2)),
+            z((m, sx * 2)),
+            z((m, sy * 2)),
             z((w1 * 2,)),
-            z((m * w0 * 3 // 4,)),
-            z((m * w0 // 32,)),
-            z((w0 * m // 2,)),
-            z((w0 * m // 32,)),
-            z((m * w1 * 3 // 4,)),
-            z((m * w1 // 32,)),
-            z((w1 * m // 2,)),
-            z((w1 * m // 32,)),
+            z((m * k0 * 3 // 4,)),
+            z((m * k0 // 32,)),
+            z((k0 * m // 2,)),
+            z((k0 * m // 32,)),
+            z((m * k1 * 3 // 4,)),
+            z((m * k1 // 32,)),
+            z((k1 * m // 2,)),
+            z((k1 * m // 32,)),
         ),
         torch.cuda.current_stream(),
     )
 
 
-def quant_mxfp6_pair_dual(x, y, bias, outs0, outs1):
+def quant_mxfp6_pair_dual(x, y, bias, outs0, outs1=None, joined=False):
     """Pack ``x`` (plain) and ``gelu_tanh(y + bias)`` into the given uint8 blobs (module docstring).
 
-    ``x [M, W0]`` and ``y [M, W1]`` are contiguous bf16, ``bias [W1]`` bf16 or ``None``. ``outs0`` / ``outs1`` are
-    ``(row_codes, row_scale, col_codes, col_scale)`` uint8 blobs of ``x`` / ``y``'s packs (row ``"ts_a"``, column
-    ``"fp4_b"``), sized as ``mxfp6_pack_sizes`` gives them; every byte of the eight is written."""
+    ``x [M, W0]`` and ``y [M, W1]`` are bf16 with adjacent columns and rows 16-byte aligned (a row stride that is a
+    multiple of 8 elements; a column slice of a wider matrix is read in place), ``bias [W1]`` bf16 or ``None``.
+    ``outs0`` / ``outs1`` are ``(row_codes, row_scale, col_codes, col_scale)`` uint8 blobs of ``x`` / ``y``'s packs (row
+    ``"ts_a"``, column ``"fp4_b"``), sized as ``mxfp6_pack_sizes`` gives them; every byte of the eight is written.
+
+    ``joined``: ``outs0`` is the one set of blobs of the ``[M, W0 + W1]`` operand ``[x | gelu_tanh(y + bias)]`` (sized for
+    contraction ``W0 + W1``), ``outs1`` is not used; every byte of the four is written."""
     import torch
 
     m, w0 = x.shape
     w1 = y.shape[1]
     has_bias = bias is not None
-    fn = _compiled(m, w0, w1, has_bias, x.device.index)
+    if joined:
+        outs1 = outs0
+    elif outs1 is None:
+        raise ValueError("outs1 (the second activation's blobs) is required unless joined")
+    fn = _compiled(m, w0, w1, has_bias, x.device.index, bool(joined), x.stride(0), y.stride(0))
     st = torch._C._cuda_getCurrentRawStream(x.device.index)
     fn(x, y, bias if has_bias else y, *outs0, *outs1, st)

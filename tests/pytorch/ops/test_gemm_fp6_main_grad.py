@@ -438,3 +438,33 @@ def test_gpu_none_is_unchanged_by_the_new_argument(monkeypatch):
         assert torch.equal(w_.main_grad, want), on
         assert records() == ({slice_of(w_.main_grad)} if on else set()), on
     envs.reset_cache(SWITCH)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("overwrite", [True, False], ids=["store", "add"])
+def test_gpu_prequantized_weight_takes_the_new_argument(overwrite):
+    """A ``MXFP6PrequantizedWeight`` parameter (the all-gathered packs of a weight, no bf16 copy) as the weight with
+    ``wgrad_overwrite``: its gradient lands in the view bit for bit as the returned path gives it for the bf16 weight."""
+    from tests.pytorch.ops.test_mxfp6_prequant import _bf16_weight, _config, _gather
+
+    config = _config()
+    n, k = 3072, 3072
+    w = _bf16_weight(n, k)
+    pq, _ = _gather(w, 8)
+    a = _bf16_weight(1024, k, seed=9)
+    grad = _bf16_weight(1024, n, seed=10)
+    ref_dw = _gpu_returned([(a, w, grad)], config)[0][1]
+    flat, (view,) = flat_views([w.shape], pad=1 << 16)
+    prior = (torch.randn(w.shape, device="cuda") * 0.1).to(BF16)
+    if not overwrite:
+        view.copy_(prior)
+    p = torch.nn.Parameter(pq)
+    p.main_grad, p.grad_added_to_main_grad = view, True
+    fresh_ownership()
+    gemm_fp6(
+        a.clone().requires_grad_(True), p, trans_b=True, config=config, wgrad_overwrite=overwrite, **MEGATRON
+    ).backward(grad)
+    torch.cuda.synchronize()
+    assert torch.equal(view, ref_dw if overwrite else prior.clone().add_(ref_dw))
+    assert outside_views_untouched(flat, [view])
+    assert records() == ({slice_of(view)} if overwrite else set())
