@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-#include "primus_turbo/dtype.h"
+#include "dtype.h"
 
 namespace primus_turbo::device {
 

@@ -21,7 +21,7 @@ fi
     -fno-offload-uniform-block -mllvm --lsr-drop-solution=1 -mllvm -enable-post-misched=0 \
     -mllvm -amdgpu-early-inline-all=true -Wno-unknown-warning-option \
     -DBUILD_CK_BACKEND -DCK_TILE_USE_OCP_FP8 -DPRIMUS_TURBO_GFX950 \
-    -I"$CK" -I"$ROCM_HOME/include" -Isrc \
+    -I"$COMMON/hip/base" -I"$CK" -I"$ROCM_HOME/include" -Isrc \
     -Wl,-Bsymbolic \
     src/gemm.cu src/ck_gemm_kernel_instance_factory.cu src/ck_gemm_kernel_fp8_e4m3_bf16_gfx950.cu \
     -o "$OUT/libgemm_fp8_rowwise_ck.so" -L"$ROCM_HOME/lib" -lamdhip64

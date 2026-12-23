@@ -7,8 +7,8 @@
 #pragma once
 #include <cstdint>
 
-#include "primus_turbo/float4.h"
-#include "primus_turbo/float8.h"
+#include "float4.h"
+#include "float8.h"
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
 

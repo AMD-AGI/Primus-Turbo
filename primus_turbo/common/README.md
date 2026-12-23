@@ -12,6 +12,9 @@ Code shared across Primus-Turbo. Two kinds of things live here:
 |---|---|---|
 | `flydsl/buffer_ops` | buffer resources, raw buffer load and store, pointer helpers | `primus_turbo/flydsl/utils/buffer_ops.py` |
 | `flydsl/prims` | clock, casts, fences, atomics, element-pointer load and store, integer helpers, wave-level DPP reductions, wait counters, LDS barrier | `primus_turbo/flydsl/utils/prims.py` |
+| `hip/base` | architecture of the build and of the current device, check and error macros, host / device qualifiers | `csrc/include/primus_turbo/{arch,macros,platform}.h` |
+| `hip/dtype` | FP8 (E4M3, E5M2, E8M0), FP4 and the fp16 / bf16 aliases, with conversions | `csrc/include/primus_turbo/{dtype,float4,float8,floating_point_utils}.h` |
+| `hip/device` | buffer descriptors and global / LDS loads with wait counters, MFMA instructions, pinned VGPR / AGPR access | `csrc/include/primus_turbo/device/{memory,mfma,register}.cuh` |
 
 ```text
 primus_turbo/common/
@@ -19,7 +22,7 @@ primus_turbo/common/
     component.yaml                 # owner, description; optional common_deps, provenance
     __init__.py                    # a docstring only; so that the component is packaged
     <module>.py ...                # imported as primus_turbo.common.<technology>.<component>.<module>
-    <header>.h ...                 # native components: included as primus_turbo/common/<technology>/<component>/<header>.h
+    <header>.h ...                 # native components: built with -I$COMMON/<technology>/<component>, included by file name
     LICENSE                        # migrated third-party code only
 ```
 

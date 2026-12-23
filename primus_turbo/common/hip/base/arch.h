@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include "primus_turbo/macros.h"
+#include "macros.h"
 #include <cstdint>
 #include <hip/hip_runtime.h>
 

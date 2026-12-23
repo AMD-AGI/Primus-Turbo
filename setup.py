@@ -151,6 +151,8 @@ KERNEL_CELL_PACKAGE_DATA = [
     "common/README.md",
     "common/*/*/component.yaml",
     "common/*/*/LICENSE",
+    "common/*/*/*.h",
+    "common/*/*/*.cuh",
     "ops/README.md",
 ]
 

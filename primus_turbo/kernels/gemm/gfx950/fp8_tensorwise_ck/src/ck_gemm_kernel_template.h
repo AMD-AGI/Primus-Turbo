@@ -15,8 +15,8 @@
 #include <hip/hip_runtime.h>
 #include <string>
 
+#include "arch.h"
 #include "ck_gemm_kernel_config.h"
-#include "primus_turbo/arch.h"
 
 namespace primus_turbo {
 

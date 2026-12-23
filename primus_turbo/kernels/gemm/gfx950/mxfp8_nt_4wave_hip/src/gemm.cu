@@ -20,7 +20,7 @@
 #include <mutex>
 #include <utility>
 
-#include "primus_turbo/dtype.h"
+#include "dtype.h"
 #include "turbo_gemm_mxfp8_kernel.h"
 
 #define CELL_EXPORT extern "C" __attribute__((visibility("default")))

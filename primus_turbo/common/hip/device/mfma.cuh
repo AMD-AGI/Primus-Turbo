@@ -9,7 +9,7 @@
 #include <hip/hip_fp8.h>
 #include <type_traits>
 
-#include "primus_turbo/dtype.h"
+#include "dtype.h"
 
 namespace primus_turbo::device {
 

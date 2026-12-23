@@ -25,6 +25,7 @@ entry:
   nn: libgemm_fp8_rowwise_ck.so:gemm_nn
   tn: libgemm_fp8_rowwise_ck.so:gemm_tn
 build: bash src/build.sh
+common_deps: [hip/base]
 supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_correctness.py]
@@ -53,8 +54,6 @@ provenance:
     - csrc/kernels/gemm/ck/ck_gemm_kernel_instance_factory.cu
     - csrc/kernels/gemm/ck/instantiations/ck_gemm_kernel_fp8_e4m3_bf16_gfx950.cu
     - csrc/pytorch/gemm/ck_gemm.cpp
-    - csrc/include/primus_turbo/arch.h
-    - csrc/include/primus_turbo/macros.h
   notes: >-
     The headers, the factory and the instantiation file are copies; the factory keeps only the
     explicit instantiation of E4M3 x E4M3 -> bf16, and src/gemm.cu is new (the launcher).

@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include "primus_turbo/platform.h"
+#include "platform.h"
 #include <cstdint>
 #include <cstring>
 

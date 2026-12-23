@@ -6,9 +6,9 @@
 
 #pragma once
 
-#include "primus_turbo/device/memory.cuh"
-#include "primus_turbo/device/mfma.cuh"
-#include "primus_turbo/device/register.cuh"
+#include "memory.cuh"
+#include "mfma.cuh"
+#include "register.cuh"
 #include <cassert>
 #include <cstdint>
 

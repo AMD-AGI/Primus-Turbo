@@ -6,8 +6,8 @@
 
 #pragma once
 
+#include "arch.h"
 #include "ck_tile/core.hpp"
-#include "primus_turbo/arch.h"
 namespace primus_turbo {
 // clang-format off
 

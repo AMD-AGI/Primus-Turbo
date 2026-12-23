@@ -12,9 +12,9 @@
 
 #include <hip/hip_fp4.h>
 
-#include "primus_turbo/arch.h"
-#include "primus_turbo/floating_point_utils.h"
-#include "primus_turbo/platform.h"
+#include "arch.h"
+#include "floating_point_utils.h"
+#include "platform.h"
 
 namespace primus_turbo {
 
