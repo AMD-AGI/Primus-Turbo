@@ -29,7 +29,9 @@ same shape fields).
 record with the kernel ID, a hash of the Cell's `manifest.yaml`, `src/` and components, a hash of
 the harness, the commit, the command, the shape, the environment and what the harness returned.
 `evidence(cell)` reads them back: which of a Cell's claims passed with the source and the harness
-as they are now ([what counts](../kernels/README.md#evidence)).
+as they are now. A claim (a layout and precision) passes when it has `validate` records of the
+current source and harness and the latest one of every shape passed; older records are history.
+`PRIMUS_TURBO_KERNEL_CELLS=1` leaves out a Cell with a claim that does not pass.
 
 **An edit to a harness makes the evidence of every Cell it judges stale**, and one to `gemm.py`
 that of every GEMM Cell, because the other three import it. The PR records those Cells again.

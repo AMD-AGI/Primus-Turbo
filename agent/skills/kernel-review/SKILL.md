@@ -7,7 +7,8 @@ description: Review a Primus-Turbo kernel pull request against the Kernel Cell c
 
 This skill is a guide: how to approach the review and where judgment is needed. The rules being
 reviewed against are not restated here; they are in
-[`kernels/README.md`](../../../primus_turbo/kernels/README.md),
+[`kernels/README.md`](../../../primus_turbo/kernels/README.md), the manifest schema in
+[`kernels/_cell.py`](../../../primus_turbo/kernels/_cell.py),
 [`common/README.md`](../../../primus_turbo/common/README.md) and
 [`docs/design/kernel_cells.md`](../../../docs/design/kernel_cells.md). Take them from the base
 branch, not from the PR. Authors run the same review on their own PR first; a self-review is not

@@ -5,7 +5,7 @@ Primus-Turbo is moving, incrementally, from kernels grouped by backend (`flydsl/
 and its phases are in tracking issue #879. This page says what exists, where a change goes, how a
 kernel in production moves to a Cell, and what has deliberately not changed.
 
-- Contract: [`primus_turbo/kernels/README.md`](../../primus_turbo/kernels/README.md)
+- Routing and rules: [`primus_turbo/kernels/README.md`](../../primus_turbo/kernels/README.md)
 - Shared components: [`primus_turbo/common/README.md`](../../primus_turbo/common/README.md)
 - Skills: [`kernel-develop`](../../agent/skills/kernel-develop/SKILL.md),
   [`kernel-review`](../../agent/skills/kernel-review/SKILL.md)
@@ -36,7 +36,7 @@ impact of every change, parallel work, and performance evidence that can be repr
 5. **Knowledge sharing over implementation sharing.** Findings are recorded for other agents to
    apply in their own Cells.
 
-The rules that follow from these are in the [Cell contract](../../primus_turbo/kernels/README.md#principles)
+The rules that follow from these are in the [Cell rules](../../primus_turbo/kernels/README.md#rules)
 and the [component boundary](../../primus_turbo/common/README.md#what-belongs-in-a-component).
 
 ```text
@@ -53,7 +53,7 @@ day they are written.
 
 | Piece | Where | State |
 |---|---|---|
-| Cell layout and manifest contract | `primus_turbo/kernels/README.md` | defined |
+| Cell layout and rules; manifest schema | `primus_turbo/kernels/README.md`; `primus_turbo/kernels/_cell.py` | defined |
 | Metadata validation, discovery, layout and dependency-boundary check | `primus_turbo/kernels/_cell.py`, `python -m primus_turbo.kernels check \| list` | implemented, CPU only; runs in pre-commit and CI lint |
 | Framework compatibility and entry ABI (`frameworks`, `abi`) | manifest | defined and validated |
 | Architecture-independent Cells (`generic` with `archs`), several precisions, per-entry ABI | manifest | defined and validated |
@@ -65,7 +65,7 @@ day they are written.
 | Records (`results.jsonl`) and evidence | `primus_turbo/ops/records.py`, `python -m primus_turbo.kernels evidence` | implemented; a Cell without evidence for its current source is not an automatic candidate |
 | Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | ten GEMM Cells on gfx950 ([the list](../../primus_turbo/kernels/gemm/README.md#cells)). One is in production: `gemm/gfx950/bf16_nt_persistent_triton`. The others run only when asked for |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by everything it depends on; an entry is returned as a callable |
-| Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM: [three modes](../../primus_turbo/kernels/README.md#using-cells-from-a-public-operator), auto, backend pin and kernel pin. Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS`, except a pinned one and a migrated one |
+| Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM: [three modes](../../primus_turbo/kernels/gemm/README.md#the-public-operator), auto, backend pin and kernel pin. Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS`, except a pinned one and a migrated one |
 
 Not changed: every public API of PyTorch and JAX, which backend runs by default, the default build
 (`setup.py` compiles Cells only with `PRIMUS_TURBO_BUILD_KERNEL_CELLS=1`), the CI workflows, the
@@ -308,6 +308,8 @@ any toolchain exists:
   selection and compiler knobs are algorithm, so it carries its own copies.
 - `legacy_deps` is checked for implementation imports of Python modules. Native includes of the
   existing trees are not covered.
+- `build/lib*` must be deleted before a wheel is built from a tree that was built before: setuptools
+  never removes files from it, so a Cell renamed or deleted since would be shipped as well.
 - PyYAML is needed to read manifests. It is a development requirement (`requirements.txt`), not an
   install requirement of the package; importing `primus_turbo.kernels` does not need it.
 

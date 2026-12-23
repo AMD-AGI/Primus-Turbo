@@ -54,7 +54,7 @@ Primus-Turbo/
 
 > New independent kernels can be added as **Kernel Cells** under
 > `primus_turbo/kernels/<operator>/<arch>/<cell>/`, each with its own manifest, tests and benchmark
-> ([contract](primus_turbo/kernels/README.md), [migration guide](docs/design/kernel_cells.md)).
+> ([rules](primus_turbo/kernels/README.md), [migration guide](docs/design/kernel_cells.md)).
 > Cells share primitives and knowledge, not kernel implementations: each Cell keeps its own
 > algorithm, duplicated code between Cells is acceptable, and only stable low-level primitives go
 > into `primus_turbo/common/`.

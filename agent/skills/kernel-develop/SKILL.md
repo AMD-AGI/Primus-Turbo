@@ -6,10 +6,12 @@ description: Develop a Kernel Cell in Primus-Turbo (primus_turbo/kernels/<operat
 # Developing a Kernel Cell
 
 This skill is a guide: the order of work and the judgment calls. It does not restate the rules.
-The specification is in four documents; read the first before starting and look things up there:
+The specification is in these files; read the first before starting and look things up there:
 
 - [`primus_turbo/kernels/README.md`](../../../primus_turbo/kernels/README.md): what a Cell is,
-  every manifest key, frameworks and ABI, dependency rules, build, dispatch, tests and evidence;
+  where it goes, its name, and the rules;
+- [`primus_turbo/kernels/_cell.py`](../../../primus_turbo/kernels/_cell.py): the manifest's schema
+  and validator, the source of truth for every field;
 - [`primus_turbo/common/README.md`](../../../primus_turbo/common/README.md): what may be shared;
 - [`primus_turbo/ops/README.md`](../../../primus_turbo/ops/README.md): the operator harnesses
   that judge every Cell of an operator the same way, and the records they write;
@@ -69,10 +71,20 @@ Each step is a question to answer before moving on.
    bug in an existing Cell, or tuning your own within its contract: no, change that Cell. Kernels that only work together: one Cell;
    kernels that are independently replaceable: separate Cells. Do not add a shape branch to an
    existing kernel to avoid creating files, and do not generalize beyond what was asked.
-5. **Implement.** Fill in the manifest from the
-   [reference](../../../primus_turbo/kernels/README.md#manifestyaml). Keep the code isolated, do
-   no work at import, keep state in an explicit context, and have the Cell refuse what is outside
-   its domain ([rules](../../../primus_turbo/kernels/README.md#rules)).
+5. **Implement.** Start the manifest from an existing Cell of the same technology and let `check`
+   correct it. Keep the code isolated, do no work at import, keep state in an explicit context, and
+   have the Cell refuse what is outside its domain
+   ([rules](../../../primus_turbo/kernels/README.md#rules)).
+   - `contract` states what the shape ranges cannot: dtypes, strides, alignment, divisibility,
+     stream and synchronization, who creates and releases state, what is refused.
+   - `supports(request)` is a pure function in a file of its own: no GPU, environment, timing or
+     framework import. It must agree with what the kernel refuses.
+   - Declare a kernel that needs no framework object `frameworks: [independent]`, so that PyTorch
+     and JAX can both bind it. Autograd, operators and XLA registration stay in the frontends.
+   - A native `build` writes to `$OUT` and links with `-fvisibility=hidden -Wl,-Bsymbolic`. Without
+     `-Bsymbolic` a kernel copied from production may silently run the production copy, because
+     both libraries export the same device symbols. The other build variables are in the
+     `environment` docstring of [`_build.py`](../../../primus_turbo/kernels/_build.py).
 6. **Is it correct?** Tests in the Cell, on the Cell's architecture, against an independent
    reference; through the operator's harness when it has one (its `check` holds the reference
    and the tolerances: do not define your own, and do not edit it in a Cell PR). The harness
@@ -88,9 +100,9 @@ Each step is a question to answer before moving on.
    write a record by hand. Then `python -m primus_turbo.kernels evidence <kernel id>` must say
    `pass`: any later edit to the manifest, `src/`, a component or the harness makes it stale, and
    a stale Cell is left out of automatic selection
-   ([evidence](../../../primus_turbo/kernels/README.md#evidence)). Put what
+   ([what counts](../../../primus_turbo/ops/README.md)). Put what
    another agent could reuse (what worked, under which conditions, and what did not) in the
-   [knowledge base](../../../primus_turbo/kernels/README.md#knowledge).
+   [knowledge base](../kernel-optimize/knowledge/).
 9. **Does it run where it will be used?** For a Cell of the `gemm` harness, pin it
    (`PRIMUS_TURBO_GEMM_BACKEND="BF16:<kernel id>"`) and call `turbo.ops.gemm`; `dispatch_report()`
    must name it. A pin never falls back, so a `RuntimeError` here means that `supports` accepts what
@@ -134,14 +146,15 @@ in that Cell.
 - **Is the benchmark valid?** Not if another process used a GPU, if candidate and baseline ran
   separately, or if compilation or context creation is inside the timed region without saying so.
   Rerun; do not rerun until the numbers look right.
-- **A bug that may exist elsewhere.** Fix it in your Cell, say in the PR which Cells may share it,
+- **A bug that may exist elsewhere.** Fix it in your Cell, say in the PR which Cells may share it
+  (`parent` and `provenance` show the relatives), set one that is confirmed wrong to
+  `status: archived` until it is fixed,
   and add the case that exposes it to the operator's shared tests so every Cell meets it. Changing
-  the other Cells is separate work, validated per Cell
-  ([changes that concern several Cells](../../../primus_turbo/kernels/README.md#changes-that-concern-several-cells)).
+  the other Cells is separate work, validated per Cell.
 - **The harness does not fit.** A layout, precision or shape field it does not define is added
   to the harness in a PR of its own, first; it changes what every record of the operator means.
 - **Name.** `<precision>_<layout>_<specialization>_<backend>[_<variant>]`, each part only when it
   helps: `bf16_nt_persistent_triton`, `bf16_nt_small_m_flydsl`, `bf16_nt_4096x4096x4096_hip`
-  ([naming](../../../primus_turbo/kernels/README.md#rules)).
+  ([naming](../../../primus_turbo/kernels/README.md#layout-and-names)).
 - **Several agents at once.** Each takes its own branch, Cell name and GPUs. A Cell touches no
   shared file, so concurrent PRs do not conflict.

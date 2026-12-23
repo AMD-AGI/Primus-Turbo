@@ -1,7 +1,7 @@
 # Dense GEMM Cells
 
 The dense GEMM family: `out[m, n] = op(a) @ op(b)` for one pair of matrices, in every operand
-format. The rules every Cell follows are in [the Kernel Cell contract](../README.md); this page is
+format. The rules every Cell follows are in [`kernels/README.md`](../README.md); this page is
 what is specific to the GEMM: its harnesses, its Cells, how the public operator reaches them,
 what is known about them, and what is still to migrate.
 
@@ -61,8 +61,8 @@ candidates, through `primus_turbo/pytorch/kernels/gemm/gemm_cell.py`:
 | Auto without auto-tune | the default backend as if pinned; another one only when it does not take the call |
 
 The last three include Cells only with `PRIMUS_TURBO_KERNEL_CELLS=1` (Cells with evidence that load
-here) or a list of kernel IDs (as named). The [rules](../README.md#using-cells-from-a-public-operator)
-are those of every family. A Cell belongs to the backend its manifest's `backend` names (`triton` to
+here) or a list of kernel IDs (as named). A Cell that refuses a
+call its manifest and `supports` accept raises `RuntimeError`; no other kernel runs in its place. A Cell belongs to the backend its manifest's `backend` names (`triton` to
 `TRITON`, `hipblaslt` to `HIPBLASLT`, `flydsl` to `FLYDSL`); `HIPKITTENS` is a backend made of Cells
 only. With Cells on, FLYDSL serves NT bf16 / fp16 on gfx950, where it has no existing dense kernel.
 
