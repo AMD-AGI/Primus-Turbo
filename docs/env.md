@@ -165,3 +165,4 @@ Read by `setup.py` and `tools/` when the extension is built, not at run time.
 | `PRIMUS_TURBO_HK_CXX` | `amdclang++` from `PATH`, `ROCM_PATH`, `ROCM_HOME` or `/opt/rocm` | Compiler for the HipKittens gfx1250 MLA code objects. |
 | `MAX_JOBS` | ninja's worker count; 64 jobs per HIP compile | Number of ninja workers, and of parallel jobs within each HIP compile (`-parallel-jobs`). |
 | `CXX` | `hipcc` under the ROCm home | Compiler for the extension; also the default for `CMAKE_CXX_COMPILER` and `CMAKE_HIP_COMPILER`. |
+| `PRIMUS_TURBO_PREBUILT_DIR` | unset | Directory of extensions built earlier from the same sources, toolchain and flags, laid out as the build writes them; an extension found there is copied in instead of built. Nothing checks that they match. Set by the CI build cache (`.github/scripts/build_cache.sh`). |

@@ -183,6 +183,9 @@ jobs:
       TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
       # The inductor cache stays where it was (the default follows TMPDIR), so later jobs reuse it.
       TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor_root
+      # Extensions of earlier builds, on the container's local disk (.github/scripts/build_cache.sh). A new
+      # image comes with a new container, so its entries go with the old one.
+      BUILD_CACHE_DIR: /root/.cache/primus-turbo-build
     steps:
       - *stop-leftover-processes
       - name: Create the job's temporary directory
@@ -244,7 +247,8 @@ jobs:
           rm -rf "${SITE_PACKAGES}/aiter" "${SITE_PACKAGES}/aiter_meta"
           pip3 install -r requirements.txt
           pip3 install "amd-aiter @ git+https://github.com/ROCm/aiter.git@${AITER_VERSION}"
-          GPU_ARCHS="gfx942;gfx950" PRIMUS_TURBO_FRAMEWORK="PYTORCH" pip3 install --no-build-isolation -e ".[pytorch]" -v
+          GPU_ARCHS="gfx942;gfx950" PRIMUS_TURBO_FRAMEWORK="PYTORCH" bash .github/scripts/build_cache.sh \
+            pip3 install --no-build-isolation -e ".[pytorch]" -v
       - name: Prepare coverage environment
         run: |
           # Enable coverage in test subprocesses (spawned by distributed tests)
@@ -407,6 +411,9 @@ jobs:
       GPU_WORKSPACES: ${{ vars.SAFE_GPU_WORKSPACES }}
       QUEUE_MINUTES: 3
       IMAGE: harbor.global.primus-safe.amd.com/sync/rocm/primus:v26.8
+      # Extensions of earlier builds (.github/scripts/build_cache.sh), on the storage the runner pods share;
+      # RUNNER_TEMP is emptied for every job.
+      BUILD_CACHE_DIR: /mnt/ceph/github-runners/_cache-turbo/build
     steps:
       - run: echo "🎉 Begin Primus-Turbo PyTorch Framework Unit Test (gfx950)."
       - name: Clean stale submodule checkout
@@ -426,7 +433,8 @@ jobs:
           echo "${image_site}" > "$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")/image.pth"
           pip3 install -r requirements.txt
           # Editable, so the extensions are built into the source tree the tests import.
-          GPU_ARCHS="gfx950" PRIMUS_TURBO_FRAMEWORK="PYTORCH" pip3 install --no-build-isolation -e ".[pytorch]" -v
+          GPU_ARCHS="gfx950" PRIMUS_TURBO_FRAMEWORK="PYTORCH" bash .github/scripts/build_cache.sh \
+            pip3 install --no-build-isolation -e ".[pytorch]" -v
           # The GPU workload installs these instead of Primus-Turbo itself.
           python3 -c 'from importlib.metadata import requires; print("\n".join(r for r in requires("primus-turbo") if "extra ==" not in r))' > turbo-requirements.txt
       # The GPU steps run in order on one MI355X workload, submitted by the first of them.
@@ -543,6 +551,8 @@ jobs:
       # Temporary files of this job go to a directory of its own on the container's local disk, removed at
       # the end; nothing else empties /tmp in this long-lived container. RUNNER_TEMP is on the shared /apps.
       TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+      # As in unittest-pytorch-gfx942.
+      BUILD_CACHE_DIR: /root/.cache/primus-turbo-build
     steps:
       - *stop-leftover-processes
       - name: Create the job's temporary directory
@@ -589,7 +599,8 @@ jobs:
           fi
           unset AITER_ASM_DIR
           pip3 install -r requirements.txt
-          GPU_ARCHS="gfx942;gfx950" PRIMUS_TURBO_FRAMEWORK="JAX" pip3 install --no-build-isolation -e ".[jax]" -v
+          GPU_ARCHS="gfx942;gfx950" PRIMUS_TURBO_FRAMEWORK="JAX" bash .github/scripts/build_cache.sh \
+            pip3 install --no-build-isolation -e ".[jax]" -v
       - name: Prepare coverage environment
         run: |
           # Enable coverage in test subprocesses (spawned by distributed tests)
@@ -664,6 +675,8 @@ jobs:
       QUEUE_MINUTES: 3
       IMAGE: harbor.global.primus-safe.amd.com/sync/rocm/jax-training:maxtext-v26.8
       WORKLOAD_PREFIX: turbo-ci-jax
+      # As in unittest-pytorch-gfx950.
+      BUILD_CACHE_DIR: /mnt/ceph/github-runners/_cache-turbo/build
     steps:
       - run: echo "🎉 Begin Primus-Turbo JAX Framework Unit-Test (gfx950)."
       - name: Clean stale submodule checkout
@@ -683,7 +696,8 @@ jobs:
           echo "${image_site}" > "$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")/image.pth"
           pip3 install -r requirements.txt
           # Editable, so the extensions are built into the source tree the tests import.
-          GPU_ARCHS="gfx950" PRIMUS_TURBO_FRAMEWORK="JAX" pip3 install --no-build-isolation -e ".[jax]" -v
+          GPU_ARCHS="gfx950" PRIMUS_TURBO_FRAMEWORK="JAX" bash .github/scripts/build_cache.sh \
+            pip3 install --no-build-isolation -e ".[jax]" -v
           # The GPU workload installs these instead of Primus-Turbo itself.
           python3 -c 'from importlib.metadata import requires; print("\n".join(r for r in requires("primus-turbo") if "extra ==" not in r))' > turbo-requirements.txt
           # The workload imports the tree through a .pth file; JAX loads the plugin only through the
