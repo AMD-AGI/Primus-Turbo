@@ -20,7 +20,7 @@ trees (`primus_turbo/flydsl/`, `triton/`, `csrc/`) and is changed there.
 ## Layout and names
 
 ```text
-kernels/<operator>/README.md            # its Cells, harnesses and dispatch
+kernels/<operator>/README.md            # the operator's documentation: usage, then its kernels
 kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for source that fits several
   manifest.yaml     # what the Cell is and claims
   src/              # all of its implementation
@@ -32,7 +32,8 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
 - A Cell is named `<precision>_<layout>_<specialization>_<backend>[_<variant>]`, in lowercase, each
   part only where it helps: `bf16_nt_persistent_triton`, `fp8_tensorwise_ck`, `general_hipblaslt`.
 - A manifest is the whole registration: there is no central list and no `__init__.py` to edit. An
-  operator's directory and its `README.md` come with its first Cell.
+  operator's directory and its `README.md` come with its first Cell. How to use the operator is
+  written there, not in a separate page under `docs/`.
 
 ## Rules
 

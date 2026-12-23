@@ -65,7 +65,7 @@ day they are written.
 | Records (`results.jsonl`) and evidence | `primus_turbo/ops/records.py`, `python -m primus_turbo.kernels evidence` | implemented; a Cell without evidence for its current source is not an automatic candidate |
 | Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | ten GEMM Cells on gfx950 ([the list](../../primus_turbo/kernels/gemm/README.md#cells)). One is in production: `gemm/gfx950/bf16_nt_persistent_triton`. The others run only when asked for |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by everything it depends on; an entry is returned as a callable |
-| Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM: [three modes](../../primus_turbo/kernels/gemm/README.md#the-public-operator), auto, backend pin and kernel pin. Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS`, except a pinned one and a migrated one |
+| Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM: [three modes](../../primus_turbo/kernels/gemm/README.md#choosing-the-kernel), auto, backend pin and kernel pin. Cells are candidates only with `PRIMUS_TURBO_KERNEL_CELLS`, except a pinned one and a migrated one |
 
 Not changed: every public API of PyTorch and JAX, which backend runs by default, the default build
 (`setup.py` compiles Cells only with `PRIMUS_TURBO_BUILD_KERNEL_CELLS=1`), the CI workflows, the

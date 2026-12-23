@@ -102,7 +102,7 @@ More operators, modules and low-precision usage are in the [examples](./docs/exa
 |---|---|
 | Installation, development, tests, packaging | [Installation and development guide](./docs/install.md) |
 | Operators, modules, precisions and backends | [Scope and Supported Operators](./docs/supported_ops.md) |
-| Usage examples | [Examples](./docs/examples.md) |
+| Usage examples | [Dense GEMM](./primus_turbo/kernels/gemm/README.md), [Examples](./docs/examples.md) |
 | Feature guides | [DeepEP](./docs/features/deep_ep.md), [MegaMoE](./docs/features/mega_moe.md), [MXFP4](./docs/features/mxfp4.md), [Fused collective GEMM](./docs/features/fused_collective_gemm.md), [Flex attention](./docs/flex_attention.md) |
 | Build and runtime configuration | [Environment variables](./docs/env.md), [Install rocSHMEM](./docs/install_dependencies.md) |
 | Performance | [Benchmarks](./benchmark/README.md) |

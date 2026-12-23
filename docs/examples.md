@@ -27,26 +27,8 @@ This page shows usage of **Primus-Turbo**.
 ## 1. Operators
 
 ### 1.1 Gemm
-```python
-import torch
-import primus_turbo.pytorch as turbo
 
-device = "cuda:0"
-dtype = torch.bfloat16
-M = 128
-N = 256
-K = 512
-
-# a [M, K]
-a = torch.randn((M, K), dtype=dtype, device=device)
-# b [K, N]
-b = torch.randn((K, N), dtype=dtype, device=device)
-# c [M, N]
-c = turbo.ops.gemm(a, b, trans_a=False, trans_b=False, out_dtype=dtype)
-
-print(c)
-print(c.shape)
-```
+See [Dense GEMM](../primus_turbo/kernels/gemm/README.md#usage).
 
 ### 1.2 Attention
 
@@ -353,59 +335,7 @@ FP4 (i.e. **MXFP4**) quantization is configured through `Float4QuantConfig`:
 
 ### 3.2 FP8 GEMM
 
-Computation flow:
-
-`FP16/BF16 → Quantize → FP8 → GEMM(FP8 × FP8) → FP16/BF16`
-
-Example:
-
-```python
-import torch
-import primus_turbo.pytorch as turbo
-from primus_turbo.pytorch.core.low_precision import (
-    Float8QuantConfig,
-    Format,
-    ScalingGranularity,
-)
-
-device = "cuda:0"
-dtype = torch.bfloat16
-
-M, N, K = 128, 256, 512
-# a [M, K]
-a = torch.randn((M, K), dtype=dtype, device=device)
-# b [N, K]
-b = torch.randn((N, K), dtype=dtype, device=device)
-
-# Set quant config through Float8QuantConfig class.
-fp8_cfg = Float8QuantConfig(
-    format=Format.E4M3,
-    granularity=ScalingGranularity.TENSORWISE,  # or ROWWISE
-)
-
-c = turbo.ops.gemm_fp8(a, b, trans_a=False, trans_b=True, out_dtype=dtype, config=fp8_cfg)
-print(c)
-print(c.shape) # [128, 256]
-```
-
-Under `torch.compile`, a `TENSORWISE` `gemm_fp8` on plain tensors is traced into the graph, forward and backward, and so is an `MX_BLOCKWISE` one on gfx950 with a BF16 / FP16 output. The other granularities, pre-quantized `QuantizedTensor` inputs and `fuse_bgrad_accum_pattern` run outside it, as a graph break.
-
-For selective activation checkpointing of a compiled model, `turbo.ops.GEMM_FP8_KEPT_OPS` and `turbo.ops.GEMM_FP4_KEPT_OPS` name the custom ops whose outputs a keep policy saves instead of recomputing (the GEMM outputs of `gemm_fp8` and `gemm_fp4`).
-
-The same `gemm_fp8` entry point also supports `BLOCKWISE` granularity. Just swap the
-`Float8QuantConfig` and keep the rest of the call site unchanged:
-
-```python
-# BLOCKWISE FP8: per-block FP32 scale, block_size must be set explicitly.
-fp8_cfg = Float8QuantConfig(
-    format=Format.E4M3,
-    granularity=ScalingGranularity.BLOCKWISE,
-    block_size=128,
-)
-c = turbo.ops.gemm_fp8(a, b, trans_a=False, trans_b=True, out_dtype=dtype, config=fp8_cfg)
-```
-
-For `MX_BLOCKWISE` (MXFP8), see [3.4 MXFP8 GEMM](#34-mxfp8-gemm).
+See [Dense GEMM § FP8](../primus_turbo/kernels/gemm/README.md#fp8).
 
 ### 3.3 FP8 GroupedGEMM
 
@@ -446,105 +376,11 @@ print(c.shape)  # [128, 256]
 
 ### 3.4 MXFP8 GEMM
 
-MXFP8 uses the **MX block-wise** scaling recipe defined by the OCP Microscaling spec: each
-contiguous block of 32 elements (`block_size=32`) shares a single E8M0 scale, and the data
-elements are stored in FP8 (E4M3 / E5M2). Compared with TENSORWISE / ROWWISE FP8, MXFP8
-preserves more dynamic range per block while keeping the same 8-bit footprint, which usually
-gives better accuracy on long-tail activations.
-
-> **Note:** MXFP8 GEMM requires **gfx950 or higher**, and `M`, `N`, `K` must be multiples of 16.
-> The internal kernel runs in **NT** layout, so call it with `trans_a=False, trans_b=True`.
-
-Computation flow:
-
-`FP16/BF16 → Quantize (block=32, E8M0 scale) → MXFP8 → GEMM(MXFP8 × MXFP8) → FP16/BF16`
-
-Example:
-
-```python
-import torch
-import primus_turbo.pytorch as turbo
-from primus_turbo.pytorch.core.low_precision import (
-    Float8QuantConfig,
-    Format,
-    ScaleDtype,
-    ScalingGranularity,
-)
-
-device = "cuda:0"
-dtype = torch.bfloat16
-
-# M, N, K must be multiples of 16 for MX_BLOCKWISE.
-M, N, K = 128, 256, 512
-# a [M, K]
-a = torch.randn((M, K), dtype=dtype, device=device)
-# b [N, K]  (NT layout: trans_b=True)
-b = torch.randn((N, K), dtype=dtype, device=device)
-
-# Set quant config through Float8QuantConfig with MX_BLOCKWISE granularity.
-# block_size must be 32 and scale_dtype must be E8M0 for MXFP8.
-mxfp8_cfg = Float8QuantConfig(
-    format=Format.E4M3,                          # or Format.E5M2 / Format.HYBRID
-    granularity=ScalingGranularity.MX_BLOCKWISE,
-    block_size=32,
-    scale_dtype=ScaleDtype.E8M0,
-)
-
-# MXFP8 kernel runs in NT layout, so trans_b=True is required.
-c = turbo.ops.gemm_fp8(a, b, trans_a=False, trans_b=True, out_dtype=dtype, config=mxfp8_cfg)
-print(c)
-print(c.shape)  # [128, 256]
-```
+See [Dense GEMM § MXFP8](../primus_turbo/kernels/gemm/README.md#mxfp8).
 
 ### 3.5 MXFP4 GEMM
 
-MXFP4 GEMM stores data in FP4 (`E2M1_X2`, two FP4 values packed per byte) with an E8M0 scale
-per 32-element block, and additionally applies recipe tricks such as **2D block quantization**
-and **random Hadamard transform (RHT)** to recover accuracy at 4-bit precision.
-Reference: https://arxiv.org/pdf/2509.25149
-
-> **Note:** MXFP4 GEMM requires **gfx950 or higher**.
-
-See [MXFP4 training](./features/mxfp4.md) for the grouped GEMM, the fused MLP ops, weight de-oscillation and the backends.
-
-Computation flow:
-
-`FP16/BF16 → Quantize (block=32, E8M0 scale, RHT/2D-block) → MXFP4 → GEMM(MXFP4 × MXFP4) → FP16/BF16`
-
-Example:
-
-```python
-import torch
-import primus_turbo.pytorch as turbo
-from primus_turbo.pytorch.core.low_precision import (
-    Float4QuantConfig,
-    Format,
-    ScaleDtype,
-    ScalingGranularity,
-)
-
-device = "cuda:0"
-dtype = torch.bfloat16
-
-M, N, K = 128, 256, 512
-# a [M, K]
-a = torch.randn((M, K), dtype=dtype, device=device)
-# b [N, K]  (NT layout: trans_b=True)
-b = torch.randn((N, K), dtype=dtype, device=device)
-
-# Set quant config through Float4QuantConfig class.
-# Currently only MX_BLOCKWISE granularity with E2M1_X2 + E8M0 scale is supported.
-mxfp4_cfg = Float4QuantConfig(
-    format=Format.E2M1_X2,
-    granularity=ScalingGranularity.MX_BLOCKWISE,
-    block_size=32,
-    scale_dtype=ScaleDtype.E8M0,
-)
-
-c = turbo.ops.gemm_fp4(a, b, trans_a=False, trans_b=True, out_dtype=dtype, config=mxfp4_cfg)
-print(c)
-print(c.shape)  # [128, 256]
-```
+See [Dense GEMM § MXFP4](../primus_turbo/kernels/gemm/README.md#mxfp4) and [MXFP4 training](./features/mxfp4.md).
 
 ## 4. DeepEP
 
