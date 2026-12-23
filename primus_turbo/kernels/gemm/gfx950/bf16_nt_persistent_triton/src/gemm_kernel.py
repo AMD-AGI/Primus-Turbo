@@ -14,9 +14,9 @@
 Copied from ``primus_turbo/triton/gemm/gemm_kernel.py`` (see ``provenance`` in the manifest); the
 tile selection and compiler knob helpers it uses are copies in this Cell too. The
 device kernel ``_bf16_persistent_gemm_kernel`` is unchanged. ``launch_nt`` is the gfx950 branch of
-``gemm_triton_kernel`` for ``trans_a=False, trans_b=True, trans_c=False, beta=0`` with a given
-``out``; the other layouts, the accumulate mode and the gfx942 configuration are not part of this
-Cell.
+``gemm_triton_kernel`` for ``trans_a=False, trans_b=True, trans_c=False`` with a given ``out``,
+which that function now runs from here; the other layouts and the gfx942 configuration are not
+part of this Cell.
 """
 
 from __future__ import annotations
@@ -199,8 +199,8 @@ def _bf16_persistent_gemm_kernel(
 
 
 @scoped_amd_knobs
-def launch_nt(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
-    """``out[M, N] = a[M, K] @ b[N, K].T``. The caller has checked the operands (``entry.py``)."""
+def launch_nt(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, accumulate: bool = False) -> None:
+    """``out[M, N] = a[M, K] @ b[N, K].T``, or ``+=`` with ``accumulate``. The caller has checked the operands (``entry.py``)."""
     M, K = a.shape
     N = b.shape[0]
     A_view, B_view = a, b.T  # [M, K] and [K, N]
@@ -323,7 +323,7 @@ def launch_nt(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
         B_LOAD_ALIGNED=b_load_aligned,
         CACHE_MODIFIER_A=cache_a,
         CACHE_MODIFIER_B=cache_b,
-        BETA_IS_ONE=False,
+        BETA_IS_ONE=accumulate,
         num_warps=8,
         num_stages=num_stages,
         waves_per_eu=waves_per_eu,

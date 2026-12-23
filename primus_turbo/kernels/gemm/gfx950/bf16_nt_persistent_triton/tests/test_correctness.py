@@ -23,16 +23,28 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
 
 from primus_turbo.kernels.gemm.gfx950.bf16_nt_persistent_triton.src.entry import (  # noqa: E402
     gemm_nt,
+    gemm_nt_into,
 )
 from primus_turbo.ops import gemm as harness  # noqa: E402
 
 LAYOUT = "NT"
 PRECISIONS = ("bf16", "fp16")
-LO, HI = 1, 16384  # the claimed range of m, n and k
+LO, HI = 1, 16777216  # the claimed range of m, n and k
+BIG = 16384
 
 SHAPES = [
-    # every corner of the claimed range
-    *[(m, n, k) for m in (LO, HI) for n in (LO, HI) for k in (LO, HI)],
+    # one dimension at the top of the claimed range (all three do not fit a GPU), and every corner of
+    # the range up to 16384
+    (HI, 1, 1),
+    (1, HI, 1),
+    (1, 1, HI),
+    (HI, 48, 40),
+    (48, HI, 40),
+    (40, 48, HI),
+    *[(m, n, k) for m in (LO, BIG) for n in (LO, BIG) for k in (LO, BIG)],
+    # above 16384: a vocabulary projection, and its transpose
+    (2048, 128256, 4096),
+    (131072, 2048, 512),
     # around the tile sizes (256 x 256, K blocks of 32 and 64): full, one short, one over
     (256, 256, 64),
     (255, 257, 63),
@@ -106,6 +118,43 @@ def _operands(m=64, n=48, k=32, dtype=torch.bfloat16, device="cuda"):
     b = torch.ones((n, k), dtype=dtype, device=device)
     out = torch.full((m, n), 7.0, dtype=dtype, device=device)
     return a, b, out
+
+
+@pytest.mark.parametrize("beta", [0.0, 1.0])
+@pytest.mark.parametrize("out_precision", ["bf16", "fp16", "fp32"])
+@pytest.mark.parametrize("precision", PRECISIONS)
+@pytest.mark.parametrize("shape", [(300, 520, 100), (513, 1025, 3585)], ids=lambda s: "x".join(map(str, s)))
+def test_the_second_entry(shape, precision, out_precision, beta):
+    """gemm_nt_into: an output in a dtype of its own, overwritten or accumulated into."""
+    m, n, k = shape
+    a, b = harness.inputs({"m": m, "n": n, "k": k}, LAYOUT, precision, seed=5)
+    dtype = {"fp32": torch.float32}.get(out_precision) or _dtype(out_precision)
+    torch.manual_seed(1)
+    before = torch.randn((m, n), device=a.device).mul_(k**0.5).to(dtype)
+    wide = torch.full((m, 2 * n), 7.0, dtype=dtype, device=a.device)
+    wide[:, ::2] = before if beta else float("nan")
+    gemm_nt_into(a, b, wide[:, ::2], beta)
+    torch.cuda.synchronize()
+    reference = harness.reference(a, b, LAYOUT) + (before.double() if beta else 0)
+    # the accumulation is in fp32; an fp32 output is held to it, not to the operands' precision
+    checks, metrics = harness.compare(wide[:, ::2], reference, out_precision)
+    assert all(checks.values()), (checks, metrics)
+    assert (wide[:, 1::2] == 7.0).all()  # nothing between the elements of a strided output
+
+
+def test_the_second_entry_refuses():
+    a, b, out = _operands()
+    for what, args in {
+        "another beta": (a, b, out, 0.5),
+        "mixed operands": (a, b.half(), out, 0.0),
+        "an fp32 operand": (a.float(), b, out, 0.0),
+        "an fp64 output": (a, b, out.double(), 0.0),
+        "an output of another shape": (a, b, out[:, :-1], 1.0),
+    }.items():
+        with pytest.raises(ValueError):
+            gemm_nt_into(*args)
+            pytest.fail(f"accepted {what}")
+    assert (out == 7.0).all()
 
 
 def test_refuses_what_is_outside_the_contract():

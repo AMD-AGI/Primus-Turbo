@@ -16,7 +16,9 @@ Contains:
   - _bf16_persistent_gemm_kernel: BF16/FP16 persistent kernel (data-parallel grid)
 
 Public API:
-  - gemm_triton_kernel  — BF16/FP16 GEMM
+  - gemm_triton_kernel  — BF16/FP16 GEMM. On gfx950 NT runs the Kernel Cell
+    gemm/gfx950/bf16_nt_persistent_triton (primus_turbo/kernels), which is the only source of that
+    launch configuration; the other layouts and gfx942 run the kernel of this file.
 
 FP8 kernels (tensorwise + blockwise) are in gemm_fp8_kernel.py.
 
@@ -24,6 +26,8 @@ Environment variable: PRIMUS_TURBO_GEMM_BACKEND=TRITON activates these kernels.
 """
 
 from __future__ import annotations
+
+import functools
 
 import torch
 import triton
@@ -250,7 +254,28 @@ def _bf16_persistent_gemm_kernel(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-@scoped_amd_knobs
+NT_CELL = "gemm/gfx950/bf16_nt_persistent_triton"
+
+
+@functools.lru_cache(maxsize=None)
+def _nt_cell():
+    # Imported at the first call, by module path: a manifest is not needed to run a Cell (nor PyYAML).
+    from primus_turbo.kernels.gemm.gfx950.bf16_nt_persistent_triton.src.entry import gemm_nt_into
+
+    return gemm_nt_into
+
+
+def runs_cell(a: torch.Tensor, trans_a: bool, b: torch.Tensor, trans_b: bool) -> bool:
+    """Whether ``gemm_triton_kernel`` runs ``NT_CELL`` for these operands on the current device: they are NT, or
+    stored as NT is (K contiguous in both, as in ``gemm(x, w.T)``). ``trans_c`` does not matter: exchanging the
+    operands of an NT product gives an NT product."""
+    if not is_gfx950():
+        return False
+    if not trans_a and trans_b:
+        return True
+    return a.stride(0 if trans_a else 1) == 1 and b.stride(1 if trans_b else 0) == 1
+
+
 def gemm_triton_kernel(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -302,6 +327,15 @@ def gemm_triton_kernel(
         a, b = b, a
         trans_a, trans_b = not trans_b, not trans_a
 
+    if runs_cell(a, trans_a, b, trans_b):
+        a, b = (a.T if trans_a else a), (b if trans_b else b.T)  # [M, K] and [N, K]
+        assert a.shape[1] == b.shape[1], f"K mismatch: A gives K={a.shape[1]}, B gives K={b.shape[1]}"
+        if out is None:
+            assert beta == 0.0, "beta=1.0 requires an explicit `out` buffer to accumulate into"
+            out = torch.empty((a.shape[0], b.shape[0]), device=a.device, dtype=out_dtype)
+        _nt_cell()(a, b, out, beta)
+        return out
+
     # Determine logical (M, K) and (K, N) views
     if trans_a:
         K, M = a.shape
@@ -319,12 +353,6 @@ def gemm_triton_kernel(
 
     assert K == K2, f"K mismatch: A gives K={K}, B gives K={K2}"
 
-    # Ensure views have proper strides (no broadcast/expand zeros from autograd)
-    if A_view.stride(0) == 0 or A_view.stride(1) == 0:
-        A_view = A_view.contiguous()
-    if B_view.stride(0) == 0 or B_view.stride(1) == 0:
-        B_view = B_view.contiguous()
-
     out_shape = (M, N)
     assert beta in (0.0, 1.0), f"Only beta=0 (overwrite) or beta=1 (accumulate) supported, got {beta}"
     if out is None:
@@ -334,6 +362,30 @@ def gemm_triton_kernel(
         assert tuple(out.shape) == out_shape, f"out shape {tuple(out.shape)} must equal {out_shape}"
         assert out.device == a.device, "out must be on same device as a"
 
+    _launch(A_view, B_view, out, trans_a, trans_b, out_dtype, beta)
+    return out
+
+
+@scoped_amd_knobs
+def _launch(
+    A_view: torch.Tensor,
+    B_view: torch.Tensor,
+    out: torch.Tensor,
+    trans_a: bool,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    beta: float,
+) -> None:
+    """Launch the kernel of this file: ``out[M, N] = beta * out + A_view[M, K] @ B_view[K, N]``."""
+    M, K = A_view.shape
+    N = B_view.shape[1]
+
+    # Ensure views have proper strides (no broadcast/expand zeros from autograd)
+    if A_view.stride(0) == 0 or A_view.stride(1) == 0:
+        A_view = A_view.contiguous()
+    if B_view.stride(0) == 0 or B_view.stride(1) == 0:
+        B_view = B_view.contiguous()
+
     stride_cm = out.stride(0)
     stride_cn = out.stride(1)
 
@@ -342,14 +394,9 @@ def gemm_triton_kernel(
     s_bk = B_view.stride(0)
 
     if is_gfx950():
-        # gfx950 BF16 config from 164-entry tuning data.
-        # TN layout with large K → BLK_K=64, stages=2; all other cases → 32/3.
-        # Small TN (K≤3584, dims≤16384, min dim≤4608) stays on 32/3.
-        is_tn = (s_ak == 1) and (s_bk == 1)
-        use_bk64 = is_tn and (K > 3584 or min(M, N) > 4608 or max(M, N) > 16384)
-
+        # gfx950 BF16 config from 164-entry tuning data, for NN, TN and TT (see runs_cell for NT).
         BLOCK_M, BLOCK_N = 256, 256
-        BLOCK_K, num_stages = (64, 2) if use_bk64 else (32, 3)
+        BLOCK_K, num_stages = 32, 3
         chunk_size, waves_per_eu = 32, 0
         cache_a, cache_b = ".ca", ".ca"
 
@@ -374,16 +421,6 @@ def gemm_triton_kernel(
             om, on, ok, ogm, oca, ocb = origami_params
             if min(om, on) >= 128 and ok == BLOCK_K:
                 BLOCK_M, BLOCK_N, group_m = om, on, ogm
-
-        # Occupancy: when TN BLK_K=64 tiles land in 1–2 wave zone, halve
-        # BLOCK_N for better CU utilisation (keeps BLOCK_M=256 for A locality).
-        if use_bk64:
-            tm = (M + BLOCK_M - 1) // BLOCK_M
-            tn = (N + BLOCK_N - 1) // BLOCK_N
-            if cu_count < tm * tn < 2 * cu_count and tn >= tm:
-                new_tn = (N + 127) // 128
-                if tm * new_tn >= 2 * cu_count:
-                    BLOCK_N, group_m = 128, 8
 
         num_sms = origama_compute_sk_grid(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, cu_count)
     else:
@@ -471,4 +508,3 @@ def gemm_triton_kernel(
         matrix_instr_nonkdim=16,
         kpack=1,
     )
-    return out

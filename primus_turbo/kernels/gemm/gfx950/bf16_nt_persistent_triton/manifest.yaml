@@ -6,7 +6,7 @@ frameworks: [pytorch]
 abi: python
 layout: NT
 shapes:
-  - {m: [1, 16384], n: [1, 16384], k: [1, 16384]}
+  - {m: [1, 16777216], n: [1, 16777216], k: [1, 16777216]}
 contract: >-
   gemm_nt(a, b, out) -> None, the GEMM kernel signature of primus_turbo/ops/gemm.py: 2-D torch
   tensors on one GPU, a [m, k], b [n, k], out [m, n] preallocated, all three bfloat16 or all three
@@ -15,18 +15,22 @@ contract: >-
   strides that overlaps neither operand. Enqueued on torch's current stream, not synchronized. The
   first call for a new launch configuration compiles with Triton. Raises ValueError, writing
   nothing, for other dtypes or mixed ones, other ranks, shapes that do not agree, operands on
-  different devices or not on a GPU, and m, n or k outside [1, 16384]. Written and validated for
-  gfx950; on another architecture it is outside its claim.
-entry: src/entry.py:gemm_nt
+  different devices or not on a GPU, and m, n or k outside [1, 16777216]. Written and validated for
+  gfx950; on another architecture it is outside its claim. The second entry, gemm_nt_into(a, b, out,
+  beta), is the same product with what the harness has no form for: out may be bfloat16, float16 or
+  float32 whatever the dtype of a and b, and with beta=1 out += a @ b.T.
+entry:
+  nt: src/entry.py:gemm_nt
+  nt_into: src/entry.py:gemm_nt_into
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
 description: >-
-  Pilot Cell: the persistent Triton GEMM that production uses for BackendType.TRITON, with its
-  gfx950 launch configuration and origami tile selection, reduced to the NT layout. A complete
-  copy: kernel, launch configuration, tile selection and compiler knobs are files of this Cell,
-  and it imports nothing from the rest of primus_turbo. The production path is unchanged and
-  nothing dispatches to this Cell. Needs triton; uses origami when it is installed.
+  The persistent Triton GEMM of BackendType.TRITON for NT on gfx950, with its launch configuration,
+  origami tile selection and compiler knobs. In production: gemm_triton_kernel
+  (primus_turbo/triton/gemm/gemm_kernel.py) runs this Cell for every NT call on gfx950 and has no
+  configuration of its own for them; the other layouts and gfx942 are still its own. Imports
+  nothing from the rest of primus_turbo. Needs triton; uses origami when it is installed.
 provenance:
   kind: migrated
   upstream: Primus-Turbo
@@ -36,8 +40,8 @@ provenance:
     - primus_turbo/triton/utils/origami.py
     - primus_turbo/triton/utils/triton_knobs_helper.py
   changes: >-
-    device kernel unchanged; the launcher reduced to trans_a=False, trans_b=True, trans_c=False,
-    beta=0 with a given out and to the gfx950 configuration; operand checks moved to entry.py and
+    device kernel unchanged; the launcher reduced to trans_a=False, trans_b=True, trans_c=False
+    with a given out and to the gfx950 configuration; operand checks moved to entry.py and
     raise ValueError instead of asserting; origami.py and triton_knobs_helper.py copied as
     src/origami_select.py and src/knobs.py with is_gfx950 taken from src/arch.py and the package
     logger replaced by warnings

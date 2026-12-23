@@ -26,7 +26,7 @@ from primus_turbo.pytorch.kernels.gemm.gemm_cell import (
     tune_key,
     with_cells,
 )
-from primus_turbo.triton.gemm.gemm_kernel import gemm_triton_kernel
+from primus_turbo.triton.gemm.gemm_kernel import NT_CELL, gemm_triton_kernel, runs_cell
 
 _COMMON_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _HIPBLASLT_SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
@@ -81,8 +81,8 @@ class GEMMHipBLASLtBackend(KernelBackend):
 
 class GEMMTritonBackend(KernelBackend):
     @staticmethod
-    def kernel_id(**kwargs) -> str:
-        return "legacy/triton"
+    def kernel_id(a: torch.Tensor, trans_a: bool, b: torch.Tensor, trans_b: bool, **kwargs) -> str:
+        return NT_CELL if runs_cell(a, trans_a, b, trans_b) else "legacy/triton"
 
     @staticmethod
     def can_handle(

@@ -11,11 +11,14 @@
 One GPU (gfx950). For each shape and precision the Cell is checked against the reference, then
 timed in one interleaved run with the baselines:
 
-  production_triton   primus_turbo.triton.gemm.gemm_kernel.gemm_triton_kernel, which this Cell copies
   hipblaslt           the production hipBLASLt GEMM (the default backend of turbo.ops.gemm)
   torch_matmul        torch.matmul(a, b.T, out=out)
 
 ``--record`` appends a validate and a bench record per shape to the Cell's results.jsonl.
+
+There is no Triton baseline: ``gemm_triton_kernel`` runs this Cell. The comparison with the launcher
+it replaced is in docs/design/kernel_cells.md (the first production migration); the records before it
+have that baseline as ``production_triton``.
 """
 
 import argparse
@@ -28,7 +31,6 @@ import primus_turbo.pytorch  # noqa: F401  loads the extension that provides hip
 from primus_turbo.kernels.gemm.gfx950.bf16_nt_persistent_triton.src.entry import gemm_nt
 from primus_turbo.ops import gemm as harness
 from primus_turbo.ops import records
-from primus_turbo.triton.gemm.gemm_kernel import gemm_triton_kernel
 
 KERNEL = "gemm/gfx950/bf16_nt_persistent_triton"
 CELL_DIR = Path(__file__).resolve().parents[1]
@@ -40,14 +42,11 @@ SHAPES = [  # (m, n, k)
     (2048, 4096, 14336),  # MLP down
     (4096, 4096, 4096),
     (8192, 8192, 8192),
-    (16384, 16384, 16384),  # the top of the claimed range
+    (16384, 16384, 16384),
     (256, 256, 256),  # small: launch overhead dominates
+    (2048, 128256, 4096),  # a vocabulary projection
     (1000, 3000, 500),  # no dimension a multiple of a tile
 ]
-
-
-def production_triton(a, b, out):
-    gemm_triton_kernel(a, b, False, True, out.dtype, False, out=out)
 
 
 def hipblaslt(a, b, out):
@@ -58,7 +57,7 @@ def torch_matmul(a, b, out):
     torch.matmul(a, b.t(), out=out)
 
 
-BASELINES = {"production_triton": production_triton, "hipblaslt": hipblaslt, "torch_matmul": torch_matmul}
+BASELINES = {"hipblaslt": hipblaslt, "torch_matmul": torch_matmul}
 
 
 def main():
