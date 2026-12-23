@@ -56,6 +56,7 @@ OPTIONAL = (
     "common_deps",
     "legacy_deps",
     "supports",
+    "harness",
     "description",
     "status",
     "parent",
@@ -126,6 +127,12 @@ class Cell:
         if key in REQUIRED or key in OPTIONAL:
             return self.manifest.get(key)
         raise AttributeError(key)
+
+    @property
+    def harness(self):
+        """The name of the harness (``ops/<harness>.py``) whose contract the Cell implements: the
+        operator's own, or the one of the operator's variant the manifest names."""
+        return self.manifest.get("harness") or self.manifest["operator"]
 
     @property
     def status(self):
@@ -260,6 +267,9 @@ def validate(manifest, path, root=PACKAGE_ROOT):
             if os.path.islink(os.path.join(dirpath, n))
         ]
     errors += _entry_errors(manifest, path) + _build_errors(manifest)
+    harness = manifest.get("harness")
+    if "harness" in manifest and not (isinstance(harness, str) and harness.isidentifier()):
+        errors.append(f"harness {harness!r} must be the name of a harness module (ops/<harness>.py)")
     if "supports" in manifest and _python_ref_error(manifest["supports"], path):
         errors.append("supports " + _python_ref_error(manifest["supports"], path))
     for key in ("tests", "benchmarks"):
@@ -887,18 +897,25 @@ def harness_constants(root, operator):
 
 
 def harness_errors(root, cells):
-    """``(errors, operators)``: where an operator has a harness, each of its Cells whose shape
-    fields, layout or precisions are not the harness's; and the operators that have one."""
+    """``(errors, harnesses)``: each Cell whose shape fields, layout or precisions are not the ones
+    of its harness (``ops/<harness>.py``, by default the operator's), each Cell that names a
+    harness that does not exist; and the harnesses that exist."""
     errors, with_harness = [], set()
-    for operator in sorted({c.operator for c in cells}):
-        constants, error = harness_constants(root, operator)
+    for name in sorted({c.harness for c in cells}):
+        constants, error = harness_constants(root, name)
         if error:
             errors.append(error)
+        of_harness = sorted((c for c in cells if c.harness == name), key=lambda c: c.kernel_id)
         if not constants:
+            errors += [
+                f"{c.kernel_id}: harness {name!r} names no {OPS}/{name}.py"
+                for c in of_harness
+                if not error and "harness" in c.manifest
+            ]
             continue
-        with_harness.add(operator)
-        where = f"{OPS}/{operator}.py"
-        for cell in sorted((c for c in cells if c.operator == operator), key=lambda c: c.kernel_id):
+        with_harness.add(name)
+        where = f"{OPS}/{name}.py"
+        for cell in of_harness:
             fields = sorted(cell.manifest["shapes"][0])
             if fields != sorted(constants["FIELDS"]):
                 errors.append(
@@ -957,7 +974,7 @@ def check(root=PACKAGE_ROOT):
     for cell in cells:
         errors += boundary_errors(cell) + _results_errors(cell)
     harness, with_harness = harness_errors(root, cells)
-    errors += harness + shape_field_errors([c for c in cells if c.operator not in with_harness])
+    errors += harness + shape_field_errors([c for c in cells if c.harness not in with_harness])
     components, graph = component_paths(root), {}
     for path in components:
         try:

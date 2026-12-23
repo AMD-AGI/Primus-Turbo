@@ -1369,6 +1369,28 @@ def test_a_shipped_build_is_found_whatever_the_compiler(tmp_path, cache, monkeyp
     assert _build.built(cell) is None  # but never for another source
 
 
+def test_a_cell_names_the_harness_of_its_variant(tmp_path):
+    ops = tmp_path / "ops"
+    ops.mkdir()
+    (ops / "gemm.py").write_text('FIELDS = ("m", "n", "k")\nPRECISIONS = ("bf16",)\n')
+    (ops / "gemm_fp8.py").write_text('FIELDS = ("m", "n", "k")\nPRECISIONS = ("fp8_e4m3",)\n')
+    plain = make_cell(tmp_path, "gemm/gfx950/plain")
+    fp8 = make_cell(tmp_path, "gemm/gfx950/fp8", precision="fp8_e4m3", harness="gemm_fp8")
+    cells = [kernels.load(plain, tmp_path), kernels.load(fp8, tmp_path)]
+    assert [c.harness for c in cells] == ["gemm", "gemm_fp8"]
+    assert _cell.harness_errors(tmp_path, cells) == ([], {"gemm", "gemm_fp8"})
+    # without the key the fp8 Cell is held to the operator's own harness, which has no fp8
+    wrong = make_cell(tmp_path, "gemm/gfx950/wrong", precision="fp8_e4m3")
+    errors, _ = _cell.harness_errors(tmp_path, [kernels.load(wrong, tmp_path)])
+    assert len(errors) == 1 and "fp8_e4m3" in errors[0]
+    missing = make_cell(tmp_path, "gemm/gfx950/missing", harness="gemm_none")
+    errors, _ = _cell.harness_errors(tmp_path, [kernels.load(missing, tmp_path)])
+    assert errors == ["gemm/gfx950/missing: harness 'gemm_none' names no ops/gemm_none.py"]
+    bad = make_cell(tmp_path, "gemm/gfx950/bad", harness="ops/gemm")
+    with pytest.raises(kernels.CellError, match="harness"):
+        kernels.load(bad, tmp_path)
+
+
 def test_packaging_covers_every_file_of_the_cells_and_components():
     """setup.py's KERNEL_CELL_PACKAGE_DATA against the files on disk: what find_packages does not
     install (a Cell's directories are not packages) must match a pattern."""

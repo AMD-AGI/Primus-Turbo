@@ -37,7 +37,7 @@ production FlyDSL grouped NT kernel and its GEMM tile, run with one group),
 behind a library the Cell builds),
 [`gemm/gfx950/bf16_nt_hipkittens`](gemm/gfx950/bf16_nt_hipkittens/manifest.yaml) (a copy of the Zero*
 GEMM tile on HipKittens, a HIP kernel the Cell compiles) and
-[`gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton`](gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton/manifest.yaml).
+[`gemm/gfx950/fp8_nt_tensorwise_persistent_triton`](gemm/gfx950/fp8_nt_tensorwise_persistent_triton/manifest.yaml).
 Native Cells are [built and loaded](#building-and-loading) by a shared tool. The public bf16 /
 fp16 / fp32 GEMM runs on Cells [when asked to](#using-cells-from-a-public-operator) and not
 otherwise, and the existing trees (`primus_turbo/flydsl/`, `triton/`,
@@ -103,6 +103,7 @@ provenance: {kind: new}             # optional: new | migrated | external-librar
 |---|---|
 | `operator`, `arch` | Must equal the directory names. `operator` and the Cell name are lowercase Python identifiers (`[a-z][a-z0-9_]*`), `arch` is a gfx ID or `generic`. Product names (`mi355x`) are not architectures. |
 | `archs` | Required for `arch: generic`, not allowed otherwise: the distinct gfx IDs the Cell was validated on. See [Architecture](#rules). |
+| `harness` | Optional: the name of the harness (`primus_turbo/ops/<harness>.py`) whose contract the Cell implements, when it is not the operator's own. An operator is a kernel family (`gemm`, `grouped_gemm`, `attention`); its variants with another signature (FP8 with per-tensor scales, MXFP8, ...) are Cells of the same operator that name their harness: `operator: gemm`, `harness: gemm_fp8_tensorwise`. |
 | `supports` | Optional: `src/<file>.py:<function>`, the Cell's answer to whether it can execute a request its `shapes` cover. See [Shape matching](#shape-matching). |
 | `backend`, `precision` | Lowercase names with no central list: a new technology or format is a new name in a new Cell. `backend` is an attribute to filter by, never a directory level and never a dispatch unit. `precision` is one name, or a list when one implementation handles several formats (`[bf16, fp16]`); each is a claim its tests cover. |
 | `frameworks` | A nonempty list from `pytorch`, `jax`, `independent`. See [Frameworks](#frameworks-and-entry-abi). |
@@ -117,9 +118,14 @@ provenance: {kind: new}             # optional: new | migrated | external-librar
 | `common_deps` | Component paths relative to [`primus_turbo/common/`](../common/README.md). Every component the Cell imports, includes or builds against must be listed. |
 | `legacy_deps` | Modules of `primus_turbo` outside `kernels/` and outside the components that the implementation imports (`primus_turbo.flydsl.utils.asm_block`). Every one must be listed; a listed package covers its submodules. See [Dependencies](#rules). |
 
-Where an operator has a [harness](../ops/README.md) (`primus_turbo/ops/<operator>.py`; GEMM has
-one), it defines the shape fields, the layouts and the precisions of the operator, and `check`
-holds the manifests to them: `layout` is then required and one of the harness's, and a `precision`
+The directory under `kernels/` is the kernel family, not a precision or a quantization scheme:
+every dense GEMM is under `kernels/gemm/`, whatever its operand format, and the format is part of
+the Cell (its `precision`, its `harness`, its name).
+
+A Cell's [harness](../ops/README.md) is `primus_turbo/ops/<harness>.py`, by default
+`ops/<operator>.py` (the GEMM has `gemm` for bf16 / fp16 / fp32, `gemm_fp8_tensorwise`,
+`gemm_fp8_rowwise` and `gemm_mxfp8`). Where it exists it defines the shape fields, the layouts
+and the precisions, and `check` holds the manifests to them: `layout` is then required and one of the harness's, and a `precision`
 the harness does not define is an error until the harness is extended. The Cell's `contract` then
 states the harness signature it implements plus what is specific to the Cell, and its `tests` and
 `benchmarks` call the harness. For an operator without a harness these three keys carry the whole
@@ -208,7 +214,8 @@ entries when the tests are extended to them; they never lose one without a new C
 is better than another; that is what measurements are for.
 
 **Naming.** A Cell name says what distinguishes the Cell, in this order, each part used only when
-it helps and none of them required:
+it helps and none of them required. A scale layout that the precision does not already say
+(`tensorwise`, `rowwise`) is part of the specialization: `fp8_tensorwise_ck`.
 
 ```text
 <precision>_<layout>_<specialization>_<backend>[_<variant>]

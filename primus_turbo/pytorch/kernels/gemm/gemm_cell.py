@@ -135,6 +135,7 @@ def _span(cell) -> float:
 def _usable(cell, arch: str) -> bool:
     return (
         cell.operator == "gemm"
+        and cell.harness == "gemm"
         and (cell.arch == arch or arch in cell.archs)
         and cell.status == "active"
         and "pytorch" in cell.frameworks
@@ -318,8 +319,10 @@ def kernel_backend(kernel_id: str, **kwargs) -> Optional[Type[KernelBackend]]:
     if kwargs.get("inplace_add_to_out"):
         return None
     cell = _cell(kernel_id)  # raises for an ID that names no Cell
-    if cell.operator != "gemm":
-        raise ValueError(f"{kernel_id} is a Cell of {cell.operator}, not of gemm")
+    if cell.operator != "gemm" or cell.harness != "gemm":
+        raise ValueError(
+            f"{kernel_id} is a Cell of {cell.operator} ({cell.harness}), not of the bf16 / fp16 / fp32 GEMM"
+        )
     backend = cell_backend(kernel_id)
     if not backend.can_handle(**kwargs):
         raise ValueError(

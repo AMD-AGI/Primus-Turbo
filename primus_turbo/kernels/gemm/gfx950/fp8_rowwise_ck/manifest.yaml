@@ -1,0 +1,60 @@
+operator: gemm
+harness: gemm_fp8_rowwise
+arch: gfx950
+backend: ck
+precision: fp8_e4m3
+frameworks: [pytorch]
+abi: c
+layout: [NT, NN, TN]
+shapes:
+  - {m: [1, 16384], n: [1, 16384], k: [1, 16384]}
+contract: >-
+  gemm_nt, gemm_nn and gemm_tn, C functions with the native signature of
+  primus_turbo/ops/gemm_fp8_rowwise.py: a and b are dense row-major FP8 E4M3 device buffers
+  ([m, k] and [n, k]; [m, k] and [k, n]; [k, m] and [k, n]), a_scale_inv [m] and b_scale_inv [n]
+  fp32 on the device, out a preallocated bf16 [m, n] overlapping no operand;
+  out[i, j] = a_scale_inv[i] * b_scale_inv[j] * (op(a) @ op(b))[i, j], every element of out overwritten. m, n and
+  k are at most 16384; n is a multiple of 8; for NT and NN k is a multiple of 32; for TN m is a multiple of 4. The work is enqueued on the given
+  stream of the calling thread's current device and not synchronized. A nonzero status, with
+  nothing written, for a null buffer (1), a shape outside the above (2), or a failure of the
+  kernel launch (3). Bound for PyTorch by the harness, which refuses tensors that are not
+  contiguous, not 2-D, not E4M3 with a bf16 output, on different devices, of shapes that do not
+  agree, or scales that are not fp32 [m] and [n]. No state. Written for gfx950 and validated there only.
+entry:
+  nt: libgemm_fp8_rowwise_ck.so:gemm_nt
+  nn: libgemm_fp8_rowwise_ck.so:gemm_nn
+  tn: libgemm_fp8_rowwise_ck.so:gemm_tn
+build: bash src/build.sh
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The Composable Kernel (ck_tile) quantized GEMM of production's CK backend
+  (BackendType.CK of the FP8 GEMM), for one scale per output row and column (ROWWISE), E4M3 operands and a bf16 output, as a
+  Cell: the kernel template, the tile configurations and the instance selection are copies in
+  this Cell, compiled into a library of its own with a C entry. It needs the Composable Kernel
+  headers of a source checkout to build (3rdparty/composable_kernel). Production also compiles
+  E5M2 and mixed operands, an fp16 output and the per-tensor and block-wise scale layouts; those
+  are other contracts and not in this Cell. The limits on n and m are narrower than production's
+  and are measured: on gfx950 the copied kernel, like the production one, leaves the last element
+  unwritten for an odd n and returns wrong, non-repeatable values on many other shapes whose n is
+  no multiple of 8 (and, for TN, whose m is no multiple of 4); inside the limits all 5174 swept
+  shapes matched the reference. The kernel is not changed here.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 2875775ce089f7353838f51f1e79dc6a8e788e4d
+  upstream_paths:
+    - csrc/kernels/gemm/ck_gemm.cu
+    - csrc/kernels/gemm/ck/ck_gemm_kernel_config.h
+    - csrc/kernels/gemm/ck/ck_gemm_kernel_template.h
+    - csrc/kernels/gemm/ck/ck_gemm_kernel_instance_factory.h
+    - csrc/kernels/gemm/ck/ck_gemm_kernel_instance_factory.cu
+    - csrc/kernels/gemm/ck/instantiations/ck_gemm_kernel_fp8_e4m3_bf16_gfx950.cu
+    - csrc/pytorch/gemm/ck_gemm.cpp
+    - csrc/include/primus_turbo/arch.h
+    - csrc/include/primus_turbo/macros.h
+  notes: >-
+    The headers, the factory and the instantiation file are copies; the factory keeps only the
+    explicit instantiation of E4M3 x E4M3 -> bf16, and src/gemm.cu is new (the launcher).

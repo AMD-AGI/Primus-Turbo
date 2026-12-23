@@ -63,7 +63,7 @@ day they are written.
 | Skills | `agent/skills/kernel-develop`, `agent/skills/kernel-review` | added |
 | Operator harness: shape fields, layouts, precisions, reference, tolerances, timing protocol | `primus_turbo/ops/gemm.py` (GEMM, PyTorch, bf16 and fp16) | implemented; called by a Cell's tests and benchmark |
 | Records (`results.jsonl`) | `primus_turbo/ops/records.py`; required keys checked | implemented |
-| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to by default: `gemm/gfx950/bf16_nt_persistent_triton` (a copy of the production Triton GEMM), `gemm/gfx950/bf16_nt_one_group_flydsl` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/general_hipblaslt` (native: hipBLASLt behind a library the Cell builds), `gemm/gfx950/bf16_nt_hipkittens` (native: a copy of the Zero* GEMM tile on HipKittens) and `gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton` |
+| Kernel Cells | `primus_turbo/kernels/<operator>/<arch \| generic>/<cell>/` | Cells that nothing dispatches to by default: `gemm/gfx950/bf16_nt_persistent_triton` (a copy of the production Triton GEMM), `gemm/gfx950/bf16_nt_one_group_flydsl` (a copy of the production FlyDSL grouped NT kernel and its GEMM tile, run with one group), `gemm/gfx950/general_hipblaslt` (native: hipBLASLt behind a library the Cell builds), `gemm/gfx950/bf16_nt_hipkittens` (native: a copy of the Zero* GEMM tile on HipKittens) and `gemm/gfx950/fp8_nt_tensorwise_persistent_triton` |
 | Build and load tool | `python -m primus_turbo.kernels build`, `primus_turbo.kernels.entry` | a native Cell compiles into a library of its own, cached by source hash; an entry is returned as a callable |
 | Dispatch | `primus_turbo/pytorch/kernels/gemm/gemm_cell.py` | for the bf16 / fp16 / fp32 GEMM each Cell is a candidate of its own: pinned by kernel ID, timed by itself in auto-tune, or run by the backend of its technology before that backend's existing kernel. Off by default (`PRIMUS_TURBO_KERNEL_CELLS`), except a pinned kernel ID |
 
@@ -123,7 +123,7 @@ itself it uses only two common components of low-level primitives, `flydsl/buffe
 collective kernels keep their tile in the existing tree; a change there no longer reaches this
 Cell, and the reverse.
 
-`primus_turbo/kernels/gemm_fp8_tensorwise/gfx950/fp8_nt_persistent_triton/` is the first Cell of a second
+`primus_turbo/kernels/gemm/gfx950/fp8_nt_tensorwise_persistent_triton/` is the first Cell of a second
 operator, with its own harness (`primus_turbo/ops/gemm_fp8_tensorwise.py`): the persistent Triton
 FP8 GEMM with one scale per tensor, E4M3 operands and a bfloat16 output, NT layout. It claims `k`
 from 2: with `k = 1` the device kernel, like the production kernel it is a copy of, faults and the

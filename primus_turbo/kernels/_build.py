@@ -255,11 +255,9 @@ def entry(cell, name=None):
         raise BuildError(
             f"{cell.kernel_id}: entry {name} has abi {abi}, which its framework loads, not this tool"
         )
-    harness = importlib.import_module(f"{_cell.PACKAGE}.{_cell.OPS}.{cell.operator}")
+    harness = importlib.import_module(f"{_cell.PACKAGE}.{_cell.OPS}.{cell.harness}")
     if not hasattr(harness, "bind_native"):
-        raise BuildError(
-            f"{cell.kernel_id}: the harness of {cell.operator} defines no C signature (bind_native)"
-        )
+        raise BuildError(f"{cell.kernel_id}: the harness {cell.harness} defines no C signature (bind_native)")
     function = getattr(library(cell, file), symbol, None)
     if function is None:
         raise BuildError(f"{cell.kernel_id}: {file} exports no symbol {symbol}")

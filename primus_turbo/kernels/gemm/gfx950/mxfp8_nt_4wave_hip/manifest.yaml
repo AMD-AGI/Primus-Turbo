@@ -1,0 +1,63 @@
+operator: gemm
+harness: gemm_mxfp8
+arch: gfx950
+backend: hip
+precision: mxfp8_e4m3
+frameworks: [pytorch]
+abi: c
+layout: NT
+shapes:
+  - {m: [16, 16384], n: [16, 16384], k: [384, 16384]}
+contract: >-
+  gemm_nt, a C function with the native signature of primus_turbo/ops/gemm_mxfp8.py: a [m, k]
+  and b [n, k] are dense row-major FP8 E4M3 device buffers, a_scale [m, k / 32] and b_scale
+  [n, k / 32] dense row-major E8M0 device buffers, out a preallocated bfloat16 [m, n] that
+  overlaps no input; out = the product of the dequantized operands, accumulated in fp32, every
+  element overwritten. m and n are multiples of 16, k a multiple of 128 and at least 384, all at
+  most 16384. The work (two scale preshuffles and the GEMM) is enqueued on the given stream of
+  the calling thread's current device and not synchronized. A nonzero status, with nothing
+  written, for a null buffer (1), a shape outside the above (2), or a failed allocation or
+  launch (3). Bound for PyTorch by the harness, which refuses tensors that are not contiguous,
+  not 2-D, of other dtypes, on different devices, or of shapes that do not agree. State for
+  the life of the process: one workspace per (device, stream) for the preshuffled scales,
+  4 * (m + n) * k / 32 bytes of the largest call; growing it synchronizes the stream. Validated
+  on gfx950 only.
+entry: libgemm_mxfp8_hip.so:gemm_nt
+build: >-
+  "$HIPCC" $ARCH_FLAGS -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -Wl,-Bsymbolic
+  -DPRIMUS_TURBO_GFX950 -I"$ROCM_HOME/include" -Isrc src/gemm.cu
+  -o "$OUT/libgemm_mxfp8_hip.so" -lamdhip64
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The Turbo MXFP8 GEMM of production's TURBO backend (turbo_gemm_fp8, MX_BLOCKWISE): the
+  256x256x128 tile, 16x16x128 MFMA, 4-wave HIP kernel and its scale preshuffle, as a Cell with
+  its own library. The kernel header and the device headers it uses (memory, mfma, register and
+  the dtype headers) are copies; the launch is the one of csrc/kernels/gemm/turbo_gemm.cu with
+  a persistent workspace instead of a tensor allocated per call. E4M3 operands and a bf16
+  output only; production also instantiates E5M2 and mixed operands and an fp16 output. The
+  production path is unchanged.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 2875775ce089f7353838f51f1e79dc6a8e788e4d
+  upstream_paths:
+    - csrc/kernels/gemm/turbo_gemm.cu
+    - csrc/kernels/gemm/turbo/turbo_gemm_mxfp8_kernel.h
+    - csrc/pytorch/gemm/turbo_gemm.cpp
+    - csrc/include/primus_turbo/device/memory.cuh
+    - csrc/include/primus_turbo/device/mfma.cuh
+    - csrc/include/primus_turbo/device/register.cuh
+    - csrc/include/primus_turbo/dtype.h
+    - csrc/include/primus_turbo/float4.h
+    - csrc/include/primus_turbo/float8.h
+    - csrc/include/primus_turbo/floating_point_utils.h
+    - csrc/include/primus_turbo/platform.h
+    - csrc/include/primus_turbo/arch.h
+    - csrc/include/primus_turbo/macros.h
+  changes: >-
+    The kernel and device headers are verbatim. One instantiation (E4M3, E4M3, bf16); a C entry
+    instead of a torch custom operator; the scale workspace is kept per (device, stream)
+    instead of allocated per call; errors are returned as a status and a message.

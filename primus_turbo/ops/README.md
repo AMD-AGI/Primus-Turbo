@@ -32,8 +32,10 @@ every line.
 
 ## Rules
 
-- **One harness per operator, for all teams.** It is named after the operation, as the operator
-  directory under `kernels/` is.
+- **One harness per contract, for all teams.** An operator directory under `kernels/` is a kernel
+  family (`gemm`); a harness is one signature of it (`gemm`, `gemm_fp8_tensorwise`,
+  `gemm_fp8_rowwise`, `gemm_mxfp8`). A Cell implements the harness named after its operator, or
+  the one its manifest names with `harness`.
 - **Importing a harness is free.** No framework import, no GPU, no compilation at import; the
   functions import what they need when called.
 - **A harness is a contract, so it changes rarely and never silently.** Adding a layout or a
