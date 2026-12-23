@@ -346,7 +346,10 @@ def test_delayed_fused_bgrad_accum():
         recipe.step()
 
 
-def test_delayed_recipe_forgets_dead_states_and_registers_copies():
+def test_delayed_recipe_forgets_dead_states_and_copies_start_unregistered():
+    """The recipe forgets states that died. A deep copy belongs to no recipe: it casts dynamically
+    and records nothing until register() makes it delayed, and drop() undoes that."""
+    torch.manual_seed(0)
     recipe = DelayedScaling()
     kept = recipe.make_state(_delayed())
     dropped = recipe.make_state(_delayed())
@@ -354,12 +357,29 @@ def test_delayed_recipe_forgets_dead_states_and_registers_copies():
     gc.collect()
     assert recipe.states() == [kept]
 
-    clone = copy.deepcopy(kept)
-    assert recipe.states() == [kept, clone]
-    clone.amax[0].fill_(2.0)
+    operands = _operands(512, 1024, 1024, False, True)
+    dynamic = _fwd_bwd(*operands, False, True, Float8QuantConfig())
+    _fwd_bwd(*operands, False, True, _delayed(), kept)
     recipe.step()
-    assert clone.scale[0] == _fp8_max()[0] / 2 and kept.scale[0] == 1.0
+    clone = copy.deepcopy(kept)
+    assert recipe.states() == [kept] and kept.ready and not clone.ready and not clone.recording
+    _assert_bitwise_equal(_fwd_bwd(*operands, False, True, _delayed(), clone), dynamic)
+    assert not torch.stack(clone.amax).any()
+
+    recipe.register(clone)
+    assert recipe.states() == [kept, clone]
+    _fwd_bwd(*operands, False, True, _delayed(), clone)
+    recipe.step()
+    assert clone.ready and torch.equal(torch.stack(clone.scale), torch.stack(kept.scale))
     assert clone.scale[0].data_ptr() != kept.scale[0].data_ptr()
+    with pytest.raises(ValueError, match="another DelayedScaling"):
+        DelayedScaling().register(clone)
+
+    recipe.drop(clone)
+    assert recipe.states() == [kept] and not clone.ready
+    _assert_bitwise_equal(_fwd_bwd(*operands, False, True, _delayed(), clone), dynamic)
+    recipe.step()
+    assert kept.ready
 
 
 def test_delayed_state_from_meta_device_starts_over():

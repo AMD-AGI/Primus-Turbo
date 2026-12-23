@@ -83,7 +83,7 @@ class DelayedScalingReductionTestCase(MultiProcessTestCase):
 
     @skip_if_lt_x_gpu(2)
     def test_pack_on_one_rank_between_refreshes_issues_no_collective(self):
-        """A pack on one rank only (a state copied and dropped there) in a step that does not
+        """A pack on one rank only (a state registered and dropped there) in a step that does not
         record all-reduces nothing, where that rank would otherwise wait for the others; the next
         step that records reduces on every rank."""
         self._init_process()
@@ -93,6 +93,7 @@ class DelayedScalingReductionTestCase(MultiProcessTestCase):
             self._fwd_bwd(state, scale=1.0 + self.rank + step)
             if step == 1 and self.rank == 0:
                 dropped = copy.deepcopy(state)
+                recipe.register(dropped)
                 del dropped
             recipe.step()
         self._assert_same_on_all_ranks(torch.stack(state.scale))
@@ -100,12 +101,14 @@ class DelayedScalingReductionTestCase(MultiProcessTestCase):
 
     @skip_if_lt_x_gpu(2)
     def test_different_states_across_ranks_raise(self):
-        """A copy made on one rank only before the first step(): that step raises on every rank
-        instead of all-reducing buffers of different sizes."""
+        """A copy registered on one rank only before the first step(): that step raises on every
+        rank instead of all-reducing buffers of different sizes."""
         self._init_process()
         recipe = DelayedScaling(amax_reduction_group=dist.group.WORLD)
         state = recipe.make_state(_CONFIG, self.device)
         kept = copy.deepcopy(state) if self.rank == 0 else None
+        if kept is not None:
+            recipe.register(kept)
         self._fwd_bwd(state, scale=1.0)
         with self.assertRaisesRegex(RuntimeError, "amax_reduction_group"):
             recipe.step()

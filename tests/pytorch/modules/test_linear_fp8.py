@@ -289,6 +289,36 @@ def test_float8linear_delayed_config_reassignment():
         layer.config = Float8QuantConfig(strategy=ScalingStrategy.DELAYED)
 
 
+def test_float8linear_delayed_model_copy_is_dynamic_until_registered():
+    """A deep copy of a delayed model, such as an EMA model, adds no state to the recipe and casts
+    dynamically; registering it makes it delayed, and dropping it undoes that."""
+    torch.manual_seed(0)
+    recipe = DelayedScaling()
+    model = _delayed_mlp(recipe).to(dtype=torch.bfloat16)
+    x = torch.randn(512, 1024, dtype=torch.bfloat16, device="cuda")
+    model(x).sum().backward()
+    recipe.step()
+
+    ema = copy.deepcopy(model)
+    assert len(recipe.states()) == 2
+    assert all(not m.scaling_state.ready for m in ema)
+    with torch.no_grad():
+        trained = ema(x)
+        ema.eval()
+        assert torch.equal(trained, ema(x))
+    ema.train()
+    recipe.step()
+    assert not any(m.scaling_state.ready for m in ema)
+
+    recipe.register(ema)
+    assert len(recipe.states()) == 4
+    ema(x).sum().backward()
+    recipe.step()
+    assert all(m.scaling_state.ready for m in ema)
+    recipe.drop(ema)
+    assert len(recipe.states()) == 2 and not any(m.scaling_state.ready for m in ema)
+
+
 def test_float8linear_from_float_validates_before_converting():
     linear = nn.Linear(256, 512, device="cuda")
     with pytest.raises(ValueError, match="delayed_scaling"):

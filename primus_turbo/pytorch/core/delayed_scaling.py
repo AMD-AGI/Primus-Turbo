@@ -38,7 +38,7 @@ Semantics:
   - Each operand casts dynamically, and records its amax, until a ``step()`` has turned a
     recorded amax into its scale, so every scale comes from real data: a GEMM that has not run,
     or ran on no rows, keeps casting dynamically. A ``step()`` that packs states (the first, and
-    the first after states were made, copied or moved) waits for the device once and readies the
+    the first after states were made, registered or moved) waits for the device once and readies the
     operands it gave scales; other steps read that back without waiting, so their operands turn
     ready one ``step()`` later. Under ``torch.compile`` each change in readiness is a recompile:
     one, after the first step, when every GEMM runs from the start.
@@ -49,16 +49,20 @@ Semantics:
     the default ``n=1`` every step records and there is no second graph.
   - Each rank keeps its own amaxes, as dynamic scaling does, unless ``amax_reduction_group`` is
     given: then ``step()`` all-reduces them (max) over that group first, so the group shares scales.
-    Every rank must then hold the same states, made, copied and moved alike: the first ``step()``
-    checks their number once, with one small all-reduce and a host synchronisation, and raises if
-    it differs. A difference that appears later, such as a model copy kept on some ranks only (a
-    deep copy registers its states with the same recipe), is not detected: the reduction then
-    hangs or gives wrong scales. A state made, copied or moved between refreshes gets its first
-    scales at the next step that records.
+    Every rank must then hold the same states, made, registered and moved alike: the first
+    ``step()`` checks their number once, with one small all-reduce and a host synchronisation,
+    and raises if it differs. A difference that appears later, such as a state registered or
+    dropped on some ranks only, is not detected: the reduction then hangs or gives wrong scales.
+    A state made, registered or moved between refreshes gets its first scales at the next step
+    that records.
   - From the first ``step()`` the recipe keeps every state's scales and amaxes in one flat buffer
     each (per device), and the states' tensors are views into them, so a step is a handful of
-    kernels however many GEMMs there are. A state made, copied or moved later is packed in at
-    the next step.
+    kernels however many GEMMs there are. A state made, registered or moved later is packed in
+    at the next step.
+  - A deep copy of a state, or of a model holding one (for EMA, a reference model or evaluation),
+    belongs to no recipe: it casts dynamically, records nothing and adds no work to ``step()``.
+    ``recipe.register(copy)`` makes a copy that trains delayed, and ``recipe.drop(module)``
+    takes a model's states out of the recipe.
   - State tensors are plain attributes, not module buffers: ``state_dict`` does not save them (a
     resumed run warms up again: it casts dynamically until its first ``step()``, recompiles once,
     and is not bit-identical to an uninterrupted run) and DDP's buffer broadcast does not
@@ -139,7 +143,8 @@ class DelayedScalingState:
     casts dynamically, and only records its amax, until a recipe ``step()`` has given it a scale
     from a recorded amax; ``ready`` is true once all three have one. From the first step the
     tensors are views into the recipe's flat buffers. A ``copy.deepcopy`` of a state (or of a
-    model holding one) is registered with the same recipe.
+    model holding one) and an unpickled state belong to no recipe: they cast dynamically and record
+    nothing until ``DelayedScaling.register`` makes them delayed.
     """
 
     def __init__(
@@ -151,6 +156,7 @@ class DelayedScalingState:
         self.format = config.format
         self.fp8_max = _stage_fp8_max(config.format)
         self._ready = (False, False, False)
+        self._registered = False
         self._recipe = weakref.ref(recipe) if recipe is not None else None
         self._schedule = recipe._schedule if recipe is not None else _Schedule()
         self._reset(torch.device(device) if device is not None else torch.device("cuda"))
@@ -163,12 +169,15 @@ class DelayedScalingState:
     @property
     def recording(self) -> bool:
         """Whether this step's casts record amaxes: an operand that is not ready always does, the
-        others as the recipe's ``refresh_interval`` says."""
-        return self._schedule.record or not all(self._ready)
+        others as the recipe's ``refresh_interval`` says. A state that belongs to no recipe never
+        does."""
+        return self._registered and (self._schedule.record or not all(self._ready))
 
     def _cast_args(self) -> tuple:
         """``(*scale, *amax, *ready)`` for ``gemm_fp8``; an operand that does not record this step
-        gets None for its amax."""
+        gets None for its amax, and a state that belongs to no recipe gets dynamic casts."""
+        if not self._registered:
+            return (None,) * 6 + (False,) * 3
         record = self._schedule.record
         amax = tuple(a if record or not r else None for a, r in zip(self.amax, self._ready))
         return (*self.scale, *amax, *self._ready)
@@ -207,30 +216,38 @@ class DelayedScalingState:
         if recipe is not None:
             recipe._repack = True
 
+    def _unregistered(self) -> dict:
+        """This state's attributes for one that belongs to no recipe, with tensors of its own."""
+        state = self.__dict__.copy()
+        state["scale"] = tuple(t.clone() for t in self.scale)
+        state["amax"] = tuple(torch.zeros_like(t) for t in self.amax)
+        state.update(_recipe=None, _schedule=_Schedule(), _registered=False, _ready=(False, False, False))
+        return state
+
     def __deepcopy__(self, memo) -> "DelayedScalingState":
+        # Copies (EMA, reference or evaluation models) belong to no recipe: one that runs no
+        # backward never turns ready, and with an amax reduction one kept on some ranks only
+        # would hang the all-reduce.
         new = object.__new__(type(self))
-        new.__dict__.update(self.__dict__)
-        new.scale = tuple(t.clone() for t in self.scale)
-        new.amax = tuple(t.clone() for t in self.amax)
-        recipe = self._recipe() if self._recipe is not None else None
-        if recipe is not None:
-            recipe._register(new)
+        new.__dict__.update(self._unregistered())
         memo[id(self)] = new
         return new
 
     def __getstate__(self) -> dict:
-        # The recipe is a weakref, which cannot be pickled: an unpickled state belongs to no recipe
-        # and casts dynamically, as before its first step.
-        state = self.__dict__.copy()
-        state["scale"] = tuple(t.clone() for t in self.scale)
-        state["amax"] = tuple(torch.zeros_like(t) for t in self.amax)
-        state["_recipe"] = None
-        state["_schedule"] = _Schedule()
-        state["_ready"] = (False, False, False)
-        return state
+        # The recipe is a weakref, which cannot be pickled.
+        return self._unregistered()
 
     def __repr__(self) -> str:
         return f"DelayedScalingState(device={self.device}, format={self.format}, ready={self._ready})"
+
+
+def _states_in(target) -> List[DelayedScalingState]:
+    if isinstance(target, DelayedScalingState):
+        return [target]
+    if isinstance(target, torch.nn.Module):
+        states = (getattr(m, "scaling_state", None) for m in target.modules())
+        return [s for s in states if isinstance(s, DelayedScalingState)]
+    raise TypeError(f"expected a DelayedScalingState or a torch.nn.Module, got {type(target).__name__}")
 
 
 class DelayedScaling:
@@ -239,7 +256,7 @@ class DelayedScaling:
     Args:
         amax_reduction_group: if given, ``step()`` all-reduces (max) the amaxes over this process
             group before computing scales, so its ranks cast with the same scales. Every rank of
-            the group must hold the same states, made, copied and moved alike in the same order;
+            the group must hold the same states, made, registered and moved alike in the same order;
             the first ``step()`` raises if their number differs. Default None: each rank keeps its
             own, as dynamic scaling does.
         refresh_interval: record amaxes only in optimizer steps 0, n, 2n, ... and keep the
@@ -279,7 +296,35 @@ class DelayedScaling:
         return state
 
     def _register(self, state: DelayedScalingState) -> None:
+        state._recipe = weakref.ref(self)
+        state._schedule = self._schedule
+        state._registered = True
         self._states.append(weakref.ref(state))
+        self._repack = True
+
+    def register(self, target) -> None:
+        """Make a state, or every state a module holds (``Float8Linear.scaling_state``), delayed
+        with this recipe: for a deep copy of a model that trains, or an unpickled one. They cast
+        dynamically until the next step gives them scales. A state of another recipe raises."""
+        for state in _states_in(target):
+            if state._registered and state._recipe is not None and state._recipe() is self:
+                continue
+            if state._registered:
+                raise ValueError("the state belongs to another DelayedScaling; drop() it there first")
+            state.reset()
+            self._register(state)
+
+    def drop(self, target) -> None:
+        """Remove a state, or every state a module holds, from this recipe: they cast dynamically
+        from then on and record nothing, as a deep copy does."""
+        dropped = [
+            s for s in _states_in(target) if s._registered and s._recipe is not None and s._recipe() is self
+        ]
+        ids = {id(s) for s in dropped}
+        self._states = [r for r in self._states if r() is not None and id(r()) not in ids]
+        self._waiting = [w for w in self._waiting if w[0]() is not None and id(w[0]()) not in ids]
+        for s in dropped:
+            s.__dict__.update(s._unregistered())
         self._repack = True
 
     def reset(self) -> None:
@@ -299,7 +344,7 @@ class DelayedScaling:
 
         One update over a flat buffer costs a handful of launches, where one per state's tensor
         would cost thousands for a large model. Runs at the first step and after a state is made,
-        copied or moved; the views keep the states' values.
+        registered, dropped or moved; the views keep the states' values.
 
         Each value takes a 16-byte row, so every view starts 16-byte aligned. Inductor assumes
         the outputs of an op that takes an unaligned input are unaligned too, which would carry
@@ -351,7 +396,7 @@ class DelayedScaling:
             raise RuntimeError(
                 "DelayedScaling: the ranks of amax_reduction_group hold different states "
                 f"({-fewest_rows // 3} to {most_rows // 3} states on {-fewest_devices} to "
-                f"{most_devices} devices); make, copy and move states alike on every rank"
+                f"{most_devices} devices); make, register and move states alike on every rank"
             )
         self._group_checked = most_rows > 0
 
@@ -404,7 +449,7 @@ class DelayedScaling:
         # New states recorded their amaxes (they were not ready), so a step that packs updates even
         # if it does not record. With a reduction it waits for a step that records instead: every
         # rank must all-reduce at the same steps, and a pack can happen on one rank only (a copy
-        # made and dropped there).
+        # registered and dropped there).
         update = self._schedule.record or (packed and self.amax_reduction_group is None)
         if packed:
             self._pack()
