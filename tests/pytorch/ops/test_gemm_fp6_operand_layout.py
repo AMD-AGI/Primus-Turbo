@@ -737,6 +737,45 @@ def test_linear_plan_raises_where_flydsl_tiles_an_mxfp4_backward_narrower(fp4_ti
         impl.mxfp6_linear_plan(8192, 3072, 3200, config=both)
 
 
+def test_a_refused_plan_leaves_the_weight_unflagged_for_main_grad(fp4_tile, monkeypatch):
+    """``gemm_fp6`` plans before it flags the weight for the fused ``main_grad`` path (``grad_added_to_main_grad``), as
+    ``mlp_fp6`` does: a plan that raises (here an MXFP4 backward GEMM no backend can read) leaves ``b`` as it was, for
+    a caller that catches the error and carries on."""
+    op = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp6")
+    monkeypatch.setattr(op, "check_mxfp6_support", lambda device: (True, ""))
+    f4 = Format.E2M1_X2
+    cfg = Float6QuantConfig(dgrad_format=f4, wgrad_format=f4)
+    a = torch.empty(512, 1024, dtype=torch.bfloat16)
+    b = torch.empty(768, 1024, dtype=torch.bfloat16)
+    b.main_grad = torch.empty_like(b)
+    b.grad_added_to_main_grad = False
+    fp4_tile(lambda m, n, k: (256, 192, 0))
+    with pytest.raises(ValueError, match="E2M3"):
+        op.FP6GemmMXFunction.forward(None, a, b, False, True, torch.bfloat16, cfg, "megatron")
+    assert b.grad_added_to_main_grad is False
+
+
+def test_mlp_fp6_raises_before_claiming_main_grad(fp4_tile, monkeypatch):
+    """``mlp_fp6`` plans both linears before it claims the weights' ``main_grad`` (``grad_added_to_main_grad``): an
+    MXFP4 backward GEMM no backend can read raises in the plan, names the GEMM, and leaves ``w1`` and ``w2`` as
+    they were."""
+    op = importlib.import_module("primus_turbo.pytorch.ops.mlp_fp6")
+    monkeypatch.setattr(op, "check_mxfp6_support", lambda device: (True, ""))
+    f4 = Format.E2M1_X2
+    cfg = Float6QuantConfig(dgrad_format=f4, wgrad_format=f4)
+    x = torch.empty(512, 1024, dtype=torch.bfloat16)
+    w1 = torch.empty(768, 1024, dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.empty(1024, 768, dtype=torch.bfloat16, requires_grad=True)
+    for w in (w1, w2):
+        w.main_grad = torch.empty_like(w)
+        w.grad_added_to_main_grad = False
+    fp4_tile(lambda m, n, k: (256, 192, 0))
+    # fc1 is the 512 x 768 x 1024 linear: its dgrad is the 512 x 1024 x 768 GEMM
+    with pytest.raises(ValueError, match=r"(?s)dgrad GEMM 512x1024x768 .*dgrad_format.*E2M3"):
+        op.mlp_fp6(x, w1, None, w2, config=cfg, fuse_bgrad_accum_pattern="megatron")
+    assert w1.grad_added_to_main_grad is False and w2.grad_added_to_main_grad is False
+
+
 def test_fp4_replay_is_recorded_in_the_dispatch_report(monkeypatch):
     """A repeat ``layout="fp4"`` GEMM replays FLYDSL's launch without the dispatcher; the report still counts it, as the
     first dispatch did (the MXFP4 dispatcher's default pick)."""

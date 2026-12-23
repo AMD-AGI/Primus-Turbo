@@ -116,15 +116,15 @@ class FP6GemmMXFunction(torch.autograd.Function):
         supported, reason = check_mxfp6_support(a.device)
         if not supported:
             raise RuntimeError(reason)
-        fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
-
         m, k = (a.shape[1], a.shape[0]) if trans_a else (a.shape[0], a.shape[1])
         n = b.shape[0] if trans_b else b.shape[1]
         granularity = config.granularity.value
 
+        # Plan first: a plan that raises (a backward GEMM no backend can run) must leave ``b`` unflagged.
         fwd, dgrad, wgrad, packs = mxfp6_linear_plan(
             m, n, k, trans_a=trans_a, trans_b=trans_b, config=config, device=a.device
         )
+        fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
         # A row pack contracts the tensor's last axis, a column pack its first.
         a_row_layout, a_col_layout = (packs["a_m"], packs["a_k"]) if trans_a else (packs["a_k"], packs["a_m"])
         b_row_layout, b_col_layout = (packs["b_k"], packs["b_n"]) if trans_b else (packs["b_n"], packs["b_k"])
