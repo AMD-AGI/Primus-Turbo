@@ -6,12 +6,15 @@
 
 """linear_fp8: the tensorwise FP8 linear as one keepable operator.
 
-Checked against the same public calls made by hand (``quantize_fp8`` and the ``gemm_fp8_impl`` operator, bitwise),
-against ``gemm_fp8`` + bias (forward, bitwise) and against a high-precision linear (close); with stored scales, both
-input-gradient layouts and plain-op backward casts; frozen inputs; ``torch.compile`` (one graph, bitwise equal to
-eager); the operator's fake; selective activation checkpointing, eager and around a compiled call; and the input
-checks.
+Checked against the same public calls made by hand (``quantize_fp8`` and the ``gemm_fp8_impl`` operator, bitwise), in
+both backward layouts (``gemm_fp8``'s NT and NN / TN, forced through its layout helper whatever the device); against
+``gemm_fp8`` + bias under autograd (output and every gradient bitwise, both layouts); against a high-precision linear
+(close); with stored scales (equal to the dynamic ones: the dynamic result; others: the calls by hand) and plain-op
+backward casts; frozen inputs; ``torch.compile`` (one graph, bitwise equal to eager); the operator's fake; selective
+activation checkpointing, eager and around a compiled call; and the input checks.
 """
+
+import importlib
 
 import pytest
 import torch
@@ -33,11 +36,23 @@ from primus_turbo.pytorch.ops import (
     linear_fp8,
     quantize_fp8,
 )
+from primus_turbo.pytorch.ops.utils import _get_fp8_dtype
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 TW = ScalingGranularity.TENSORWISE
 B, S, K, N = 2, 128, 512, 768
+_gemm_fp8_module = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
+
+
+@pytest.fixture(params=[False, True], ids=["nn_tn", "nt"])
+def nt_bwd(request, monkeypatch):
+    """The backward layout of ``gemm_fp8`` and so of ``linear_fp8``, forced through ``gemm_fp8``'s helper: NT GEMMs
+    against transposed FP8 operands (gfx950's choice) or NN and TN (gfx942's)."""
+    monkeypatch.setattr(
+        _gemm_fp8_module, "_deter_use_nt_layout_gemm_in_bwd", lambda trans_a, trans_b: request.param
+    )
+    return request.param
 
 
 def _inputs(dtype=torch.bfloat16, bias=True, shape=(B, S, K), seed=0):
@@ -71,8 +86,9 @@ def _cast(t, dtype, scale, plain=False):
     return quantize_fp8(t2, dtype, TW, scale=scale)
 
 
-def _reference(x, w, b, grad, fmt=Format.E4M3, scales=(None, None, None), dgrad_nt=False, plain=False):
-    """The linear by hand from the same public calls: (out, grad_x, grad_w, grad_b)."""
+def _reference(x, w, b, grad, nt, fmt=Format.E4M3, scales=(None, None, None), plain=False):
+    """The linear by hand from the same public calls, in the NT or NN / TN backward layout: (out, grad_x, grad_w,
+    grad_b)."""
     fwd, bwd = (
         (float8_e4m3, float8_e5m2)
         if fmt == Format.HYBRID
@@ -91,12 +107,14 @@ def _reference(x, w, b, grad, fmt=Format.E4M3, scales=(None, None, None), dgrad_
         out = out + b.detach()
     gq, gs = _cast(grad.contiguous(), bwd, sg, plain)
     wq, ws = _cast(w, fwd, sw, plain)
-    if dgrad_nt:
+    xq, xs = _cast(x, fwd, sx, plain)
+    if nt:
         gx = gemm_fp8_impl(gq, gs, False, wq.t().contiguous(), ws, True, x.dtype, False, **opts)
+        xt, gt = xq.t().contiguous(), gq.t().contiguous()
+        gw = gemm_fp8_impl(xt, xs, False, gt, gs, True, x.dtype, True, **opts)
     else:
         gx = gemm_fp8_impl(gq, gs, False, wq, ws, False, x.dtype, False, **opts)
-    xq, xs = _cast(x, fwd, sx, plain)
-    gw = gemm_fp8_impl(gq, gs, True, xq, xs, False, x.dtype, False, **opts)
+        gw = gemm_fp8_impl(xq, xs, True, gq, gs, False, x.dtype, True, **opts)
     gb = None if b is None else grad.sum_to_size(b.shape)
     return out, gx.reshape(x.shape), gw, gb
 
@@ -122,32 +140,63 @@ def _equal(got, want):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("fmt", [Format.E4M3, Format.HYBRID], ids=["e4m3", "hybrid"])
 @pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
-@pytest.mark.parametrize("dgrad_nt", [False, True], ids=["dgrad_nn", "dgrad_nt"])
-def test_dynamic_scales_match_the_calls_by_hand(dtype, fmt, bias, dgrad_nt):
+def test_dynamic_scales_match_the_calls_by_hand(dtype, fmt, bias, nt_bwd):
     x, w, b, grad = _inputs(dtype, bias)
-    got = _run(linear_fp8, x, w, b, grad, config=Float8QuantConfig(format=fmt), dgrad_nt=dgrad_nt)
-    _equal(got, _reference(x, w, b, grad, fmt, dgrad_nt=dgrad_nt))
+    got = _run(linear_fp8, x, w, b, grad, config=Float8QuantConfig(format=fmt))
+    _equal(got, _reference(x, w, b, grad, nt_bwd, fmt))
 
 
 @pytest.mark.parametrize("which", ["xw", "xwg", "g"])
 @pytest.mark.parametrize("plain", [False, True], ids=["turbo_cast", "plain_cast"])
-@pytest.mark.parametrize("dgrad_nt", [False, True], ids=["dgrad_nn", "dgrad_nt"])
-def test_stored_scales_match_the_calls_by_hand(which, plain, dgrad_nt):
+def test_stored_scales_match_the_calls_by_hand(which, plain, nt_bwd):
     fmt = Format.HYBRID
     x, w, b, grad = _inputs()
     scales = _stored_scales(x, w, grad, which, fmt)
-    got = _run(
-        linear_fp8,
-        x,
-        w,
-        b,
-        grad,
-        config=Float8QuantConfig(format=fmt),
-        scales=scales,
-        dgrad_nt=dgrad_nt,
-        plain_scaled_casts=plain,
-    )
-    _equal(got, _reference(x, w, b, grad, fmt, scales, dgrad_nt, plain))
+    kw = dict(config=Float8QuantConfig(format=fmt), scales=scales, plain_scaled_casts=plain)
+    got = _run(linear_fp8, x, w, b, grad, **kw)
+    _equal(got, _reference(x, w, b, grad, nt_bwd, fmt, scales, plain))
+
+
+def _gemm_fp8_and_bias(x, w, b, config):
+    """``gemm_fp8`` followed by the bias, under autograd: the unfused linear."""
+    out = gemm_fp8(x.reshape(-1, x.shape[-1]), w, trans_b=True, out_dtype=x.dtype, config=config)
+    out = out.reshape(*x.shape[:-1], w.shape[0])
+    return out if b is None else out + b
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("fmt", [Format.E4M3, Format.HYBRID], ids=["e4m3", "hybrid"])
+@pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
+@pytest.mark.parametrize("x_shape", [(B * S, K), (B, S, K)], ids=["2d", "3d"])
+def test_matches_gemm_fp8_and_the_bias_under_autograd(dtype, fmt, bias, x_shape, nt_bwd):
+    """The output and every gradient bitwise those of ``gemm_fp8`` + bias, an implementation of its own (an
+    autograd function that saves FP8 operands) that picks its backward layout with the same helper."""
+    x, w, b, grad = _inputs(dtype, bias, shape=x_shape)
+    config = Float8QuantConfig(format=fmt)
+    got = _run(linear_fp8, x, w, b, grad, config=config)
+    want = _run(_gemm_fp8_and_bias, x, w, b, grad, config=config)
+    _equal(got, want)
+
+
+def _dynamic_scale(t, dtype):
+    """The scale a dynamic tensorwise cast measures: fp8_max / max(amax, 1e-12), in float32."""
+    amax = t.detach().abs().amax().float().clamp_min(1e-12)
+    return (torch.tensor(torch.finfo(dtype).max, dtype=torch.float32, device=t.device) / amax).reshape(())
+
+
+@pytest.mark.parametrize("fmt", [Format.E4M3, Format.HYBRID], ids=["e4m3", "hybrid"])
+@pytest.mark.parametrize("plain", [False, True], ids=["turbo_cast", "plain_cast"])
+def test_stored_scales_equal_to_the_dynamic_ones_give_the_dynamic_result(fmt, plain):
+    """Stored scales that are the ones the dynamic casts measure give the dynamic linear's output and gradients,
+    bitwise, and so those of ``gemm_fp8`` + bias."""
+    x, w, b, grad = _inputs()
+    config = Float8QuantConfig(format=fmt)
+    fwd, bwd = _get_fp8_dtype(fmt, True), _get_fp8_dtype(fmt, False)
+    scales = (_dynamic_scale(x, fwd), _dynamic_scale(w, fwd), _dynamic_scale(grad, bwd))
+    want = _run(linear_fp8, x, w, b, grad, config=config)
+    got = _run(linear_fp8, x, w, b, grad, config=config, scales=scales, plain_scaled_casts=plain)
+    _equal(got, want)
+    _equal(want, _run(_gemm_fp8_and_bias, x, w, b, grad, config=config))
 
 
 def test_plain_scaled_casts_give_the_same_bytes():
@@ -230,7 +279,7 @@ def test_operator_fake(x_shape, bias, scaled):
     """linear_fp8_impl's fake (shape, dtype, strides, dynamic shapes) agrees with the operator."""
     x, w, b, grad = _inputs(bias=bias, shape=x_shape)
     sx, sw, sg = _stored_scales(x, w, grad, "xwg" if scaled else "", Format.HYBRID)
-    args = (x, w, b, sx, sw, sg, float8_e4m3, float8_e5m2, BackendType.HIPBLASLT.value, False, False)
+    args = (x, w, b, sx, sw, sg, float8_e4m3, float8_e5m2, BackendType.HIPBLASLT.value, False)
     torch.library.opcheck(
         torch.ops.primus_turbo.linear_fp8_impl.default,
         args,
@@ -240,7 +289,7 @@ def test_operator_fake(x_shape, bias, scaled):
 
 @pytest.mark.parametrize("scaled", [False, True], ids=["dynamic", "scaled"])
 @pytest.mark.parametrize("plain", [False, True], ids=["turbo_cast", "plain_cast"])
-def test_torch_compile_matches_eager(scaled, plain):
+def test_torch_compile_matches_eager(scaled, plain, nt_bwd):
     """fullgraph compile, one graph; the output and the input and weight gradients bitwise equal to eager, the bias
     gradient (an Inductor reduction in the compiled backward) to rounding.
 
@@ -267,15 +316,16 @@ def test_torch_compile_matches_eager(scaled, plain):
 
 
 def _forward_gemms(monkeypatch):
-    """Counts the forward GEMMs where they run (the operator's implementation): with an NN input gradient, the
-    forward is the only (trans_a=False, trans_b=True) call."""
+    """Counts the forward GEMMs where they run (the operator's implementation): the forward is the only
+    (trans_a=False, trans_b=True) call against the [N, K] FP8 weight; the backward's NT GEMMs take transposed
+    operands."""
     import primus_turbo.pytorch.kernels.gemm.linear_fp8_impl as impl
 
     calls = []
     real = impl.gemm_fp8_impl
 
     def counting(a, a_s, trans_a, b, b_s, trans_b, *rest, **k):
-        if not trans_a and trans_b:
+        if not trans_a and trans_b and tuple(b.shape) == (N, K):
             calls.append(1)
         return real(a, a_s, trans_a, b, b_s, trans_b, *rest, **k)
 

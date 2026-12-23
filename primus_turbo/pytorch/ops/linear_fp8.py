@@ -30,37 +30,41 @@ def linear_fp8(
     config: Optional[Float8QuantConfig] = None,
     *,
     scales: Optional[Sequence[Optional[torch.Tensor]]] = None,
-    dgrad_nt: bool = False,
     plain_scaled_casts: bool = False,
 ) -> torch.Tensor:
     """``x @ weight.T + bias`` with tensorwise FP8 GEMMs, as one operator whose output an activation-checkpoint
     policy can keep (``LINEAR_FP8_KEPT_OPS``).
+
+    It is meant for a linear in such a keep list. It saves ``x`` and ``weight`` in their own dtype, not FP8, casts
+    both again in every backward, and has no fused weight-gradient accumulation (``fuse_bgrad_accum_pattern``). A
+    linear that is not kept is better served by ``gemm_fp8`` (which saves the FP8 operands) or the ``Float8Linear``
+    module.
 
     Args:
         x: ``[..., K]``, bfloat16 or float16.
         weight: ``[N, K]``, ``x``'s dtype.
         bias: ``[N]`` or None, ``x``'s dtype. It is added inside the operator, after the GEMM, in ``x``'s dtype, so
             the kept output is the linear's output.
-        config: TENSORWISE granularity with the DYNAMIC strategy and FP32 scales (the default). ``format`` gives the
-            forward operands' FP8 dtype and the output gradient's (E4M3, E5M2, or HYBRID: E4M3 forward, E5M2
-            gradient). ``default_backend`` is the backend every GEMM tries first (hipBLASLt when unset), as for
-            ``gemm_fp8``.
-        scales: ``(scale_x, scale_w, scale_grad)``, each None or a one-element float32 tensor on ``x``'s device. An
-            operand with a scale is cast with it (``quantize_fp8(scale=)``: no amax pass; values beyond the FP8 range
-            saturate); one without is cast dynamically. For a caller that keeps scales across steps (delayed
-            scaling): measuring and storing them is the caller's, and the operator returns none, since a returned
-            scale would be an output of a kept operator that nothing else reads. None: every operand dynamic.
-        dgrad_nt: run the input-gradient GEMM as NT against a transpose of the FP8 weight made in the backward
-            (default: NN). The weight-gradient GEMM is TN either way.
-        plain_scaled_casts: write the backward's scaled casts as plain tensor ops (the same bytes), which Inductor
-            can fuse into the kernels that produce the operands under ``torch.compile``. The forward's casts run
-            inside the operator and are not affected.
+        config: TENSORWISE granularity with the DYNAMIC strategy and FP32 scales (the default). Any other
+            granularity or strategy raises, a delayed-scaling one included: stored scales come through ``scales``
+            instead. ``format`` gives the forward operands' FP8 dtype and the output
+            gradient's (E4M3, E5M2, or HYBRID: E4M3 forward, E5M2 gradient). ``default_backend`` is the backend
+            every GEMM tries first (hipBLASLt when unset), as for ``gemm_fp8``.
+        scales: the low-level form of stored scales, ``(scale_x, scale_w, scale_grad)``, each None or a one-element
+            float32 tensor on ``x``'s device. An operand with a scale is cast with it (``quantize_fp8(scale=)``: no
+            amax pass; values beyond the FP8 range saturate); one without is cast dynamically. The operator keeps no
+            scaling state: it records no amax and returns no scale (a returned scale would be an output of a kept
+            operator that nothing else reads), so choosing, measuring and storing the scales is the caller's. The
+            config's strategy stays DYNAMIC. None: every operand dynamic.
+        plain_scaled_casts: write the backward's scaled casts (and the transposes of the NT layout) as plain tensor
+            ops with the same bytes, which Inductor can fuse into the kernels that produce the operands under
+            ``torch.compile``. The forward's casts run inside the operator and are not affected.
 
     Returns:
         ``[..., N]`` in ``x``'s dtype.
 
-    The backward casts ``x`` and ``weight`` again (with the forward's scales) rather than saving FP8 copies: a kept
-    operator does not run in the recompute. It saves ``x`` and ``weight`` in their own dtype.
+    The backward GEMMs take ``gemm_fp8``'s layouts for this device (NT against transposed FP8 operands, or NN and
+    TN); with the same scales the gradients are those of ``gemm_fp8`` followed by the bias.
     """
     if config is None:
         config = Float8QuantConfig()
@@ -84,6 +88,5 @@ def linear_fp8(
         _get_fp8_dtype(config.format, True),
         _get_fp8_dtype(config.format, False),
         default_backend,
-        bool(dgrad_nt),
         bool(plain_scaled_casts),
     )
