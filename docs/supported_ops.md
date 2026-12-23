@@ -112,7 +112,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | `swiglu_with_probs`, `geglu_with_probs` | BF16 / FP16 | ✅ | ✅ | ✅ | GLU scaled by routing probability, optional row mask and clamp |
 | `linear_gelu` | BF16 | — | ✅ | — | Linear + bias + tanh GELU, optionally written after a prefix; bias gradient fused into the GELU backward. Unfused GELU off gfx950 and for untiled shapes |
 | `gelu_tanh_backward_bias` | BF16 | — | ✅ | — | tanh-GELU backward and the bias gradient of the preceding linear in one pass (`linear_gelu`'s backward kernel, for a separate linear) |
-| `ffn_down_gated_residual` | BF16 | — | ✅ | — | `resid + gate * (a @ W^T + b)` for a DiT block's FFN down-projection and gated residual; the backward needs no FFN-down output |
+| `ffn_down_gated_residual` | BF16, FP8 tensorwise | — | ✅ | — | `resid + gate * (a @ W^T + b)` for a DiT block's FFN down-projection and gated residual; the backward needs no FFN-down output. With `config=`, the GEMMs are `linear_fp8`'s tensorwise FP8 GEMMs (dynamic scales). An activation-checkpoint keep list saves its output (`FFN_DOWN_GATED_RESIDUAL_KEPT_OPS`) |
 | `fused_qkv_rope` | BF16 | ✅ | ✅ | — | RoPE on packed QKV |
 | `fused_qkv_rmsnorm_rope` | BF16 | ✅ | ✅ | ✅ | QK RMSNorm + RoPE on packed QKV; optional weights (weightless norm), optional RoPE (NoPE layers) and an optional gate block (`attention_output_gate`) on the Triton backend |
 | `qk_rmsnorm_rope_across_heads` | BF16 | — | ✅ | — | QK RMSNorm over all heads + interleaved RoPE on packed QKV (Wan DiT self-attention); q / k / v of N channels each (`qkv` `[T, 3N]`), N up to 16384 and a multiple of the RoPE head dim (even, from the freqs); v returned as a view; torch.compile traceable |
@@ -219,7 +219,7 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `linear_qk_norm_rope` | TRITON |
 | `linear_gelu` | FLYDSL GELU (gfx950, tiled shapes; unfused otherwise), TRITON GELU backward |
 | `gelu_tanh_backward_bias` | TRITON |
-| `ffn_down_gated_residual` | TRITON (elementwise and reduction kernels; the GEMMs are torch matmuls) |
+| `ffn_down_gated_residual` | TRITON (elementwise and reduction kernels; the GEMMs are torch matmuls, or with `config=` the tensorwise `gemm_fp8` GEMMs) |
 | `adaln_modulate`, `gated_residual_adaln` | FLYDSL (gfx950), eager PyTorch otherwise |
 | `adaln_modulate_bsh*`, `ln_gated_residual_bsh` | TRITON (backward) |
 | `ln_modulate` | TRITON |
