@@ -225,11 +225,10 @@ any toolchain exists:
 ## Known limitations
 
 - No shared validation or benchmark runner: a Cell is exercised by its own tests and benchmark.
-  A native Cell is built on first use into a cache in the user's home directory; nothing builds
-  Cells when the package is installed yet.
-- Cells are not wired into packaging: `manifest.yaml` and directories without `__init__.py` are not
-  installed by a non-editable `pip install`. They work from a source checkout or an editable
-  install.
+- A native Cell is built on first use into a cache in the user's home directory, unless the
+  package was installed with `PRIMUS_TURBO_BUILD_KERNEL_CELLS=1`, which ships the builds. That
+  switch is off by default. A Cell that needs a submodule's headers (`gemm/gfx950/hipkittens_zero`)
+  cannot build from an installed package and is only usable there when shipped.
 - CI does not run Cell-local tests (they need a GPU of the Cell's architecture). The contract's own
   tests, `tests/pytorch/core/test_kernel_cell.py`, run in the lint job through pre-commit and with
   the existing GPU suite.
@@ -257,18 +256,21 @@ any toolchain exists:
 
 ## Direction for the next phases
 
-These are intentions recorded so that Cells written now do not paint them out; none is implemented.
+These are intentions recorded so that Cells written now do not paint them out. Each item says how far it is.
 
-- **Operator harnesses (phase 2, started).** GEMM has one for PyTorch entries in bf16 and fp16.
+- **Operator harnesses (phase 2, started).** GEMM has one for PyTorch entries in bf16, fp16 and fp32, with the C signature of a native entry, and FP8 tensorwise has one.
   Still to come: harnesses for the other operators as their first Cells arrive, JAX and
   framework-independent entries, fp8 and the MX formats. The manifest keys `contract`, `tests` and
   `benchmarks` narrow as harnesses take over what they define.
 - **Evidence (phase 2, started).** Records have required keys and a source hash. Still to come:
   the checks that need the base revision (a kernel ID's contract does not change, records are only
   appended) and a check that a Cell's latest records match its current source.
-- **Packaging (with the first production Cell).** The operator and architecture levels stay
-  without `__init__.py`; Cells are installed as namespace packages with their `manifest.yaml` as
-  package data, rather than by adding package files that would become central lists.
+- **Packaging (done).** The operator and architecture levels stay without `__init__.py`; the
+  files of the Cells are package data (`KERNEL_CELL_PACKAGE_DATA` in `setup.py`), rather than
+  package files that would become central lists. Native builds are shipped on request.
 - **CI for Cell-local tests (phase 3, with the pilot migration).** A GPU job that runs the tests
   of the Cells a PR touches, on the architectures they claim.
-- **Dispatch (phase 4).** The request type, the `supports` key and opt-in selection.
+- **Dispatch (phase 4, started).** The bf16 / fp16 / fp32 GEMM has the opt-in `CELL` backend:
+  the user names the Cells and their order. Still to come: the same for the other GEMM
+  precisions and operators, the request type and the `supports` key, and selection from
+  recorded results instead of a list the user writes.

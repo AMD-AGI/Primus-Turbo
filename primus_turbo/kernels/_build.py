@@ -116,14 +116,28 @@ def _complete(directory):
     return (Path(directory) / INFO).is_file()
 
 
+def _shipped(cell):
+    """A build shipped inside the package (``<cell>/_built/*``) of the Cell's current source. The
+    compiler is not asked: the machine that runs an installed package need not have the one that
+    built it, or any."""
+    source = source_hash(cell)
+    for info in sorted((cell.path / PREBUILT).glob(f"*/{INFO}")):
+        try:
+            if json.loads(info.read_text(encoding="utf-8")).get("source") == source:
+                return info.parent
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def built(cell):
     """The directory holding the current build of a Cell, or None: one shipped with the package
-    (``<cell>/_built/<key>``) first, then the cache."""
-    key = build_key(cell)
-    for directory in (cell.path / PREBUILT / key, cache_dir().joinpath(*cell.kernel_id.split("/")) / key):
-        if _complete(directory):
-            return directory
-    return None
+    first, then the cache (keyed by source and compiler)."""
+    shipped = _shipped(cell)
+    if shipped is not None:
+        return shipped
+    directory = cache_dir().joinpath(*cell.kernel_id.split("/")) / build_key(cell)
+    return directory if _complete(directory) else None
 
 
 def environment(cell, out):

@@ -27,8 +27,8 @@ from primus_turbo import kernels  # noqa: E402
 from primus_turbo.kernels import _build  # noqa: E402
 from primus_turbo.ops import gemm as harness  # noqa: E402
 
-if _build.hipcc() is None:
-    pytest.skip("needs hipcc to build the Cell", allow_module_level=True)
+if _build.hipcc() is None and _build.built(kernels.by_id("gemm/gfx950/hipblaslt")) is None:
+    pytest.skip("needs hipcc to build the Cell, or a shipped build", allow_module_level=True)
 
 KERNEL = "gemm/gfx950/hipblaslt"
 LAYOUTS = ("NT", "NN", "TN")

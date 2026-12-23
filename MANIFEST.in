@@ -9,6 +9,12 @@ include .gitmodules
 recursive-include tools *.py
 recursive-include csrc *
 recursive-include primus_turbo *.py
+# Kernel Cells: manifests, native sources, licenses and records (see KERNEL_CELL_PACKAGE_DATA in setup.py).
+recursive-include primus_turbo/kernels *
+recursive-include primus_turbo/common *.yaml *.md LICENSE
+recursive-include primus_turbo/ops *.md
+recursive-exclude primus_turbo/kernels *.pyc
+prune primus_turbo/kernels/*/*/*/_built
 recursive-include 3rdparty/composable_kernel/include *
 recursive-include 3rdparty/hipify_torch/hipify_torch *
 recursive-include 3rdparty/hipkittens/include *

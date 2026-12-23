@@ -1356,3 +1356,42 @@ def test_importing_the_tools_imports_no_framework():
         cwd=Path(primus_turbo.__file__).parents[1],
     )
     assert out.stdout.split() == ["False", "False"], out.stderr[-500:]
+
+
+def test_a_shipped_build_is_found_whatever_the_compiler(tmp_path, cache, monkeypatch):
+    cell = _native_cell(tmp_path, 'touch "$OUT/libk.so"')
+    shipped = _build.build(cell, into=cell.path / _build.PREBUILT)
+    monkeypatch.setattr(_build, "toolchain", lambda: "another compiler, or none")
+    assert _build.built(cell) == shipped  # an installed package runs where it was not built
+    (cell.path / "src" / "k.c").write_text("int answer(void) { return 43; }\n")
+    assert _build.built(cell) is None  # but never for another source
+
+
+def test_packaging_covers_every_file_of_the_cells_and_components():
+    """setup.py's KERNEL_CELL_PACKAGE_DATA against the files on disk: what find_packages does not
+    install (a Cell's directories are not packages) must match a pattern."""
+    import ast
+
+    root = Path(primus_turbo.__file__).parent
+    setup_py = root.parent / "setup.py"
+    if not setup_py.is_file():
+        pytest.skip("not a source checkout")
+    tree = ast.parse(setup_py.read_text(encoding="utf-8"))
+    patterns = next(
+        ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "KERNEL_CELL_PACKAGE_DATA"
+    )
+    covered = {p for pattern in patterns for p in root.glob(pattern) if p.is_file()}
+    missing = []
+    for cell in kernels.discover()[0]:
+        for path in cell.path.rglob("*"):
+            skip = "__pycache__" in path.parts or _build.PREBUILT in path.parts or not path.is_file()
+            if not skip and path not in covered:
+                missing.append(path.relative_to(root).as_posix())
+    for component in _cell.component_paths():
+        for path in (root / "common" / component).rglob("*"):
+            packaged = path.suffix == ".py"  # a component is a package: find_packages installs its modules
+            if path.is_file() and "__pycache__" not in path.parts and not packaged and path not in covered:
+                missing.append(path.relative_to(root).as_posix())
+    assert missing == [], missing

@@ -348,6 +348,13 @@ gemm_nt(a, b, out)
   (see [the harnesses](../ops/README.md)); an operator without one has no native Cells yet.
   The framework that owns the GPU runtime is imported first: the Cell's library uses the ROCm
   libraries already loaded in the process and carries no path to another copy.
+- **Installed packages.** The files of every Cell are part of the wheel (`setup.py`:
+  `KERNEL_CELL_PACKAGE_DATA`), so `list`, `check`, Python entries and native builds on first use
+  work from an installed package. `PRIMUS_TURBO_BUILD_KERNEL_CELLS=1` at install time also
+  compiles the native Cells of the build's architectures into `<cell>/_built/` and ships them;
+  a shipped build of the Cell's current source is used before the cache and needs no compiler
+  where it runs. It is off by default, and a Cell that does not build is reported and left out,
+  never failing the install. A Cell whose build needs `$THIRD_PARTY` can only be shipped this way.
 - **Own symbols.** A Cell's library exports its entries only (`-fvisibility=hidden`) and links
   with `-Wl,-Bsymbolic`. Device kernels are exported weak symbols whatever the visibility flag,
   and a Cell copied from production code defines the same names as the package's own library:

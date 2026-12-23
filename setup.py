@@ -134,6 +134,56 @@ def build_hk_mla_hsaco(offload_arch_list):
     return ["lib/hk_gfx1250_mla/*.hsaco"]
 
 
+# -------- Kernel Cells (primus_turbo/kernels) --------
+# The files of the Cells, the components and the harnesses that are not Python modules of a package
+# (a Cell's directories have no __init__.py, so find_packages does not see them). Relative to
+# primus_turbo/. tests/pytorch/core/test_kernel_cell.py holds this list to the files on disk.
+KERNEL_CELL_PACKAGE_DATA = [
+    "kernels/README.md",
+    "kernels/*/*/*/manifest.yaml",
+    "kernels/*/*/*/LICENSE",
+    "kernels/*/*/*/results.jsonl",
+    "kernels/*/*/*/src/*",
+    "kernels/*/*/*/src/*/*",
+    "kernels/*/*/*/tests/*.py",
+    "kernels/*/*/*/benchmark/*.py",
+    "common/README.md",
+    "common/*/*/component.yaml",
+    "common/*/*/LICENSE",
+    "ops/README.md",
+]
+
+
+def build_kernel_cells(offload_arch_list):
+    """With PRIMUS_TURBO_BUILD_KERNEL_CELLS=1, compile the native Kernel Cells of the build's
+    architectures into <cell>/_built, to ship them; the package_data patterns of what was built.
+
+    Off by default: a native Cell otherwise compiles on first use, into the user's cache. A Cell
+    that does not build is reported and left out; it never fails the install.
+    """
+    if os.environ.get("PRIMUS_TURBO_BUILD_KERNEL_CELLS", "0").strip().lower() not in ("1", "true", "on"):
+        return []
+    try:
+        from primus_turbo.kernels import _build, _cell
+
+        archs = {flag.split("=", 1)[1] for flag in offload_arch_list if flag.startswith("--offload-arch=")}
+        cells = [c for c in _cell.discover()[0] if _build.steps(c) and set(c.archs) <= archs]
+    except Exception as e:  # noqa: BLE001 -- optional: never fail the install
+        print(f"[Primus-Turbo Setup] WARNING: Kernel Cells not built: {type(e).__name__}: {e}")
+        return []
+    built = 0
+    for cell in cells:
+        try:
+            out = _build.build(cell, into=cell.path / _build.PREBUILT)
+            print(f"[Primus-Turbo Setup] Kernel Cell {cell.kernel_id}: {out}")
+            built += 1
+        except Exception as e:  # noqa: BLE001 -- optional: never fail the install
+            print(
+                f"[Primus-Turbo Setup] WARNING: Kernel Cell {cell.kernel_id} not built: {type(e).__name__}: {e}"
+            )
+    return ["kernels/*/*/*/_built/*/*"] if built else []
+
+
 def get_extras_require():
     extras = {
         "pytorch": [
@@ -642,6 +692,7 @@ if __name__ == "__main__":
 
     offload_arch_list, _ = get_offload_archs()
     hk_mla_package_data = build_hk_mla_hsaco(offload_arch_list)
+    kernel_cell_package_data = KERNEL_CELL_PACKAGE_DATA + build_kernel_cells(offload_arch_list)
 
     # flydsl 0.3.4.1 does support gfx1250: the four symbols the gfx1250 kernels need
     # (rocdl.WMMA, rocdl.make_tdm_atom, rocdl.tdm_ops, rocdl.ds_load_tr16_b128) are all
@@ -685,7 +736,9 @@ if __name__ == "__main__":
         long_description_content_type="text/markdown",
         packages=find_packages(exclude=["tests", "tests.*"]),
         # jax/lax/*.cc: compiled with hipcc on first use from the installed package (grouped_gemm_flydsl.py).
-        package_data={"primus_turbo": ["lib/*.so", "jax/lax/*.cc", *hk_mla_package_data]},
+        package_data={
+            "primus_turbo": ["lib/*.so", "jax/lax/*.cc", *hk_mla_package_data, *kernel_cell_package_data]
+        },
         ext_modules=ext_modules,
         cmdclass={"build_ext": TurboBuildExt.with_options(use_ninja=True)},
         entry_points=entry_points,
