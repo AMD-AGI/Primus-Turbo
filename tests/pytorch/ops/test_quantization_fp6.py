@@ -242,6 +242,60 @@ def test_quantize_mxfp6_custom_op_fake_matches_real(axis):
         assert f.shape == r.shape and f.dtype == r.dtype and f.device == r.device
 
 
+def _at_odd_offset(shape, scale=1.0):
+    """A contiguous bf16 tensor whose storage starts one element (2 bytes) into a buffer: ``t.contiguous()`` returns it
+    unchanged and its base is not 16-byte aligned, which the packers read 16-byte vectors from."""
+    n = shape[0] * shape[1] if len(shape) == 2 else shape[0]
+    t = (torch.randn(n + 16, dtype=torch.bfloat16, device="cuda") * scale)[1 : 1 + n].view(shape)
+    assert t.is_contiguous() and t.contiguous() is t and t.data_ptr() % 16 == 2
+    return t
+
+
+def _aligned_copy(t):
+    return t.clone(memory_format=torch.contiguous_format)
+
+
+def _assert_pack_pairs_equal(got, ref, rows, cols):
+    """The row pack (contracts ``cols``) and the column pack (contracts ``rows``) of two dual packs over the same ``[rows, cols]``
+    values, compared on their data regions: an AITER blob has guard tiles the packer never writes (different in every
+    allocation)."""
+    _assert_pack_equal(got[:2], ref[:2], rows, cols)
+    _assert_pack_equal(got[2:4], ref[2:4], cols, rows)
+
+
+@pytest.mark.parametrize("axis", [1, 0])
+def test_a_contiguous_operand_at_an_odd_storage_offset_is_packed_like_its_aligned_copy_single(axis):
+    """``x.contiguous()`` does not move a contiguous tensor whose base is misaligned, so the packer used to refuse it; the
+    operand is copied to an aligned buffer, and the bytes are those of the aligned operand's."""
+    _skip_if_unsupported()
+    x = _at_odd_offset((256, 512), 3.0)
+    pack = quantize_mxfp6_row if axis == 1 else quantize_mxfp6_col
+    rows, cols = (256, 512) if axis == 1 else (512, 256)
+    _assert_pack_equal(pack(x), pack(_aligned_copy(x)), rows, cols)
+
+
+def test_a_contiguous_operand_at_an_odd_storage_offset_is_packed_like_its_aligned_copy_dual():
+    _skip_if_unsupported()
+    x = _at_odd_offset((512, 256), 3.0)
+    _assert_pack_pairs_equal(quantize_mxfp6_dual(x), quantize_mxfp6_dual(_aligned_copy(x)), 512, 256)
+
+
+@pytest.mark.parametrize("prologue", [MXFP6Prologue.BIAS_GELU, MXFP6Prologue.BIAS_GELU_BACKWARD])
+def test_contiguous_operands_at_odd_storage_offsets_are_packed_like_their_aligned_copies_fused(prologue):
+    """x, aux and the bias of the fused packer, each at an odd offset (the bias is a 1D tensor: the packer reads it in
+    16-byte vectors too)."""
+    _skip_if_unsupported()
+    x = _at_odd_offset((512, 256), 2.0)
+    aux = _at_odd_offset((512, 256)) if prologue == MXFP6Prologue.BIAS_GELU_BACKWARD else None
+    bias = _at_odd_offset((256,))
+    got = quantize_mxfp6_fused_dual(x, aux, bias, prologue, want_col_sum=True)
+    ref = quantize_mxfp6_fused_dual(
+        _aligned_copy(x), None if aux is None else _aligned_copy(aux), _aligned_copy(bias), prologue, True
+    )
+    _assert_pack_pairs_equal(got, ref, 512, 256)
+    assert got[4].shape == ref[4].shape and torch.equal(got[4], ref[4]), "column-sum partials differ"
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the packers are CUDA ops")
 def test_mxfp6_packers_reject_bad_input():
     """Every check here runs before the gfx950 one, so this runs on any GPU."""
