@@ -8,6 +8,7 @@ from typing import Optional, Union
 
 import torch
 
+from primus_turbo.kernels.grouped_gemm.dispatch import group_offs_from_lens
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
@@ -22,13 +23,10 @@ from primus_turbo.pytorch.core.quantized_tensor import (
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp8_impl import (
+    default_grouped_fp8_backend,
     grouped_gemm_fp8_impl,
     grouped_gemm_fp8_variable_k_accum_impl,
     grouped_gemm_fp8_variable_k_impl,
-)
-from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
-    default_grouped_fp8_backend,
-    group_offs_from_lens,
 )
 from primus_turbo.pytorch.ops.quantization import (
     grouped_quantize_fp8_with_trans,

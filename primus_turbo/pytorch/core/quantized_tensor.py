@@ -322,9 +322,7 @@ class QuantizedTensor(torch.Tensor):
             assert group_lens is not None, "group_lens must be provided for grouped tensors"
             assert group_lens.is_cuda, "group_lens must be on CUDA"
 
-            from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
-                group_offs_from_lens,
-            )
+            from primus_turbo.kernels.grouped_gemm.dispatch import group_offs_from_lens
 
             if granularity in [
                 ScalingGranularity.TENSORWISE,

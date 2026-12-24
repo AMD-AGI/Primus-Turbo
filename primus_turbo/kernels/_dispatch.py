@@ -615,10 +615,12 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
     @classmethod
     def _race(cls, kwargs: dict, restrict: Optional[BackendType] = None):
         """Time every candidate; ``(winner, {impl: median ms}, {impl: exception}, candidates)``."""
-        kwargs = cls._tuning_inputs(kwargs)
+        # Asked about the caller's arguments, timed on the dispatcher's: a scratch buffer may be one that a backend
+        # takes where it does not take the caller's (its alignment).
         cands = cls._candidates_for(kwargs, restrict)
         if not cands:
             return None, {}, {}, cands
+        kwargs = cls._tuning_inputs(kwargs)
 
         # Resolved once per candidate, not once per timing: a backend that allocates its own
         # operands here would otherwise get fresh pages on every read, and the variance that

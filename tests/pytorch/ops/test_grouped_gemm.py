@@ -12,10 +12,8 @@ from primus_turbo.pytorch.core.utils import (
     get_device_compute_capability,
     is_gfx1250,
 )
-from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
-    grouped_gemm_variable_k_impl,
-)
 from primus_turbo.pytorch.ops import grouped_gemm, grouped_gemm_fp8
+from primus_turbo.pytorch.ops.grouped_gemm import grouped_gemm_variable_k_impl
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     ACCUM_GROUPED_SHAPE,
     DET_DTYPES,
@@ -512,13 +510,11 @@ def test_ck_grouped_gemm_op_ws_num_cu_below_num_xcds(num_cu):
     (The public API rejects num_cu != None + schedule="work_steal", but the
     cpp op ``ck_grouped_gemm`` still accepts the combination -- belt-and-
     braces.)"""
-    from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_ck_ws_heuristic import (
+    from primus_turbo.common.hip.ck_grouped_gemm.work_steal import (
         approximate_ck_standard_total_tiles,
         resolve_ck_ws_local_per_xcd,
     )
-    from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
-        _get_ck_ws_counter,
-    )
+    from primus_turbo.kernels.grouped_gemm.dispatch import _get_ck_ws_counter
 
     device = "cuda"
     torch.manual_seed(0)
@@ -639,19 +635,12 @@ def test_grouped_gemm_variable_k_backend(B, M, N, K, dtype, trans_c, backend):
     a = torch.randn((total_m, N), dtype=dtype, device=device)
     b = torch.randn((total_m, K), dtype=dtype, device=device)
 
-    GlobalBackendManager.set_grouped_gemm_backend(None)
-    GlobalBackendManager.set_auto_tune(False)
-    out = grouped_gemm_variable_k_impl(
-        a,
-        b,
-        group_lens,
-        group_offs,
-        trans_a=True,
-        trans_b=False,
-        trans_c=trans_c,
-        num_cu=None,
-        default_backend=backend.value,
-    )
+    if B > 1:  # one expert is a dense GEMM, with that operator's backends
+        GlobalBackendManager.set_grouped_gemm_backend(backend)
+    try:
+        out = grouped_gemm_variable_k_impl(a, b, group_lens, group_offs, trans_c=trans_c, num_cu=None)
+    finally:
+        GlobalBackendManager.reset()
 
     ref = torch.stack(
         [
@@ -678,7 +667,7 @@ def test_flydsl_declines_an_odd_width_gfx950(trans_a):
     them, so an unpinned call takes another backend and a pinned one raises."""
     if not torch.cuda.is_available() or get_device_compute_capability() != (9, 5):
         pytest.skip("gfx950 only")
-    from primus_turbo.pytorch.kernels.grouped_gemm import grouped_gemm_impl as impl
+    from primus_turbo.kernels.grouped_gemm import dispatch
 
     lens = torch.tensor([100, 156], device="cuda")
     offs = torch.tensor([0, 100, 256], device="cuda")
@@ -687,10 +676,10 @@ def test_flydsl_declines_an_odd_width_gfx950(trans_a):
     for n in (64, 33):
         if trans_a:
             b = torch.randn((256, n), dtype=torch.bfloat16, device="cuda")
-            backend, extra = impl.GroupedGEMMVariableKFlyDSLBackend, {"trans_c": False}
+            backend, extra = dispatch.GroupedGEMMVariableKFlyDSLBackend, {"trans_c": False}
         else:
             b = torch.randn((2, 192, n), dtype=torch.bfloat16, device="cuda")
-            backend, extra = impl.GroupedGEMMFlyDSLBackend, {}
+            backend, extra = dispatch.GroupedGEMMFlyDSLBackend, {}
         assert backend.can_handle(a, b, **common, **extra) == (n % 2 == 0)
 
 

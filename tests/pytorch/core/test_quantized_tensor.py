@@ -9,6 +9,7 @@ from typing import Optional
 import pytest
 import torch
 
+from primus_turbo.kernels.grouped_gemm.dispatch import group_offs_from_lens
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
@@ -28,9 +29,6 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     create_quantized_weight,
 )
 from primus_turbo.pytorch.core.utils import is_gfx950
-from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
-    group_offs_from_lens,
-)
 from tests.pytorch.test_utils import get_tolerances
 
 MXFP8_SUPPORT, _ = check_mxfp8_support()

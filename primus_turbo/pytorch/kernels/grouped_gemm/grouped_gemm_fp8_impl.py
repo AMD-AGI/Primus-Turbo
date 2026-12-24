@@ -7,8 +7,10 @@
 import torch
 
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.common.device import device_arch
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
+from primus_turbo.kernels.grouped_gemm.dispatch import HIPBLASLT_WAITS, GroupedDispatcher, library_default
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
@@ -23,11 +25,6 @@ from primus_turbo.pytorch.core.utils import (
 from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import (
     mx1250_operands_ok,
     mx1250_out_ok,
-)
-from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
-    HIPBLASLT_WAITS,
-    BaseGroupedGEMMKernelDispatcher,
-    BaseGroupedGEMMVariableKKernelDispatcher,
 )
 
 _COMMON_SUPPORTED_DTYPES = (
@@ -311,7 +308,7 @@ class GroupedGEMMFP8VariableKHipblasltBackend(KernelBackend):
             lhs_scales, rhs_scales = a_scales, b_scales
             trans_lhs, trans_rhs = trans_a, trans_b
         beta = 1.0 if inplace_add_to_out else 0.0
-        return torch.ops.primus_turbo_cpp_extension.hipblaslt_grouped_gemm_fp8(
+        out = torch.ops.primus_turbo_cpp_extension.hipblaslt_grouped_gemm_fp8(
             lhs,
             rhs,
             lhs_scales,
@@ -326,6 +323,7 @@ class GroupedGEMMFP8VariableKHipblasltBackend(KernelBackend):
             beta,
             out,
         )
+        return False if inplace_add_to_out else out
 
 
 def _scale_layout(a_scales, b_scales) -> tuple:
@@ -446,7 +444,7 @@ class GroupedGEMMFP8FlyDSLBackend(KernelBackend):
         return out
 
 
-class GroupedGEMMFP8KernelDispatcher(BaseGroupedGEMMKernelDispatcher):
+class GroupedGEMMFP8KernelDispatcher(GroupedDispatcher):
     _backends = {
         BackendType.CK: BackendEntry(GroupedGEMMFP8CKBackend),
         BackendType.HIPBLASLT: BackendEntry(GroupedGEMMFP8HipblasltBackend, autotune=False),
@@ -562,13 +560,9 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
                 return out
             # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's slice
             # becomes zero) without reading it back; the later ones accumulate.
-            overwrite = grad_ownership.first_write_stores(out, kwargs.get("allow_overwrite", False))
-            grouped_gemm_variable_k_into(*operands, out, accumulate=not overwrite)
-            if overwrite:
-                # Recorded at the producer, after the launch: the consumer skips clearing only
-                # the slices that were really replaced.
-                grad_ownership.record_overwrite(out, first_write=True)
-            return out
+            store = kwargs.get("may_store", False) and out.dtype == torch.float32
+            grouped_gemm_variable_k_into(*operands, out, accumulate=not store)
+            return store
 
         from primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_variable_k_flydsl.src.entry import (
             grouped_gemm_nt_into,
@@ -583,16 +577,21 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
             out,
             accumulate=inplace_add_to_out,
         )
-        return out
+        return False if inplace_add_to_out else out
 
 
-class GroupedGEMMFP8VariableKKernelDispatcher(BaseGroupedGEMMVariableKKernelDispatcher):
+class GroupedGEMMFP8VariableKKernelDispatcher(GroupedDispatcher):
     _backends = {
         BackendType.CK: BackendEntry(GroupedGEMMFP8VariableKCKBackend),
         BackendType.HIPBLASLT: BackendEntry(GroupedGEMMFP8VariableKHipblasltBackend),
         BackendType.FLYDSL: BackendEntry(GroupedGEMMFP8VariableKFlyDSLBackend),
     }
     _cache = TuneCache(1024)
+
+    @staticmethod
+    def _grouped_length(kwargs):
+        """The rows of ``a``, or its columns for the column copies of the MX formats."""
+        return int(kwargs["a"].size(0 if kwargs["trans_a"] else 1))
 
     @classmethod
     def make_key(
@@ -619,6 +618,11 @@ class GroupedGEMMFP8VariableKKernelDispatcher(BaseGroupedGEMMVariableKKernelDisp
             m, n = n, m
         key = (bs, m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity)
         return (*key, _scale_layout(a_scales, b_scales))
+
+
+def default_grouped_fp8_backend(accumulate: bool = False) -> int:
+    """The default backend of the tensorwise and rowwise grouped FP8 GEMMs, as a ``BackendType`` value."""
+    return library_default(device_arch(), accumulate).value
 
 
 _torch_custom_op_wrapper = torch.library.custom_op
@@ -761,21 +765,15 @@ def grouped_gemm_fp8_variable_k_accum_impl(
         num_cu=num_cu,
         inplace_add_to_out=True,
         out=out,
-        allow_overwrite=allow_overwrite,
+        may_store=grad_ownership.first_write_stores(out, allow_overwrite),
     )
 
-    disp = GroupedGEMMFP8VariableKKernelDispatcher
-    if (
-        GlobalBackendManager.auto_tune_enabled()
-        and not disp._is_graph_capturing()
-        # The scratch is main_grad-sized: zeroing it on every call costs as much as a
-        # quarter of the wgrad, so build it only when the backend is not picked yet.
-        and disp._cache.get(disp.make_key(**kwargs)) is None
-    ):
-        # The tuner's launches go to a scratch: they accumulate, and never count as a write of ``out``.
-        disp.tune(**{**kwargs, "out": torch.zeros_like(out), "allow_overwrite": False})
-
-    GroupedGEMMFP8VariableKKernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
+    # Auto-tune times the candidates on a scratch buffer (GroupedDispatcher._tuning_inputs).
+    stored = GroupedGEMMFP8VariableKKernelDispatcher.dispatch(
+        default_backend_choice, user_backend_choice, **kwargs
+    )
+    if stored:
+        grad_ownership.record_overwrite(out, first_write=True)
 
 
 @grouped_gemm_fp8_variable_k_accum_impl.register_fake

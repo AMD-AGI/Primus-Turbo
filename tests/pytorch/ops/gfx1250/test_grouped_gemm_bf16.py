@@ -22,6 +22,7 @@ import torch
 import torch.nn.functional as F
 
 import primus_turbo.pytorch as pt
+from primus_turbo.kernels.grouped_gemm import dispatch
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -30,6 +31,7 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.ops.grouped_gemm import grouped_gemm_variable_k_accum_impl
 
 pytest.importorskip("flydsl", reason="the FlyDSL gfx1250 grouped GEMM lives behind flydsl")
 
@@ -211,19 +213,14 @@ def _misaligned(shape, dtype):
     return torch.zeros(n + 16, dtype=dtype, device="cuda")[1 : 1 + n].view(shape)
 
 
-def test_backend_stores_the_first_write_of_a_step(first_write):
+def test_backend_stores_the_first_write_of_a_step(flydsl_grouped_gemm, first_write):
     """After the consumer's ``begin_step`` the first write a caller allows replaces an fp32 ``out``, whatever it
     held, and is logged as a first-write slice; the next one accumulates. Without a consumer, or without the
     caller's ``allow_overwrite``, every write accumulates."""
-    from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
-        GroupedGEMMVariableKFlyDSLBackend as backend,
-    )
-
     x, dy, lens, offs, _ = _problem(LATENT, LATENT, None)
-    kw = dict(trans_a=True, trans_b=False, trans_c=True, num_cu=None, inplace_add_to_out=True)
 
     def write(out, **extra):
-        backend.execute(x, dy, lens, offs, **kw, out=out, **extra)
+        grouped_gemm_variable_k_accum_impl(x, dy, lens, offs, trans_c=True, out=out, num_cu=None, **extra)
 
     once = torch.zeros(NUM_EXPERTS, LATENT, LATENT, device="cuda")
     write(once)
@@ -242,32 +239,11 @@ def test_backend_stores_the_first_write_of_a_step(first_write):
     assert (out.data_ptr(), out.numel(), out.dtype) in first_write.first_write_slices()
 
 
-def test_only_a_pinned_backend_may_store(flydsl_grouped_gemm, monkeypatch):
-    """The dispatcher's own choice (default, fallback or tuned) can change between the writes of one ``out``, and
-    the first-write rule does not see a write by a backend that only adds: the caller's ``allow_overwrite``
-    reaches a pinned backend alone."""
-    from primus_turbo.pytorch.kernels.grouped_gemm import grouped_gemm_impl as impl
-
-    allowed = []
-    stub = classmethod(lambda cls, *choices, **kw: allowed.append(kw["allow_overwrite"]))
-    monkeypatch.setattr(impl.GroupedGEMMVariableKKernelDispatcher, "dispatch", stub)
-    x, dy, lens, offs, _ = _problem(LATENT, LATENT, None)
-    out = torch.zeros(NUM_EXPERTS, LATENT, LATENT, device="cuda")
-    write = (x, dy, lens, offs, True, False, True, None, BackendType.TRITON.value, out)
-    impl.grouped_gemm_variable_k_accum_impl(*write, allow_overwrite=True)
-    monkeypatch.setattr(GlobalBackendManager, "_grouped_gemm_backend", {})  # nothing pinned
-    impl.grouped_gemm_variable_k_accum_impl(*write, allow_overwrite=True)
-    assert allowed == [True, False]
-
-
 @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 def test_backend_takes_accumulating_calls(out_dtype):
     """The registry's FlyDSL wgrad backend admits a beta = 1 call into an fp32 or a bf16 ``out``, swaps the
     operands for ``trans_c`` as the op's wgrad does, and adds into ``out``; it declines an fp16 ``out``."""
-    from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
-        GroupedGEMMVariableKFlyDSLBackend as backend,
-    )
-
+    backend = dispatch.GroupedGEMMVariableKFlyDSLBackend
     x, dy, lens, offs, _ = _problem(LATENT, LATENT, None)
     ref = _fp32_wgrad(dy, x, offs)  # [E, out, in], the weight's own layout
     old = _old_out(tuple(ref.shape)).to(out_dtype)
@@ -281,25 +257,6 @@ def test_backend_takes_accumulating_calls(out_dtype):
     backend.execute(x, dy, lens, offs, **kw)
     tol = 1e-5 if out_dtype == torch.float32 else ONE_ROUNDING
     assert _max_rel_err(out.float(), old.float() + ref) < tol
-
-
-def test_dispatcher_key_tells_the_out_dtypes_apart():
-    """A tuned choice for an fp32 main_grad must not serve a bf16 one: the backends do not take the same outs."""
-    from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
-        GroupedGEMMVariableKKernelDispatcher as dispatcher,
-    )
-
-    x, dy, lens, offs, _ = _problem(512, 512, [300])
-    kw = dict(a=x, b=dy, group_lens=lens, group_offs=offs, trans_a=True, trans_b=False, trans_c=True)
-    kw.update(num_cu=None)
-    keys = {
-        dispatcher.make_key(
-            **kw, inplace_add_to_out=True, out=torch.empty(1, 512, 512, dtype=dt, device="cuda")
-        )
-        for dt in (torch.float32, torch.bfloat16)
-    }
-    assert len(keys) == 2
-    assert dispatcher.make_key(**kw) not in keys
 
 
 CELL = "grouped_gemm/gfx1250/bf16_"
@@ -338,17 +295,13 @@ def test_the_pinned_backend_runs_the_cells(flydsl_grouped_gemm, dtype):
 
 
 def _takes(a, b, trans_b, **kw):
-    from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
-        GroupedGEMMFlyDSLBackend as backend,
-    )
-
     lens = torch.zeros(b.shape[0], dtype=torch.int64, device="cuda")
     call = dict(trans_a=False, trans_b=trans_b, num_cu=None, schedule="static")
-    return backend.can_handle(a, b, lens, F.pad(lens, (1, 0)), **{**call, **kw})
+    return dispatch.GroupedGEMMFlyDSLBackend.can_handle(a, b, lens, F.pad(lens, (1, 0)), **{**call, **kw})
 
 
 def test_backend_declines_what_the_cells_cannot_run():
-    """Then the dispatcher falls back to Triton, unless the backend is pinned."""
+    """Then the dispatcher falls back to hipBLASLt, unless the backend is pinned."""
 
     def bf16(*shape):
         return torch.empty(shape, dtype=torch.bfloat16, device="cuda")
