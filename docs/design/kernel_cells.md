@@ -275,6 +275,52 @@ Measured on MI455X against the code they replaced, same process: outputs are bit
 call is 0.98x to 1.02x the old one from 256x256x256 to 8192x8192x8192. `turbo.ops.gemm` with the backend
 pinned takes about 1 to 2 us more per call (22.3 to 23.7 us at 256x256x256).
 
+### The gfx950 grouped GEMMs, FlyDSL
+
+Five Cells under `grouped_gemm/gfx950/`. Grouped-M and variable-K are separate, as either can be replaced alone.
+
+| Cell | From `primus_turbo/flydsl/grouped_gemm/` | Production |
+|---|---|---|
+| `mxfp8_nt_grouped_m_flydsl` | the grouped-M half of `grouped_gemm_mxfp8_kernel.py` | forward and dgrad of `grouped_gemm_fp8` MX, `FLYDSL`, the default; the GEMM stage of the fused MXFP8 GLU |
+| `mxfp8_nt_variable_k_flydsl` | its variable-K half | wgrad of the same, and into an fp32 `main_grad` |
+| `bf16_nt_grouped_m_flydsl` | the NT launch of `grouped_gemm_bf16_kernel.py` and its tile in `gemm_bf16_kernel.py` | forward of `grouped_gemm`, `FLYDSL` (the default is `TRITON`) |
+| `bf16_nn_grouped_m_flydsl` | the NN launch and its tile | dgrad, `FLYDSL` |
+| `bf16_tn_variable_k_flydsl` | the variable-K launch and tile | wgrad, `FLYDSL` |
+
+| | |
+|---|---|
+| Unchanged for callers | the public operators, autograd, the default backends, backend pinning, the auto-tune candidates |
+| Changed for callers | the dispatch report names the Cells. Operands past what a 32-bit offset reaches raise. A process may run them on several GPUs: each compiles its own launcher. The `FLYDSL` backend of the bf16 grouped GEMM declines, on gfx950, an odd n for NN and an odd m or n for variable-K, and k below 128 or not a multiple of 64: the first gave wrong output, the others failed in the kernel. An unpinned call then takes another backend, a pinned one raises |
+| Deleted | the MXFP8 kernels: `grouped_gemm_mxfp8_kernel.py` keeps the two functions the backend and the GLU kernel call, as forwarding of about 100 lines |
+| Stays | `grouped_gemm_bf16_kernel.py`, all of it: the JAX grouped GEMM, the MegaMoE backward, `flydsl/mega/bf16/`, the kernels fused with communication (`flydsl/fused_collective_gemm/`), `grouped_gemm_bf16_dispatch.py` and two benchmarks run it. It goes when they have their own copies |
+
+The helpers these kernels used serve many kernels by mode flags. A Cell has only what its own launch reaches, and
+the result was compared: 67 launches over shapes, formats and modes compile to the same final assembly as before,
+and give the same bits. `gemm_helper` can be switched to another variant by the environment; the Cells carry
+the stock one and do not follow the switch.
+
+Measured on MI355X against the code they replaced, same process, interleaved: outputs are bit-identical, and the
+shapes of DeepSeek-V3 with 8 or 32 experts take 0.99x to 1.01x the old time, accumulation of 256 rows per expert
+0.92x to 0.96x. A call costs 4 to 6 us more on the host, most of it the Cell checking its contract. It shows
+where the launch is all there is: MXFP8 with 4 groups and 256 x 256 weights takes 20 to 22 us instead of 16
+(1.25x to 1.35x).
+
+### Grouped GEMM on gfx950: still to migrate
+
+| Source | What | Used by |
+|---|---|---|
+| `flydsl/grouped_gemm/grouped_gemm_fp8_kernel.py` | FP8 tensorwise NT, NN and variable-K, five launchers in 5000 lines | `grouped_gemm_fp8` tensorwise, `FLYDSL`, the default; the fused FP8 GLU and MXFP4 kernels import its helpers; JAX |
+| `flydsl/grouped_gemm/grouped_gemm_mxfp4_kernel.py` | MXFP4 NT and variable-K (needs a harness) | `grouped_gemm_fp4`, `FLYDSL`, the default; the fused MXFP4 GLU |
+| `triton/grouped_gemm/grouped_gemm_kernel.py` | bf16 / fp16 grouped-M and variable-K, work stealing, segments, accumulation | `grouped_gemm`, `TRITON`, the default; also on gfx942 and gfx1250 |
+| `triton/grouped_gemm/grouped_gemm_fp8_kernel.py` | FP8 tensorwise, rowwise, blockwise, MXFP8 | `grouped_gemm_fp8`, `TRITON`: the default of rowwise and blockwise |
+| `triton/grouped_gemm/grouped_gemm_fp4_kernel.py` | MXFP4 | `grouped_gemm_fp4`, `TRITON` |
+| `csrc/kernels/grouped_gemm/ck_grouped_gemm.cu`, `ck/` | bf16 and FP8, static and work stealing | `CK`, an auto-tune candidate |
+| `csrc/kernels/grouped_gemm/hipblaslt_grouped_gemm.cu` | one hipBLASLt GEMM per group | `HIPBLASLT`, when pinned. (`grouped_gemm` runs a single group as a dense GEMM) |
+| `flydsl/grouped_gemm/*_glu_kernel.py`, `flydsl/mega/`, `flydsl/fused_collective_gemm/` | GEMMs fused with an activation, quantization or communication | operators of their own, not of `grouped_gemm` |
+
+FP8 tensorwise is the next one: it is the default in training. Its variable-K kernel has two unrelated launchers and a
+split of long groups over workgroups, so it is a migration of its own.
+
 ### GEMM: still to migrate
 
 | Source | What |
@@ -373,11 +419,10 @@ any toolchain exists:
   include paths, macros and link lines are not resolved.
 - That a kernel ID's contract never changes, and that a Cell's tests keep an independent
   reference, are review rules, not tool checks.
-- Only GEMM has a harness. Cells of another operator are only known to be comparable as far as
+- Only GEMM and grouped GEMM have harnesses. Cells of another operator are only known to be comparable as far as
   their shape fields: `contract` is free text, and each such Cell is judged by its own tests and
   benchmark.
-- Every Cell but the Triton pilot is a copy of code that production still runs: a change to one does
-  not reach the other.
+- Where production still runs the code a Cell was copied from, a change to one does not reach the other.
 - Evidence covers the recorded shapes on the machine that recorded them. The driver and the versions
   of triton and flydsl are in each record's `environment` but do not make it stale.
 - A record's source hash covers the Cell's own files and the components it uses, not its
@@ -397,8 +442,8 @@ any toolchain exists:
 
 These are intentions recorded so that Cells written now do not paint them out. Each item says how far it is.
 
-- **Operator harnesses (phase 2, started).** The GEMM has four for PyTorch entries, with the C
-  signature of a native entry. Still to come: other operators as their first Cells arrive, JAX and
+- **Operator harnesses (phase 2, started).** The GEMM and the grouped GEMM have them for PyTorch entries, the
+  GEMM's with the C signature of a native entry. Still to come: other operators as their first Cells arrive, JAX and
   framework-independent entries. The manifest keys `contract`, `tests` and `benchmarks` narrow as
   harnesses take over what they define.
 - **Evidence (phase 2, done for selection).** Still to come: the checks that need the base revision
