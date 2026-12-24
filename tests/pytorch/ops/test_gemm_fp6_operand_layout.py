@@ -25,7 +25,7 @@ import torch
 
 import primus_turbo.pytorch.core.backend as backend_module
 import primus_turbo.pytorch.core.tilescale as TS
-from primus_turbo.flydsl.autotune import runtime as autotune_runtime
+from primus_turbo.common.flydsl.autotune import runtime as autotune_runtime
 from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_op
 from primus_turbo.pytorch.core.backend import (
     BackendType,
@@ -1286,7 +1286,7 @@ def test_kernel_choice_under_capture_is_the_provisional_base(monkeypatch):
 def test_tilescale_scale_slab_is_the_kblk_packed_layout(K):
     """``ts_scale_byte`` (role A; role B at interleave 0 and 4) equals the MXFP4 kernel's packed scale byte at the
     256 tile (``b_nt = a_nt = 4``), which is what the kblk entry reads (interleave 0 for both roles)."""
-    from primus_turbo.flydsl.utils.gemm_helper import mxfp4_packed_scale_byte
+    from primus_turbo.common.flydsl.gemm_tile.gemm_helper import mxfp4_packed_scale_byte
 
     rows = list(range(0, 512, 3)) + [255, 256, 511]
     kblks = list(range(K // 32))

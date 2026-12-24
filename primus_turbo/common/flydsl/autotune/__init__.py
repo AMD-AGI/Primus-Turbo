@@ -14,10 +14,10 @@
 """Kernel-level autotune for the FlyDSL builder ops, switched by ``PRIMUS_TURBO_AUTO_TUNE``. The
 ``@flyc.jit`` ops (rope, swiglu) keep ``mega/tune_utils.autotune`` instead."""
 
-from primus_turbo.flydsl.autotune import runtime
-from primus_turbo.flydsl.autotune.engine import NoWorkingConfig
-from primus_turbo.flydsl.autotune.op import Compile, Op
-from primus_turbo.flydsl.autotune.race import Race, Reference, Refine, staged
+from primus_turbo.common.flydsl.autotune import runtime
+from primus_turbo.common.flydsl.autotune.engine import NoWorkingConfig
+from primus_turbo.common.flydsl.autotune.op import Compile, Op
+from primus_turbo.common.flydsl.autotune.race import Race, Reference, Refine, staged
 
 __all__ = [
     "runtime",

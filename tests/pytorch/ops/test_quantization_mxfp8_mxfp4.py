@@ -107,7 +107,7 @@ def test_secondary_oracles(shape, r4, r8):
     2^-118): there the FlyDSL MXFP8 dual casts to real codes and the HIP row quantizer to zeros. ``_data`` never reaches it."""
     _require_gfx950()
     pytest.importorskip("flydsl")
-    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
+    from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
 
     x = _data(shape, seed=2)
     out = _fused(x, float8_e4m3, r8, r4, 0)
@@ -347,7 +347,7 @@ def test_stochastic_rounding(r4, r8):
     the FlyDSL dual's column cast, and is unbiased."""
     _require_gfx950()
     pytest.importorskip("flydsl")
-    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
+    from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
 
     x = _data((384, 512), seed=12)
     no_sr = ScalingRecipe(use_2d_block=r4.use_2d_block, use_rht=r4.use_rht)

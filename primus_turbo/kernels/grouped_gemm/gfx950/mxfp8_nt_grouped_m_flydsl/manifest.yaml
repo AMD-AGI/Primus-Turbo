@@ -37,11 +37,7 @@ common_deps:
   # Low-level primitives only; the algorithm is in src/.
   - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores
   - flydsl/prims        # LDS barrier, integer helpers, wave-level reads
-legacy_deps:
-  # The engine that times candidates and caches the pick (host only). What is raced is in src/config.py.
-  - primus_turbo.flydsl.autotune
-  - primus_turbo.flydsl.autotune.engine
-  - primus_turbo.flydsl.autotune.policies
+  - flydsl/autotune    # the engine that times candidates and caches the pick; what is raced is in src/config.py
 description: >-
   Grouped-M MXFP8 NT GEMM for MI355X, the forward and the dgrad of a mixture of experts: tiles of
   256 x 256 or 128 x 256 on 2 x 4 waves, two LDS stages per operand half filled two K steps ahead,

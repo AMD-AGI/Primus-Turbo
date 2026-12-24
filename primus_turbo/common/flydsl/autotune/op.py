@@ -24,10 +24,10 @@ import torch
 from flydsl.compiler.jit_function import JitFunction
 from flydsl.compiler.kernel_function import CompilationContext
 
-from primus_turbo.flydsl.autotune import runtime
-from primus_turbo.flydsl.autotune.engine import Entry, Space, Tuner, request_release
-from primus_turbo.flydsl.autotune.policies import Probe
-from primus_turbo.flydsl.utils.launch_cache import run_launcher
+from primus_turbo.common.flydsl.autotune import runtime
+from primus_turbo.common.flydsl.autotune.engine import Entry, Space, Tuner, request_release
+from primus_turbo.common.flydsl.autotune.policies import Probe
+from primus_turbo.common.flydsl.launch_cache.launch_cache import run_launcher
 
 __all__ = ["Build", "Compile", "Op"]
 

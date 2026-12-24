@@ -27,7 +27,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops
-from primus_turbo.flydsl.utils.gemm_helper import (
+from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
     G2SLoader,
     _lane_tbl_count_le,
     _lane_tbl_get,
@@ -40,9 +40,9 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     xcd_band_remap_pid,
     xcd_remap_pid,
 )
-from primus_turbo.flydsl.autotune import Compile, Op, Reference, staged
-from primus_turbo.flydsl.autotune.engine import Entry
-from primus_turbo.flydsl.autotune.policies import NoArgs
+from primus_turbo.common.flydsl.autotune import Compile, Op, Reference, staged
+from primus_turbo.common.flydsl.autotune.engine import Entry
+from primus_turbo.common.flydsl.autotune.policies import NoArgs
 from primus_turbo.common.flydsl.prims.prims import (
     ceildiv,
     ceildiv_pow2,

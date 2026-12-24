@@ -23,7 +23,7 @@ import torch
 
 # isort: off
 # @flyc.kernel resolves these as module globals, not closure cells.
-from primus_turbo.flydsl.utils.gemm_helper import (
+from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
     asm_mma_do,
     block_mn,
     compute_global_swizzle,
@@ -48,9 +48,9 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     XPOSE_SLOT,
     XPOSE_SLOTS,
 )
-from primus_turbo.flydsl.autotune import Compile, Op, Race, Refine, staged
-from primus_turbo.flydsl.autotune.engine import Entry
-from primus_turbo.flydsl.autotune.policies import (
+from primus_turbo.common.flydsl.autotune import Compile, Op, Race, Refine, staged
+from primus_turbo.common.flydsl.autotune.engine import Entry
+from primus_turbo.common.flydsl.autotune.policies import (
     Finite,
     Point,
     RealArgs,

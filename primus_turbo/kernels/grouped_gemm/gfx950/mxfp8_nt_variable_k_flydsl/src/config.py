@@ -8,8 +8,8 @@
 
 from typing import NamedTuple
 
-from primus_turbo.flydsl.autotune import Op, Race
-from primus_turbo.flydsl.autotune.policies import MatchBase
+from primus_turbo.common.flydsl.autotune import Op, Race
+from primus_turbo.common.flydsl.autotune.policies import MatchBase
 
 
 class Config(NamedTuple):

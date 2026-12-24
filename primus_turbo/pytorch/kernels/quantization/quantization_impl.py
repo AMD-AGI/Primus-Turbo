@@ -10,7 +10,7 @@ import torch
 import triton
 
 from primus_turbo.common.logger import logger
-from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import (
+from primus_turbo.common.flydsl.quantization.mxfp8_quant_flydsl import (
     grouped_quant_mxfp8_raw,
     quant_mxfp8_raw,
     quant_mxfp8_raw_batched,
@@ -26,7 +26,7 @@ from primus_turbo.pytorch.core.low_precision import (
     float4_e2m1fn_x2,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.triton.quantization.quant_blockwise import (
+from primus_turbo.common.triton.quantization.quant_blockwise import (
     dequant_fp8_blockwise_for_weight_kernel,
     dequant_fp8_blockwise_kernel,
     quant_fp8_blockwise_dual_kernel,
@@ -66,7 +66,7 @@ def _gfx1250_mxfp8(
             f"gfx1250 MXFP8: the MX GEMM layout (shuffle_scale and shuffle_out on every copy) is "
             f"written from bf16 to E4M3 without SR / RHT, got {x.dtype} -> {out_dtype}, {row}, {col}"
         )
-    from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
+    from primus_turbo.common.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 
     return Q, Q.SHUF_ROW * row.shuffle_out | Q.SHUF_COL * col.shuffle_out
 
@@ -907,7 +907,7 @@ def grouped_quantize_mxfp4_impl(
             and x.dtype in (torch.bfloat16, torch.float16)
         )
         if fly_ok:
-            from primus_turbo.flydsl.quantization.mxfp4_grouped_quant import grouped_quant_mxfp4_raw
+            from primus_turbo.common.flydsl.quantization.mxfp4_grouped_quant import grouped_quant_mxfp4_raw
 
             (
                 rowwise_out,
@@ -956,7 +956,7 @@ def grouped_quantize_mxfp4_impl(
             and x.dtype in (torch.bfloat16, torch.float16)
         )
         if fly_ok:
-            from primus_turbo.flydsl.quantization.mxfp4_grouped_quant import grouped_quant_mxfp4_raw
+            from primus_turbo.common.flydsl.quantization.mxfp4_grouped_quant import grouped_quant_mxfp4_raw
 
             (_, _, colwise_out, colwise_scale, group_lens_padded, group_offs_padded) = (
                 grouped_quant_mxfp4_raw(
@@ -1094,7 +1094,7 @@ def quantize_mxfp4_dual_flydsl_impl(
     (Inductor does not lower an opaque ``ScalingRecipe`` argument of a custom op); stochastic rounding is not taken
     (its seed is host state drawn per call) and shuffled recipes keep the HIP path.
     """
-    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
+    from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
 
     _check_mxfp4_dual_flydsl_operands(x, out_dtype)
     R, C = x.shape
@@ -1181,7 +1181,7 @@ def quantize_mxfp4_impl(
         # 2D [R,C] dense. SR / shuffle / fp16 / unaligned dims fall through to HIP below,
         # as does gfx1250: the kernel is CDNA4-only but check_mxfp4_support accepts (12, 5).
         if x.dtype == torch.bfloat16 and not is_gfx1250():
-            from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import (
+            from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import (
                 dual3_eligible,
                 dual_eligible,
                 flydsl_dual_quant,
@@ -1322,7 +1322,7 @@ def _mxfp8_mxfp4_dual_unfused_reason(
         return "gfx1250 (the one-read kernel is gfx950 only)"
     if row_shuffle_scale or row_shuffle_out or col_shuffle_scale or col_shuffle_out:
         return "a shuffled (preshuffle) recipe"
-    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import dual_eligible
+    from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import dual_eligible
 
     if not dual_eligible(x.shape[0], x.shape[1], ScalingRecipe(), ScalingRecipe()):
         return "dimensions that are not both multiples of 64"
@@ -1338,7 +1338,7 @@ def _mxfp8_mxfp4_dual_fused(
     col_sr: bool,
     scale_rounding_mode: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import flydsl_mxfp8_mxfp4_dual_quant
+    from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import flydsl_mxfp8_mxfp4_dual_quant
 
     return flydsl_mxfp8_mxfp4_dual_quant(
         x,

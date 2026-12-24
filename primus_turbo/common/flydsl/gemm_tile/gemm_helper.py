@@ -51,7 +51,7 @@ from primus_turbo.common.flydsl.prims.prims import (
     umod,
     wait_lgkmcnt,
 )
-from primus_turbo.flydsl.utils.launch_cache import run_compiled  # noqa: F401  re-exported
+from primus_turbo.common.flydsl.launch_cache.launch_cache import run_compiled  # noqa: F401  re-exported
 
 
 def umin(a, b):

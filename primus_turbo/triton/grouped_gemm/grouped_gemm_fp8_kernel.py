@@ -49,12 +49,12 @@ from primus_turbo.triton.grouped_gemm.grouped_gemm_kernel import (
     _chiplet_transform_chunked,
     _grouped_variable_k_gemm_kernel,
 )
-from primus_turbo.triton.utils.origami import (
+from primus_turbo.common.triton.tuning.origami import (
     origama_calculate_lds_usage,
     origama_hardware_info,
     origama_select_params,
 )
-from primus_turbo.triton.utils.triton_knobs_helper import scoped_amd_knobs
+from primus_turbo.common.triton.tuning.triton_knobs_helper import scoped_amd_knobs
 
 _grouped_blockwise_warmed: set = set()
 _grouped_blockwise_vk_warmed: set = set()

@@ -50,8 +50,8 @@ from primus_turbo.triton.grouped_gemm.grouped_gemm_helper import (
     _locate_group,
     _swizzle_tile,
 )
-from primus_turbo.triton.utils.origami import origama_select_params
-from primus_turbo.triton.utils.triton_knobs_helper import scoped_amd_knobs
+from primus_turbo.common.triton.tuning.origami import origama_select_params
+from primus_turbo.common.triton.tuning.triton_knobs_helper import scoped_amd_knobs
 
 # ===============================================================================
 # Hardware constants (lazy init)

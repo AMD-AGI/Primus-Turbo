@@ -1056,7 +1056,7 @@ def create_quantized_weight(
         return weight_scaling_recipe
 
     if _mxfp8_expert_weight_k_blocked(weight, dest_dtype, quant_config, need_weight_transpose_cache):
-        from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import (
+        from primus_turbo.common.flydsl.quantization.mxfp8_quant_flydsl import (
             quant_mxfp8_raw_batched,
         )
 

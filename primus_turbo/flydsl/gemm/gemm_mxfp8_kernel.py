@@ -32,7 +32,7 @@ import torch
 
 # isort: off
 # @flyc.kernel resolves these as module globals, not closure cells.
-from primus_turbo.flydsl.utils.gemm_helper import (
+from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
     block_mn,
     build_preshuffle_ab_kernel,
     compute_global_swizzle,
@@ -56,11 +56,11 @@ from primus_turbo.flydsl.utils.gemm_helper import (
 )
 from primus_turbo.common.flydsl.prims.prims import _lds_barrier, ceildiv
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops
-from primus_turbo.flydsl.utils.launch_cache import run_launcher
-from primus_turbo.flydsl.autotune import Compile, NoWorkingConfig, Op, Race, Refine
-from primus_turbo.flydsl.autotune.engine import Entry
-from primus_turbo.flydsl.autotune.policies import Point, Synthetic
-from primus_turbo.flydsl.autotune.race import staged
+from primus_turbo.common.flydsl.launch_cache.launch_cache import run_launcher
+from primus_turbo.common.flydsl.autotune import Compile, NoWorkingConfig, Op, Race, Refine
+from primus_turbo.common.flydsl.autotune.engine import Entry
+from primus_turbo.common.flydsl.autotune.policies import Point, Synthetic
+from primus_turbo.common.flydsl.autotune.race import staged
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx

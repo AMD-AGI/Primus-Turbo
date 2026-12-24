@@ -15,7 +15,7 @@ def _rewritten_call():
     """Marks the profile runs below, whose group layout is not the caller's, so a FlyDSL kernel
     tune on the call's own arguments waits for a real call (see ``runtime.rewritten_call``)."""
     try:
-        from primus_turbo.flydsl.autotune.runtime import rewritten_call
+        from primus_turbo.common.flydsl.autotune.runtime import rewritten_call
     except ImportError:
         return contextlib.nullcontext()
     return rewritten_call()

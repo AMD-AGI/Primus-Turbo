@@ -188,7 +188,7 @@ def reset_cold() -> None:
     torch.cuda.synchronize()
     AutoKernelDispatcher.clear_all_caches()
     try:
-        from primus_turbo.flydsl.autotune import runtime
+        from primus_turbo.common.flydsl.autotune import runtime
 
         runtime.clear()
     except ImportError:

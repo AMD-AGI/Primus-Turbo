@@ -3,3 +3,5 @@
 #
 # See LICENSE for license information.
 ###############################################################################
+
+"""The component common/flydsl/launch_cache; see component.yaml."""

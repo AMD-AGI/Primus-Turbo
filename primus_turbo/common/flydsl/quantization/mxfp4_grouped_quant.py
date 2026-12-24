@@ -35,7 +35,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops
-from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import (
+from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import (
     _SR_COL_SALT,
     _compute_scale_native,
     _cvt_microblock_to_fp4,
@@ -46,7 +46,7 @@ from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import (
     _sr_hash,
     vf_exp_up,
 )
-from primus_turbo.flydsl.utils.gemm_helper import (
+from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
     _readfirstlane_i32,
     make_row_band_resource,
     xcd_remap_pid,

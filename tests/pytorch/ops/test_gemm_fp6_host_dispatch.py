@@ -24,7 +24,7 @@ import torch
 from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel as G4
 from primus_turbo.flydsl.gemm import gemm_mxfp6_hybrid_kernel as K6
 from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_op
-from primus_turbo.flydsl.utils import gemm_helper as gemm_helper
+from primus_turbo.common.flydsl.gemm_tile import gemm_helper as gemm_helper
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -271,7 +271,7 @@ def test_fp4_replay_steps_aside_when_the_entry_is_repicked(monkeypatch):
     """A replay holds the launch of one picked entry and one N-tile option: once the op no longer holds that entry
     for the key, the full call runs (and records the launch it then makes). A replay asking for the other N-tile
     option misses, and a call at another tiles-per-WG cap records nothing."""
-    from primus_turbo.flydsl.autotune.engine import Entry
+    from primus_turbo.common.flydsl.autotune.engine import Entry
 
     m, n, k = 512, 768, 1024
     a8 = torch.zeros((m, k // 2), dtype=torch.int8, device="cuda")
@@ -302,7 +302,7 @@ def test_fp4_replay_steps_aside_when_the_entry_is_repicked(monkeypatch):
 @requires_gfx950
 def test_fp4_replay_records_go_with_autotune_clear():
     """``runtime.clear()`` forgets the picks and the replay records with them (no retired entry kept alive)."""
-    from primus_turbo.flydsl.autotune import runtime as autotune_runtime
+    from primus_turbo.common.flydsl.autotune import runtime as autotune_runtime
 
     m, n, k = 512, 768, 1024
     a8 = torch.zeros((m, k // 2), dtype=torch.int8, device="cuda")

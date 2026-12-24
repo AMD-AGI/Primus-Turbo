@@ -19,7 +19,7 @@ import torch
 
 import primus_turbo.common.envs as envs
 from primus_turbo.common.logger import logger
-from primus_turbo.triton.utils.origami import origami_clear_caches
+from primus_turbo.common.triton.tuning.origami import origami_clear_caches
 
 __all__ = [
     "BackendChoice",

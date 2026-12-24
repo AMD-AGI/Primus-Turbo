@@ -13,7 +13,7 @@ import textwrap
 
 import pytest
 
-from primus_turbo.flydsl.utils import launch_cache
+from primus_turbo.common.flydsl.launch_cache import launch_cache
 
 
 def _tree(root, files):

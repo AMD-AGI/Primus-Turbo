@@ -24,7 +24,7 @@ box, so everything it would normally get right for its own code has to be stated
 * **counters**: the block starts and ends with ``s_waitcnt vmcnt(0) lgkmcnt(0)`` (``drain_before`` /
   ``drain_after``) -- its own waits assume an empty queue, and the compiler's waits after it do not know
   about loads it leaves in flight. A block built with ``drain_after=False`` must drain its register-writing
-  loads itself: :func:`primus_turbo.flydsl.utils.asm_check.loads_in_flight_at_exit` checks it at build time
+  loads itself: :func:`primus_turbo.common.flydsl.asm.asm_check.loads_in_flight_at_exit` checks it at build time
   (LLVM reuses the destination registers of a load it cannot see, and the late return overwrites them);
 * **wait states**: LLVM's hazard recognizer does not look inside the block, so the block pads its own head
   and tail (``pad_before`` / ``pad_after``: an ``int`` or ``"auto"`` = what :func:`required_pads` computes
@@ -40,7 +40,7 @@ box, so everything it would normally get right for its own code has to be stated
   kernel that closes over the block is keyed on all of it by FlyDSL (which keys closures of type str / tuple /
   scalar only, by repr; dicts, dataclasses and other objects are skipped);
 * **checkers** (``checks=``): callables ``fn(block, info) -> [error, ...]`` run at build time (CPU
-  interpreters such as :mod:`primus_turbo.flydsl.utils.asm_check` plug in here).
+  interpreters such as :mod:`primus_turbo.common.flydsl.asm.asm_check` plug in here).
 
 Everything except :func:`emit` is plain Python (no FlyDSL / torch import), so generators and their checks run
 on any CPU.
@@ -53,7 +53,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, NamedTuple, Optional, Sequence, Tuple, Union
 
-from primus_turbo.flydsl.utils.asm_check import exit_drained
+from primus_turbo.common.flydsl.asm.asm_check import exit_drained
 
 __all__ = [
     "AsmBlock",

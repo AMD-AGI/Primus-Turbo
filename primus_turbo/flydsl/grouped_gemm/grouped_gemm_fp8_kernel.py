@@ -49,12 +49,12 @@ from primus_turbo.common.flydsl.prims.prims import (
     uindex,
     umod,
 )
-from primus_turbo.flydsl.autotune import Compile, Op, Race, Refine
-from primus_turbo.flydsl.autotune import runtime as autotune_runtime
-from primus_turbo.flydsl.autotune.engine import Entry
-from primus_turbo.flydsl.autotune.policies import INF, RAISE, Bench, NoArgs, Point, Synthetic
-from primus_turbo.flydsl.autotune.race import Reference, staged
-from primus_turbo.flydsl.utils.gemm_helper import (
+from primus_turbo.common.flydsl.autotune import Compile, Op, Race, Refine
+from primus_turbo.common.flydsl.autotune import runtime as autotune_runtime
+from primus_turbo.common.flydsl.autotune.engine import Entry
+from primus_turbo.common.flydsl.autotune.policies import INF, RAISE, Bench, NoArgs, Point, Synthetic
+from primus_turbo.common.flydsl.autotune.race import Reference, staged
+from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
     G2SLoader,
     Mfma16x16x128,
     S2RLoader,

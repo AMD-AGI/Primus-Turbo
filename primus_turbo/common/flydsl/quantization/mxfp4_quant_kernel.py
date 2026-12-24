@@ -34,7 +34,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops
 from primus_turbo.common.flydsl.prims.prims import _DPP_QUAD_SWAP1, _DPP_QUAD_SWAP2, _res_of
-from primus_turbo.flydsl.utils.gemm_helper import mxfp4_packed_scale_byte, xcd_remap_pid
+from primus_turbo.common.flydsl.gemm_tile.gemm_helper import mxfp4_packed_scale_byte, xcd_remap_pid
 
 _OOB = 0x7FFFFFFF  # word offset past any SRD -> buffer_load returns 0 / buffer_store dropped
 
@@ -309,7 +309,7 @@ def _fp8_row_params(row_fp8):
     """``(val_to_add, ep_sub, sat bound, packed f32->fp8 cvt)`` of ``row_fp8`` ('e4m3' or 'e5m2')."""
     if row_fp8 not in ("e4m3", "e5m2"):
         raise ValueError(f"row_fp8 must be 'e4m3' or 'e5m2', got {row_fp8!r}")
-    from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import fp8_params
+    from primus_turbo.common.flydsl.quantization.mxfp8_quant_flydsl import fp8_params
 
     return fp8_params(row_fp8)
 
@@ -327,7 +327,7 @@ def _cvt_microblock_to_fp8(vf, e, row_fp8):
     [-127, 121] for every finite or NaN amax, so (127 - e) << 23 is always a normal float. A block with
     e == -127 (E8M0 byte 0, amax below about 2^-118) casts to signed zeros, as the HIP quantizer does
     (its byte-0 scale is an exact +0.0, so every value clamps to zero); ``mxfp8_quant_flydsl``'s dual casts such a block to real codes."""
-    from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import _sat
+    from primus_turbo.common.flydsl.quantization.mxfp8_quant_flydsl import _sat
 
     _, _, bound, cvt = _fp8_row_params(row_fp8)
     inv = arith.bitcast(T.f32, arith.select(e > -127, (127 - e) << 23, fx.Int32(0)))

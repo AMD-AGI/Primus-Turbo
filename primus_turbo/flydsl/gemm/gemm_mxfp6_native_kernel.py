@@ -83,8 +83,8 @@ from flydsl.expr.typing import Vector as Vec
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops
 from primus_turbo.common.flydsl.prims.prims import ceildiv
 from primus_turbo.common.logger import logger
-from primus_turbo.flydsl.autotune.policies import robust_time
-from primus_turbo.flydsl.utils.gemm_helper import (
+from primus_turbo.common.flydsl.autotune.policies import robust_time
+from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
     G2SLoader,
     StoreCPerTensor,
     block_mn,

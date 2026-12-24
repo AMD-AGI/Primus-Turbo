@@ -1,0 +1,4 @@
+owner: turbo-core
+description: >-
+  Host-side choice of tile sizes from the hardware limits (origami), and the scope that sets the
+  AMD compiler knobs of Triton for one compilation.

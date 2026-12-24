@@ -15,8 +15,8 @@ import textwrap
 
 import pytest
 
-from primus_turbo.flydsl.utils import asm_block as AB
-from primus_turbo.flydsl.utils import asm_check as AC
+from primus_turbo.common.flydsl.asm import asm_block as AB
+from primus_turbo.common.flydsl.asm import asm_check as AC
 
 try:
     import torch  # noqa: F401
@@ -602,7 +602,7 @@ _TOY_KERNEL = textwrap.dedent(
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     import torch
-    from primus_turbo.flydsl.utils import asm_block as AB
+    from primus_turbo.common.flydsl.asm import asm_block as AB
 
     class _Stream:
         cuda_stream = 0

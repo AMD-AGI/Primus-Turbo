@@ -20,7 +20,7 @@ import weakref
 import pytest
 import torch
 
-from primus_turbo.flydsl.autotune import (
+from primus_turbo.common.flydsl.autotune import (
     Compile,
     NoWorkingConfig,
     Op,
@@ -29,9 +29,9 @@ from primus_turbo.flydsl.autotune import (
     policies,
     staged,
 )
-from primus_turbo.flydsl.autotune import runtime as rt
-from primus_turbo.flydsl.autotune.engine import Entry, Space, Tuner
-from primus_turbo.flydsl.autotune.policies import (
+from primus_turbo.common.flydsl.autotune import runtime as rt
+from primus_turbo.common.flydsl.autotune.engine import Entry, Space, Tuner
+from primus_turbo.common.flydsl.autotune.policies import (
     RAISE,
     Bench,
     Check,
@@ -676,7 +676,7 @@ class _FakeJit(Jit):
 def fake_flyc(monkeypatch):
     """``Compile`` on host launches: ``_FakeJit`` stands in for ``@flyc.jit`` and flyc.compile
     calls it once on the arguments it is handed."""
-    from primus_turbo.flydsl.autotune import op as op_mod
+    from primus_turbo.common.flydsl.autotune import op as op_mod
 
     compiled = []
 
@@ -945,7 +945,7 @@ def test_op_accumulate_folds_in_once(enabled):
 @requires_gfx950
 @pytest.mark.parametrize("shape, layout, op", OP_CASES)
 def test_op_retunes_after_clear(shape, layout, op, raw_calls, monkeypatch, tmp_path):
-    from primus_turbo.flydsl.autotune import op as op_mod
+    from primus_turbo.common.flydsl.autotune import op as op_mod
 
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     rt.force(True)

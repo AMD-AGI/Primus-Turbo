@@ -30,7 +30,7 @@ KERNELS = {
     "grouped_gemm.mxfp8.nt": "primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src.entry",
     "grouped_gemm.mxfp8.variable_k": "primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src.entry",
     # MXFP8 quantizers: the operands of the MX GEMMs
-    "quantization.mxfp8": "primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel",
+    "quantization.mxfp8": "primus_turbo.common.flydsl.quantization.gfx1250.mxfp8_quant_kernel",
 }
 
 # Implementation-layer modules (primus_turbo/pytorch/kernels) that carry the tag: none, the ops dispatch to the Cells.

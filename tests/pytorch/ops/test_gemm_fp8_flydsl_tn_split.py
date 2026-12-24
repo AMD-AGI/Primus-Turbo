@@ -26,7 +26,7 @@ from primus_turbo.pytorch.ops import gemm_fp8
 from tests.pytorch.test_utils import compute_snr
 
 kern = pytest.importorskip("primus_turbo.flydsl.gemm.gemm_fp8_kernel")
-rt = pytest.importorskip("primus_turbo.flydsl.autotune.runtime")
+rt = pytest.importorskip("primus_turbo.common.flydsl.autotune.runtime")
 
 torch.manual_seed(42)
 

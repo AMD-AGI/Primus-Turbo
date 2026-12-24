@@ -39,7 +39,7 @@ from primus_turbo.triton.grouped_gemm.grouped_gemm_kernel import (
     NUM_XCDS,
     _chiplet_transform_chunked,
 )
-from primus_turbo.triton.utils.triton_knobs_helper import scoped_amd_knobs
+from primus_turbo.common.triton.tuning.triton_knobs_helper import scoped_amd_knobs
 
 # E8M0 block size: one scale per 1x32 logical-element block (same as MXFP8).
 # tl.dot_scaled consumes the "e2m1" FP4 format string (inlined in the kernels;

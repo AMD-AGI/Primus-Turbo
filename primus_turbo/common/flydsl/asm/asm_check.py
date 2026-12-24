@@ -420,7 +420,7 @@ def loads_in_flight_at_exit(lines: Sequence[str]) -> dict:
     falling off the end of ``lines`` and a branch to a label outside them; ``s_endpgm`` is not an exit (the
     wave is gone). A load that writes LDS (``buffer_load ... lds``) or memory is not a register-writing load.
     """
-    from primus_turbo.flydsl.utils.asm_block import _labels, _split, _target
+    from primus_turbo.common.flydsl.asm.asm_block import _labels, _split, _target
 
     lines = list(lines)
     names = _labels(lines)

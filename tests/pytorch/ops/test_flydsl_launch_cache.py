@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``primus_turbo.flydsl.utils.launch_cache``: one ``flyc.compile`` per key, a key that covers what
+"""``primus_turbo.common.flydsl.launch_cache.launch_cache``: one ``flyc.compile`` per key, a key that covers what
 the trace bakes in, and no direct ``@flyc.jit`` call on a cache hit."""
 
 import functools
@@ -21,7 +21,7 @@ from primus_turbo.common.flydsl.buffer_ops.buffer_ops import (
     buffer_store,
     create_buffer_resource,
 )
-from primus_turbo.flydsl.utils import launch_cache
+from primus_turbo.common.flydsl.launch_cache import launch_cache
 
 _THREADS = 64
 

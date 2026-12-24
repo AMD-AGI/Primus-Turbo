@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""gfx1250 MXFP8 quantization kernels (primus_turbo/flydsl/quantization/gfx1250/mxfp8_quant_kernel.py) against the
+"""gfx1250 MXFP8 quantization kernels (primus_turbo/common/flydsl/quantization/gfx1250/mxfp8_quant_kernel.py) against the
 recipe reference tests/pytorch/ref/mxfp8_ref.py, bit for bit (reference on the CPU: IEEE denormals, no device pow).
 Each case compiles its own kernel (widths, expert counts, layouts and producers are compile-time), so every feature
 appears in a few cases rather than in a full sweep: K / M tails (K % 128, K % 8, M % 128 / 32 / 16), 2-D blocks,
@@ -28,7 +28,7 @@ from tests.pytorch.ref.mxfp8_ref import mx_input as _x
 pytestmark = pytest.mark.skipif(not is_gfx1250(), reason="gfx1250 kernels")
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs the GPU")
 if is_gfx1250():
-    from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
+    from primus_turbo.common.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 
 # The kernels' layout bits (SHUF_ROW, SHUF_COL = 4, 8: that copy's codes in 16x16 blocks). Every MX GEMM operand
 # copy is in 16x16 blocks (OPND: ops.utils' MX_A / MX_B / MX_W); row-major copies (ROWS, and COLS16: only the column

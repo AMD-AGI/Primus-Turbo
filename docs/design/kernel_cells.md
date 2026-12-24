@@ -177,7 +177,7 @@ to the order of work and the judgment calls; the rules themselves are in
 | DeepEP / ZeroEP / MegaMoE: a runtime plus the kernels that use it | one Cell with named entries and an explicit runtime context |
 | `primus_turbo/pytorch/ops`, `primus_turbo/jax`, autograd, `csrc/pytorch`, `csrc/jax` (XLA FFI) | unchanged, outside Cells: the frontends call Cells |
 | `benchmark/ops/training/bench_<op>_turbo.py` | the Cell's `benchmark/` (operator-level benchmarks stay) |
-| Primitives in `primus_turbo/flydsl/utils/`, `primus_turbo/triton/utils/` (instruction wrappers, buffer and LDS access, barriers) | components under `primus_turbo/common/<technology>/` (`flydsl/buffer_ops` and `flydsl/prims` exist, as copies; the originals stay in place for the existing kernels); a primitive that is not a component yet is listed in the Cell's `legacy_deps` |
+| Primitives in `primus_turbo/flydsl/utils/`, `primus_turbo/common/triton/tuning/` (instruction wrappers, buffer and LDS access, barriers) | components under `primus_turbo/common/<technology>/` (`flydsl/buffer_ops` and `flydsl/prims` exist, as copies; the originals stay in place for the existing kernels); a primitive that is not a component yet is listed in the Cell's `legacy_deps` |
 | Algorithm in those trees: tiles, main loops, pipelines, tile selection and tuning heuristics | copied into each Cell that uses it, with `provenance`; never a component |
 | `primus_turbo/pytorch/kernels/**/_impl.py` dispatch | stays; the backends of the bf16 GEMM dispatcher offer their Cells when `PRIMUS_TURBO_KERNEL_CELLS` is on, the others not yet |
 
@@ -485,7 +485,7 @@ any toolchain exists:
 - A record's source hash covers the Cell's own files and the components it uses, not its
   `legacy_deps`: a change there is not visible in the hash, and the record's commit is what
   identifies that code.
-- In the existing tree, `primus_turbo.triton.utils.origami` and `triton_knobs_helper` can only be
+- In the existing tree, `primus_turbo.common.triton.tuning.origami` and `triton_knobs_helper` can only be
   imported after `primus_turbo.pytorch` (an import cycle). The pilot does not depend on them: tile
   selection and compiler knobs are algorithm, so it carries its own copies.
 - `legacy_deps` is checked for implementation imports of Python modules. Native includes of the

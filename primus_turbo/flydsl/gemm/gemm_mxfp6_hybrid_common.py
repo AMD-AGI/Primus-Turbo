@@ -41,7 +41,7 @@ with ``layout="kblk"`` and a tilescale kernel read the same bytes. **tilescale**
 
 from typing import Dict, List, NamedTuple, Sequence, Tuple
 
-from primus_turbo.flydsl.utils.asm_block import fill_hazards, operand_kinds
+from primus_turbo.common.flydsl.asm.asm_block import fill_hazards, operand_kinds
 
 # ── geometry ─────────────────────────────────────────────────────────────────────────────────────────────────────
 BM = BN = 256

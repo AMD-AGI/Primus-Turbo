@@ -119,7 +119,7 @@ from primus_turbo.flydsl.gemm.gemm_mxfp6_hybrid_common import (
     c1_g2s_src,
     c1_read_off,
 )
-from primus_turbo.flydsl.utils.gemm_helper import (
+from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
     address_kernel,
     current_stream,
     ir_value,

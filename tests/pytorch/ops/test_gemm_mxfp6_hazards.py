@@ -7,7 +7,7 @@
 """Wait states inside the generated MXFP6 asm blocks (CPU only).
 
 LLVM's hazard recognizer does not look inside an inline-asm block, so a generator pads its own text. This runs the
-gfx950 hazard rules of ``primus_turbo.flydsl.utils.asm_block`` (LLVM's ``GCNHazardRecognizer`` rules, with the pass
+gfx950 hazard rules of ``primus_turbo.common.flydsl.asm.asm_block`` (LLVM's ``GCNHazardRecognizer`` rules, with the pass
 count of the f8f6f4 MFMAs taken from their cbsz / blgp formats) over the text of every block the MXFP6 GEMMs generate:
 
 * the aiter-layout / kblk entry (``gemm_mxfp6_hybrid_asm.mxfp6_hybrid_asm``): both layouts, with and without a
@@ -26,8 +26,8 @@ import pytest
 
 from primus_turbo.flydsl.gemm import gemm_mxfp6_hybrid_asm as M
 from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_asm as T
-from primus_turbo.flydsl.utils import asm_block as AB
-from primus_turbo.flydsl.utils import asm_check as AC
+from primus_turbo.common.flydsl.asm import asm_block as AB
+from primus_turbo.common.flydsl.asm import asm_check as AC
 
 
 def _lines(text: str) -> list:

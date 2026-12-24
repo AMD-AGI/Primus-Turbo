@@ -1,0 +1,5 @@
+owner: turbo-core
+description: >-
+  Launches FlyDSL programs through the object compiled for them: a cache per process, and one on
+  disk that is keyed on the sources of the kernel, so that a new process does not compile again.
+  Host only.

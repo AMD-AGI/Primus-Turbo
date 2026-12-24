@@ -17,8 +17,8 @@ check; a staged search is a :class:`Reference` or a first :class:`Refine`, then 
 
 from typing import Callable, NamedTuple, Optional, Union
 
-from primus_turbo.flydsl.autotune.engine import Space
-from primus_turbo.flydsl.autotune.policies import (
+from primus_turbo.common.flydsl.autotune.engine import Space
+from primus_turbo.common.flydsl.autotune.policies import (
     RAISE,
     Bench,
     Check,
@@ -46,7 +46,7 @@ class Race:
     """One race: ``bench`` times the candidates, then the fastest that passes ``check`` wins.
 
     Build one with :meth:`interleaved` (every candidate inside one shared set of windows) or around
-    any :class:`~primus_turbo.flydsl.autotune.policies.Bench`. Selection and check:
+    any :class:`~primus_turbo.common.flydsl.autotune.policies.Bench`. Selection and check:
 
     * ``margin`` < 1: the first candidate (the base, or the previous step's pick) stays unless
       another beats it by that factor;
@@ -84,7 +84,7 @@ class Race:
     def interleaved(
         cls, passes, iters, *, warmup=0, warmup_rounds=True, ramp=0, palindrome=True, visit=(0, 1), **select
     ) -> "Race":
-        """:class:`~primus_turbo.flydsl.autotune.policies.Interleaved`; ``visit`` = its
+        """:class:`~primus_turbo.common.flydsl.autotune.policies.Interleaved`; ``visit`` = its
         ``(visit_warmup, visit_reps)``."""
         bench = Interleaved(
             passes,

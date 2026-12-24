@@ -7,7 +7,7 @@
 """
 Origami analytical GEMM config selection utilities.
 
-Copied from ``primus_turbo/triton/utils/origami.py`` (see ``provenance`` in the manifest): tile
+Copied from ``primus_turbo/common/triton/tuning/origami.py`` (see ``provenance`` in the manifest): tile
 selection is part of this Cell's algorithm, so the Cell keeps its own copy. Changed: ``is_gfx950``
 comes from the Cell, and the fallback warning uses ``warnings`` instead of the package logger.
 

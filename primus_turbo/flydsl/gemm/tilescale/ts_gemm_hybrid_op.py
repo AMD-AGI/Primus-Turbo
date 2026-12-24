@@ -26,7 +26,7 @@ Tilescale FP6 operands (``primus_turbo.pytorch.core.tilescale``) are read by two
 
 Both round each output once (fp32 sum, ``+ bias`` in fp32, one RNE to bf16) and give the same bits.
 
-Which one runs is FlyDSL kernel-level autotune (``primus_turbo.flydsl.autotune``, op ``gemm_mxfp6_tilescale``):
+Which one runs is FlyDSL kernel-level autotune (``primus_turbo.common.flydsl.autotune``, op ``gemm_mxfp6_tilescale``):
 
 * candidates: the tilescale kernel where the caller says one serves the shape (``ts_kcls``), and ``kblk`` with one
   tile per workgroup (the only kind it has) where it takes the shape;
@@ -46,9 +46,9 @@ from typing import Optional
 
 import torch
 
-from primus_turbo.flydsl.autotune import Op, Race, Refine, staged
-from primus_turbo.flydsl.autotune.engine import Entry
-from primus_turbo.flydsl.autotune.policies import Point, Probe, ReferenceCheck
+from primus_turbo.common.flydsl.autotune import Op, Race, Refine, staged
+from primus_turbo.common.flydsl.autotune.engine import Entry
+from primus_turbo.common.flydsl.autotune.policies import Point, Probe, ReferenceCheck
 from primus_turbo.flydsl.gemm.gemm_mxfp6_hybrid_kernel import (
     gemm_mxfp6_check_shape,
     gemm_mxfp6_kblk_launch,
