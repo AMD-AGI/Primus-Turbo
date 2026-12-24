@@ -10,9 +10,7 @@ from typing import Optional, Union
 import torch
 
 from primus_turbo.pytorch.core import grad_ownership
-from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
     grouped_gemm_impl,
     grouped_gemm_variable_k_accum_impl,
@@ -22,6 +20,7 @@ from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
     default_grouped_backend,
     group_offs_from_lens,
 )
+from primus_turbo.pytorch.ops.gemm import gemm_accum_impl, gemm_impl
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 from primus_turbo.pytorch.ops.wgrad_merge import merge_group, merge_grouped_rows
 
@@ -105,9 +104,7 @@ class GroupedGemmFunc(torch.autograd.Function):
                 # No token routed to the expert: hipBLASLt finds no algorithm for an M=0 GEMM.
                 out = a.new_zeros(0, b_2d.size(0) if trans_b else b_2d.size(1))
             else:
-                out = gemm_impl(
-                    a, False, b_2d, trans_b, a.dtype, False, default_backend=BackendType.HIPBLASLT.value
-                )
+                out = gemm_impl(a, False, b_2d, trans_b, a.dtype, False)
         else:
             out = grouped_gemm_impl(
                 a,
@@ -147,39 +144,14 @@ class GroupedGemmFunc(torch.autograd.Function):
         elif len(group_lens) == 1:
             assert b.size(0) == 1, f"Expected first dimension to be 1, got {b.size(0)}"
             b_2d = b.squeeze(0)
-            grad_a = gemm_impl(
-                grad_out,
-                False,
-                b_2d,
-                not ctx.trans_b,
-                a.dtype,
-                ctx.trans_a,
-                default_backend=BackendType.HIPBLASLT.value,
-            )
+            grad_a = gemm_impl(grad_out, False, b_2d, not ctx.trans_b, a.dtype, ctx.trans_a)
             if ctx.fuse_bgrad_accum:
                 # main_grad matches b's [1, ...] shape; the dense GEMM writes 2D, and
                 # squeeze(0) is a view so the accumulation lands in the real buffer.
-                gemm_accum_impl(
-                    a,
-                    True,
-                    grad_out,
-                    False,
-                    b.dtype,
-                    ctx.trans_b,
-                    out=ctx.main_grad.squeeze(0),
-                    default_backend=BackendType.HIPBLASLT.value,
-                )
+                gemm_accum_impl(a, True, grad_out, False, b.dtype, ctx.trans_b, out=ctx.main_grad.squeeze(0))
                 grad_b = _get_dummy_wgrad(b.shape, b.dtype)
             else:
-                grad_b = gemm_impl(
-                    a,
-                    True,
-                    grad_out,
-                    False,
-                    b.dtype,
-                    ctx.trans_b,
-                    default_backend=BackendType.HIPBLASLT.value,
-                ).view(b.size())
+                grad_b = gemm_impl(a, True, grad_out, False, b.dtype, ctx.trans_b).view(b.size())
         else:
             grad_a = grouped_gemm_impl(
                 grad_out,

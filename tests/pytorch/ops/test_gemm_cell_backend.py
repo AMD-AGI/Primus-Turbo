@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Kernel Cells in the GEMM dispatch (``kernels/gemm/gemm_cell.py``): the three selection modes, what
+"""Kernel Cells in the GEMM dispatch (``kernels/gemm/dispatch_cells.py``): the three selection modes, what
 auto-tune times and caches, and the kernel the dispatch report names."""
 
 import pytest
@@ -13,6 +13,14 @@ import torch
 import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.kernels import _build
+from primus_turbo.kernels.gemm import dispatch_cells
+from primus_turbo.kernels.gemm.dispatch import (
+    _GEMM_BACKENDS,
+    GEMMHipBLASLtBackend,
+    GEMMKernelDispatcher,
+    GEMMTritonBackend,
+)
+from primus_turbo.kernels.gemm.dispatch_cells import set_kernel_cells
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -21,15 +29,7 @@ from primus_turbo.pytorch.core.backend import (
     dispatch_report,
     reset_dispatch_report,
 )
-from primus_turbo.pytorch.kernels.gemm import gemm_cell
-from primus_turbo.pytorch.kernels.gemm.gemm_cell import set_kernel_cells
-from primus_turbo.pytorch.kernels.gemm.gemm_impl import (
-    _GEMM_BACKENDS,
-    GEMMHipBLASLtBackend,
-    GEMMKernelDispatcher,
-    GEMMTritonBackend,
-    gemm_accum_impl,
-)
+from primus_turbo.pytorch.ops.gemm import gemm_accum_impl
 from tests.pytorch.test_utils import get_tolerances
 
 if not torch.cuda.is_available():
@@ -55,9 +55,9 @@ FLYDSL = "gemm/gfx950/bf16_nt_one_group_flydsl"
 def only_the_cells_of_this_file(monkeypatch):
     """The tests name the Cell they expect. A Cell added later, maybe with narrower shapes, is no
     candidate here, so adding one edits nothing in this file."""
-    real = gemm_cell._automatic
+    real = dispatch_cells._automatic
     monkeypatch.setattr(
-        gemm_cell,
+        dispatch_cells,
         "_automatic",
         lambda cell: cell.kernel_id in (HIPBLASLT, HIPKITTENS, TRITON, FLYDSL) and real(cell),
     )
@@ -182,7 +182,7 @@ def refuse(kernel_id, layout):
 @pytest.mark.parametrize("mode", ["default", "backend pin", "kernel pin"])
 def test_a_cell_that_refuses_a_call_it_supports_is_an_error_in_every_mode(monkeypatch, mode):
     """Not a silent run of another kernel, which the report would then name wrongly."""
-    monkeypatch.setattr(gemm_cell, "_entry", refuse)
+    monkeypatch.setattr(dispatch_cells, "_entry", refuse)
     cells(True, BackendType.HIPBLASLT if mode == "backend pin" else None)
     if mode == "kernel pin":
         GlobalBackendManager.set_gemm_backend(kernel=HIPBLASLT, precision=BF16_GROUP)
@@ -292,14 +292,14 @@ def test_auto_tune_runs_the_winner_and_reports_its_backend():
 def test_auto_tune_never_times_another_kernel_in_place_of_a_cell(monkeypatch):
     """A Cell that fails while it is timed is out of the race. It used to pass the call on, and the
     time of another kernel would have been its result."""
-    entry = gemm_cell._entry
+    entry = dispatch_cells._entry
     ran = []
 
     def broken(kernel_id, layout):
         ran.append(kernel_id)
         return refuse(kernel_id, layout) if kernel_id == HIPKITTENS else entry(kernel_id, layout)
 
-    monkeypatch.setattr(gemm_cell, "_entry", broken)
+    monkeypatch.setattr(dispatch_cells, "_entry", broken)
     for backend in (GEMMHipBLASLtBackend, GEMMTritonBackend):
         monkeypatch.setattr(backend, "execute", staticmethod(lambda **kwargs: pytest.fail("ran for a Cell")))
     cells((HIPKITTENS,))
@@ -307,7 +307,7 @@ def test_auto_tune_never_times_another_kernel_in_place_of_a_cell(monkeypatch):
     monkeypatch.setattr(
         GEMMKernelDispatcher,
         "_tune_candidates",
-        classmethod(lambda cls, **kwargs: [gemm_cell.cell_backend(HIPKITTENS)]),
+        classmethod(lambda cls, **kwargs: [dispatch_cells.cell_backend(HIPKITTENS)]),
     )
     assert GEMMKernelDispatcher.tune(**kw(a, b)) is None and set(ran) == {HIPKITTENS}
 
@@ -333,7 +333,7 @@ def test_the_tune_key_has_what_decides_the_implementation():
     assert GEMMKernelDispatcher.make_key(**kw(a.clone(), b.clone())) == keys["plain"]
     # a winner of the plain call that takes contiguous operands only is not used for the strided one
     GlobalBackendManager.set_auto_tune(True)
-    GEMMKernelDispatcher._cache.put(keys["plain"], gemm_cell.cell_backend(HIPKITTENS))
+    GEMMKernelDispatcher._cache.put(keys["plain"], dispatch_cells.cell_backend(HIPKITTENS))
     result = GEMMKernelDispatcher.dispatch(BackendChoice(backend=BackendType.TRITON), **calls["strided"])
     torch.testing.assert_close(result, a @ b.T, **get_tolerances(torch.bfloat16))
     assert HIPKITTENS not in kernels_run()
@@ -347,7 +347,7 @@ def test_auto_tune_of_one_op_does_not_accumulate_the_race(on):
     GlobalBackendManager.set_gemm_backend(auto_tune=True, precision=BF16_GROUP)
     a, b = operands(256, 128, 192, "TN", torch.bfloat16)
     out = torch.ones((256, 128), dtype=torch.float32, device="cuda")
-    gemm_accum_impl(a, True, b, False, torch.bfloat16, False, out, BackendType.HIPBLASLT.value)
+    gemm_accum_impl(a, True, b, False, torch.bfloat16, False, out)
     torch.testing.assert_close(out, 1 + a.float().T @ b.float(), rtol=1e-2, atol=1e-2)
 
 
@@ -375,7 +375,7 @@ def test_a_kernel_id_pins_one_cell():
     GlobalBackendManager.set_auto_tune(True)  # not even timed for it
     out = torch.zeros((512, 258), dtype=torch.bfloat16, device="cuda")
     with pytest.raises(ValueError, match="does not accumulate"):
-        gemm_accum_impl(a, False, b, True, torch.bfloat16, False, out, BackendType.HIPBLASLT.value)
+        gemm_accum_impl(a, False, b, True, torch.bfloat16, False, out)
     assert not out.any() and kernels_run() == {TRITON: 1}
 
 
@@ -408,7 +408,7 @@ def test_supports_keeps_a_cell_out_before_it_is_called(monkeypatch):
         raise AssertionError(f"{kernel_id} was called")
 
     cells(True, BackendType.FLYDSL)
-    monkeypatch.setattr(gemm_cell, "_entry", never)
+    monkeypatch.setattr(dispatch_cells, "_entry", never)
     a, b = operands(512, 258, 200, "NT", torch.bfloat16)  # inside the Cell's shapes, k not a multiple of 64
     assert not _GEMM_BACKENDS[BackendType.FLYDSL].impl.can_handle(**kw(a, b))
     with pytest.raises(ValueError, match="cannot handle"):
@@ -435,7 +435,7 @@ def test_the_transposed_output():
     a, b = operands(300, 520, 100, "NT", torch.bfloat16)
     kwargs = dict(a=a, trans_a=False, b=b, trans_b=True, out_dtype=torch.bfloat16, trans_c=True)
     wrapped = _GEMM_BACKENDS[BackendType.HIPBLASLT].impl
-    assert wrapped.select(**kwargs) is gemm_cell.cell_backend(HIPBLASLT)
+    assert wrapped.select(**kwargs) is dispatch_cells.cell_backend(HIPBLASLT)
     torch.testing.assert_close(wrapped.execute(**kwargs), (a @ b.T).T, **get_tolerances(torch.bfloat16))
 
 

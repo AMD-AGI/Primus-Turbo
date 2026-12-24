@@ -23,6 +23,7 @@ nothing new is added beside them.
 
 ```text
 kernels/<operator>/README.md            # scope, how to find its Cells, their contract
+kernels/<operator>/dispatch*.py         # which kernel runs a call: default, pins, auto-tune, fallback
 kernels/<operator>/_harness/<name>.py   # the contracts its Cells implement: layouts, reference, bounds, timing
 kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for source that fits several
   manifest.yaml     # what the Cell is and claims
@@ -61,12 +62,17 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    so nobody defines alone what correct means or how time is measured. It holds the signature and
    its native binding, layouts, precisions, the compatibility check, reference, bounds and timing.
    It may read manifests, but imports no Cell, holds no kernel algorithm and does not choose which
-   Cell runs. It changes in a PR of its own that records every Cell it judges again. Changed timing
+   Cell runs: that is the operator's dispatch. It changes in a PR of its own that records every Cell it judges again. Changed timing
    gets a new protocol name, and times of different protocols are not compared. A bug found in one
    Cell becomes a case of the harness: the code of the Cells is not shared, the case is.
-8. **No hidden work or state.** Importing compiles, allocates and initializes nothing. State between
+8. **The operator chooses, the front end uses.** `dispatch*.py` turns a call into one kernel: the pin
+   of the user, auto-tune, the default backend, the fallback. It says what a kernel takes and what it
+   did (whether it stored into `out` or added to it). It imports no front end, and a front end names no
+   Cell: what is differentiated, saved, accumulated or returned is the front end's alone. A new Cell
+   is a candidate; it becomes the default of its operator only in a change of the dispatch that says so.
+9. **No hidden work or state.** Importing compiles, allocates and initializes nothing. State between
    calls is an explicit context that the caller creates and releases.
-9. **Isolated PRs.** One Cell per PR: no other Cell, dispatcher, build or public API on the side.
+10. **Isolated PRs.** One Cell per PR: no other Cell, dispatcher, build or public API on the side.
    Migrating a production kernel is a planned PR of its own kind. The manifest's `owner` team
    maintains the Cell; another team adds its own Cell instead of editing it.
 

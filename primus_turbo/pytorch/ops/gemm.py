@@ -4,50 +4,87 @@
 # See LICENSE for license information.
 ###############################################################################
 
-from typing import Optional, Union
+"""The dense GEMM for bf16, fp16 and fp32 with autograd.
+
+This file says what a training step computes: which products, what is saved for the backward, and
+where a gradient goes. Which kernel computes a product is decided in ``primus_turbo/kernels/gemm/dispatch.py``.
+"""
+
+from typing import Union
 
 import torch
 
-from primus_turbo.pytorch.core.backend import BackendType
-from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
+from primus_turbo.kernels.gemm import dispatch
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
 __all__ = ["gemm"]
 
+_torch_custom_op_wrapper = torch.library.custom_op
 
-def _bgrad_gemm_impl_wrapper(
+
+# The products as operators of the "primus_turbo" library: torch.compile traces a call as one node, by the
+# shape its fake function returns, and the choice of a kernel is made when the node runs.
+
+
+@_torch_custom_op_wrapper("primus_turbo::gemm_impl", mutates_args=(), device_types="cuda")
+def gemm_impl(
     a: torch.Tensor,
     trans_a: bool,
     b: torch.Tensor,
     trans_b: bool,
     out_dtype: torch.dtype,
     trans_c: bool,
-    default_backend: int,
-    inplace_add_to_out: bool = False,
-    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Run the wgrad GEMM, accumulating into ``out`` when asked to.
+    """``op(a) @ op(b)``, transposed when ``trans_c``."""
+    return dispatch.gemm(a, trans_a, b, trans_b, out_dtype, trans_c)
 
-    Returns the weight gradient for autograd, or a dummy buffer when the wgrad went
-    straight into ``out``: forward already flagged the weight, so the training
-    framework's own accumulation step stands down. Megatron still expects a tensor
-    rather than None there, so its backward hooks stay on the main thread; the
-    contents are never read. It is handed back in the weight's own dtype, since a
-    mismatch would make autograd allocate and cast a full-size copy.
-    """
-    inputs = (a, trans_a, b, trans_b, out_dtype, trans_c)
 
-    if not inplace_add_to_out:
-        return gemm_impl(*inputs, default_backend=default_backend)
+@gemm_impl.register_fake
+def gemm_impl_meta(
+    a: torch.Tensor,
+    trans_a: bool,
+    b: torch.Tensor,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    trans_c: bool,
+) -> torch.Tensor:
+    return torch.empty(*_out_shape(a, trans_a, b, trans_b, trans_c), dtype=out_dtype, device=a.device)
 
-    assert out is not None, "out should not be None when inplace_add_to_out is True"
-    # The wgrad keeps the caller's default backend: hipBLASLt and Triton both carry the
-    # beta=1 epilogue. Backends without it report `inplace_add_to_out` as unsupported,
-    # which keeps an explicitly pinned backend or auto-tune from silently landing
-    # somewhere that ignores `out`.
-    gemm_accum_impl(*inputs, out=out, default_backend=default_backend)
 
-    return _get_dummy_wgrad(out.shape, out_dtype)
+@_torch_custom_op_wrapper("primus_turbo::gemm_accum_impl", mutates_args={"out"}, device_types="cuda")
+def gemm_accum_impl(
+    a: torch.Tensor,
+    trans_a: bool,
+    b: torch.Tensor,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    trans_c: bool,
+    out: torch.Tensor,
+) -> None:
+    """``out += op(a) @ op(b)``, transposed when ``trans_c``."""
+    dispatch.gemm_add(a, trans_a, b, trans_b, out_dtype, trans_c, out)
+
+
+@gemm_accum_impl.register_fake
+def gemm_accum_impl_meta(
+    a: torch.Tensor,
+    trans_a: bool,
+    b: torch.Tensor,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    trans_c: bool,
+    out: torch.Tensor,
+) -> None:
+    shape = _out_shape(a, trans_a, b, trans_b, trans_c)
+    assert tuple(out.shape) == shape, f"out shape {tuple(out.shape)} must equal {shape}"
+
+
+def _out_shape(a, trans_a, b, trans_b, trans_c):
+    assert a.ndim == 2 and b.ndim == 2, (
+        f"Expected both a and b to be 2D tensors, but got a.ndim={a.ndim}, b.ndim={b.ndim}"
+    )
+    m, n = a.shape[1 if trans_a else 0], b.shape[0 if trans_b else 1]
+    return (n, m) if trans_c else (m, n)
 
 
 class GemmFunction(torch.autograd.Function):
@@ -62,18 +99,17 @@ class GemmFunction(torch.autograd.Function):
         fuse_bgrad_accum_pattern: Union[None, str] = None,
     ):
         assert a.dim() == 2 and b.dim() == 2, "Only 2D GEMM is supported"
-        fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
+        _, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
         # FWD
         # out    = a * b
         # [M, N] = [M, K] * [K, N]
-        out = gemm_impl(a, trans_a, b, trans_b, out_dtype, False, default_backend=BackendType.HIPBLASLT.value)
+        out = gemm_impl(a, trans_a, b, trans_b, out_dtype, False)
         # Save for bwd
         if a.requires_grad or b.requires_grad:
             ctx.save_for_backward(a, b)
             ctx.trans_a = trans_a
             ctx.trans_b = trans_b
-            ctx.fuse_bgrad_accum = fuse_bgrad_accum
-            ctx.main_grad = main_grad
+            ctx.main_grad = main_grad  # None: the weight gradient is returned
         return out
 
     @staticmethod
@@ -82,29 +118,18 @@ class GemmFunction(torch.autograd.Function):
 
         # AGrad
         # grad_a = grad_out * b^T
-        grad_a = gemm_impl(
-            grad_out,
-            False,
-            b,
-            not ctx.trans_b,
-            a.dtype,
-            ctx.trans_a,
-            default_backend=BackendType.HIPBLASLT.value,
-        )
+        grad_a = gemm_impl(grad_out, False, b, not ctx.trans_b, a.dtype, ctx.trans_a)
 
         # BGrad
         # grad_b = a^T * grad_out
-        grad_b = _bgrad_gemm_impl_wrapper(
-            a,
-            not ctx.trans_a,
-            grad_out,
-            False,
-            b.dtype,
-            ctx.trans_b,
-            default_backend=BackendType.HIPBLASLT.value,
-            inplace_add_to_out=ctx.fuse_bgrad_accum,
-            out=ctx.main_grad,
-        )
+        wgrad = (a, not ctx.trans_a, grad_out, False, b.dtype, ctx.trans_b)
+        if ctx.main_grad is None:
+            grad_b = gemm_impl(*wgrad)
+        else:
+            # Straight into main_grad: forward already flagged the weight, so the training framework's own
+            # accumulation step stands down.
+            gemm_accum_impl(*wgrad, ctx.main_grad)
+            grad_b = _get_dummy_wgrad(ctx.main_grad.shape, b.dtype)
 
         return grad_a, grad_b, None, None, None, None
 

@@ -42,11 +42,11 @@ from typing import Iterable, List, Optional, Tuple, Type, Union
 import torch
 
 import primus_turbo.common.envs as envs
+from primus_turbo.common.device import arch_of
 from primus_turbo.common.logger import logger
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher, KernelBackend
 
 __all__ = [
-    "arch_of",
     "cell_backend",
     "kernel_backend",
     "kernel_cells",
@@ -106,14 +106,6 @@ def kernel_cells() -> Union[None, bool, Tuple[str, ...]]:
     if value.lower() in _ALL:
         return True
     return tuple(item.strip() for item in value.split(",") if item.strip()) or None
-
-
-@functools.lru_cache(maxsize=None)
-def arch_of(device_index: int) -> str:
-    """The architecture of a GPU, as the directories of the Cells name it."""
-    from primus_turbo.common.device import device_arch
-
-    return device_arch(device_index)
 
 
 @functools.lru_cache(maxsize=None)

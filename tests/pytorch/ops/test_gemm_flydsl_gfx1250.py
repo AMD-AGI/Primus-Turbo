@@ -15,6 +15,8 @@ import pytest
 import torch
 
 import primus_turbo.pytorch as turbo
+from primus_turbo.kernels.gemm.dispatch import GEMMFlyDSLBackend
+from primus_turbo.kernels.gemm.dispatch_cells import set_kernel_cells
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -23,8 +25,6 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.gemm.gemm_cell import set_kernel_cells
-from primus_turbo.pytorch.kernels.gemm.gemm_impl import GEMMFlyDSLBackend
 from tests.pytorch.test_utils import get_tolerances
 
 pytestmark = pytest.mark.skipif(

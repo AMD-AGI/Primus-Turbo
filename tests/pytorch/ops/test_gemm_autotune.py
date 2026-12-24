@@ -24,6 +24,8 @@ import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.kernels import _build
 from primus_turbo.kernels import _tune_store as tune_store
+from primus_turbo.kernels.gemm import dispatch_cells
+from primus_turbo.kernels.gemm.dispatch import GEMMKernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -31,8 +33,7 @@ from primus_turbo.pytorch.core.backend import (
     dispatch_report,
     reset_dispatch_report,
 )
-from primus_turbo.pytorch.kernels.gemm import gemm_cell
-from primus_turbo.pytorch.kernels.gemm.gemm_impl import GEMMKernelDispatcher, gemm_accum_impl
+from primus_turbo.pytorch.ops.gemm import gemm_accum_impl
 
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
@@ -50,11 +51,11 @@ _CHECKOUT = Path(__file__).resolve().parents[3]
 def clean(monkeypatch):
     monkeypatch.delenv("PRIMUS_TURBO_KERNEL_CELLS", raising=False)
     monkeypatch.delenv("PRIMUS_TURBO_AUTO_TUNE", raising=False)
-    gemm_cell.set_kernel_cells(None)
+    dispatch_cells.set_kernel_cells(None)
     GlobalBackendManager.reset()
     reset_dispatch_report()
     yield
-    gemm_cell.set_kernel_cells(None)
+    dispatch_cells.set_kernel_cells(None)
     GlobalBackendManager.reset()
     reset_dispatch_report()
 
@@ -153,7 +154,7 @@ def test_a_pinned_cell_that_cannot_be_loaded_raises(monkeypatch, timings):
     def unloadable(kernel_id, layout):
         raise _build.BuildError(f"{kernel_id}: build failed (exit 1)")
 
-    monkeypatch.setattr(gemm_cell, "_entry", unloadable)
+    monkeypatch.setattr(dispatch_cells, "_entry", unloadable)
     GlobalBackendManager.set_gemm_backend(kernel=TRITON, precision=BF16)
     a, b = operands(512, 1024, 256)
     with pytest.raises(ValueError, match=f"{TRITON} cannot be loaded here: BuildError"):
@@ -186,7 +187,7 @@ def test_auto_tune_alone_times_the_cells_and_keeps_the_winner(timings):
         "import json, torch\n"
         "import primus_turbo.pytorch as turbo\n"
         "from primus_turbo.pytorch.core.backend import GlobalBackendManager, dispatch_report\n"
-        "from primus_turbo.pytorch.kernels.gemm.gemm_impl import GEMMKernelDispatcher\n"
+        "from primus_turbo.kernels.gemm.dispatch import GEMMKernelDispatcher\n"
         "timed, profile = [], GEMMKernelDispatcher.profile\n"
         "GEMMKernelDispatcher.profile = classmethod(lambda cls, impl, **kw: (timed.append(1), profile(impl, **kw))[1])\n"
         "GlobalBackendManager.set_auto_tune(True)\n"
@@ -232,12 +233,12 @@ def test_an_accumulating_gemm_adds_into_out_once(timings, initial):
     GlobalBackendManager.set_auto_tune(True)
     a, b = operands(256, 384, 512, "TN")
     out = torch.full((256, 384), initial, dtype=torch.float32, device="cuda")
-    gemm_accum_impl(a, True, b, False, torch.bfloat16, False, out, BackendType.HIPBLASLT.value)
+    gemm_accum_impl(a, True, b, False, torch.bfloat16, False, out)
     close(out, initial + reference(a, b, "TN"))
     assert len(timings) > 2  # timed several times, on a scratch buffer
     (record,) = tuned_records().values()
     assert record["signature"]["accumulate"] and record["signature"]["into"]["dtype"] == "float32"
-    gemm_accum_impl(a, True, b, False, torch.bfloat16, False, out, BackendType.HIPBLASLT.value)
+    gemm_accum_impl(a, True, b, False, torch.bfloat16, False, out)
     close(out, initial + 2 * reference(a, b, "TN"))
 
 
@@ -254,7 +255,7 @@ def test_a_pinned_backend_tunes_its_own_implementations_only(timings):
 
 
 def test_cells_turned_off_are_not_timed(timings):
-    gemm_cell.set_kernel_cells(False)
+    dispatch_cells.set_kernel_cells(False)
     GlobalBackendManager.set_auto_tune(True)
     a, b = operands(512, 1024, 256)
     close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
@@ -311,14 +312,20 @@ def two_triton_cells(monkeypatch):
             return real_supported(kernel_id, layout, precision, m, n, k, contiguous)
         return layout == "NT" and precision == "bf16" and cell(kernel_id).covers({"m": m, "n": n, "k": k})
 
-    real_cell, real_entry, real_supported = gemm_cell._cell, gemm_cell._entry, gemm_cell._supported
-    fingerprint = gemm_cell.source_fingerprint
-    monkeypatch.setattr(gemm_cell, "_cell", cell)
-    monkeypatch.setattr(gemm_cell, "_entry", entry)
-    monkeypatch.setattr(gemm_cell, "_of_backend", of_backend)
-    monkeypatch.setattr(gemm_cell, "_supported", supported)
-    monkeypatch.setattr(gemm_cell, "source_fingerprint", lambda k: "fake" if k in fake else fingerprint(k))
-    gemm_cell._candidates.cache_clear()
+    real_cell, real_entry, real_supported = (
+        dispatch_cells._cell,
+        dispatch_cells._entry,
+        dispatch_cells._supported,
+    )
+    fingerprint = dispatch_cells.source_fingerprint
+    monkeypatch.setattr(dispatch_cells, "_cell", cell)
+    monkeypatch.setattr(dispatch_cells, "_entry", entry)
+    monkeypatch.setattr(dispatch_cells, "_of_backend", of_backend)
+    monkeypatch.setattr(dispatch_cells, "_supported", supported)
+    monkeypatch.setattr(
+        dispatch_cells, "source_fingerprint", lambda k: "fake" if k in fake else fingerprint(k)
+    )
+    dispatch_cells._candidates.cache_clear()
 
     times = {"legacy/hipblaslt": 0.30, TRITON: 0.40, WIDE: 0.20, NARROW: 0.10}
     timed = []
@@ -331,7 +338,7 @@ def two_triton_cells(monkeypatch):
 
     monkeypatch.setattr(GEMMKernelDispatcher, "profile", classmethod(profile))
     yield times, timed
-    gemm_cell._candidates.cache_clear()
+    dispatch_cells._candidates.cache_clear()
 
 
 def test_a_specialized_cell_competes_and_the_fastest_wins(two_triton_cells):
@@ -368,9 +375,9 @@ def test_a_record_is_not_used_after_its_candidates_changed(two_triton_cells, mon
     turbo.ops.gemm(a, b, trans_b=True)
     assert timed == []  # from the file
     # the narrow Cell's source changes: tuned again
-    fingerprint = gemm_cell.source_fingerprint
+    fingerprint = dispatch_cells.source_fingerprint
     monkeypatch.setattr(
-        gemm_cell, "source_fingerprint", lambda k: "edited" if k == NARROW else fingerprint(k)
+        dispatch_cells, "source_fingerprint", lambda k: "edited" if k == NARROW else fingerprint(k)
     )
     GEMMKernelDispatcher._cache.clear()
     turbo.ops.gemm(a, b, trans_b=True)

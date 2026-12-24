@@ -4,22 +4,27 @@
 # See LICENSE for license information.
 ###############################################################################
 
+"""The dense GEMM for bf16, fp16 and fp32 operands: which kernel runs a call.
+
+:func:`gemm` returns the product and :func:`gemm_add` adds it to a tensor. Each resolves the call to one
+implementation (the one the user pinned, the one auto-tune finds, the default, or the first that takes the
+call), records it (``PRIMUS_TURBO_DISPATCH_REPORT``) and runs it. ``dispatch_cells.py`` says how a Kernel
+Cell becomes a candidate. Whether a gradient is computed, and into which tensor, is the caller's.
+"""
+
 import functools
 import importlib
 from pathlib import Path
 
 import torch
 
-_torch_custom_op_wrapper = torch.library.custom_op
-
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.common.device import arch_of
 from primus_turbo.kernels import _dispatch
 from primus_turbo.kernels import _tune_store as tune_store
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
-from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.gemm import gemm_cell
-from primus_turbo.pytorch.kernels.gemm.gemm_cell import (
-    arch_of,
+from primus_turbo.kernels.gemm import dispatch_cells
+from primus_turbo.kernels.gemm.dispatch_cells import (
     kernel_backend,
     signature,
     tune_candidates,
@@ -27,6 +32,9 @@ from primus_turbo.pytorch.kernels.gemm.gemm_cell import (
     with_cells,
 )
 
+__all__ = ["gemm", "gemm_add"]
+
+_DEFAULT = BackendChoice(backend=BackendType.HIPBLASLT)
 _COMMON_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _HIPBLASLT_SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
@@ -155,7 +163,7 @@ class GEMMFlyDSLBackend(KernelBackend):
         out: torch.Tensor | None = None,
         **kwargs,
     ) -> bool:
-        supported = is_gfx1250()
+        supported = a.is_cuda and arch_of(a.device.index) == "gfx1250"
         supported &= not trans_a and trans_b and not trans_c
         supported &= not inplace_add_to_out and out_dtype == torch.bfloat16
         if not supported:
@@ -184,7 +192,7 @@ class GEMMFlyDSLBackend(KernelBackend):
 
 
 _GEMM_BACKENDS = {
-    # Each backend offers the Kernel Cells of its technology before its own kernel (see gemm_cell.py). Cells are off
+    # Each backend offers the Kernel Cells of its technology before its own kernel (see dispatch_cells.py). Cells are off
     # unless PRIMUS_TURBO_KERNEL_CELLS turns them on; while off, a wrapped backend is the class it wraps.
     BackendType.HIPBLASLT: BackendEntry(with_cells(GEMMHipBLASLtBackend, "hipblaslt")),
     BackendType.TRITON: BackendEntry(with_cells(GEMMTritonBackend, "triton")),
@@ -196,7 +204,7 @@ _GEMM_BACKENDS = {
 
 def _native_libraries():
     """The compiled libraries of the package: the code of the existing kernels (``legacy/hipblaslt``)."""
-    package = Path(__file__).resolve().parents[3]
+    package = Path(__file__).resolve().parents[2]
     return sorted([*package.glob("lib/*.so"), *package.glob("pytorch/_C*.so")])
 
 
@@ -215,7 +223,7 @@ def _native_fingerprint() -> str:
 
 class GEMMKernelDispatcher(AutoKernelDispatcher):
     """The bf16 / fp16 / fp32 GEMM. Auto-tune times every implementation that takes a call, the Kernel
-    Cells included (``gemm_cell.tune_selection``), keeps the winner in this process and in the tuning
+    Cells included (``dispatch_cells.tune_selection``), keeps the winner in this process and in the tuning
     file (``tune_store``, ``PRIMUS_TURBO_AUTOTUNE_CACHE``), and with a backend pinned times that
     backend's implementations alone."""
 
@@ -233,7 +241,7 @@ class GEMMKernelDispatcher(AutoKernelDispatcher):
         # ``out``: the key has the rest of what decides that (tune_key).
         return (M, N, Ka, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c) + tune_key(a, b, **kwargs)
 
-    # Kernel Cells (see gemm_cell.py).
+    # Kernel Cells (see dispatch_cells.py).
     @classmethod
     def _tune_candidates(cls, **kwargs):
         return tune_candidates(cls._backends, **kwargs)
@@ -258,14 +266,16 @@ class GEMMKernelDispatcher(AutoKernelDispatcher):
 
     @classmethod
     def _selector_fingerprint(cls):
-        return cls._files_fingerprint(_dispatch.__file__, tune_store.__file__, gemm_cell.__file__, __file__)
+        return cls._files_fingerprint(
+            _dispatch.__file__, tune_store.__file__, dispatch_cells.__file__, __file__
+        )
 
     @classmethod
     def _impl_fingerprint(cls, impl, kwargs):
         # A Cell, or an existing kernel that runs one: the Cell's source hash. Another existing kernel is code of
         # the compiled libraries (hipBLASLt's version is part of the file's runtime profile).
         kernel = impl.kernel_id(**kwargs)
-        return gemm_cell.source_fingerprint(kernel) or f"native:{_native_fingerprint()}"
+        return dispatch_cells.source_fingerprint(kernel) or f"native:{_native_fingerprint()}"
 
     @classmethod
     def _kernel_backend(cls, kernel, **kwargs):
@@ -283,20 +293,18 @@ class GEMMKernelDispatcher(AutoKernelDispatcher):
         return None
 
 
-@_torch_custom_op_wrapper("primus_turbo::gemm_impl", mutates_args=(), device_types="cuda")
-def gemm_impl(
+def gemm(
     a: torch.Tensor,
     trans_a: bool,
     b: torch.Tensor,
     trans_b: bool,
     out_dtype: torch.dtype,
-    trans_c: bool,
-    default_backend: int,
+    trans_c: bool = False,
 ) -> torch.Tensor:
-    default_backend_choice = BackendChoice(backend=BackendType(default_backend))
-    user_backend_choice = GlobalBackendManager.get_gemm_backend(PrecisionType.BF16_FP16_FP32)
-
-    kwargs = dict(
+    """``op(a) @ op(b)`` in ``out_dtype``, transposed when ``trans_c``."""
+    return GEMMKernelDispatcher.dispatch(
+        _DEFAULT,
+        GlobalBackendManager.get_gemm_backend(PrecisionType.BF16_FP16_FP32),
         a=a,
         trans_a=trans_a,
         b=b,
@@ -305,31 +313,8 @@ def gemm_impl(
         trans_c=trans_c,
     )
 
-    return GEMMKernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
 
-
-@gemm_impl.register_fake
-def gemm_impl_meta(
-    a: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool,
-    default_backend: int,
-) -> torch.Tensor:
-    assert a.ndim == 2 and b.ndim == 2, (
-        f"Expected both a and b to be 2D tensors, but got a.ndim={a.ndim}, b.ndim={b.ndim}"
-    )
-    M = a.shape[1] if trans_a else a.shape[0]
-    N = b.shape[0] if trans_b else b.shape[1]
-    if trans_c:
-        M, N = N, M
-    return torch.empty(M, N, dtype=out_dtype, device=a.device)
-
-
-@_torch_custom_op_wrapper("primus_turbo::gemm_accum_impl", mutates_args={"out"}, device_types="cuda")
-def gemm_accum_impl(
+def gemm_add(
     a: torch.Tensor,
     trans_a: bool,
     b: torch.Tensor,
@@ -337,17 +322,14 @@ def gemm_accum_impl(
     out_dtype: torch.dtype,
     trans_c: bool,
     out: torch.Tensor,
-    default_backend: int,
 ) -> None:
-    """BF16/FP16 GEMM that accumulates into ``out`` instead of returning.
+    """``out += op(a) @ op(b)`` (transposed when ``trans_c``) in one kernel, its epilogue at beta=1.
 
-    Computes ``out += op(A) @ op(B)``, folding the accumulation into the GEMM
-    epilogue (beta=1)
-    """
-    default_backend_choice = BackendChoice(backend=BackendType(default_backend))
-    user_backend_choice = GlobalBackendManager.get_gemm_backend(PrecisionType.BF16_FP16_FP32)
-
-    kwargs = dict(
+    A backend that cannot accumulate does not take the call: pinned, it raises, and auto-tune leaves it
+    out. Auto-tune times the candidates on a scratch buffer, so ``out`` is written once, by the winner."""
+    GEMMKernelDispatcher.dispatch(
+        _DEFAULT,
+        GlobalBackendManager.get_gemm_backend(PrecisionType.BF16_FP16_FP32),
         a=a,
         trans_a=trans_a,
         b=b,
@@ -357,29 +339,3 @@ def gemm_accum_impl(
         inplace_add_to_out=True,
         out=out,
     )
-
-    # Auto-tune times the candidates on a scratch buffer (GEMMKernelDispatcher._tuning_inputs): the
-    # winner then runs once, on ``out``.
-    GEMMKernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
-
-
-@gemm_accum_impl.register_fake
-def gemm_accum_impl_meta(
-    a: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool,
-    out: torch.Tensor,
-    default_backend: int,
-) -> None:
-    assert a.ndim == 2 and b.ndim == 2, (
-        f"Expected both a and b to be 2D tensors, but got a.ndim={a.ndim}, b.ndim={b.ndim}"
-    )
-    M = a.shape[1] if trans_a else a.shape[0]
-    N = b.shape[0] if trans_b else b.shape[1]
-    if trans_c:
-        M, N = N, M
-    assert tuple(out.shape) == (M, N), f"out shape {tuple(out.shape)} must equal {(M, N)}"
-    return None

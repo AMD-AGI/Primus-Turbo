@@ -26,13 +26,17 @@ PACKAGE = "primus_turbo"
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent  # the directory holding kernels/ and common/
 KERNELS = "kernels"
 COMMON = "common"
-FAMILY_README = "README.md"  # the one file a family directory (kernels/<operator>/) may hold
+FAMILY_README = "README.md"  # a family directory (kernels/<operator>/) holds it, its dispatch and its harness
 MANIFEST = "manifest.yaml"
 COMPONENT = "component.yaml"
 RESULTS = "results.jsonl"
 # The operator harnesses: kernels/<operator>/_harness/<harness>.py states the shape fields, layouts and
 # precisions of a contract as literal constants, and the Cells that implement it are held to them.
 HARNESS = "_harness"
+# The operator's dispatch, kernels/<operator>/dispatch.py and dispatch_<what>.py: which kernel runs a call. The
+# front ends call it, so it imports none of them.
+_DISPATCH = re.compile(r"dispatch(_[a-z0-9]+)*\.py")
+FRONT_ENDS = ("pytorch", "jax")
 # What a harness may import besides the modules beside it, the standard library and the names
 # primus_turbo.kernels offers; and what would hide an import from harness_modules.
 HARNESS_FRAMEWORKS = ("torch",)
@@ -583,12 +587,13 @@ def native_include_dirs(root=PACKAGE_ROOT):
 
 def package_files(root=PACKAGE_ROOT):
     """What a package of ``root`` must carry besides its Python packages, relative to ``root``: the
-    files of the Cells (their directories are not packages), the harnesses, and what a component
-    holds besides modules. File by file, because a build writes beside the sources: what hipify
+    files of the Cells (their directories are not packages), the operators' dispatch and harnesses, and
+    what a component holds besides modules. File by file, because a build writes beside the sources: what hipify
     generates (``x_hip.h``, ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
     root = Path(root)
     files = [root / KERNELS / "README.md", root / COMMON / "README.md"]
     files += sorted((root / KERNELS).glob("*/README.md"))
+    files += sorted((root / KERNELS).glob("*/dispatch*.py"))
     files += sorted((root / KERNELS).glob(f"*/{HARNESS}/*.py"))
     for manifest in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
         files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
@@ -753,8 +758,8 @@ def _has_files(directory):
 
 def layout_errors(root=PACKAGE_ROOT):
     """What is under ``kernels/`` without being in a Cell: a file at the operator or architecture
-    level (an operator has a README.md and its ``_harness/`` of Python modules there), a directory there that is not named like one, a Cell directory without a manifest, and a
-    manifest inside a Cell. Found by walking the tree, so code cannot avoid the checks by not having
+    level (an operator has its README.md, its dispatch and its ``_harness/`` of Python modules there), a
+    directory there that is not named like one, a Cell directory without a manifest, and a manifest inside a Cell. Found by walking the tree, so code cannot avoid the checks by not having
     a manifest. The package's own files directly in ``kernels/`` are not kernels; directories that
     hold nothing but caches are skipped."""
     base, errors = Path(root) / KERNELS, []
@@ -773,7 +778,7 @@ def layout_errors(root=PACKAGE_ROOT):
         if not _IDENT.fullmatch(operator):
             errors.append(f"{KERNELS}/{operator}/: an operator directory is a lowercase identifier")
         arch_dirs, files = _children(op_dir)
-        errors += stray(op_dir, [f for f in files if f != FAMILY_README])
+        errors += stray(op_dir, [f for f in files if f != FAMILY_README and not _DISPATCH.fullmatch(f)])
         for arch in arch_dirs:
             arch_dir = op_dir / arch
             if arch == HARNESS:
@@ -1164,6 +1169,26 @@ def harness_import_errors(root):
     return errors
 
 
+def dispatch_import_errors(root):
+    """The dispatch code that imports a front end: the choice of a kernel belongs to the operator, and what a
+    training step does with the result to the front end that calls it."""
+    base, errors = Path(root) / KERNELS, []
+    files = [f for f in sorted(base.glob("*/*.py")) if _DISPATCH.fullmatch(f.name)]
+    for file in [*sorted(base.glob("_dispatch.py")), *files]:
+        label = file.relative_to(root).as_posix()
+        found, error = _file_imports(file)
+        if error:
+            errors.append(f"{label}: {error}")
+            continue
+        for front_end in FRONT_ENDS:
+            package = f"{PACKAGE}.{front_end}"
+            used = [m if not level else f"{PACKAGE}.{m}" for m, level in found]
+            used = [m for m in used if m == package or m.startswith(package + ".")]
+            if used:
+                errors.append(f"{label}: imports {used[0]}: an operator's dispatch imports no front end")
+    return errors
+
+
 def harness_constants(root, operator, harness):
     """``(constants, error)`` of a harness (``harness_path``) under ``root``: its module-level
     ``FIELDS``, ``LAYOUTS`` and ``PRECISIONS`` as lists of names, read from the source without
@@ -1266,7 +1291,7 @@ def check(root=PACKAGE_ROOT):
     missing or cyclic components, implementation code reaching into another Cell (Python imports and
     native includes) or into other code of the package, Cells that do not use the shape fields, layouts
     and precisions of their operator's harness (or, without one, the shape fields of the operator's
-    other Cells), harnesses with an import they must not have, unreadable or incomplete records, and anything under ``common/`` depending on a
+    other Cells), harnesses with an import they must not have, dispatch code that imports a front end, unreadable or incomplete records, and anything under ``common/`` depending on a
     Cell."""
     root = Path(root).resolve()
     errors = layout_errors(root) + naming_errors(root)
@@ -1275,7 +1300,7 @@ def check(root=PACKAGE_ROOT):
     for cell in cells:
         errors += _symbol_errors(cell) + boundary_errors(cell) + _results_errors(cell)
     harness, with_harness = harness_errors(root, cells)
-    errors += harness_import_errors(root)
+    errors += harness_import_errors(root) + dispatch_import_errors(root)
     errors += harness + shape_field_errors([c for c in cells if (c.operator, c.harness) not in with_harness])
     components, graph = component_paths(root), {}
     for path in components:

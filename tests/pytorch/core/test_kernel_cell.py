@@ -928,6 +928,8 @@ def test_a_cell_without_a_manifest_is_reported(tmp_path):
     [
         ("kernels/gemm/gemm_kernel.py", "kernels/gemm/gemm_kernel.py: not inside a Cell"),
         ("kernels/gemm/__init__.py", "kernels/gemm/__init__.py: not inside a Cell"),
+        ("kernels/gemm/Dispatch.py", "kernels/gemm/Dispatch.py: not inside a Cell"),
+        ("kernels/gemm/gfx950/dispatch.py", "kernels/gemm/gfx950/dispatch.py: not inside a Cell"),
         ("kernels/gemm/gfx950/shared.h", "kernels/gemm/gfx950/shared.h: not inside a Cell"),
         ("kernels/gemm/gfx950/__init__.py", "kernels/gemm/gfx950/__init__.py: not inside a Cell"),
         ("kernels/gemm/gfx950/README.md", "kernels/gemm/gfx950/README.md: not inside a Cell"),
@@ -950,6 +952,31 @@ def test_kernel_source_at_an_illegal_level_is_reported(tmp_path, name, message):
     _write(tmp_path, name)
     errors = kernels.check(tmp_path)
     assert errors and errors[0].startswith(message), errors
+
+
+@pytest.mark.parametrize(
+    "line, imported",
+    [
+        ("from primus_turbo.pytorch.core.utils import is_gfx950", "primus_turbo.pytorch.core.utils"),
+        ("    import primus_turbo.pytorch  # in a function too", "primus_turbo.pytorch"),
+        ("from primus_turbo import jax", "primus_turbo.jax"),
+        ("from ...pytorch.ops import gemm", "primus_turbo.pytorch.ops"),
+    ],
+)
+def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, imported):
+    make_cell(tmp_path)
+    source = "import torch\n\nfrom primus_turbo.common.backend import BackendType\n"
+    for name in ("kernels/gemm/dispatch.py", "kernels/gemm/dispatch_fp8.py", "kernels/_dispatch.py"):
+        _write(tmp_path, name, source)
+    assert kernels.check(tmp_path) == []
+    listed = _cell.package_files(tmp_path)
+    assert {"kernels/gemm/dispatch.py", "kernels/gemm/dispatch_fp8.py"} <= set(listed)
+
+    body = f"def f():\n{line}\n" if line.startswith(" ") else f"{line}\n"
+    _write(tmp_path, "kernels/gemm/dispatch_fp8.py", body)
+    assert kernels.check(tmp_path) == [
+        f"kernels/gemm/dispatch_fp8.py: imports {imported}: an operator's dispatch imports no front end"
+    ]
 
 
 def test_a_function_the_manifest_names_must_be_in_its_file(tmp_path):
@@ -1984,8 +2011,9 @@ def test_packaging_covers_every_file_of_the_cells_and_components():
             if not skip and not _cell._generated_by_hipify(path) and path not in covered:
                 missing.append(path.relative_to(root).as_posix())
     harnesses = [p for p in root.glob("kernels/*/_harness/*") if p.name != "__pycache__"]
-    assert harnesses
-    missing += [p.relative_to(root).as_posix() for p in harnesses if p not in covered]
+    dispatch = [*root.glob("kernels/gemm/*.py"), *root.glob("kernels/grouped_gemm/*.py")]
+    assert harnesses and dispatch
+    missing += [p.relative_to(root).as_posix() for p in [*harnesses, *dispatch] if p not in covered]
     for component in _cell.component_paths():
         for path in (root / "common" / component).rglob("*"):
             # a component is a package: find_packages installs its modules

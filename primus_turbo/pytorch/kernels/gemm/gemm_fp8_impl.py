@@ -15,6 +15,7 @@ from primus_turbo.pytorch.core import grad_ownership
 _torch_custom_op_wrapper = torch.library.custom_op
 
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.common.device import arch_of
 from primus_turbo.kernels._dispatch import (
     AutoKernelDispatcher,
     BackendEntry,
@@ -34,7 +35,6 @@ from primus_turbo.pytorch.core.utils import (
     is_gfx950,
     is_gfx1250,
 )
-from primus_turbo.pytorch.kernels.gemm.gemm_cell import arch_of
 
 
 def get_gemm_logical_shape(
