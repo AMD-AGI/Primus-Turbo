@@ -118,7 +118,7 @@ primus_turbo/
   pytorch/   jax/      # public operators, autograd, backend dispatch, framework bindings (C++)
   kernels/             # Kernel Cells: <operator>/<arch>/<cell>/, and each operator's harness
   common/              # components several kernels are built from, and package utilities
-  arch/                # what each GPU architecture has
+  capabilities.py      # what an installed Primus-Turbo has, for other repositories to ask
 tools/  setup.py       # build: compiles what the manifests of Cells and components list
 tests/                 # public operators and tooling; a Cell's own tests are in the Cell
 benchmark/             # model shapes through the public operators

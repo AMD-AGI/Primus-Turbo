@@ -83,4 +83,6 @@ listed from their manifests:
 python -m primus_turbo.kernels list [--operator gemm|grouped_gemm] [--arch gfx950]
 ```
 
-Another repository asks what an installed Primus-Turbo has with `primus_turbo.capabilities`.
+Another repository asks what an installed Primus-Turbo has with `primus_turbo.capabilities`
+(`python -m primus_turbo.capabilities --arch gfx1250` prints the features). With the architecture
+named, the query needs no GPU and imports no framework.

@@ -38,7 +38,7 @@ Primus-Turbo/
 │   ├── jax/               # JAX front end, bindings/ (C++)
 │   ├── kernels/           # Kernel Cells: <operator>/<arch>/<cell>/, and each operator's _harness/
 │   ├── common/            # components several Cells are built from; package utilities
-│   └── arch/              # what each GPU architecture has (primus_turbo.capabilities)
+│   └── capabilities.py    # what an installed Primus-Turbo has, for other repositories to ask
 ├── tools/, setup.py       # build: compiles what the manifests of Cells and components list
 ├── tests/                 # public operators and tooling (a Cell's tests are in the Cell)
 ├── benchmark/             # model shapes through the public operators
@@ -74,7 +74,9 @@ python -m primus_turbo.kernels bench <kernel id> --record
   where it helps (`bf16_persistent_triton`, `mxfp8_nt_grouped_m_tdm_flydsl`). Its path is its kernel
   ID and is never renamed or reused.
 * **The architecture is a directory**, the gfx ID (`gfx942`, `gfx950`, `gfx1250`), or `generic` for a
-  Cell whose source fits several. Product names (`MI455X`) are not used in paths.
+  Cell whose source fits several. Product names (`MI455X`) are not used in paths. In a component, a
+  compile unit for one architecture is in such a directory or ends in `_<gfx ID>`; `kernels check`
+  reports any other spelling, which the build would compile for every architecture.
 * **Dispatch files** are `primus_turbo/pytorch/kernels/<op>/<op>_<family>_impl.py`, where
   `<family>` is the dtype family the dispatcher handles (`fp8` covers tensorwise, rowwise, blockwise
   and MX-blockwise).
@@ -84,9 +86,11 @@ python -m primus_turbo.kernels bench <kernel id> --record
 * **Tests on gfx1250.** A test under `tests/` runs on gfx1250 only when it opts in: it is in a
   `gfx1250/` directory or carries `pytest.mark.gfx1250`. A Cell's own tests skip themselves on
   another architecture.
-* **Other repositories ask through `primus_turbo.capabilities`**, never by probing directories:
-  add the feature to `FEATURES` in `primus_turbo/arch/<arch>.py`. `tools/check_arch_layout.py`
-  (pre-commit) holds that manifest to the tree.
+* **Other repositories ask through `primus_turbo.capabilities`**, never by probing directories. A
+  feature is stated there as the contracts it needs (operator, harness, precision, layout, and an
+  entry that accumulates where it must), and answered from the manifests of the Cells. No list of
+  the kernels of an architecture is kept: a new or replaced Cell of the same contract edits nothing
+  outside its directory. Only a new *feature* is added to `capabilities.py`.
 
 
 ## 🎨 Code Style & Linting

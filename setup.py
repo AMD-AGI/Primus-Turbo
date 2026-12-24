@@ -536,7 +536,9 @@ if __name__ == "__main__":
     write_build_info()
 
     # Extensions (hipified here; see keep_timestamps_of_unchanged_hipify_outputs)
-    with keep_timestamps_of_unchanged_hipify_outputs(PROJECT_ROOT / "primus_turbo", PROJECT_ROOT / "3rdparty"):
+    with keep_timestamps_of_unchanged_hipify_outputs(
+        PROJECT_ROOT / "primus_turbo", PROJECT_ROOT / "3rdparty"
+    ):
         kernels_ext = build_kernels_extension()
         torch_ext = build_torch_extension()
         jax_ext = build_jax_extension()
@@ -546,6 +548,7 @@ if __name__ == "__main__":
     entry_points = {}
     install_requires = [
         "scipy",
+        "pyyaml",  # primus_turbo.kernels and primus_turbo.capabilities read the manifests of the Cells
     ]
 
     offload_arch_list, _ = get_offload_archs()

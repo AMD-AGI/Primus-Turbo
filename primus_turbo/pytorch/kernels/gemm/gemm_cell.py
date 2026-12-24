@@ -97,7 +97,7 @@ def kernel_cells() -> Union[None, bool, Tuple[str, ...]]:
 @functools.lru_cache(maxsize=None)
 def arch_of(device_index: int) -> str:
     """The architecture of a GPU, as the directories of the Cells name it."""
-    from primus_turbo.arch import device_arch
+    from primus_turbo.common.device import device_arch
 
     return device_arch(device_index)
 

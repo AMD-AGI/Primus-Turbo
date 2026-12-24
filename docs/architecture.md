@@ -20,7 +20,7 @@ primus_turbo/
     <operator>/_harness/            what correct means and how time is measured, per call signature
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
-  arch/  capabilities.py            what each architecture has, for other repositories to ask
+  capabilities.py                   what an installation has, for other repositories to ask
 tests/                              the public operators and the tooling
 benchmark/                          the GEMMs of whole models through the public operators
 tools/  setup.py  MANIFEST.in       build and packaging
@@ -140,7 +140,10 @@ kernels/<operator>/<arch>/<cell>/
 
 The manifest is the only registration. `python -m primus_turbo.kernels list` reads the manifests,
 `check` holds every Cell to the [rules](../primus_turbo/kernels/README.md), and nothing else in the
-repository names a Cell except the backend that runs it in production.
+repository names a Cell except the backend that runs it in production. There is no list per
+architecture either: `kernels list --arch gfx1250` is the answer to "where is the gfx1250 code", and
+`primus_turbo.capabilities`, which other repositories ask whether a feature is there, looks for active
+Cells of the contracts that the feature needs.
 
 A **harness** is one call signature with its reference, tolerances and timing protocol, shared by
 all Cells of that signature, whoever wrote them. Grouped GEMM keeps grouped-M (forward, gradient
@@ -175,7 +178,7 @@ Skills for coding agents walk through each kind of change:
 
 | Layer | Where | Run |
 |---|---|---|
-| tooling and contracts, no GPU | `tests/pytorch/core/test_kernel_cell.py` and `test_arch.py` | `pytest --noconftest tests/pytorch/core/test_kernel_cell.py` |
+| tooling and contracts, no GPU | `tests/pytorch/core/test_kernel_cell.py` and `test_capabilities.py` | `pytest --noconftest tests/pytorch/core/test_kernel_cell.py tests/pytorch/core/test_capabilities.py` |
 | one Cell against its harness | the Cell's `tests/` | `python -m primus_turbo.kernels test KERNEL_ID` |
 | public operators: forward, gradients, accumulation, dispatch | `tests/pytorch/ops`, `tests/pytorch/modules`, `tests/jax` | `pytest tests/pytorch -n 8` |
 

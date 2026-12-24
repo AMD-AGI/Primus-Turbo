@@ -25,6 +25,11 @@ The entries after this section are of `main`; the operators of the branch are in
 - Default backends: `grouped_gemm` FLYDSL on gfx950 and gfx1250 and CK on gfx942 (was TRITON);
   `grouped_gemm_fp8` tensorwise and rowwise CK, hipBLASLt on gfx1250 (was FLYDSL and TRITON); dense
   MXFP8 on gfx950 hipBLASLt (was FLYDSL).
+- `primus_turbo.arch` and `tools/check_arch_layout.py` are gone: no list of an architecture's kernels
+  is kept beside the Cells' manifests. `primus_turbo.capabilities` answers from those, with the same
+  features and answers, and now also checks that the entries and components a feature needs are there.
+  `normalize_arch` and `device_arch` are in `primus_turbo.common.device`. `pyyaml` is a dependency of
+  the package.
 - Calls that no remaining kernel takes raise in the forward: an MXFP4 backward whose output has 2**32
   bytes or more, `grouped_gemm_fp8` ROWWISE with `fuse_bgrad_accum_pattern`, and an MXFP8 grouped
   weight on gfx1250 outside its MX layout.
@@ -67,10 +72,8 @@ The entries after this section are of `main`; the operators of the branch are in
   Zero.
 - `primus_turbo.capabilities`: `has(feature, arch)` and `features(arch)` tell a caller outside
   Primus-Turbo which architecture-specific features this installation has, without importing torch
-  when `arch` is given; also `python -m primus_turbo.capabilities`. The answers come from the
-  gfx1250 architecture manifest `primus_turbo/arch/gfx1250.py`, which lists the gfx1250 kernel
-  packages and implementation modules and which `tools/check_arch_layout.py` (pre-commit) checks
-  the tree against. A test opts in to gfx1250 by a `gfx1250` name tag or `pytest.mark.gfx1250`
+  when `arch` is given; also `python -m primus_turbo.capabilities`. The answers come from
+  the manifests of the Kernel Cells. A test opts in to gfx1250 by a `gfx1250` name tag or `pytest.mark.gfx1250`
   instead of the list in `tests/conftest.py` ([#743](https://github.com/AMD-AGI/Primus-Turbo/pull/743)).
 - `gemm` on MI455X: a FlyDSL backend (`BackendType.FLYDSL`) for the BF16 NT GEMM, the forward of a
   linear layer (the Kernel Cell `gemm/gfx1250/bf16_nt_tdm_flydsl`). N a multiple of 8, K of 64
@@ -160,7 +163,7 @@ The entries after this section are of `main`; the operators of the branch are in
   `primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel` (was
   `quantization.mxfp8_quant_gfx1250`), and the frontend module `attention_flydsl_gfx1250_mha_impl`
   (was `attention_flydsl_gfx1250_impl`). Ops, entry points, kernel names, environment variables and
-  feature names are unchanged; the manifest `primus_turbo/arch/gfx1250.py` lists the current paths
+  feature names are unchanged
   ([#825](https://github.com/AMD-AGI/Primus-Turbo/pull/825)).
 - The gfx1250 GEMM and grouped GEMM kernels are Kernel Cells, `primus_turbo/kernels/gemm/gfx1250/` and
   `primus_turbo/kernels/grouped_gemm/gfx1250/`: `primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250` and
