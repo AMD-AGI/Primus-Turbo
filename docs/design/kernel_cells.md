@@ -75,6 +75,8 @@ DeepEP, ZeroEP and JAX runtimes, and every kernel that has not been migrated. Ch
   ([below](#the-first-production-migration));
 - on gfx1250 the `FLYDSL` backend of the bf16 GEMM and every dense MXFP8 GEMM run Cells
   ([below](#the-gfx1250-dense-gemms)), with the same machine code as before;
+- so do the `FLYDSL` backend of the bf16 grouped GEMM and every MXFP8 grouped GEMM on gfx1250
+  ([below](#the-gfx1250-grouped-gemms-flydsl));
 - `primus_turbo/pytorch/core/backend.py` resolves a call to one implementation before it runs it,
   and the dispatch report carries a kernel ID next to the backend. A backend choice may name a
   kernel ID; a dispatcher without Cells refuses one;
@@ -276,7 +278,7 @@ run on a gfx950 GPU; that says nothing about the code compiled for gfx942.
 | Unchanged for callers | `turbo.ops.gemm`, `turbo.ops.gemm_fp8`, autograd, the default backends |
 | Changed for callers | the dispatch report names the Cells. An MXFP8 output whose row stride times 256 rows passes 2 GiB raises; it wrapped around in a 32-bit offset before. A process may run them on several GPUs: a compiled FlyDSL launcher works on the GPU of its first launch only, so each GPU now compiles its own |
 | Deleted | `gemm_bf16_kernel.py`; the dense entry, tables and branches of the MXFP8 files |
-| Stays | the grouped-M and variable-K modes of the MXFP8 mainloop, which the grouped GEMMs and MegaMoE run |
+| Stayed | the grouped-M and variable-K modes of the MXFP8 mainloop, until [the grouped GEMMs](#the-gfx1250-grouped-gemms-flydsl) moved |
 
 The MXFP8 mainloop served three modes. The Cell has the dense one only: about 830 lines of the 2700, by
 removing what a constant condition switches off. That is safe to do because the result can be compared: over
@@ -336,6 +338,47 @@ where the launch is all there is: MXFP8 with 4 groups and 256 x 256 weights take
 
 FP8 tensorwise is the next one: it is the default in training. Its variable-K kernel has two unrelated launchers and a
 split of long groups over workgroups, so it is a migration of its own.
+
+### The gfx1250 grouped GEMMs, FlyDSL
+
+Five Cells under `grouped_gemm/gfx1250/`. They share operator and architecture, not code: a bf16 operand is plain
+rows, an MXFP8 one 16x16 blocks with packed scales, so the two families have a harness each.
+
+| Cell | From `primus_turbo/flydsl/` | Production |
+|---|---|---|
+| `mxfp8_nt_grouped_m_tdm_flydsl` | the grouped-M mode of `gemm/gfx1250/gemm_mxfp8_kernel.py` and its tables in `gemm_mxfp8_heuristic.py` | forward and dgrad of `grouped_gemm_fp8` MX, the only MXFP8 path on gfx1250; the backward of the MXFP8 MegaMoE |
+| `mxfp8_variable_k_tdm_flydsl` | its variable-K mode and tables | wgrad of the same, into bf16 or added to an fp32 `main_grad` |
+| `bf16_nt_grouped_m_tdm_flydsl` | the NT launch of `grouped_gemm/gfx1250/_kernel_nt.py` and its tables | forward of `grouped_gemm`, `FLYDSL` (the default is `TRITON`) |
+| `bf16_nn_grouped_m_tdm_flydsl` | the NN launch of the same file | dgrad, `FLYDSL` |
+| `bf16_variable_k_tdm_flydsl` | `grouped_gemm/gfx1250/_kernel_vk.py` | wgrad, `FLYDSL`: overwrite, add, and rounding once into a bf16 `main_grad`; the backward of the bf16 MegaMoE |
+
+| | |
+|---|---|
+| Unchanged for callers | the public operators, autograd, the default backends, backend pinning, the auto-tune candidates, the choice of configuration for every shape |
+| Changed for callers | the dispatch report names the Cells. A process may run them on several GPUs: each compiles its own launcher. One expert of 7168 x 2048 (NT) with 2897 rows or more had 16 rows of every 128 wrong; it takes the epilogue that is right. The tuning arguments of the bf16 launchers are gone |
+| Deleted | `flydsl/gemm/gfx1250/` and `flydsl/grouped_gemm/gfx1250/`, with the seven test files of their knobs and tables. The Cells' tests hold what those checked of results |
+| Stays | `grouped_gemm_bf16_kernel_gfx1250.py`: device helpers of the kernels fused with communication (`flydsl/mega/gfx1250/bf16/`, `flydsl/fused_collective_gemm/gfx1250/`), and the function older Primus releases probe for the accumulating wgrad. `grouped_gemm_bf16_dispatch.py` forwards to the Cells on gfx1250 |
+
+A Cell has the branches its own configurations reach. That was checked, not argued: over every configuration the
+shipped tables and rules give, 72 for MXFP8 and 191 for bf16, the old and the new kernel ran in one process and gave
+the same bits and the same final assembly, but for the corrected configuration above. In one
+or another of the 191 a few scalar instructions come in another order; which one varies from run to run, and
+compiling the same kernel several times shows it too.
+
+Measured on MI455X against the code they replaced, same process, interleaved, over the benchmark shapes of the
+Cells: from 256 rows per expert on, a call takes 0.99x to 1.01x the old time, and an accumulating one the same. Where
+the launch is all there is, the bf16 Cells take 0.53x to 0.57x (one expert of 256 x 256 x 256: 33 to 18 us), as they
+build their configuration once per shape; the MXFP8 Cells are within 0.15 us of the old 8 to 9 us. Forward and
+backward of `turbo.ops.grouped_gemm` with 4 experts of 64 rows, 256 x 256 weights, take 250 to 350 us instead of 318
+to 447; those of `grouped_gemm_fp8` 361 to 499 us instead of 356 to 501.
+
+### Grouped GEMM on gfx1250: still to migrate
+
+| Source | What | Used by |
+|---|---|---|
+| `triton/grouped_gemm/grouped_gemm_kernel.py` | bf16 / fp16 grouped-M and variable-K, segments, work stealing | `grouped_gemm`, `TRITON`, the default on gfx1250 as well |
+| `csrc/kernels/grouped_gemm/hipblaslt_grouped_gemm.cu` | one hipBLASLt GEMM per group | `HIPBLASLT`, when pinned |
+| `flydsl/mega/gfx1250/`, `flydsl/fused_collective_gemm/gfx1250/` | GEMMs fused with dispatch, activation or communication, bf16 and MXFP8 | operators of their own, not of `grouped_gemm` |
 
 ### GEMM: still to migrate
 

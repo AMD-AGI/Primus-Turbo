@@ -4,7 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Benchmark beta = 1 on the gfx1250 FlyDSL variable-K grouped wgrad (MI455X): the expert dW written straight
+"""Benchmark beta = 1 on the gfx1250 FlyDSL variable-K grouped wgrad (MI455X), the Kernel Cell
+``grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl``: the expert dW written straight
 into an fp32 main_grad, against today's bf16 dW plus ``main_grad.add_``.
 
 Defaults are a Muse Spark expert layer as one GPU of the EP4 run sees it: 64 local experts, top-8 routing of a
@@ -14,7 +15,7 @@ Defaults are a Muse Spark expert layer as one GPU of the EP4 run sees it: 64 loc
 
   overwrite   the shipped wgrad, bf16 dW
   add         main_grad.add_(dW), fp32 += bf16 (Megatron's DDP hook)
-  tdm / reg   accumulate=1, the old main_grad brought in through LDS (TDM) or registers
+  accumulate  the wgrad added to main_grad in the kernel
 
 and the per-step total for ``--layers`` x ``--micro-batches`` calls of each weight.
 
@@ -31,9 +32,10 @@ import torch
 from tabulate import tabulate
 
 import primus_turbo.pytorch  # noqa: F401
-from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
-    grouped_gemm_bf16_variable_k_accum_supported,
-    grouped_gemm_bf16_variable_k_flydsl_kernel,
+from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_variable_k_tdm_flydsl.src.entry import (
+    grouped_gemm_variable_k,
+    grouped_gemm_variable_k_into,
+    takes,
 )
 
 
@@ -69,10 +71,9 @@ def bench_weight(name, out_dim, in_dim, lens, offs, args):
     dy = torch.randn(m, out_dim, device="cuda", generator=g).to(torch.bfloat16)
     x = torch.randn(m, in_dim, device="cuda", generator=g).to(torch.bfloat16)
     main_grad = torch.zeros(lens.numel(), out_dim, in_dim, device="cuda", dtype=torch.float32)
-    vk = grouped_gemm_bf16_variable_k_flydsl_kernel
+    dw = torch.empty(main_grad.shape, device="cuda", dtype=torch.bfloat16)
 
-    t_ow = median_ms(lambda: vk(dy, x, offs, masked_k=lens, out_dtype=torch.bfloat16), args.iters)
-    dw = vk(dy, x, offs, masked_k=lens, out_dtype=torch.bfloat16)
+    t_ow = median_ms(lambda: grouped_gemm_variable_k(dy, x, offs, lens, dw), args.iters)
     t_add = median_ms(lambda: main_grad.add_(dw), args.iters)
     row = {
         "weight": name,
@@ -83,12 +84,10 @@ def bench_weight(name, out_dim, in_dim, lens, offs, args):
         "today_ms": t_ow + t_add,
         "overwrite_TFLOPS": 2.0 * m * out_dim * in_dim / t_ow / 1e9,
     }
-    for impl in args.impl:
-        row[f"{impl}_ms"] = median_ms(
-            lambda impl=impl: vk(dy, x, offs, masked_k=lens, out=main_grad, accumulate=1, accum_impl=impl),
-            args.iters,
-        )
-        row[f"{impl}_saves_ms"] = row["today_ms"] - row[f"{impl}_ms"]
+    row["accumulate_ms"] = median_ms(
+        lambda: grouped_gemm_variable_k_into(dy, x, offs, lens, main_grad, accumulate=1), args.iters
+    )
+    row["saves_ms"] = row["today_ms"] - row["accumulate_ms"]
     return row
 
 
@@ -98,11 +97,10 @@ def main(args):
         f"{torch.cuda.get_device_name(0)}: {args.num_experts} experts, top-{args.topk} of {args.tokens} tokens, "
         f"rows per expert min / mean / max = {int(lens.min())} / {lens.float().mean():.0f} / {int(lens.max())}"
     )
-    avg_m = max(1, args.tokens * args.topk // args.num_experts)
     weights = [("fc1", 2 * args.ffn, args.latent), ("fc2", args.latent, args.ffn)]
     rows = []
     for name, out_dim, in_dim in weights:
-        if not grouped_gemm_bf16_variable_k_accum_supported(out_dim, in_dim, avg_m):
+        if not takes(out_dim, in_dim, int(offs[-1]), args.num_experts, accumulate=True):
             print(f"[skip] {name}: [{out_dim}, {in_dim}] is not whole output tiles")
             continue
         rows.append(bench_weight(name, out_dim, in_dim, lens, offs, args))
@@ -131,7 +129,6 @@ if __name__ == "__main__":
     )
     parser.add_argument("--layers", type=int, default=4, help="MoE layers per step, for the per-step row")
     parser.add_argument("--micro-batches", type=int, default=2, help="micro-batches per step")
-    parser.add_argument("--impl", nargs="+", default=["tdm", "reg"], choices=["tdm", "reg"])
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", "-o", type=str, default=None)

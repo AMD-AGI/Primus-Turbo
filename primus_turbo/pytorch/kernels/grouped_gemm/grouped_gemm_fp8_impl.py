@@ -506,8 +506,13 @@ def _scale_layout(a_scales, b_scales) -> tuple:
     return getattr(a_scales, "ndim", None), getattr(b_scales, "ndim", None)
 
 
+# The Kernel Cells that run the grouped MXFP8 GEMMs on gfx1250: forward and dgrad, wgrad
+_MX1250_NT_CELL = "grouped_gemm/gfx1250/mxfp8_nt_grouped_m_tdm_flydsl"
+_MX1250_VARIABLE_K_CELL = "grouped_gemm/gfx1250/mxfp8_variable_k_tdm_flydsl"
+
+
 def _mx1250_grouped_ok(a, a_scales, b, b_scales, group_offs, out_dtype, kwargs) -> bool:
-    """Whether gfx1250's ``grouped_gemm_mxfp8_gfx1250`` takes this fwd / dgrad: ``a [M, K]`` read under
+    """Whether gfx1250's ``_MX1250_NT_CELL`` takes this fwd / dgrad: ``a [M, K]`` read under
     ``group_offs``, ``b [G, N, K]``, both in gfx1250's MX GEMM layout (N % 32 == 0 for b's packed scales), a bf16
     result written tight."""
     if a.dim() != 2 or b.dim() != 3:
@@ -520,7 +525,7 @@ def _mx1250_grouped_ok(a, a_scales, b, b_scales, group_offs, out_dtype, kwargs) 
 def _mx1250_variable_k_ok(
     a, a_scales, b, b_scales, trans_c, group_offs, out_dtype, inplace_add_to_out, out, kwargs
 ) -> bool:
-    """Whether gfx1250's ``grouped_gemm_mxfp8_variable_k_gfx1250`` takes this wgrad: ``out[g] (+)= lhs[:, T_g] @
+    """Whether gfx1250's ``_MX1250_VARIABLE_K_CELL`` takes this wgrad: ``out[g] (+)= lhs[:, T_g] @
     rhs[:, T_g]^T`` of the column copies ``[rows, T]`` (``trans_c`` swaps them) in gfx1250's MX GEMM layout, T_g
     from ``group_offs`` (multiples of 128); a bf16 result, or beta=1 into a bf16 / fp32 ``out``."""
     lhs, lhs_scales, rhs, rhs_scales = (b, b_scales, a, a_scales) if trans_c else (a, a_scales, b, b_scales)
@@ -548,9 +553,12 @@ class GroupedGEMMFP8FlyDSLBackend(KernelBackend):
 
     @staticmethod
     def kernel_id(granularity: ScalingGranularity, **kwargs) -> str | None:
-        """The Kernel Cell of the MXFP8 GEMM on gfx950; the others are not Cells."""
-        mx950 = granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx950()
-        return GroupedGEMMFP8FlyDSLBackend.MX950_CELL if mx950 else None
+        """The Kernel Cell of the MXFP8 GEMM; the other formats are not Cells."""
+        if granularity != ScalingGranularity.MX_BLOCKWISE:
+            return None
+        if is_gfx1250():
+            return _MX1250_NT_CELL
+        return GroupedGEMMFP8FlyDSLBackend.MX950_CELL if is_gfx950() else None
 
     @staticmethod
     def can_handle(
@@ -609,15 +617,15 @@ class GroupedGEMMFP8FlyDSLBackend(KernelBackend):
         )
 
         if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-            from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
-                grouped_gemm_mxfp8_gfx1250,
+            from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src.entry import (
+                grouped_gemm_nt_into,
             )
 
             # a is read under group_offs, the result written tight under group_offs_out
-            offs = group_offs if kwargs.get("group_offs_out") is None else kwargs["group_offs_out"]
-            return grouped_gemm_mxfp8_gfx1250(
-                a, a_scales, b, b_scales, offs, group_offs, a.shape[0], out_dtype
-            )
+            offs_out = group_offs if kwargs.get("group_offs_out") is None else kwargs["group_offs_out"]
+            out = torch.empty((a.shape[0], b.shape[1]), dtype=out_dtype, device=a.device)
+            grouped_gemm_nt_into(a, a_scales, b, b_scales, group_offs, offs_out, out)
+            return out
         if granularity == ScalingGranularity.MX_BLOCKWISE:
             from primus_turbo.flydsl.grouped_gemm.grouped_gemm_mxfp8_kernel import (
                 grouped_gemm_mxfp8_flydsl_kernel,
@@ -849,9 +857,12 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
 
     @staticmethod
     def kernel_id(granularity: ScalingGranularity, **kwargs) -> str | None:
-        """The Kernel Cell of the MXFP8 GEMM on gfx950; the others are not Cells."""
-        mx950 = granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx950()
-        return GroupedGEMMFP8VariableKFlyDSLBackend.MX950_CELL if mx950 else None
+        """The Kernel Cell of the MXFP8 GEMM; the other formats are not Cells."""
+        if granularity != ScalingGranularity.MX_BLOCKWISE:
+            return None
+        if is_gfx1250():
+            return _MX1250_VARIABLE_K_CELL
+        return GroupedGEMMFP8VariableKFlyDSLBackend.MX950_CELL if is_gfx950() else None
 
     @staticmethod
     def can_handle(
@@ -926,24 +937,25 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
             lhs_scales, rhs_scales = a_scales, b_scales
 
         if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-            from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
-                grouped_gemm_mxfp8_variable_k_gfx1250,
+            from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src.entry import (
+                grouped_gemm_variable_k_into,
             )
 
             operands = (lhs, lhs_scales, rhs, rhs_scales, group_offs)
+            if not inplace_add_to_out:
+                shape = (group_offs.numel() - 1, lhs.shape[0], rhs.shape[0])
+                out = torch.empty(shape, dtype=out_dtype, device=lhs.device)
+                grouped_gemm_variable_k_into(*operands, out)
+                return out
             # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's slice
             # becomes zero) without reading it back; the later ones accumulate.
-            overwrite = inplace_add_to_out and grad_ownership.first_write_stores(
-                out, kwargs.get("allow_overwrite", False)
-            )
-            acc = dict(out_dtype=out.dtype, out=out, accumulate=not overwrite) if inplace_add_to_out else {}
-            acc.setdefault("out_dtype", out_dtype)
-            result = grouped_gemm_mxfp8_variable_k_gfx1250(*operands, **acc)
+            overwrite = grad_ownership.first_write_stores(out, kwargs.get("allow_overwrite", False))
+            grouped_gemm_variable_k_into(*operands, out, accumulate=not overwrite)
             if overwrite:
                 # Recorded at the producer, after the launch: the consumer skips clearing only
                 # the slices that were really replaced.
                 grad_ownership.record_overwrite(out, first_write=True)
-            return result
+            return out
 
         beta = 1.0 if inplace_add_to_out else 0.0
         accum_out = out if inplace_add_to_out else None

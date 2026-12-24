@@ -378,6 +378,11 @@ class GroupedGEMMTritonBackend(KernelBackend):
         )
 
 
+def _int64(index: torch.Tensor) -> torch.Tensor:
+    """Offsets or lengths as the Cells take them: contiguous int64."""
+    return index.to(torch.int64).contiguous()
+
+
 def _cap_cu(num_cu: int | None, device: torch.device) -> int:
     """Turn the dispatcher's CU count into a budget the kernels act on. Callers routinely pass
     the full device count meaning "no limit", and honouring that literally would launch a
@@ -389,40 +394,18 @@ def _cap_cu(num_cu: int | None, device: torch.device) -> int:
 
 
 def _gfx1250_grouped_gemm_shapes_ok(a: torch.Tensor, b: torch.Tensor, trans_b: bool) -> bool:
-    """Whether the gfx1250 NT/NN entries can run this shape *natively*.
-
-    The gate has to live at selection time, because neither thing it checks fails
-    loudly on its own:
-
-    * **``K % tile_k``** -- the gfx1250 K loop is a compile-time tile count, so the
-      kernel ``assert``s divisibility. gfx950 chunks K at runtime and has no such rule.
-    * **The native-NN shape rules** (``nn_native_unsupported_reason``), chiefly
-      ``N % 8 == 0``: ``ds_load_tr16_b128`` needs 16-byte-aligned column bases and
-      silently degrades to a plain non-transposing load otherwise. The kernel guards
-      itself by materialising a transposed weight copy, so no call is ever wrong --
-      but that fallback measured 0.32x Triton, so it is not a path to select into.
-
-    Both are asked of the kernel module rather than reimplemented here: ``tile_k``
-    comes out of ``_pick_config``, whose thresholds that docstring marks as fitted,
-    so a second copy of the rule would turn a Triton fallback into an
-    ``AssertionError`` the moment the two drift.
-    """
-    from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
-        grouped_gemm_bf16_nn_supported,
-        grouped_gemm_bf16_nt_supported,
-    )
-
-    # TDM reads whole tiles straight out of the operands, so a non-contiguous view
-    # would be read as if it were packed.
+    """Whether gfx1250's NT / NN Cell runs this call. Asked of the Cell: the rules (the multiples of K and, for NN,
+    of N, and the shortest K) follow the tile it picks for the shape."""
+    # TDM reads whole tiles straight out of the operands: a non-contiguous view would be read as if it were packed.
     if not (a.is_contiguous() and b.is_contiguous()):
         return False
+    if trans_b:  # b is [G, N, K]
+        from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nt_grouped_m_tdm_flydsl.src.entry import takes
+    else:  # b is [G, K, N]
+        from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nn_grouped_m_tdm_flydsl.src.entry import takes
 
-    G = b.shape[0]
-    avg_m = max(1, a.shape[0] // max(G, 1))
-    if trans_b:  # NT, b is [G, N, K]
-        return grouped_gemm_bf16_nt_supported(b.shape[1], a.shape[1], avg_m, G)
-    # NN, b is [G, K, N]: K is the reduction, N the output width.
-    return grouped_gemm_bf16_nn_supported(b.shape[2], b.shape[1], avg_m, G)
+    g, n, k = b.shape if trans_b else (b.shape[0], b.shape[2], b.shape[1])
+    return a.shape[1] == k and takes(max(1, a.shape[0]), n, k, g)
 
 
 def _gfx950_grouped_gemm_shapes_ok(a: torch.Tensor, b: torch.Tensor, trans_b: bool) -> bool:
@@ -450,18 +433,24 @@ class GroupedGEMMFlyDSLBackend(KernelBackend):
     Tiles are cut per expert rather than on a global row-block grid, so neither the token
     count nor the per-expert run lengths have to land on the tile boundary.
 
-    Separate kernels back this: on gfx950 the two Kernel Cells of ``GFX950_CELLS`` (MFMA /
-    wave64 / SRD), on gfx1250 ``grouped_gemm_bf16_kernel_gfx1250`` (WMMA / wave32 / TDM).
+    Separate Kernel Cells back this, one per direction: on gfx950 those of ``GFX950_CELLS`` (MFMA / wave64 / SRD), on
+    gfx1250 those of ``GFX1250_CELLS`` (WMMA / wave32 / TDM). They share the operand contract and nothing below that.
     """
 
     GFX950_CELLS = {  # by trans_b
         True: "grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl",
         False: "grouped_gemm/gfx950/bf16_nn_grouped_m_flydsl",
     }
+    GFX1250_CELLS = {
+        True: "grouped_gemm/gfx1250/bf16_nt_grouped_m_tdm_flydsl",
+        False: "grouped_gemm/gfx1250/bf16_nn_grouped_m_tdm_flydsl",
+    }
 
     @staticmethod
     def kernel_id(trans_b: bool, **kwargs) -> str | None:
-        """The Kernel Cell on gfx950; the gfx1250 kernels are not Cells."""
+        """The Kernel Cell of the direction."""
+        if is_gfx1250():
+            return GroupedGEMMFlyDSLBackend.GFX1250_CELLS[trans_b]
         return GroupedGEMMFlyDSLBackend.GFX950_CELLS[trans_b] if is_gfx950() else None
 
     @staticmethod
@@ -490,8 +479,7 @@ class GroupedGEMMFlyDSLBackend(KernelBackend):
         supported &= a.dtype in (torch.bfloat16, torch.float16) and b.dtype == a.dtype
         supported &= not trans_a
         if supported and gfx1250:
-            # cap_cu raises on gfx1250 rather than being silently ignored, so decline here
-            # and let the registry's default fall through to Triton instead.
+            # The Cells have no CU budget: decline one, and let the registry's default fall through to Triton.
             supported &= _cap_cu(num_cu, a.device) == 0
             supported &= _gfx1250_grouped_gemm_shapes_ok(a, b, trans_b)
         if supported and gfx950:
@@ -511,16 +499,19 @@ class GroupedGEMMFlyDSLBackend(KernelBackend):
         **kwargs,
     ) -> torch.Tensor:
         if is_gfx1250():
-            from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
-                grouped_gemm_bf16_nn_flydsl_kernel,
-                grouped_gemm_bf16_nt_flydsl_kernel,
-            )
-
-            kernel = grouped_gemm_bf16_nt_flydsl_kernel if trans_b else grouped_gemm_bf16_nn_flydsl_kernel
-            # cap_cu is not passed: can_handle has already established it would be 0, and a
-            # non-zero value raises here. The NN entry reads b[G,K,N] in place through
-            # ds_load_tr16_b128, so no b_nt and no transposed weight copy.
-            return kernel(a, b, group_offs, out_dtype=a.dtype)
+            if trans_b:
+                from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nt_grouped_m_tdm_flydsl.src.entry import (
+                    grouped_gemm_nt as kernel,
+                )
+            else:  # reads b [G, K, N] in place: no transposed weight copy
+                from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nn_grouped_m_tdm_flydsl.src.entry import (
+                    grouped_gemm_nn as kernel,
+                )
+            n = b.shape[1] if trans_b else b.shape[2]
+            out = torch.empty((a.shape[0], n), dtype=a.dtype, device=a.device)
+            if a.shape[0]:
+                kernel(a, b, _int64(group_offs), out)
+            return out
 
         if trans_b:
             from primus_turbo.kernels.grouped_gemm.gfx950.bf16_nt_grouped_m_flydsl.src.entry import (
@@ -605,8 +596,7 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
     wgrad: C[g] = a[offs[g] : offs[g] + lens[g]]^T @ b[the same rows] -- the contraction
     length varies per group. The kernel walks it with a runtime scf.for and reads the group
     table on-device, so a padded ``group_offs`` paired with the true ``group_lens`` costs no
-    host sync.
-
+    host sync. On gfx1250 it is a Kernel Cell.
     """
 
     # A real measured boundary on gfx950 (clean through G=65, wrong at G=80 and G=96). On
@@ -620,10 +610,12 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
     MAX_G_GFX1250 = 224
 
     GFX950_CELL = "grouped_gemm/gfx950/bf16_tn_variable_k_flydsl"
+    GFX1250_CELL = "grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl"
 
     @staticmethod
     def kernel_id(**kwargs) -> str | None:
-        """The Kernel Cell on gfx950; the gfx1250 kernel is not a Cell."""
+        if is_gfx1250():
+            return GroupedGEMMVariableKFlyDSLBackend.GFX1250_CELL
         return GroupedGEMMVariableKFlyDSLBackend.GFX950_CELL if is_gfx950() else None
 
     @staticmethod
@@ -662,26 +654,17 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
             else GroupedGEMMVariableKFlyDSLBackend.MAX_G
         )
         if supported and gfx1250:
-            from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
-                grouped_gemm_bf16_variable_k_supported,
-            )
+            from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_variable_k_tdm_flydsl.src.entry import takes
 
-            # cap_cu raises on gfx1250; decline so the registry can fall through to Triton.
+            # The Cell has no CU budget; decline one so the registry can fall through to Triton.
             supported &= _cap_cu(num_cu, a.device) == 0
             supported &= a.is_contiguous() and b.is_contiguous()
             # Judged on the post-swap operands, because that is what execute() calls with.
             lhs, rhs = (b, a) if trans_c else (a, b)
-            avg_m = max(1, a.shape[0] // max(group_lens.numel(), 1))
-            supported &= grouped_gemm_bf16_variable_k_supported(lhs.shape[1], rhs.shape[1], avg_m)
-            if supported and inplace_add_to_out:
-                from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
-                    grouped_gemm_bf16_variable_k_accum_supported,
-                )
-
-                supported &= grouped_gemm_bf16_variable_k_accum_supported(
-                    lhs.shape[1], rhs.shape[1], avg_m, out.dtype
-                )
-                supported &= tuple(out.shape) == (group_lens.numel(), lhs.shape[1], rhs.shape[1])
+            m, n, g = lhs.shape[1], rhs.shape[1], group_lens.numel()
+            supported &= takes(m, n, a.shape[0], g, inplace_add_to_out)
+            if inplace_add_to_out:
+                supported &= tuple(out.shape) == (g, m, n)
         if supported and gfx950:
             from primus_turbo.kernels.grouped_gemm.gfx950.bf16_tn_variable_k_flydsl.src.supports import (
                 fits,
@@ -706,40 +689,30 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
         **kwargs,
     ) -> torch.Tensor:
         if is_gfx1250():
-            from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
-                grouped_gemm_bf16_variable_k_flydsl_kernel,
+            from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_variable_k_tdm_flydsl.src.entry import (
+                grouped_gemm_variable_k_into,
             )
 
-            # gfx1250 has no transposed-store epilogue, so trans_c=True raises there. But
-            # (A.T B).T = B.T A, so swapping the operands computes the transposed output
-            # with the untransposed store -- the same trick the CK and Triton backends
-            # already use, and free: both operands are [M_total, *] over the same rows, so
-            # group_offs and masked_k apply unchanged either way.
+            # The Cell has no transposed store. But (A.T B).T = B.T A, so swapping the operands computes the
+            # transposed output with the untransposed store -- the same trick the CK and Triton backends already
+            # use, and free: both operands are [M_total, *] over the same rows, so the offsets and lengths apply
+            # unchanged either way.
             lhs, rhs = (b, a) if trans_c else (a, b)
-            if inplace_add_to_out:
-                # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's
-                # slice becomes zero) without reading it back; the later ones accumulate.
-                overwrite = grad_ownership.first_write_stores(out, kwargs.get("allow_overwrite", False))
-                result = grouped_gemm_bf16_variable_k_flydsl_kernel(
-                    lhs,
-                    rhs,
-                    group_offs,
-                    masked_k=group_lens,
-                    out=out,
-                    accumulate=2 if overwrite else 1,
-                )
-                if overwrite:
-                    # Recorded at the producer, after the launch: the consumer skips clearing only
-                    # the slices that were really replaced.
-                    grad_ownership.record_overwrite(out, first_write=True)
-                return result
-            return grouped_gemm_bf16_variable_k_flydsl_kernel(
-                lhs,
-                rhs,
-                group_offs,
-                masked_k=group_lens,
-                out_dtype=a.dtype,
-            )
+            index = (_int64(group_offs), _int64(group_lens))
+            if not inplace_add_to_out:
+                shape = (group_lens.numel(), lhs.shape[1], rhs.shape[1])
+                out = torch.empty(shape, dtype=a.dtype, device=a.device)
+                grouped_gemm_variable_k_into(lhs, rhs, *index, out)
+                return out
+            # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's slice becomes
+            # zero) without reading it back; the later ones accumulate.
+            overwrite = grad_ownership.first_write_stores(out, kwargs.get("allow_overwrite", False))
+            grouped_gemm_variable_k_into(lhs, rhs, *index, out, accumulate=2 if overwrite else 1)
+            if overwrite:
+                # Recorded at the producer, after the launch: the consumer skips clearing only the slices that
+                # were really replaced.
+                grad_ownership.record_overwrite(out, first_write=True)
+            return out
 
         from primus_turbo.kernels.grouped_gemm.gfx950.bf16_tn_variable_k_flydsl.src.entry import (
             grouped_gemm_tn_into,

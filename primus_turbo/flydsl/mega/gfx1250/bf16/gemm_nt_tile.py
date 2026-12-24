@@ -15,8 +15,8 @@
 ``A[rows] @ B[expert]`` with ``b_nn`` (B stored ``[K, N]``, the backward's dgrad).
 
 One workgroup computes one ``tile_m x tile_n`` block of one 256-row pool block, the unit Mega
-schedules on. The pipeline is the shipped configuration of
-``grouped_gemm_bf16_kernel_gfx1250._launch_grouped_gemm_bf16_nt`` (TDM global -> LDS, two
+schedules on. The pipeline is a configuration of the grouped GEMM's
+(the Kernel Cell ``grouped_gemm/gfx1250/bf16_nt_grouped_m_tdm_flydsl``: TDM global -> LDS, two
 buffers, WMMA 16x16x32, ``split_bar`` with one deferred sub-step, a two-deep fragment ring),
 with two changes Mega needs:
 

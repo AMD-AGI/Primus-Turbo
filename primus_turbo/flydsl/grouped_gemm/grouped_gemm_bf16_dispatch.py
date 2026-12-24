@@ -17,11 +17,11 @@ Two implementations of the same three operators exist and they share nothing
 below the public signature:
 
   ``grouped_gemm_bf16_kernel.py``          gfx950 / MI355X -- MFMA, wave64, SRD
-  ``grouped_gemm_bf16_kernel_gfx1250.py``  gfx1250 / MI455X -- WMMA, wave32, TDM
+  ``primus_turbo/kernels/grouped_gemm/gfx1250/bf16_*``  gfx1250 / MI455X -- WMMA, wave32, TDM; Kernel Cells
 
-Why two files rather than ``if arch ==`` inside one
+Why two implementations rather than ``if arch ==`` inside one
 ----------------------------------------------------
-1. **Import cost and import safety.** The gfx1250 module builds WMMA/TDM atoms;
+1. **Import cost and import safety.** The gfx1250 Cells build WMMA/TDM atoms;
    the gfx950 module imports ``primus_turbo.flydsl.utils.gemm_helper``, 2200
    lines of gfx9 MFMA/DPP/SRD primitives. Neither belongs in the other's import
    graph, and a flydsl too old to carry the gfx1250 surface must not break an
@@ -33,7 +33,7 @@ Why two files rather than ``if arch ==`` inside one
    global->LDS path, OOB mechanism and barrier primitive all differ, so an
    in-file branch would be two disjoint bodies under one ``def``.
 
-3. **The tuning tables are per-arch.** ``_pick_config`` on gfx1250 encodes
+3. **The tuning tables are per-arch.** ``pick_config`` on gfx1250 encodes
    thresholds fitted to MI455X measurements. Sharing a function between arches
    would invite exactly the cross-arch extrapolation those thresholds cannot
    support.
@@ -44,7 +44,7 @@ It is not the production dispatch path. Inside Primus-Turbo, grouped GEMM is
 selected through the backend registry in
 ``primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_impl.py``
 (``BackendType.FLYDSL``), which additionally checks dtype, layout, ``trans_*``,
-``schedule``, ``num_cu`` and the ``K % tile_k`` divisibility rule, and falls back
+``schedule``, ``num_cu`` and what the kernel supports of the shape, and falls back
 to Triton when any of them fails. Use that from the torch layer.
 
 This module exists for the cases the registry does not cover: bring-up scripts,
@@ -104,10 +104,45 @@ def grouped_gemm_bf16_arch(device: torch.device | int | None = None) -> str:
 def _impl(arch: str):
     """Import the module for ``arch`` -- lazily, so only one ever enters the graph."""
     if arch == "gfx1250":
-        from primus_turbo.flydsl.grouped_gemm import grouped_gemm_bf16_kernel_gfx1250 as mod
-    else:
-        from primus_turbo.flydsl.grouped_gemm import grouped_gemm_bf16_kernel as mod
+        return _Gfx1250Cells
+    from primus_turbo.flydsl.grouped_gemm import grouped_gemm_bf16_kernel as mod
+
     return mod
+
+
+class _Gfx1250Cells:
+    """gfx1250's Cells under the names and the contract of the gfx950 module, without its tuning arguments."""
+
+    @staticmethod
+    def grouped_gemm_bf16_nt_flydsl_kernel(a, b, group_offs):
+        from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nt_grouped_m_tdm_flydsl.src.entry import (
+            grouped_gemm_nt,
+        )
+
+        out = torch.empty((a.shape[0], b.shape[1]), dtype=a.dtype, device=a.device)
+        grouped_gemm_nt(a, b, group_offs, out)
+        return out
+
+    @staticmethod
+    def grouped_gemm_bf16_nn_flydsl_kernel(a, b, group_offs):
+        from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nn_grouped_m_tdm_flydsl.src.entry import (
+            grouped_gemm_nn,
+        )
+
+        out = torch.empty((a.shape[0], b.shape[2]), dtype=a.dtype, device=a.device)
+        grouped_gemm_nn(a, b, group_offs, out)
+        return out
+
+    @staticmethod
+    def grouped_gemm_bf16_variable_k_flydsl_kernel(a, b, group_k_offsets, masked_k=None):
+        from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_variable_k_tdm_flydsl.src.entry import (
+            grouped_gemm_variable_k_into,
+        )
+
+        shape = (group_k_offsets.numel() - 1, a.shape[1], b.shape[1])
+        out = torch.empty(shape, dtype=a.dtype, device=a.device)
+        grouped_gemm_variable_k_into(a, b, group_k_offsets, masked_k, out)
+        return out
 
 
 def _pick(a: torch.Tensor):
@@ -118,10 +153,9 @@ def grouped_gemm_bf16_nt(a: torch.Tensor, b: torch.Tensor, group_offs: torch.Ten
     """``out[rows] = a[rows] @ b[g].T``  --  ``a[M,K]``, ``b[G,N,K]``.
 
     Identical contract on both arches. Keyword arguments are **not** identical:
-    each implementation has its own tuning knobs (``BLOCK_K`` / ``m_warp`` /
-    ``epi_fence`` on gfx1250, ``nt_vmcnt`` / ``waves_per_eu`` / ``cap_cu`` on
-    gfx950) and are passed straight through, so a script that hardcodes them is
-    arch-specific by construction. Pass none of them for portable code.
+    gfx950 has tuning knobs (``nt_vmcnt`` / ``waves_per_eu`` / ``cap_cu``), which
+    are passed straight through, and gfx1250 has none. Pass none of them for
+    portable code.
     """
     return _pick(a).grouped_gemm_bf16_nt_flydsl_kernel(a, b, group_offs, **kw)
 
@@ -133,13 +167,9 @@ def grouped_gemm_bf16_nn(a: torch.Tensor, b: torch.Tensor, group_offs: torch.Ten
     (``ds_read_b64_tr_b16`` on gfx950, ``ds_load_tr16_b128`` on gfx1250), so
     neither materialises a transposed weight copy on the shapes it supports.
 
-    .. warning::
-       gfx1250's native pipeline additionally needs ``N % 8 == 0``,
-       ``N >= tile_n`` and a power-of-two ``tile_n``; a shape that misses those
-       falls back to materialising the transpose per call, which is a
-       parameter-sized copy at ~1.07 TB/s. It warns once per shape rather than
-       raising. A dispatcher should pre-check with
-       ``grouped_gemm_bf16_kernel_gfx1250.nn_native_unsupported_reason``.
+    gfx1250 raises a ``ValueError`` for a shape its pipeline cannot run (``N`` not
+    a multiple of 8, or narrower than a tile); ask the ``takes`` of the Cell's
+    ``src/entry.py`` first.
     """
     return _pick(a).grouped_gemm_bf16_nn_flydsl_kernel(a, b, group_offs, **kw)
 
@@ -156,7 +186,7 @@ def grouped_gemm_bf16_variable_k(
     The wgrad operator. Both arches read the activations **un-transposed** and do
     the transpose in LDS (``ds_read_b64_tr_b16`` on gfx950,
     ``ds_load_tr16_b128`` on gfx1250), so both are end-to-end and directly
-    comparable. gfx1250 additionally requires ``OUT_M >= tile_m`` and
-    ``OUT_N >= tile_n``; see ``grouped_gemm_bf16_variable_k_supported``.
+    comparable. gfx1250 additionally requires an output of at least a tile; ask the
+    ``takes`` of the Cell's ``src/entry.py``.
     """
     return _pick(a).grouped_gemm_bf16_variable_k_flydsl_kernel(a, b, group_k_offsets, masked_k=masked_k, **kw)

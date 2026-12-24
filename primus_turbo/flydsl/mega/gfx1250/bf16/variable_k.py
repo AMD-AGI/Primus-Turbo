@@ -15,10 +15,10 @@
 
 One operand's reduction rows come through a row-index table (TDM gather), so the
 wgrad can read the dispatched token buffer in pool order. Lives under
-``mega.gfx1250.bf16`` so the shared ``grouped_gemm_bf16_kernel_gfx1250`` stays free
-of Mega-specific gather paths.
+``mega.gfx1250.bf16``, apart from the non-gather variable-K kernel, the Kernel Cell
+``grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl``.
 
-Shared tile helpers and the dense / non-gather variable-K path stay in
+Shared tile helpers are in
 ``primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250``.
 """
 
