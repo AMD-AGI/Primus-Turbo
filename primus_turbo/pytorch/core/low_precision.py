@@ -409,7 +409,9 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     changes nothing: the A6W6 path, its ops, plans and dispatch report are the ones of a config without the field.
     ``mxfp6_linear_plan`` (the fused MLP ops) has no A6W4 forward and raises naming the field. The backward GEMMs of
     A6W4 are FlyDSL kernels, as its forward is: they pin FLYDSL, so the process-wide autotune does not apply to them and
-    an explicit MXFP4 GEMM backend setting for another backend raises in the plan.
+    an explicit MXFP4 GEMM backend setting for another backend raises in the plan. ``fprop_weight_format`` is
+    experimental: the A6W4 forward serves one training recipe so far (Flux, selected from Primus YAML), and the field
+    and the ops behind it may change.
 
     ``operand_layout``: the byte layout the packers write for each MXFP6 GEMM, and so which kernels can read it
     (``MXFP6_OPERAND_LAYOUTS``). ``"aiter"``: AITER's A6W6 blob, read by every backend. ``"tilescale"``: the
