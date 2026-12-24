@@ -1,0 +1,60 @@
+operator: grouped_gemm
+harness: grouped_gemm
+arch: gfx1250
+backend: flydsl
+precision: [bf16, fp16]
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - {g: [1, 8192], m: [1, 16777216], n: [1, 4194303], k: [64, 16777216]}
+contract: >-
+  grouped_gemm_nt(a, b, group_offs, out) -> None, the kernel signature of
+  grouped_gemm/_harness/grouped_gemm.py: a [m, k], b [g, n, k] and out [m, n] of one dtype, bfloat16
+  or float16, contiguous; int64 offsets [g + 1], from 0 on and not decreasing. The rows of out in group i
+  become a[rows] @ b[i].T, accumulated in fp32; rows past the last group are left as they are or
+  overwritten with anything. All tensors are on one GPU; out starts at a multiple of 16 bytes and overlaps
+  no input; an operand that does not start at one is copied first. k is a multiple of 32
+  and both must hold what the tile of the shape needs: see supports. The offsets are trusted: a kernel
+  cannot check them without a synchronization. Enqueued on torch's current stream of that GPU, not
+  synchronized: one launch that builds the table of the tiles, one that computes. The first call for a new
+  (configuration, bucket of tiles along m, g, n, GPU) compiles with FlyDSL, which takes seconds. Raises
+  ValueError, writing nothing, for anything else, and RuntimeError on a GPU that is not gfx1250.
+entry: src/entry.py:grouped_gemm_nt
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives only; the algorithm is in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores
+description: >-
+  Grouped-M NT GEMM for MI455X: tiles cut per expert, up to 256 x 512, on 2 x 2 wave32 waves, 2 to 4 LDS
+  buffers filled by the Tensor Data Mover, WMMA 16x16x32; for tuned shapes
+  persistent workgroups in clusters that multicast the shared operand tiles. In production: the FLYDSL
+  backend of turbo.ops.grouped_gemm on gfx1250 runs this Cell for the forward of a
+  mixture of experts, when the backend is pinned or auto-tune picks it. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 2875775ce089f7353838f51f1e79dc6a8e788e4d
+  upstream_paths:
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_kernel_nt.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_decoders.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_consts.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_device_helpers.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_table_kernels.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_tables_data.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py
+  changes: >-
+    src/kernel.py is the NT form of the upstream launcher with the knobs of its tuning API that no
+    configuration sets fixed and the code behind the others removed: what is left compiles to the same machine
+    code. One configuration differs: one expert of n 7168, k 2048 with 2897 rows or more, whose output was
+    wrong, takes the other epilogue (hp_epi). src/config.py holds the tile rules and the measured sets, resolved per shape; src/tables.py the
+    table launch for int64 offsets; src/entry.py the host launcher with a given out, no tuning arguments, a
+    launch on the GPU of the operands and ValueError for every refusal
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team
