@@ -11,8 +11,7 @@
 Baselines: the production hipBLASLt GEMM (the default backend of turbo.ops.gemm) and torch.matmul.
 Every kernel is checked against the harness reference first and only timed when it passes. Needs one
 gfx1250 GPU that nothing else uses. ``--record`` appends a validate and a bench record per shape, layout
-and precision to the Cell's results.jsonl. The comparison with the launcher this Cell replaced is in
-docs/design/kernel_cells.md.
+and precision to the Cell's results.jsonl.
 """
 
 import torch

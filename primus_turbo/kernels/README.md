@@ -15,8 +15,9 @@ are properties of a Cell, never directories.
 | Dense GEMM, every operand format | [`gemm/`](gemm/README.md) |
 | Grouped GEMM: one GEMM per expert, grouped-M and variable-K | [`grouped_gemm/`](grouped_gemm/README.md) |
 
-`python -m primus_turbo.kernels list` prints the Cells. A kernel that is not here is in the existing
-trees (`primus_turbo/flydsl/`, `triton/`, `csrc/`) and is changed there.
+`python -m primus_turbo.kernels list` prints the Cells. The kernels that are not Cells yet are
+[listed](../../docs/architecture.md#kernels-that-are-not-cells-yet); they are changed in place, and
+nothing new is added beside them.
 
 ## Layout and names
 
@@ -26,8 +27,9 @@ kernels/<operator>/_harness/<name>.py   # the contracts its Cells implement: lay
 kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for source that fits several
   manifest.yaml     # what the Cell is and claims
   src/              # all of its implementation
-  tests/  benchmark/
-  results.jsonl     # recorded runs: appended by the benchmark, never edited
+  tests/            # against the harness reference, and what only this kernel can get wrong
+  benchmark/bench.py   # data: shapes and baselines; _bench.py is the one driver
+  results.jsonl     # recorded runs: appended by --record, never edited
 ```
 
 - The path `<operator>/<arch>/<cell>` is the **kernel ID**. It is never renamed or reused.
@@ -53,8 +55,9 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    answers for what ranges cannot say, and the kernel refuses everything else. It never computes a
    wrong result and never passes the call to another kernel.
 6. **Its own evidence.** Each Cell is checked against a reference that shares no code with a kernel,
-   and timed with its baselines in one run. Records count for the source they were made from, never
-   for another Cell; after a change, record again.
+   and timed with its baselines in one run, by the one driver ([`_bench.py`](_bench.py)): a
+   `bench.py` holds shapes and baselines, not a loop. Records count for the source they were made
+   from, never for another Cell; after a change, record again.
 7. **One harness per contract, for all teams.** The Cells of one signature call the same harness,
    so nobody defines alone what correct means or how time is measured. It holds the signature and
    its native binding, layouts, precisions, the compatibility check, reference, bounds and timing.
@@ -68,16 +71,23 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    Migrating a production kernel is a planned PR of its own kind. The manifest's `owner` team
    maintains the Cell; another team adds its own Cell instead of editing it.
 
-## Checking
+## Commands
 
 ```bash
-python -m primus_turbo.kernels check       # manifests, layout, dependencies; also in pre-commit and CI
-python -m primus_turbo.kernels evidence    # which Cells have passing records for their current source
+python -m primus_turbo.kernels new OPERATOR/ARCH/CELL --harness H --backend B --owner TEAM   # the files of a new Cell
+python -m primus_turbo.kernels check                 # manifests, layout, dependencies; also in pre-commit and CI
+python -m primus_turbo.kernels list [--operator O] [--arch A] [--json]
+python -m primus_turbo.kernels explain KERNEL_ID FIELD=VALUE ...      # which configuration a shape runs
+python -m primus_turbo.kernels run KERNEL_ID FIELD=VALUE ... [--bench]   # one shape: check, and time
+python -m primus_turbo.kernels test [KERNEL_ID ...] [-- PYTEST ARGS]  # the Cells' tests
+python -m primus_turbo.kernels bench KERNEL_ID [--record]             # the Cell's benchmark
+python -m primus_turbo.kernels evidence [KERNEL_ID ...]               # passing records for the current source
+python -m primus_turbo.kernels build [KERNEL_ID ...]                  # native code
 ```
 
-Manifest fields are defined by the schema and validator in [`_cell.py`](_cell.py), which names what
-is wrong; the existing manifests are the examples. `python -m primus_turbo.kernels --help` lists
-the other commands.
+`check`, `list`, `explain`, `evidence` and `new` need no GPU and no build. Manifest fields are
+defined by the schema and validator in [`_cell.py`](_cell.py), which names what is wrong; the
+existing manifests are the examples.
 
 ## Where to go next
 
@@ -87,4 +97,4 @@ the other commands.
 | review a kernel PR | [kernel-review](../../agent/skills/kernel-review/SKILL.md) |
 | know what correct means and how time is measured | the operator's `_harness/`, for the GEMM [`gemm/_harness/`](gemm/_harness/__init__.py) |
 | know what a record holds and when it counts | [`_records.py`](_records.py) |
-| know why it is built this way, and how a migration works | [architecture](../../docs/design/kernel_cells.md) |
+| know how the layers fit and why | [architecture](../../docs/architecture.md) |

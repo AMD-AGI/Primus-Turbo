@@ -1,57 +1,47 @@
-# 📊 Primus-Turbo Benchmarks
+# Benchmarks
 
-This document presents performance benchmarks for **Primus-Turbo**.
+Two kinds of benchmark exist, for two questions.
 
+| Question | Where | Runs through |
+|---|---|---|
+| Is this kernel faster than what it replaces, on the shapes it is for? | each Cell's `benchmark/bench.py` | the kernel's entry, beside its baselines, in one interleaved run |
+| How fast are the GEMMs of a model, on this GPU, with this backend? | `benchmark/ops/training/` | the public operators (`turbo.ops.*`), against torch and other libraries |
 
-**Work in Progress...**
-
-## DeepEP
-
-### DeepEP vs all-to-all, DeepSeek-V3 shape
-
-Intranode DeepEP against the RCCL all-to-all of Megatron's alltoall token dispatcher, on one node.
-Results: [DeepEP § Performance](../docs/features/deep_ep.md#performance).
+## One kernel
 
 ```bash
-python benchmark/ops/training/bench_deepep_vs_alltoall.py --tokens 4096 8192 --num-cus 32 64 128
+python -m primus_turbo.kernels bench <kernel id> [--record] [--layout NT] [--precision bf16]
+python -m primus_turbo.kernels run   <kernel id> m=... n=... k=... --bench     # one shape
 ```
 
-### 1. benchmark intranode
+The shapes and baselines are data in the Cell; the loop, the correctness checks and the record
+format are `primus_turbo/kernels/_bench.py`. `--record` appends to the Cell's `results.jsonl`, each
+line with the source hash, shape, environment and command. Run it with nothing else on the GPU.
+
+## Model shapes through the public operators
+
+`ops/training/config.py` holds the GEMM shapes of the models (dense projections and MLPs, and the
+expert layers of MoE models), with batch sizes from `batch_size_config.json`.
 
 ```bash
-python benchmark/ops/training/deep_ep/test_intranode.py
+python benchmark/ops/training/bench_gemm_turbo.py --dtype bf16 -o gemm.csv
+python benchmark/ops/training/bench_gemm_turbo.py --dtype fp8 --granularity mxfp8
+python benchmark/ops/training/bench_grouped_gemm_turbo.py --dtype bf16 -o grouped.csv
+PRIMUS_TURBO_GROUPED_GEMM_BACKEND=FLYDSL python benchmark/ops/training/bench_grouped_gemm_turbo.py --dtype bf16
 ```
 
+Each row of the CSV names the model, the shape, the backend that ran and the throughput. The
+backend is chosen as in production; pin it with `PRIMUS_TURBO_*_BACKEND` to compare backends.
+`bench_gemm_torch.py`, `bench_gemm_te.py`, `bench_grouped_gemm_torch.py`, `bench_grouped_gemm_te.py`
+and `bench_grouped_gemm_gmm.py` time the same shapes on torch, TransformerEngine and the
+`grouped_gemm` package.
 
-### 2. benchmark internode
-You should use slurm or any other tools to run the following:
-```bash
-export NNODES=
-export NODE_RANK=
-export MASTER_ADDR=
-export MASTER_PORT=
-
-torchrun --nproc_per_node 1 --nnodes "${NNODES}" -node_rank "${NODE_RANK}" --master_addr "${MASTER_ADDR}" --master_port "${MASTER_PORT}"  benchmark/ops/training/deep_ep/test_internode.py
-```
-
-## MegaMoE
-
-Intra-node EP benchmarks of the fused BF16 MegaMoE kernels. See [MegaMoE](../docs/features/mega_moe.md) for results and usage.
-
-### 1. gfx950 (MI355X)
-
-`--mode` selects the fused kernel: `dispatch_grouped_gemm` (dispatch + grouped GEMM), `grouped_gemm_combine` (grouped GEMM + combine), or `activation` (the gated-activation kernels).
+The whole suite, scheduled over the GPUs of a node:
 
 ```bash
-python benchmark/ops/training/bench_mega_moe.py --mode dispatch_grouped_gemm --models DeepSeek-V3 --num-processes 8
-python benchmark/ops/training/bench_mega_moe.py --mode grouped_gemm_combine --models DeepSeek-V3 --num-processes 8
+python benchmark/ops/training/run_suite.py -d output/                    # every task of benchmark_suite.yaml
+python benchmark/ops/training/run_suite.py -d output/ -g grouped_gemm_bf16   # one group
+python benchmark/ops/training/summarize_results.py --data-dir output/
 ```
 
-### 2. gfx1250 (MI455X)
-
-Times the six GEMM stages of one forward + backward step, then the whole step through `fused_mega_moe`.
-
-```bash
-python benchmark/ops/training/bench_mega_moe_gfx1250.py --num-processes 4
-python benchmark/ops/training/bench_mega_moe_gfx1250.py --num-processes 4 --num-experts 128 --skew 1 -o out.csv
-```
+GEMM results on the GPU against a CPU or another GPU: [`accuracy/`](accuracy/README.md).

@@ -16,7 +16,5 @@ logs/
 primus_turbo/_build_info.py
 primus_turbo/_version.py
 .coverage*
-!csrc/kernels/attention/hipkittens/gfx1250/mla/src/*.hip
-primus_turbo/lib/hk_gfx1250_mla/
 # native builds of Kernel Cells made for packaging (python -m primus_turbo.kernels build --into-package)
 primus_turbo/kernels/*/*/*/_built/

@@ -24,10 +24,10 @@ import re
 
 import pytest
 
-from primus_turbo.flydsl.gemm import gemm_mxfp6_hybrid_asm as M
-from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_asm as T
 from primus_turbo.common.flydsl.asm import asm_block as AB
 from primus_turbo.common.flydsl.asm import asm_check as AC
+from primus_turbo.flydsl.gemm import gemm_mxfp6_hybrid_asm as M
+from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_asm as T
 
 
 def _lines(text: str) -> list:

@@ -9,11 +9,19 @@ from typing import Optional, Tuple, Union
 import torch
 import triton
 
-from primus_turbo.common.logger import logger
 from primus_turbo.common.flydsl.quantization.mxfp8_quant_flydsl import (
     grouped_quant_mxfp8_raw,
     quant_mxfp8_raw,
     quant_mxfp8_raw_batched,
+)
+from primus_turbo.common.logger import logger
+from primus_turbo.common.triton.quantization.quant_blockwise import (
+    dequant_fp8_blockwise_for_weight_kernel,
+    dequant_fp8_blockwise_kernel,
+    quant_fp8_blockwise_dual_kernel,
+    quant_fp8_blockwise_for_weight_kernel,
+    quant_fp8_blockwise_kernel,
+    quant_fp8_blockwise_segment_m_row_col_kernel,
 )
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
@@ -26,14 +34,6 @@ from primus_turbo.pytorch.core.low_precision import (
     float4_e2m1fn_x2,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.common.triton.quantization.quant_blockwise import (
-    dequant_fp8_blockwise_for_weight_kernel,
-    dequant_fp8_blockwise_kernel,
-    quant_fp8_blockwise_dual_kernel,
-    quant_fp8_blockwise_for_weight_kernel,
-    quant_fp8_blockwise_kernel,
-    quant_fp8_blockwise_segment_m_row_col_kernel,
-)
 
 
 def ceil_div(a, b):

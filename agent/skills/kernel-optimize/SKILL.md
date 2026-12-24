@@ -296,7 +296,7 @@ Read the corresponding skill as needed based on `target_lang`, `target_gpu`, and
 |---------------|-----------------|
 | Linear iteration contract + no benchmark over-fitting (hard rules) | [../../rules/iteration_rules.mdc](../../rules/iteration_rules.mdc) |
 | Optimization process and gating rules | [workflow/optimize-loop.md](workflow/optimize-loop.md) |
-| Operator-level anatomy / bottleneck model / optimization directions | [knowledge/ops/](knowledge/ops/) — `gemm/`, `attention/` (read each area's `overview.md` first, then `optimization-directions.md`); for ops not yet covered, use the agent's own knowledge |
+| Operator-level anatomy / bottleneck model / optimization directions | [knowledge/ops/](knowledge/ops/) — `gemm/` (read each area's `overview.md` first, then `optimization-directions.md`); for ops not yet covered, use the agent's own knowledge |
 | Backend / language-level tuning expression (Triton / HIP / CK / FlyDSL) | [knowledge/backend/](knowledge/backend/) — currently `flydsl/` only (`overview.md` → `programming-model.md` → `optimization-directions.md`); for Triton / HIP / CK draw on the agent's own knowledge until in-repo docs land |
 | Hardware budgets / occupancy / ISA notes / cross-generation diff | [knowledge/hardware/](knowledge/hardware/) — top-level `overview.md` for the cross-generation diff + porting, then per-generation `gfx942/`, `gfx950/` (`overview.md` → `kernel-implementation-notes.md`) |
 | Profiling methods | Via the project skill, e.g. [../primus-turbo-develop/run_profile/tool-rocprof/SKILL.md](../primus-turbo-develop/run_profile/tool-rocprof/SKILL.md) |

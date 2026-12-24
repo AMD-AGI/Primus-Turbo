@@ -35,9 +35,7 @@ SHAPES = [  # (g, m, n, k)
     (1, 256, 256, 256),
 ]
 
-_bf16 = (
-    {}
-)  # the operands of the last call: (their address, their bfloat16 values and the offsets on the host)
+_bf16 = {}  # the operands of the last call: (their address, their bfloat16 values and the offsets on the host)
 
 
 def _unblock(x, scale):

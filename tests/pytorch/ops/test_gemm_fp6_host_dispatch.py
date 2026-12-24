@@ -21,10 +21,10 @@ import inspect
 import pytest
 import torch
 
+from primus_turbo.common.flydsl.gemm_tile import gemm_helper as gemm_helper
 from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel as G4
 from primus_turbo.flydsl.gemm import gemm_mxfp6_hybrid_kernel as K6
 from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_op
-from primus_turbo.common.flydsl.gemm_tile import gemm_helper as gemm_helper
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,

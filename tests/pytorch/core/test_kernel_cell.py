@@ -1727,3 +1727,86 @@ def test_what_hipify_writes_beside_a_source_is_not_part_of_the_cell(tmp_path):
     assert records.source_hash(path) == before
     (path / "src/other_hip.h").write_text("// written by hand: there is no other.h\n")
     assert records.source_hash(path) != before
+
+
+# ---------------------------------------------------------------------------
+# new / test / bench: the commands of a Cell's life
+# ---------------------------------------------------------------------------
+
+
+def test_new_writes_a_cell_that_passes_the_check(tmp_path, capsys):
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", HARNESS)
+    args = ["--harness", "gemm", "--backend", "flydsl", "--owner", "llm-team"]
+    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/bf16_nt_demo_flydsl", *args]) == 0
+    assert "fill in every TODO" in capsys.readouterr().out
+    assert _cell.check(tmp_path) == []
+    cell = _cell.by_id("gemm/gfx950/bf16_nt_demo_flydsl", tmp_path)
+    assert (cell.layouts, cell.precisions, cell.owner) == (["NT"], ["bf16"], "llm-team")
+    assert sorted(cell.shapes[0]) == ["k", "m", "n"]
+    for name in ("src/entry.py", "src/supports.py", "tests/test_correctness.py", "benchmark/bench.py"):
+        compile((cell.path / name).read_text(), name, "exec")
+    # a second time, another harness, a layout the harness does not have: refused, nothing written
+    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/bf16_nt_demo_flydsl", *args]) == 2
+    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/other", "--harness", "nope", *args[2:]]) == 2
+    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/other", *args, "--layout", "TT"]) == 2
+    assert not (tmp_path / "kernels/gemm/gfx950/other").exists()
+    assert "it has ['gemm']" in capsys.readouterr().err
+
+
+def test_the_test_command_runs_pytest_on_the_named_cells(tmp_path, monkeypatch):
+    import subprocess
+
+    make_cell(tmp_path)
+    make_cell(tmp_path, "gemm/gfx950/other")
+    calls = []
+    monkeypatch.setattr(subprocess, "call", lambda command: calls.append(command) or 0)
+    assert main(["--root", str(tmp_path), "test", "gemm/gfx950/other", "--", "-k", "fp16"]) == 0
+    assert main(["--root", str(tmp_path), "test"]) == 0
+    one, every = calls
+    assert one[1:5] == ["-m", "pytest", "--import-mode=importlib", "-q"]
+    assert one[5:] == [str(tmp_path / "kernels/gemm/gfx950/other"), "-k", "fp16"]
+    assert len(every) == 7 and every[5].endswith("exact_4096")
+
+
+def test_baselines_of_a_benchmark():
+    from types import SimpleNamespace
+
+    from primus_turbo.kernels import _bench
+
+    shape = {"m": 1, "n": 2, "k": 64}
+    assert _bench.baselines_of(SimpleNamespace(), "NT", shape) == {}
+    fixed = SimpleNamespace(BASELINES={"a": 1})
+    assert (
+        _bench.baselines_of(fixed, "NT", shape) == {"a": 1}
+        and _bench.baselines_of(fixed, "NT", shape) is not fixed.BASELINES
+    )
+    assert _bench.baselines_of(SimpleNamespace(baselines=lambda: {"b": 2}), "NT", shape) == {"b": 2}
+    assert _bench.baselines_of(SimpleNamespace(baselines=lambda layout: {layout: 3}), "NN", shape) == {
+        "NN": 3
+    }
+    by_shape = SimpleNamespace(baselines=lambda layout, shape: {} if shape["k"] % 32 else {"c": 4})
+    assert _bench.baselines_of(by_shape, "NT", shape) == {"c": 4}
+    assert _bench.baselines_of(by_shape, "NT", {**shape, "k": 500}) == {}
+
+
+@pytest.mark.parametrize("cell", _cell.discover()[0], ids=lambda c: c.kernel_id)
+def test_a_benchmark_is_data_for_the_one_driver(cell):
+    """Shapes and baselines are the Cell's; the loop, the checks and the records are _bench.py's."""
+    import ast
+
+    path = cell.path / cell.manifest["benchmarks"][0]
+    tree = ast.parse(path.read_text())
+    names = {
+        t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)
+    }
+    functions = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    assert "SHAPES" in names and "main" not in functions, path
+    assert "BASELINES" in names or "baselines" in functions, path
+    source = path.read_text()
+    assert source.rstrip().endswith("_bench.main(__file__)") and "records.append" not in source, path
+    harness = _cell.harness_constants(cell.root, cell.operator, cell.harness)[0]
+    for name, known in (("LAYOUTS", cell.layouts), ("PRECISIONS", cell.precisions)):
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == name:
+                assert set(ast.literal_eval(node.value)) <= set(known), (path, name)
+    assert harness["FIELDS"]

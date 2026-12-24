@@ -10,7 +10,7 @@ reviewed against are not restated here; they are in
 [`kernels/README.md`](../../../primus_turbo/kernels/README.md), the manifest schema in
 [`kernels/_cell.py`](../../../primus_turbo/kernels/_cell.py),
 [`common/README.md`](../../../primus_turbo/common/README.md) and
-[`docs/design/kernel_cells.md`](../../../docs/design/kernel_cells.md). Take them from the base
+[`docs/architecture.md`](../../../docs/architecture.md). Take them from the base
 branch, not from the PR. Authors run the same review on their own PR first; a self-review is not
 an independent review.
 
@@ -30,9 +30,9 @@ an independent review.
 ## Procedure
 
 1. Pin the base and head SHA, list the changed files, and decide what kind of PR it is: **new
-   Cell**, **existing Cell**, **legacy migration** (a phase of #879), **common component**,
+   Cell**, **existing Cell**, **legacy migration**, **common component**,
    **new operator**, **harness**, or another shared change (dispatcher, tools, docs, build, CI). The kind decides which paths may
-   change and what must be shown ([table](../../../docs/design/kernel_cells.md#where-does-my-change-go));
+   change and what must be shown ([where things live](../../../docs/architecture.md#where-things-live));
    a PR that mixes kinds is split.
 2. Let the tools do their part first:
 
@@ -43,8 +43,10 @@ an independent review.
    ```
 
    What they report needs no second opinion. Your attention goes to what they cannot see.
-3. If the hardware and framework the Cell claims are available and idle, re-run the Cell's tests,
-   and its benchmark when performance is claimed.
+3. If the hardware and framework the Cell claims are available and idle, re-run the Cell's tests
+   (`python -m primus_turbo.kernels test <kernel id>`), and its benchmark when performance is
+   claimed (`bench <kernel id>`, without `--record`: records are the author's). A `bench.py` holds
+   shapes and baselines only; one with its own loop, checks or timing is a finding.
 4. Read every changed file in full and answer the questions below.
 
 ## Questions to answer

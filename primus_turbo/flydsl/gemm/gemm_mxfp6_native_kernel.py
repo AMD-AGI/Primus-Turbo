@@ -80,10 +80,8 @@ from flydsl.expr.arith import _to_raw as _raw
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from primus_turbo.common.flydsl.buffer_ops import buffer_ops
-from primus_turbo.common.flydsl.prims.prims import ceildiv
-from primus_turbo.common.logger import logger
 from primus_turbo.common.flydsl.autotune.policies import robust_time
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops
 from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
     G2SLoader,
     StoreCPerTensor,
@@ -94,6 +92,8 @@ from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
     make_value_attrs,
     xcd_remap_pid,
 )
+from primus_turbo.common.flydsl.prims.prims import ceildiv
+from primus_turbo.common.logger import logger
 
 __all__ = [
     "gemm_mxfp6_native_flydsl_kernel",

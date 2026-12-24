@@ -1,6 +1,6 @@
 # Installation and Development
 
-The [README](../README.md#-quick-start) lists the requirements and the two shortest ways to install (the Docker image and the prebuilt index). This page covers the rest: every install method, editable installs for development, running the tests and building packages.
+The [README](../README.md) lists the requirements and the two shortest ways to install (the Docker image and the prebuilt index). This page covers the rest: every install method, editable installs for development, running the tests and building packages.
 
 - [1. Installation](#1-installation)
 - [2. Development](#2-development)
@@ -96,28 +96,16 @@ See [Environment variables](./env.md) for every build-time and runtime variable 
 
 ## 3. Testing
 
-**Option 1: Single-process mode (slow but simple)**
 ```bash
-pytest tests/pytorch/    # run all PyTorch tests
-pytest tests/jax/        # run all JAX tests
+python -m primus_turbo.kernels check                      # the Kernel Cell contracts: no GPU, no build
+pytest tests/pytorch/ -n 8                                # the public operators, PyTorch
+pytest tests/pytorch/ -n 8 --deterministic-only           # their deterministic mode
+pytest tests/jax/ -n 8                                    # JAX
+python -m primus_turbo.kernels test [<kernel id> ...]     # the Cells' own tests (those of another GPU skip)
 ```
 
-**Option 2: Multi-process mode (faster)**
-```bash
-# PyTorch tests
-## single-GPU tests (parallel)
-pytest tests/pytorch/ -n 8
-## deterministic tests (parallel)
-pytest tests/pytorch/ -n 8 --deterministic-only
-## multi-GPU tests
-pytest tests/pytorch/ --dist-only
-
-# JAX tests
-## single-GPU tests (parallel)
-pytest tests/jax/ -n 8
-## multi-GPU tests
-pytest tests/jax/ --dist-only
-```
+`tests/` needs the checkout built in place (`pip install --no-build-isolation -e .`). Which test
+covers what: [Architecture § Tests](./architecture.md#tests).
 
 ## 4. Packaging
 

@@ -194,6 +194,9 @@ jobs:
             "exec pytest -v tests/pytorch -n 8 --dist worksteal --deterministic-only --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+      # Each Cell against the reference of its harness; the Cells of another architecture skip themselves.
+      - name: Run Kernel Cell tests
+        run: timeout -k 60s 55m python -m primus_turbo.kernels test -- --timeout=600 --timeout-method=thread
       - name: Combine and stage coverage data
         if: always()
         run: |
@@ -402,6 +405,16 @@ jobs:
             'timeout -k 60s 55m pytest -v tests/pytorch -n 8 --dist worksteal --deterministic-only
             --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO
             --cov=primus_turbo --cov-branch --cov-append'
+      - name: Run Kernel Cell tests
+        uses: nick-fields/retry@v3
+        env:
+          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
+        with:
+          timeout_minutes: 60
+          max_attempts: 1
+          command: >
+            bash .github/scripts/safe_job.sh run
+            'timeout -k 60s 55m python -m primus_turbo.kernels test -- --timeout=600 --timeout-method=thread'
       - name: Combine and stage coverage data
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
         shell: bash .github/scripts/safe_job.sh {0}

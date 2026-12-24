@@ -2,11 +2,11 @@
 
 The kernels that compute one GEMM per group (expert) in one launch, where the length of each group is
 known on the GPU only. Not here: the dense GEMM ([`gemm/`](../gemm/README.md)), and grouped GEMMs fused
-with an activation (grouped MLP), with quantization of the output or with communication (MegaMoE); each is an
-operator of its own.
+with an activation, with quantization of the output or with communication; each would be an operator
+of its own.
 
 This directory is for people who write kernels. To call the grouped GEMM, see
-[`docs/examples.md`](../../../docs/examples.md).
+[`docs/operators/grouped_gemm.md`](../../../docs/operators/grouped_gemm.md).
 
 ## Two families
 
@@ -21,6 +21,7 @@ They are separate contracts and separate Cells: a kernel of one can be replaced 
 
 ```text
 grouped_gemm/<gfx ID>/<cell>/     # Cells written for one architecture
+grouped_gemm/generic/<cell>/      # Cells whose source fits several; the manifest names them
 grouped_gemm/_harness/            # the contracts the Cells implement and are judged by
 ```
 
@@ -44,14 +45,25 @@ skewed, empty groups, a single group), the guarded output, the verdict per group
 Overwriting is the call of every harness. Accumulating into `out` is a second entry of a variable-K
 Cell, judged by `check_accumulate`.
 
+## Configurations
+
+A Cell with tuned shapes keeps its table and the rule that resolves a shape to a row in
+`src/config.py`, and names `explain: src/config.py:explain` in its manifest. The rule is the Cell's:
+an exact row, the nearest measured rows per group (`m // g`), the conditions under which a row
+applies, and what runs when none does. One implementation serves every workload; a new workload
+adds rows, not a kernel. `python -m primus_turbo.kernels explain <kernel id> g=.. m=.. n=.. k=..`
+prints the row and the launch configuration; with `m=FIRST:LAST` it prints where they change.
+
 ## Developing and validating
 
 Start with the [kernel-develop](../../../agent/skills/kernel-develop/SKILL.md) skill and the
 [rules](../README.md#rules). For one Cell, on a GPU of its architecture:
 
 ```bash
+python -m primus_turbo.kernels new grouped_gemm/<arch>/<cell> --harness <harness> --backend <backend> --owner <team>
 python -m primus_turbo.kernels check
-pytest --import-mode=importlib primus_turbo/kernels/grouped_gemm/<arch>/<cell>
-python -m primus_turbo.kernels.grouped_gemm.<arch>.<cell>.benchmark.bench --record    # nothing else on the GPU
+python -m primus_turbo.kernels test  grouped_gemm/<arch>/<cell>
+python -m primus_turbo.kernels run   grouped_gemm/<arch>/<cell> g=32 m=16384 n=6144 k=6144 --bench   # one shape
+python -m primus_turbo.kernels bench grouped_gemm/<arch>/<cell> --record    # nothing else on the GPU
 python -m primus_turbo.kernels evidence grouped_gemm/<arch>/<cell>
 ```

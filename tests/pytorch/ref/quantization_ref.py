@@ -253,15 +253,6 @@ def dequantize_mxfp6_ref(packed: torch.Tensor, scale: torch.Tensor, rows: int, k
     return values[:rows, :k].float()
 
 
-def mxfp6_gate_mul_ref(x: torch.Tensor, gate: torch.Tensor, rows: str = "sbhd") -> torch.Tensor:
-    """``x * gate[m % B]`` (sbhd rows) or ``x * gate[m // S]`` (bshd rows, S = M / B) as
-    ``quantize_mxfp6_gate_mul`` forms it (fp32 product, one rounding)."""
-    b = gate.shape[0]
-    if rows == "bshd":
-        return (x.float().view(b, -1, x.shape[1]) * gate.float().unsqueeze(1)).view_as(x).to(x.dtype)
-    return (x.float().view(-1, b, x.shape[1]) * gate.float().unsqueeze(0)).view_as(x).to(x.dtype)
-
-
 def quantize_fp8_with_fp4_trans_ref(
     x: torch.Tensor,
     out_dtype: torch.dtype,

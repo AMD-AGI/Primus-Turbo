@@ -85,6 +85,11 @@ from flydsl.expr import const_expr, rocdl
 from flydsl.expr.typing import T
 
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops
+from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
+    address_kernel,
+    current_stream,
+    ir_value,
+)
 from primus_turbo.common.flydsl.prims.prims import ceildiv, udiv, umod
 
 # The scale repack is the MXFP4 kernel's preshuffle with every layout parameter given here (256 tile, B interleave
@@ -118,11 +123,6 @@ from primus_turbo.flydsl.gemm.gemm_mxfp6_hybrid_common import (
     c0_read_off,
     c1_g2s_src,
     c1_read_off,
-)
-from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
-    address_kernel,
-    current_stream,
-    ir_value,
 )
 
 __all__ = [

@@ -12,8 +12,7 @@ Baseline: the production CK FP8 GEMM. Its binding allocates its result; the copy
 of what is timed for it and not for the Cell. CK takes no k off a multiple of 32: there the Cell is timed alone.
 Every kernel is checked against the harness reference first and only timed when it passes. Needs one
 gfx942 GPU that nothing else uses. ``--record`` appends a validate and a bench record per shape, layout
-and precision to the Cell's results.jsonl. The comparison with the launcher this Cell replaced is in
-docs/design/kernel_cells.md.
+and precision to the Cell's results.jsonl.
 """
 
 import torch

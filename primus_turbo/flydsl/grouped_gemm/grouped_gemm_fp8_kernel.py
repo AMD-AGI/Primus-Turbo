@@ -36,24 +36,12 @@ from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from primus_turbo.common.flydsl.buffer_ops import buffer_ops as _buffer_ops
-from primus_turbo.common.flydsl.prims.prims import (
-    _lds_barrier,
-    _readfirstlane_i32,
-    _readlane_i32,
-    _sload_i32,
-    _wave_count_le_i32,
-    ceildiv,
-    ceildiv_pow2,
-    udiv,
-    uindex,
-    umod,
-)
 from primus_turbo.common.flydsl.autotune import Compile, Op, Race, Refine
 from primus_turbo.common.flydsl.autotune import runtime as autotune_runtime
 from primus_turbo.common.flydsl.autotune.engine import Entry
 from primus_turbo.common.flydsl.autotune.policies import INF, RAISE, Bench, NoArgs, Point, Synthetic
 from primus_turbo.common.flydsl.autotune.race import Reference, staged
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops as _buffer_ops
 from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
     G2SLoader,
     Mfma16x16x128,
@@ -88,6 +76,18 @@ from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
     wave_lane_with_rank,
     xcd_remap_pid,
     xcd_remap_pid_u,
+)
+from primus_turbo.common.flydsl.prims.prims import (
+    _lds_barrier,
+    _readfirstlane_i32,
+    _readlane_i32,
+    _sload_i32,
+    _wave_count_le_i32,
+    ceildiv,
+    ceildiv_pow2,
+    udiv,
+    uindex,
+    umod,
 )
 
 # Baked NT super-block swizzle width (0=row-major); autotune sweeps group_m per shape.

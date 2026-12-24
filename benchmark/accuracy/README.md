@@ -1,15 +1,13 @@
-# Numerical correctness of math primitives on AMD GPUs
-This benchmark focuses on the numerical correctness of math primitives on AMD GPUs compared to CPU or NVIDIA GPUs, including GEMM, special function(E.g. exp , log, pow,sigmoid).
+# Numerical correctness of GEMM on AMD GPUs
+This benchmark compares the results of GEMM on AMD GPUs with those of a CPU or of NVIDIA GPUs.
 
 ## How to run
 
 ### GPU vs CPU
-Run the following commands to benchmark GEMM and special function (SF) operators.
+Run the following command.
 The results will be compared between GPU and CPU, and a report will be automatically saved as an .xlsx file under the specified directory.
 ```
 python eval_gemm_accuracy.py --report-dir-path  /PATH/TO/DIR
-
-python eval_sf_accuracy.py   --report-dir-path  /PATH/TO/DIR
 ```
 
 ### GPU vs GPU

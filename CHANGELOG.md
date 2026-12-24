@@ -20,7 +20,7 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   (gfx950), and its SDMA queue / packet / sync code is in `csrc/kernels/zero/common`. Breaking:
   `ZeroEPDispatcher` is removed (`zero_ep_dispatch` / `zero_ep_combine` take a `ZeroEPPool`), and
   `ZeroEPTokenDispatcher` takes `capacity_factor` (default 1.5) with `overflow_check_interval` 0 by
-  default. See [Zero](./docs/features/zero.md#zeroep).
+  default. See Zero.
 - Zero collectives on gfx1250: `zero_all_gather`, `zero_reduce_scatter`, `zero_all_reduce` and
   `zero_all_to_all` (even splits) in `primus_turbo.pytorch.ops`, whose data only the SDMA copy engines
   move, so a collective overlapped with a GEMM leaves it the CUs: next to a bf16 GEMM, an all-reduce of
@@ -28,13 +28,13 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   `out` from `zero_symmetric_empty` takes the one-hop path (the peers' engines write straight into it);
   the reduce runs in fp32 on CUs and is bitwise reproducible; the calls can be captured into a CUDA
   graph. Their workspace and SDMA pusher (`primus_turbo.pytorch.kernels.zero`) also build on gfx950.
-  See [Zero](./docs/features/zero.md#zero-collectives).
+  See Zero.
 - Zero GEMM: `zero_gemm` (bf16 `a @ b.T`) in `primus_turbo.pytorch.ops`, on the HipKittens CDNA5
   GEMM tile on gfx1250 (CDNA4 on gfx950), 1.25x hipBLASLt (geomean) on the GEMMs of tensor-parallel
   AG / RS layers on MI455X, up to 2.8 PFLOPS; the tile the Zero collective GEMMs build on. On gfx950
   also `zero_gemm_wgrad`, the weight gradient split over K and summed in a fixed order (bitwise
   reproducible). `3rdparty/hipkittens` moves to aa66af16 (`udna1` renamed `cdna5`; the gfx950
-  HipKittens attention kernels build unchanged). See [Zero](./docs/features/zero.md#zero-gemm).
+  HipKittens attention kernels build unchanged). See Zero.
 - Zero collective GEMMs: `zero_ag_gemm`, `zero_gemm_rs`, `zero_a2a_gemm`, `zero_gemm_a2a` and the
   `zero_ag_gemm_group` / `zero_gemm_rs_group` variants in `primus_turbo.pytorch.ops` run a collective
   and its GEMM as one op: the copies on the SDMA engines, posted by the GPU, the GEMM on the Zero GEMM
@@ -43,7 +43,7 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   and Ulysses layers). On gfx950 the RS, A2A and RS-group ops also run the layer's weight gradient
   inside the op (`wgrad=`). The gfx1250 FlyDSL backend of the same ops and the host-issued SDMA
   AG / RS GEMMs are in `primus_turbo.flydsl.fused_collective_gemm.gfx1250`. See
-  [Zero](./docs/features/zero.md#zero-collective-gemms).
+  Zero.
 - `primus_turbo.capabilities`: `has(feature, arch)` and `features(arch)` tell a caller outside
   Primus-Turbo which architecture-specific features this installation has, without importing torch
   when `arch` is given; also `python -m primus_turbo.capabilities`. The answers come from the
@@ -184,7 +184,7 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - **Flex attention (gfx942, gfx950)**: `flex_attention`, `flex_attention_varlen` and
   `flex_attention_varlen_rel_bias` follow `torch.nn.attention.flex_attention`, with `score_mod` /
   `mask_mod` inlined into Triton or FlyDSL kernels, forward and backward ([#564](https://github.com/AMD-AGI/Primus-Turbo/pull/564);
-  [guide](./docs/flex_attention.md)).
+  guide).
 
 ### New features
 
@@ -195,7 +195,7 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   input's amax ([#698](https://github.com/AMD-AGI/Primus-Turbo/pull/698)).
 - `fused_qkv_rmsnorm_rope` runs on gfx942 ([#642](https://github.com/AMD-AGI/Primus-Turbo/pull/642)).
 - Docs: the [MXFP4 training guide](./docs/features/mxfp4.md) ([#666](https://github.com/AMD-AGI/Primus-Turbo/pull/666)) and the
-  [fused collective GEMM guide](./docs/features/fused_collective_gemm.md) ([#676](https://github.com/AMD-AGI/Primus-Turbo/pull/676)).
+  fused collective GEMM guide ([#676](https://github.com/AMD-AGI/Primus-Turbo/pull/676)).
 - `fused_qkv_rmsnorm_rope` has a Triton backend that takes a gate block, weightless norms and layers
   without RoPE; `backend=None` keeps FlyDSL for every input it supports ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 - The BF16 variable-K grouped GEMM on MI455X accumulates the wgrad into a bf16 `main_grad`, as it
@@ -313,9 +313,9 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - ZeroEP runs within one node, one process per GPU, and needs `HSA_ENABLE_SDMA=0`; see
   [Supported Operators](./docs/supported_ops.md).
 - JAX DeepEP internode faults with more than 32 CUs for the internode kernels ([#754](https://github.com/AMD-AGI/Primus-Turbo/pull/754)).
-- DeepEP V2 on MI455X runs within one host, up to 8 ranks; see the [DeepEP card](./docs/features/deep_ep.md).
+- DeepEP V2 on MI455X runs within one host, up to 8 ranks; see the DeepEP card.
 - MegaMoE runs within one host and cannot be captured in a CUDA graph; see
-  [MegaMoE § Known limitations](./docs/features/mega_moe.md#known-limitations).
+  MegaMoE § Known limitations.
 
 ## v0.7.0 — 2026/11/18
 
@@ -352,8 +352,8 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - Docs: [`docs/env.md`](./docs/env.md) generated from `primus_turbo/common/envs.py`
   ([#645](https://github.com/AMD-AGI/Primus-Turbo/pull/645)), the
   [supported operators matrix](./docs/supported_ops.md) ([#586](https://github.com/AMD-AGI/Primus-Turbo/pull/586)),
-  and feature cards for [DeepEP](./docs/features/deep_ep.md) ([#648](https://github.com/AMD-AGI/Primus-Turbo/pull/648))
-  and [MegaMoE](./docs/features/mega_moe.md) ([#655](https://github.com/AMD-AGI/Primus-Turbo/pull/655)).
+  and feature cards for DeepEP ([#648](https://github.com/AMD-AGI/Primus-Turbo/pull/648))
+  and MegaMoE ([#655](https://github.com/AMD-AGI/Primus-Turbo/pull/655)).
 
 ### Performance
 
@@ -396,9 +396,9 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 ### Known issues
 
 - DeepEP V2 on MI455X runs within one host, up to 8 ranks, and is tested at EP2 / EP4; see the
-  [DeepEP card](./docs/features/deep_ep.md).
+  DeepEP card.
 - MegaMoE runs within one host and cannot be captured in a CUDA graph, and MXFP8 MegaMoE is MI355X only; see
-  [MegaMoE § Known limitations](./docs/features/mega_moe.md#known-limitations).
+  MegaMoE § Known limitations.
 
 ## Earlier releases
 

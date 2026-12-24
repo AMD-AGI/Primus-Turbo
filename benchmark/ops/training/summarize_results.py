@@ -68,9 +68,6 @@ AMD_BENCHMARK_OPS = {
         "Turbo(CK)": "grouped_gemm_fp8_blockwise_ck_benchmark.csv",
         "Turbo(Triton)": "grouped_gemm_fp8_blockwise_triton_benchmark.csv",
     },
-    "DeepEP-Intranode": {
-        "Turbo": "deep_ep_intranode_turbo_benchmark.csv",
-    },
 }
 
 # NVIDIA Benchmark Ops

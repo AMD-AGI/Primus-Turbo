@@ -208,7 +208,7 @@ MoEModelConfigs = {
     },
     # https://huggingface.co/MiniMaxAI/MiniMax-M3
     #
-    # Its experts use `hidden_act: swigluoai` (GLUActivation.swigluoai() in MegaMoE), not SiLU.
+    # Its experts use `hidden_act: swigluoai`, not SiLU.
     # seqlen is the training sequence length, not max_position_embeddings (1M).
     "MiniMax-M3": {
         "n_routed_experts": 128,
@@ -264,11 +264,6 @@ MoEModelConfigs = {
     # seqlen is initial_context_length (4096), not max_position_embeddings (131072): the
     # latter is what YaRN scaling reaches at inference, and this table is what training runs
     # attention at.
-    #
-    # Note the attention table below only emits full-causal shapes, while gpt-oss alternates
-    # sliding_attention and full_attention layer by layer -- 12 of its 24 layers run a
-    # 128-wide left window. So the row this contributes is the full-causal half; the windowed
-    # half is not covered here.
     "GPT-OSS-20B": {
         "n_routed_experts": 32,
         "moe_intermediate_size": 2880,

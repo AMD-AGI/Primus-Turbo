@@ -12,8 +12,7 @@ Baseline: the production hipBLASLt FP8 GEMM. Its binding allocates its result; t
 part of what is timed for it and not for the Cell.
 Every kernel is checked against the harness reference first and only timed when it passes. Needs one
 gfx1250 GPU that nothing else uses. ``--record`` appends a validate and a bench record per shape, layout
-and precision to the Cell's results.jsonl. The comparison with the launcher this Cell replaced is in
-docs/design/kernel_cells.md.
+and precision to the Cell's results.jsonl.
 """
 
 import torch

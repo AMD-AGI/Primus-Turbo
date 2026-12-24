@@ -41,6 +41,7 @@ from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops
+from primus_turbo.common.flydsl.gemm_tile.gemm_helper import address_kernel, current_stream, ir_value
 from primus_turbo.common.flydsl.prims.prims import udiv, umod
 from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import grouped_xcd_pid
 from primus_turbo.flydsl.gemm.gemm_mxfp6_hybrid_common import (
@@ -63,7 +64,6 @@ from primus_turbo.flydsl.gemm.gemm_mxfp6_hybrid_common import (
     c1_read_off,
 )
 from primus_turbo.flydsl.gemm.tilescale.ts_gemm_hybrid_asm import generic_ref_nb, ts_gemm_asm
-from primus_turbo.common.flydsl.gemm_tile.gemm_helper import address_kernel, current_stream, ir_value
 
 __all__ = ["generic_kernel_name", "ts_gemm_a6_generic"]
 

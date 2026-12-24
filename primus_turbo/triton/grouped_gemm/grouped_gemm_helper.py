@@ -43,8 +43,8 @@ import torch
 import triton
 import triton.language as tl
 
-from primus_turbo.pytorch.core.utils import get_num_cus, is_gfx950
 from primus_turbo.common.triton.tuning.origami import origama_select_params
+from primus_turbo.pytorch.core.utils import get_num_cus, is_gfx950
 
 # ===============================================================================
 # Hardware constants

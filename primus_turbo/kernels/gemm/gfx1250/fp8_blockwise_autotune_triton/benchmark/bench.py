@@ -11,8 +11,7 @@
 No baseline: CK does not run on gfx1250, so no other kernel there takes this GEMM. The Cell is timed alone.
 Every kernel is checked against the harness reference first and only timed when it passes. Needs one
 gfx1250 GPU that nothing else uses. ``--record`` appends a validate and a bench record per shape, layout
-and precision to the Cell's results.jsonl. The comparison with the launcher this Cell replaced is in
-docs/design/kernel_cells.md.
+and precision to the Cell's results.jsonl.
 """
 
 import primus_turbo.pytorch  # noqa: F401  loads the extension that provides the baselines

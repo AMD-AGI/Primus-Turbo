@@ -40,6 +40,8 @@ import torch
 import triton
 import triton.language as tl
 
+from primus_turbo.common.triton.tuning.origami import origama_select_params
+from primus_turbo.common.triton.tuning.triton_knobs_helper import scoped_amd_knobs
 from primus_turbo.pytorch.core.utils import get_num_cus, is_gfx950
 from primus_turbo.triton.grouped_gemm.grouped_gemm_helper import (
     NUM_XCDS,
@@ -50,8 +52,6 @@ from primus_turbo.triton.grouped_gemm.grouped_gemm_helper import (
     _locate_group,
     _swizzle_tile,
 )
-from primus_turbo.common.triton.tuning.origami import origama_select_params
-from primus_turbo.common.triton.tuning.triton_knobs_helper import scoped_amd_knobs
 
 # ===============================================================================
 # Hardware constants (lazy init)
