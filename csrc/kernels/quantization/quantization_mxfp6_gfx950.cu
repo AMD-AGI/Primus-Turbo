@@ -438,6 +438,8 @@ __device__ __forceinline__ void hadamard32_fp4(float (&values)[kGroupSize]) {
     }
 }
 
+using bf16x2_t = __bf16 __attribute__((ext_vector_type(2)));
+
 // Quantize one 32-value group, read from LDS at `src` with element stride `stride`, as MXFP4 and
 // store it in the tilescale layout of `target`: 16 code bytes at row `out_row`, byte 16 * group,
 // of the row-major [rows, K/2] codes, and the scale byte at its slab position.
