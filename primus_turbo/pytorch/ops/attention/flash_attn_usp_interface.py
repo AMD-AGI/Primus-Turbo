@@ -89,7 +89,8 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
         if s != s_kv and dist.get_world_size(ring_group) > 1:
             raise NotImplementedError(
                 "flash_attn_usp: different q and kv sequence lengths are supported with Ulysses only "
-                f"(ring group size must be 1), got q={s} kv={s_kv} ring={dist.get_world_size(ring_group)}"
+                f"(ring group size must be 1; ring_group=None means the default world group, pass a size-1 "
+                f"group), got q={s} kv={s_kv} ring={dist.get_world_size(ring_group)}"
             )
         # Shape is always [b, s, h, d];
         if qkv_format == "sbhd":
