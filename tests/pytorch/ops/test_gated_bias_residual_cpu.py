@@ -110,6 +110,94 @@ def test_noncontiguous_y_and_gate_stride_are_refused():
         assert "CUDA" in impl.gated_bias_residual_shape_error(r, y, ok_gate)  # nothing else is wrong
 
 
+# ── operand checks of the registered backward (the op body and its fake call one predicate) ───────────────────
+
+
+def _bwd_operands(two_pieces, gate=None, bias=None):
+    """Valid operands of ``primus_turbo::gated_bias_residual_bwd`` on CPU tensors: ``(dy0, dy1, y, gate, bias)``."""
+    y = _t((B, S, H))
+    gate = _t((B, H)) if gate is None else gate
+    bias = _t((H,)) if bias is None else bias
+    if two_pieces:
+        return _t((B, 2, H)), _t((B, S - 2, H)), y, gate, bias
+    return _t((B, S, H)), None, y, gate, bias
+
+
+@pytest.mark.parametrize("two_pieces", [False, True])
+@pytest.mark.parametrize(
+    "gate", [_t((B, H)), _t((B, 1, H)), _t((B, H), torch.float32), _t((B, 3 * H))[:, H : 2 * H]]
+)
+@pytest.mark.parametrize("bias", [None, _t((H,)), _t((H,), torch.float32)])
+def test_bwd_operand_error_accepts_the_autograd_operands(two_pieces, gate, bias):
+    dy0, dy1, y, _, _ = _bwd_operands(two_pieces)
+    assert impl.gated_bias_residual_bwd_operand_error(dy0, dy1, y, gate, bias) is None
+
+
+def _bwd_refusal_cases(two_pieces):
+    yield dict(y=_t((S, H))), "y must be a [B, S, H]"
+    yield dict(y=_t((B, S, H), torch.float32)), "y must be bf16"
+    yield dict(dy0=_t((B, 2 if two_pieces else S, H), torch.float32)), "dy0 must be bf16"
+    yield (
+        dict(dy0=_t((B, 2 if two_pieces else S, H - 1))),
+        "must split" if two_pieces else "must have y's shape",
+    )
+    yield (
+        dict(dy0=_t((B, 1 if two_pieces else S - 1, H))),
+        "must split" if two_pieces else "must have y's shape",
+    )
+    yield dict(gate=_t((B, H // 2))), "gate must be a [B, H]"
+    yield dict(gate=_t((B, 2, H))), "gate must be a [B, H]"
+    yield dict(gate=_t((B, 1, H, 1))), "gate must be a [B, H]"
+    yield dict(gate=_t((B, H), torch.float16)), "gate must be bf16 or fp32"
+    yield dict(gate=_t((H, B)).t()), "unit stride"
+    yield dict(gate=_t((B, H)).to("meta")), "gate is on meta"
+    yield dict(bias=_t((H // 2,))), "bias must have shape"
+    yield dict(bias=_t((1, H))), "bias must have shape"
+    yield dict(bias=_t((H,), torch.float16)), "bias must be bf16 or fp32"
+    yield dict(bias=_t((H,)).to("meta")), "bias is on meta"
+    yield dict(dy0=_t((B, 2 if two_pieces else S, H)).to("meta")), "dy0 is on meta"
+    if two_pieces:
+        yield dict(dy1=_t((B, S - 2, H), torch.float32)), "dy1 must be bf16"
+        yield dict(dy1=_t((B, S - 3, H))), "must split"
+        yield dict(dy1=_t((B, S - 2, H)).to("meta")), "dy1 is on meta"
+
+
+@pytest.mark.parametrize("two_pieces", [False, True])
+def test_bwd_operand_error_names_the_bad_operand(two_pieces):
+    for override, match in _bwd_refusal_cases(two_pieces):
+        dy0, dy1, y, gate, bias = _bwd_operands(two_pieces)
+        args = dict(dy0=dy0, dy1=dy1, y=y, gate=gate, bias=bias)
+        args.update(override)
+        err = impl.gated_bias_residual_bwd_operand_error(**args)
+        assert err is not None and match in err, (list(override), err)
+
+
+@pytest.mark.parametrize("two_pieces", [False, True])
+def test_bwd_body_and_fake_refuse_what_the_predicate_refuses(two_pieces):
+    """A direct ``torch.ops.primus_turbo.gated_bias_residual_bwd`` call reaches the body on CUDA and the fake under torch.compile: both
+    raise the predicate's message, so a ``gate`` or ``bias`` the kernel would read out of bounds never gets there."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    body = getattr(impl.gated_bias_residual_bwd, "_init_fn", None)
+    if body is None:
+        pytest.skip("this torch does not expose the op's Python body")
+
+    def call(op):
+        for override, match in _bwd_refusal_cases(two_pieces):
+            if any(isinstance(v, torch.Tensor) and v.device.type == "meta" for v in override.values()):
+                continue  # the device cases have no fake counterpart: every fake tensor is on the mode's device
+            dy0, dy1, y, gate, bias = _bwd_operands(two_pieces)
+            args = dict(dy0=dy0, dy1=dy1, y=y, gate=gate, bias=bias)
+            args.update(override)
+            with pytest.raises(ValueError, match="gated_bias_residual_bwd") as raised:
+                op(**args)
+            assert match in str(raised.value), (list(override), str(raised.value))
+
+    call(body)
+    with FakeTensorMode():
+        call(torch.ops.primus_turbo.gated_bias_residual_bwd)
+
+
 _cpu_kernel_registered = False
 
 

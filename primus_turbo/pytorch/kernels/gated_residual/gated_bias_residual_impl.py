@@ -17,7 +17,11 @@ from primus_turbo.triton.gated_residual.gated_bias_residual_bwd_kernel import (
 )
 from primus_turbo.triton.reduce.colsum_kernel import colsum_kernel, sample_colsum_kernel
 
-__all__ = ["gated_bias_residual_shape_error", "gated_bias_residual_bwd"]
+__all__ = [
+    "gated_bias_residual_shape_error",
+    "gated_bias_residual_bwd_operand_error",
+    "gated_bias_residual_bwd",
+]
 
 # Tuned launch defaults of the backward (rows per tile, columns per program, warps, slices of the sequence, pipeline stages): one
 # program per (batch element, slice of the sequence, column strip).
@@ -107,6 +111,60 @@ def _pair_shape_error(resid, resid2, y, gate, bias, split) -> Optional[str]:
     return None
 
 
+def gated_bias_residual_bwd_operand_error(
+    dy0: torch.Tensor,
+    dy1: Optional[torch.Tensor],
+    y: torch.Tensor,
+    gate: torch.Tensor,
+    bias: Optional[torch.Tensor],
+) -> Optional[str]:
+    """Why the registered op ``primus_turbo::gated_bias_residual_bwd`` does not take these operands (``None``: it takes them).
+
+    The op body and its fake both call it (metadata only). ``y`` is a bf16 ``[B, S, H]`` tensor; the output gradient is bf16, whole
+    (``dy0`` ``[B, S, H]``, ``dy1`` ``None``) or in two pieces along the sequence (``dy0`` ``[B, T, H]``, ``dy1`` ``[B, S - T, H]``);
+    ``gate`` is a bf16 or fp32 ``[B, H]`` (or ``[B, 1, H]``) tensor with unit stride along H; ``bias`` is an optional bf16 or fp32
+    ``[H]`` tensor; every tensor is on ``y``'s device. The op itself is registered for CUDA tensors only, so the dispatcher refuses
+    other devices."""
+    if y.dim() != 3:
+        return f"y must be a [B, S, H] tensor, got shape {tuple(y.shape)}"
+    if y.dtype != torch.bfloat16:
+        return f"y must be bf16, got {y.dtype}"
+    batch, seq, hidden = y.shape
+    for name, dy in (("dy0", dy0), ("dy1", dy1)):
+        if dy is not None and dy.dtype != torch.bfloat16:
+            return f"{name} must be bf16, got {dy.dtype}"
+    if dy1 is not None:
+        ok = (
+            dy0.dim() == dy1.dim() == 3
+            and dy0.shape[0] == dy1.shape[0] == batch
+            and dy0.shape[2] == dy1.shape[2] == hidden
+        )
+        if not ok or dy0.shape[1] + dy1.shape[1] != seq:
+            return (
+                f"the two output gradients {tuple(dy0.shape)} and {tuple(dy1.shape)} must split "
+                f"y {tuple(y.shape)} along the sequence"
+            )
+    elif dy0.shape != y.shape:
+        return f"dy {tuple(dy0.shape)} must have y's shape {tuple(y.shape)}"
+    if gate.dim() == 3 and gate.shape[1] == 1:
+        gate = gate[:, 0]
+    if gate.dim() != 2 or tuple(gate.shape) != (batch, hidden):
+        return f"gate must be a [B, H] = [{batch}, {hidden}] tensor (or [B, 1, H]), got shape {tuple(gate.shape)}"
+    if gate.dtype not in (torch.bfloat16, torch.float32):
+        return f"gate must be bf16 or fp32, got {gate.dtype}"
+    if gate.stride(1) != 1:
+        return "gate must have unit stride along H"
+    if bias is not None:
+        if tuple(bias.shape) != (hidden,):
+            return f"bias must have shape ({hidden},), got {tuple(bias.shape)}"
+        if bias.dtype not in (torch.bfloat16, torch.float32):
+            return f"bias must be bf16 or fp32, got {bias.dtype}"
+    for name, t in (("dy0", dy0), ("dy1", dy1), ("gate", gate), ("bias", bias)):
+        if t is not None and t.device != y.device:
+            return f"{name} is on {t.device} but y is on {y.device}"
+    return None
+
+
 def _as_b_h(gate: torch.Tensor, batch: int, hidden: int) -> torch.Tensor:
     return gate.reshape(batch, hidden) if gate.dim() == 3 else gate
 
@@ -125,27 +183,13 @@ def gated_bias_residual_bwd(
     Returns ``(g, dgate, dbias)``: ``g = gate * dy`` ``[B, S, H]`` bf16 (the gradient of ``y``), ``dgate = sum_s dy * (y + bias)``
     ``[B, H]`` in ``gate``'s dtype, and ``dbias = sum_{b, s} gate * dy`` ``[H]`` in ``bias``'s dtype (empty without a bias). The sums run in fp32,
     in a fixed order. The residual's gradient is ``dy`` itself and is not formed here."""
+    error = gated_bias_residual_bwd_operand_error(dy0, dy1, y, gate, bias)
+    if error is not None:
+        raise ValueError(f"gated_bias_residual_bwd: {error}")
     batch, seq, hidden = y.shape
     two_pieces = dy1 is not None
-    if two_pieces:
-        ok = (
-            dy0.dim() == dy1.dim() == 3
-            and dy0.shape[0] == dy1.shape[0] == batch
-            and dy0.shape[2] == dy1.shape[2] == hidden
-        )
-        if not ok or dy0.shape[1] + dy1.shape[1] != seq:
-            raise ValueError(
-                f"gated_bias_residual_bwd: the two output gradients {tuple(dy0.shape)} and {tuple(dy1.shape)} must split "
-                f"y {tuple(y.shape)} along the sequence"
-            )
-    elif dy0.shape != y.shape:
-        raise ValueError(
-            f"gated_bias_residual_bwd: dy {tuple(dy0.shape)} must have y's shape {tuple(y.shape)}"
-        )
     split = dy0.shape[1] if two_pieces else 0
     gate2 = _as_b_h(gate, batch, hidden)
-    if gate2.stride(1) != 1:
-        raise ValueError("gated_bias_residual_bwd: gate must have unit stride along H")
     if bias is not None:
         # the kernel reads the bias as Bias + column: a strided view of an [H] tensor would be read wrongly
         bias = bias.contiguous()
@@ -208,6 +252,9 @@ def gated_bias_residual_bwd(
 
 @gated_bias_residual_bwd.register_fake
 def _gated_bias_residual_bwd_fake(dy0, dy1, y, gate, bias):
+    error = gated_bias_residual_bwd_operand_error(dy0, dy1, y, gate, bias)
+    if error is not None:
+        raise ValueError(f"gated_bias_residual_bwd: {error}")
     batch, _, hidden = y.shape
     return (
         y.new_empty(y.shape),
