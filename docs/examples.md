@@ -419,7 +419,7 @@ For `MX_BLOCKWISE` (MXFP8), see [3.4 MXFP8 GEMM](#34-mxfp8-gemm).
 
 #### FP8 forward, MXFP4 backward, with an FSDP2 pre-quantized gather
 
-With `dgrad_format` and `wgrad_format` set to `Format.E2M1_X2` (see [3.1](#31-quantization-config)) `gemm_fp8` takes a weight that FSDP2 gathered as packs: every rank packs its own shard (the FP8 rows and the MXFP4 column slabs), the packs are all-gathered instead of the bf16 weight (about 1.53 bytes per element against 2), and `FP8H16PrequantizedWeight` stands for the gathered weight. The weight's FP8 scale is the *current* global amax of the bf16 weight: refresh it after every optimizer step, before the next forward, outside any pre-all-gather hook (it is a collective).
+With `dgrad_format` and `wgrad_format` set to `Format.E2M1_X2` (see [3.1](#31-quantization-config)) `gemm_fp8` takes a weight that FSDP2 gathered as packs: every rank packs its own shard (the FP8 rows and the MXFP4 column slabs), the packs are all-gathered instead of the bf16 weight (about 1.53 bytes per element against 2), and `FP8H16PrequantizedWeight` stands for the gathered weight. It needs a torch whose FSDP2 has `AllGatherInput(dim=1)` records (the example imports it from `torch.distributed.fsdp.experimental`; see `docs/supported_ops.md`). The weight's FP8 scale is the *current* global amax of the bf16 weight: refresh it after every optimizer step, before the next forward, outside any pre-all-gather hook (it is a collective).
 
 ```python
 import torch
