@@ -762,11 +762,13 @@ def flash_attn_usp_func(
 
     q, k, v are the local token shards, logically [b, s_local, h, d] (layout given by ``qkv_format``).
 
-    q and kv may have different sequence lengths. Each global length (local length times the
-    Ulysses size), the number of q heads and the number of kv heads must be divisible by the
-    Ulysses group size, otherwise a ``ValueError`` is raised. After the all-to-all the global kv is
-    the rank-ordered concatenation of the local kv shards: this is exact for non-causal attention;
-    causal attention with q != kv needs the shards to be contiguous chunks of one sequence.
+    q and kv may have different sequence lengths. The number of q heads and the number of kv heads
+    must be divisible by the Ulysses group size, otherwise a ``ValueError`` is raised. After the
+    all-to-all the global kv is the rank-ordered concatenation of the local kv shards: this is exact
+    for non-causal attention; causal attention with q != kv needs the shards to be contiguous chunks
+    of one sequence. With ``causal=True`` and a global q longer than kv, the first q - kv query rows
+    have no key (the mask is aligned to the bottom right) and their output is undefined; a sliding
+    window with q != kv is untested.
     q != kv requires a ring group of size 1 (``ring_group=None`` means the default world group,
     so pass an explicit size-1 group); otherwise ``NotImplementedError`` is raised.
     """
@@ -865,8 +867,8 @@ def flash_attn_fp8_usp_func(
 ):
     """Ulysses all-to-all FP8 flash attention (Triton, no ring).
 
-    q and kv may have different sequence lengths; each global length and each head count must be
-    divisible by the Ulysses group size (``ValueError`` otherwise). The global kv is the
+    q and kv may have different sequence lengths; each head count must be divisible by the
+    Ulysses group size (``ValueError`` otherwise). The global kv is the
     rank-ordered concatenation of the local kv shards (exact for non-causal attention; causal
     needs contiguous chunks). ``ring_group`` must have size 1.
 
