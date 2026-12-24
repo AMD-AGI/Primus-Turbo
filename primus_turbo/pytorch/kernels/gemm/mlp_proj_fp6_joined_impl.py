@@ -22,8 +22,9 @@ with one weight ``w_o [H, Ko + F]``::
          fc1 :  grad_x                      = gemm(g1_row, w1_col)                contract F
                 grad_w1                     = gemm(g1_col, x_col)                 contract M
 
-Neither the concatenation nor the activation is written to HBM, and no copy of any operand is made: the joined pack reads ``o``
-and fc1's output in place (``quantize_mxfp6_pair_dual(joined=True)``, ONE launch, when the projection's layouts are
+Neither the concatenation nor the activation is written to HBM, and no copy of an operand the packers can read in place is made
+(an ``o`` view with an unaligned base or a row stride that is not a multiple of 8 elements is copied first): the joined
+pack reads ``o`` and fc1's output in place (``quantize_mxfp6_pair_dual(joined=True)``, ONE launch, when the projection's layouts are
 ``MXFP6_PAIR_LAYOUTS`` and the shape fits its contract; else ``quantize_mxfp6_joined_dual``, two launches, any tilescale
 layouts), and the dGELU pack reads ``grad_act``, a column view of the projection's input gradient, with its row stride. The
 bytes of every pack are those of ``quantize_mxfp6_dual`` of the concatenated matrix (the pack tests of those packers),
@@ -38,7 +39,10 @@ Numerics, where this op differs from ``mlp_proj_fp6_impl`` (the same packs, the 
   forward (the packs are the same bytes per element). The dgrad GEMM contracts H and the wgrad GEMM contracts M for every
   output column in both forms; they differ at most by the GEMM's tile order for a different N.
 * **The weight gradient is one ``[H, Ko + F]`` tensor**, whose first ``Ko`` columns are the attention half's; ``grad_o`` is a
-  column view of the projection's input gradient (row stride ``Ko + F``, unit column stride), not a copy.
+  column view of the projection's input gradient (row stride ``Ko + F``, unit column stride), not a copy. So the whole
+  ``[M, Ko + F]`` buffer stays alive until the consumer of ``grad_o`` (the attention backward) releases it, where the split
+  form frees the activation's gradient after its dGELU pack: about ``M * F * 2`` bytes more while that block's attention
+  backward runs.
 * The pre-activation saved for the backward is ``y1`` without the bias (the dGELU pack adds ``b1`` itself), as in the split op.
 * fc1's bias gradient is finished as in the split op (the packer's fp32 partials, ``.sum(0)`` or ``triton_colsum``).
 
@@ -79,6 +83,7 @@ from primus_turbo.pytorch.kernels.gemm.fp6_kernel_set import (
 )
 from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import _empty
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
+    _packer_operand,
     mxfp6_pack_sizes,
 )
 
@@ -165,6 +170,8 @@ def _mlp_proj_fp6_joined_fwd(
     place of the saved ones; the joined pack has no row-only mode, so it still writes the column pack of ``[o | activation]``
     (dropped). ``x`` is not an operand: ``x_row`` / ``x_row_s`` are its row pack (``mlp_proj_fp6_pack_x``)."""
     _check_fwd(x_row, w1, b1, o, w_o, fc1_layouts, proj_layouts)
+    # the joined packers read in place and refuse a view they cannot read; the split form copies it
+    o = _packer_operand(o)
     m, k = o.shape[0], w1.shape[1]
     f, h, ko = w1.shape[0], w_o.shape[0], o.shape[1]
     ks1 = A6W6KernelSet(fc1_layouts, m=m, n=f, k=k, default_backend=default_backend)
@@ -392,8 +399,9 @@ def mlp_proj_fp6_joined_bwd_impl(
     Returns ``(grad_x [M, K], grad_w1 [F, K], grad_b1 [F], grad_o [M, Ko], grad_wo [H, Ko + F])`` in bf16; ``grad_b1`` is
     empty unless ``want_b1_grad``, in which case it is the column sum of fc1's output gradient, from the fused packer's fp32
     partials (``triton_colsum`` finishes them with one Triton column sum). ``grad_o`` is a column view of the projection's
-    input gradient (row stride ``Ko + F``, unit column stride). ``k`` and ``ko`` are the input widths of fc1 and of the
-    attention leg (the blobs carry no shape). It mutates nothing."""
+    input gradient (row stride ``Ko + F``, unit column stride): the ``[M, Ko + F]`` buffer behind it lives until ``grad_o``
+    is released. ``k`` and ``ko`` are the input widths of fc1 and of the attention leg (the blobs carry no shape). It
+    mutates nothing."""
     return _mlp_proj_fp6_joined_bwd(
         grad_out,
         y1,

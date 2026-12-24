@@ -290,6 +290,34 @@ def test_the_joined_packer_serves_the_shapes_the_pair_packer_does_not_take(monke
     assert kernels.log[-2][-2:] == ("ts_a", "fp4_b")
 
 
+@pytest.mark.parametrize(
+    "plan,packer", [(PAIR_PLAN, "quantize_mxfp6_pair_dual"), (TS_PLAN, "quantize_mxfp6_joined_dual")]
+)
+def test_an_o_the_joined_packers_cannot_read_in_place_is_copied_as_in_the_split_form(
+    monkeypatch, plan, packer
+):
+    """``o`` as a column slice of a wider matrix that starts off a 16-byte boundary: the joined packers read in place and
+    refuse such a view, so the forward hands them an aligned contiguous copy, as the split form does."""
+    kernels = _install(monkeypatch)
+    seen = []
+    real = getattr(a6w6set, packer)
+
+    def spy(x, *args, **kw):
+        seen.append((x.is_contiguous(), x.data_ptr() % 16))
+        return real(x, *args, **kw)
+
+    monkeypatch.setattr(a6w6set, packer, spy)
+    _use_plan(monkeypatch, plan)
+    x, w1, b1, _, w_o, b_out = _operands(requires_grad=False)
+    wide = torch.randn(M, KO + 8).to(BF16)
+    o = wide[:, 1 : 1 + KO]
+    assert o.stride() == (KO + 8, 1) and o.data_ptr() % 16
+    out = _call((x, w1, b1, o, w_o, b_out))
+    assert out.shape == (M, H)
+    assert seen == [(True, 0)]
+    assert kernels.gemms()[-1] == ((M, H, KO + F_), "tilescale", False)
+
+
 def test_the_forward_without_grad_returns_empty_saved_tensors_and_no_weight_column_pack(monkeypatch):
     _install(monkeypatch)
     _use_plan(monkeypatch, PAIR_PLAN)
