@@ -673,10 +673,11 @@ def _backward_precision(fmt: Optional[Format], mnk: Tuple[int, int, int], role: 
         field = f"{role}_format"
         raise ValueError(
             f"MXFP6 {role} GEMM {m}x{n}x{k} is set to MXFP4 (Float6QuantConfig.{field} = E2M1_X2), but the FlyDSL "
-            "MXFP4 GEMM tiles this shape other than 256 x 256 and the packers' MXFP4 operands use the 256 x 256 "
-            "tilescale layout, so no backend can read them. Running it in MXFP6 instead would change the GEMM's "
-            f"precision. Use E2M3 for this backward GEMM ({field} = Format.E2M3), or a shape the "
-            "FlyDSL MXFP4 GEMM tiles 256 x 256."
+            f"MXFP4 GEMM reads the tile (block_m, block_n, b_ilv) = {_flydsl_packed_scale_tile(m, n, k)} here and the "
+            f"packers wrote their MXFP4 operands for the tile {_fp4_packed_scale_tile(k)} (the 256 x 256 tilescale "
+            "layout), so no backend can read them. Running it in MXFP6 instead would change the GEMM's precision. "
+            f"Use E2M3 for this backward GEMM ({field} = Format.E2M3), or a shape the FlyDSL MXFP4 GEMM reads at "
+            "the packers' tile."
         )
     return "fp4"
 
@@ -1286,10 +1287,15 @@ def _flydsl_reads_tilescale(m: int, n: int, k: int) -> bool:
     (a narrower N tile, or a launch that does not fold the C store, would read the same bytes differently). The
     same test as ``GEMMFP4FlyDSLBackend.can_handle`` on ``_fp4_gemm_out``'s arguments (bf16 out, beta = 0, the
     contention-aware N tile)."""
-    tile = mxfp4_packed_scale_tile(
+    return _fp4_packed_scale_tile(k) == _flydsl_packed_scale_tile(m, n, k)
+
+
+def _flydsl_packed_scale_tile(m: int, n: int, k: int):
+    """The tile ``(block_m, block_n, b_ilv)`` FlyDSL's MXFP4 GEMM reads its packed scales for on this shape, with the
+    options of ``_fp4_gemm_out``'s call (bf16 out, beta = 0, the contention-aware N tile)."""
+    return mxfp4_packed_scale_tile(
         m, n, k, out_dtype=torch.bfloat16, accum=False, allow_narrow_n_tile=_FP4_ALLOW_NARROW_N_TILE
     )
-    return _fp4_packed_scale_tile(k) == tile
 
 
 def _fp4_packed_scale_tile(k: int):

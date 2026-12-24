@@ -698,7 +698,9 @@ def test_linear_plan_raises_where_flydsl_tiles_an_mxfp4_backward_narrower(fp4_ti
         impl.mxfp6_linear_plan(8192, 3072, 4096, config=both)
     msg = str(exc.value)
     assert "dgrad GEMM 8192x4096x3072" in msg and "dgrad_format" in msg and "E2M1_X2" in msg
-    assert "256 x 256 tilescale layout" in msg and "E2M3" in msg and "tiles 256 x 256" in msg
+    assert "256 x 256 tilescale layout" in msg and "E2M3" in msg
+    # both tiles: the one FlyDSL reads here and the one the packers wrote (they can differ in b_ilv alone)
+    assert "(256, 192, 0)" in msg and f"(256, 256, {TS.ts_b_ilv(3072)})" in msg
     # only the wgrad narrow: it raises and names the wgrad
     fp4_tile(lambda m, n, k: (256, 192, 0) if m == 3072 else (256, 256, TS.ts_b_ilv(k)))
     with pytest.raises(ValueError, match=r"wgrad GEMM 3072x4096x8192 .*wgrad_format"):
