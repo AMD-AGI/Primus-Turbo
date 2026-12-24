@@ -11,11 +11,11 @@
  **************************************************************************************************/
 
 #include "dtype.h"
-#include "turbo_common.h"
-#include "quant_utils.cuh"
-#include "reduce.cuh"
 #include "memory_pack.h"
+#include "quant_utils.cuh"
 #include "quantization.h"
+#include "reduce.cuh"
+#include "turbo_common.h"
 
 namespace primus_turbo {
 

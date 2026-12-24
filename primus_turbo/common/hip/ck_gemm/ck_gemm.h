@@ -5,8 +5,8 @@
  **************************************************************************************************/
 
 // One FP8 GEMM on the Composable Kernel (ck_tile) quantized GEMM: select the instance for the
-// shape, fill its arguments, launch it. The production backend (ck_gemm_fp8.cu, beside this file) and
-// the CK Cells of kernels/gemm both call ck_gemm_fp8_run, so what a Cell validates is what
+// shape, fill its arguments, launch it. The production backend (ck_gemm_fp8.cu, beside this file)
+// and the CK Cells of kernels/gemm both call ck_gemm_fp8_run, so what a Cell validates is what
 // production runs.
 #pragma once
 

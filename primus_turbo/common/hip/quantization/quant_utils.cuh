@@ -22,8 +22,8 @@
 
 #include <hip/hip_runtime.h>
 
-#include "turbo_common.h"
 #include "quantization.h"
+#include "turbo_common.h"
 
 namespace primus_turbo {
 

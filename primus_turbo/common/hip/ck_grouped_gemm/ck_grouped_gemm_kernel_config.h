@@ -5,8 +5,8 @@
  **************************************************************************************************/
 
 #pragma once
-#include "ck_tile/core.hpp"
 #include "arch.h"
+#include "ck_tile/core.hpp"
 namespace primus_turbo {
 // clang-format off
 template<

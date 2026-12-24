@@ -4,9 +4,9 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
+#include "hipblaslt_gemm.h"
 #include "hipblaslt_matmul.h"
 #include "turbo_common.h"
-#include "hipblaslt_gemm.h"
 
 namespace primus_turbo {
 

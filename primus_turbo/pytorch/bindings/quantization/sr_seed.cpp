@@ -4,8 +4,8 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-#include "quantization.h"
 #include "primus_turbo/pytorch/bindings/extensions.h"
+#include "quantization.h"
 
 namespace primus_turbo::pytorch {
 

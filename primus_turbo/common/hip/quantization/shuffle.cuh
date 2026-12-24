@@ -11,8 +11,8 @@
 #pragma once
 
 #include "dtype.h"
-#include "turbo_common.h"
 #include "shuffle.h"
+#include "turbo_common.h"
 
 namespace primus_turbo {
 

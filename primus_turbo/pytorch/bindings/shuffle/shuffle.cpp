@@ -5,9 +5,9 @@
  **************************************************************************************************/
 
 #include "shuffle.h"
-#include "quantization.h"
 #include "primus_turbo/pytorch/bindings/extensions.h"
 #include "primus_turbo/pytorch/bindings/utils.h"
+#include "quantization.h"
 
 namespace primus_turbo::pytorch {
 

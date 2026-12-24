@@ -6,9 +6,9 @@
 
 #pragma once
 
+#include "device_utils.cuh"
 #include "dtype.h"
 #include "turbo_common.h"
-#include "device_utils.cuh"
 
 // gfx12 (gfx1250 / gfx1251, CDNA5) removed the unified `s_waitcnt`; LDS waits use
 // the split `s_wait_dscnt` counter instead.

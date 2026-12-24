@@ -6,8 +6,8 @@
  * Batched 2D transpose of the last two dims, for arbitrary element dtype.
  **************************************************************************************************/
 
-#include "turbo_common.h"
 #include "transpose.h"
+#include "turbo_common.h"
 
 namespace primus_turbo {
 

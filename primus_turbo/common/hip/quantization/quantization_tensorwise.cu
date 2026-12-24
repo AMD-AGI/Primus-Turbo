@@ -12,12 +12,12 @@
  **************************************************************************************************/
 
 #include "dtype.h"
-#include "turbo_common.h"
-#include "quant_utils.cuh"
-#include "reduce.cuh"
-#include "unary_kernel_template.cuh"
 #include "memory_pack.h"
+#include "quant_utils.cuh"
 #include "quantization.h"
+#include "reduce.cuh"
+#include "turbo_common.h"
+#include "unary_kernel_template.cuh"
 
 namespace primus_turbo {
 

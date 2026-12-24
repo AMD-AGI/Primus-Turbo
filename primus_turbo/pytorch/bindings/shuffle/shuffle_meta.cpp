@@ -4,9 +4,9 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
+#include "primus_turbo/pytorch/bindings/extensions.h"
 #include "quantization.h"
 #include "shuffle.h"
-#include "primus_turbo/pytorch/bindings/extensions.h"
 
 namespace primus_turbo::pytorch {
 

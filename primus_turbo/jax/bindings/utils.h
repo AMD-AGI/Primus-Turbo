@@ -6,8 +6,8 @@
 
 #pragma once
 
-#include "primus_turbo/jax/bindings/ffi.h"
 #include "dtype.h"
+#include "primus_turbo/jax/bindings/ffi.h"
 #include "turbo_common.h"
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

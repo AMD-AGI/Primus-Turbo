@@ -4,10 +4,10 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-#include "dtype.h"
-#include "turbo_common.h"
 #include "device_utils.cuh"
+#include "dtype.h"
 #include "quantization.h"
+#include "turbo_common.h"
 
 namespace primus_turbo {
 

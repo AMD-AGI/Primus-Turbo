@@ -26,7 +26,6 @@ import threading
 import time
 from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence
 
-from primus_turbo.common.logger import logger
 from primus_turbo.common.flydsl.autotune import runtime
 from primus_turbo.common.flydsl.autotune.policies import (
     RAISE,
@@ -39,6 +38,7 @@ from primus_turbo.common.flydsl.autotune.policies import (
     Stage,
     collect_faults,
 )
+from primus_turbo.common.logger import logger
 
 __all__ = ["Space", "Pick", "Tuner", "CompiledLaunch", "Entry", "NoWorkingConfig"]
 

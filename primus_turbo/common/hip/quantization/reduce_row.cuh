@@ -6,9 +6,9 @@
 
 #pragma once
 
-#include "turbo_common.h"
-#include "reduce.cuh"
 #include "device_utils.cuh"
+#include "reduce.cuh"
+#include "turbo_common.h"
 #include <hip/hip_runtime.h>
 
 namespace primus_turbo {

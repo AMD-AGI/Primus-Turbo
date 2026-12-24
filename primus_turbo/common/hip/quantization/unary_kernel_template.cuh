@@ -6,8 +6,8 @@
 
 #pragma once
 
-#include "turbo_common.h"
 #include "device_utils.cuh"
+#include "turbo_common.h"
 #include <hip/hip_runtime.h>
 
 namespace primus_turbo {

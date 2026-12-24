@@ -17,13 +17,13 @@
  * - Colwise output: FP8 (N x M) + E8M0 scales (N x M/32)
  **************************************************************************************************/
 
-#include "dtype.h"
-#include "turbo_common.h"
-#include "reduce.cuh"
-#include "shuffle.cuh"
 #include "device_utils.cuh"
+#include "dtype.h"
 #include "memory_pack.h"
 #include "quantization.h"
+#include "reduce.cuh"
+#include "shuffle.cuh"
+#include "turbo_common.h"
 
 namespace primus_turbo {
 

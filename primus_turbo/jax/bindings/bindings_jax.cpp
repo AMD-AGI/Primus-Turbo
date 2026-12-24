@@ -4,10 +4,10 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-#include "extensions.h"
-#include "ffi.h"
 #include "arch.h"
 #include "dtype.h"
+#include "extensions.h"
+#include "ffi.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
