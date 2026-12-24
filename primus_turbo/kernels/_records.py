@@ -80,7 +80,7 @@ def source_hash(cell_dir, root=None):
     """sha256 over the code a Cell's measurements depend on (paths and contents): its
     ``manifest.yaml``, every file under its ``src/``, and every file of the common components it
     uses, directly or through another component. Changing a component therefore changes the hash of
-    every Cell that uses it. ``legacy_deps`` are not covered. ``root`` is the package directory that
+    every Cell that uses it. ``root`` is the package directory that
     holds ``kernels/`` and ``common/``; by default the one this Cell is in."""
     cell_dir, digest = Path(cell_dir), hashlib.sha256()
     for path in [cell_dir / MANIFEST, *_files(cell_dir / "src")]:

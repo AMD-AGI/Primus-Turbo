@@ -183,13 +183,6 @@ def test_shapes_exact_set_range_and_fallback(tmp_path, shapes, covered, not_cove
             },
             "entry.run: abi c needs a native entry",
         ),
-        ({"legacy_deps": "primus_turbo.flydsl.utils"}, "legacy_deps must be a list of distinct modules"),
-        ({"legacy_deps": ["torch.nn"]}, "legacy_deps must be a list of distinct modules of primus_turbo"),
-        ({"legacy_deps": ["primus_turbo/flydsl/utils"]}, "legacy_deps must be a list of distinct modules"),
-        (
-            {"legacy_deps": ["primus_turbo.kernels.gemm.gfx950.other.src"]},
-            "legacy_deps: primus_turbo.kernels.gemm.gfx950.other.src is not legacy code",
-        ),
         ({"layout": "N T"}, "layout must be a short name"),
         ({"shapes": []}, "shapes must be a nonempty list"),
         ({"shapes": [{"m": 0, "n": 1, "k": 1}]}, "shapes[0].m: a positive integer or [min, max]"),
@@ -388,81 +381,34 @@ def test_relative_imports_stay_inside_the_cell(tmp_path):
     ]
 
 
-def _legacy_tree(root):
-    for name in (
-        "common/logger.py",
-        "flydsl/utils/buffer_ops.py",
-        "flydsl/utils/prims.py",
-        "flydsl/gemm/k.py",
-    ):
+def _package_code(root):
+    for name in ("common/logger.py", "pytorch/ops/gemm.py"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("")
 
 
-_LEGACY_USE = (
-    f"import torch\nimport triton.language as tl\nimport primus_turbo\nfrom {_OWN}.src import helper\n"
-    "from primus_turbo.common.logger import logger\nfrom primus_turbo.flydsl.utils import buffer_ops\n"
-    "from primus_turbo.flydsl.utils.buffer_ops import load\n"
-)
-
-
-def test_a_cell_imports_itself_external_libraries_and_declared_legacy_code(tmp_path):
-    _legacy_tree(tmp_path)
-    deps = ["primus_turbo.common.logger", "primus_turbo.flydsl.utils.buffer_ops"]
-    make_cell(tmp_path, files={"src/entry.py": _LEGACY_USE, "src/helper.py": ""}, legacy_deps=deps)
-    assert kernels.check(tmp_path) == []
-    assert kernels.load(tmp_path / "kernels/gemm/gfx950/exact_4096", tmp_path).legacy_deps == deps
-    # a package covers what is in it
-    make_cell(
-        tmp_path,
-        files={
-            "src/entry.py": _LEGACY_USE + "from primus_turbo.flydsl.utils import prims\n",
-            "src/helper.py": "",
-        },
-        legacy_deps=["primus_turbo.common.logger", "primus_turbo.flydsl.utils"],
-    )
+def test_a_cell_imports_itself_and_external_libraries(tmp_path):
+    _package_code(tmp_path)
+    use = f"import torch\nimport triton.language as tl\nimport primus_turbo\nfrom {_OWN}.src import helper\n"
+    make_cell(tmp_path, files={"src/entry.py": use, "src/helper.py": ""})
     assert kernels.check(tmp_path) == []
 
 
-def test_legacy_code_is_declared(tmp_path):
-    _legacy_tree(tmp_path)
+def test_a_cell_does_not_import_other_code_of_the_package(tmp_path):
+    _package_code(tmp_path)
+    source = "import primus_turbo.common.logger\nimport primus_turbo.pytorch.ops.gemm\n"
+    make_cell(tmp_path, files={"src/entry.py": source})
     where = "kernels/gemm/gfx950/exact_4096/src/entry.py: imports "
-    tail = " without declaring it in legacy_deps (code of primus_turbo outside kernels/ and the components)"
-    make_cell(tmp_path, files={"src/entry.py": _LEGACY_USE, "src/helper.py": ""})
+    tail = " (a Cell's src/ uses its own files, the components in common_deps and external libraries)"
     assert kernels.check(tmp_path) == [
-        where + m + tail
-        for m in (
-            "primus_turbo.common.logger",
-            "primus_turbo.common.logger.logger",
-            "primus_turbo.flydsl.utils",
-            "primus_turbo.flydsl.utils.buffer_ops",
-            "primus_turbo.flydsl.utils.buffer_ops.load",
-        )
-    ]
-    # declaring one module does not cover its neighbours, nor an existing kernel
-    source = "from primus_turbo.flydsl.utils import buffer_ops, prims\nimport primus_turbo.flydsl.gemm.k\n"
-    make_cell(tmp_path, files={"src/entry.py": source}, legacy_deps=["primus_turbo.flydsl.utils.buffer_ops"])
-    assert kernels.check(tmp_path) == [
-        where + "primus_turbo.flydsl.utils.prims" + tail,
-        where + "primus_turbo.flydsl.gemm.k" + tail,
-    ]
-    # a declared module exists
-    make_cell(tmp_path, legacy_deps=["primus_turbo.flydsl.utils.gone"])
-    assert kernels.check(tmp_path) == [
-        "gemm/gfx950/exact_4096: legacy_deps: no module primus_turbo.flydsl.utils.gone"
-    ]
-    # a component is a common_deps entry, not a legacy one
-    make_component(tmp_path)
-    make_cell(tmp_path, legacy_deps=["primus_turbo.common.flydsl.buffer_ops"])
-    assert kernels.check(tmp_path) == [
-        "gemm/gfx950/exact_4096: legacy_deps: primus_turbo.common.flydsl.buffer_ops is a component; "
-        "list it in common_deps"
+        where + "primus_turbo.common.logger" + tail,
+        where + "primus_turbo.pytorch.ops.gemm" + tail,
     ]
 
 
-def test_tests_and_benchmarks_use_the_production_code_without_declaring_it(tmp_path):
-    _legacy_tree(tmp_path)
-    use = "from primus_turbo.flydsl.gemm import k\nfrom primus_turbo.pytorch.ops import gemm\n"
+def test_tests_and_benchmarks_use_the_production_code(tmp_path):
+    _package_code(tmp_path)
+    use = "from primus_turbo.common import logger\nfrom primus_turbo.pytorch.ops import gemm\n"
     make_cell(tmp_path, files={"tests/test_correctness.py": use, "benchmark/bench.py": use})
     assert kernels.check(tmp_path) == []
 
@@ -719,10 +665,6 @@ def test_the_harness_hash_follows_every_spelling_of_an_import(tmp_path, text):
         ("from primus_turbo.kernels import gemm", "imports primus_turbo.kernels.gemm"),
         ("from primus_turbo.kernels import _build", "imports primus_turbo.kernels._build"),
         ("import primus_turbo.pytorch as turbo", "imports primus_turbo.pytorch"),
-        (
-            "from primus_turbo.triton.gemm.gemm_kernel import f",
-            "imports primus_turbo.triton.gemm.gemm_kernel",
-        ),
         ("from primus_turbo.common import envs", "imports primus_turbo.common"),
         ("import numpy as np", "imports numpy"),
         ("from . import missing", "imports primus_turbo.kernels.gemm._harness.missing, which is no module"),
@@ -1822,17 +1764,24 @@ def test_the_build_compiles_what_the_manifests_name(tmp_path):
         option="ck",
     )
     cell = make_cell(tmp_path, files={"src/launch.cu": "", "src/launch.h": ""}, sources=["src/launch.cu"])
-    units = [(f.relative_to(tmp_path).as_posix(), owner, option) for f, owner, option in _cell.native_units(tmp_path)]
+    units = [
+        (f.relative_to(tmp_path).as_posix(), owner, option)
+        for f, owner, option in _cell.native_units(tmp_path)
+    ]
     assert units == [
         ("common/hip/matmul/matmul.cu", "common/hip/matmul", "ck"),
         ("common/hip/matmul/instances/a.cu", "common/hip/matmul", "ck"),
         ("common/hip/matmul/instances/b.cu", "common/hip/matmul", "ck"),
         ("kernels/gemm/gfx950/exact_4096/src/launch.cu", "gemm/gfx950/exact_4096", None),
     ]
-    assert [d.relative_to(tmp_path).as_posix() for d in _cell.native_include_dirs(tmp_path)] == ["common/hip/matmul"]
+    assert [d.relative_to(tmp_path).as_posix() for d in _cell.native_include_dirs(tmp_path)] == [
+        "common/hip/matmul"
+    ]
     assert kernels.check(tmp_path) == []
     listed = _cell.package_files(tmp_path)
-    assert "common/hip/matmul/matmul.cu" in listed and "kernels/gemm/gfx950/exact_4096/src/launch.cu" in listed
+    assert (
+        "common/hip/matmul/matmul.cu" in listed and "kernels/gemm/gfx950/exact_4096/src/launch.cu" in listed
+    )
     # what a build writes beside the sources is neither a header of the component nor packaged
     (tmp_path / "common/hip/matmul/matmul_hip.h").write_text("")
     (tmp_path / "common/hip/matmul/matmul.hip").write_text("")

@@ -43,7 +43,6 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
 
 1. **Independence.** `src/` uses its own files, components declared in `common_deps`, and external
    libraries; never another Cell. Tests and benchmarks may use other Cells to compare with.
-   What `src/` still imports from the existing trees is declared in `legacy_deps`: primitives only.
 2. **Duplicated algorithm code is fine.** Tiles, main loops, pipelines and tuning stay in each Cell
    that has them. Copy, record the origin (`parent` or `provenance`, license kept), and diverge.
    Nothing is extracted, and no two Cells are kept in sync, because they look alike.
