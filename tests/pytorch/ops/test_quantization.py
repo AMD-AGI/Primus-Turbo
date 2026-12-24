@@ -1545,7 +1545,7 @@ def test_quantize_mxfp8_dual_flydsl_fake_matches_the_real_outputs(shape, row_2d,
 def test_quantize_mxfp8_impl_dual_gives_the_flydsl_bytes_eager_and_compiled(row_2d, col_2d, dtype):
     from primus_turbo.common.flydsl.quantization.mxfp8_quant_flydsl import quant_mxfp8_raw
     from primus_turbo.pytorch.core.low_precision import MXFP8_BLOCK_SIZE, float8_e4m3
-    from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp8_impl
+    from primus_turbo.pytorch.ops.quantization import quantize_mxfp8_impl
 
     torch._dynamo.reset()
     torch.manual_seed(1)
@@ -1686,7 +1686,7 @@ def test_quantize_mxfp4_impl_dual_gives_the_flydsl_bytes_eager_and_compiled(
 ):
     from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
     from primus_turbo.pytorch.core.low_precision import MXFP4_BLOCK_SIZE
-    from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp4_impl
+    from primus_turbo.pytorch.ops.quantization import quantize_mxfp4_impl
 
     torch._dynamo.reset()
     torch.manual_seed(1)

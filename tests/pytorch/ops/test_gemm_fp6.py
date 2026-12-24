@@ -14,6 +14,15 @@ import pytest
 import torch
 
 import primus_turbo.common.envs as envs
+from primus_turbo.common.mxfp6 import (
+    check_mxfp6_support,
+    mxfp6_data_region,
+    mxfp6_pack_layout,
+    mxfp6_pack_sizes,
+    tag_mxfp6_pack,
+)
+from primus_turbo.kernels.gemm import dispatch_fp6 as impl_module
+from primus_turbo.kernels.gemm.dispatch_fp6 import _validate_blobs
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
     Float6QuantConfig,
@@ -22,23 +31,12 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     ScalingStrategy,
 )
-from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as impl_module
-from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
-    _validate_blobs,
-    gemm_fp6_impl,
-    gemm_fp6_out_impl,
-)
-from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
-    check_mxfp6_support,
-    mxfp6_data_region,
-    mxfp6_pack_layout,
-    mxfp6_pack_sizes,
+from primus_turbo.pytorch.ops.gemm_fp6 import _gemm_fp6_out, gemm_fp6, gemm_fp6_impl, gemm_fp6_out_impl
+from primus_turbo.pytorch.ops.quantization_fp6 import (
     quantize_mxfp6_col,
     quantize_mxfp6_dual,
     quantize_mxfp6_row,
-    tag_mxfp6_pack,
 )
-from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     ACCUM_DENSE_SHAPE,
     _det_seed,
@@ -345,14 +343,14 @@ def test_gemm_fp6_backend_selection(monkeypatch):
     m, n, k = 256, 512, 512
     blobs = _cpu_blobs(m, n, k)
     try:
-        impl_module._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, None)
+        impl_module.gemm_fp6(*blobs, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE)
         GlobalBackendManager.set_gemm_backend(BackendType.AITER, PrecisionType.FP6)
-        impl_module._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, None)
+        impl_module.gemm_fp6(*blobs, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE)
         assert [c[0] for c in calls] == ["aiter", "aiter"]
         for backend in (BackendType.FLYDSL, BackendType.HIPBLASLT):
             GlobalBackendManager.set_gemm_backend(backend, PrecisionType.FP6)
             with pytest.raises(ValueError, match="not registered"):
-                impl_module._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, None)
+                impl_module.gemm_fp6(*blobs, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE)
     finally:
         GlobalBackendManager.reset()
 
@@ -524,7 +522,7 @@ def test_gemm_fp6_out_body_off_gpu(monkeypatch, with_bias_epilogue, record):
         b_s = torch.empty(mxfp6_pack_sizes(n, k)[1], dtype=torch.uint8)
         out = torch.zeros((m, n), dtype=torch.bfloat16)
         bias = torch.arange(n, dtype=torch.bfloat16)
-        impl_module._gemm_fp6_out(a, a_s, b, b_s, out, m, n, k, MX, bias, record)
+        _gemm_fp6_out(a, a_s, b, b_s, out, m, n, k, MX, bias, record)
         assert fake.calls == [("asm", k, "tuned", with_bias_epilogue)]
         assert torch.equal(out, (1.0 + bias).expand(m, n))
         assert recorded == ([out] if record else [])
@@ -544,7 +542,7 @@ def test_gemm_fp6_out_rejects_bad_buffers(monkeypatch):
     )
 
     def run(out, bias=None, mm=m):
-        impl_module._gemm_fp6_out(*blobs, out, mm, n, k, MX, bias, False)
+        impl_module.gemm_fp6_into(*blobs, out, mm, n, k, ScalingGranularity.MX_BLOCKWISE, bias)
 
     with pytest.raises(TypeError, match="bf16"):
         run(torch.empty((m, n), dtype=torch.float32))
@@ -678,7 +676,7 @@ def test_args_ok_accepts_only_what_the_checks_accept(layout, monkeypatch):
     out = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
     bias = torch.zeros(n, dtype=torch.bfloat16, device="cuda")
 
-    def ok(*bl, mm=m, gran=MX, b=bias, o=out, lay=layout):
+    def ok(*bl, mm=m, gran=ScalingGranularity.MX_BLOCKWISE, b=bias, o=out, lay=layout):
         return impl_module._args_ok(*bl, mm, n, k, gran, b, lay, o)
 
     assert ok(*blobs) and ok(*blobs, b=None) and ok(*blobs, o=None)
@@ -690,7 +688,7 @@ def test_args_ok_accepts_only_what_the_checks_accept(layout, monkeypatch):
         ok(a, a_s, b, b_s.cpu()),
         ok(a, a_s, b.view(2, -1), b_s),
         ok(*blobs, mm=m + 256),
-        ok(*blobs, gran=MX + 1),
+        ok(*blobs, gran=ScalingGranularity.TENSORWISE),
         ok(*blobs, lay="ts"),
         ok(*blobs, b=bias[:-1]),
         ok(*blobs, b=bias.float()),

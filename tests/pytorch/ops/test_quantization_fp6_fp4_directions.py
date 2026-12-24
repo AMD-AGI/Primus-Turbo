@@ -22,7 +22,8 @@ elsewhere):
 import pytest
 import torch
 
-from primus_turbo.kernels.gemm import dispatch_fp4
+from primus_turbo.common.mxfp6 import MXFP6_LAYOUTS, mxfp6_data_region, mxfp6_pack_sizes
+from primus_turbo.kernels.gemm import dispatch_fp4, dispatch_fp6
 from primus_turbo.pytorch.core import low_precision
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
@@ -31,12 +32,14 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
 )
 from primus_turbo.pytorch.core.utils import is_gfx950
-from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as fp6_impl
-from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
-    MXFP6_LAYOUTS,
+from primus_turbo.pytorch.ops.gemm_fp6 import (
+    _gemm_fp6_out,
+    gemm_fp6_impl,
+    gemm_fp6_out_impl,
+    mxfp6_linear_plan,
+)
+from primus_turbo.pytorch.ops.quantization_fp6 import (
     _quantize_mxfp6_dual_impl_fake,
-    mxfp6_data_region,
-    mxfp6_pack_sizes,
     quantize_mxfp6_col,
     quantize_mxfp6_dual,
     quantize_mxfp6_row,
@@ -57,7 +60,7 @@ def _plan(m, n, k, trans_a, trans_b, dgrad_fp4=False, wgrad_fp4=False):
     """The op's plan (``mxfp6_linear_plan``) as (fwd, dgrad, wgrad, packs)."""
     f4, f6 = Format.E2M1_X2, Format.E2M3
     cfg = Float6QuantConfig(dgrad_format=f4 if dgrad_fp4 else f6, wgrad_format=f4 if wgrad_fp4 else f6)
-    return tuple(fp6_impl.mxfp6_linear_plan(m, n, k, trans_a=trans_a, trans_b=trans_b, config=cfg))
+    return tuple(mxfp6_linear_plan(m, n, k, trans_a=trans_a, trans_b=trans_b, config=cfg))
 
 
 # ── host only ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -82,9 +85,9 @@ def test_fake_sizes_follow_mixed_precision(row_layout, col_layout):
 
 
 def test_fp4_gemm_supported_is_arithmetic():
-    assert fp6_impl.mxfp6_fp4_gemm_supported(16384, 3072, 12288)
-    assert not fp6_impl.mxfp6_fp4_gemm_supported(16384, 3072, 3000)
-    assert not fp6_impl.mxfp6_fp4_gemm_supported(1 << 16, 1 << 15, 256)  # output past 2 GiB
+    assert dispatch_fp6.mxfp6_fp4_gemm_supported(16384, 3072, 12288)
+    assert not dispatch_fp6.mxfp6_fp4_gemm_supported(16384, 3072, 3000)
+    assert not dispatch_fp6.mxfp6_fp4_gemm_supported(1 << 16, 1 << 15, 256)  # output past 2 GiB
 
 
 def test_float6_config_backward_formats():
@@ -116,10 +119,10 @@ def test_fp4_blobs_must_be_aligned():
     m, n, k = 256, 512, 1024
     sizes = (*mxfp6_pack_sizes(m, k, "fp4"), *mxfp6_pack_sizes(n, k, "fp4"))
     blobs = [torch.zeros(x, dtype=torch.uint8) for x in sizes]
-    fp6_impl._validate_blobs(*blobs, m, n, k, layout="fp4")
+    dispatch_fp6._validate_blobs(*blobs, m, n, k, layout="fp4")
     shifted = torch.zeros(blobs[1].numel() + 16, dtype=torch.uint8)[4 : 4 + blobs[1].numel()]
     with pytest.raises(ValueError, match="a_scale must start 16-byte aligned"):
-        fp6_impl._validate_blobs(blobs[0], shifted, *blobs[2:], m, n, k, layout="fp4")
+        dispatch_fp6._validate_blobs(blobs[0], shifted, *blobs[2:], m, n, k, layout="fp4")
 
 
 @requires_mxfp4
@@ -133,13 +136,15 @@ def test_fp4_layout_runs_on_the_mxfp4_gemm(monkeypatch):
         seen.append((a, a_scale, trans_a, b, b_scale, trans_b, out_dtype, trans_c, granularity))
         return torch.full((a.shape[0], b.shape[0]), 2.0, dtype=out_dtype)
 
-    monkeypatch.setattr(fp6_impl, "gemm_fp4", gemm_fp4)
-    monkeypatch.setattr(fp6_impl, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(dispatch_fp6, "gemm_fp4", gemm_fp4)
+    monkeypatch.setattr(dispatch_fp6, "is_gfx950_device", lambda device: True)
     m, n, k = 512, 768, 3072
     a, a_s = (torch.zeros(x, dtype=torch.uint8) for x in mxfp6_pack_sizes(m, k, "fp4"))
     b, b_s = (torch.zeros(x, dtype=torch.uint8) for x in mxfp6_pack_sizes(n, k, "fp4"))
     bias = torch.arange(n, dtype=torch.bfloat16)
-    got = fp6_impl._gemm_fp6(a, a_s, b, b_s, m, n, k, torch.bfloat16, _GRAN, bias, "fp4")
+    got = dispatch_fp6.gemm_fp6(
+        a, a_s, b, b_s, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE, bias, "fp4"
+    )
     ((qa, sa, ta, qb, sb, tb, out_dtype, tc, gran),) = seen
     assert qa.shape == (m, k // 2) and qa.dtype == torch.float4_e2m1fn_x2
     assert qb.shape == (n, k // 2) and qb.dtype == torch.float4_e2m1fn_x2
@@ -154,7 +159,7 @@ def test_fp4_layout_runs_on_the_mxfp4_gemm(monkeypatch):
     assert dispatch_fp4._default(preshuffled=False, preferred=None).backend is BackendType.HIPBLASLT
     assert torch.equal(got, (2.0 + bias).expand(m, n))
     out = torch.full((m, n), float("nan"), dtype=torch.bfloat16)
-    fp6_impl._gemm_fp6_out(a, a_s, b, b_s, out, m, n, k, _GRAN, bias, False, "fp4")
+    _gemm_fp6_out(a, a_s, b, b_s, out, m, n, k, _GRAN, bias, False, "fp4")
     assert torch.equal(out, got)
 
 
@@ -280,13 +285,13 @@ def test_fp4_gemm_equals_decoded_product(mnk):
     a, b = _x(m, k, seed=7, scale=1.0), _x(n, k, seed=8, scale=1.0)
     ap, as_ = quantize_mxfp6_row(a, "fp4")
     bp, bs = quantize_mxfp6_row(b, "fp4")
-    out = fp6_impl.gemm_fp6_impl(ap, as_, bp, bs, m, n, k, torch.bfloat16, _GRAN, layout="fp4")
+    out = gemm_fp6_impl(ap, as_, bp, bs, m, n, k, torch.bfloat16, _GRAN, layout="fp4")
     ref = _decode(ap, as_, m, k) @ _decode(bp, bs, n, k).t()
     torch.testing.assert_close(out.double(), ref, rtol=1e-2, atol=1e-2 * ref.abs().max().item())
     # the out-variant, with a bias, into a row slice of a larger buffer
     bias = _x(1, n, seed=9).view(-1)
     buf = torch.full((m + 256, n), 7.0, dtype=torch.bfloat16, device="cuda")
-    fp6_impl.gemm_fp6_out_impl(ap, as_, bp, bs, buf[256:], m, n, k, _GRAN, bias, layout="fp4")
+    gemm_fp6_out_impl(ap, as_, bp, bs, buf[256:], m, n, k, _GRAN, bias, layout="fp4")
     assert torch.equal(buf[256:], out + bias) and (buf[:256] == 7.0).all()
 
 
@@ -296,14 +301,14 @@ def test_fp4_gemm_rejects_unaligned_and_missized():
     ap, as_ = quantize_mxfp6_row(a, "fp4")
     bp, bs = quantize_mxfp6_row(a, "fp4")
     with pytest.raises(ValueError, match="does not match"):
-        fp6_impl.gemm_fp6_impl(ap, as_, bp, bs, 256, 256, 768, torch.bfloat16, _GRAN, layout="fp4")
+        gemm_fp6_impl(ap, as_, bp, bs, 256, 256, 768, torch.bfloat16, _GRAN, layout="fp4")
     a6, a6s = quantize_mxfp6_row(a)  # an MXFP6 pack in an fp4 slot: its layout tag is rejected
     with pytest.raises(ValueError, match="does not match|packed as 'aiter'"):
-        fp6_impl.gemm_fp6_impl(a6, a6s, bp, bs, 256, 256, 512, torch.bfloat16, _GRAN, layout="fp4")
+        gemm_fp6_impl(a6, a6s, bp, bs, 256, 256, 512, torch.bfloat16, _GRAN, layout="fp4")
     shifted = torch.empty(bp.numel() + 16, dtype=torch.uint8, device="cuda")[8 : 8 + bp.numel()]
     shifted.copy_(bp)
     with pytest.raises(ValueError, match="b must start 16-byte aligned"):
-        fp6_impl.gemm_fp6_impl(ap, as_, shifted, bs, 256, 256, 512, torch.bfloat16, _GRAN, layout="fp4")
+        gemm_fp6_impl(ap, as_, shifted, bs, 256, 256, 512, torch.bfloat16, _GRAN, layout="fp4")
 
 
 @requires_gfx950
@@ -330,8 +335,8 @@ def test_gemm_fp6_backward_precision(dgrad_fp4, wgrad_fp4):
     g_n, g_n_s, g_m, g_m_s = quantize_mxfp6_dual(g, packs["g_n"], packs["g_m"])
     b_n, b_n_s = quantize_mxfp6_col(w.detach(), packs["b_n"])
     a_m, a_m_s = quantize_mxfp6_col(a.detach(), packs["a_m"])
-    want_a = fp6_impl.gemm_fp6_impl(g_n, g_n_s, b_n, b_n_s, m, k, n, torch.bfloat16, _GRAN, layout=dgrad)
-    want_w = fp6_impl.gemm_fp6_impl(g_m, g_m_s, a_m, a_m_s, n, k, m, torch.bfloat16, _GRAN, layout=wgrad)
+    want_a = gemm_fp6_impl(g_n, g_n_s, b_n, b_n_s, m, k, n, torch.bfloat16, _GRAN, layout=dgrad)
+    want_w = gemm_fp6_impl(g_m, g_m_s, a_m, a_m_s, n, k, m, torch.bfloat16, _GRAN, layout=wgrad)
     assert torch.equal(ga, want_a) and torch.equal(gw, want_w)
     # and it is a gradient: close to the MXFP6 one at MXFP4's resolution
     for got, ref in ((ga, a6.grad), (gw, w6.grad)):

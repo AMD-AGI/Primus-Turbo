@@ -35,156 +35,25 @@ contraction axis normalised *before* the butterfly, the rotated values rounded t
 GEMM must come from these packers (or carry the same rotation).
 """
 
-from typing import Optional, Tuple
+from typing import Tuple
 
 import torch
 
-from primus_turbo.common.aiter_utils import AITER_INSTALL_HINT, get_aiter
-from primus_turbo.pytorch.core.low_precision import (
-    MXFP6_BLOCK_SIZE,
-    MXFP6_GUARD_K_TILES,
-    MXFP6_K_TILE_SIZE,
-    MXFP6_PACKED_TILE_BYTES,
-    MXFP6_SCALE_TILE_BYTES,
-    MXFP6_TILE_SIZE,
+from primus_turbo.common.mxfp6 import (
+    check_mxfp6_support,
+    mxfp6_layout_code,
+    mxfp6_pack_sizes,
+    tag_mxfp6_pack,
 )
-from primus_turbo.pytorch.core.utils import is_gfx950_device
+from primus_turbo.pytorch.core.low_precision import MXFP6_BLOCK_SIZE
 
-__all__ = [
-    "MXFP6_LAYOUTS",
-    "check_mxfp6_support",
-    "mxfp6_pack_layout",
-    "mxfp6_pack_sizes",
-    "tag_mxfp6_pack",
-    "mxfp6_data_region",
-    "quantize_mxfp6_row",
-    "quantize_mxfp6_col",
-    "quantize_mxfp6_dual",
-]
-
-
-# The aiter entry points the MXFP6 path needs. All are in the aiter release Primus-Turbo pins.
-_A6W6_REQUIRED_ATTRS = ("gemm_a6w6", "gemm_a6w6_asm", "mxfp6_gemm_pack_size")
-
-_MISSING_PACKER_HINT = (
-    "This Primus-Turbo build has no MXFP6 packer: it is built only when gfx950 is one of the "
-    "offload archs (GPU_ARCHS)."
-)
-
-
-def _ceil(x: int, m: int) -> int:
-    return -(-x // m) * m
-
-
-def _check_aiter_a6w6() -> Tuple[bool, str]:
-    """Whether the installed aiter has the A6W6 entry points. Never raises."""
-    try:
-        aiter = get_aiter()
-    except ImportError as exc:
-        return False, f"MXFP6 needs aiter. {AITER_INSTALL_HINT} ({exc})"
-    missing = [name for name in _A6W6_REQUIRED_ATTRS if not hasattr(aiter, name)]
-    if missing:
-        return (
-            False,
-            f"The installed aiter has no A6W6 GEMM (missing: {', '.join(missing)}). {AITER_INSTALL_HINT}",
-        )
-    return True, ""
-
-
-def check_mxfp6_support(device: Optional[torch.device] = None) -> Tuple[bool, str]:
-    """Return whether MXFP6 can run on ``device`` (default: the current device), and why not.
-
-    Unlike ``check_mxfp4_support`` this takes a device, so a caller can ask about the device
-    an operand actually lives on. Never raises: an absent aiter or packer is an answer.
-    """
-    if not torch.cuda.is_available():
-        return False, "MXFP6 requires a ROCm GPU, and torch reports none."
-    device = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
-    if device.type != "cuda":
-        return False, f"MXFP6 operands must live on a ROCm device, got {device}."
-    if not is_gfx950_device(device):
-        return False, f"MXFP6 requires gfx950 (the A6W6 GEMM and the packer are gfx950-only), got {device}."
-    if not hasattr(torch.ops.primus_turbo_cpp_extension, "quantize_mxfp6_dual"):
-        return False, _MISSING_PACKER_HINT
-    return _check_aiter_a6w6()
+__all__ = ["quantize_mxfp6_row", "quantize_mxfp6_col", "quantize_mxfp6_dual"]
 
 
 def _require_supported(device: torch.device) -> None:
     supported, reason = check_mxfp6_support(device)
     if not supported:
         raise RuntimeError(reason)
-
-
-# Packed operand layouts by name, and the code the packer kernel takes for each. An "fp4" direction is MXFP4.
-MXFP6_LAYOUTS = {"aiter": 0, "fp4": 1}
-
-
-def _layout_code(layout: str, k: int) -> int:
-    if layout not in MXFP6_LAYOUTS:
-        raise ValueError(f"MXFP6 pack layout must be one of {sorted(MXFP6_LAYOUTS)}, got {layout!r}")
-    if layout != "aiter" and k % MXFP6_TILE_SIZE:
-        raise ValueError(
-            f"an MXFP4 direction needs the contraction extent a multiple of {MXFP6_TILE_SIZE}, got {k}"
-        )
-    return MXFP6_LAYOUTS[layout]
-
-
-def mxfp6_pack_sizes(rows: int, k: int, layout: str = "aiter") -> Tuple[int, int]:
-    """Byte sizes of the (operand, scale) blobs for a ``[rows, k]`` operand contracting ``k``.
-
-    AITER's blob (``layout="aiter"``) includes the ``MXFP6_GUARD_K_TILES`` trailing tiles per row
-    of tiles: never read by the GEMM, but it derives its row-tile stride from
-    ``ceil(k / 128) + 2``. An MXFP4 pack (``"fp4"``) has rows padded to 256, no guard tiles, half
-    a byte per code and one scale byte per 32 values. Pure integer arithmetic, so it also works
-    on SymInts inside a fake kernel.
-    """
-    if layout != "aiter":
-        _layout_code(layout, k)
-        rows_padded = _ceil(rows, MXFP6_TILE_SIZE)
-        return rows_padded * k // 2, rows_padded * k // MXFP6_BLOCK_SIZE
-    n_row_tiles = _ceil(rows, MXFP6_TILE_SIZE) // MXFP6_TILE_SIZE
-    n_k_tiles = _ceil(k, MXFP6_K_TILE_SIZE) // MXFP6_K_TILE_SIZE + MXFP6_GUARD_K_TILES
-    return (
-        n_row_tiles * n_k_tiles * MXFP6_PACKED_TILE_BYTES,
-        n_row_tiles * n_k_tiles * MXFP6_SCALE_TILE_BYTES,
-    )
-
-
-def mxfp6_data_region(blob: torch.Tensor, rows: int, k: int, *, is_scale: bool = False) -> torch.Tensor:
-    """View of a blob's meaningful tiles, ``[row_tiles, k_tiles, tile_bytes]``, guard tiles dropped.
-
-    The packers leave the guard tiles uninitialised, so any comparison of two blobs has to go
-    through this.
-    """
-    tile_bytes = MXFP6_SCALE_TILE_BYTES if is_scale else MXFP6_PACKED_TILE_BYTES
-    n_row_tiles = _ceil(rows, MXFP6_TILE_SIZE) // MXFP6_TILE_SIZE
-    n_k_tiles = _ceil(k, MXFP6_K_TILE_SIZE) // MXFP6_K_TILE_SIZE
-    return blob.view(n_row_tiles, n_k_tiles + MXFP6_GUARD_K_TILES, tile_bytes)[:, :n_k_tiles, :]
-
-
-# The pack layout a packer wrote, recorded on the blob as an extra, eager-only check. MXFP6 packs are raw
-# uint8 byte buffers, not ``QuantizedTensor`` s, so the counterpart of #536's ``b_k_blocked`` kwarg is the
-# explicit ``layout=`` argument of every MXFP6 impl op: it is in the tune key and AITER's ``can_handle``
-# checks it. This attribute adds a check on top (``gemm_fp6_impl._pack_tags_ok``): a ``layout`` that does not
-# match the packs is refused by name. It fails open: it is lost on a view, a slice, a clone or a copy, and
-# never exists under torch.compile; a blob without it is judged by its size alone.
-_PACK_LAYOUT_ATTR = "_mxfp6_pack_layout"
-
-
-def tag_mxfp6_pack(layout: str, *blobs: torch.Tensor) -> None:
-    """Record on each blob the pack layout (a key of ``MXFP6_LAYOUTS``) it is written in. A Python attribute of the
-    tensor object: it follows the blob through the GEMM custom ops and ``save_for_backward`` in eager mode, and is not
-    set while torch.compile traces (the checks then rely on the blob sizes alone)."""
-    if torch.compiler.is_compiling():
-        return
-    for blob in blobs:
-        setattr(blob, _PACK_LAYOUT_ATTR, layout)
-
-
-def mxfp6_pack_layout(blob: torch.Tensor) -> Optional[str]:
-    """The pack layout a packer recorded on ``blob``, or ``None`` for a blob with no record (one a caller built,
-    or one that went through a compiled region): such a blob is judged by its size alone."""
-    return getattr(blob, _PACK_LAYOUT_ATTR, None)
 
 
 def _tag_dual(out, row_layout: str, col_layout: str):
@@ -223,7 +92,7 @@ def quantize_mxfp6_impl(
     """
     is_row = _normalize_axis(axis) == 1
     _check_input(x)
-    code = _layout_code(layout, x.shape[1] if is_row else x.shape[0])
+    code = mxfp6_layout_code(layout, x.shape[1] if is_row else x.shape[0])
     _require_supported(x.device)
     packed, scale = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6(x.contiguous(), axis, code)
     return packed, scale
@@ -258,8 +127,8 @@ def quantize_mxfp6_dual_impl(
     (``mxfp6_pack_sizes(N, M, col_layout)``).
     """
     _check_input(x)
-    row_code = _layout_code(row_layout, x.shape[1])
-    col_code = _layout_code(col_layout, x.shape[0])
+    row_code = mxfp6_layout_code(row_layout, x.shape[1])
+    col_code = mxfp6_layout_code(col_layout, x.shape[0])
     _require_supported(x.device)
     row_p, row_s, col_p, col_s = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6_dual(
         x.contiguous(), row_code, col_code

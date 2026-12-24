@@ -14,17 +14,15 @@ hardware-independent and run everywhere.
 import pytest
 import torch
 
+from primus_turbo.common import mxfp6
+from primus_turbo.common.mxfp6 import check_mxfp6_support, mxfp6_data_region, mxfp6_pack_sizes
 from primus_turbo.pytorch.core import low_precision
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_GUARD_K_TILES,
     MXFP6_PACKED_TILE_BYTES,
     MXFP6_SCALE_TILE_BYTES,
 )
-from primus_turbo.pytorch.kernels.quantization import quantization_fp6_impl
-from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
-    check_mxfp6_support,
-    mxfp6_data_region,
-    mxfp6_pack_sizes,
+from primus_turbo.pytorch.ops.quantization_fp6 import (
     quantize_mxfp6_col,
     quantize_mxfp6_dual,
     quantize_mxfp6_row,
@@ -299,11 +297,11 @@ def test_public_check_mxfp6_support_matches_the_kernel_module(device):
 
 
 def test_public_check_mxfp6_support_reports_a_missing_aiter(monkeypatch):
-    if not torch.cuda.is_available() or not quantization_fp6_impl.is_gfx950_device(torch.device("cuda")):
+    if not torch.cuda.is_available() or not mxfp6.is_gfx950_device(torch.device("cuda")):
         pytest.skip("the aiter check is reached on gfx950 only")
     if not hasattr(torch.ops.primus_turbo_cpp_extension, "quantize_mxfp6_dual"):
         pytest.skip("the extension has no MXFP6 packer")
-    monkeypatch.setattr(quantization_fp6_impl, "_check_aiter_a6w6", lambda: (False, "no aiter"))
+    monkeypatch.setattr(mxfp6, "_check_aiter_a6w6", lambda: (False, "no aiter"))
     assert low_precision.check_mxfp6_support() == (False, "no aiter")
 
 
@@ -311,23 +309,23 @@ def test_check_aiter_a6w6(monkeypatch):
     def no_aiter():
         raise ImportError("no module named aiter")
 
-    monkeypatch.setattr(quantization_fp6_impl, "get_aiter", no_aiter)
-    ok, reason = quantization_fp6_impl._check_aiter_a6w6()
+    monkeypatch.setattr(mxfp6, "get_aiter", no_aiter)
+    ok, reason = mxfp6._check_aiter_a6w6()
     assert not ok and "aiter" in reason
 
     class Partial:
         gemm_a6w6 = object()
 
-    monkeypatch.setattr(quantization_fp6_impl, "get_aiter", lambda: Partial)
-    ok, reason = quantization_fp6_impl._check_aiter_a6w6()
+    monkeypatch.setattr(mxfp6, "get_aiter", lambda: Partial)
+    ok, reason = mxfp6._check_aiter_a6w6()
     assert not ok and "gemm_a6w6_asm" in reason and "mxfp6_gemm_pack_size" in reason
 
     class Complete(Partial):
         gemm_a6w6_asm = object()
         mxfp6_gemm_pack_size = object()
 
-    monkeypatch.setattr(quantization_fp6_impl, "get_aiter", lambda: Complete)
-    assert quantization_fp6_impl._check_aiter_a6w6() == (True, "")
+    monkeypatch.setattr(mxfp6, "get_aiter", lambda: Complete)
+    assert mxfp6._check_aiter_a6w6() == (True, "")
 
 
 def test_reference_pack_decodes_to_the_rotated_input():

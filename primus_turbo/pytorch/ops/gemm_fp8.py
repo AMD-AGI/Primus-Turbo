@@ -26,12 +26,12 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     check_quantized_tensor,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp8_impl
 from primus_turbo.pytorch.ops.gemm_fp4 import _FP4_RECIPES, _config_backend, _fp4_mx_backward, _preferred
 from primus_turbo.pytorch.ops.quantization import (
     quantize_fp8,
     quantize_fp8_with_fp4_trans,
     quantize_fp8_with_trans,
+    quantize_mxfp8_impl,
 )
 from primus_turbo.pytorch.ops.utils import (
     MX_A,

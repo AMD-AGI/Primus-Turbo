@@ -18,9 +18,9 @@ import ctypes
 import pytest
 import torch
 
+from primus_turbo.kernels.quantization import dispatch as QI
 from primus_turbo.pytorch.core.low_precision import ScalingRecipe
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.quantization import quantization_impl as QI
 from tests.pytorch.ref import mxfp8_ref as R
 from tests.pytorch.ref.mxfp8_ref import assert_bytes_equal as _eq
 from tests.pytorch.ref.mxfp8_ref import mx_input as _x
@@ -463,9 +463,9 @@ def test_gemm_layout_undone(shape):
             R_ = shape[-2]
             full = torch.nn.functional.pad(q.view(torch.uint8), (0, 0, 0, -R_ % 16)).view(q.dtype)
             qg = R.preshuffle_b16(full)[..., :R_, :]
-        got = QI._gfx1250_unshuffle_mxfp8(qg, R.pack_scales(s), rec)
+        got = QI.unshuffle_mxfp8(qg, R.pack_scales(s), rec)
         _eq(got[0], q, f"{rec}: codes")
         _eq(got[1], s, f"{rec}: scales")
     for rec in (RAW, None):
-        got = QI._gfx1250_unshuffle_mxfp8(q, s, rec)
+        got = QI.unshuffle_mxfp8(q, s, rec)
         assert got[0] is q and got[1] is s

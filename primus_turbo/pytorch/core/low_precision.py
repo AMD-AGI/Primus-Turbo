@@ -7,7 +7,6 @@
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-import torch
 from torch._library.opaque_object import register_opaque_type
 
 from primus_turbo.common.backend import BackendType
@@ -40,23 +39,9 @@ from primus_turbo.common.low_precision import (  # noqa: F401 -- the public name
     is_fp8_dtype,
     quant_config_fx_repr,
 )
+from primus_turbo.common.mxfp6 import check_mxfp6_support  # noqa: F401 -- public here
 
 __all__ = ["float8_e4m3", "float8_e5m2"]
-
-
-def check_mxfp6_support(device: Optional[torch.device] = None) -> Tuple[bool, str]:
-    """Return whether ``gemm_fp6`` can run on ``device`` (default: the current device), and why not.
-
-    The same check ``gemm_fp6`` runs before each call, so it needs more than the gfx950 check of
-    ``check_mxfp4_support`` / ``check_mxfp8_support`` and takes the device an operand lives on.
-    Never raises.
-    """
-    # Imported when called: the MXFP6 module imports this one.
-    from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
-        check_mxfp6_support as _check_mxfp6_support,
-    )
-
-    return _check_mxfp6_support(device)
 
 
 @dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument

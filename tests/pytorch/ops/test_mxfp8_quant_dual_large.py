@@ -19,7 +19,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingRecipe,
     check_mxfp8_support,
 )
-from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
+from primus_turbo.pytorch.ops.quantization import (
     quantize_mxfp8_impl,
 )
 

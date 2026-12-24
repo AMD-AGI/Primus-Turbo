@@ -16,6 +16,14 @@ import pytest
 import torch
 
 import primus_turbo.common.envs as envs
+from primus_turbo.common.mxfp6 import mxfp6_pack_layout, mxfp6_pack_sizes, tag_mxfp6_pack
+from primus_turbo.kernels.gemm import dispatch_fp6 as impl_module
+from primus_turbo.kernels.gemm.dispatch_fp6 import (
+    GEMMFP6AITERBackend,
+    GEMMFP6KernelDispatcher,
+    gemm_fp6,
+    gemm_fp6_into,
+)
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -28,20 +36,9 @@ from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScalingGranularity,
 )
-from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as impl_module
-from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
-    GEMMFP6AITERBackend,
-    GEMMFP6KernelDispatcher,
-    _gemm_fp6,
-    _gemm_fp6_out,
-)
-from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
-    mxfp6_pack_layout,
-    mxfp6_pack_sizes,
-    tag_mxfp6_pack,
-)
+from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6_impl, gemm_fp6_out_impl
 
-MX = ScalingGranularity.MX_BLOCKWISE.value
+MX = ScalingGranularity.MX_BLOCKWISE
 M, N, K = 256, 512, 512
 AITER = BackendType.AITER
 
@@ -99,7 +96,7 @@ def _choices():
 
 
 def _run(blobs, bias=None, m=M, n=N, k=K):
-    return _gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, bias, "aiter")
+    return gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, bias, "aiter")
 
 
 def test_aiter_is_registered_alone_and_is_the_default():
@@ -117,7 +114,7 @@ def test_default_is_aiter_and_is_recorded(stubs):
 
 def test_out_variant_goes_through_the_same_dispatch(stubs):
     out = torch.zeros((M, N), dtype=torch.bfloat16)
-    _gemm_fp6_out(*_blobs(), out, M, N, K, MX, None, False)
+    gemm_fp6_into(*_blobs(), out, M, N, K, MX)
     assert stubs.calls == [("aiter", M, N, K, False, out)] and bool((out == 3).all())
     assert _choices() == {("AITER", "default"): 1}
 
@@ -184,7 +181,7 @@ def test_aiter_reads_only_aiters_layout(stubs):
 
 def test_gemm_fp6_signatures_and_config_fields():
     """Both custom ops end with ``layout``; the config has exactly these fields."""
-    for op in (impl_module.gemm_fp6_impl, impl_module.gemm_fp6_out_impl):
+    for op in (gemm_fp6_impl, gemm_fp6_out_impl):
         names = list(inspect.signature(op._init_fn).parameters)
         assert names[-1] == "layout", names
     assert [f.name for f in dataclasses.fields(Float6QuantConfig)] == [
@@ -239,7 +236,7 @@ def test_a_mismatched_tag_makes_dispatch_raise_instead_of_misreading(stubs):
         _run(blobs)
     out = torch.zeros((M, N), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="packed as 'fp4'"):
-        _gemm_fp6_out(*blobs, out, M, N, K, MX, None, False)
+        gemm_fp6_into(*blobs, out, M, N, K, MX)
     assert stubs.calls == []  # no kernel saw the data
 
 

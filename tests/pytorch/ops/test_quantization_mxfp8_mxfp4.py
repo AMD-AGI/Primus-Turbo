@@ -126,7 +126,7 @@ ELIGIBLE_SHAPES = [(64, 64), (192, 320), (256, 3072), (1536, 8960)]
 
 def _spy(monkeypatch):
     """Count the calls of the one-read kernel entry (the op looks it up by name at call time)."""
-    from primus_turbo.pytorch.kernels.quantization import quantization_impl as impl
+    from primus_turbo.kernels.quantization import dispatch as impl
 
     calls = []
     orig = impl._mxfp8_mxfp4_dual_fused
@@ -173,7 +173,7 @@ def test_fused_path_not_taken(shape, dtype, r8, r4, monkeypatch):
 def test_forced_fallback_equals_fused(shape, r4, r8, monkeypatch):
     """t4: correctness does not depend on the kernel: with eligibility patched off the bytes are the same."""
     _require_gfx950()
-    from primus_turbo.pytorch.kernels.quantization import quantization_impl as impl
+    from primus_turbo.kernels.quantization import dispatch as impl
 
     x = _data(shape, seed=6)
     fused = _fused(x, float8_e4m3, r8, r4, 1)
@@ -396,14 +396,15 @@ def test_custom_op_matches_eager_and_opcheck():
     """t13: the registered custom op (used when tracing) equals the eager path the public function takes, and
     passes ``torch.library.opcheck`` (schema, fake tensors)."""
     _require_gfx950()
-    from primus_turbo.pytorch.kernels.quantization import quantization_impl as impl
+    from primus_turbo.kernels.quantization import dispatch
+    from primus_turbo.pytorch.ops.quantization import quantize_mxfp8_mxfp4_dual_impl
 
     x = _data((256, 512), seed=15)
     args = (x, float8_e4m3, True, False, False, False, True, False, False, False, 1)
     _assert_bytes_equal(
-        impl.quantize_mxfp8_mxfp4_dual_impl(*args), impl.quantize_mxfp8_mxfp4_dual_eager(*args), "op"
+        quantize_mxfp8_mxfp4_dual_impl(*args), dispatch.quantize_mxfp8_mxfp4_dual(*args), "op"
     )
-    torch.library.opcheck(impl.quantize_mxfp8_mxfp4_dual_impl, args)
+    torch.library.opcheck(quantize_mxfp8_mxfp4_dual_impl, args)
 
 
 def test_torch_compile():
@@ -544,7 +545,7 @@ def test_fake_shapes(shape, r8, r4):
     """t13: under FakeTensorMode the outputs have the documented shapes and dtypes (no GPU needed)."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
-    from primus_turbo.pytorch.kernels.quantization.quantization_impl import _mxfp8_mxfp4_dual_shapes
+    from primus_turbo.kernels.quantization.dispatch import mxfp8_mxfp4_dual_shapes
 
     rows, cols = shape
     with FakeTensorMode():
@@ -563,7 +564,7 @@ def test_fake_shapes(shape, r8, r4):
         torch.float4_e2m1fn_x2,
         torch.float8_e8m0fnu,
     ]
-    assert [tuple(s) for s in _mxfp8_mxfp4_dual_shapes(rows, cols, r8.shuffle_scale, r4.shuffle_scale)] == [
+    assert [tuple(s) for s in mxfp8_mxfp4_dual_shapes(rows, cols, r8.shuffle_scale, r4.shuffle_scale)] == [
         q8,
         s8,
         q4,
