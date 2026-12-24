@@ -183,13 +183,6 @@ def test_shapes_exact_set_range_and_fallback(tmp_path, shapes, covered, not_cove
             },
             "entry.run: abi c needs a native entry",
         ),
-        ({"legacy_deps": "primus_turbo.flydsl.utils"}, "legacy_deps must be a list of distinct modules"),
-        ({"legacy_deps": ["torch.nn"]}, "legacy_deps must be a list of distinct modules of primus_turbo"),
-        ({"legacy_deps": ["primus_turbo/flydsl/utils"]}, "legacy_deps must be a list of distinct modules"),
-        (
-            {"legacy_deps": ["primus_turbo.kernels.gemm.gfx950.other.src"]},
-            "legacy_deps: primus_turbo.kernels.gemm.gfx950.other.src is not legacy code",
-        ),
         ({"layout": "N T"}, "layout must be a short name"),
         ({"shapes": []}, "shapes must be a nonempty list"),
         ({"shapes": [{"m": 0, "n": 1, "k": 1}]}, "shapes[0].m: a positive integer or [min, max]"),
@@ -388,81 +381,34 @@ def test_relative_imports_stay_inside_the_cell(tmp_path):
     ]
 
 
-def _legacy_tree(root):
-    for name in (
-        "common/logger.py",
-        "flydsl/utils/buffer_ops.py",
-        "flydsl/utils/prims.py",
-        "flydsl/gemm/k.py",
-    ):
+def _package_code(root):
+    for name in ("common/logger.py", "pytorch/ops/gemm.py"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("")
 
 
-_LEGACY_USE = (
-    f"import torch\nimport triton.language as tl\nimport primus_turbo\nfrom {_OWN}.src import helper\n"
-    "from primus_turbo.common.logger import logger\nfrom primus_turbo.flydsl.utils import buffer_ops\n"
-    "from primus_turbo.flydsl.utils.buffer_ops import load\n"
-)
-
-
-def test_a_cell_imports_itself_external_libraries_and_declared_legacy_code(tmp_path):
-    _legacy_tree(tmp_path)
-    deps = ["primus_turbo.common.logger", "primus_turbo.flydsl.utils.buffer_ops"]
-    make_cell(tmp_path, files={"src/entry.py": _LEGACY_USE, "src/helper.py": ""}, legacy_deps=deps)
-    assert kernels.check(tmp_path) == []
-    assert kernels.load(tmp_path / "kernels/gemm/gfx950/exact_4096", tmp_path).legacy_deps == deps
-    # a package covers what is in it
-    make_cell(
-        tmp_path,
-        files={
-            "src/entry.py": _LEGACY_USE + "from primus_turbo.flydsl.utils import prims\n",
-            "src/helper.py": "",
-        },
-        legacy_deps=["primus_turbo.common.logger", "primus_turbo.flydsl.utils"],
-    )
+def test_a_cell_imports_itself_and_external_libraries(tmp_path):
+    _package_code(tmp_path)
+    use = f"import torch\nimport triton.language as tl\nimport primus_turbo\nfrom {_OWN}.src import helper\n"
+    make_cell(tmp_path, files={"src/entry.py": use, "src/helper.py": ""})
     assert kernels.check(tmp_path) == []
 
 
-def test_legacy_code_is_declared(tmp_path):
-    _legacy_tree(tmp_path)
+def test_a_cell_does_not_import_other_code_of_the_package(tmp_path):
+    _package_code(tmp_path)
+    source = "import primus_turbo.common.logger\nimport primus_turbo.pytorch.ops.gemm\n"
+    make_cell(tmp_path, files={"src/entry.py": source})
     where = "kernels/gemm/gfx950/exact_4096/src/entry.py: imports "
-    tail = " without declaring it in legacy_deps (code of primus_turbo outside kernels/ and the components)"
-    make_cell(tmp_path, files={"src/entry.py": _LEGACY_USE, "src/helper.py": ""})
+    tail = " (a Cell's src/ uses its own files, the components in common_deps and external libraries)"
     assert kernels.check(tmp_path) == [
-        where + m + tail
-        for m in (
-            "primus_turbo.common.logger",
-            "primus_turbo.common.logger.logger",
-            "primus_turbo.flydsl.utils",
-            "primus_turbo.flydsl.utils.buffer_ops",
-            "primus_turbo.flydsl.utils.buffer_ops.load",
-        )
-    ]
-    # declaring one module does not cover its neighbours, nor an existing kernel
-    source = "from primus_turbo.flydsl.utils import buffer_ops, prims\nimport primus_turbo.flydsl.gemm.k\n"
-    make_cell(tmp_path, files={"src/entry.py": source}, legacy_deps=["primus_turbo.flydsl.utils.buffer_ops"])
-    assert kernels.check(tmp_path) == [
-        where + "primus_turbo.flydsl.utils.prims" + tail,
-        where + "primus_turbo.flydsl.gemm.k" + tail,
-    ]
-    # a declared module exists
-    make_cell(tmp_path, legacy_deps=["primus_turbo.flydsl.utils.gone"])
-    assert kernels.check(tmp_path) == [
-        "gemm/gfx950/exact_4096: legacy_deps: no module primus_turbo.flydsl.utils.gone"
-    ]
-    # a component is a common_deps entry, not a legacy one
-    make_component(tmp_path)
-    make_cell(tmp_path, legacy_deps=["primus_turbo.common.flydsl.buffer_ops"])
-    assert kernels.check(tmp_path) == [
-        "gemm/gfx950/exact_4096: legacy_deps: primus_turbo.common.flydsl.buffer_ops is a component; "
-        "list it in common_deps"
+        where + "primus_turbo.common.logger" + tail,
+        where + "primus_turbo.pytorch.ops.gemm" + tail,
     ]
 
 
-def test_tests_and_benchmarks_use_the_production_code_without_declaring_it(tmp_path):
-    _legacy_tree(tmp_path)
-    use = "from primus_turbo.flydsl.gemm import k\nfrom primus_turbo.pytorch.ops import gemm\n"
+def test_tests_and_benchmarks_use_the_production_code(tmp_path):
+    _package_code(tmp_path)
+    use = "from primus_turbo.common import logger\nfrom primus_turbo.pytorch.ops import gemm\n"
     make_cell(tmp_path, files={"tests/test_correctness.py": use, "benchmark/bench.py": use})
     assert kernels.check(tmp_path) == []
 
@@ -719,10 +665,6 @@ def test_the_harness_hash_follows_every_spelling_of_an_import(tmp_path, text):
         ("from primus_turbo.kernels import gemm", "imports primus_turbo.kernels.gemm"),
         ("from primus_turbo.kernels import _build", "imports primus_turbo.kernels._build"),
         ("import primus_turbo.pytorch as turbo", "imports primus_turbo.pytorch"),
-        (
-            "from primus_turbo.triton.gemm.gemm_kernel import f",
-            "imports primus_turbo.triton.gemm.gemm_kernel",
-        ),
         ("from primus_turbo.common import envs", "imports primus_turbo.common"),
         ("import numpy as np", "imports numpy"),
         ("from . import missing", "imports primus_turbo.kernels.gemm._harness.missing, which is no module"),
@@ -1641,33 +1583,30 @@ def test_a_cell_names_the_harness_of_its_variant(tmp_path):
 
 
 def test_packaging_covers_every_file_of_the_cells_and_components():
-    """setup.py's KERNEL_CELL_PACKAGE_DATA against the files on disk: what find_packages does not
-    install (a Cell's directories are not packages) must match a pattern."""
-    import ast
-
+    """_cell.package_files, which setup.py installs as package data, against the files on disk: what
+    find_packages does not install (a Cell's directories are not packages) must be listed, and what
+    a build writes beside the sources must not."""
     root = Path(primus_turbo.__file__).parent
     setup_py = root.parent / "setup.py"
     if not setup_py.is_file():
         pytest.skip("not a source checkout")
-    tree = ast.parse(setup_py.read_text(encoding="utf-8"))
-    patterns = next(
-        ast.literal_eval(node.value)
-        for node in tree.body
-        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "KERNEL_CELL_PACKAGE_DATA"
-    )
-    covered = {p for pattern in patterns for p in root.glob(pattern) if p.is_file()}
+    assert "CELL_METADATA.package_files(" in setup_py.read_text(encoding="utf-8")
+    listed = _cell.package_files(root)
+    assert not [f for f in listed if f.endswith((".hip", ".pyc", ".so")) or "_hip." in f or "/_built/" in f]
+    covered = {root / f for f in listed}
     missing = []
     for cell in kernels.discover()[0]:
         for path in cell.path.rglob("*"):
             skip = "__pycache__" in path.parts or _build.PREBUILT in path.parts or not path.is_file()
-            if not skip and path not in covered:
+            if not skip and not _cell._generated_by_hipify(path) and path not in covered:
                 missing.append(path.relative_to(root).as_posix())
     harnesses = [p for p in root.glob("kernels/*/_harness/*") if p.name != "__pycache__"]
     assert harnesses
     missing += [p.relative_to(root).as_posix() for p in harnesses if p not in covered]
     for component in _cell.component_paths():
         for path in (root / "common" / component).rglob("*"):
-            packaged = path.suffix == ".py"  # a component is a package: find_packages installs its modules
+            # a component is a package: find_packages installs its modules
+            packaged = path.suffix == ".py" or _cell._generated_by_hipify(path)
             if path.is_file() and "__pycache__" not in path.parts and not packaged and path not in covered:
                 missing.append(path.relative_to(root).as_posix())
     assert missing == [], missing
@@ -1677,3 +1616,199 @@ def test_supports_is_an_optional_reference_to_a_function_of_the_cell(tmp_path):
     path = make_cell(tmp_path, supports="src/entry.py:gemm_nt")
     assert kernels.load(path, tmp_path).manifest["supports"] == "src/entry.py:gemm_nt"  # load validates
     assert "supports" not in kernels.load(make_cell(tmp_path, "gemm/gfx950/other"), tmp_path).manifest
+
+
+# ---- explain: which configuration a shape runs ----
+
+TUNED_CELL = "grouped_gemm/gfx1250/bf16_nt_grouped_m_tdm_flydsl"
+
+
+def test_explain_names_the_row_a_shape_runs_and_where_the_choice_changes(capsys):
+    assert main(["explain", TUNED_CELL, "g=32", "n=6144", "k=6144", "m=16384"]) == 0
+    out = capsys.readouterr().out
+    assert "source: TUNED[(6144, 6144)][512]" in out and "mc_m=2" in out
+    # the ends of the reach of the row of 512 rows per expert: 129 and 724
+    assert main(["explain", TUNED_CELL, "g=32", "n=6144", "k=6144", "m=4096:23232"]) == 0
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("m=")]
+    assert [line.split("  ")[0] for line in lines] == ["m=4096..4127", "m=4128..23199", "m=23200..23232"]
+    assert "[512]" in lines[1] and "[1024]" in lines[2]
+    # a row is for the experts it was measured at: 33 of them run the rule
+    assert main(["explain", TUNED_CELL, "g=33", "n=6144", "k=6144", "m=16896"]) == 0
+    assert "source: rule" in capsys.readouterr().out
+
+
+def test_explain_refuses_what_it_cannot_answer(capsys):
+    assert main(["explain", TUNED_CELL, "g=32", "n=6144"]) == 2  # fields missing
+    assert "g=... k=... m=... n=..." in capsys.readouterr().err
+    assert main(["explain", TUNED_CELL, "g=1:2", "n=6144", "k=6144", "m=1:2"]) == 2
+    assert main(["explain", TUNED_CELL, "g=32", "n=6144", "k=6144", "m=x"]) == 2
+    assert main(["explain", "gemm/gfx950/general_hipblaslt", "m=1", "n=1", "k=1"]) == 1
+    assert "declares no explain" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("cell", [c for c in kernels.discover()[0] if "explain" in c.manifest], ids=str)
+def test_explain_reports_the_configuration_the_cell_picks(cell):
+    explain = _build.explain(cell)
+    fields = sorted({f for item in cell.shapes for f in item})
+    for value in (1024, 4096, 6144):
+        shape = {f: 8 if f == "g" else value for f in fields}
+        said = explain(shape, cell.precisions[0])
+        assert said["source"] and isinstance(said["config"], dict) and said["config"]
+
+
+def test_what_hipify_writes_beside_a_source_is_not_part_of_the_cell(tmp_path):
+    from primus_turbo.kernels import _records as records
+
+    path = make_cell(tmp_path, files={"src/launch.h": "// h\n", "src/gemm.cu": "// cu\n"})
+    before = records.source_hash(path)
+    (path / "src/launch_hip.h").write_text("// generated\n")
+    (path / "src/gemm.hip").write_text("// generated\n")
+    assert records.source_hash(path) == before
+    (path / "src/other_hip.h").write_text("// written by hand: there is no other.h\n")
+    assert records.source_hash(path) != before
+
+
+# ---------------------------------------------------------------------------
+# new / test / bench: the commands of a Cell's life
+# ---------------------------------------------------------------------------
+
+
+def test_new_writes_a_cell_that_passes_the_check(tmp_path, capsys):
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", HARNESS)
+    args = ["--harness", "gemm", "--backend", "flydsl", "--owner", "llm-team"]
+    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/bf16_nt_demo_flydsl", *args]) == 0
+    assert "fill in every TODO" in capsys.readouterr().out
+    assert _cell.check(tmp_path) == []
+    cell = _cell.by_id("gemm/gfx950/bf16_nt_demo_flydsl", tmp_path)
+    assert (cell.layouts, cell.precisions, cell.owner) == (["NT"], ["bf16"], "llm-team")
+    assert sorted(cell.shapes[0]) == ["k", "m", "n"]
+    for name in ("src/entry.py", "src/supports.py", "tests/test_correctness.py", "benchmark/bench.py"):
+        compile((cell.path / name).read_text(), name, "exec")
+    # a second time, another harness, a layout the harness does not have: refused, nothing written
+    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/bf16_nt_demo_flydsl", *args]) == 2
+    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/other", "--harness", "nope", *args[2:]]) == 2
+    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/other", *args, "--layout", "TT"]) == 2
+    assert not (tmp_path / "kernels/gemm/gfx950/other").exists()
+    assert "it has ['gemm']" in capsys.readouterr().err
+
+
+def test_the_test_command_runs_pytest_on_the_named_cells(tmp_path, monkeypatch):
+    import subprocess
+
+    make_cell(tmp_path)
+    make_cell(tmp_path, "gemm/gfx950/other")
+    calls = []
+    monkeypatch.setattr(subprocess, "call", lambda command: calls.append(command) or 0)
+    assert main(["--root", str(tmp_path), "test", "gemm/gfx950/other", "--", "-k", "fp16"]) == 0
+    assert main(["--root", str(tmp_path), "test"]) == 0
+    one, every = calls
+    assert one[1:5] == ["-m", "pytest", "--import-mode=importlib", "-q"]
+    assert one[5:] == [str(tmp_path / "kernels/gemm/gfx950/other"), "-k", "fp16"]
+    assert len(every) == 7 and every[5].endswith("exact_4096")
+
+
+def test_baselines_of_a_benchmark():
+    from types import SimpleNamespace
+
+    from primus_turbo.kernels import _bench
+
+    shape = {"m": 1, "n": 2, "k": 64}
+    assert _bench.baselines_of(SimpleNamespace(), "NT", shape) == {}
+    fixed = SimpleNamespace(BASELINES={"a": 1})
+    assert (
+        _bench.baselines_of(fixed, "NT", shape) == {"a": 1}
+        and _bench.baselines_of(fixed, "NT", shape) is not fixed.BASELINES
+    )
+    assert _bench.baselines_of(SimpleNamespace(baselines=lambda: {"b": 2}), "NT", shape) == {"b": 2}
+    assert _bench.baselines_of(SimpleNamespace(baselines=lambda layout: {layout: 3}), "NN", shape) == {
+        "NN": 3
+    }
+    by_shape = SimpleNamespace(baselines=lambda layout, shape: {} if shape["k"] % 32 else {"c": 4})
+    assert _bench.baselines_of(by_shape, "NT", shape) == {"c": 4}
+    assert _bench.baselines_of(by_shape, "NT", {**shape, "k": 500}) == {}
+
+
+@pytest.mark.parametrize("cell", _cell.discover()[0], ids=lambda c: c.kernel_id)
+def test_a_benchmark_is_data_for_the_one_driver(cell):
+    """Shapes and baselines are the Cell's; the loop, the checks and the records are _bench.py's."""
+    import ast
+
+    path = cell.path / cell.manifest["benchmarks"][0]
+    tree = ast.parse(path.read_text())
+    names = {
+        t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)
+    }
+    functions = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    assert "SHAPES" in names and "main" not in functions, path
+    assert "BASELINES" in names or "baselines" in functions, path
+    source = path.read_text()
+    assert source.rstrip().endswith("_bench.main(__file__)") and "records.append" not in source, path
+    harness = _cell.harness_constants(cell.root, cell.operator, cell.harness)[0]
+    for name, known in (("LAYOUTS", cell.layouts), ("PRECISIONS", cell.precisions)):
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == name:
+                assert set(ast.literal_eval(node.value)) <= set(known), (path, name)
+    assert harness["FIELDS"]
+
+
+# ---- the one native build: compile units are named by the manifests ----
+
+
+def test_the_build_compiles_what_the_manifests_name(tmp_path):
+    """``sources`` of a component and of a Cell are the compile units of the package's kernels
+    library; a header beside them is not, and nothing else lists them."""
+    make_component(
+        tmp_path,
+        "hip/matmul",
+        files={"matmul.cu": "", "matmul.h": "", "instances/a.cu": "", "instances/b.cu": ""},
+        sources=["matmul.cu", "instances/*.cu"],
+        option="ck",
+    )
+    cell = make_cell(tmp_path, files={"src/launch.cu": "", "src/launch.h": ""}, sources=["src/launch.cu"])
+    units = [
+        (f.relative_to(tmp_path).as_posix(), owner, option)
+        for f, owner, option in _cell.native_units(tmp_path)
+    ]
+    assert units == [
+        ("common/hip/matmul/matmul.cu", "common/hip/matmul", "ck"),
+        ("common/hip/matmul/instances/a.cu", "common/hip/matmul", "ck"),
+        ("common/hip/matmul/instances/b.cu", "common/hip/matmul", "ck"),
+        ("kernels/gemm/gfx950/exact_4096/src/launch.cu", "gemm/gfx950/exact_4096", None),
+    ]
+    assert [d.relative_to(tmp_path).as_posix() for d in _cell.native_include_dirs(tmp_path)] == [
+        "common/hip/matmul"
+    ]
+    assert kernels.check(tmp_path) == []
+    listed = _cell.package_files(tmp_path)
+    assert (
+        "common/hip/matmul/matmul.cu" in listed and "kernels/gemm/gfx950/exact_4096/src/launch.cu" in listed
+    )
+    # what a build writes beside the sources is neither a header of the component nor packaged
+    (tmp_path / "common/hip/matmul/matmul_hip.h").write_text("")
+    (tmp_path / "common/hip/matmul/matmul.hip").write_text("")
+    assert _cell.package_files(tmp_path) == listed and kernels.check(tmp_path) == []
+    assert cell.is_dir()
+
+
+@pytest.mark.parametrize(
+    "sources, message",
+    [
+        (["src/launch.h"], "is not a compile unit"),
+        (["src/missing.cu"], "not found"),
+        (["launch.cu"], "must be under src/"),
+        ("src/launch.cu", "must be a nonempty list"),
+        ([], "must be a nonempty list"),
+    ],
+)
+def test_sources_that_the_build_could_not_compile_are_errors(tmp_path, sources, message):
+    make_cell(tmp_path, files={"src/launch.cu": "", "src/launch.h": ""}, sources=sources)
+    errors = kernels.check(tmp_path)
+    assert len(errors) == 1 and message in errors[0], errors
+
+
+def test_two_components_cannot_hold_a_header_of_one_name(tmp_path):
+    """Components' headers are included by file name, so a name belongs to one component."""
+    make_component(tmp_path, "hip/a", files={"types.h": ""})
+    make_component(tmp_path, "hip/b", files={"types.h": ""})
+    errors = kernels.check(tmp_path)
+    assert len(errors) == 1 and "header types.h is in common/hip/a and common/hip/b" in errors[0], errors

@@ -58,11 +58,6 @@ class TestGlobalBackendManagerEnvVar:
         choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
         assert choice == BackendChoice(BackendType.HIPBLASLT)
 
-    def test_moe_dispatch_combine_backend_env(self, monkeypatch):
-        monkeypatch.setenv("PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND", "triton")
-        choice = GlobalBackendManager.get_moe_dispatch_combine_backend(PrecisionType.FP8)
-        assert choice == BackendChoice(BackendType.TRITON)
-
     def test_auto_tune_env_enabled(self, monkeypatch):
         monkeypatch.setenv("PRIMUS_TURBO_AUTO_TUNE", "1")
         assert GlobalBackendManager.auto_tune_enabled() is True
@@ -107,25 +102,10 @@ class TestGlobalBackendManagerEnvVar:
         assert get_grouped(PrecisionType.FP4) == BackendChoice(auto_tune=True)
         assert get_grouped(PrecisionType.FP8) == BackendChoice(BackendType.CK)
 
-    def test_autotune_moe_dispatch_combine_rejected(self, monkeypatch):
-        """MoE dispatch/combine picks an EP backend and has no AutoTune path."""
-        monkeypatch.setenv("PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND", "autotune")
-        with pytest.raises(AssertionError, match="AUTOTUNE is not supported"):
-            GlobalBackendManager.get_moe_dispatch_combine_backend(PrecisionType.BF16_FP16_FP32)
-
     def test_returns_none_when_env_not_set(self):
         assert GlobalBackendManager.get_gemm_backend(PrecisionType.FP8) is None
         assert GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8) is None
-        assert GlobalBackendManager.get_moe_dispatch_combine_backend(PrecisionType.FP8) is None
         assert GlobalBackendManager.auto_tune_enabled() is False
-
-    def test_attn_backend_gluon_env(self, monkeypatch):
-        monkeypatch.setenv("PRIMUS_TURBO_ATTN_BACKEND", "gluon")
-        assert GlobalBackendManager.get_attn_backend(PrecisionType.BF16_FP16_FP32) == BackendType.GLUON
-
-    def test_attn_backend_gluon_programmatic(self):
-        GlobalBackendManager.set_attn_backend(BackendType.GLUON, PrecisionType.BF16_FP16_FP32)
-        assert GlobalBackendManager.get_attn_backend(PrecisionType.BF16_FP16_FP32) == BackendType.GLUON
 
 
 class TestGlobalBackendManagerFunction:

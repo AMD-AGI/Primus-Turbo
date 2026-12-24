@@ -9,11 +9,18 @@ from typing import Optional, Tuple, Union
 import torch
 import triton
 
-from primus_turbo.common.logger import logger
-from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import (
+from primus_turbo.common.flydsl.quantization.mxfp8_quant_flydsl import (
     grouped_quant_mxfp8_raw,
     quant_mxfp8_raw,
     quant_mxfp8_raw_batched,
+)
+from primus_turbo.common.logger import logger
+from primus_turbo.common.triton.quantization.quant_blockwise import (
+    dequant_fp8_blockwise_for_weight_kernel,
+    dequant_fp8_blockwise_kernel,
+    quant_fp8_blockwise_dual_kernel,
+    quant_fp8_blockwise_for_weight_kernel,
+    quant_fp8_blockwise_kernel,
 )
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
@@ -26,14 +33,6 @@ from primus_turbo.pytorch.core.low_precision import (
     float4_e2m1fn_x2,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.triton.quantization.quant_blockwise import (
-    dequant_fp8_blockwise_for_weight_kernel,
-    dequant_fp8_blockwise_kernel,
-    quant_fp8_blockwise_dual_kernel,
-    quant_fp8_blockwise_for_weight_kernel,
-    quant_fp8_blockwise_kernel,
-    quant_fp8_blockwise_segment_m_row_col_kernel,
-)
 
 
 def ceil_div(a, b):
@@ -66,7 +65,7 @@ def _gfx1250_mxfp8(
             f"gfx1250 MXFP8: the MX GEMM layout (shuffle_scale and shuffle_out on every copy) is "
             f"written from bf16 to E4M3 without SR / RHT, got {x.dtype} -> {out_dtype}, {row}, {col}"
         )
-    from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
+    from primus_turbo.common.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 
     return Q, Q.SHUF_ROW * row.shuffle_out | Q.SHUF_COL * col.shuffle_out
 
@@ -461,117 +460,6 @@ def quant_fp8_blockwise_for_weight_impl_meta(
     return w_fp8, w_scales
 
 
-@torch.library.custom_op("primus_turbo::quant_fp8_blockwise_segment_m_row_col_impl", mutates_args=())
-def quant_fp8_blockwise_segment_m_row_col_impl(
-    x: torch.Tensor,
-    dtype: torch.dtype,
-    block_size: int,
-    group_lens: torch.Tensor,
-    group_offs: torch.Tensor,
-    gemm_other_dim: Optional[int] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fused row + segment-padded col quant of a grouped tensor in one pass.
-
-    A single bf16 read of `x` produces the row-wise scaled tensor (fwd/dgrad GEMM)
-    and the segment-padded col-wise scaled tensor (variable-K wgrad). Row scales are
-    pshuffled [N_blocks, M] to match the persistent GEMM's coalesced scale reads.
-
-    Dispatches to the HIP fast path when the surrounding GEMM is small enough that its
-    lower host overhead wins; otherwise launches the Triton kernel. Pass `gemm_other_dim`
-    (the GEMM dim not visible from x.shape) to enable the dispatch; default = Triton.
-
-    Registered as ``torch.library.custom_op`` (opaque to inductor) to sidestep the AMD
-    MI300 / Triton 3.7 ``identify_mutated_tensors`` DCE bug, matching the other blockwise
-    quant impls.
-
-    Returns: (x_fp8_row [M,N], x_fp8_col_padded [M_padded_max,N],
-              x_scales_row [N_blocks,M], x_scales_col_padded [M_padded_blocks,N],
-              var_k_group_lens [B], var_k_group_offs [B+1]).
-    """
-    assert x.is_contiguous() and x.dim() == 2
-    # HIP fast path: only when the C++ op is built and block_size == 128 (its
-    # only supported size); otherwise fall through to the Triton kernel below.
-    # HIP wins on small surrounding GEMMs (single C++ call → low host overhead) but
-    # loses on big ones (vreg pressure → 1 block/CU bottlenecks the next GEMM), so it
-    # is gated by a GEMM-FLOPs threshold. TODO: this empirical threshold (calibrated
-    # across LFM2 / Qwen3 / DeepSeek-V3 / GPT-OSS BLOCKWISE shapes) is a heuristic —
-    # replace with a principled cost model / autotune signal when available.
-    hip_gemm_flops_threshold = 70_000_000_000
-    if (
-        gemm_other_dim is not None
-        and block_size == 128
-        and hasattr(torch.ops.primus_turbo_cpp_extension, "quantize_fp8_blockwise_segment_m_row_col")
-    ):
-        gemm_flops = x.size(0) * x.size(1) * gemm_other_dim
-        if gemm_flops <= hip_gemm_flops_threshold:
-            return torch.ops.primus_turbo_cpp_extension.quantize_fp8_blockwise_segment_m_row_col(
-                x, dtype, block_size, group_lens, group_offs
-            )
-
-    M, N = x.shape
-    num_groups = group_lens.size(0)
-    # Segment-padded group offsets (each segment rounded up to block_size). Only the
-    # Triton fallback (large GEMMs) reaches here, where this host cost is negligible;
-    # the HIP fast path computes them in-kernel.
-    var_k_group_lens = ((group_lens + block_size - 1) // block_size) * block_size
-    var_k_group_offs = torch.zeros(num_groups + 1, dtype=torch.int64, device=x.device)
-    var_k_group_offs[1:] = torch.cumsum(var_k_group_lens, dim=0)
-    M_padded_max = M + num_groups * block_size
-    # Kernel mask-writes cover all positions read downstream; skip zero-init.
-    # x_scales_row in pshuffled [N_blocks, M] matches the fwd GEMM scale order.
-    x_fp8_row = torch.empty((M, N), dtype=dtype, device=x.device)
-    x_fp8_col_padded = torch.empty((M_padded_max, N), dtype=dtype, device=x.device)
-    x_scales_row = torch.empty((triton.cdiv(N, block_size), M), dtype=torch.float32, device=x.device)
-    x_scales_col_padded = torch.empty(
-        (triton.cdiv(M_padded_max, block_size), N), dtype=torch.float32, device=x.device
-    )
-    grid = (triton.cdiv(M_padded_max, block_size), triton.cdiv(N, block_size))
-    quant_fp8_blockwise_segment_m_row_col_kernel[grid](
-        x,
-        x_fp8_row,
-        x_fp8_col_padded,
-        x_scales_row,
-        x_scales_col_padded,
-        group_offs,
-        var_k_group_offs,
-        M,
-        N,
-        num_groups,
-        block_size,
-        torch.finfo(dtype).max,
-    )
-    return (
-        x_fp8_row,
-        x_fp8_col_padded,
-        x_scales_row,
-        x_scales_col_padded,
-        var_k_group_lens,
-        var_k_group_offs,
-    )
-
-
-@quant_fp8_blockwise_segment_m_row_col_impl.register_fake
-def quant_fp8_blockwise_segment_m_row_col_impl_meta(
-    x: torch.Tensor,
-    dtype: torch.dtype,
-    block_size: int,
-    group_lens: torch.Tensor,
-    group_offs: torch.Tensor,
-    gemm_other_dim: Optional[int] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    M, N = x.shape
-    num_groups = group_lens.size(0)
-    M_padded_max = M + num_groups * block_size
-    return (
-        torch.empty((M, N), dtype=dtype, device=x.device),
-        torch.empty((M_padded_max, N), dtype=dtype, device=x.device),
-        torch.empty((triton.cdiv(N, block_size), M), dtype=torch.float32, device=x.device),
-        torch.empty((triton.cdiv(M_padded_max, block_size), N), dtype=torch.float32, device=x.device),
-        torch.empty(num_groups, dtype=torch.int64, device=x.device),
-        torch.empty(num_groups + 1, dtype=torch.int64, device=x.device),
-    )
-
-
 # The fp8 formats the FlyDSL MXFP8 dual writes: it encodes anything other than e5m2 as OCP e4m3, so a fnuz dtype
 # would be written in the wrong format.
 _MXFP8_DUAL_FLYDSL_OUT_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
@@ -735,9 +623,6 @@ def grouped_quantize_mxfp8_impl(
     with_trans: bool = False,
     scaling_recipe: Optional[ScalingRecipe] = None,
     scaling_recipe_for_trans: Optional[ScalingRecipe] = None,
-    dest2src: Optional[torch.Tensor] = None,
-    permuted_probs: Optional[torch.Tensor] = None,
-    total_m: Optional[int] = None,
 ) -> Union[
     Tuple[
         torch.Tensor,
@@ -757,12 +642,6 @@ def grouped_quantize_mxfp8_impl(
     Each per-group region of ``x`` (defined by ``group_lens`` / ``group_offs``)
     is virtually zero-padded along M: rowwise to 32 and colwise to 128.  The
     padded per-group layouts are computed on GPU (no D2H sync).
-
-    ``dest2src`` (the routing/permute -> MXFP8 fusion seam, as in
-    :func:`grouped_quantize_mxfp4_impl`): ``x`` is then the pre-permutation source
-    and destination row ``d`` is ``x[dest2src[d]]`` (zero where ``permuted_probs`` is
-    exactly 0); needs ``with_trans`` and ``total_m``. gfx1250's MX GEMM layout (see
-    ``_gfx1250_mxfp8``) gathers inside the quantizer; otherwise the gather is materialized first.
     """
     mxfp8_support, reason = check_mxfp8_support()
     assert mxfp8_support, reason
@@ -776,23 +655,12 @@ def grouped_quantize_mxfp8_impl(
     q1250 = _gfx1250_mxfp8(x, out_dtype, scaling_recipe, recipe_t, blocks_1d)
     if q1250 is not None:
         Q, lay = q1250
-        if dest2src is not None:
-            assert with_trans and total_m is not None, (
-                "a gathered quantization is the dual one, given total_m"
-            )
-            return Q.grouped_gather_quant_mxfp8(
-                x, dest2src, group_lens, group_offs, permuted_probs, out_dtype, total_m, lay
-            )
         rows, cols = with_trans or axis == 1, with_trans or axis == 0
         assert rows or cols, "The axis must be 0 or 1 when with_trans is False."
         out = Q.grouped_quant_mxfp8(x, group_lens, group_offs, out_dtype, rows, cols, lay)
         if with_trans:
             return out
         return (out[0], out[1], out[4], out[5]) if rows else (out[2], out[3], out[6], out[7])
-    if dest2src is not None:
-        assert total_m is not None, "a gathered quantization needs total_m"
-        probs = None if permuted_probs is None else permuted_probs[:total_m]
-        x = _materialize_gathered_activation(x, dest2src[:total_m], probs)
 
     if with_trans:
         scaling_recipe_for_trans = (
@@ -842,40 +710,6 @@ def grouped_quantize_mxfp8_impl(
         )
 
 
-def _mxfp4_gather_xcd(hidden: int, bk: int = 128) -> Tuple[int, int]:
-    """Band-cyclic ``(num_xcd, xcd_blk)`` for the fused permute+quant gather kernel.
-
-    Assign four destination-block runs to each XCD in a band-cyclic layout.
-    Column tiles for a destination block reuse source rows on the same XCD.
-    This geometry is selected for the tested gfx950 GPT-OSS workload; other
-    hidden sizes and token distributions need independent performance validation.
-    """
-    n_pad = (hidden + 127) // 128 * 128
-    nbk = (n_pad + bk - 1) // bk
-    return 4, 4 * nbk
-
-
-def _materialize_gathered_activation(
-    x: torch.Tensor, dest2src: torch.Tensor, permuted_probs: Optional[torch.Tensor]
-) -> torch.Tensor:
-    """Fail-closed fallback for the routing/permute -> MXFP4 fusion.
-
-    Used only when a gather is requested (``dest2src`` given) but the fused
-    kernel's ``fly_ok`` gate is False for this call's recipe/dtype (e.g. a 2D
-    block-scaled recipe, or gfx1250): materializes the real permutation via an
-    explicit gather (and the same prob==0 zero rule ``_permute_kernel``/the
-    fused kernel apply) instead of ever quantizing an ungathered source under
-    the destination-shaped name ``x``.
-    """
-    gathered = x.index_select(0, dest2src.to(torch.int64))
-    if permuted_probs is not None:
-        zero_rows = permuted_probs == 0
-        if bool(zero_rows.any()):
-            gathered = gathered.clone()
-            gathered[zero_rows] = 0
-    return gathered
-
-
 def grouped_quantize_mxfp4_impl(
     x: torch.Tensor,
     out_dtype: torch.dtype,
@@ -887,9 +721,6 @@ def grouped_quantize_mxfp4_impl(
     scaling_recipe: Optional[ScalingRecipe] = None,
     scaling_recipe_for_trans: Optional[ScalingRecipe] = None,
     scale_rounding_mode: int = 0,
-    dest2src: Optional[torch.Tensor] = None,
-    permuted_probs: Optional[torch.Tensor] = None,
-    total_m: Optional[int] = None,
 ) -> Union[
     Tuple[
         torch.Tensor,
@@ -920,25 +751,11 @@ def grouped_quantize_mxfp4_impl(
     When ``with_trans`` is False, only the single direction selected by ``axis``
     (1 -> rowwise, 0 -> colwise) is produced, returning
     ``(data, scale_inv, group_lens_padded, group_offs_padded)``.
-
-    ``dest2src`` (the routing/permute -> MXFP4 fusion seam): when given, ``x``
-    is instead the PRE-permutation SOURCE activation and the fused kernel gathers
-    row ``dest2src[row]`` per destination row, so the caller never has to
-    materialize the separately-permuted ``[total_m, N]`` buffer. Requires
-    ``with_trans``; ``total_m`` (the permuted row count) must be given alongside
-    it. ``permuted_probs`` is optional and, when given, zero-fills a destination
-    row whose prob is exactly 0.0 (the routing_map padding rule
-    ``_permute_kernel`` applies) instead of gathering it. Falls back to
-    materializing the real gather (never quantizing the ungathered source) when
-    the fused kernel can't take this call's recipe/dtype.
     """
     mxfp4_support, reason = check_mxfp4_support()
     assert mxfp4_support, reason
 
     assert block_size == MXFP4_BLOCK_SIZE, f"The block size must be {MXFP4_BLOCK_SIZE} for MXFP4 quantization"
-    assert dest2src is None or with_trans, (
-        "dest2src (gather fusion) is only wired for the with_trans dual path"
-    )
 
     scaling_recipe = ScalingRecipe() if scaling_recipe is None else scaling_recipe
 
@@ -978,23 +795,8 @@ def grouped_quantize_mxfp4_impl(
             and x.dtype in (torch.bfloat16, torch.float16)
         )
         if fly_ok:
-            from primus_turbo.flydsl.quantization.mxfp4_grouped_quant import grouped_quant_mxfp4_raw
+            from primus_turbo.common.flydsl.quantization.mxfp4_grouped_quant import grouped_quant_mxfp4_raw
 
-            gather_kwargs = {}
-            if dest2src is not None:
-                assert total_m is not None, "total_m is required alongside dest2src"
-                num_xcd, xcd_blk = _mxfp4_gather_xcd(x.shape[-1])
-                gather_kwargs = dict(
-                    d2s=dest2src,
-                    pp=permuted_probs,
-                    total_M=total_m,
-                    nt_load=False,  # a destination row's source row repeats across its
-                    # top-k experts, so (unlike the non-gather read) it IS re-read within
-                    # the kernel's own lifetime -- nt would evict that reuse for nothing.
-                    nt_store=True,
-                    num_xcd=num_xcd,
-                    xcd_blk=xcd_blk,
-                )
             (
                 rowwise_out,
                 rowwise_scale,
@@ -1012,7 +814,6 @@ def grouped_quantize_mxfp4_impl(
                 row_sr=scaling_recipe.use_sr,
                 col_sr=scaling_recipe_for_trans.use_sr,
                 scale_rounding_mode=scale_rounding_mode,
-                **gather_kwargs,
             )
             # Adapt the FlyDSL raw 6-tuple to main's 8-tuple dual contract: rowwise is
             # tight-M, so its padded layout equals the original group_lens / group_offs.
@@ -1026,11 +827,6 @@ def grouped_quantize_mxfp4_impl(
                 group_lens_padded_colwise,
                 group_offs_padded_colwise,
             )
-        if dest2src is not None:
-            # Fail-closed: the fused kernel can't take this call's recipe/dtype (e.g. a
-            # 2D block-scaled recipe, or gfx1250) -- gather for real so `x` below is a
-            # genuine already-permuted activation, never the ungathered source.
-            x = _materialize_gathered_activation(x, dest2src, permuted_probs)
         return _hip()
     else:
         assert axis in (0, 1), "The axis must be 0 (colwise) or 1 (rowwise) when with_trans is False."
@@ -1048,7 +844,7 @@ def grouped_quantize_mxfp4_impl(
             and x.dtype in (torch.bfloat16, torch.float16)
         )
         if fly_ok:
-            from primus_turbo.flydsl.quantization.mxfp4_grouped_quant import grouped_quant_mxfp4_raw
+            from primus_turbo.common.flydsl.quantization.mxfp4_grouped_quant import grouped_quant_mxfp4_raw
 
             (_, _, colwise_out, colwise_scale, group_lens_padded, group_offs_padded) = (
                 grouped_quant_mxfp4_raw(
@@ -1186,7 +982,7 @@ def quantize_mxfp4_dual_flydsl_impl(
     (Inductor does not lower an opaque ``ScalingRecipe`` argument of a custom op); stochastic rounding is not taken
     (its seed is host state drawn per call) and shuffled recipes keep the HIP path.
     """
-    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
+    from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
 
     _check_mxfp4_dual_flydsl_operands(x, out_dtype)
     R, C = x.shape
@@ -1273,7 +1069,7 @@ def quantize_mxfp4_impl(
         # 2D [R,C] dense. SR / shuffle / fp16 / unaligned dims fall through to HIP below,
         # as does gfx1250: the kernel is CDNA4-only but check_mxfp4_support accepts (12, 5).
         if x.dtype == torch.bfloat16 and not is_gfx1250():
-            from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import (
+            from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import (
                 dual3_eligible,
                 dual_eligible,
                 flydsl_dual_quant,
@@ -1414,8 +1210,7 @@ def _mxfp8_mxfp4_dual_unfused_reason(
         return "gfx1250 (the one-read kernel is gfx950 only)"
     if row_shuffle_scale or row_shuffle_out or col_shuffle_scale or col_shuffle_out:
         return "a shuffled (preshuffle) recipe"
-    # The stock module itself, not the ``mxfp4_quant_kernel`` selector: ``FLUX_*`` settings must not swap the kernel.
-    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel_stock import dual_eligible
+    from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import dual_eligible
 
     if not dual_eligible(x.shape[0], x.shape[1], ScalingRecipe(), ScalingRecipe()):
         return "dimensions that are not both multiples of 64"
@@ -1431,7 +1226,7 @@ def _mxfp8_mxfp4_dual_fused(
     col_sr: bool,
     scale_rounding_mode: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel_stock import flydsl_mxfp8_mxfp4_dual_quant
+    from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import flydsl_mxfp8_mxfp4_dual_quant
 
     return flydsl_mxfp8_mxfp4_dual_quant(
         x,

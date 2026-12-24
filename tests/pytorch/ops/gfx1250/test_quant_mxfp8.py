@@ -4,11 +4,11 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""gfx1250 MXFP8 quantization kernels (primus_turbo/flydsl/quantization/gfx1250/mxfp8_quant_kernel.py) against the
+"""gfx1250 MXFP8 quantization kernels (primus_turbo/common/flydsl/quantization/gfx1250/mxfp8_quant_kernel.py) against the
 recipe reference tests/pytorch/ref/mxfp8_ref.py, bit for bit (reference on the CPU: IEEE denormals, no device pow).
 Each case compiles its own kernel (widths, expert counts, layouts and producers are compile-time), so every feature
 appears in a few cases rather than in a full sweep: K / M tails (K % 128, K % 8, M % 128 / 32 / 16), 2-D blocks,
-every operand layout, each producer (dense, grouped, GLU / dGLU, gather, MX-row gather), single copies, empty
+every operand layout, dense and grouped inputs, single copies, empty
 experts, and inputs that end where their mapping does. The dispatch to these kernels, the layout's inverse and the
 operands' storage slack are checked on the host."""
 
@@ -28,7 +28,7 @@ from tests.pytorch.ref.mxfp8_ref import mx_input as _x
 pytestmark = pytest.mark.skipif(not is_gfx1250(), reason="gfx1250 kernels")
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs the GPU")
 if is_gfx1250():
-    from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
+    from primus_turbo.common.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 
 # The kernels' layout bits (SHUF_ROW, SHUF_COL = 4, 8: that copy's codes in 16x16 blocks). Every MX GEMM operand
 # copy is in 16x16 blocks (OPND: ops.utils' MX_A / MX_B / MX_W); row-major copies (ROWS, and COLS16: only the column
@@ -203,16 +203,6 @@ def test_special_blocks():
         _eq(got, ref, what)
 
 
-@gpu
-@pytest.mark.parametrize("M,K", [(130, 512), (3, 200)])
-def test_wire_rows(M, K):
-    """``quant_mxfp8_rows``, MegaMoE's wire format: row-major codes and raw scales, K padded to 128."""
-    x = _x(M, K, seed=M + K)
-    ref = R.quant_rows(torch.nn.functional.pad(x.cpu(), (0, _c128(K) - K)))
-    for got, exp, what in zip(Q.quant_mxfp8_rows(x), ref, NAMES):
-        _eq(got, exp, what)
-
-
 def _lens(case, seed):
     if case in ("random", "many"):  # many: 70 experts, the lookup's multi-chunk path
         g = torch.Generator().manual_seed(seed)
@@ -255,147 +245,6 @@ def test_grouped(case, K, lay):
         assert rows[2:4] == (None, None) and cols[:2] == (None, None)
         _same(rows, out, lay, "rows only")
         _same(cols, out, lay, "columns only")
-
-
-# ---- fused producers: GLU / dGLU (gfx950 phase-2 math), gather (permute), gather of MX rows
-def _ulp_close(got, ref, what):
-    """bf16 within one ulp of the torch math, and nearly all exactly equal. The kernels evaluate the same fp32
-    formula with the device's exp2 and division, whose last bits may differ from the host's; a few fp32 ulps move
-    the bf16 rounding only for values next to a rounding boundary, by one bf16 ulp. The 99.5 % floor is empirical
-    (every case here is above it): it catches a systematic difference, not a derived bound."""
-    a, b = got.cpu().view(torch.int16).int(), ref.cpu().view(torch.int16).int()
-    near = ((a - b).abs() <= 1) | ((got.cpu().float() - ref.cpu().float()).abs() <= 1e-35)
-    assert near.all(), f"{what}: {int((~near).sum())} values more than an ulp off"
-    assert (a == b).float().mean() > 0.995, f"{what}: only {float((a == b).float().mean()):.4f} exact"
-
-
-# (group lengths, I, activation, clamp limit, alpha, glu_offset): the last three are Megatron's quick_geglu,
-# as MiniMax-M3 has it (alpha 1.702, up + 1, clamp 7, its experts' width), each of the two alone, unclamped
-GLU_CASES = [
-    ([0, 5, 0], 128, "silu", None, 1.0, 0.0),
-    (RAGGED, 2048, "silu", 7.0, 1.0, 0.0),
-    ("random", 256, "gelu", 7.0, 1.0, 0.0),
-    ("skew", 2048, "gelu", None, 1.0, 0.0),
-    (RAGGED, 3072, "silu", 7.0, 1.702, 1.0),
-    ("skew", 256, "silu", None, 1.702, 0.0),
-    ("random", 256, "gelu", None, 1.0, 0.5),
-]
-
-
-def _glu_inputs(case, I, seed):
-    lens = _lens(case, seed)
-    M = int(lens.sum())
-    g = torch.Generator(device="cuda").manual_seed(M + seed)
-    l1 = (torch.randn(M, 2 * I, generator=g, device="cuda") * 3).to(torch.bfloat16)
-    dact = torch.randn(M, I, generator=g, device="cuda").to(torch.bfloat16)
-    probs = torch.rand(M, generator=g, device="cuda")
-    probs[::17] = 0
-    return lens, lens.cuda(), _offs(lens.cuda()), l1, dact, probs
-
-
-@gpu
-@pytest.mark.parametrize("case,I,act,clamp,alpha,offset", GLU_CASES)
-def test_glu(case, I, act, clamp, alpha, offset):
-    """The activation (taken out by ``act_out``) is the torch math's within an ulp, and what the kernel made of it
-    is its quantization bit for bit; without ``act_out`` (the kernel training runs) the outputs are the same."""
-    lens, lens_d, offs, l1, _, probs = _glu_inputs(case, I, I)
-    glu = dict(alpha=alpha, glu_offset=offset)
-    act_v = torch.full((l1.shape[0], I), float("nan"), dtype=torch.bfloat16, device="cuda")
-    out = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, act_out=act_v, layout=OPND, **glu)
-    _ulp_close(act_v, R.glu_ref(l1.cpu(), probs.cpu(), act, clamp, alpha, offset), "act")
-    R.check_grouped(out, act_v, lens, **_flags(OPND))
-    plain = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, layout=OPND, **glu)
-    _same(plain, out, OPND, "no act_out")
-    if case == "skew":  # MegaMoE's forward when no backward follows: no column copy
-        rows = Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, act, clamp, cols=False, layout=OPND, **glu)
-        assert rows[2:4] == (None, None)
-        _same(rows, out, OPND, "rows only")
-
-
-# both copies in blocks (the GEMM layout); once with row-major rows (COLS16), for both of the kernel's row stores
-@gpu
-@pytest.mark.parametrize("case,I,act,clamp,alpha,offset", GLU_CASES)
-def test_dglu(case, I, act, clamp, alpha, offset):
-    lens, lens_d, offs, l1, dact, probs = _glu_inputs(case, I, I + 1)
-    lay = COLS16 if case == "random" else OPND
-    glu = dict(alpha=alpha, glu_offset=offset)
-    grad_v = torch.full((l1.shape[0], 2 * I), float("nan"), dtype=torch.bfloat16, device="cuda")
-    gp, *out = Q.grouped_dglu_quant_mxfp8(
-        dact, l1, probs, lens_d, offs, act, clamp, grad_out=grad_v, layout=lay, **glu
-    )
-    ref_grad, ref_gp = R.dglu_ref(dact.cpu(), l1.cpu(), probs.cpu(), act, clamp, alpha, offset)
-    _ulp_close(grad_v, ref_grad, "grad_l1")
-    torch.testing.assert_close(gp.cpu(), ref_gp, rtol=1e-4, atol=1e-4 * float(ref_gp.abs().max() + 1))
-    R.check_grouped(out, grad_v, lens, **_flags(lay))
-    gp2, *plain = Q.grouped_dglu_quant_mxfp8(dact, l1, probs, lens_d, offs, act, clamp, layout=lay, **glu)
-    _same(plain, out, lay, "no grad_out")
-    assert torch.equal(gp2, gp), "no grad_out: grad_probs"
-
-
-@gpu
-def test_glu_alpha_offset_rejected():
-    """alpha is the silu gate's (a positive finite number) and the offset is finite and not negative (the zero
-    padding rows would become -0): anything else raises before a kernel is built."""
-    _, lens_d, offs, l1, dact, probs = _glu_inputs([0, 5, 0], 128, 1)
-    bad = (
-        dict(activation="gelu", alpha=1.702),
-        dict(alpha=0.0),
-        dict(alpha=float("nan")),
-        dict(glu_offset=float("inf")),
-        dict(glu_offset=-0.5),
-    )
-    for kw in bad:
-        with pytest.raises(ValueError, match="alpha"):
-            Q.grouped_glu_quant_mxfp8(l1, probs, lens_d, offs, **kw)
-        with pytest.raises(ValueError, match="alpha"):
-            Q.grouped_dglu_quant_mxfp8(dact, l1, probs, lens_d, offs, **kw)
-
-
-@gpu
-@pytest.mark.parametrize(
-    "case,H,with_probs,lay",
-    [(RAGGED, 200, False, ROWS), ("random", 7168, True, OPND), ("skew", 7168, False, COLS16)],
-)
-def test_gather(case, H, with_probs, lay):
-    lens = _lens(case, H)
-    M = int(lens.sum())
-    T = max(1, M // 3)
-    g = torch.Generator(device="cuda").manual_seed(M + H)
-    x = _x(T, H, seed=H, special=H % 32 == 0)
-    d2s = torch.randint(0, T, (M,), generator=g, device="cuda", dtype=torch.int32)
-    if M > 4:
-        d2s[1::9], d2s[3] = -1, T + 5  # rows of no token
-    pp = torch.rand(M, generator=g, device="cuda") if with_probs else None
-    if pp is not None:
-        pp[::7] = 0
-    lens_d = lens.cuda()
-    out = Q.grouped_gather_quant_mxfp8(x, d2s, lens_d, _offs(lens_d), pp, layout=lay)
-    vals = R.gather_rows(x.cpu(), d2s.cpu(), None if pp is None else pp.cpu())
-    R.check_grouped(out, vals, lens, **_flags(lay))
-
-
-# MegaMoE's pool gather of dispatched MX rows (both copies in the GEMM layout; once with row-major rows), and the
-# rows alone
-@gpu
-@pytest.mark.parametrize("case,H,lay", [(RAGGED, 7168, OPND), ("skew", 7168, COLS16)])
-def test_gather_fp8(case, H, lay):
-    """Codes and scales kept by the row copy, the columns re-quantized from the exact dequantized values."""
-    lens = _lens(case, H)
-    M = int(lens.sum())
-    T = max(1, M // 3)
-    x = _x(T, H, seed=H)  # denormal rows too: scale byte 0 with non-zero codes
-    q, s = R.quant_rows(x.cpu())
-    g = torch.Generator(device="cuda").manual_seed(M + H)
-    d2s = torch.randint(-1, T, (M,), generator=g, device="cuda", dtype=torch.int32)
-    if M > 4:
-        d2s[3] = T + 5
-    lens_d = lens.cuda()
-    out = Q.grouped_gather_fp8_quant_mxfp8(q.cuda(), s.cuda(), d2s, lens_d, _offs(lens_d), layout=lay)
-    R.check_grouped_ref(out, R.quant_grouped_fp8(q, s, d2s.cpu(), lens), lens, **_flags(lay))
-    if case == "skew":
-        rows = Q.grouped_gather_fp8_quant_mxfp8(q.cuda(), s.cuda(), d2s, lens_d, _offs(lens_d), cols=False)
-        assert rows[2:4] == (None, None)
-        _same(rows, out, lay, "rows only")
 
 
 class _HipMemLocation(ctypes.Structure):
@@ -479,20 +328,13 @@ def tensor_at_mapping_end(shape, dtype):
 @gpu
 def test_tail_at_mapping_end():
     """Inputs whose last byte ends their GPU mapping (a read past them faults), with K % 128 != 0: the tile load
-    addresses whole 128-column rows, so the last row's partial k-tile must not come in by TDM. Every producer and
-    entry, each input in turn; K % 8 != 0 and K < 64 (a row's tile load reaches several rows ahead) go through a
+    addresses whole 128-column rows, so the last row's partial k-tile must not come in by TDM. Every entry; K % 8 != 0 and K < 64 (a row's tile load reaches several rows ahead) go through a
     copy with room. The outputs are those of the same inputs in ordinary storage."""
-    M, K, I = 257, 576, 128
+    M, K = 257, 576
     lens = torch.tensor([100, 0, 157], device="cuda")
     offs = _offs(lens)
     x, w, x300 = _x(M, K, seed=1), _x(3, 64, 96, seed=2), _x(130, 300, seed=3)
     x32, x8 = _x(130, 32, seed=6), _x(129, 8, seed=7)
-    g = torch.Generator(device="cuda").manual_seed(4)
-    l1 = (torch.randn(M, 2 * I, generator=g, device="cuda") * 3).to(torch.bfloat16)
-    dact = torch.randn(M, I, generator=g, device="cuda").to(torch.bfloat16)
-    probs = torch.rand(M, generator=g, device="cuda")
-    d2s = torch.arange(M, device="cuda", dtype=torch.int32).flip(0)  # the last row first
-    q8, s8 = (t.cuda() for t in R.quant_rows(_x(M, 512, seed=5, special=False).cpu()))
     cases = {
         "dual": (lambda a: Q.quant_mxfp8(a, layout=COLS16), [x]),
         "2d": (lambda a: Q.quant_mxfp8(a, blk_2d=True, layout=OPND), [w]),
@@ -500,10 +342,6 @@ def test_tail_at_mapping_end():
         "K = 32": (lambda a: Q.quant_mxfp8(a), [x32]),
         "K = 8": (lambda a: Q.quant_mxfp8(a), [x8]),
         "grouped": (lambda a: Q.grouped_quant_mxfp8(a, lens, offs), [x]),
-        "glu": (lambda a: Q.grouped_glu_quant_mxfp8(a, probs, lens, offs), [l1]),
-        "dglu": (lambda a, b: Q.grouped_dglu_quant_mxfp8(a, b, probs, lens, offs)[1:], [dact, l1]),
-        "gather": (lambda a: Q.grouped_gather_quant_mxfp8(a, d2s, lens, offs), [x]),
-        "fp8 rows": (lambda a, b: Q.grouped_gather_fp8_quant_mxfp8(a, b, d2s, lens, offs), [q8, s8]),
     }
     for name, (fn, inputs) in cases.items():
         ref = fn(*inputs)
@@ -524,12 +362,9 @@ def test_tail_at_mapping_end():
 @gpu
 def test_refused():
     """What the kernels do not write, or cannot keep in bounds, raises ``ValueError`` before anything runs."""
-    x, x256 = _x(8, 128, special=False), _x(8, 256, special=False)
-    l1, probs = _x(8, 192, special=False), torch.ones(8, device="cuda")
+    x = _x(8, 128, special=False)
     lens = torch.tensor([8], device="cuda")
     offs = _offs(lens)
-    d2s = torch.zeros(8, dtype=torch.int32, device="cuda")
-    q8, s8 = (t.cuda() for t in R.quant_rows(x.cpu()))
     bad = {
         "no copy": lambda: Q.quant_mxfp8(x, rows=False, cols=False),
         "unknown layout bits": lambda: Q.quant_mxfp8(x, layout=1),
@@ -543,17 +378,6 @@ def test_refused():
         "offsets on another device": lambda: Q.grouped_quant_mxfp8(x, lens, offs.cpu()),
         "no experts": lambda: Q.grouped_quant_mxfp8(x, lens[:0], offs[:1]),
         "K = 0": lambda: Q.grouped_quant_mxfp8(x[:, :0], lens, offs),
-        "GLU width off the 128-column tiles": lambda: Q.grouped_glu_quant_mxfp8(l1, probs, lens, offs),
-        "probs dtype": lambda: Q.grouped_glu_quant_mxfp8(x256, probs.double(), lens, offs),
-        "act_out shape": lambda: Q.grouped_glu_quant_mxfp8(x256, probs, lens, offs, act_out=x[:, :64]),
-        "dest2src dtype": lambda: Q.grouped_gather_quant_mxfp8(x, d2s.long(), lens, offs),
-        "dest2src shorter than M": lambda: Q.grouped_gather_quant_mxfp8(x, d2s[:4], lens, offs, total_m=8),
-        "gather width % 8 != 0": lambda: Q.grouped_gather_quant_mxfp8(
-            _x(8, 300, special=False), d2s, lens, offs
-        ),
-        "MX rows: scales shape": lambda: Q.grouped_gather_fp8_quant_mxfp8(
-            q8, s8[:, :2].contiguous(), d2s, lens, offs
-        ),
     }
     for what, call in bad.items():
         try:
@@ -575,8 +399,6 @@ def test_operand_slack(monkeypatch):
     outs = {
         "dual": Q.quant_mxfp8(x, layout=COLS16),
         "weights": Q.quant_mxfp8(w, blk_2d=True, layout=OPND),
-        "wire rows": Q.quant_mxfp8_rows(x),
-        # every MoE producer allocates its copies the same way
         "grouped": Q.grouped_quant_mxfp8(x, lens, _offs(lens), layout=COLS16)[:4],
     }
     for name, ts in outs.items():

@@ -14,8 +14,6 @@ from primus_turbo.pytorch.core import grad_ownership
 
 _torch_custom_op_wrapper = torch.library.custom_op
 
-from primus_turbo.flydsl.gemm.gemm_fp8_kernel import gemm_fp8_tensorwise_flydsl_kernel
-from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel import gemm_mxfp8_flydsl_kernel
 from primus_turbo.pytorch.core.backend import (
     AutoKernelDispatcher,
     BackendChoice,
@@ -357,6 +355,10 @@ class GEMMFP8TurboBackend(KernelBackend):
     SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
 
     @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "gemm/gfx950/mxfp8_nt_4wave_hip"  # its source, compiled into the extension
+
+    @staticmethod
     def can_handle(
         a: torch.Tensor,
         a_scale_inv: torch.Tensor,
@@ -434,22 +436,11 @@ def _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to
 
 
 class GEMMFP8FlyDSLBackend(KernelBackend):
-    """FlyDSL fp8 dense GEMM backend: the 8-wave kernels (gfx950); on gfx1250, MX_BLOCKWISE only.
-
-    TENSORWISE: scalar a_scale/b_scale, bf16/fp16 out, arbitrary M/N/K, layouts
-    NT/NN/TN (TT unsupported). trans_c via post-hoc transpose.
-
-    MX_BLOCKWISE: NT only, per-operand E4M3/E5M2 (incl. hybrid), bf16/fp16 out,
-    per-1x32 raw E8M0 2D scales [M,K//32]/[N,K//32]. The kernel repacks the scales
-    to its preshuffled layout, so execute() does no host-side padding.
-    """
-
-    SUPPORTED_GRANULARITIES = {ScalingGranularity.TENSORWISE, ScalingGranularity.MX_BLOCKWISE}
-    SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
+    """The dense MXFP8 GEMM of gfx1250 (``MX1250_CELL``): NT, operands in gfx1250's MX GEMM layout."""
 
     @staticmethod
-    def kernel_id(granularity: ScalingGranularity, **kwargs) -> str | None:
-        return MX1250_CELL if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250() else None
+    def kernel_id(**kwargs) -> str | None:
+        return MX1250_CELL if is_gfx1250() else None
 
     @staticmethod
     def can_handle(
@@ -466,34 +457,10 @@ class GEMMFP8FlyDSLBackend(KernelBackend):
         out: torch.Tensor | None = None,
         **kwargs,
     ) -> bool:
-        if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-            # ``MX1250_CELL``: NT, operands in gfx1250's MX GEMM layout
-            mx_args = (a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to_out, out)
-            return not trans_a and trans_b and not trans_c and _mx1250_can_handle(*mx_args)
-        supported = True
-        if inplace_add_to_out:
-            supported &= out is not None and out.dtype == out_dtype
-            supported &= out_dtype in (torch.bfloat16, torch.float16)
-        # gfx950 (CDNA4) only: kernel uses mfma_f32_16x16x128_f8f6f4, absent on gfx942-.
-        supported &= is_gfx950()
-        supported &= granularity in GEMMFP8FlyDSLBackend.SUPPORTED_GRANULARITIES
-        supported &= (a.dtype, b.dtype, out_dtype) in GEMMFP8FlyDSLBackend.SUPPORTED_DTYPES
-        m, n, k = get_gemm_logical_shape(a, b, trans_a, trans_b)
-
-        if granularity == ScalingGranularity.MX_BLOCKWISE:
-            # NT only; per-operand E4M3/E5M2; raw E8M0 2D scales [M,K//32]/[N,K//32].
-            supported &= (not trans_a) and trans_b
-            supported &= k % 128 == 0 and k >= 256
-            supported &= a_scale_inv.shape == (m, k // 32) and b_scale_inv.shape == (n, k // 32)
-            supported &= a_scale_inv.element_size() == 1 and b_scale_inv.element_size() == 1
-            supported &= not (inplace_add_to_out and trans_c)
-            return supported
-
-        # TENSORWISE: NT/NN/TN native (TT unsupported), scalar per-tensor scales.
-        supported &= not (trans_a and trans_b)
-        supported &= k > 128  # software pipeline needs >= 2 K tiles: ceil(K/128) >= 2
-        supported &= a_scale_inv.numel() == 1 and b_scale_inv.numel() == 1
-        return supported
+        if granularity != ScalingGranularity.MX_BLOCKWISE or not is_gfx1250():
+            return False
+        nt = not trans_a and trans_b and not trans_c
+        return nt and _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to_out, out)
 
     @staticmethod
     def execute(
@@ -510,45 +477,12 @@ class GEMMFP8FlyDSLBackend(KernelBackend):
         out: torch.Tensor | None = None,
         **kwargs,
     ):
-        if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-            from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import gemm_nt_into
+        from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import gemm_nt_into
 
-            if not inplace_add_to_out:
-                out = torch.empty((a.shape[0], b.shape[0]), dtype=out_dtype, device=a.device)
-            gemm_nt_into(a, a_scale_inv, b, b_scale_inv, out, inplace_add_to_out)
-            return out
-        if granularity == ScalingGranularity.MX_BLOCKWISE:
-            res = gemm_mxfp8_flydsl_kernel(
-                a,
-                a_scale_inv.view(torch.uint8),
-                b,
-                b_scale_inv.view(torch.uint8),
-                out_dtype=out_dtype,
-                beta=1.0 if inplace_add_to_out else 0.0,
-                out=out if inplace_add_to_out else None,
-            )
-            return res.t().contiguous() if trans_c else res
-
-        if trans_c:
-            lhs, rhs = b, a
-            lhs_scale_inv, rhs_scale_inv = b_scale_inv, a_scale_inv
-            trans_lhs, trans_rhs = (not trans_b), (not trans_a)
-        else:
-            lhs, rhs = a, b
-            lhs_scale_inv, rhs_scale_inv = a_scale_inv, b_scale_inv
-            trans_lhs, trans_rhs = trans_a, trans_b
-        return gemm_fp8_tensorwise_flydsl_kernel(
-            lhs,
-            lhs_scale_inv,
-            rhs,
-            rhs_scale_inv,
-            trans_a=trans_lhs,
-            trans_b=trans_rhs,
-            out_dtype=out_dtype,
-            trans_c=False,
-            beta=1.0 if inplace_add_to_out else 0.0,
-            out=out if inplace_add_to_out else None,
-        )
+        if not inplace_add_to_out:
+            out = torch.empty((a.shape[0], b.shape[0]), dtype=out_dtype, device=a.device)
+        gemm_nt_into(a, a_scale_inv, b, b_scale_inv, out, inplace_add_to_out)
+        return out
 
 
 _GEMM_FP8_BACKENDS = {

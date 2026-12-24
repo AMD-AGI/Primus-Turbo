@@ -13,7 +13,7 @@ import textwrap
 
 import pytest
 
-from primus_turbo.flydsl.utils import launch_cache
+from primus_turbo.common.flydsl.launch_cache import launch_cache
 
 
 def _tree(root, files):
@@ -35,19 +35,20 @@ def tree(tmp_path, monkeypatch):
         tmp_path,
         {
             "primus_turbo/__init__.py": "",
-            "primus_turbo/flydsl/__init__.py": "",
-            "primus_turbo/flydsl/a.py": "from . import b\nimport torch\n",
-            "primus_turbo/flydsl/b.py": "def f():\n    from primus_turbo.flydsl.c import g\n",
-            "primus_turbo/flydsl/c.py": "g = 1\n",
-            "primus_turbo/flydsl/d.py": "x = 1\n",
-            "primus_turbo/flydsl/dyn/__init__.py": "",
-            "primus_turbo/flydsl/dyn/e.py": "import importlib\nm = importlib.import_module('primus_turbo.flydsl.dyn.' + 'f')\n",
-            "primus_turbo/flydsl/dyn/f.py": "",
+            "primus_turbo/common/__init__.py": "",
+            "primus_turbo/common/flydsl/__init__.py": "",
+            "primus_turbo/common/flydsl/a.py": "from . import b\nimport torch\n",
+            "primus_turbo/common/flydsl/b.py": "def f():\n    from primus_turbo.common.flydsl.c import g\n",
+            "primus_turbo/common/flydsl/c.py": "g = 1\n",
+            "primus_turbo/common/flydsl/d.py": "x = 1\n",
+            "primus_turbo/common/flydsl/dyn/__init__.py": "",
+            "primus_turbo/common/flydsl/dyn/e.py": "import importlib\nm = importlib.import_module('primus_turbo.common.flydsl.dyn.' + 'f')\n",
+            "primus_turbo/common/flydsl/dyn/f.py": "",
         },
     )
     monkeypatch.setattr(launch_cache, "_ROOT", str(tmp_path))
     launch_cache._imports.cache_clear()
-    yield tmp_path / "primus_turbo" / "flydsl"
+    yield tmp_path / "primus_turbo" / "common" / "flydsl"
     launch_cache._imports.cache_clear()
 
 
@@ -72,8 +73,7 @@ def test_edit_changes_the_key_only_of_modules_that_import_it(tree):
 
 
 def test_kernel_sources_leave_out_unrelated_kernels():
-    flydsl = os.path.join(launch_cache._ROOT, "primus_turbo", "flydsl")
-    sources = launch_cache._sources_of(os.path.join(flydsl, "fused_collective_gemm", "a2a_gemm_kernel.py"))
-    assert os.path.join(flydsl, "utils", "launch_cache.py") in sources
-    assert os.path.join(flydsl, "attention", "flash_attn_bwd_stock.py") not in sources
-    assert os.path.join(flydsl, "gemm", "gemm_mxfp4_kernel_stock.py") not in sources
+    cells = os.path.join(launch_cache._ROOT, "primus_turbo", "kernels", "gemm", "gfx1250")
+    sources = launch_cache._sources_of(os.path.join(cells, "mxfp8_nt_tdm_flydsl", "src", "entry.py"))
+    assert os.path.realpath(launch_cache.__file__) in sources
+    assert os.path.join(cells, "bf16_nt_tdm_flydsl", "src", "entry.py") not in sources

@@ -2,7 +2,7 @@ operator: gemm
 harness: gemm_mxfp8
 arch: gfx950
 backend: hipblaslt
-precision: mxfp8_e4m3
+precision: [mxfp8_e4m3, mxfp8_e5m2, mxfp8_e5m2xe4m3, mxfp8_e4m3xe5m2]
 frameworks: [pytorch]
 abi: c
 layout: NT
@@ -10,12 +10,12 @@ shapes:
   - {m: [16, 16384], n: [16, 16384], k: [128, 16384]}
 contract: >-
   gemm_nt, a C function with the native signature of gemm/_harness/gemm_mxfp8.py: a [m, k]
-  and b [n, k] are dense row-major FP8 E4M3 device buffers, a_scale [m, k / 32] and b_scale
-  [n, k / 32] dense row-major E8M0 device buffers, out a preallocated bfloat16 [m, n] that
+  and b [n, k] are dense row-major FP8 device buffers, each E4M3 or E5M2, a_scale [m, k / 32] and b_scale
+  [n, k / 32] dense row-major E8M0 device buffers, out a preallocated bf16 or fp16 [m, n] that
   overlaps no input; out = the product of the dequantized operands, accumulated in fp32 by
   hipBLASLt, every element overwritten. m and n are multiples of 16 and k a multiple of 128, all
   at most 16384. The work is enqueued on the given stream of the calling thread's current device
-  and not synchronized. A nonzero status, with nothing written, for a null buffer (1), a shape
+  and not synchronized. A nonzero status, with nothing written, for a null buffer or an unknown format (1), a shape
   outside the above (2), or a hipBLASLt failure (3). Bound for PyTorch by the harness, which
   refuses tensors that are not contiguous, not 2-D, of other dtypes, on different devices, or
   of shapes that do not agree. State for the life of the process: one hipBLASLt handle per
@@ -23,8 +23,10 @@ contract: >-
   ROCm runtime (importing torch does). Validated on gfx950 only.
 entry: libgemm_mxfp8_hipblaslt.so:gemm_nt
 build: >-
-  "$HIPCC" $ARCH_FLAGS -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -I"$ROCM_HOME/include" src/gemm.cpp
+  "$HIPCC" $ARCH_FLAGS -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -I"$COMMON/hip/hipblaslt_matmul"
+  -I"$ROCM_HOME/include" src/gemm.cpp
   -o "$OUT/libgemm_mxfp8_hipblaslt.so" -L"$ROCM_HOME/lib" -lhipblaslt -lamdhip64
+common_deps: [hip/hipblaslt_matmul]
 supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_correctness.py]
@@ -32,19 +34,18 @@ benchmarks: [benchmark/bench.py]
 description: >-
   The hipBLASLt MXFP8 GEMM that production uses for BackendType.HIPBLASLT with MX block scales
   (hipblaslt_gemm_fp8, MX_BLOCKWISE), as a Cell of its own: the matmul call of
-  csrc/kernels/gemm/hipblaslt_gemm.cu with the E8M0 vector scale mode, in a library that this
-  Cell builds. E4M3 operands and a bf16 output only; E5M2 and mixed operands, an fp16 or fp32
-  output and accumulation into out are other contracts and not in this Cell. The production
-  path is unchanged.
+  common/hip/hipblaslt_matmul/hipblaslt_gemm.cu with the E8M0 vector scale mode, in a library that this
+  Cell builds. An fp32 output and accumulation into out are other contracts and not in this Cell. The matmul is
+  the component hip/hipblaslt_matmul, which production calls too.
 provenance:
   kind: external-library-adapter
   upstream: Primus-Turbo
   upstream_revision: 2875775ce089f7353838f51f1e79dc6a8e788e4d
   upstream_paths:
-    - csrc/kernels/gemm/hipblaslt_gemm.cu
+    - common/hip/hipblaslt_matmul/hipblaslt_gemm.cu
     - csrc/pytorch/gemm/hipblaslt_gemm.cpp
   changes: >-
-    E4M3 operands, bf16 output, beta = 0, out always given; one C entry; own hipBLASLt handle
+    bf16 and fp16 output, beta = 0, out always given; one C entry; own hipBLASLt handle
     per device and a persistent 64 MiB workspace per (device, stream) instead of torch's handle
     and a workspace tensor allocated per call; errors are returned as a status and a message
     instead of thrown.

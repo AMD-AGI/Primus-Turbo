@@ -13,20 +13,12 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple, Type, Union
+from typing import Any, Dict, Hashable, List, Optional, Tuple, Type
 
 import torch
 
 import primus_turbo.common.envs as envs
 from primus_turbo.common.logger import logger
-from primus_turbo.triton.utils.origami import origami_clear_caches
-
-try:
-    HAVE_DEEP_EP = True
-    import deep_ep  # noqa: F401
-except ImportError:
-    HAVE_DEEP_EP = False
-
 
 __all__ = [
     "BackendChoice",
@@ -70,21 +62,12 @@ class BackendType(Enum):
     HIPBLASLT = auto()
     AITER = auto()
     TRITON = auto()
-    DEEP_EP = auto()
     TURBO = auto()
     FLYDSL = auto()
-    # HipKittens attention. gfx950-only at runtime: the kernels are built into the shared extension
-    # in all arch configurations but are guarded on __gfx950__ and must be capability-gated before
-    # launch (see is_gfx950()/hipkittens_attn_supported_impl).
+    # The tile of HipKittens' CDNA4 GEMM (a Kernel Cell, gfx950).
     HIPKITTENS = auto()
-    GLUON = auto()
-    # Appended, not inserted: ``BackendType.value`` travels as an int through the custom ops' ``default_backend``
+    # New members go last: ``BackendType.value`` travels as an int through the custom ops' ``default_backend``
     # arguments, so the values of the members above must not change.
-    # FlyDSL kernels whose hot loop is one generated inline-asm block (see flydsl/utils/asm_block.py), gfx950. Opt-in:
-    # an op that registers one keeps its native FLYDSL kernel as the default, so the pair can be raced, pinned or
-    # fallen back to per op (where the two are bit-identical; an op whose FLYDSL entry only matches within tolerance
-    # never races them). Accepted wherever a backend name is: "flydsl_hybrid".
-    FLYDSL_HYBRID = auto()
 
 
 @dataclass
@@ -111,9 +94,6 @@ class GlobalBackendManager:
 
     _gemm_backend: Optional[Dict[PrecisionType, BackendChoice]] = None
     _grouped_gemm_backend: Optional[Dict[PrecisionType, BackendChoice]] = None
-    _moe_dispatch_combine_backend: Optional[Dict[PrecisionType, BackendChoice]] = None
-    _attn_backend: Optional[Dict[PrecisionType, Optional[BackendType]]] = None
-    _sparse_attn_backend: Optional[Dict[PrecisionType, BackendChoice]] = None
     _auto_tune: Optional[bool] = None
     _env_cache: Dict[str, Dict["PrecisionType", "BackendChoice"]] = {}
 
@@ -279,20 +259,6 @@ class GlobalBackendManager:
         )
 
     @classmethod
-    def set_moe_dispatch_combine_backend(
-        cls,
-        backend: Optional[BackendType] = None,
-        precision: Optional[PrecisionType] = None,
-        auto_tune: bool = False,
-    ) -> None:
-        """Set the MoE dispatch/combine backend in code."""
-        assert auto_tune is False, "Auto-tune is not supported for MOE dispatch combine backend"
-
-        cls._moe_dispatch_combine_backend = cls._updated_backend_table(
-            cls._moe_dispatch_combine_backend, backend, precision, auto_tune
-        )
-
-    @classmethod
     def set_auto_tune(cls, enabled: Optional[bool]) -> None:
         """Set whether auto-tune is enabled in code."""
         cls._auto_tune = enabled
@@ -313,86 +279,6 @@ class GlobalBackendManager:
         return cls._backend_from_env("PRIMUS_TURBO_GROUPED_GEMM_BACKEND", precision)
 
     @classmethod
-    def set_attn_backend(
-        cls, backend: Optional[BackendType] = None, precision: Optional[PrecisionType] = None
-    ) -> None:
-        """Set the flash-attention backend in code (dense and varlen alike)."""
-        if backend is None:
-            cls._attn_backend = None
-            return
-
-        if cls._attn_backend is None:
-            cls._attn_backend = {}
-
-        if precision is None:
-            cls._attn_backend = {precision: backend for precision in _PRECISION_TYPE_SET}
-        else:
-            cls._attn_backend[precision] = backend
-
-    @classmethod
-    def get_attn_backend(cls, precision: PrecisionType) -> Optional[BackendType]:
-        """Get the flash-attention backend configuration. Returns None if not set."""
-        if cls._attn_backend is not None:
-            return cls._attn_backend.get(precision)
-        # env parsing yields BackendChoice; attn dispatch consumes the bare enum.
-        choice = cls._backend_from_env("PRIMUS_TURBO_ATTN_BACKEND", precision)
-        return choice.backend if choice is not None else None
-
-    @classmethod
-    def set_sparse_attn_backend(
-        cls,
-        backend: Optional[BackendType] = None,
-        precision: Optional[PrecisionType] = None,
-        auto_tune: bool = False,
-    ) -> None:
-        """Set the sparse-attention backend in code."""
-        cls._sparse_attn_backend = cls._updated_backend_table(
-            cls._sparse_attn_backend, backend, precision, auto_tune
-        )
-
-    @classmethod
-    def get_sparse_attn_backend(cls, precision: PrecisionType) -> Optional[BackendChoice]:
-        """Get the sparse-attention backend configuration. Returns None if not set.
-
-        Unlike get_attn_backend this hands back the whole BackendChoice, so
-        PRIMUS_TURBO_SPARSE_ATTN_BACKEND=AUTOTUNE reaches dispatch() as an auto-tune
-        request instead of being flattened to "no preference".
-        """
-        if cls._sparse_attn_backend is not None:
-            return cls._sparse_attn_backend.get(precision)
-        return cls._backend_from_env("PRIMUS_TURBO_SPARSE_ATTN_BACKEND", precision)
-
-    @classmethod
-    def get_moe_dispatch_combine_backend(cls, precision: PrecisionType) -> Optional[BackendChoice]:
-        """Get the MoE dispatch combine backend configuration. Returns None if not set.
-
-        If the environment variable contains a value that is not a valid ``BackendType``
-        (e.g. a custom EP backend name like ``UCCL_EP``), this method returns ``None`` so
-        the EP-specific backend registry in ``moe_dispatch_combine_impl`` can handle it.
-        """
-        if cls._moe_dispatch_combine_backend is not None:
-            return cls._moe_dispatch_combine_backend.get(precision)
-
-        choice = cls._backend_from_env(
-            "PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND", precision, allow_unknown_backend=True
-        )
-        if choice is None:
-            return None
-
-        # Dispatch/combine picks an EP backend that owns persistent communication
-        # buffers, so there is nothing to profile and swap per call.
-        assert not choice.auto_tune, (
-            "PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND=AUTOTUNE is not supported: "
-            "MoE dispatch/combine has no auto-tune path."
-        )
-
-        if choice.backend == BackendType.DEEP_EP:
-            assert HAVE_DEEP_EP, (
-                "DeepEP is required for this module. Install from https://github.com/uccl-project/uccl or https://github.com/ROCm/DeepEP"
-            )
-        return choice
-
-    @classmethod
     def auto_tune_enabled(cls) -> bool:
         """Check whether the global auto-tune switch is on.
 
@@ -411,21 +297,14 @@ class GlobalBackendManager:
         """
         cls._gemm_backend = None
         cls._grouped_gemm_backend = None
-        cls._moe_dispatch_combine_backend = None
-        cls._attn_backend = None
-        cls._sparse_attn_backend = None
         cls._auto_tune = None
         cls._env_cache = {}
         envs.reset_cache(
             "PRIMUS_TURBO_GEMM_BACKEND",
             "PRIMUS_TURBO_GROUPED_GEMM_BACKEND",
-            "PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND",
-            "PRIMUS_TURBO_ATTN_BACKEND",
-            "PRIMUS_TURBO_SPARSE_ATTN_BACKEND",
             "PRIMUS_TURBO_AUTO_TUNE",
         )
         AutoKernelDispatcher.clear_all_caches()
-        origami_clear_caches()
 
 
 class KernelBackend(ABC):
@@ -569,7 +448,7 @@ class DispatchSource(Enum):
 _dispatch_counts: Dict[Tuple[type, str, str, Optional[str]], int] = {}
 # (dispatcher, make_key(), backend, source, kernel) -> calls. Only under PRIMUS_TURBO_DISPATCH_REPORT.
 _dispatch_shapes: Dict[Tuple[type, Hashable, str, str, Optional[str]], int] = {}
-# Shape-varying ops (varlen attention, MoE) mint a key per batch; past this, keep counting
+# Shape-varying calls (grouped GEMMs) mint a key per batch; past this, keep counting
 # totals but stop adding shapes rather than grow without bound.
 _DISPATCH_SHAPES_CAPACITY = 10000
 _dispatch_atexit_registered = False
@@ -579,11 +458,9 @@ def _record_dispatch(
     dispatcher: Type["AutoKernelDispatcher"],
     backend: BackendType,
     source: DispatchSource,
-    kwargs: Union[dict, Callable[[], dict]],
+    kwargs: dict,
     impl: Optional[Type[KernelBackend]] = None,
 ) -> None:
-    # ``kwargs`` may be a zero-argument callable: it is only called when the by-shape report is on, so a caller's own
-    # fast path does not build a dict per call for a report nobody asked for.
     # Same reason as _on_fallback: nothing host-side should be traced into the graph.
     if torch.compiler.is_compiling():
         return
@@ -596,7 +473,7 @@ def _record_dispatch(
         return
     _register_dispatch_atexit()
     try:
-        shape = dispatcher.make_key(**(kwargs() if callable(kwargs) else kwargs))
+        shape = dispatcher.make_key(**kwargs)
     except Exception:  # noqa: BLE001 -- a diagnostic must never fail the op it describes
         shape = None
     shape_key = (dispatcher, shape, backend_name, source_name, kernel)
@@ -877,88 +754,9 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         raise ValueError(f"{cls.__name__} has no Kernel Cells: {kernel!r} cannot be pinned for it.")
 
     @classmethod
-    def record_pick(
-        cls, backend: BackendType, source: DispatchSource, kwargs: Union[dict, Callable[[], dict]]
-    ) -> None:
-        """Record a pick that a caller made without going through ``dispatch`` (an op's own fast path for the
-        default backend), as ``dispatch`` would: the same counters and by-shape report. ``kwargs`` is what ``dispatch``
-        would have received (or a zero-argument callable returning it: only called when the by-shape report is on).
-        The caller must only do this for a pick ``dispatch`` itself would make."""
-        _record_dispatch(cls, backend, source, kwargs)
-
-    @classmethod
     def _enum_for_impl(cls, impl: Type[KernelBackend]) -> Optional[BackendType]:
         """Reverse-lookup the BackendType enum for a registered backend impl class."""
         for backend_enum, entry in cls._backends.items():
             if entry.impl is impl:
                 return backend_enum
         return None
-
-    @classmethod
-    def resolve(
-        cls,
-        default_backend_enum: BackendType,
-        user_backend_enum: Optional[BackendType] = None,
-        *,
-        auto_tune: bool = False,
-        record: bool = True,
-        **kwargs,
-    ) -> BackendType:
-        """Select (but do not execute) the backend enum for the given inputs.
-
-        Follows the same priority order as ``dispatch``: user > autotune >
-        default > fallback. Exposed so callers that run a kernel across multiple
-        passes (e.g. an autograd forward/backward pair) can pin the *same*
-        backend for every pass by resolving once and threading the enum through.
-        The choice is recorded in ``dispatch_report()`` as if it had been dispatched.
-
-        ``auto_tune``: a per-op autotune request (``BackendChoice.auto_tune`` of the op's setting), on top of the
-        process-wide switch, as in ``dispatch``. ``record=False`` leaves the choice out of ``dispatch_report()``: for
-        a caller that only plans (it picks an operand layout from the answer, before the operands exist) and whose
-        calls to ``dispatch`` are then the ones the report should count. The warned fallback and
-        ``PRIMUS_TURBO_STRICT_DISPATCH`` apply either way.
-        """
-        # 1. User specified backend (env or code) - highest priority
-        if user_backend_enum is not None:
-            if user_backend_enum not in cls._backends:
-                raise ValueError(
-                    f"User specified backend {user_backend_enum.name} is not registered for {cls.__name__}. "
-                    f"Available backends: {[b.name for b in cls._backends.keys()]}"
-                )
-            if not cls._backends[user_backend_enum].impl.can_handle(**kwargs):
-                raise ValueError(
-                    f"User specified backend {user_backend_enum.name} cannot handle the given inputs: {_format_kwargs(kwargs)}. "
-                    f"Please check input constraints or choose a different backend."
-                )
-            if record:
-                _record_dispatch(cls, user_backend_enum, DispatchSource.USER, kwargs)
-            return user_backend_enum
-
-        # 2. Auto tune
-        # NOTE: Skip autotune during cuda graph capture.
-        if (auto_tune or GlobalBackendManager.auto_tune_enabled()) and not cls._is_graph_capturing():
-            backend_cls = cls.tune(**kwargs)
-            tuned_enum = cls._enum_for_impl(backend_cls) if backend_cls is not None else None
-            if tuned_enum is not None:
-                if record:
-                    _record_dispatch(cls, tuned_enum, DispatchSource.AUTOTUNE, kwargs)
-                return tuned_enum
-
-        # 3. Default backend
-        default_entry = cls._backends.get(default_backend_enum)
-        if default_entry is not None and default_entry.impl.can_handle(**kwargs):
-            if record:
-                _record_dispatch(cls, default_backend_enum, DispatchSource.DEFAULT, kwargs)
-            return default_backend_enum
-
-        # 4. Fallback: try all backends
-        for fallback_backend_enum, fallback_backend_entry in cls._backends.items():
-            if fallback_backend_entry.impl.can_handle(**kwargs):
-                _on_fallback(cls.__name__, default_backend_enum, fallback_backend_enum, kwargs)
-                if record:
-                    _record_dispatch(cls, fallback_backend_enum, DispatchSource.FALLBACK, kwargs)
-                return fallback_backend_enum
-
-        raise ValueError(
-            f"No compatible backend found for {cls.__name__} with inputs: {_format_kwargs(kwargs)}"
-        )

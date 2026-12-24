@@ -141,19 +141,21 @@ def refusal(m: int, n: int, accumulate: bool = False) -> str | None:
     return None
 
 
-def pick_config(m: int, n: int, avg_k: int, g: int, accumulate: int = 0, out_f32: bool = False) -> Config:
-    """The configuration for ``g`` experts of ``avg_k`` rows on average. ``accumulate``: 1 adds to out, 2 stores the fp32
+def select(m: int, n: int, avg_k: int, g: int, accumulate: int = 0, out_f32: bool = False) -> tuple:
+    """``(Config, where it is from)`` for ``g`` experts of ``avg_k`` rows on average. ``accumulate``: 1 adds to out, 2 stores the fp32
     sums without reading out."""
     tile = _tile(m, n, avg_k)
-    knobs = {}
+    knobs, source = {}, "rule"
     rows = (TUNED_ACCUMULATE if accumulate else TUNED).get((m, n), {})
     row = _nearest(avg_k, rows)
     if row is not None:
         knobs = rows[row]
+        source = f"{'TUNED_ACCUMULATE' if accumulate else 'TUNED'}[{(m, n)}][{row}]"
         if knobs.get("persist"):
             # The persistent workgroups share the tiles in whole rounds, two or more. (An fp32 out: see _RING.)
             tiles = g * -(-m // tile[0]) * -(-n // tile[1])
             if tiles % _PERSIST or tiles < 2 * _PERSIST or (accumulate and out_f32):
+                source += ", not persistent"
                 if (m, n) in _DSV3_PLAIN:
                     knobs = dict(_DSV3_PLAIN[m, n])
                     if accumulate:
@@ -173,4 +175,17 @@ def pick_config(m: int, n: int, avg_k: int, g: int, accumulate: int = 0, out_f32
         through_lds = not out_f32 or (knobs["tile_m"], knobs["tile_k"]) != (256, 64)
         knobs["accum"] = (1 if through_lds else 2) + (4 if accumulate == 2 else 0)
         knobs["accum_c16"] = int(not out_f32)
-    return Config(**knobs)
+    return Config(**knobs), source
+
+
+def pick_config(m: int, n: int, avg_k: int, g: int, accumulate: int = 0, out_f32: bool = False) -> Config:
+    """The configuration for ``g`` experts of ``avg_k`` rows on average."""
+    return select(m, n, avg_k, g, accumulate, out_f32)[0]
+
+
+def explain(shape: dict, precision: str, accumulate: bool = False) -> dict:
+    """For ``python -m primus_turbo.kernels explain``: the configuration a call of ``shape`` runs, and where it is from.
+    ``accumulate``: adding to an out of the operands' precision."""
+    avg_k = max(1, shape["k"] // shape["g"])
+    config, source = select(shape["m"], shape["n"], avg_k, shape["g"], int(accumulate))
+    return {"rows per expert": avg_k, "source": source, "config": config._asdict()}

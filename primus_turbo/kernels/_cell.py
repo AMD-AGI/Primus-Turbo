@@ -60,9 +60,10 @@ OPTIONAL = (
     "archs",
     "layout",
     "build",
+    "sources",
     "common_deps",
-    "legacy_deps",
     "supports",
+    "explain",
     "harness",
     "description",
     "status",
@@ -70,7 +71,12 @@ OPTIONAL = (
     "provenance",
 )
 COMPONENT_REQUIRED = ("owner", "description")
-COMPONENT_OPTIONAL = ("common_deps", "provenance")
+COMPONENT_OPTIONAL = ("common_deps", "provenance", "sources", "option")
+# ``sources`` (a Cell, a component): the compile units that the build of the package compiles into
+# its kernels library, once each. Everything else native in the directory is a header. A component
+# may name the build option without which it is left out (``option: ck``).
+COMPILE_UNIT_SUFFIXES = (".cu", ".cpp", ".cc")
+BUILD_OPTIONS = ("ck",)
 STATUSES = ("active", "archived")
 PROVENANCE_KINDS = ("new", "migrated", "external-library-adapter")
 NOT_AN_OWNER = ("unconfirmed", "unknown", "none", "nobody", "tbd", "todo")
@@ -164,10 +170,6 @@ class Cell:
         """The operand layouts of the Cell (empty where the operation has only one)."""
         layout = self.manifest.get("layout")
         return [] if layout is None else list(layout) if isinstance(layout, list) else [layout]
-
-    @property
-    def legacy_deps(self):
-        return list(self.manifest.get("legacy_deps") or [])
 
     @property
     def abis(self):
@@ -274,14 +276,16 @@ def validate(manifest, path, root=PACKAGE_ROOT):
             if os.path.islink(os.path.join(dirpath, n))
         ]
     errors += _entry_errors(manifest, path) + _build_errors(manifest)
+    errors += _sources_errors(manifest, path, "Cell", inside="src")
     harness = manifest.get("harness")
     if "harness" in manifest and not (isinstance(harness, str) and harness.isidentifier()):
         errors.append(f"harness {harness!r} must be the name of a harness module ({HARNESS}/<harness>.py)")
-    if "supports" in manifest and _python_ref_error(manifest["supports"], path):
-        errors.append("supports " + _python_ref_error(manifest["supports"], path))
+    for key in ("supports", "explain"):
+        if key in manifest and _python_ref_error(manifest[key], path):
+            errors.append(f"{key} " + _python_ref_error(manifest[key], path))
     for key in ("tests", "benchmarks"):
         errors += _files_errors(key, manifest[key], path)
-    errors += _owner_errors(manifest["owner"]) + _deps_errors(manifest) + _legacy_errors(manifest)
+    errors += _owner_errors(manifest["owner"]) + _deps_errors(manifest)
     if "description" in manifest and not isinstance(manifest["description"], str):
         errors.append("description must be text")
     if manifest.get("status", "active") not in STATUSES:
@@ -455,6 +459,147 @@ def _build_errors(manifest):
     return errors
 
 
+def _patterns(manifest):
+    """The ``sources`` of a manifest, or nothing when they are not a list of strings (reported by
+    the validation of that manifest)."""
+    sources = manifest.get("sources")
+    return sources if _strings(sources) else []
+
+
+def _unit_files(base, patterns):
+    """The files that ``sources`` names under ``base``: paths, or glob patterns of one directory."""
+    files = []
+    for pattern in patterns:
+        found = sorted(base.glob(pattern)) if any(c in pattern for c in "*?[") else [base / pattern]
+        files += [f for f in found if f not in files]
+    return files
+
+
+def _sources_errors(manifest, path, what, inside=None):
+    """``sources``: compile units of the directory (for a Cell, under src/), each named once, and not
+    also built by the Cell's own ``build``."""
+    sources = manifest.get("sources")
+    if sources is None:
+        return []
+    if not _strings(sources) or not sources:
+        return [f"sources must be a nonempty list of compile units of the {what}"]
+    errors, path = [], Path(path)
+    for pattern in sources:
+        if _relative_file_error(pattern):
+            errors.append(f"sources: {pattern} " + _relative_file_error(pattern))
+        elif inside and PurePosixPath(pattern).parts[0] != inside:
+            errors.append(f"sources: {pattern} must be under {inside}/")
+        elif PurePosixPath(pattern).suffix not in COMPILE_UNIT_SUFFIXES:
+            errors.append(f"sources: {pattern} is not a compile unit ({', '.join(COMPILE_UNIT_SUFFIXES)})")
+        elif not [f for f in _unit_files(path, [pattern]) if f.is_file()]:
+            errors.append(f"sources: {pattern} not found")
+    names = [f.relative_to(path).as_posix() for f in _unit_files(path, sources)] if not errors else []
+    steps = manifest.get("build") or []
+    steps = [steps] if isinstance(steps, str) else steps
+    for name in names:
+        if any(name in step for step in steps if isinstance(step, str)):
+            errors.append(f"sources: {name} is also compiled by build (one build per compile unit)")
+    return errors
+
+
+def native_units(root=PACKAGE_ROOT):
+    """``[(file, owner, option)]``: every compile unit that the components and the Cells under
+    ``root`` declare (``sources``), in a fixed order. ``owner`` is ``common/<component>`` or a kernel
+    ID; ``option`` the build option of a component, or None. The build of the package compiles
+    exactly these into its kernels library, so a new Cell or component joins it by its manifest."""
+    root, units = Path(root), []
+
+    def _yaml_or_empty(path):  # a manifest that cannot be read is reported where it is validated
+        try:
+            manifest = _yaml(path)
+        except CellError:
+            return {}
+        return manifest if isinstance(manifest, dict) else {}
+
+    for component in component_paths(root):
+        manifest = _yaml_or_empty(root / COMMON / component / COMPONENT)
+        for file in _unit_files(root / COMMON / component, _patterns(manifest)):
+            units.append((file, f"{COMMON}/{component}", manifest.get("option")))
+    for manifest_file in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
+        manifest = _yaml_or_empty(manifest_file)
+        kernel_id = manifest_file.parent.relative_to(root / KERNELS).as_posix()
+        for file in _unit_files(manifest_file.parent, _patterns(manifest)):
+            units.append((file, kernel_id, None))
+    return units
+
+
+def native_include_dirs(root=PACKAGE_ROOT):
+    """The directories whose headers native sources include by file name: every component that holds
+    native files."""
+    root = Path(root)
+    return [
+        root / COMMON / component
+        for component in component_paths(root)
+        if any(p.suffix in NATIVE_SUFFIXES for p in (root / COMMON / component).rglob("*") if p.is_file())
+    ]
+
+
+def package_files(root=PACKAGE_ROOT):
+    """What a package of ``root`` must carry besides its Python packages, relative to ``root``: the
+    files of the Cells (their directories are not packages), the harnesses, and what a component
+    holds besides modules. File by file, because a build writes beside the sources: what hipify
+    generates (``x_hip.h``, ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
+    root = Path(root)
+    files = [root / KERNELS / "README.md", root / COMMON / "README.md"]
+    files += sorted((root / KERNELS).glob("*/README.md"))
+    files += sorted((root / KERNELS).glob(f"*/{HARNESS}/*.py"))
+    for manifest in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
+        files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
+    for component in component_paths(root):
+        files += sorted(
+            p for p in (root / COMMON / component).rglob("*") if p.is_file() and p.suffix != ".py"
+        )
+    return [
+        f.relative_to(root).as_posix()
+        for f in files
+        if f.is_file()
+        and not {"__pycache__", "_built"} & set(f.parts)
+        and f.suffix not in (".pyc", ".so")
+        and not _generated_by_hipify(f)
+    ]
+
+
+def native_errors(root=PACKAGE_ROOT):
+    """What would make the one build ambiguous: a compile unit declared twice, and two headers of the
+    include directories with one file name."""
+    root, errors, seen = Path(root), [], {}
+    for file, owner, _ in native_units(root):
+        if file in seen:
+            errors.append(
+                f"{file.relative_to(root).as_posix()} is a compile unit of {seen[file]} and of {owner}"
+            )
+        seen[file] = owner
+    names = {}
+    for directory in native_include_dirs(root):
+        for header in sorted(directory.iterdir()):
+            if (
+                header.is_file()
+                and header.suffix in NATIVE_SUFFIXES
+                and header.suffix not in COMPILE_UNIT_SUFFIXES
+            ):
+                if _generated_by_hipify(header):
+                    continue
+                names.setdefault(header.name, []).append(directory.relative_to(root).as_posix())
+    errors += [
+        f"header {name} is in {' and '.join(where)}: headers of components are included by file name"
+        for name, where in sorted(names.items())
+        if len(where) > 1
+    ]
+    return errors
+
+
+def _generated_by_hipify(path):
+    """Whether a build wrote ``path`` beside its source (``x_hip.h`` from ``x.h``, ``x.hip`` from ``x.cu``)."""
+    if path.suffix == ".hip":
+        return path.with_suffix(".cu").is_file()
+    return path.stem.endswith("_hip") and path.with_name(path.name.replace("_hip.", ".")).is_file()
+
+
 def _files_errors(key, value, path):
     if not _strings(value) or not value:
         return [f"{key} must be a nonempty list of files of the Cell"]
@@ -479,21 +624,6 @@ def _deps_errors(manifest):
         return []
     return [
         f"common_deps must be a list of distinct component paths relative to {COMMON}/ (like flydsl/buffer_ops)"
-    ]
-
-
-def _legacy_errors(manifest):
-    deps = manifest.get("legacy_deps", [])
-    ok = _strings(deps) and all(_MODULE.fullmatch(d) for d in deps) and len(set(deps)) == len(deps)
-    reserved = (f"{PACKAGE}.{KERNELS}", f"{PACKAGE}.{COMMON}")
-    if not ok or not all(d.startswith(PACKAGE + ".") for d in deps):
-        return [
-            f"legacy_deps must be a list of distinct modules of {PACKAGE} (like {PACKAGE}.flydsl.utils.prims)"
-        ]
-    return [
-        f"legacy_deps: {d} is not legacy code (a Cell is never a dependency; a component goes in common_deps)"
-        for d in deps
-        if d == reserved[0] or d.startswith(reserved[0] + ".")
     ]
 
 
@@ -645,6 +775,8 @@ def validate_component(manifest):
         return errors
     if not isinstance(manifest["description"], str) or not manifest["description"].strip():
         errors.append("description must say what the component provides")
+    if "option" in manifest and manifest["option"] not in BUILD_OPTIONS:
+        errors.append(f"option must be one of {list(BUILD_OPTIONS)}")
     return errors + _owner_errors(manifest["owner"]) + _deps_errors(manifest)
 
 
@@ -747,17 +879,11 @@ def role_of(rel, manifest=None):
     return "src"
 
 
-def _legacy_ok(module, declared):
-    """Whether importing ``module`` is covered by a declared legacy dependency: the dependency itself,
-    something inside it, or a package on the way to it."""
-    return any(module == d or module.startswith(d + ".") or d.startswith(module + ".") for d in declared)
-
-
 def import_errors(root, base, own, allowed, what, manifest=None):
     """The boundary violations of the Python files under ``base`` (a Cell or a component), whose own
     package is ``own``: a relative import that leaves the directory, a component used without being
     in ``allowed`` (its declared ``common_deps``), and for implementation code an import of another
-    Cell or of the Cell tools, or of other ``primus_turbo`` code that ``legacy_deps`` does not list.
+    Cell, of the Cell tools or of any other ``primus_turbo`` code.
     A Cell's tests may import other implementations to compare with, and its benchmarks other Cells
     as baselines. Imports built from strings at run time are not seen."""
     errors, kernels, common = [], f"{PACKAGE}.{KERNELS}", f"{PACKAGE}.{COMMON}"
@@ -785,11 +911,10 @@ def import_errors(root, base, own, allowed, what, manifest=None):
                 if component not in allowed:
                     errors.append(f"{label}: uses {COMMON}/{component} without declaring it in common_deps")
             elif what == "Cell" and isolated and module.startswith(PACKAGE + "."):
-                if not _legacy_ok(module, (manifest or {}).get("legacy_deps") or []):
-                    errors.append(
-                        f"{label}: imports {module} without declaring it in legacy_deps (code of "
-                        f"{PACKAGE} outside {KERNELS}/ and the components)"
-                    )
+                errors.append(
+                    f"{label}: imports {module} (a Cell's src/ uses its own files, the components in "
+                    "common_deps and external libraries)"
+                )
     return list(dict.fromkeys(errors))
 
 
@@ -843,12 +968,6 @@ def boundary_errors(cell):
             load_component(dep, cell.root)
         except CellError as e:
             errors.append(f"{cell.kernel_id}: common_deps: {e}")
-    for dep in cell.legacy_deps:
-        target = cell.root.joinpath(*dep.split(".")[1:])
-        if not (target.is_dir() or target.with_suffix(".py").is_file()):
-            errors.append(f"{cell.kernel_id}: legacy_deps: no module {dep}")
-        elif _component_of(cell.root, dep.split(".")[2:]) and dep.startswith(f"{PACKAGE}.{COMMON}."):
-            errors.append(f"{cell.kernel_id}: legacy_deps: {dep} is a component; list it in common_deps")
     allowed = set(cell.common_deps)
     errors += import_errors(cell.root, cell.path, cell.module, allowed, "Cell", cell.manifest)
     return errors + include_errors(cell.root, cell.path, cell.kernel_id, allowed, "Cell", cell.manifest)
@@ -1076,7 +1195,7 @@ def check(root=PACKAGE_ROOT):
     """Every violation of the Cell and component contracts under ``root``, as error strings: files
     under ``kernels/`` that are in no Cell, Cells without a manifest, invalid manifests, undeclared,
     missing or cyclic components, implementation code reaching into another Cell (Python imports and
-    native includes) or into undeclared legacy code, Cells that do not use the shape fields, layouts
+    native includes) or into other code of the package, Cells that do not use the shape fields, layouts
     and precisions of their operator's harness (or, without one, the shape fields of the operator's
     other Cells), harnesses with an import they must not have, unreadable or incomplete records, and anything under ``common/`` depending on a
     Cell."""
@@ -1092,7 +1211,11 @@ def check(root=PACKAGE_ROOT):
     components, graph = component_paths(root), {}
     for path in components:
         try:
-            graph[path] = list(load_component(path, root).get("common_deps") or [])
+            component = load_component(path, root)
+            graph[path] = list(component.get("common_deps") or [])
+            errors += [
+                f"{COMMON}/{path}: {e}" for e in _sources_errors(component, root / COMMON / path, "component")
+            ]
         except CellError as e:
             errors.append(str(e))
     for path, deps in graph.items():
@@ -1103,6 +1226,10 @@ def check(root=PACKAGE_ROOT):
         errors += import_errors(root, root / COMMON / path, own, {path, *deps}, "component")
         errors += include_errors(root, root / COMMON / path, None, {path, *deps}, "component")
     errors += cycle_errors(graph)
+    try:
+        errors += native_errors(root)
+    except CellError as e:
+        errors.append(str(e))
     # the rest of common/ (the existing utilities) depends on no Cell either
     inside = tuple(f"{p}/" for p in components)
     common = root / COMMON

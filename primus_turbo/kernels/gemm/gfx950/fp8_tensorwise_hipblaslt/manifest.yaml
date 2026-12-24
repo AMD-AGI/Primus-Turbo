@@ -27,8 +27,10 @@ entry:
   nn: libgemm_fp8_hipblaslt.so:gemm_nn
   tn: libgemm_fp8_hipblaslt.so:gemm_tn
 build: >-
-  "$HIPCC" $ARCH_FLAGS -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -I"$ROCM_HOME/include" src/gemm.cpp
+  "$HIPCC" $ARCH_FLAGS -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -I"$COMMON/hip/hipblaslt_matmul"
+  -I"$ROCM_HOME/include" src/gemm.cpp
   -o "$OUT/libgemm_fp8_hipblaslt.so" -L"$ROCM_HOME/lib" -lhipblaslt -lamdhip64
+common_deps: [hip/hipblaslt_matmul]
 supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_correctness.py]
@@ -36,16 +38,17 @@ benchmarks: [benchmark/bench.py]
 description: >-
   The hipBLASLt FP8 GEMM that production uses for BackendType.HIPBLASLT with per-tensor scales
   (hipblaslt_gemm_fp8, TENSORWISE), as a Cell of its own: the matmul call of
-  csrc/kernels/gemm/hipblaslt_gemm.cu with the scalar scale mode, in a library that this Cell
+  common/hip/hipblaslt_matmul/hipblaslt_gemm.cu with the scalar scale mode, in a library that this Cell
   builds, with a C entry per layout. E4M3 operands and a bf16 output only; E5M2 and mixed
   operands, an fp16 or fp32 output, accumulation into out and the MX block scales are other
-  contracts and not in this Cell. The production path is unchanged.
+  contracts and not in this Cell. The matmul is
+  the component hip/hipblaslt_matmul, which production calls too.
 provenance:
   kind: external-library-adapter
   upstream: Primus-Turbo
   upstream_revision: 2875775ce089f7353838f51f1e79dc6a8e788e4d
   upstream_paths:
-    - csrc/kernels/gemm/hipblaslt_gemm.cu
+    - common/hip/hipblaslt_matmul/hipblaslt_gemm.cu
     - csrc/pytorch/gemm/hipblaslt_gemm.cpp
   changes: >-
     E4M3 operands, bf16 output, beta = 0, out always given; C entries per layout instead of

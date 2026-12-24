@@ -11,7 +11,7 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-# Copied unchanged from primus_turbo/flydsl/utils/gemm_helper_stock.py (see provenance in the
+# Copied unchanged from primus_turbo/common/flydsl/gemm_tile/gemm_helper.py (see provenance in the
 # manifest). Loaders, LDS layout and swizzle, MFMA scheduling and store helpers shape the GEMM
 # pipeline, so the Cell keeps its own copy; the buffer and atomic primitives they use are imported.
 

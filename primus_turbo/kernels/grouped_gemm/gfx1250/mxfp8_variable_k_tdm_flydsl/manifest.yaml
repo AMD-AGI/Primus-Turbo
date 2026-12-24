@@ -30,6 +30,7 @@ entry:
   variable_k: src/entry.py:grouped_gemm_variable_k
   variable_k_into: src/entry.py:grouped_gemm_variable_k_into
 supports: src/supports.py:supports
+explain: src/config.py:explain
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]

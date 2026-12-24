@@ -1,6 +1,9 @@
 owner: turbo-core
 description: >-
-  Basics every HIP kernel source needs: the GPU architecture of the build and of the current device (arch.h), the check and error macros (macros.h) and the host / device function qualifiers (platform.h). Headers only; add -I$COMMON/hip/base and include them by file name.
+  Basics every HIP kernel source needs: the GPU architecture of the build and of the current device
+  (arch.h), the check and error macros (macros.h), the host / device function qualifiers
+  (platform.h) and small host utilities: rounding up, a fixed array, division by a constant
+  (turbo_common.h). Headers only; include them by file name.
 provenance:
   kind: migrated
   upstream: AMD-AGI/Primus-Turbo
@@ -9,3 +12,4 @@ provenance:
     - csrc/include/primus_turbo/arch.h
     - csrc/include/primus_turbo/macros.h
     - csrc/include/primus_turbo/platform.h
+    - csrc/include/primus_turbo/common.h

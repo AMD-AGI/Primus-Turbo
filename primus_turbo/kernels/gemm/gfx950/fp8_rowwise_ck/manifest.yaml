@@ -25,7 +25,7 @@ entry:
   nn: libgemm_fp8_rowwise_ck.so:gemm_nn
   tn: libgemm_fp8_rowwise_ck.so:gemm_tn
 build: bash src/build.sh
-common_deps: [hip/base]
+common_deps: [hip/ck_gemm, hip/base]
 supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_correctness.py]
@@ -33,12 +33,12 @@ benchmarks: [benchmark/bench.py]
 description: >-
   The Composable Kernel (ck_tile) quantized GEMM of production's CK backend
   (BackendType.CK of the FP8 GEMM), for one scale per output row and column (ROWWISE), E4M3 operands and a bf16 output, as a
-  Cell: the kernel template, the tile configurations and the instance selection are copies in
-  this Cell, compiled into a library of its own with a C entry. It needs the Composable Kernel
+  Cell: the kernel template, the tile configurations, the instance selection and the launch are
+  the component hip/ck_gemm, which production compiles too; the Cell adds a C entry. It needs the Composable Kernel
   headers of a source checkout to build (3rdparty/composable_kernel). Production also compiles
   E5M2 and mixed operands, an fp16 output and the per-tensor and block-wise scale layouts; those
   are other contracts and not in this Cell. The limits on n and m are narrower than production's
-  and are measured: on gfx950 the copied kernel, like the production one, leaves the last element
+  and are measured: on gfx950 the kernel leaves the last element
   unwritten for an odd n and returns wrong, non-repeatable values on many other shapes whose n is
   no multiple of 8 (and, for TN, whose m is no multiple of 4); inside the limits all 5174 swept
   shapes matched the reference. The kernel is not changed here.
@@ -55,5 +55,5 @@ provenance:
     - csrc/kernels/gemm/ck/instantiations/ck_gemm_kernel_fp8_e4m3_bf16_gfx950.cu
     - csrc/pytorch/gemm/ck_gemm.cpp
   notes: >-
-    The headers, the factory and the instantiation file are copies; the factory keeps only the
-    explicit instantiation of E4M3 x E4M3 -> bf16, and src/gemm.cu is new (the launcher).
+    The kernel sources became the component hip/ck_gemm, shared with production; src/gemm.cu is the
+    launcher with the C entries, and the build compiles only E4M3 x E4M3 -> bf16.

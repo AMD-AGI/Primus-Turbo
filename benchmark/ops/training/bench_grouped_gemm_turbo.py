@@ -33,11 +33,6 @@ from primus_turbo.pytorch.core.low_precision import (
 GRANULARITY_CONFIG_MAP = {
     "tensorwise": Float8QuantConfig(format=Format.E4M3, granularity=ScalingGranularity.TENSORWISE),
     "rowwise": Float8QuantConfig(format=Format.E4M3, granularity=ScalingGranularity.ROWWISE),
-    "blockwise": Float8QuantConfig(
-        format=Format.E4M3,
-        granularity=ScalingGranularity.BLOCKWISE,
-        block_size=128,
-    ),
 }
 
 
@@ -303,7 +298,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--granularity",
         type=str,
-        choices=["tensorwise", "rowwise", "blockwise"],
+        choices=["tensorwise", "rowwise"],
         default="tensorwise",
         help="FP8 scaling granularity (only used when dtype=fp8, default: tensorwise)",
     )

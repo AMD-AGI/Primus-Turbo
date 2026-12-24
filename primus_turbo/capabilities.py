@@ -11,10 +11,10 @@ this Primus-Turbo have feature X for architecture Y", instead of looking for a d
 or importing an internal module::
 
     from primus_turbo import capabilities
-    capabilities.has("mega_moe.bf16", arch="gfx1250")
+    capabilities.has("gemm.flydsl.bf16", arch="gfx1250")
     capabilities.features("gfx1250")          # {feature: bool}
 
-    python -m primus_turbo.capabilities --arch gfx1250 mega_moe.bf16   # prints True / False
+    python -m primus_turbo.capabilities --arch gfx1250 gemm.flydsl.bf16   # prints True / False
 
 The answers come from the architecture manifests (``primus_turbo/arch/<arch>.py``): a feature
 is available when what its manifest names (module files, and for a feature that needs build

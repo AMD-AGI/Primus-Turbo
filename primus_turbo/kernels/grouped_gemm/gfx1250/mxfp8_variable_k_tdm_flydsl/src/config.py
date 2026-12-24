@@ -182,6 +182,13 @@ _TABLE: dict = {
 _MAX_EXPERTS = dict.fromkeys([(6144, 6144), (6144, 3072)], 32)
 
 
+def _entry(M: int, N: int, T: int, bf16_out: bool, G: int, beta1: bool) -> tuple | None:
+    """``(row bound, config)`` of ``_TABLE`` for the call, or None."""
+    if not G or not bf16_out or beta1 or G > _MAX_EXPERTS.get((M, N), G):
+        return None
+    return next((e for e in _TABLE.get((M, N), ()) if T // G <= e[0]), None)
+
+
 def pick_config(
     M: int, N: int, T: int, bf16_out: bool = True, G: int = 0, beta1: bool = False
 ) -> MXGemmConfig:
@@ -189,10 +196,9 @@ def pick_config(
     writes bf16 without accumulating, as the entries were measured (the row bounds are host values: no sync); else, or
     where the rows are past the key's last bound or ``G`` is above its ``_MAX_EXPERTS``, the rule: persistent, in 2x2
     clusters except a narrow N into bf16 (N <= 2048: 1x1)."""
-    if G and bf16_out and not beta1:
-        cfg = next((c for bound, c in _TABLE.get((M, N), ()) if T // G <= bound), None)
-        if cfg is not None and G <= _MAX_EXPERTS.get((M, N), G):
-            return cfg
+    entry = _entry(M, N, T, bf16_out, G, beta1)
+    if entry:
+        return entry[1]
     if (M, N) == (8192, 4096) and not bf16_out:
         # Muse Spark's fc1 wgrad accumulating into its fp32 main_grad ([G, 8192, 4096]): the kpair-1 pipeline without a
         # cluster is 4-14 % faster than the 2 x 2 pick (fc2's [G, 4096, 4096] keeps it: 0 to -6 %).
@@ -203,3 +209,13 @@ def pick_config(
         return C(256, 256, 4, 1, 2, 4)
     c = 1 if N <= 2048 and bf16_out else 2
     return C(256, 256, 2, 2, c, c, persist=True)
+
+
+def explain(shape: dict, precision: str, accumulate: bool = False) -> dict:
+    """For ``python -m primus_turbo.kernels explain``: the configuration a call of ``shape`` runs into a bf16 out, and where it is from.
+    The entry may still shrink it for operands it cannot read past the end of."""
+    g, m, n, k = (shape[f] for f in "gmnk")
+    entry = _entry(m, n, k, True, g, accumulate)
+    source = f"_TABLE[{(m, n)}], up to {entry[0]} rows" if entry else "rule"
+    config = pick_config(m, n, k, True, g, accumulate)
+    return {"rows per expert": k // g, "source": source, "config": config._asdict()}

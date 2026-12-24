@@ -49,7 +49,7 @@ def _load_mxfp4_flydsl_kernel(require_gfx950=False):
         pytest.importorskip("flydsl")
 
     # Once gfx950 is supported, an internal import failure must fail the test.
-    from primus_turbo.flydsl.quantization import mxfp4_quant_kernel
+    from primus_turbo.common.flydsl.quantization import mxfp4_quant_kernel
 
     return mxfp4_quant_kernel
 
@@ -1128,7 +1128,7 @@ def test_mxfp4_2d_block_weight_one_pass_matches_hip(shape):
     weight shapes, including K = 2880, whose padded tile (Kp = 2944) is partly pad."""
     _load_mxfp4_flydsl_kernel(require_gfx950=True)
     # The stock module directly: it is the one that dispatches 2D-block weights to wq2d.
-    from primus_turbo.flydsl.quantization import mxfp4_quant_kernel_stock as kernel
+    from primus_turbo.common.flydsl.quantization import mxfp4_quant_kernel as kernel
 
     recipe = ScalingRecipe(use_2d_block=True)
     N, K = shape[-2], shape[-1]
@@ -1168,7 +1168,7 @@ def test_mxfp4_scale_rounding_hip_rejects_invalid_mode():
 def test_grouped_mxfp4_scale_rounding_flydsl_matches_hip():
     """Irregular and empty K=256 groups preserve HIP bytes with and without RHT."""
     _load_mxfp4_flydsl_kernel(require_gfx950=True)
-    from primus_turbo.flydsl.quantization import mxfp4_grouped_quant
+    from primus_turbo.common.flydsl.quantization import mxfp4_grouped_quant
 
     scale_rounding_mode = 2
     group_lens_values = (0, 1, 255, 257, 511, 513)
@@ -1320,7 +1320,7 @@ def test_mxfp4_dense_dual_covers_every_eligible_row():
     if (props.major, props.minor) != (9, 5):
         pytest.skip("FlyDSL MXFP4 quantization requires gfx950")
 
-    from primus_turbo.flydsl.quantization import mxfp4_quant_kernel as kernel
+    from primus_turbo.common.flydsl.quantization import mxfp4_quant_kernel as kernel
 
     torch.manual_seed(42)
     x = torch.randn((128, 256), device="cuda", dtype=torch.bfloat16)
@@ -1543,7 +1543,7 @@ def test_quantize_mxfp8_dual_flydsl_fake_matches_the_real_outputs(shape, row_2d,
 @pytest.mark.parametrize("row_2d, col_2d", [(False, False), (True, True)], ids=["1d", "2d"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_quantize_mxfp8_impl_dual_gives_the_flydsl_bytes_eager_and_compiled(row_2d, col_2d, dtype):
-    from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import quant_mxfp8_raw
+    from primus_turbo.common.flydsl.quantization.mxfp8_quant_flydsl import quant_mxfp8_raw
     from primus_turbo.pytorch.core.low_precision import MXFP8_BLOCK_SIZE, float8_e4m3
     from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp8_impl
 
@@ -1684,7 +1684,7 @@ def test_quantize_mxfp4_dual_flydsl_fake_matches_the_real_outputs(shape, flags):
 def test_quantize_mxfp4_impl_dual_gives_the_flydsl_bytes_eager_and_compiled(
     shape, flags, scale_rounding_mode
 ):
-    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
+    from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
     from primus_turbo.pytorch.core.low_precision import MXFP4_BLOCK_SIZE
     from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp4_impl
 

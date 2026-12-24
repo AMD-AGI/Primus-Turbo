@@ -117,7 +117,7 @@ def _merge_units(
     merged = out[: rows * total * unit].view(rows, total, unit)
     words = [_words(part, (rows, size)) for part, size in zip(parts, plan.sizes)]
     if unit % 8 == 0 and all(w is not None for w in words):
-        from primus_turbo.triton.grouped_gemm.grouped_gemm_wgrad_merge_kernel import (
+        from primus_turbo.common.triton.grouped_rows.wgrad_merge import (
             merge_units,
         )
 

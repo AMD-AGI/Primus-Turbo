@@ -39,14 +39,14 @@ description: >-
   256 x 256 on 2 x 4 waves, two LDS stages per operand half filled two K steps ahead, both operands
   transposed while they are read from LDS, MFMA 16x16x32, one workgroup per tile, the longest groups
   first, a K loop whose length is read on the GPU. Production: the FLYDSL backend of the bf16 variable-K
-  grouped GEMM on gfx950 (the default is TRITON). Needs flydsl.
+  grouped GEMM on gfx950, its default. Needs flydsl.
 provenance:
   kind: migrated
   upstream: Primus-Turbo
   upstream_revision: 61a0dcb5d098ae24a7af009d6fb9e505bc87cefa
   upstream_paths:
     - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel.py
-    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/flydsl/utils/gemm_helper.py
   changes: >-
     src/kernel.py is the variable-K half of grouped_gemm_bf16_kernel.py without the hooks of the
     kernels fused with communication, src/helpers.py what it uses of the helpers. What is left compiles

@@ -10,7 +10,7 @@ Kernel signature (``frameworks: [pytorch]``, ``abi: python``)::
 
     fn(a, a_scale_inv, b, b_scale_inv, out) -> None
 
-``a`` and ``b`` are 2-D torch tensors of dtype ``torch.float8_e4m3fn`` on one GPU, with the shapes
+``a`` and ``b`` are 2-D torch tensors of dtype E4M3 (``_fp8.e4m3``) on one GPU, with the shapes
 of the layout (``LAYOUTS``); ``a_scale_inv`` and ``b_scale_inv`` are float32 tensors of shape
 ``(1,)`` on the same GPU, the factors that turn the stored FP8 values back into real ones; ``out``
 is bfloat16, preallocated and overwritten. The kernel is enqueued on torch's current stream and
@@ -31,6 +31,7 @@ The constants below are literals: ``python -m primus_turbo.kernels check`` reads
 importing this module, and holds the manifests of the Cells of this operator to them.
 """
 
+from primus_turbo.kernels.gemm._harness import _fp8
 from primus_turbo.kernels.gemm._harness import gemm as _gemm
 
 FIELDS = ("m", "n", "k")
@@ -52,7 +53,6 @@ PROTOCOL = {
     "rounds": 9,
     "order": "interleaved, reversed every other round",
 }
-FP8_MAX = 448.0  # the largest finite E4M3 value
 
 
 def _precision(precision):
@@ -65,12 +65,10 @@ def flops(shape):
 
 
 def quantize(x):
-    """``(x_fp8, scale_inv)``: ``x`` scaled so that its largest magnitude is ``FP8_MAX`` and rounded
+    """``(x_fp8, scale_inv)``: ``x`` scaled so that its largest magnitude is the largest finite E4M3 value and rounded
     to E4M3, and the float32 factor of shape ``(1,)`` with ``x ~ x_fp8 * scale_inv``."""
-    import torch
-
-    scale_inv = (x.abs().max().clamp_min(1e-12) / FP8_MAX).to(torch.float32).reshape(1)
-    return (x / scale_inv).to(torch.float8_e4m3fn), scale_inv
+    scale_inv = _fp8.scale_of(x.abs().max()).reshape(1)
+    return _fp8.to_fp8(x, scale_inv), scale_inv
 
 
 def inputs(shape, layout="NT", precision="fp8_e4m3", seed=0, device=None):

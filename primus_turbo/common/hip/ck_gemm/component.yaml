@@ -1,0 +1,19 @@
+owner: turbo-core
+description: >-
+  The FP8 GEMM of the Composable Kernel (ck_tile): tile configurations, instance selection per shape
+  and launch, for gfx942 and gfx950 (ck_gemm.h, ck_gemm_fp8_run). An adapter of an external library:
+  the kernel itself is ck_tile's. ck_gemm_fp8.h is what a framework binding calls; ck_gemm_fp8.cu
+  holds its instantiations, instantiations/ one compile unit per operand types and architecture.
+  PRIMUS_TURBO_CK_GEMM_E4M3_BF16_ONLY keeps E4M3 x E4M3 -> bf16 alone. Needs the Composable Kernel
+  headers of a source checkout.
+sources:
+  - ck_gemm_fp8.cu
+  - ck_gemm_kernel_instance_factory.cu
+  - "instantiations/*.cu"
+option: ck
+common_deps: [hip/base]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: 2875775c
+  paths: [csrc/kernels/gemm/ck, csrc/kernels/gemm/ck_gemm.cu]

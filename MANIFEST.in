@@ -7,13 +7,17 @@ include requirements.txt
 include .gitmodules
 
 recursive-include tools *.py
-recursive-include csrc *
 recursive-include primus_turbo *.py
-# Kernel Cells: manifests, native sources, licenses and records (see KERNEL_CELL_PACKAGE_DATA in setup.py).
+# Native sources live with their owner: a Cell (kernels/<operator>/<arch>/<cell>/src), a component
+# (common/<technology>/<component>) or a framework binding (pytorch/bindings, jax/bindings).
+recursive-include primus_turbo *.h *.hpp *.cuh *.cu *.cpp *.cc
+# Kernel Cells: manifests, sources, licenses and records (kernel_cell_package_data in setup.py).
 recursive-include primus_turbo/kernels *
 recursive-include primus_turbo/common *.yaml *.md LICENSE
 recursive-exclude primus_turbo/kernels *.pyc
 prune primus_turbo/kernels/*/*/*/_built
+# What hipify writes beside a source when the extensions are built.
+global-exclude *.hip *_hip.h *_hip.hpp *_hip.cuh *_hip.cpp *_hip.cu
 recursive-include 3rdparty/composable_kernel/include *
 recursive-include 3rdparty/hipify_torch/hipify_torch *
 recursive-include 3rdparty/hipkittens/include *

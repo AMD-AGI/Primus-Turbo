@@ -29,6 +29,7 @@ entry:
   nt: src/entry.py:gemm_nt
   nt_into: src/entry.py:gemm_nt_into
 supports: src/supports.py:supports
+explain: src/config.py:explain
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]

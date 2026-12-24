@@ -1,0 +1,219 @@
+# Architecture
+
+The unit of kernel work is the **Kernel Cell**. Two operator families are built from it on this
+branch, dense GEMM and grouped GEMM. This page answers three questions in order: where code lives, how it is
+built, and how it is used. The rest explains the Cell, its tests and its benchmarks.
+
+## 1. Layout
+
+```text
+primus_turbo/
+  pytorch/                          the PyTorch front end
+    ops/  modules/                  public operators and layers (turbo.ops.gemm ...), autograd
+    kernels/<operator>/             backend dispatch: which kernel takes a call
+    core/                           backend registry, auto-tune, quantization configs
+    bindings/                       C++: registers the torch operators, converts their tensors
+  jax/                              the JAX front end
+    lax/  primitive/  core/         public functions and JAX primitives
+    bindings/                       C++: the FFI handlers
+  kernels/                          Kernel Cells and the tools that read them
+    <operator>/_harness/            what correct means and how time is measured, per call signature
+    <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
+  common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
+  arch/  capabilities.py            what each architecture has, for other repositories to ask
+tests/                              the public operators and the tooling
+benchmark/                          the GEMMs of whole models through the public operators
+tools/  setup.py  MANIFEST.in       build and packaging
+3rdparty/                           Composable Kernel (submodule)
+docs/  agent/skills/                documentation; skills for coding agents
+```
+
+Every source file has one owner, and it is changed in its owner's directory:
+
+| Code | Owner |
+|---|---|
+| a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
+| source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
+| registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
+| the public API, autograd, and the choice of a kernel | the front end: `pytorch/ops`, `pytorch/kernels`, `jax/lax` |
+
+There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,
+and the build finds them there.
+
+## 2. Build
+
+```text
+pip install --no-build-isolation .        (-e . for development; python setup.py build_ext --inplace)
+   │
+   ├─ libprimus_turbo_kernels.so      every compile unit that a Cell's manifest.yaml or a component's
+   │                                  component.yaml lists under `sources`
+   ├─ primus_turbo/pytorch/_C*.so     primus_turbo/pytorch/bindings/**, linked against the library
+   └─ primus_turbo/jax/_C*.so         primus_turbo/jax/bindings/**   (PRIMUS_TURBO_FRAMEWORK=JAX)
+```
+
+- **No source list in `setup.py`.** A Cell or a component joins the build by naming its compile
+  units in its own manifest (`sources: [src/x.cu]`); everything else native in its directory is a
+  header. `python -m primus_turbo.kernels check` refuses a unit that is declared twice and two
+  headers of one name. A new native kernel therefore changes no build file.
+- **Includes.** A component's headers are included by file name (every component directory is an
+  include directory). A binding names a Cell's header by its path from the repository root.
+- **Architectures.** `GPU_ARCHS="gfx942;gfx950"` chooses the targets (default: the GPUs of the
+  machine). A unit under an `<arch>/` directory, or named `*_<arch>.cu`, is compiled only when
+  that architecture is a target.
+- **Options.** `PRIMUS_TURBO_BUILD_CK=0` leaves out the components that name `option: ck`.
+- **Python kernels** (Triton, FlyDSL) are not built: they compile on their first call.
+- **Packages.** The sdist carries every native source under `primus_turbo/`; a wheel carries the
+  three libraries, the Python, and the manifests, tests and benchmarks of the Cells.
+
+All variables: [Environment variables](./env.md). Every install method: [Install](./install.md).
+
+## 3. Use
+
+**Call an operator.** This is the public interface, and the only one a model needs:
+
+```python
+import torch
+import primus_turbo.pytorch as turbo
+
+y = turbo.ops.gemm(a, w, trans_b=True)               # a [M, K] @ w [N, K].T
+y = turbo.ops.grouped_gemm(a, w, group_lens, trans_b=True)
+```
+
+Operands, precisions and gradients of each operator: [Dense GEMM](./operators/gemm.md),
+[Grouped GEMM](./operators/grouped_gemm.md).
+
+**Choose the kernel.** By default each operator runs its default backend. A process, or a block of
+code, can pin a backend or let each shape find its fastest kernel:
+
+```bash
+PRIMUS_TURBO_GEMM_BACKEND=BF16:TRITON,FP8:CK    # pin per precision
+PRIMUS_TURBO_AUTO_TUNE=1                         # time the candidates of each shape once
+PRIMUS_TURBO_DISPATCH_REPORT=report.json         # which kernel ran each shape
+```
+
+**Call one kernel.** A Cell is callable by its ID, without the dispatch, for measurements and for
+code that has already chosen:
+
+```python
+from primus_turbo import kernels
+
+gemm_nt = kernels.entry("gemm/gfx950/bf16_persistent_triton", "nt")
+gemm_nt(a, w, out)                                    # the contract is in the Cell's manifest
+```
+
+**Work on a kernel.** `python -m primus_turbo.kernels` is the tool: `list`, `new`, `check`,
+`explain`, `run`, `test`, `bench`, `evidence`. The table is under
+[Working on a kernel](#working-on-a-kernel).
+
+## One call, end to end
+
+`turbo.ops.grouped_gemm(a, w, group_lens, trans_b=True)` with bf16 operands on gfx950, with no setting:
+
+| Step | Where |
+|---|---|
+| public operator, autograd | `primus_turbo/pytorch/ops/grouped_gemm.py` |
+| the default backend | `default_grouped_backend` in `primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_utils.py` |
+| the backend that takes the call | `GroupedGEMMFlyDSLBackend` in `primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_impl.py` |
+| the Cell it runs | `grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`, entry `src/entry.py:grouped_gemm_nt_into` |
+| the kernel and the shapes it takes | the Cell's `src/kernel.py` and `src/supports.py` |
+| its tests | the Cell's `tests/test_correctness.py`: `python -m primus_turbo.kernels test grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl` |
+| its benchmark | the Cell's `benchmark/bench.py`: `python -m primus_turbo.kernels bench grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl` |
+
+The backward goes the same way: the gradient of `a` to `bf16_nn_grouped_m_flydsl`, the gradient of
+`w` to `bf16_tn_variable_k_flydsl`. A shape the Cell does not take falls back to a library backend,
+and `PRIMUS_TURBO_DISPATCH_REPORT` says so.
+
+The entry a backend calls is the entry its Cell's tests check and its benchmark times: there is no
+second implementation behind the public operator. A backend never passes a call it accepted to
+another kernel; what a kernel cannot take, it refuses.
+
+## A Kernel Cell
+
+```text
+kernels/<operator>/<arch>/<cell>/
+  manifest.yaml     # the registration: operator, arch, backend, precision, layout, shapes, contract, entry, owner
+  src/              # all of the implementation; entry.py checks the operands and launches
+  tests/            # checks against the harness reference, plus what only this kernel can get wrong
+  benchmark/bench.py   # data only: shapes and baselines; kernels/_bench.py runs it
+  results.jsonl     # appended by --record, never edited; each line names source hash, shape, command
+```
+
+The manifest is the only registration. `python -m primus_turbo.kernels list` reads the manifests,
+`check` holds every Cell to the [rules](../primus_turbo/kernels/README.md), and nothing else in the
+repository names a Cell except the backend that runs it in production.
+
+A **harness** is one call signature with its reference, tolerances and timing protocol, shared by
+all Cells of that signature, whoever wrote them. Grouped GEMM keeps grouped-M (forward, gradient
+of `a`) and variable-K (gradient of `b`) as separate contracts, and separate ones again where the
+operands are stored differently (blocked MXFP8 on gfx1250). Accumulating into `out` is a second
+entry of a variable-K Cell, judged by `check_accumulate`.
+
+**Configuration belongs to the Cell.** A Cell with tuned shapes keeps the table and the rule that
+resolves a shape to a row in `src/config.py` and names its `explain` function in the manifest. One
+implementation serves many workloads; `explain` answers which row a shape takes and where the next
+row begins, without a GPU.
+
+## Working on a kernel
+
+| Step | Command | GPU |
+|---|---|:-:|
+| start a Cell | `python -m primus_turbo.kernels new OPERATOR/ARCH/CELL --harness H --backend B --owner TEAM` | no |
+| static contract | `python -m primus_turbo.kernels check` (also pre-commit and CI) | no |
+| which configuration | `python -m primus_turbo.kernels explain KERNEL_ID FIELD=VALUE ...` | no |
+| one shape | `python -m primus_turbo.kernels run KERNEL_ID FIELD=VALUE ... [--bench]` | yes |
+| the Cell's tests | `python -m primus_turbo.kernels test KERNEL_ID [-- pytest args]` | yes |
+| the Cell's benchmark | `python -m primus_turbo.kernels bench KERNEL_ID [--record]` | yes, alone |
+| what is on record | `python -m primus_turbo.kernels evidence [KERNEL_ID]` | no |
+| native code | `python -m primus_turbo.kernels build [KERNEL_ID]` | no |
+
+Skills for coding agents walk through each kind of change:
+[kernel-develop](../agent/skills/kernel-develop/SKILL.md),
+[kernel-review](../agent/skills/kernel-review/SKILL.md),
+[kernel-optimize](../agent/skills/kernel-optimize/SKILL.md).
+
+## Tests
+
+| Layer | Where | Run |
+|---|---|---|
+| tooling and contracts, no GPU | `tests/pytorch/core/test_kernel_cell.py` and `test_arch.py` | `pytest --noconftest tests/pytorch/core/test_kernel_cell.py` |
+| one Cell against its harness | the Cell's `tests/` | `python -m primus_turbo.kernels test KERNEL_ID` |
+| public operators: forward, gradients, accumulation, dispatch | `tests/pytorch/ops`, `tests/pytorch/modules`, `tests/jax` | `pytest tests/pytorch -n 8` |
+
+A Cell's test skips itself on a GPU of another architecture. In `tests/`, a test runs on gfx1250
+only when it opts in: it is under a `gfx1250/` directory or carries `pytest.mark.gfx1250`.
+
+## Benchmarks
+
+| Question | Tool | Compared with |
+|---|---|---|
+| is this kernel faster than what it replaces, per shape | the Cell's `benchmark/bench.py`, by `kernels bench` | the Cell's baselines, in one interleaved run |
+| one shape, now | `kernels run KERNEL_ID ... --bench` | the same baselines |
+| the GEMMs of whole models through the public operators | [`benchmark/`](../benchmark/README.md) | torch, and the other backends |
+
+Times of different protocols are not compared; a harness names its protocol in every record.
+
+## Library backends
+
+Every kernel of Primus-Turbo's own is a Cell. hipBLASLt and Composable Kernel are libraries: their
+calls are the components `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm` and
+`common/hip/ck_grouped_gemm`, which the front end binds as the HIPBLASLT and CK backends. AITER is a
+Python package that a backend imports.
+
+Five gfx950 Cells of the dense GEMM wrap the same components (`fp8_*_ck`, `*_hipblaslt`) in a library
+that they build themselves (`build:` in the manifest). Those library calls therefore have two launch
+paths on gfx950: the backend of the public operator, and the Cell, which measures the call and can be
+pinned by its ID.
+
+## Why it is built this way
+
+- **One directory per kernel.** A change is reviewed, measured and reverted without reading another
+  kernel. The cost is duplicated algorithm code, which is accepted; only what several production
+  kernels are compiled from is a [component](../primus_turbo/common/README.md).
+- **The manifest is the registration.** Finding the kernels of an operator, an architecture or a
+  team is one command, and adding a kernel cannot conflict with another PR.
+- **One harness per signature.** Nobody defines alone what correct means or how time is measured,
+  and a bug found in one Cell becomes a case every Cell of that signature runs.
+- **Benchmarks are data.** Shapes and baselines are the author's decision; the loop, the checks and
+  the record format are not, so results of different Cells read the same.
+- **Evidence is tied to source.** A record counts only for the hash of the source, components and
+  harness it was made with; after a change `evidence` shows what has to be measured again.

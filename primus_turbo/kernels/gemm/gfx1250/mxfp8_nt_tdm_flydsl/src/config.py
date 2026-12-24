@@ -95,3 +95,12 @@ def pick_config(M: int, N: int, K: int, beta1: bool = False) -> MXGemmConfig:
     elif cfg is None:
         cfg = C(128, 256, 3, 2, 1, 4) if tiles(128, 256) >= 3 * _GRID_CUS // 4 else C(128, 128, 2, 2, 1, 1)
     return C(256, 256, 2, 2, 2, 2, persist=True) if beta1 and cfg.kpair == 1 else cfg
+
+
+def explain(shape: dict, precision: str, accumulate: bool = False) -> dict:
+    """For ``python -m primus_turbo.kernels explain``: the configuration a call of ``shape`` runs into a bf16 out, and where it is from.
+    The entry may still shrink it for operands it cannot read past the end of."""
+    key = (shape["m"], shape["n"], shape["k"])
+    table = "_TABLE_ACC" if accumulate and key in _TABLE_ACC else "_TABLE" if key in _TABLE else None
+    source = f"{table}[{key}]" if table else "rule"
+    return {"source": source, "config": pick_config(*key, accumulate)._asdict()}

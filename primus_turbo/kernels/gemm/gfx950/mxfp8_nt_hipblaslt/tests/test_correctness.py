@@ -53,6 +53,15 @@ def test_matches_the_reference(shape):
     assert result["status"] == "pass", result
 
 
+@pytest.mark.parametrize("out_precision", harness.OUT_PRECISIONS)
+@pytest.mark.parametrize("precision", CELL.precisions)
+@pytest.mark.parametrize("shape", [(256, 256, 512), (272, 1008, 640), (2048, 4096, 4096)], ids=str)
+def test_every_format_and_output(shape, precision, out_precision):
+    m, n, k = shape
+    result = harness.check(ENTRY, {"m": m, "n": n, "k": k}, precision=precision, out_precision=out_precision)
+    assert result["status"] == "pass", result
+
+
 def _operands(m=256, n=48, k=512):
     a, a_scale, b, b_scale = harness.inputs({"m": m, "n": n, "k": k})
     out = torch.full((m, n), 7.0, dtype=torch.bfloat16, device=a.device)
@@ -69,7 +78,7 @@ def test_refuses_what_is_outside_the_contract():
         "k below the range": _operands(k=KMIN - 128) if KMIN > 128 else _operands(k=96),
         "an operand that is not contiguous": (wide[:, ::2], a_scale, b, b_scale, out),
         "a bf16 operand": (a.to(torch.bfloat16), a_scale, b, b_scale, out),
-        "an fp16 output": (a, a_scale, b, b_scale, out.to(torch.float16)),
+        "an fp32 output": (a, a_scale, b, b_scale, out.to(torch.float32)),
         "a scale of bytes": (a, a_scale.view(torch.uint8), b, b_scale, out),
         "a scale of another shape": (a, a_scale[:, :-1].contiguous(), b, b_scale, out),
         "an output of another shape": (a, a_scale, b, b_scale, out[:, :-2].contiguous()),

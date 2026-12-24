@@ -8,7 +8,7 @@ Welcome! We appreciate your interest in contributing to **Primus-Turbo**. This d
   - [Table of Contents](#table-of-contents)
   - [📋 Before You Start](#-before-you-start)
   - [📂 Project Structure](#-project-structure)
-  - [🧩 Kernel File Naming Convention](#-kernel-file-naming-convention)
+  - [🧩 Where a Change Goes](#-where-a-change-goes)
   - [🎨 Code Style \& Linting](#-code-style--linting)
   - [🌿 Branch Naming Convention](#-branch-naming-convention)
     - [Type](#type)
@@ -27,139 +27,66 @@ Before contributing, please:
 
 - If your contribution is significant (new op, backend integration, design refactor), please open an issue first to discuss your approach.
 
-- Make sure you have a working ROCm environment (ROCm ≥ 6.3 recommended, GFX942/GFX950 tested).
+- Make sure you have a working ROCm environment (see [docs/install.md](docs/install.md)); gfx942, gfx950 and gfx1250 are supported.
 
 
 ## 📂 Project Structure
 ```
 Primus-Turbo/
-├── csrc/                  # Core C++/CUDA/HIP sources
-│   ├── include/           # Public headers for kernels & common utilities
-│   ├── kernels/           # Core CUDA/HIP kernel implementations
-│   ├── pytorch/           # PyTorch C++ bindings for custom operators
-│   └── jax/               # JAX C++ bindings (XLA FFI handlers)
 ├── primus_turbo/          # Python package
-│   ├── pytorch/           # PyTorch Python frontend
-│   ├── jax/               # JAX Python frontend
-│   ├── triton/            # Triton kernel implementations
-│   ├── kernels/           # Kernel Cells: independent kernels, <operator>/<arch>/<cell>/
-│   └── common/            # Shared utilities and kernel components
-├── tests/                 # Unit & Integration Tests
-└── benchmark/             # Performance benchmarks
+│   ├── pytorch/           # public operators, autograd, backend dispatch, bindings/ (C++)
+│   ├── jax/               # JAX front end, bindings/ (C++)
+│   ├── kernels/           # Kernel Cells: <operator>/<arch>/<cell>/, and each operator's _harness/
+│   ├── common/            # components several Cells are built from; package utilities
+│   └── arch/              # what each GPU architecture has (primus_turbo.capabilities)
+├── tools/, setup.py       # build: compiles what the manifests of Cells and components list
+├── tests/                 # public operators and tooling (a Cell's tests are in the Cell)
+├── benchmark/             # model shapes through the public operators
+├── docs/                  # usage, architecture, install
+└── agent/                 # skills for coding agents
 ```
 
+How a call reaches a kernel, and what each directory is for: [docs/architecture.md](docs/architecture.md).
 
-## 🧩 Kernel File Naming Convention
 
-> New independent kernels can be added as **Kernel Cells** under
-> `primus_turbo/kernels/<operator>/<arch>/<cell>/`, each with its own manifest, tests and benchmark
-> ([rules](primus_turbo/kernels/README.md), [migration guide](docs/design/kernel_cells.md)).
-> Cells share primitives and knowledge, not kernel implementations: each Cell keeps its own
-> algorithm, duplicated code between Cells is acceptable, and only stable low-level primitives go
-> into `primus_turbo/common/`.
-> The conventions below apply to the existing backend-centric trees, which are unchanged.
+## 🧩 Where a Change Goes
 
-Kernel files follow a uniform **`<op>_<dtype>_<role>.py`** pattern so new kernels
-slot in predictably. Read the name left-to-right: **operation → data type → role**.
+| Change | Where | Read first |
+|---|---|---|
+| a new kernel, or a faster one for some shapes | a new Kernel Cell, `primus_turbo/kernels/<operator>/<arch>/<cell>/` | [Kernel Cell rules](primus_turbo/kernels/README.md), [kernel-develop](agent/skills/kernel-develop/SKILL.md) |
+| a fix or tuning of an existing kernel | that Cell's directory only | the same |
+| code several kernels are built from | a component, in a PR of its own | [components](primus_turbo/common/README.md) |
+| which kernel an operator runs, its arguments or autograd | `primus_turbo/pytorch/ops`, `primus_turbo/pytorch/kernels` | [develop-feature](agent/skills/primus-turbo-develop/develop-feature/SKILL.md) |
+| what correct means or how time is measured | `primus_turbo/kernels/<operator>/_harness/`, in a PR of its own | [Kernel Cell rules](primus_turbo/kernels/README.md) |
 
-| Segment   | Values | Notes |
-|-----------|--------|-------|
-| `<op>`    | `gemm`, `grouped_gemm`, `attention`, `rmsnorm`, `swiglu`, ... | The mathematical operation. **Always first**; matches the containing directory. |
-| `<dtype>` | see below | **Optional** — omit for dtype-agnostic files (e.g. `grouped_gemm_utils.py`). |
-| `<role>`  | `impl`, `kernel`, `utils`, `heuristic` | What the file *is*. **Always last**. |
+One kind of change per PR, and one Cell per PR. A new Cell edits nothing outside its directory.
 
-### Two layers, two `<dtype>` vocabularies (intentional)
-
-The frontend and the FlyDSL kernel layer use `<dtype>` at **different abstraction
-levels** — do not "unify" them, the difference carries meaning:
-
-* **PyTorch frontend** — `primus_turbo/pytorch/kernels/<op>/<op>_<family>_impl.py`.
-  Here `<dtype>` names the **dtype *family* the dispatcher handles**, not one
-  concrete format:
-  * `fp8` → the fp8 family (tensorwise / rowwise / blockwise / **mx**-blockwise)
-  * `fp4` → the fp4 family (currently mx; routed across hipBLASLt / AITER backends)
-  * `fp6` → the fp6 family (currently mx, E2M3; FlyDSL-hybrid, FlyDSL and AITER backends)
-  * So `gemm_fp8_impl.py` legitimately dispatches into **both** the plain-fp8 and
-    the mxfp8 kernels — do **not** rename it to `mxfp8`.
-
-* **FlyDSL kernel layer** — `primus_turbo/flydsl/<op>/<op>_<format>_kernel.py`.
-  Here `<dtype>` names **one concrete on-wire format**, because each file is a
-  single format-specific kernel: `bf16`, `fp16`, `fp8` (tensorwise), `mxfp8`, `mxfp6`, `mxfp4`.
-
-### `<role>` vocabulary
-
-* `impl`      — PyTorch frontend op implementation / backend dispatch
-* `kernel`    — a FlyDSL / Triton compute kernel
-* `utils`     — shared helpers for one op
-* `heuristic` — parameter-selection logic for a kernel
-
-### Examples
-
-```
-primus_turbo/pytorch/kernels/gemm/gemm_fp8_impl.py               # frontend, fp8 family
-primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_utils.py  # dtype-agnostic helpers
-primus_turbo/flydsl/gemm/gemm_mxfp8_kernel.py                    # concrete mxfp8 kernel
-primus_turbo/flydsl/grouped_gemm/grouped_gemm_fp8_kernel.py      # concrete fp8 grouped kernel
+```bash
+python -m primus_turbo.kernels new <operator>/<arch>/<cell> --harness <h> --backend <b> --owner <team>
+python -m primus_turbo.kernels check
+python -m primus_turbo.kernels test  <kernel id>
+python -m primus_turbo.kernels bench <kernel id> --record
 ```
 
-When adding a kernel: take `<op>` from the directory name, pick the **narrowest
-correct** `<dtype>` for that layer, and end with the matching `<role>`.
+### Names
 
-### Architecture-specific kernels
-
-A FlyDSL kernel written for one GPU architecture says so with a **directory**, not in its
-file name: it goes in `primus_turbo/flydsl/<op>/<arch>/`, where `<arch>` is the gfx ID
-(`gfx950`, `gfx1250`). Product names (`MI455X`) and other aliases (`w32`) are not used in
-paths.
-
-| Layer | Where the architecture goes | Example |
-|-------|-----------------------------|---------|
-| FlyDSL kernels | `flydsl/<op>/<arch>/`, files named as above without the architecture | `flydsl/quantization/gfx1250/mxfp8_quant_kernel.py` |
-| ... several kernel families of one op | one more level, `flydsl/<op>/<arch>/<variant>/` | `flydsl/attention/gfx1250/mha/`, `flydsl/attention/gfx1250/mla/` |
-| PyTorch frontend | a tag in the file name, `<op>_<backend>_<arch>[_<variant>]_impl.py` | `attention_flydsl_gfx1250_mla_impl.py` |
-| C++ / HIP sources | a tag in the file name, `<name>_<arch>.cu`, or an `<arch>/` directory. The build selects the extension's sources by the file-name tag alone, so a `.cu` keeps it inside an `<arch>/` directory too | `hk_attn_fwd_d128_gfx950.cu`, `hipkittens/gfx1250/mla/` |
-| Tests | `tests/pytorch/ops/<arch>/`, files named without the architecture | `tests/pytorch/ops/gfx1250/test_gemm_mxfp8.py` |
-
-* **Mirror the counterpart.** A file in an architecture directory carries the name the
-  same kernel has, or would have, without an architecture (`<op>/x_kernel.py` and
-  `<op>/gfx1250/x_kernel.py`), so the two can be read side by side.
-* **Register it in the architecture's manifest.** `primus_turbo/arch/<arch>.py` lists the
-  kernel packages, the implementation modules and the features built on them. It is the
-  place that says where an architecture's code is, and what
-  `primus_turbo.capabilities` answers from. `tools/check_arch_layout.py` (pre-commit)
-  fails when a tagged path under `primus_turbo/` or `csrc/` is not listed, when something
-  listed does not exist, when the tag is not a whole name segment, when a directory name
-  carries the tag next to other text (`gfx1250_mla/` instead of `gfx1250/mla/`), or when a
-  file name under `primus_turbo/flydsl/` carries it instead of sitting in an `<arch>/`
-  directory. The check sees tagged paths only: tag what is specific to an architecture, or
-  list it by hand (as the FlyDSL DeepEP is). An architecture gets a manifest when someone
-  needs one; gfx1250 has one. gfx950 and gfx942 have none, so their kernels, tagged or
-  not, are not checked.
-* **Older names.** Kernels from before the directory rule still carry the tag in a file or
-  directory name (`grouped_gemm_bf16_kernel_gfx1250.py`, `attention/gfx950_mla/`). Those of
-  an architecture with a manifest are its `LEGACY_TAGGED` list, one entry per name, which
-  only gets shorter: an entry goes when its code moves into an `<arch>/` directory, and
-  nothing is added.
-* **Keep a launcher and the helpers it calls in one directory.** FlyDSL folds the source
-  of a plain Python helper into a kernel's disk-cache key only when the helper is in the
-  launcher's directory. A helper that has to be shared across directories must be made
-  part of the key by the package that uses it (hash its source into a module-level
-  constant the launchers read, as `flydsl/attention/gfx1250/mla/__init__.py` does);
-  otherwise an edit to it keeps serving kernels compiled before the edit.
-* **Tuning tables and selection logic** belong in a `*_heuristic.py` next to the kernel
-  (most existing tables are still inside the kernel files), and in `src/config.py` of a
-  Kernel Cell.
-* **Names that are looked up at run time do not follow the directory rule.** FlyDSL
-  kernel names, `torch.library` op names (`primus_turbo::flash_attn_flydsl_gfx1250_forward`),
-  entry points (`dispatch_only_gfx1250`) and environment variables keep the architecture in
-  the name.
-* **Tests on gfx1250.** Tests are skipped on gfx1250 unless they opt in: a test under a
-  `gfx1250/` directory, or in a file whose name carries the `gfx1250` tag, runs there, and
-  a test (or a whole file) elsewhere opts in with `pytest.mark.gfx1250`. New test files go
-  in `tests/pytorch/ops/gfx1250/`; `tests/conftest.py` needs no edit.
-* **Tell other repositories through `primus_turbo.capabilities`.** Code outside
-  Primus-Turbo must not probe directories or import internal modules to find out whether
-  a feature is there; add the feature to the manifest's `FEATURES`.
+* **A Cell** is named `<precision>_<layout>_<specialization>_<backend>[_<variant>]`, each part only
+  where it helps (`bf16_persistent_triton`, `mxfp8_nt_grouped_m_tdm_flydsl`). Its path is its kernel
+  ID and is never renamed or reused.
+* **The architecture is a directory**, the gfx ID (`gfx942`, `gfx950`, `gfx1250`), or `generic` for a
+  Cell whose source fits several. Product names (`MI455X`) are not used in paths.
+* **Dispatch files** are `primus_turbo/pytorch/kernels/<op>/<op>_<family>_impl.py`, where
+  `<family>` is the dtype family the dispatcher handles (`fp8` covers tensorwise, rowwise, blockwise
+  and MX-blockwise).
+* **Tuning tables and the rule that picks a row** are `src/config.py` of the Cell.
+* **Names looked up at run time** (FlyDSL kernel names, `torch.library` op names, environment
+  variables) keep the architecture in the name.
+* **Tests on gfx1250.** A test under `tests/` runs on gfx1250 only when it opts in: it is in a
+  `gfx1250/` directory or carries `pytest.mark.gfx1250`. A Cell's own tests skip themselves on
+  another architecture.
+* **Other repositories ask through `primus_turbo.capabilities`**, never by probing directories:
+  add the feature to `FEATURES` in `primus_turbo/arch/<arch>.py`. `tools/check_arch_layout.py`
+  (pre-commit) holds that manifest to the tree.
 
 
 ## 🎨 Code Style & Linting
@@ -205,7 +132,7 @@ Please follow this branch naming convention for all feature and bug fix branches
 ### Scope (optional)
 The scope typically refers to a module, operator, backend, or feature area. Examples:
 
-- `gemm`, `fp8`, `rmsnorm`
+- `gemm`, `grouped-gemm`, `fp8`
 
 - `pytorch`, `jax`, `triton`, `kernels`
 
@@ -223,7 +150,7 @@ Good Example:
 ```
 feat(gemm): add fp16/bf16 gemm kernel
 opt(fp8): improve quantization performance
-fix(attention): correct masking in causal attention
+fix(grouped-gemm): keep rows of empty groups untouched
 ```
 Bad Example:
 ```

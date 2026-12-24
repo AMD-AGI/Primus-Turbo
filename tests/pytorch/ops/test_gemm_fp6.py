@@ -31,8 +31,12 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     check_mxfp6_support,
     mxfp6_data_region,
+    mxfp6_pack_layout,
     mxfp6_pack_sizes,
+    quantize_mxfp6_col,
+    quantize_mxfp6_dual,
     quantize_mxfp6_row,
+    tag_mxfp6_pack,
 )
 from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
@@ -195,6 +199,21 @@ def test_mxfp6_guard_tiles_are_never_read():
     assert torch.equal(gemm_fp6_impl(a_p, a_s, b_p, b_s, m, n, k, torch.bfloat16, MX), baseline)
 
 
+def test_packers_tag_their_blobs_and_the_tag_reaches_the_gemm_custom_op():
+    """Every packer records the pack layout on the blobs it returns; the record survives the ``gemm_fp6_impl``
+    custom op boundary in eager mode, so a blob packed for another layout raises there instead of being
+    misread."""
+    _skip_if_unsupported()
+    x = torch.randn((256, 256), dtype=torch.bfloat16, device="cuda")
+    row, row_s, col, col_s = quantize_mxfp6_dual(x)
+    packs = (*quantize_mxfp6_row(x), *quantize_mxfp6_col(x), row, row_s, col, col_s)
+    assert all(mxfp6_pack_layout(t) == "aiter" for t in packs)
+    gemm_fp6_impl(row, row_s, row, row_s, 256, 256, 256, torch.bfloat16, MX)  # an aiter-tagged pair runs
+    tag_mxfp6_pack("fp4", row)
+    with pytest.raises(ValueError, match="packed as 'fp4'"):
+        gemm_fp6_impl(row, row_s, row, row_s, 256, 256, 256, torch.bfloat16, MX)
+
+
 def test_gemm_fp6_impl_rejects_a_wrong_k():
     _skip_if_unsupported()
     m = n = 256
@@ -319,7 +338,7 @@ def test_gemm_fp6_impl_fake_on_meta():
 
 
 def test_gemm_fp6_backend_selection(monkeypatch):
-    """The native FLYDSL by default, each other backend when selected, and a backend without an MXFP6 GEMM rejected."""
+    """AITER by default and when selected; a backend without an MXFP6 GEMM rejected."""
     from primus_turbo.pytorch.core.backend import (
         BackendType,
         GlobalBackendManager,
@@ -333,14 +352,11 @@ def test_gemm_fp6_backend_selection(monkeypatch):
         impl_module._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, None)
         GlobalBackendManager.set_gemm_backend(BackendType.AITER, PrecisionType.FP6)
         impl_module._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, None)
-        GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL_HYBRID, PrecisionType.FP6)
-        impl_module._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, None)
-        GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, PrecisionType.FP6)
-        impl_module._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, None)
-        assert [c[0] for c in calls] == ["flydsl", "aiter", "hybrid", "flydsl"]
-        GlobalBackendManager.set_gemm_backend(BackendType.HIPBLASLT, PrecisionType.FP6)
-        with pytest.raises(ValueError, match="not registered"):
-            impl_module._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, None)
+        assert [c[0] for c in calls] == ["aiter", "aiter"]
+        for backend in (BackendType.FLYDSL, BackendType.HIPBLASLT):
+            GlobalBackendManager.set_gemm_backend(backend, PrecisionType.FP6)
+            with pytest.raises(ValueError, match="not registered"):
+                impl_module._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, None)
     finally:
         GlobalBackendManager.reset()
 
@@ -584,7 +600,7 @@ def test_bias_epilogue_probe_reads_the_signature(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# FlyDSL backend
+# AITER backend
 # ---------------------------------------------------------------------------
 
 
@@ -598,8 +614,8 @@ def _cpu_blobs(m, n, k, offset=0):
 
 
 def _stub_backends(monkeypatch):
-    """The three backends' kernels replaced by recorders, on a pretend gfx950: dispatch is host-side
-    logic and testable anywhere."""
+    """AITER's kernels replaced by recorders, on a pretend gfx950: dispatch is host-side logic and
+    testable anywhere."""
     calls = []
 
     class _Aiter:
@@ -613,26 +629,14 @@ def _stub_backends(monkeypatch):
             calls.append(("aiter_out", *out.shape, k, None))
             out.zero_()
 
-    def flydsl(a, a_scale, b, b_scale, *, m, n, k, bias=None, out=None):
-        calls.append(("hybrid", m, n, k, out))
-        if out is None:
-            out = torch.empty((m, n), dtype=torch.bfloat16)
-        return out.zero_()
-
-    def native(a, a_scale, b, b_scale, m, n, k, *, bias=None, out=None):
-        calls.append(("flydsl", m, n, k, out))
-        return out.zero_()
-
     monkeypatch.setattr(impl_module, "get_aiter", lambda: _Aiter)
-    monkeypatch.setattr(impl_module, "gemm_mxfp6_hybrid_flydsl_kernel", flydsl)
-    monkeypatch.setattr(impl_module, "gemm_mxfp6_native_flydsl_kernel", native)
     monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: True)
     impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
     monkeypatch.setattr(impl_module.GEMMFP6KernelDispatcher, "_cache", impl_module.TuneCache(16))
     return calls
 
 
-def _can_handle(backend, m, n, k, blobs=None, bias=None, out=None):
+def _can_handle(backend, m, n, k, blobs=None, bias=None, out=None, layout="aiter"):
     blobs = blobs if blobs is not None else _cpu_blobs(m, n, k)
     return backend.can_handle(
         *blobs,
@@ -643,116 +647,78 @@ def _can_handle(backend, m, n, k, blobs=None, bias=None, out=None):
         granularity=ScalingGranularity.MX_BLOCKWISE,
         bias=bias,
         out=out,
+        layout=layout,
     )
 
 
-def test_hybrid_backend_can_handle(monkeypatch):
-    """FlyDSL takes the AITER contract minus K % 256 != 0 and unaligned buffers."""
+def test_aiter_backend_can_handle(monkeypatch):
+    """AITER takes K a multiple of 128 and buffers at any address, on gfx950 only."""
     _stub_backends(monkeypatch)
-    aiter, flydsl = impl_module.GEMMFP6AITERBackend, impl_module.GEMMFP6FlydslHybridBackend
-    for m, n, k in [(256, 256, 256), (256, 512, 1024), (512, 3072, 3072), (256, 3072, 15360)]:
-        assert _can_handle(aiter, m, n, k) and _can_handle(flydsl, m, n, k), (m, n, k)
-    # K a multiple of 128 but not of 256: AITER only.
-    assert _can_handle(aiter, 256, 256, 384) and not _can_handle(flydsl, 256, 256, 384)
-    # Contiguous but not 16-byte aligned blobs: AITER only.
-    unaligned = _cpu_blobs(256, 256, 256, offset=8)
-    assert _can_handle(aiter, 256, 256, 256, unaligned)
-    assert not _can_handle(flydsl, 256, 256, 256, unaligned)
-    # Output 16-byte, bias 4-byte aligned.
+    aiter = impl_module.GEMMFP6AITERBackend
+    for m, n, k in [
+        (256, 256, 256),
+        (256, 512, 1024),
+        (512, 3072, 3072),
+        (256, 3072, 15360),
+        (256, 256, 384),
+    ]:
+        assert _can_handle(aiter, m, n, k), (m, n, k)
+    assert _can_handle(aiter, 256, 256, 256, _cpu_blobs(256, 256, 256, offset=8))
     out = torch.empty(256 * 256 + 4, dtype=torch.bfloat16)[4:].view(256, 256)  # 8-byte offset
-    assert not _can_handle(flydsl, 256, 256, 256, out=out)
-    bias = torch.empty(257, dtype=torch.bfloat16)[1:]  # 2-byte offset
-    assert not _can_handle(flydsl, 256, 256, 256, bias=bias)
-    assert _can_handle(flydsl, 256, 256, 256, bias=torch.empty(256, dtype=torch.bfloat16))
-    # Not gfx950: neither.
+    assert _can_handle(aiter, 256, 256, 256, out=out)
+    assert not _can_handle(aiter, 256, 256, 256, layout="fp4")
     monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: False)
-    assert not _can_handle(aiter, 256, 256, 256) and not _can_handle(flydsl, 256, 256, 256)
+    assert not _can_handle(aiter, 256, 256, 256)
 
 
-def test_hybrid_backend_selected_but_unable_raises(monkeypatch):
-    """An explicit FlyDSL choice is honoured or refused, never silently replaced."""
-    from primus_turbo.pytorch.core.backend import (
-        BackendType,
-        GlobalBackendManager,
-        PrecisionType,
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the common case is CUDA buffers")
+@pytest.mark.parametrize("layout", ["aiter", "fp4"])
+def test_args_ok_accepts_only_what_the_checks_accept(layout, monkeypatch):
+    """``_args_ok`` (the op bodies' shortcut past the checks that raise) holds only where those checks pass.
+    Host logic: any GPU, with gfx950 pretended."""
+    monkeypatch.setattr(impl_module, "_GFX950_BY_INDEX", {})
+    monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: True)
+    m, n, k = 512, 768, 1024
+    blobs = tuple(
+        torch.zeros(x, dtype=torch.uint8, device="cuda")
+        for x in (*mxfp6_pack_sizes(m, k, layout), *mxfp6_pack_sizes(n, k, layout))
     )
+    out = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+    bias = torch.zeros(n, dtype=torch.bfloat16, device="cuda")
 
-    calls = _stub_backends(monkeypatch)
-    try:
-        GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL_HYBRID, PrecisionType.FP6)
-        with pytest.raises(ValueError, match="FLYDSL_HYBRID cannot handle"):
-            impl_module._gemm_fp6(*_cpu_blobs(256, 256, 384), 256, 256, 384, torch.bfloat16, MX, None)
-        assert calls == []
-    finally:
-        GlobalBackendManager.reset()
+    def ok(*bl, mm=m, gran=MX, b=bias, o=out, lay=layout):
+        return impl_module._args_ok(*bl, mm, n, k, gran, b, lay, o)
 
-
-def test_hybrid_backend_env_selection_and_out_variant(monkeypatch):
-    """``PRIMUS_TURBO_GEMM_BACKEND=fp6:flydsl`` routes both ops to FlyDSL; the out-variant hands
-    it the caller's buffer and still records ownership."""
-    from primus_turbo.pytorch.core.backend import GlobalBackendManager
-
-    calls = _stub_backends(monkeypatch)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    recorded = []
-    monkeypatch.setattr(grad_ownership, "record_overwrite", recorded.append)
-    monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "fp6:flydsl_hybrid")
-    GlobalBackendManager.reset()
-    try:
-        m, n, k = 512, 256, 512
-        blobs = _cpu_blobs(m, n, k)
-        out = torch.full((m, n), float("nan"), dtype=torch.bfloat16)
-        bias = torch.ones(n, dtype=torch.bfloat16)
-        impl_module._gemm_fp6_out(*blobs, out, m, n, k, MX, bias, True)
-        impl_module._gemm_fp6(*blobs, m, n, k, torch.bfloat16, MX, bias)
-        assert [c[:4] for c in calls] == [("hybrid", m, n, k)] * 2
-        assert calls[0][4] is out and calls[1][4] is None
-        assert recorded == [out]
-    finally:
-        GlobalBackendManager.reset()
-
-
-def test_hybrid_backend_splits_outputs_of_2gib_and_more(monkeypatch):
-    """Above the kernel's 32-bit output range the backend launches per row chunk, each on the
-    matching slice of the A blob and its scales and writing the matching rows of ``out``."""
-    calls = _stub_backends(monkeypatch)
-    m, n, k = 1280, 512, 512
-    # Two 256-row tiles per launch.
-    monkeypatch.setattr(impl_module, "_MAX_OUT_BYTES", 2 * 256 * n * 2 + 1)
-    assert impl_module._chunk_rows(n) == 512
-    a, a_s, b, b_s = _cpu_blobs(m, n, k)
-    tile, tile_s = mxfp6_pack_sizes(256, k)
-    seen = []
-
-    def flydsl(a_, as_, b_, bs_, *, m, n, k, bias=None, out=None):
-        seen.append(
-            (a_.data_ptr() - a.data_ptr(), a_.numel(), as_.data_ptr() - a_s.data_ptr(), as_.numel(), m)
-        )
-        assert b_ is b and bs_ is b_s and out.shape == (m, n)
-        return out.fill_(len(seen))
-
-    monkeypatch.setattr(impl_module, "gemm_mxfp6_hybrid_flydsl_kernel", flydsl)
-    flydsl = impl_module.GEMMFP6FlydslHybridBackend
-    kwargs = dict(m=m, n=n, k=k, out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE)
-    assert flydsl.can_handle(a, a_s, b, b_s, **kwargs)
-    out = flydsl.execute(a, a_s, b, b_s, **kwargs)
-    assert seen == [
-        (0, 2 * tile, 0, 2 * tile_s, 512),
-        (2 * tile, 2 * tile, 2 * tile_s, 2 * tile_s, 512),
-        (4 * tile, tile, 4 * tile_s, tile_s, 256),
+    assert ok(*blobs) and ok(*blobs, b=None) and ok(*blobs, o=None)
+    a, a_s, b, b_s = blobs
+    bad = [
+        ok(a.view(torch.int8), a_s, b, b_s),
+        ok(a[:-16], a_s, b, b_s),
+        ok(a.cpu(), a_s, b, b_s),
+        ok(a, a_s, b, b_s.cpu()),
+        ok(a, a_s, b.view(2, -1), b_s),
+        ok(*blobs, mm=m + 256),
+        ok(*blobs, gran=MX + 1),
+        ok(*blobs, lay="ts"),
+        ok(*blobs, b=bias[:-1]),
+        ok(*blobs, b=bias.float()),
+        ok(*blobs, b=bias.cpu()),
+        ok(*blobs, o=out.t()),
+        ok(*blobs, o=out[:256]),
+        ok(*blobs, o=out.float()),
+        ok(*blobs, o=torch.empty((n, m), dtype=torch.bfloat16, device="cuda").t()),
     ]
-    assert out.shape == (m, n)
-    assert [out[r, 0].item() for r in (0, 511, 512, 1023, 1024, 1279)] == [1, 1, 2, 2, 3, 3]
-    assert calls == []
-    # A width at which not even one tile row fits is refused.
-    monkeypatch.setattr(impl_module, "_MAX_OUT_BYTES", 255 * n * 2)
-    assert not flydsl.can_handle(a, a_s, b, b_s, **kwargs)
+    if layout == "fp4":  # every fp4 blob 16-byte aligned (``_validate_blobs``)
+        shifted = torch.zeros(b_s.numel() + 16, dtype=torch.uint8, device="cuda")[4 : 4 + b_s.numel()]
+        bad.append(ok(a, a_s, b, shifted))
+    assert not any(bad)
 
 
 def test_aiter_backend_splits_outputs_of_2gib_and_more(monkeypatch):
     """AITER's A6W6 kernel writes only the first 2 GiB of its output and does not refuse a
-    larger one, so the AITER backend chunks the rows as FlyDSL does, into a buffer it allocates
-    or the caller's, each chunk on the full GEMM's tuned kernel."""
+    larger one, so the AITER backend chunks the rows, into a buffer it allocates or the
+    caller's, each chunk on the full GEMM's tuned kernel and on the matching slice of the A
+    blob and its scales."""
     calls = _stub_backends(monkeypatch)
     m, n, k = 1280, 512, 512
     monkeypatch.setattr(impl_module, "_MAX_OUT_BYTES", 2 * 256 * n * 2 + 1)
@@ -800,150 +766,25 @@ def test_aiter_backend_splits_outputs_of_2gib_and_more(monkeypatch):
     assert not aiter.can_handle(a, a_s, b, b_s, **kwargs)
 
 
-def test_hybrid_backend_is_opt_in_and_not_a_candidate_of_the_process_wide_autotune():
-    """The native FLYDSL is the default; FLYDSL_HYBRID is opt-in (a pin, ``Float6QuantConfig.default_backend`` or an
-    MXFP6 autotune request, where it races the native FLYDSL on AITER's layout: ``autotune=False`` in the table, added
-    to the race by ``GEMMFP6KernelDispatcher._tune_candidates`` for an opted-in call) and last in the fallback order;
-    AITER is the warned fallback of the native default."""
+def test_aiter_is_the_only_backend_and_the_default():
     BT = impl_module.BackendType
-    entry = impl_module._GEMM_FP6_BACKENDS[BT.FLYDSL_HYBRID]
-    assert entry.impl is impl_module.GEMMFP6FlydslHybridBackend and entry.autotune is False
-    assert impl_module._GEMM_FP6_BACKENDS[BT.FLYDSL].impl is impl_module.GEMMFP6FlydslBackend
-    assert impl_module._DEFAULT_BACKEND.backend == BT.FLYDSL
-    assert list(impl_module._GEMM_FP6_BACKENDS) == [BT.FLYDSL, BT.AITER, BT.FLYDSL_HYBRID]
-
-
-def _with_backend(backend, fn):
-    from primus_turbo.pytorch.core.backend import GlobalBackendManager, PrecisionType
-
-    GlobalBackendManager.set_gemm_backend(backend, PrecisionType.FP6)
-    try:
-        return fn()
-    finally:
-        GlobalBackendManager.reset()
-
-
-# K a multiple of 256 (FlyDSL's constraint), including diffusion-transformer projections with
-# fused QKV (N = 3 * 3072) and a fused attention-output + MLP-down K (3072 + 12288).
-HYBRID_SHAPES = SMALL_SHAPES + LLM_SHAPES + [(8192, 9216, 3072), (8192, 3072, 15360)]
-
-
-def test_gemm_fp6_hybrid_backend_chunked_is_bit_identical(monkeypatch):
-    """The row-chunked launch (forced here by a lowered limit) matches AITER bit for bit."""
-    _skip_if_unsupported()
-    from primus_turbo.pytorch.core.backend import BackendType
-
-    m, n, k = 1280, 512, 1024
-    monkeypatch.setattr(impl_module, "_MAX_OUT_BYTES", 2 * 256 * n * 2 + 1)
-    blobs = _packed_pair(m, n, k)
-    ref = _with_backend(BackendType.AITER, lambda: gemm_fp6_impl(*blobs, m, n, k, torch.bfloat16, MX))
-    got = _with_backend(BackendType.FLYDSL_HYBRID, lambda: gemm_fp6_impl(*blobs, m, n, k, torch.bfloat16, MX))
-    assert torch.equal(got, ref)
+    assert list(impl_module._GEMM_FP6_BACKENDS) == [BT.AITER]
+    assert impl_module._GEMM_FP6_BACKENDS[BT.AITER].impl is impl_module.GEMMFP6AITERBackend
+    assert impl_module._DEFAULT_BACKEND.backend == BT.AITER
 
 
 @pytest.mark.parametrize("m,n,k", [(98304, 12288, 3072)])
-def test_gemm_fp6_hybrid_backend_over_2gib_output(m, n, k):
-    """A real output above 2 GiB (98304 tokens through a 12288-wide projection), which one
-    AITER launch leaves partly unwritten."""
+def test_gemm_fp6_over_2gib_output(m, n, k):
+    """A real output above 2 GiB (98304 tokens through a 12288-wide projection), which one AITER launch leaves
+    partly unwritten: the backend's row chunks give the last 256 rows (past 2 GiB) the bits of a 256-row GEMM
+    of their own, a launch that cannot be wrong for the same reason."""
     _skip_if_unsupported()
-    from primus_turbo.pytorch.core.backend import BackendType
-
     blobs = _packed_pair(m, n, k)
-    ref = _with_backend(BackendType.AITER, lambda: gemm_fp6_impl(*blobs, m, n, k, torch.bfloat16, MX))
-    got = _with_backend(BackendType.FLYDSL_HYBRID, lambda: gemm_fp6_impl(*blobs, m, n, k, torch.bfloat16, MX))
-    assert torch.equal(got, ref)
-    # Both backends chunk, so check each against a launch that cannot be wrong for the same
-    # reason: the last 256 rows (past 2 GiB, where AITER in one launch wrote nothing) as a
-    # 256-row GEMM of their own.
+    got = gemm_fp6_impl(*blobs, m, n, k, torch.bfloat16, MX)
     a, a_s, b, b_s = blobs
     tile, tile_s = mxfp6_pack_sizes(256, k)
-    tail = (a[-tile:], a_s[-tile_s:], b, b_s)
-    for backend in (BackendType.AITER, BackendType.FLYDSL_HYBRID):
-        last = _with_backend(backend, lambda: gemm_fp6_impl(*tail, 256, n, k, torch.bfloat16, MX))
-        assert torch.equal(got[-256:], last), backend
-
-
-def _bf16_half_ulp(x):
-    """Half the bf16 spacing at each element of ``x`` (float64), i.e. the most round-to-nearest
-    into bf16 can move a value that lands on ``x``; at zero, half the smallest subnormal."""
-    exponent = torch.frexp(x)[1].to(torch.float64)  # |x| in [2^(e-1), 2^e)
-    return torch.where(x == 0, 2.0**-134, torch.exp2(torch.clamp(exponent - 9, min=-134)))
-
-
-@pytest.mark.parametrize("m,n,k", HYBRID_SHAPES)
-def test_gemm_fp6_hybrid_backend_bit_identical(m, n, k):
-    """Same blobs, same bits: the FlyDSL backend reproduces AITER exactly, allocating and into
-    a caller's buffer -- without a bias always, with a bias where AITER has a bias epilogue.
-
-    FlyDSL adds the bias in its store epilogue: ``bf16(acc + bias)``, one rounding. An aiter
-    without a bias epilogue (e.g. 0.1.22.post1) makes the AITER backend add it in a second pass:
-    ``bf16(bf16(acc) + bias)``, two roundings. Those differ wherever the first rounding moves the
-    sum across a bf16 boundary, and not by "one bf16 step" of the result: where the bias cancels
-    the product the result is small and the first rounding's error (half a step of the bias-free
-    output) is many of its steps. So against a two-rounding aiter each backend is held to its own
-    exact contract instead, both stated in terms of the bias-free output ``plain`` (bit-identical
-    across backends, checked first): AITER returns exactly ``bf16(plain + bias)``, and FlyDSL
-    lies within half a bf16 step of ``plain`` plus half a step of its own result of
-    ``plain + bias`` (``|acc - plain|`` and the epilogue's rounding error, nothing else).
-    """
-    _skip_if_unsupported()
-    from primus_turbo.pytorch.core.backend import BackendType
-
-    blobs = _packed_pair(m, n, k)
-    bias = torch.randn(n, dtype=torch.bfloat16, device="cuda")
-
-    def run(with_bias, into_out):
-        b = bias if with_bias else None
-        if not into_out:
-            return gemm_fp6_impl(*blobs, m, n, k, torch.bfloat16, MX, b)
-        out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device="cuda")
-        gemm_fp6_out_impl(*blobs, out, m, n, k, MX, b)
-        return out
-
-    plain = None
-    for with_bias, into_out, entry in (
-        (False, False, None),
-        (False, True, None),
-        (True, False, "gemm_a6w6"),
-        (True, True, "gemm_a6w6_asm"),
-    ):
-        case = (with_bias, into_out)
-        ref = _with_backend(BackendType.AITER, lambda wb=with_bias, io=into_out: run(wb, io))
-        got = _with_backend(BackendType.FLYDSL_HYBRID, lambda wb=with_bias, io=into_out: run(wb, io))
-        if case == (False, False):
-            plain = got
-        if entry is None or impl_module.aiter_has_a6w6_bias_epilogue(entry):
-            assert torch.equal(got, ref), case  # both round once
-            continue
-        # Two-rounding aiter: see the docstring.
-        assert torch.equal(ref, (plain.float() + bias.float()).to(torch.bfloat16)), case
-        exact = plain.double() + bias.double()
-        bound = _bf16_half_ulp(plain.double()) + _bf16_half_ulp(got.double())
-        excess = (got.double() - exact).abs() - bound
-        assert excess.max().item() <= 0, (case, int((excess > 0).sum()))
-
-
-@pytest.mark.parametrize("m,n,k", [(512, 768, 1024), (1024, 3072, 3072)])
-def test_gemm_fp6_hybrid_backend_autograd_bit_identical(m, n, k):
-    """Forward, dgrad and wgrad of ``gemm_fp6`` match bit for bit across the two backends (every
-    pass contracts a multiple of 256, so FlyDSL takes all three)."""
-    _skip_if_unsupported()
-    from primus_turbo.pytorch.core.backend import BackendType
-
-    a0 = torch.randn((m, k), dtype=torch.bfloat16, device="cuda")
-    b0 = torch.randn((n, k), dtype=torch.bfloat16, device="cuda")
-    grad = torch.randn((m, n), dtype=torch.bfloat16, device="cuda")
-
-    def run():
-        a, b = a0.clone().requires_grad_(), b0.clone().requires_grad_()
-        out = gemm_fp6(a, b, trans_a=False, trans_b=True, config=Float6QuantConfig())
-        out.backward(grad)
-        return out, a.grad, b.grad
-
-    ref = _with_backend(BackendType.AITER, run)
-    got = _with_backend(BackendType.FLYDSL_HYBRID, run)
-    for name, r, g in zip(("out", "grad_a", "grad_b"), ref, got):
-        assert torch.equal(g, r), name
+    last = gemm_fp6_impl(a[-tile:], a_s[-tile_s:], b, b_s, 256, n, k, torch.bfloat16, MX)
+    assert torch.equal(got[-256:], last)
 
 
 # ---------------------------------------------------------------------------
@@ -1022,10 +863,9 @@ def test_det_fused_grad_accum_fp6_overwrite(request, det_seed, monkeypatch):
     check_determinism(request.node.nodeid, run_once, ref, snr_floor=15)
 
 
-@pytest.mark.parametrize("layout", ["aiter", "tilescale", "fp4"])
-def test_wgrad_overwrite_needs_an_aligned_main_grad_off_aiters_layout(monkeypatch, layout):
-    """Off AITER's layout only 16-byte-store kernels read the operands, so a ``main_grad`` view at an unaligned
-    address takes the add path (the overwrite is off) instead of reaching a GEMM that refuses it."""
+def test_wgrad_overwrite_needs_the_switch_and_a_bf16_main_grad(monkeypatch):
+    """The overwrite takes a contiguous bf16 ``main_grad`` at any address (AITER and the MXFP4 path's copy
+    store it there), and the opt-in."""
     import sys
 
     ops_module = sys.modules[gemm_fp6.__module__]
@@ -1038,8 +878,12 @@ def test_wgrad_overwrite_needs_an_aligned_main_grad_off_aiters_layout(monkeypatc
         aligned = buf[base : base + 512]
         unaligned = buf[base + 1 : base + 513]
         assert aligned.data_ptr() % 16 == 0 and unaligned.data_ptr() % 16 != 0
-        assert ops_module._wgrad_overwrite_enabled(aligned, layout)
-        assert ops_module._wgrad_overwrite_enabled(unaligned, layout) is (layout == "aiter")
-        assert not ops_module._wgrad_overwrite_enabled(aligned.float(), layout)  # dtype still decides
+        assert ops_module._wgrad_overwrite_enabled(aligned)
+        assert ops_module._wgrad_overwrite_enabled(unaligned)
+        assert not ops_module._wgrad_overwrite_enabled(aligned.float())
+        assert not ops_module._wgrad_overwrite_enabled(buf[: 2 * 512].view(512, 2).t())  # not contiguous
+        monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0")
+        envs.reset_cache("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT")
+        assert not ops_module._wgrad_overwrite_enabled(aligned)
     finally:
         envs.reset_cache("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT")

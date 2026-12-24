@@ -24,7 +24,7 @@ repos:
         name: Architecture-tagged paths are listed in primus_turbo/arch/<arch>.py
         entry: python tools/check_arch_layout.py
         language: system
-        files: ^(primus_turbo/|csrc/|tools/check_arch_layout\.py)
+        files: ^(primus_turbo/|tools/check_arch_layout\.py)
         pass_filenames: false
       # Kernel Cells (primus_turbo/kernels/README.md). Both hooks are host-only: they need PyYAML and
       # pytest, which pre-commit installs for them, and neither torch, JAX, a built extension nor a GPU.

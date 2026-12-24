@@ -26,7 +26,6 @@ from primus_turbo.pytorch.core.quantized_tensor import (
 )
 from primus_turbo.pytorch.core.utils import get_device_compute_capability
 from primus_turbo.pytorch.ops import grouped_gemm_fp8
-from primus_turbo.triton.grouped_gemm import grouped_gemm_fp8_kernel
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     ACCUM_GROUPED_SHAPE,
     DET_REPEATS,
@@ -64,11 +63,7 @@ TENSORWISE_BACKEND_CONFIGS = [
     (None, True),
     (BackendType.CK, False),
     (BackendType.HIPBLASLT, False),
-    (BackendType.TRITON, False),
-    (BackendType.FLYDSL, False),
 ]
-# Triton is the only BLOCKWISE backend, so an unpinned run without autotune resolves to it.
-BLOCKWISE_BACKEND_CONFIGS = [(BackendType.TRITON, False), (None, True)]
 
 
 def _check_hit_int32_limit(B, M, N, K):
@@ -102,11 +97,6 @@ def _run_grouped_gemm_fp8_test(
     if backend is not None and auto_tune:
         pytest.skip("auto_tune is ignored when backend is explicitly specified")
 
-    # Skip invalid granularity/block_size combinations
-    if granularity == ScalingGranularity.BLOCKWISE and block_size is None:
-        pytest.skip("BLOCKWISE granularity requires block_size to be set.")
-    if granularity != ScalingGranularity.BLOCKWISE and block_size is not None:
-        pytest.skip("Only BLOCKWISE granularity supports block_size.")
     if _check_hit_int32_limit(B, M, N, K):
         pytest.skip("Shape hits int32 indexing limit (numel >= 2**31).")
 
@@ -205,8 +195,6 @@ def _run_grouped_gemm_fp8_test(
 @pytest.mark.parametrize("backend, auto_tune", TENSORWISE_BACKEND_CONFIGS)
 def test_grouped_gemm_fp8_tensorwise(B, M, N, K, ori_dtype, format, trans_b, backend, auto_tune):
 
-    if backend == BackendType.FLYDSL and get_device_compute_capability() < (9, 5):
-        pytest.skip("FlyDSL fp8 grouped GEMM is gfx950-only")
     # TODO(xiaobochen-amd): On gfx942, the hipBLASLt path can hang/flake when M <= 512.
     # This has been observed under pytest; root cause not yet identified. MI355 works normally.
     # Skip also when auto_tune=True because the tuner may select hipBLASLt.
@@ -235,7 +223,7 @@ def test_grouped_gemm_fp8_tensorwise(B, M, N, K, ori_dtype, format, trans_b, bac
 @pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
 @pytest.mark.parametrize("format", FORMAT_VALUES)
 @pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
-@pytest.mark.parametrize("backend", [BackendType.CK, BackendType.TRITON])
+@pytest.mark.parametrize("backend", [BackendType.CK])
 def test_grouped_gemm_fp8_rowwise(B, M, N, K, ori_dtype, format, trans_b, backend):
     _run_grouped_gemm_fp8_test(
         B=B,
@@ -251,31 +239,8 @@ def test_grouped_gemm_fp8_rowwise(B, M, N, K, ori_dtype, format, trans_b, backen
     )
 
 
-@pytest.mark.parametrize("B, M, N, K", GROUPED_GEMM_SHAPES)
-@pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
-@pytest.mark.parametrize("format", FORMAT_VALUES)
-@pytest.mark.parametrize("block_size", [128])
-@pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
-@pytest.mark.parametrize("backend, auto_tune", BLOCKWISE_BACKEND_CONFIGS)
-def test_grouped_gemm_fp8_blockwise(B, M, N, K, ori_dtype, format, block_size, trans_b, backend, auto_tune):
-    _run_grouped_gemm_fp8_test(
-        B=B,
-        M=M,
-        N=N,
-        K=K,
-        ori_dtype=ori_dtype,
-        format=format,
-        granularity=ScalingGranularity.BLOCKWISE,
-        trans_b=trans_b,
-        block_size=block_size,
-        backend=backend,
-        auto_tune=auto_tune,
-    )
-
-
-# MX_BLOCKWISE triton backend coverage mirrors tensorwise's full parameter
-# sweep, including HYBRID: the MX kernels take per-operand fp8 formats via
-# tl.dot_scaled, so HYBRID (e4m3 weights, e5m2 grad_out) works in dgrad/wgrad.
+# MX_BLOCKWISE coverage mirrors tensorwise's full parameter sweep, including
+# HYBRID: the MX kernels take per-operand fp8 formats, so HYBRID (e4m3 weights, e5m2 grad_out) works in dgrad/wgrad.
 #
 # Constraint handled by the wrapper (`FP8GroupedGemmMXFunc`), not the test:
 #   - balance=False (per-group M_g not multiple of 128): a / grad_out are
@@ -284,7 +249,7 @@ def test_grouped_gemm_fp8_blockwise(B, M, N, K, ori_dtype, format, block_size, t
 @pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
 @pytest.mark.parametrize("format", FORMAT_VALUES + [Format.HYBRID])
 @pytest.mark.parametrize("trans_b", [True])
-@pytest.mark.parametrize("backend", [BackendType.TRITON, BackendType.FLYDSL], ids=["TRITON", "FLYDSL"])
+@pytest.mark.parametrize("backend", [BackendType.FLYDSL], ids=["FLYDSL"])
 def test_grouped_gemm_fp8_mx_blockwise(B, M, N, K, ori_dtype, format, trans_b, backend):
     """MXFP8 grouped GEMM fwd + dgrad + wgrad."""
     mxfp8_supported, reason = check_mxfp8_support()
@@ -443,8 +408,6 @@ def test_grouped_gemm_fp8_tensorwise_quantized_tensor(
     B, M, N, K, ori_dtype, format, trans_b, backend, auto_tune
 ):
     """TENSORWISE grouped_gemm with pre-quantized grouped/regular QuantizedTensor inputs."""
-    if backend == BackendType.FLYDSL and get_device_compute_capability() < (9, 5):
-        pytest.skip("FlyDSL fp8 grouped GEMM is gfx950-only")
 
     # TODO(xiaobochen-amd): On gfx942, the hipBLASLt path can hang/flake when M <= 512.
     # This has been observed under pytest; root cause not yet identified. MI355 works normally.
@@ -474,7 +437,7 @@ def test_grouped_gemm_fp8_tensorwise_quantized_tensor(
 @pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
 @pytest.mark.parametrize("format", FORMAT_VALUES)
 @pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
-@pytest.mark.parametrize("backend", [BackendType.CK, BackendType.TRITON])
+@pytest.mark.parametrize("backend", [BackendType.CK])
 def test_grouped_gemm_fp8_rowwise_quantized_tensor(B, M, N, K, ori_dtype, format, trans_b, backend):
     """ROWWISE grouped_gemm with pre-quantized grouped/regular QuantizedTensor inputs"""
     _run_grouped_gemm_fp8_quantized_tensor_test(
@@ -497,7 +460,7 @@ def test_grouped_gemm_fp8_rowwise_quantized_tensor(B, M, N, K, ori_dtype, format
 @pytest.mark.parametrize("trans_b", [True])
 @pytest.mark.parametrize(
     "backend, auto_tune",
-    [(None, False), (None, True), (BackendType.TRITON, False), (BackendType.FLYDSL, False)],
+    [(None, False), (None, True), (BackendType.FLYDSL, False)],
 )
 def test_grouped_gemm_fp8_mx_blockwise_quantized_tensor(
     B, M, N, K, ori_dtype, format, trans_b, backend, auto_tune
@@ -573,93 +536,6 @@ def test_grouped_gemm_fp8_mx_k_blocked_weight(B, M, N, K, ori_dtype, format):
     GlobalBackendManager.reset()
 
 
-@pytest.mark.parametrize("B, M, N, K", GROUPED_GEMM_SHAPES_SMALL)
-@pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
-@pytest.mark.parametrize("format", FORMAT_VALUES)
-@pytest.mark.parametrize("block_size", [128])
-@pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
-@pytest.mark.parametrize("backend, auto_tune", BLOCKWISE_BACKEND_CONFIGS)
-def test_grouped_gemm_fp8_blockwise_weight_quantized_tensor(
-    B, M, N, K, ori_dtype, format, block_size, trans_b, backend, auto_tune
-):
-    """BLOCKWISE grouped_gemm with a pre-quantized 2D-block weight (``b``); ``a`` raw.
-
-    NOTE: Grouped BLOCKWISE only supports the weight side as a QuantizedTensor: the
-    activation ``a`` must stay a raw tensor. So ``a`` is kept high-precision and
-    only ``b`` is externally quantized.
-    """
-    seed = 42
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-
-    if _check_hit_int32_limit(B, M, N, K):
-        pytest.skip("Shape hits int32 indexing limit (numel >= 2**31).")
-
-    GlobalBackendManager.set_grouped_gemm_backend(backend)
-    GlobalBackendManager.set_auto_tune(auto_tune)
-
-    device = "cuda:0"
-    group_lens = generate_grouped_gemm_group_lens(B, M, balance=False).to(device)
-    print(
-        f"\n[QT-BLOCKWISE-weight] B={B}, M={M}, N={N}, K={K}, ori_dtype={ori_dtype}, "
-        f"format={format}, block_size={block_size}, trans_b={trans_b}, "
-        f"backend={backend}, auto_tune={auto_tune}"
-    )
-
-    b_shape = (B, N, K) if trans_b else (B, K, N)
-    a = torch.randn((B * M, K), dtype=ori_dtype, device=device, requires_grad=True)
-    b = torch.randn(b_shape, dtype=ori_dtype, device=device, requires_grad=True)
-    a_ref = a.detach().clone().requires_grad_(True)
-    b_ref = b.detach().clone().requires_grad_(True)
-    torch.cuda.synchronize()
-
-    # Externally quantize only the weight as a 2D-block QuantizedTensor.
-    fwd_dtype = _get_fp8_dtype(format, is_fwd=True)
-    b_scaling_recipe = ScalingRecipe(use_2d_block=True)
-    qt_b = QuantizedTensor.quantize(
-        b,
-        fwd_dtype,
-        ScalingGranularity.BLOCKWISE,
-        axis=-1 if trans_b else -2,
-        block_size=block_size,
-        scaling_recipe=b_scaling_recipe,
-    )
-
-    # Reference
-    out_ref = grouped_gemm_ref(a_ref, b_ref, group_lens, trans_b)
-    grad_out = torch.randn_like(out_ref)
-    out_ref.backward(grad_out)
-    torch.cuda.synchronize()
-
-    config = Float8QuantConfig(format=format, granularity=ScalingGranularity.BLOCKWISE, block_size=block_size)
-    out = grouped_gemm_fp8(a, qt_b, group_lens, trans_b=trans_b, config=config)
-    out.backward(grad_out)
-    torch.cuda.synchronize()
-
-    # Check Shape
-    assert out.shape == out_ref.shape
-    assert a.grad is not None and a.grad.shape == a_ref.grad.shape
-    assert qt_b.grad is not None and qt_b.grad.shape == b.shape
-
-    # Check Results
-    snr_threshold = 25 if format == Format.E4M3 else 20
-
-    out_snr = compute_snr(out_ref, out)
-    a_grad_snr = compute_snr(a_ref.grad, a.grad)
-    b_grad_snr = compute_snr(b_ref.grad, qt_b.grad)
-    print(
-        f"[QT-BLOCKWISE-weight] Out-SNR={out_snr:.2f} dB, "
-        f"AGrad-SNR={a_grad_snr:.2f} dB, BGrad-SNR={b_grad_snr:.2f} dB"
-    )
-    assert out_snr > snr_threshold, f"out_snr={out_snr:.2f} too low"
-    assert a_grad_snr > snr_threshold, f"a_grad_snr={a_grad_snr:.2f} too low"
-    assert b_grad_snr > snr_threshold, f"b_grad_snr={b_grad_snr:.2f} too low"
-
-    # Reset config and caches
-    GlobalBackendManager.reset()
-
-
 def _test_grouped_gemm_fp8_hipgraph_test(
     B: int,
     M: int,
@@ -672,11 +548,6 @@ def _test_grouped_gemm_fp8_hipgraph_test(
     block_size: int | None = None,
 ):
     """Common test logic for grouped_gemm_fp8 hipgraph with different scaling granularities."""
-    # Skip invalid granularity/block_size combinations
-    if granularity == ScalingGranularity.BLOCKWISE and block_size is None:
-        pytest.skip("BLOCKWISE granularity requires block_size to be set.")
-    if granularity != ScalingGranularity.BLOCKWISE and block_size is not None:
-        pytest.skip("Only BLOCKWISE granularity supports block_size.")
 
     seed = 33
     torch.manual_seed(seed)
@@ -826,31 +697,33 @@ def test_grouped_gemm_fp8_rowwise_hipgraph(B, M, N, K, ori_dtype, format, trans_
     )
 
 
-@pytest.mark.skip(reason="Requires PyTorch version upgrade for HIPGraph support")
-@pytest.mark.parametrize("B, M, N, K", GROUPED_GEMM_SHAPES_SMALL)
-@pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
-@pytest.mark.parametrize("format", FORMAT_VALUES)
-@pytest.mark.parametrize("block_size", [128])
-@pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
-def test_grouped_gemm_fp8_blockwise_hipgraph(B, M, N, K, ori_dtype, format, block_size, trans_b):
-    _test_grouped_gemm_fp8_hipgraph_test(
-        B=B,
-        M=M,
-        N=N,
-        K=K,
-        ori_dtype=ori_dtype,
-        format=format,
-        granularity=ScalingGranularity.BLOCKWISE,
-        trans_b=trans_b,
-        block_size=block_size,
-    )
+def test_grouped_gemm_fp8_blockwise_is_refused():
+    """No grouped kernel reads FP8 blockwise operands; the call says so before it quantizes anything."""
+    a = torch.randn(256, 512, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(2, 256, 512, dtype=torch.bfloat16, device="cuda")
+    group_lens = torch.tensor([128, 128], dtype=torch.int64, device="cuda")
+    config = Float8QuantConfig(granularity=ScalingGranularity.BLOCKWISE, block_size=128)
+    with pytest.raises(ValueError, match="BLOCKWISE"):
+        grouped_gemm_fp8(a, b, group_lens, trans_b=True, config=config)
+
+
+def test_grouped_gemm_fp8_rowwise_refuses_fused_grad_accum():
+    """No rowwise backend adds into main_grad; the call says so before the weight is marked."""
+    a = torch.randn(256, 512, dtype=torch.bfloat16, device="cuda")
+    b = torch.nn.Parameter(torch.randn(2, 256, 512, dtype=torch.bfloat16, device="cuda"))
+    b.main_grad, b.grad_added_to_main_grad = torch.zeros_like(b), False
+    group_lens = torch.tensor([128, 128], dtype=torch.int64, device="cuda")
+    config = Float8QuantConfig(granularity=ScalingGranularity.ROWWISE)
+    with pytest.raises(NotImplementedError, match="ROWWISE"):
+        grouped_gemm_fp8(a, b, group_lens, trans_b=True, config=config, fuse_bgrad_accum_pattern="megatron")
+    assert not b.grad_added_to_main_grad
 
 
 def test_grouped_gemm_fp8_rejects_config_default_backend():
     a = torch.randn(256, 512, dtype=torch.bfloat16, device="cuda")
     b = torch.randn(2, 256, 512, dtype=torch.bfloat16, device="cuda")
     group_lens = torch.tensor([128, 128], dtype=torch.int64, device="cuda")
-    config = Float8QuantConfig(default_backend=BackendType.TRITON)
+    config = Float8QuantConfig(default_backend=BackendType.CK)
     with pytest.raises(ValueError, match="default_backend is read by the dense FP8 GEMMs only"):
         grouped_gemm_fp8(a, b, group_lens, trans_b=True, config=config)
 
@@ -858,9 +731,9 @@ def test_grouped_gemm_fp8_rejects_config_default_backend():
 # Test case for group_lens containing zeros (MoE scenario where some experts receive no tokens)
 # This matches the actual bug scenario from primus_turbo_ut.py:
 #   E=8, in_features=2048, out_features=8192, group_lens=[8192, 8192, 0, 0, 0, 0, 0, 0]
-def test_grouped_gemm_fp8_blockwise_zero_group_lens():
+def test_grouped_gemm_fp8_zero_group_lens():
     """
-    Test block-wise scaling FP8 group GEMM with group_lens containing zeros.
+    Test tensorwise FP8 grouped GEMM with group_lens containing zeros.
 
     This reproduces the crash that occurs in MoE scenarios where some experts
     receive no tokens during routing.
@@ -897,8 +770,7 @@ def test_grouped_gemm_fp8_blockwise_zero_group_lens():
     out_ref.backward(grad_out)
     torch.cuda.synchronize()
 
-    # Turbo with BLOCKWISE scaling
-    config = Float8QuantConfig(format=Format.E4M3, granularity=ScalingGranularity.BLOCKWISE, block_size=128)
+    config = Float8QuantConfig(format=Format.E4M3, granularity=ScalingGranularity.TENSORWISE)
     out = grouped_gemm_fp8(a, b, group_lens, trans_b=True, config=config)
     out.backward(grad_out)  # This crashes without the fix
 
@@ -935,16 +807,12 @@ def _poison_alloc_pool(shape, dtype, device, sentinel, n=24):
 
 @pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
 @pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
-@pytest.mark.parametrize(
-    "backend", [BackendType.CK, BackendType.HIPBLASLT, BackendType.TRITON, BackendType.FLYDSL]
-)
+@pytest.mark.parametrize("backend", [BackendType.CK, BackendType.HIPBLASLT])
 def test_grouped_gemm_fp8_padded_tail_zeroed(ori_dtype, trans_b, backend):
     """Over-allocated output tail [sum(group_lens):M_total] must be zeroed, not left as
     caching-allocator garbage."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
-    if backend == BackendType.FLYDSL and get_device_compute_capability() < (9, 5):
-        pytest.skip("FlyDSL fp8 grouped GEMM is gfx950-only")
 
     torch.manual_seed(42)
     device = "cuda:0"
@@ -993,7 +861,7 @@ def test_grouped_gemm_fp8_padded_tail_zeroed(ori_dtype, trans_b, backend):
     [[512, 0, 512, 512], [0, 512, 512, 512], [384, 0, 128, 0, 0, 256, 0, 640]],
 )
 @pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
-@pytest.mark.parametrize("backend", [BackendType.HIPBLASLT, BackendType.TRITON])
+@pytest.mark.parametrize("backend", [BackendType.HIPBLASLT])
 def test_grouped_gemm_fp8_empty_groups_match_reference(group_lens_list, trans_b, backend):
     """Tensorwise FP8: every non-empty group's forward and gradients against a per-group reference,
     with empty groups before non-empty ones (a backend that skips an empty group must still step
@@ -1050,8 +918,8 @@ def _run_grouped_gemm_fp8_fused_grad_accum_test(
     accumulate target instead of returning a gradient for autograd to add on top, so
     the check is that the buffer moved by exactly the wgrad the ordinary path produces.
 
-    ``main_grad_dtype`` is fp32 as Megatron allocates it; the tensorwise and MXFP8 FlyDSL
-    accumulate epilogues write fp32 natively, so they take the fp32 main_grad too.
+    ``main_grad_dtype`` is fp32 as Megatron allocates it; the MXFP8 FlyDSL accumulate
+    epilogue writes fp32 natively, so it takes the fp32 main_grad too.
     """
     seed = 42
     torch.manual_seed(seed)
@@ -1077,9 +945,7 @@ def _run_grouped_gemm_fp8_fused_grad_accum_test(
     GlobalBackendManager.set_grouped_gemm_backend(backend)
     GlobalBackendManager.set_auto_tune(False)
 
-    if granularity == ScalingGranularity.BLOCKWISE:
-        config = Float8QuantConfig(format=Format.E4M3, granularity=granularity, block_size=128)
-    elif granularity == ScalingGranularity.MX_BLOCKWISE:
+    if granularity == ScalingGranularity.MX_BLOCKWISE:
         config = Float8QuantConfig(
             format=Format.E4M3,
             granularity=granularity,
@@ -1149,11 +1015,8 @@ def _run_grouped_gemm_fp8_fused_grad_accum_test(
 
 @pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
 @pytest.mark.parametrize("trans_b", [True, False])
-@pytest.mark.parametrize("backend", [None, BackendType.TRITON, BackendType.HIPBLASLT, BackendType.FLYDSL])
+@pytest.mark.parametrize("backend", [None, BackendType.HIPBLASLT])
 def test_grouped_gemm_fp8_tensorwise_fused_grad_accum(ori_dtype, trans_b, backend):
-    if backend == BackendType.FLYDSL and get_device_compute_capability() < (9, 5):
-        pytest.skip("FlyDSL fp8 grouped GEMM is gfx950-only")
-    # Tensorwise FlyDSL accumulate writes fp32, so every backend takes Megatron's fp32 main_grad.
     _run_grouped_gemm_fp8_fused_grad_accum_test(
         B=4,
         M=256,
@@ -1168,7 +1031,7 @@ def test_grouped_gemm_fp8_tensorwise_fused_grad_accum(ori_dtype, trans_b, backen
 
 
 @pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
-@pytest.mark.parametrize("backend", [None, BackendType.TRITON, BackendType.FLYDSL])
+@pytest.mark.parametrize("backend", [None, BackendType.FLYDSL])
 @pytest.mark.parametrize("main_grad_fp32", [True, False], ids=["main_grad_fp32", "main_grad_16bit"])
 def test_grouped_gemm_fp8_mx_fused_grad_accum(ori_dtype, backend, main_grad_fp32):
     """MXFP8 grouped GEMM is NT-only, so trans_b is fixed rather than swept."""
@@ -1189,71 +1052,6 @@ def test_grouped_gemm_fp8_mx_fused_grad_accum(ori_dtype, backend, main_grad_fp32
         backend=backend,
         main_grad_dtype=main_grad_dtype,
     )
-
-
-# An OUT_N that is not a multiple of the tile width leaves a partial last N tile. With beta=1 every
-# output store is a read-modify-write, so columns of that tile must not be stored onto another tile's
-# columns: the wgrad would be added twice whenever the two tiles do not run at the same moment. The
-# persistent grid is sized from the CU count, so a one-CTA grid runs every tile in turn, which makes
-# that failure deterministic instead of a race.
-@pytest.mark.parametrize("OUT_M, OUT_N", [(512, 320), (320, 2880)])
-@pytest.mark.parametrize(
-    "granularity",
-    [ScalingGranularity.TENSORWISE, ScalingGranularity.ROWWISE, ScalingGranularity.BLOCKWISE],
-)
-def test_grouped_gemm_fp8_variable_k_triton_accumulate_partial_n_tile(OUT_M, OUT_N, granularity, monkeypatch):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
-
-    monkeypatch.setattr(grouped_gemm_fp8_kernel, "get_num_cus", lambda: 1)
-    torch.manual_seed(42)
-    device = "cuda"
-    B = 3
-
-    # Blockwise scales are per 128 rows of the reduction dim, so every group is padded to 128.
-    group_lens = torch.tensor([256, 128, 384], dtype=torch.int64, device=device)
-    group_offs = torch.zeros(B + 1, dtype=torch.int64, device=device)
-    group_offs[1:] = group_lens.cumsum(0)
-    total_m = int(group_offs[-1].item())
-
-    lhs = torch.randn((total_m, OUT_M), device=device).to(float8_e4m3)
-    rhs = torch.randn((total_m, OUT_N), device=device).to(float8_e4m3)
-    previous = torch.randn((B, OUT_M, OUT_N), dtype=torch.float32, device=device)
-
-    def segment(x, g):
-        return x[int(group_offs[g]) : int(group_offs[g + 1])].float()
-
-    if granularity == ScalingGranularity.TENSORWISE:
-        lhs_scale = torch.tensor([0.5], dtype=torch.float32, device=device)
-        rhs_scale = torch.tensor([0.25], dtype=torch.float32, device=device)
-        wgrad = torch.stack([segment(lhs, g).T @ segment(rhs, g) for g in range(B)]) * 0.125
-        kernel = grouped_gemm_fp8_kernel.grouped_gemm_fp8_tensorwise_variable_k_triton_kernel
-    elif granularity == ScalingGranularity.ROWWISE:
-        lhs_scale = 0.5 + torch.rand(OUT_M, dtype=torch.float32, device=device)
-        rhs_scale = 0.5 + torch.rand(OUT_N, dtype=torch.float32, device=device)
-        wgrad = torch.stack([segment(lhs, g).T @ segment(rhs, g) for g in range(B)])
-        wgrad = wgrad * lhs_scale[None, :, None] * rhs_scale[None, None, :]
-        kernel = grouped_gemm_fp8_kernel.grouped_gemm_fp8_rowwise_variable_k_triton_kernel
-    else:
-        blocks = total_m // 128
-        lhs_scale = 0.5 + torch.rand((blocks, OUT_M), dtype=torch.float32, device=device)
-        rhs_scale = 0.5 + torch.rand((blocks, OUT_N), dtype=torch.float32, device=device)
-        wgrad = torch.zeros((B, OUT_M, OUT_N), dtype=torch.float32, device=device)
-        for g in range(B):
-            for blk in range(int(group_offs[g]) // 128, int(group_offs[g + 1]) // 128):
-                rows = slice(blk * 128, (blk + 1) * 128)
-                wgrad[g] += (
-                    (lhs[rows].float().T @ rhs[rows].float())
-                    * lhs_scale[blk][:, None]
-                    * rhs_scale[blk][None, :]
-                )
-        kernel = grouped_gemm_fp8_kernel.grouped_gemm_fp8_blockwise_variable_k_triton_kernel
-
-    out = previous.clone()
-    kernel(lhs, rhs, lhs_scale, rhs_scale, group_offs, beta=1.0, out=out)
-    torch.cuda.synchronize()
-
-    torch.testing.assert_close(out, previous + wgrad, rtol=1e-3, atol=1e-2)
 
 
 # ---------------------------------------------------------------------------
@@ -1324,13 +1122,9 @@ _DET_SHAPES = [(1, 1024, 4096, 7168), (8, 256, 2048, 1536)]
 @pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
 @pytest.mark.parametrize("format", FORMAT_VALUES)
 @pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
-@pytest.mark.parametrize(
-    "backend", [BackendType.CK, BackendType.HIPBLASLT, BackendType.TRITON, BackendType.FLYDSL]
-)
+@pytest.mark.parametrize("backend", [BackendType.CK, BackendType.HIPBLASLT])
 @pytest.mark.deterministic
 def test_det_grouped_gemm_fp8_tensorwise(request, det_seed, B, M, N, K, ori_dtype, format, trans_b, backend):
-    if backend == BackendType.FLYDSL and get_device_compute_capability() < (9, 5):
-        pytest.skip("FlyDSL fp8 grouped GEMM is gfx950-only")
     if get_device_compute_capability() == (9, 4) and M <= 512 and backend is BackendType.HIPBLASLT:
         pytest.skip("gfx942: hipBLASLt path can hang/flake when M <= 512 (deterministic)")
     GlobalBackendManager.set_grouped_gemm_backend(backend)
@@ -1342,26 +1136,11 @@ def test_det_grouped_gemm_fp8_tensorwise(request, det_seed, B, M, N, K, ori_dtyp
 @pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
 @pytest.mark.parametrize("format", FORMAT_VALUES)
 @pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
-@pytest.mark.parametrize("backend", [BackendType.CK, BackendType.TRITON])
+@pytest.mark.parametrize("backend", [BackendType.CK])
 @pytest.mark.deterministic
 def test_det_grouped_gemm_fp8_rowwise(request, det_seed, B, M, N, K, ori_dtype, format, trans_b, backend):
     GlobalBackendManager.set_grouped_gemm_backend(backend)
     config = Float8QuantConfig(format=format, granularity=ScalingGranularity.ROWWISE)
-    _check_grouped_gemm_fp8_det(request.node.nodeid, det_seed, B, M, N, K, ori_dtype, trans_b, config)
-
-
-@pytest.mark.parametrize("B, M, N, K", _DET_SHAPES)
-@pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
-@pytest.mark.parametrize("format", FORMAT_VALUES)
-@pytest.mark.parametrize("block_size", [128])
-@pytest.mark.parametrize("trans_b", TRANS_B_VALUES)
-@pytest.mark.parametrize("backend", [BackendType.TRITON])
-@pytest.mark.deterministic
-def test_det_grouped_gemm_fp8_blockwise(
-    request, det_seed, B, M, N, K, ori_dtype, format, block_size, trans_b, backend
-):
-    GlobalBackendManager.set_grouped_gemm_backend(backend)
-    config = Float8QuantConfig(format=format, granularity=ScalingGranularity.BLOCKWISE, block_size=block_size)
     _check_grouped_gemm_fp8_det(request.node.nodeid, det_seed, B, M, N, K, ori_dtype, trans_b, config)
 
 
@@ -1371,7 +1150,7 @@ def test_det_grouped_gemm_fp8_blockwise(
 @pytest.mark.parametrize("ori_dtype", ORI_DTYPE_VALUES)
 @pytest.mark.parametrize("format", FORMAT_VALUES)
 @pytest.mark.parametrize("trans_b", [True])
-@pytest.mark.parametrize("backend", [BackendType.TRITON, BackendType.FLYDSL], ids=["TRITON", "FLYDSL"])
+@pytest.mark.parametrize("backend", [BackendType.FLYDSL], ids=["FLYDSL"])
 @pytest.mark.deterministic
 def test_det_grouped_gemm_fp8_mx_blockwise(
     request, det_seed, B, M, N, K, ori_dtype, format, trans_b, backend
@@ -1387,14 +1166,12 @@ _TW = Float8QuantConfig(format=Format.E4M3, granularity=ScalingGranularity.TENSO
 
 
 # (granularity, backend, main_grad dtype). FlyDSL's 16-bit MX accumulate epilogue takes
-# main_grad in the output dtype; the tensorwise grouped FlyDSL one writes fp32.
+# main_grad in the output dtype.
 @pytest.mark.parametrize("microbatches", [1, 2], ids=["mb1", "mb2"])
 @pytest.mark.parametrize(
     "granularity, backend, main_grad_dtype",
     [
         pytest.param("tw", BackendType.HIPBLASLT, torch.float32, id="grouped_fp8-tw-HIPBLASLT"),
-        pytest.param("tw", BackendType.TRITON, torch.float32, id="grouped_fp8-tw-TRITON"),
-        pytest.param("tw", BackendType.FLYDSL, torch.float32, id="grouped_fp8-tw-FLYDSL"),
         pytest.param("mx", None, torch.float32, id="grouped_fp8-mx-default"),
         pytest.param("mx", BackendType.FLYDSL, torch.bfloat16, id="grouped_fp8-mx-FLYDSL"),
     ],

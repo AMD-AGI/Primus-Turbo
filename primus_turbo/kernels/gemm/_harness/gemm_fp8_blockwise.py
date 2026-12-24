@@ -11,7 +11,7 @@ Kernel signature (``frameworks: [pytorch]``, ``abi: python``)::
 
     fn(a, a_scale_inv, b, b_scale_inv, out) -> None
 
-``a`` and ``b`` are 2-D torch tensors of dtype ``torch.float8_e4m3fn`` on one GPU, with the shapes
+``a`` and ``b`` are 2-D torch tensors of dtype E4M3 (``_fp8.e4m3``) on one GPU, with the shapes
 of the layout (``LAYOUTS``); ``a_scale_inv`` and ``b_scale_inv`` are float32 with the shapes of
 ``SCALES``, where ``kb`` and ``nb`` are ``k`` and ``n`` in blocks of 128, rounded up: every vector of
 ``a`` along ``k`` has a scale per block, and so has ``b`` in TN (a gradient); the ``b`` of NT and NN (a
@@ -82,7 +82,7 @@ def _spread(scale, dims):
 
 
 def quantize(x, scale_dims):
-    """``(x_fp8, scale_inv)``: every block of ``x`` scaled so that its largest magnitude is ``FP8_MAX``
+    """``(x_fp8, scale_inv)``: every block of ``x`` scaled so that its largest magnitude is the largest finite E4M3 value
     and rounded to E4M3, and the float32 factors, one per block."""
     import torch
 

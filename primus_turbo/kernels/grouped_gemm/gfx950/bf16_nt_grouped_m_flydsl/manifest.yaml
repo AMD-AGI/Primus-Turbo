@@ -35,7 +35,7 @@ description: >-
   Grouped-M bf16 / fp16 NT GEMM for MI355X, the forward of a mixture of experts: tiles of 256 x 256
   that hold rows of one group only, cut on the GPU, on 2 x 4 waves, two LDS stages per operand half
   filled two K steps ahead, MFMA 16x16x32, one workgroup per tile, stores of two columns at once.
-  Production: the FLYDSL backend of the bf16 grouped GEMM on gfx950 (the default is TRITON). Needs flydsl.
+  Production: the FLYDSL backend of the bf16 grouped GEMM on gfx950, its default. Needs flydsl.
 provenance:
   kind: migrated
   upstream: Primus-Turbo
@@ -43,7 +43,7 @@ provenance:
   upstream_paths:
     - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel.py
     - primus_turbo/flydsl/gemm/gemm_bf16_kernel.py
-    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/flydsl/utils/gemm_helper.py
   changes: >-
     src/kernel.py is the grouped NT launch of grouped_gemm_bf16_kernel.py and the tile of
     gemm_bf16_kernel.py, src/helpers.py what they use of the helpers, both reduced to the modes this

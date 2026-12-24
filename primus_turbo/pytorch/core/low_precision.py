@@ -248,7 +248,7 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
     ``set_gemm_backend()`` / ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still
     takes precedence, and a shape the backend cannot run falls back to another one as any
     default does (an error under ``PRIMUS_TURBO_STRICT_DISPATCH=1``). Only the dense FP8
-    GEMMs read it; ``grouped_gemm_fp8`` and ``grouped_mlp_fp8`` reject a config that sets it.
+    GEMMs read it; ``grouped_gemm_fp8`` rejects a config that sets it.
     With an MXFP4 backward (below) it covers the forward GEMM only; the backward GEMMs read
     ``fp4_backward.default_backend``.
 
@@ -262,8 +262,8 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
     scale rounding, preshuffle, ``default_backend``). ``None`` means ``Float4QuantConfig()``; it is accepted only together
     with an ``E2M1_X2`` backward format. ``format=Format.HYBRID`` (E5M2 gradients) is refused with
     an MXFP4 backward: the gradients are MXFP4, so the E5M2 part would be silently ignored.
-    The MXFP4 backward is read by the dense ``gemm_fp8`` only: ``grouped_gemm_fp8`` and
-    ``grouped_mlp_fp8`` raise ``ValueError`` for a config that sets any of the three fields, so a
+    The MXFP4 backward is read by the dense ``gemm_fp8`` only: ``grouped_gemm_fp8``
+    raises ``ValueError`` for a config that sets any of the three fields, so a
     config shared between dense and grouped layers cannot give MXFP4 gradients on one and MXFP8 on
     the other. The operands of the MXFP4 path are bfloat16 or float16 (as for ``gemm_fp4``), where
     the all-MXFP8 path also takes float32.
@@ -349,7 +349,7 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
 
 
 # The backends ``gemm_fp4`` registers: ``Float4QuantConfig.default_backend`` is one of them.
-MXFP4_DEFAULT_BACKENDS = (BackendType.AITER, BackendType.HIPBLASLT, BackendType.FLYDSL)
+MXFP4_DEFAULT_BACKENDS = (BackendType.AITER, BackendType.HIPBLASLT)
 
 
 @dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument
@@ -361,11 +361,9 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
     every GEMM it runs, forward and backward. It is a default, not a pin: a backend set with
     ``set_gemm_backend()`` / ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still takes
     precedence, and a shape the backend cannot run falls back to another one as any default
-    does. Only ``gemm_fp4`` reads it: ``grouped_gemm_fp4``, ``mlp_fp4`` and ``grouped_mlp_fp4``
-    choose their own backends and raise ``ValueError`` when it is set (as the grouped FP8 ops do
-    for ``Float8QuantConfig.default_backend``), so a shared config cannot silently ignore it.
+    does.
     ``use_preshuffle=True`` accepts ``AITER`` (or ``None``) only: the preshuffled scales are
-    AITER's layout, which hipBLASLt and FlyDSL always refuse.
+    AITER's layout, which hipBLASLt always refuses.
     """
 
     format: Format = Format.E2M1_X2
@@ -379,12 +377,6 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
     # Reference: Jianlin Yu et al., "MXAttention", arXiv:2607.24377.
     # https://arxiv.org/abs/2607.24377
     scale_rounding_mode: int = 0
-    # Launch the FlyDSL MXFP4 dense GEMMs for running alongside a collective (an FSDP / ZeRO
-    # all-gather, a gradient reduce-scatter) rather than for an idle GPU: the 256-wide N tile on
-    # every shape, never the 192-wide one that fills the last dispatch round of an idle GPU.
-    # Same bits either way; the other backends ignore it. The Flux P3 variant has no narrow N
-    # tile; both options are ignored there.
-    use_contention_aware_launch: bool = False
     default_backend: Optional[BackendType] = None
 
     def __fx_repr__(self) -> Tuple[str, dict]:
@@ -408,11 +400,11 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
                 f"Float4QuantConfig default_backend must be None or one of "
                 f"{[b.name for b in MXFP4_DEFAULT_BACKENDS]}, got {self.default_backend!r}"
             )
-        if self.use_preshuffle and self.default_backend in (BackendType.HIPBLASLT, BackendType.FLYDSL):
+        if self.use_preshuffle and self.default_backend == BackendType.HIPBLASLT:
             raise ValueError(
                 f"Float4QuantConfig default_backend={self.default_backend.name} cannot be combined with "
                 "use_preshuffle=True: the preshuffled operands are in AITER's layout, which "
-                "hipBLASLt and FlyDSL always refuse"
+                "hipBLASLt always refuses"
             )
 
         mx_support_scale_dtype = ScaleDtype.E8M0
@@ -424,13 +416,6 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0
 
 
-# Float6QuantConfig.operand_layout values.
-MXFP6_OPERAND_LAYOUTS = ("auto", "aiter", "tilescale")
-# The backends ``gemm_fp6`` registers: ``Float6QuantConfig.default_backend`` is one of them (another backend would plan
-# a layout and then always take the warned fallback).
-MXFP6_DEFAULT_BACKENDS = (BackendType.FLYDSL, BackendType.AITER, BackendType.FLYDSL_HYBRID)
-
-
 @dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument
 class Float6QuantConfig(metaclass=_OpaqueMeta):
     """MXFP6 (OCP MX E2M3) quantization config.
@@ -438,35 +423,14 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     Narrower than :class:`Float4QuantConfig` on purpose: the 32-point Hadamard rotation is
     part of the A6W6 operand contract (both operands must carry it for it to cancel) and is
     always applied by the packer, scaling is per 1x32 block along the contraction axis with
-    E8M0 scales, and the packed layout follows from the GEMM that reads it (``operand_layout``
-    below). So there is no rotation, shuffle or stochastic-rounding switch to select between.
+    E8M0 scales, and the packed layout is the one the GEMM that reads it takes. So there is no
+    rotation, shuffle or stochastic-rounding switch to select between. The A6W6 GEMM is AITER's.
 
-    ``dgrad_format`` / ``wgrad_format``: the precision of the two backward GEMMs, MXFP6 (``E2M3``, the default) or
-    MXFP4 (``E2M1_X2``). An MXFP4 backward GEMM reads MXFP4 directions that the same dual packers write next to the
-    MXFP6 forward ones (the 32-point Hadamard along its contraction axis, AITER's MXFP4 quantization) and runs A4W4;
-    the forward stays MXFP6. A backward GEMM whose shape the FlyDSL MXFP4 GEMM tiles narrower than 256 x 256 runs in
-    MXFP6 instead, with a one-time warning. Only the FLYDSL MXFP4 GEMM reads those directions: with the MXFP4 GEMM
-    backend set explicitly to another backend (e.g. ``PRIMUS_TURBO_GEMM_BACKEND=fp4:hipblaslt``), ``E2M1_X2`` raises.
-
-    ``operand_layout``: the byte layout the packers write for each MXFP6 GEMM, and so which kernels can read it
-    (``MXFP6_OPERAND_LAYOUTS``). ``"aiter"``: AITER's A6W6 blob, read by every backend. ``"tilescale"``: the
-    tilescale layout, read by the FLYDSL_HYBRID backend only; it raises where that backend is not the one the
-    dispatcher resolves for the GEMM, or does not take the shape. ``"auto"`` (default): Turbo resolves the dispatcher's
-    backend for each GEMM first (``resolve``: a pinned backend, autotune, ``default_backend``, the built-in default,
-    the warned fallback) and plans the layout from it (``mxfp6_gemm_layout`` in ``gemm_fp6_impl``): tilescale where
-    FLYDSL_HYBRID is the resolved backend and takes the shape, AITER's blob elsewhere, so by default (the native
-    FLYDSL backend) AITER's, planned without resolving anything. The layout changes no bits: every kernel on either
-    layout computes the same fp32 sums from the same codes and scales.
-
-    ``default_backend`` (opt-in, ``None`` keeps the built-in default, the native FLYDSL backend): the backend
-    ``gemm_fp6`` tries first for every GEMM it runs, forward and backward, as ``Float8QuantConfig.default_backend``
-    does; ``BackendType.FLYDSL_HYBRID`` opts into the hybrid kernels (and, through the layout plan, the tilescale
-    layout). It is the soft way to choose a backend: a default, not a pin. A backend set with ``set_gemm_backend()`` /
-    ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still takes precedence, and a shape the backend cannot run
-    falls back to another one through the dispatcher (a warning, a FALLBACK row in ``dispatch_report()``, an error
-    under ``PRIMUS_TURBO_STRICT_DISPATCH=1``), where a pin raises. FLYDSL_HYBRID is raced in an autotune only where the
-    MXFP6 setting names it (a pin, this field, or ``fp6:autotune``): ``PRIMUS_TURBO_AUTO_TUNE=1`` alone tunes the native
-    FLYDSL kernel.
+    ``dgrad_format`` / ``wgrad_format``: the precision of the two backward GEMMs, MXFP6 (``E2M3``, the
+    default) or MXFP4 (``E2M1_X2``). An MXFP4 backward GEMM reads MXFP4 directions that the same dual packers
+    write next to the MXFP6 forward ones (the 32-point Hadamard along its contraction axis, AITER's MXFP4
+    quantization, raw E8M0 scales) and runs A4W4 on Turbo's MXFP4 GEMM (``gemm_fp4_impl``; HIPBLASLT by
+    default, the MXFP4 backend setting applies); the forward stays MXFP6.
     """
 
     format: Format = Format.E2M3
@@ -476,8 +440,6 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     block_size: int = MXFP6_BLOCK_SIZE
     dgrad_format: Format = Format.E2M3
     wgrad_format: Format = Format.E2M3
-    operand_layout: str = "auto"
-    default_backend: Optional[BackendType] = None
 
     def __fx_repr__(self) -> Tuple[str, dict]:
         return _quant_config_fx_repr(self)
@@ -503,17 +465,6 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
                 raise ValueError(
                     f"Float6QuantConfig {name} must be E2M3 or E2M1_X2, got {getattr(self, name)}"
                 )
-        if self.operand_layout not in MXFP6_OPERAND_LAYOUTS:
-            raise ValueError(
-                f"Float6QuantConfig operand_layout must be one of {MXFP6_OPERAND_LAYOUTS}, got {self.operand_layout!r}"
-            )
-        if self.default_backend is not None and not isinstance(self.default_backend, BackendType):
-            raise ValueError(f"default_backend must be a BackendType or None, got {self.default_backend!r}")
-        if self.default_backend is not None and self.default_backend not in MXFP6_DEFAULT_BACKENDS:
-            raise ValueError(
-                f"Float6QuantConfig default_backend must be None or one of "
-                f"{[b.name for b in MXFP6_DEFAULT_BACKENDS]}, got {self.default_backend!r}"
-            )
 
     def mxfp6_scaling(self) -> bool:
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0

@@ -15,8 +15,8 @@ The specification is in these files; read the first before starting and look thi
 - [`primus_turbo/common/README.md`](../../../primus_turbo/common/README.md): what may be shared;
 - `primus_turbo/kernels/<operator>/_harness/`: the contracts that judge every Cell of an operator the
   same way (for the GEMM, [here](../../../primus_turbo/kernels/gemm/_harness/__init__.py));
-- [`docs/design/kernel_cells.md`](../../../docs/design/kernel_cells.md): where a change goes, how
-  existing kernels migrate.
+- [`docs/architecture.md`](../../../docs/architecture.md): where each kind of code lives, the
+  commands of every step, and which kernels are not Cells yet.
 
 `python -m primus_turbo.kernels check` enforces what a tool can enforce. Run it often, and spend
 your attention on what it cannot see. Build and environment:
@@ -24,14 +24,14 @@ your attention on what it cannot see. Build and environment:
 
 ## First: which kind of change is this?
 
-Decide before writing code, and do one kind per PR. The full table, with what each may and must not
-change, is in [the design page](../../../docs/design/kernel_cells.md#where-does-my-change-go).
+Decide before writing code, and do one kind per PR. Where each kind of code lives is in
+[the architecture page](../../../docs/architecture.md#where-things-live).
 
 | Kind | Scope | You are done when |
 |---|---|---|
 | **New Cell** | one new directory and nothing else: no README above it lists Cells | the harness passes, it is timed against the baselines in one run, `evidence` says pass |
 | **Existing Cell** | that Cell's directory, contract unchanged | the same on the final source, plus old against new version in one run, no claimed shape lost. If production runs the Cell, also the public operator's tests |
-| **Legacy migration** | the legacy file, the lines that call it, the Cell | same results and no slower than the old code, which is then deleted. Only as a phase of #879 |
+| **Legacy migration** | the legacy file, the lines that call it, the Cell | same results and no slower than the old code, which is then deleted. One of [these](../../../docs/architecture.md#kernels-that-are-not-cells-yet) per PR |
 | **Common component** | `primus_turbo/common/<component>/` | every dependent Cell is validated and recorded again |
 | **New operator** | `kernels/<operator>/README.md` and `_harness/`, its row in `kernels/README.md`, the harness's tests | the harness accepts a correct kernel and rejects each kind of wrong one; its Cells follow, one PR each |
 | **Harness** | `kernels/<operator>/_harness/` and its tests | every Cell it judges is recorded again |
@@ -39,9 +39,8 @@ change, is in [the design page](../../../docs/design/kernel_cells.md#where-does-
 The path below is written for a new Cell; [what differs](#the-other-kinds) for the others follows it.
 Taking an operator's Cells into production dispatch is a separate change too. If the task turns out
 to need a harness, a dispatcher, a runtime, the build or a public operator,
-stop and raise that as a separate change. Cells reach a public operator so far only for the bf16 /
-fp16 / fp32 GEMM; a kernel that must serve another operator today follows
-[develop-feature](../primus-turbo-develop/develop-feature/SKILL.md) instead.
+stop and raise that as a separate change: the operator around a kernel follows
+[develop-feature](../primus-turbo-develop/develop-feature/SKILL.md).
 
 ## Three things to hold on to
 
@@ -74,8 +73,9 @@ Each step is a question to answer before moving on.
    bug in an existing Cell, or tuning your own within its contract: no, change that Cell. Kernels that only work together: one Cell;
    kernels that are independently replaceable: separate Cells. Do not add a shape branch to an
    existing kernel to avoid creating files, and do not generalize beyond what was asked.
-5. **Implement.** Start the manifest from an existing Cell of the same technology and let `check`
-   correct it. Keep the code isolated, do no work at import, keep state in an explicit context, and
+5. **Implement.** `python -m primus_turbo.kernels new <operator>/<arch>/<cell> --harness <h>
+   --backend <b> --owner <team>` writes the manifest, entry, `supports`, test and benchmark of a
+   Cell that passes `check`; fill in every `TODO`, with a Cell of the same technology beside you. Keep the code isolated, do no work at import, keep state in an explicit context, and
    have the Cell refuse what is outside its domain
    ([rules](../../../primus_turbo/kernels/README.md#rules)).
    - `contract` states what the shape ranges cannot: dtypes, strides, alignment, divisibility,
@@ -95,11 +95,15 @@ Each step is a question to answer before moving on.
    (`kernels/gemm/gfx950/bf16_persistent_triton/` is a worked example). Cover what you claim: range
    boundaries, shapes that are not tile multiples, every execution condition, every framework,
    and for stateful Cells the lifecycle. Correctness comes before any timing.
-7. **Is it faster, and where?** Time the Cell and its baselines in the same run on idle GPUs,
-   with the harness's `bench` when there is one
-   ([verify-performance](../primus-turbo-develop/verify-performance/SKILL.md)). Report every
+   `python -m primus_turbo.kernels test <kernel id>` runs them; `run <kernel id> m=... --bench`
+   checks and times one shape while you iterate.
+7. **Is it faster, and where?** `benchmark/bench.py` is data: the shapes and the baselines. The
+   driver (`python -m primus_turbo.kernels bench <kernel id>`) checks the Cell and each baseline
+   against the reference and times them in one interleaved run, on a GPU nothing else uses. A Cell
+   with tuned shapes names an `explain` function, so `explain <kernel id> ...` shows which
+   configuration a shape takes. Report every
    shape, regressions included; do not add or drop shapes after seeing results.
-8. **Can someone else reproduce it?** Run the benchmark with `--record` on the final source; never
+8. **Can someone else reproduce it?** Run `bench <kernel id> --record` on the final source; never
    write a record by hand. Then `python -m primus_turbo.kernels evidence <kernel id>` must say
    `pass`: any later edit to the manifest, `src/`, a component or the harness makes it stale, and
    a stale Cell is left out of automatic selection
@@ -116,7 +120,7 @@ Each step is a question to answer before moving on.
    manifest. `check`, `pre-commit`, the Cell's tests on GPU.
    Self-review with [kernel-review](../kernel-review/SKILL.md). In the PR: the kernel ID and its
    claims, the commands and their real output, what was not run and why, known limits, and
-   `Part of #879`. Do not merge your own PR.
+   the tracking issue. Do not merge your own PR.
 
 ## The other kinds
 
@@ -125,8 +129,9 @@ interleaved run; two `results.jsonl` lines from different days are not a compari
 contract, algorithm or technology is a new Cell. Claims may widen with their tests, never narrow
 for callers. Leave Cells with similar code alone.
 
-**A legacy migration.** Follow the
-[five steps](../../../docs/design/kernel_cells.md#migrating-an-existing-kernel). What goes wrong:
+**A legacy migration.** `new`, the source moved under `src/` unchanged, the backend pointed at the
+Cell's entry, the old file deleted, records made on the GPU
+([what is left](../../../docs/architecture.md#kernels-that-are-not-cells-yet)). What goes wrong:
 callers other than the dispatcher; behaviour the harness has no word for (accumulation, output
 dtype, views); a "same failures as before" that compared counts, not test names; a small-shape cost
 that large shapes hide; and measuring stale code, so print the revision the GPU machine really

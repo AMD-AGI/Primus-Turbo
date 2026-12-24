@@ -16,6 +16,7 @@ from primus_turbo.kernels.gemm._harness import gemm as harness
 from primus_turbo.kernels.gemm._harness import gemm_fp8_tensorwise as fp8
 from primus_turbo.kernels.gemm._harness import gemm_mxfp8 as mx
 from primus_turbo.kernels.gemm._harness import gemm_mxfp8_blocked as blocked
+from primus_turbo.kernels.gemm._harness._fp8 import e4m3
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -185,10 +186,10 @@ def test_fp8_operands_are_quantized_per_tensor(layout):
     a, sa, b, sb = fp8.inputs(SHAPE, layout)
     assert tuple(a.shape) == tuple(SHAPE[f] for f in fp8.LAYOUTS[layout]["a"])
     assert tuple(b.shape) == tuple(SHAPE[f] for f in fp8.LAYOUTS[layout]["b"])
-    assert a.dtype == b.dtype == torch.float8_e4m3fn
+    assert a.dtype == b.dtype == e4m3(a.device)
     for s in (sa, sb):
         assert s.dtype == torch.float32 and tuple(s.shape) == (1,) and float(s) > 0
-    assert float(a.float().abs().max()) == fp8.FP8_MAX  # the whole range of E4M3 is used
+    assert float(a.float().abs().max()) == torch.finfo(a.dtype).max  # the whole range of E4M3 is used
     again = fp8.inputs(SHAPE, layout)
     assert all(torch.equal(x, y) for x, y in zip((a, sa, b, sb), again))
     assert tuple(fp8.reference(a, sa, b, sb, layout).shape) == (SHAPE["m"], SHAPE["n"])
@@ -270,6 +271,25 @@ def _blocked_kernel(change):
 def _past_the_end(x, y, out, res):
     out.copy_(res)
     out.as_strided((1,), (1,), out.storage_offset() + out.numel()).fill_(0.0)
+
+
+def _mx_kernel(write):
+    def fn(x, x_scale, y, y_scale, out):
+        write(out, mx.dequantize(x, x_scale) @ mx.dequantize(y, y_scale).T)
+
+    return fn
+
+
+@pytest.mark.parametrize("out_precision", mx.OUT_PRECISIONS)
+@pytest.mark.parametrize("precision", mx.PRECISIONS)
+def test_mxfp8_formats_and_outputs(precision, out_precision):
+    """Every pair of operand formats, into bf16 and fp16: a correct kernel passes, one off by 2% does not."""
+    shape, kw = {"m": 48, "n": 32, "k": 256}, {"precision": precision, "out_precision": out_precision}
+    a, _, b, _ = mx.inputs(shape, precision=precision)
+    assert (a.dtype, b.dtype) == tuple(mx._dtype(fmt) for fmt in mx.formats(precision))
+    good = mx.check(_mx_kernel(lambda out, res: out.copy_(res)), shape, **kw)
+    assert good["status"] == "pass", good
+    assert mx.check(_mx_kernel(lambda out, res: out.copy_(res * 1.02)), shape, **kw)["status"] == "fail"
 
 
 BLOCKED_SHAPE = {"m": 40, "n": 48, "k": 256}

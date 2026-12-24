@@ -19,9 +19,9 @@ import functools
 import flydsl.expr as fx
 import torch
 
-from primus_turbo.flydsl.autotune import Refine, staged
-from primus_turbo.flydsl.autotune.engine import Entry
-from primus_turbo.flydsl.autotune.policies import Point, RealArgs, Synthetic
+from primus_turbo.common.flydsl.autotune import Refine, staged
+from primus_turbo.common.flydsl.autotune.engine import Entry
+from primus_turbo.common.flydsl.autotune.policies import Point, RealArgs, Synthetic
 
 from .config import CONFIGS, RACE, TUNER
 from .helpers import REPACK_KT

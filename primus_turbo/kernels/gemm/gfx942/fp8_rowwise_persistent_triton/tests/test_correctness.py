@@ -32,7 +32,7 @@ from primus_turbo.kernels.gemm.gfx942.fp8_rowwise_persistent_triton.src.entry im
 
 ENTRY = {"NT": gemm_fp8_nt, "NN": gemm_fp8_nn, "TN": gemm_fp8_tn}
 LAYOUTS = tuple(ENTRY)
-E4M3, E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
+E4M3, E5M2 = torch.float8_e4m3fnuz, torch.float8_e5m2fnuz
 LO, HI, BIG = 1, 16777216, 16384  # the claimed range, and a large size that fits in every dimension
 HI_K = HI  # the largest k
 

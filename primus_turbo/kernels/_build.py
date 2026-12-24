@@ -335,13 +335,23 @@ def entry(cell, name=None):
 def supports(cell):
     """The Cell's ``supports`` function (see the contract), or None when it declares none: then
     every request its ``shapes`` cover is one to try."""
+    return _declared(cell, "supports")
+
+
+def explain(cell):
+    """The Cell's ``explain`` function, ``fn(shape, precision[, accumulate=]) -> {"source", "config", ...}``: the
+    configuration it runs for a shape and the row or rule that is from. None when it declares none."""
+    return _declared(cell, "explain")
+
+
+def _declared(cell, key):
     if isinstance(cell, str):
         cell = _cell.by_id(cell)
-    ref = cell.manifest.get("supports")
+    ref = cell.manifest.get(key)
     if ref is None:
         return None
     if cell.root.resolve() != _cell.PACKAGE_ROOT.resolve():
-        raise BuildError(f"{cell.kernel_id}: supports is imported from this package only")
+        raise BuildError(f"{cell.kernel_id}: {key} is imported from this package only")
     file, symbol = ref.rsplit(":", 1)
     module = ".".join((cell.module, *Path(file).with_suffix("").parts))
     return getattr(importlib.import_module(module), symbol)

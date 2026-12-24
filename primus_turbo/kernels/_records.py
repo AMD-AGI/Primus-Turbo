@@ -45,8 +45,17 @@ KINDS, REQUIRED = RECORD_KINDS, RECORD_KEYS
 _ARCH_OF_CAPABILITY = {(9, 4): "gfx942", (9, 5): "gfx950", (12, 5): "gfx1250"}
 
 
+def _generated(path):
+    """Whether hipify wrote ``path`` beside its source (``x_hip.h`` from ``x.h``, ``x.hip`` from ``x.cu``), as a build of
+    a source tree does."""
+    if path.suffix == ".hip":
+        return path.with_suffix(".cu").is_file()
+    return path.stem.endswith("_hip") and path.with_name(path.name.replace("_hip.", ".")).is_file()
+
+
 def _files(directory):
-    return sorted(p for p in Path(directory).rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    files = (p for p in Path(directory).rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    return sorted(p for p in files if not _generated(p))
 
 
 def _components(cell_dir, root):
@@ -71,7 +80,7 @@ def source_hash(cell_dir, root=None):
     """sha256 over the code a Cell's measurements depend on (paths and contents): its
     ``manifest.yaml``, every file under its ``src/``, and every file of the common components it
     uses, directly or through another component. Changing a component therefore changes the hash of
-    every Cell that uses it. ``legacy_deps`` are not covered. ``root`` is the package directory that
+    every Cell that uses it. ``root`` is the package directory that
     holds ``kernels/`` and ``common/``; by default the one this Cell is in."""
     cell_dir, digest = Path(cell_dir), hashlib.sha256()
     for path in [cell_dir / MANIFEST, *_files(cell_dir / "src")]:
@@ -86,7 +95,8 @@ def source_hash(cell_dir, root=None):
 
 def harness_hash(cell):
     """sha256 over the harness that judges a Cell (``_harness/<harness>.py`` and the modules beside
-    it that it imports, directly or through another): what "correct" and the operands of a call mean. None for a Cell without one."""
+    it that it imports, directly or through another): what "correct" and the operands of a call mean. None for a Cell without one.
+    """
     names = harness_modules(cell.root, cell.operator, cell.harness)
     if not names:
         return None

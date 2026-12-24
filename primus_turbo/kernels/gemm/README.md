@@ -59,8 +59,10 @@ Start with the [kernel-develop](../../../agent/skills/kernel-develop/SKILL.md) s
 [rules](../README.md#rules). For one Cell, on a GPU of its architecture:
 
 ```bash
+python -m primus_turbo.kernels new gemm/<arch>/<cell> --harness <harness> --backend <backend> --owner <team>
 python -m primus_turbo.kernels check
-pytest --import-mode=importlib primus_turbo/kernels/gemm/<arch>/<cell>
-python -m primus_turbo.kernels.gemm.<arch>.<cell>.benchmark.bench --record    # nothing else on the GPU
+python -m primus_turbo.kernels test  gemm/<arch>/<cell>
+python -m primus_turbo.kernels run   gemm/<arch>/<cell> m=4096 n=4096 k=4096 --bench   # one shape
+python -m primus_turbo.kernels bench gemm/<arch>/<cell> --record    # nothing else on the GPU
 python -m primus_turbo.kernels evidence gemm/<arch>/<cell>
 ```

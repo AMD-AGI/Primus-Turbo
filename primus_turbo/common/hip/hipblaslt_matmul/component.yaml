@@ -1,0 +1,15 @@
+owner: turbo-core
+description: >-
+  One hipBLASLt matmul with optional operand scales: descriptors, algorithm heuristic and launch
+  (hipblaslt_matmul.h), and the handle, workspace and C error reporting of a library that runs
+  outside a framework (standalone.h). The launches the framework bindings call are built on it:
+  one dense GEMM with the workspace policy per architecture (hipblaslt_gemm.h, hipblaslt_gemm.cu)
+  and one GEMM per group (hipblaslt_grouped_gemm.h, hipblaslt_grouped_gemm.cu). An adapter of an
+  external library: the kernels are hipBLASLt's. Link hipblaslt and amdhip64.
+sources: [hipblaslt_gemm.cu, hipblaslt_grouped_gemm.cu]
+common_deps: [hip/base]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: 2875775c
+  paths: [csrc/kernels/gemm/hipblaslt_gemm.cu]

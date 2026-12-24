@@ -10,8 +10,8 @@ import torch
 
 from .gemm_kernel import launch
 
-E4M3 = torch.float8_e4m3fn
-DTYPES = (E4M3, torch.float8_e5m2)  # of gemm_fp8_into
+E4M3 = torch.float8_e4m3fnuz  # the matrix instructions of gfx942 read fnuz, not OCP
+DTYPES = (E4M3, torch.float8_e5m2fnuz)  # of gemm_fp8_into
 OUT_DTYPES = (torch.bfloat16, torch.float16)  # of gemm_fp8_into
 MAX_DIM = 16777216  # the upper end of every range in the manifest's shapes
 

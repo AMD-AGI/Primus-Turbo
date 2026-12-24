@@ -14,14 +14,14 @@ For every architecture that has a manifest:
   * everything the manifest lists exists: the modules of ``KERNELS`` and ``IMPLS``, the paths of
     ``SOURCES`` (a file, or a directory with what is under it; build products under
     ``primus_turbo/lib`` excepted), and every name and symbol ``FEATURES`` refers to;
-  * every tracked path under ``primus_turbo/`` and ``csrc/`` whose name carries the architecture's
+  * every tracked path under ``primus_turbo/`` whose name carries the architecture's
     tag is listed: the tag is a whole segment of a file or directory name, segments being
-    separated by ``_`` or ``.`` (``gemm/gfx1250/``, ``attention_flydsl_gfx1250_mha_impl.py``).
+    separated by ``_`` or ``.`` (``gemm/gfx1250/``, ``gemm_flydsl_gfx1250_impl.py``).
     The ``__init__.py`` of a directory named after the architecture goes with what the manifest
     lists under that directory;
   * the architecture is a directory of its own: no directory name carries the tag next to other
-    text (``hipkittens/gfx1250/mla/``, not ``hipkittens/gfx1250_mla/``), and under
-    ``primus_turbo/flydsl/`` no file name carries it either (``<op>/<arch>/...``). The names that
+    text (``gemm/gfx1250/mxfp8/``, not ``gemm/gfx1250_mxfp8/``), and under
+    ``primus_turbo/common/flydsl/`` no file name carries it either (``<op>/<arch>/...``). The names that
     still do are the manifest's ``LEGACY_TAGGED``, one entry per name, a list that only gets
     shorter: an entry that is not such a name (its code moved, or it names a directory above
     one) is reported as well;
@@ -36,7 +36,7 @@ architecture in its own ``manifest.yaml``, which ``python -m primus_turbo.kernel
 to its directory, so adding one edits no shared file.
 
 ``--list`` prints what each manifest claims. Exits 1 if anything is reported, 2 when it is not run
-in a source tree (next to an installed package there is no ``csrc/`` to check). Imports nothing of
+in a source tree (an installed package is not checked: its tree is not a git checkout). Imports nothing of
 Primus-Turbo: the manifests are data-only modules, loaded by path.
 """
 
@@ -52,8 +52,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG = "primus_turbo"
-CHECKED_TREES = ("primus_turbo/", "csrc/")
-FLYDSL_TREE = "primus_turbo/flydsl/"  # here no file name carries the tag either: <op>/<arch>/...
+CHECKED_TREES = ("primus_turbo/",)
+FLYDSL_TREE = "primus_turbo/common/flydsl/"  # here no file name carries the tag either: <op>/<arch>/...
 BUILD_PRODUCTS = ("primus_turbo/lib/",)
 CELL_TREE = "primus_turbo/kernels/"  # Kernel Cells: checked by primus_turbo.kernels, not listed here
 # Not source when the tree is walked instead of read from git: caches at any depth, build output
@@ -218,7 +218,7 @@ def tagged_names(path: str, arch: str) -> list[str]:
 
 def glued_tag(path: str, arch: str) -> bool:
     """Whether a name of the path has the gfx ID in a segment that is not exactly ``<arch>``
-    (``x_kernelgfx1250.py``, ``GFX1250/``, ``gfx1250-mla/``)."""
+    (``x_kernelgfx1250.py``, ``GFX1250/``, ``gfx1250-mxfp8/``)."""
     return any(
         arch in segment.lower() and segment != arch
         for name in path.split("/")
@@ -278,7 +278,7 @@ def check() -> tuple[list[str], dict]:
             if glued_tag(path, arch):
                 errors.append(
                     f"{path}: '{arch}' must be a whole name segment (separated by '_', '.' or '/'), "
-                    f"as in gemm/{arch}/ or attention_flydsl_{arch}_mha_impl.py"
+                    f"as in gemm/{arch}/ or gemm_flydsl_{arch}_impl.py"
                 )
             for alias in sorted(aliases):
                 if any(alias in re.split(r"[_.]", part.lower()) for part in names):
@@ -297,11 +297,12 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--list", action="store_true", help="print what each manifest claims")
     args = parser.parse_args(argv)
-    if not all((REPO_ROOT / tree).is_dir() for tree in CHECKED_TREES):
-        # e.g. next to an installed package (tools/ is installed with it, csrc/ is not): the manifests'
-        # sources are not there to be checked
+    if not (REPO_ROOT / "setup.py").is_file() or not all(
+        (REPO_ROOT / tree).is_dir() for tree in CHECKED_TREES
+    ):
+        # e.g. next to an installed package (tools/ is installed with it, setup.py is not)
         print(
-            f"{REPO_ROOT} is not a Primus-Turbo source tree (it lacks one of {', '.join(CHECKED_TREES)})",
+            f"{REPO_ROOT} is not a Primus-Turbo source tree (it lacks setup.py or {', '.join(CHECKED_TREES)})",
             file=sys.stderr,
         )
         return 2
