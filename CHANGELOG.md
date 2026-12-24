@@ -37,7 +37,8 @@ The entries after this section are of `main`; the operators of the branch are in
   do not wait for each other. Old builds stay in `PRIMUS_TURBO_KERNEL_CACHE` until it is deleted.
 - `torch.compile` with MXFP4: code that Inductor cached with an earlier version calls the MXFP4 GEMM with
   an argument that is gone (`expected at most 11 argument(s)`). Clear the Inductor cache after updating.
-- Calls that no remaining kernel takes raise in the forward: an MXFP4 backward whose output has 2**32
+- Calls that no remaining kernel takes raise in the forward: MXFP8 `gemm_fp8` on gfx950 with M or N
+  not a multiple of 16 (the FLYDSL backend took them); an MXFP4 backward whose output has 2**32
   bytes or more, `grouped_gemm_fp8` ROWWISE with `fuse_bgrad_accum_pattern`, and an MXFP8 grouped
   weight on gfx1250 outside its MX layout.
 

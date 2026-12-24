@@ -905,8 +905,8 @@ def test_gemm_fp8_mx_blockwise_compile_large_operand():
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_gemm_fp8_mx_blockwise_compile_dynamic_m(dtype):
-    """With M dynamic, each token count is bit-identical to eager, including M not a multiple of the MX alignments;
-    at most one graph per M-alignment branch."""
+    """With M dynamic, each token count is bit-identical to eager, including M not a multiple of the MX alignments of
+    the quantizers; at most one graph per M-alignment branch."""
     from torch._dynamo.utils import counters
 
     _skip_unless_traced_mx()
@@ -916,13 +916,23 @@ def test_gemm_fp8_mx_blockwise_compile_dynamic_m(dtype):
     config = _mx_config()
     b0 = torch.randn(n, k, dtype=dtype, device="cuda")
     compiled = torch.compile(gemm_fp8, fullgraph=True, dynamic=True)
-    # never equal to N or K (so duck sizing adds no M == K guard); 200 and 1000 are not multiples of the alignments
-    for m in (384, 640, 1152, 200, 1000):
+    # never equal to N or K (so duck sizing adds no M == K guard); 208 and 1008 are not multiples of the alignments
+    for m in (384, 640, 1152, 208, 1008):
         a0 = torch.randn(m, k, dtype=dtype, device="cuda")
         grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
         eager = _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config, dtype)
         _assert_bitwise_equal(_gemm_fp8_fwd_bwd(compiled, a0, b0, grad_c, False, True, config, dtype), eager)
     assert counters["stats"]["unique_graphs"] <= 2, counters["stats"]["unique_graphs"]
+
+
+@pytest.mark.parametrize("m, n", [(200, 512), (384, 520)])
+def test_gemm_fp8_mx_blockwise_refuses_part_of_a_block(m, n):
+    """gfx950's MXFP8 GEMMs take M and N in blocks of 16. Anything else raises in the forward, with the shape."""
+    _skip_unless_traced_mx()
+    a = torch.randn(m, 256, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(n, 256, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match=rf"No compatible backend.*\[{m}, 256\]"):
+        gemm_fp8(a, b, trans_b=True, config=_mx_config())
 
 
 def _gemm_calls_under_selective_checkpointing(fn, a0, b0, grad_c, op_names, keep):

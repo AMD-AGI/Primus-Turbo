@@ -104,6 +104,10 @@ class GEMMFP8HipBLASLtBackend(KernelBackend):
         if granularity == ScalingGranularity.MX_BLOCKWISE:
             supported &= not is_gfx942()
             supported &= not is_gfx1250()  # its MX GEMM is not correct there
+            # NT, or the same with the operands exchanged, in whole blocks: the binding refuses the rest
+            supported &= not trans_a and trans_b
+            m, n, k = get_gemm_logical_shape(a, b, trans_a, trans_b)
+            supported &= m % 16 == 0 and n % 16 == 0 and k % 128 == 0
         # check ScalingGranularity
         supported &= granularity in GEMMFP8HipBLASLtBackend.SUPPORTED_GRANULARITIES
         # check dtype
