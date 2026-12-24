@@ -6,12 +6,9 @@
 
 """MXFP6 (E2M3) GEMM with autograd.
 
-Forward, dgrad and wgrad all run the A6W6 GEMM ``gemm_fp6_impl``, on the backend the MXFP6 dispatcher picks
-(the native FLYDSL GEMM by default; FLYDSL_HYBRID, whose hot loop is a generated asm block, and AITER's ``gemm_a6w6`` as
-the others; ``set_gemm_backend``, ``PRIMUS_TURBO_GEMM_BACKEND=fp6:...`` or ``Float6QuantConfig.default_backend`` choose,
-and the hybrid joins an autotune only where one of those names it, or ``fp6:autotune`` asks for it). Each operand is
-packed once per pass by the dual packer, which returns it packed along both of its axes; any operand layout is then a
-matter of which of the two packs each GEMM reads:
+Forward, dgrad and wgrad all run the A6W6 GEMM ``gemm_fp6_impl`` on AITER's ``gemm_a6w6``. Each operand is
+packed once per pass by the dual packer, which returns it packed along both of its axes; any operand layout is
+then a matter of which of the two packs each GEMM reads:
 
     a: [M, K] (trans_a=False) or [K, M] (trans_a=True)
     b: [K, N] (trans_b=False) or [N, K] (trans_b=True)
@@ -20,35 +17,19 @@ matter of which of the two packs each GEMM reads:
     dgrad    grad_A    = grad_out @ B.T   contracts N
     wgrad    grad_B    = A.T @ grad_out   contracts M
 
-Forward saves only the packs backward reads (the operands contracted along M and N).
-
-Each GEMM's operand layout is planned in forward for all three GEMMs (``mxfp6_linear_plan``, from
-``Float6QuantConfig.operand_layout``), so the packers write every pack in the layout its GEMM reads and backward reads
-packs already in the right layout. The plan resolves the dispatcher's backend for each GEMM first
-(``GEMMFP6KernelDispatcher.resolve``: a pinned backend, autotune, ``Float6QuantConfig.default_backend``, the built-in
-default FLYDSL, the warned fallback) and picks the layout from it. By default that is AITER's layout, which the native
-FLYDSL and the AITER backends read. The tilescale layout, which only FLYDSL_HYBRID reads, is planned only where that
-backend is the resolved one and takes the GEMM (the tilescale kernels where their table serves the shape, the A6W6
-GEMM's ``kblk`` entry elsewhere): when it is selected by ``set_gemm_backend(BackendType.FLYDSL_HYBRID,
-PrecisionType.FP6)`` / ``PRIMUS_TURBO_GEMM_BACKEND=fp6:flydsl_hybrid`` (a pin), by
-``Float6QuantConfig(default_backend=BackendType.FLYDSL_HYBRID)`` (a default that falls back through the dispatcher), or
-by an MXFP6 autotune request (``fp6:autotune``); ``PRIMUS_TURBO_AUTO_TUNE=1`` alone does not opt in, and a GEMM with no
-opt-in is planned in AITER's layout without resolving anything. Same codes and scales either way, and every kernel
-computes the same fp32 sums, so the results do not depend on the choice. The packers tag each blob with its layout,
-which every backend checks in ``can_handle``.
+Forward saves only the packs backward reads (the operands contracted along M and N). The layout of each GEMM
+is planned in forward for all three (``mxfp6_linear_plan``), so the packers write every pack in the layout its
+GEMM reads.
 
 ``Float6QuantConfig(dgrad_format=Format.E2M1_X2)`` / ``wgrad_format`` run that backward GEMM in MXFP4 (A4W4)
-instead: the dual packers write its operands' directions as MXFP4 (``"fp4_a"`` / ``"fp4_b"``) next to the MXFP6
-forward ones, and it runs on ``gemm_fp6_impl(layout="fp4")``. The forward is MXFP6 either way. Where the FlyDSL
-MXFP4 GEMM (the reader of those directions) would tile the backward GEMM narrower than 256 x 256, the plan runs that
-GEMM in MXFP6 instead, with a one-time warning (``gemm_fp6_impl._backward_precision``). An MXFP4 GEMM backend set
-explicitly to anything but FLYDSL (e.g. ``fp4:hipblaslt``) cannot read those directions: ``E2M1_X2`` then raises.
+instead: the dual packers write its operands' directions as MXFP4 (``"fp4"``) next to the MXFP6 forward ones,
+and it runs on ``gemm_fp6_impl(layout="fp4")``, Turbo's MXFP4 GEMM. The forward is MXFP6 either way.
 
 With ``fuse_bgrad_accum_pattern="megatron"`` the weight gradient goes to ``b.main_grad``
 instead of being returned. The A6W6 GEMM has no accumulate (beta=1) epilogue, so by default
 wgrad is computed and then added into ``main_grad``. With
-``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1`` -- the switch the grouped MXFP4 wgrad uses for the
-same contract -- and a bf16 ``main_grad``, wgrad is instead stored straight into ``main_grad``
+``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1`` and a bf16 ``main_grad``, wgrad is instead stored
+straight into ``main_grad``
 (beta=0, no separate add) and the slice is reported to ``core.grad_ownership`` as overwritten.
 That replaces whatever ``main_grad`` held, so enable it only when every optimizer step makes a
 single contribution to each weight's ``main_grad``.
@@ -78,24 +59,16 @@ from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_a
 __all__ = ["gemm_fp6"]
 
 
-def _default_backend(config: Float6QuantConfig) -> Optional[int]:
-    """``config.default_backend`` as the ``BackendType`` value the GEMM ops take (``None``: FLYDSL)."""
-    return None if config.default_backend is None else config.default_backend.value
-
-
-def _wgrad_overwrite_enabled(main_grad: torch.Tensor, layout: str = "aiter") -> bool:
+def _wgrad_overwrite_enabled(main_grad: torch.Tensor) -> bool:
     """Whether wgrad may be stored straight into ``main_grad`` (beta=0) rather than added.
 
     Needs the opt-in, a buffer the bf16-only GEMM can write, and no CUDA graph capture (the
-    ownership record is a Python side effect a replay would not repeat). Off AITER's layout the only readers store
-    with 16-byte accesses: a ``main_grad`` view at an unaligned address (a bf16 buffer without the distributed
-    optimizer's 64-element padding) takes the add path instead of raising.
+    ownership record is a Python side effect a replay would not repeat).
     """
     return (
         envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT
         and main_grad.dtype == torch.bfloat16
         and main_grad.is_contiguous()
-        and (layout == "aiter" or main_grad.data_ptr() % 16 == 0)
         and not torch.cuda.is_current_stream_capturing()
     )
 
@@ -121,9 +94,7 @@ class FP6GemmMXFunction(torch.autograd.Function):
         n = b.shape[0] if trans_b else b.shape[1]
         granularity = config.granularity.value
 
-        fwd, dgrad, wgrad, packs = mxfp6_linear_plan(
-            m, n, k, trans_a=trans_a, trans_b=trans_b, config=config, device=a.device
-        )
+        fwd, dgrad, wgrad, packs = mxfp6_linear_plan(m, n, k, trans_a=trans_a, trans_b=trans_b, config=config)
         # A row pack contracts the tensor's last axis, a column pack its first.
         a_row_layout, a_col_layout = (packs["a_m"], packs["a_k"]) if trans_a else (packs["a_k"], packs["a_m"])
         b_row_layout, b_col_layout = (packs["b_k"], packs["b_n"]) if trans_b else (packs["b_n"], packs["b_k"])
@@ -133,10 +104,7 @@ class FP6GemmMXFunction(torch.autograd.Function):
         a_k, a_m = ((a_col, a_col_s), (a_row, a_row_s)) if trans_a else ((a_row, a_row_s), (a_col, a_col_s))
         b_k, b_n = ((b_row, b_row_s), (b_col, b_col_s)) if trans_b else ((b_col, b_col_s), (b_row, b_row_s))
 
-        default_backend = _default_backend(config)
-        out = gemm_fp6_impl(
-            *a_k, *b_k, m, n, k, out_dtype, granularity, layout=fwd, default_backend=default_backend
-        )
+        out = gemm_fp6_impl(*a_k, *b_k, m, n, k, out_dtype, granularity, layout=fwd)
 
         ctx.save_for_backward(*a_m, *b_n)
         ctx.layouts = (dgrad, wgrad, packs["g_n"], packs["g_m"])
@@ -145,7 +113,6 @@ class FP6GemmMXFunction(torch.autograd.Function):
         ctx.trans_b = trans_b
         ctx.out_dtype = out_dtype
         ctx.granularity = granularity
-        ctx.default_backend = default_backend
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
         ctx.b_shape, ctx.b_dtype = b.shape, b.dtype
@@ -155,7 +122,7 @@ class FP6GemmMXFunction(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         a_m, a_m_s, b_n, b_n_s = ctx.saved_tensors
         m, n, k = ctx.mnk
-        out_dtype, granularity, default_backend = ctx.out_dtype, ctx.granularity, ctx.default_backend
+        out_dtype, granularity = ctx.out_dtype, ctx.granularity
         dgrad, wgrad, g_n_layout, g_m_layout = ctx.layouts
 
         if grad_out.dtype not in (torch.bfloat16, torch.float16):
@@ -166,44 +133,18 @@ class FP6GemmMXFunction(torch.autograd.Function):
 
         # dgrad contracts N: [M, K] = g @ B^T, or its transpose [K, M] by swapping operands.
         if ctx.trans_a:
-            grad_a = gemm_fp6_impl(
-                b_n,
-                b_n_s,
-                g_n,
-                g_n_s,
-                k,
-                m,
-                n,
-                out_dtype,
-                granularity,
-                layout=dgrad,
-                default_backend=default_backend,
-            )
+            grad_a = gemm_fp6_impl(b_n, b_n_s, g_n, g_n_s, k, m, n, out_dtype, granularity, layout=dgrad)
         else:
-            grad_a = gemm_fp6_impl(
-                g_n,
-                g_n_s,
-                b_n,
-                b_n_s,
-                m,
-                k,
-                n,
-                out_dtype,
-                granularity,
-                layout=dgrad,
-                default_backend=default_backend,
-            )
+            grad_a = gemm_fp6_impl(g_n, g_n_s, b_n, b_n_s, m, k, n, out_dtype, granularity, layout=dgrad)
 
         # wgrad contracts M: [N, K] = g^T @ A, or [K, N] by swapping operands. Either way the
         # result has b's own shape.
         wgrad_operands = (g_m, g_m_s, a_m, a_m_s, n, k) if ctx.trans_b else (a_m, a_m_s, g_m, g_m_s, k, n)
         if not ctx.fuse_bgrad_accum:
-            grad_b = gemm_fp6_impl(
-                *wgrad_operands, m, out_dtype, granularity, layout=wgrad, default_backend=default_backend
-            )
+            grad_b = gemm_fp6_impl(*wgrad_operands, m, out_dtype, granularity, layout=wgrad)
         else:
             main_grad = ctx.main_grad
-            if _wgrad_overwrite_enabled(main_grad, wgrad):
+            if _wgrad_overwrite_enabled(main_grad):
                 gemm_fp6_out_impl(
                     *wgrad_operands[:4],
                     main_grad,
@@ -212,19 +153,9 @@ class FP6GemmMXFunction(torch.autograd.Function):
                     granularity,
                     record_ownership=True,
                     layout=wgrad,
-                    default_backend=default_backend,
                 )
             else:
-                main_grad.add_(
-                    gemm_fp6_impl(
-                        *wgrad_operands,
-                        m,
-                        out_dtype,
-                        granularity,
-                        layout=wgrad,
-                        default_backend=default_backend,
-                    )
-                )
+                main_grad.add_(gemm_fp6_impl(*wgrad_operands, m, out_dtype, granularity, layout=wgrad))
             # Megatron still expects a tensor here (its hooks stay on the main thread); the
             # contents are never read.
             grad_b = _get_dummy_wgrad(ctx.b_shape, ctx.b_dtype)
@@ -246,8 +177,7 @@ def gemm_fp6(
     Computes ``op(a) @ op(b)`` with ``op(x) = x.T`` when the matching ``trans_*`` is set.
     Both operands, and ``grad_out`` in backward, are quantized to MXFP6 with per-1x32 E8M0
     scales and a 32-point Hadamard rotation along each GEMM's contraction axis; forward,
-    dgrad and wgrad each pack the operand layout the plan gives them (``config.operand_layout``) and run on
-    the configured MXFP6 backend (FLYDSL by default; module docstring). gfx950 only.
+    dgrad and wgrad run on AITER's A6W6 GEMM, or a backward GEMM in MXFP4 (module docstring). gfx950 only.
 
     Args:
         a: Activation, 2D, ``[M, K]`` (or ``[K, M]`` with ``trans_a``). bf16 or fp16.
@@ -256,7 +186,7 @@ def gemm_fp6(
         trans_b: Whether ``b`` is stored transposed (``True`` for a ``torch.nn.Linear`` weight).
         out_dtype: Output dtype; bf16 only (the A6W6 GEMM writes bf16). ``None`` means bf16.
         config: :class:`Float6QuantConfig`; ``None`` means the default. Its ``dgrad_format`` / ``wgrad_format``
-            pick MXFP6 or MXFP4 per backward GEMM, its ``operand_layout`` the packs' layout (module docstring).
+            pick MXFP6 or MXFP4 per backward GEMM (module docstring).
         fuse_bgrad_accum_pattern: ``"megatron"`` sends the weight gradient to ``b.main_grad``
             (``b`` must carry ``main_grad`` and ``grad_added_to_main_grad``) and returns a dummy
             gradient for ``b``; see the module docstring for the overwrite mode. ``None`` (the

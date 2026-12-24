@@ -8,6 +8,27 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 [changes since v0.8.0](https://github.com/AMD-AGI/Primus-Turbo/compare/v0.8.0...main)
 
+### Kernel Cell branch: what it removes and changes
+
+The entries after this section are of `main`; the operators of the branch are in
+[Supported operators](./docs/supported_ops.md).
+
+- `primus_turbo/flydsl/`, `primus_turbo/triton/` and `csrc/` are gone. Every kernel of Primus-Turbo's
+  own is a Kernel Cell in `primus_turbo/kernels/`; what several are built from is in
+  `primus_turbo/common/`.
+- Removed with the kernels that were in those trees and were not ported:
+  - `grouped_gemm_fp4`; the BLOCKWISE granularity of `grouped_gemm_fp8`, and ROWWISE on gfx1250;
+    the weights of `grouped_gemm` as a list of segments;
+  - the TRITON backends of grouped GEMM, and the FLYDSL backends of the gfx950 dense GEMM (FP8, MXFP8,
+    MXFP6, MXFP4) and of the tensorwise grouped FP8 GEMM. `gemm_fp6` runs on AITER only;
+  - in JAX, the FlyDSL path of `grouped_gemm_fp8`, with `PRIMUS_FP8_BWD` and `PRIMUS_FP8_ROW_QUANT`.
+- Default backends: `grouped_gemm` FLYDSL on gfx950 and gfx1250 and CK on gfx942 (was TRITON);
+  `grouped_gemm_fp8` tensorwise and rowwise CK, hipBLASLt on gfx1250 (was FLYDSL and TRITON); dense
+  MXFP8 on gfx950 hipBLASLt (was FLYDSL).
+- Calls that no remaining kernel takes raise in the forward: an MXFP4 backward whose output has 2**32
+  bytes or more, `grouped_gemm_fp8` ROWWISE with `fuse_bgrad_accum_pattern`, and an MXFP8 grouped
+  weight on gfx1250 outside its MX layout.
+
 ### New features
 
 - ZeroEP with DeepEP-style buffers: one staging pool per process and expert-parallel group

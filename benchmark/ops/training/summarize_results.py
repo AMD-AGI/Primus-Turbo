@@ -49,24 +49,18 @@ AMD_BENCHMARK_OPS = {
         "PyTorch": "grouped_gemm_torch_benchmark.csv",
         "TE": "grouped_gemm_te_benchmark.csv",
         "Turbo(Hipblaslt)": "grouped_gemm_hipblaslt_benchmark.csv",
-        "Turbo(Triton)": "grouped_gemm_triton_benchmark.csv",
+        "Turbo(FlyDSL)": "grouped_gemm_flydsl_benchmark.csv",
         "Turbo(CK)": "grouped_gemm_ck_benchmark.csv",
         "Turbo(AutoTune)": "grouped_gemm_autotune_benchmark.csv",
     },
     "Grouped-GEMM-FP8-Tensorwise": {
         "TE": "grouped_gemm_fp8_tensorwise_te_benchmark.csv",
         "Turbo(Hipblaslt)": "grouped_gemm_fp8_tensorwise_hipblaslt_benchmark.csv",
-        "Turbo(Triton)": "grouped_gemm_fp8_tensorwise_triton_benchmark.csv",
         "Turbo(CK)": "grouped_gemm_fp8_tensorwise_ck_benchmark.csv",
         "Turbo(AutoTune)": "grouped_gemm_fp8_tensorwise_autotune_benchmark.csv",
     },
     "Grouped-GEMM-FP8-Rowwise": {
         "Turbo(CK)": "grouped_gemm_fp8_rowwise_ck_benchmark.csv",
-        "Turbo(Triton)": "grouped_gemm_fp8_rowwise_triton_benchmark.csv",
-    },
-    "Grouped-GEMM-FP8-Blockwise": {
-        "Turbo(CK)": "grouped_gemm_fp8_blockwise_ck_benchmark.csv",
-        "Turbo(Triton)": "grouped_gemm_fp8_blockwise_triton_benchmark.csv",
     },
 }
 

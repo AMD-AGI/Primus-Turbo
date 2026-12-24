@@ -21,16 +21,16 @@
 // groups that can overflow the butterfly take AITER's overflow-safe path. So the row direction
 // reproduces AITER's packer byte for byte wherever AITER also uses the fp32 constant.
 //
-// A direction can be packed as MXFP4 (E2M1) instead, in the tilescale layout (MXFP6PackLayout::
-// Fp4Tilescale*): the operand of an A4W4 backward GEMM read from the same staged tile as the
-// MXFP6 direction of the forward. Its quantization is AITER's MXFP4 packer's, which differs from
-// the MXFP6 one in more than the format (see mxfp4_emit_group).
+// A direction can be packed as MXFP4 (E2M1) instead (MXFP6PackLayout::Fp4): the operand of an
+// A4W4 backward GEMM read from the same staged tile as the MXFP6 direction of the forward. Its
+// quantization is AITER's MXFP4 packer's, which differs from the MXFP6 one in more than the
+// format (see mxfp4_emit_group).
 
 #include <hip/hip_runtime.h>
 
 #include "dtype.h"
-#include "turbo_common.h"
 #include "quantization.h"
+#include "turbo_common.h"
 
 namespace primus_turbo {
 
@@ -182,45 +182,12 @@ __device__ __forceinline__ int32_t clamp_scale(const int32_t s) {
     return s < -127 ? -127 : (s > 127 ? 127 : s);
 }
 
-// Where one direction's groups go. `ts_k == 0`: AITER's blob, `nk_pad` K tiles (data + guard)
-// per row of tiles. Otherwise the tilescale layout of a [ts_rows, ts_k] operand (rows padded to
-// 256): FP6 codes as two K128-blocked planes, C0 [rows/16, K/128, 16, 64] then C1
-// [rows/32, K/128, 32, 32], and the scale slab of GEMM role A or B (interleave 0); see
-// primus_turbo/pytorch/core/tilescale.py.
-// `ts_ilv`: role B's scale interleave (0 or 4); `fp4`: the direction is MXFP4 (codes row-major
-// [rows, K/2]) rather than MXFP6.
+// Where one direction's groups go: AITER's blob, `nk_pad` K tiles (data + guard) per row of tiles,
+// or, for an MXFP4 direction, row-major codes [rows, k/2] and scales [rows, k/32].
 struct PackTarget {
     int32_t nk_pad;
-    int32_t ts_k;
-    int32_t ts_rows;
-    int32_t ts_is_b;
-    int32_t ts_ilv;
-    int32_t fp4;
+    int32_t k;
 };
-
-// Byte of (row, 32-wide k-block) in a tilescale scale slab (tilescale.py: ts_scale_byte).
-__device__ __forceinline__ int64_t ts_scale_byte(const int64_t row, const int32_t kblk,
-                                                 const bool is_b, const int32_t K,
-                                                 const int32_t ilv = 0) {
-    const int32_t kk       = K / 256;
-    const int32_t ku_shift = (kk % 2 == 0) ? 1 : 0;
-    const int32_t nw_shift = ku_shift + 1;
-    const int32_t kdw      = kblk >> 2;
-    const int32_t g        = kblk & 3;
-    const int32_t kh       = kdw >> nw_shift;
-    const int32_t rem      = kdw & ((1 << nw_shift) - 1);
-    const int32_t u        = rem >> 1;
-    const int32_t lo       = rem & 1;
-    const int64_t grp      = row >> 6;
-    const int32_t loc      = static_cast<int32_t>(row & 63);
-    const int64_t wi       = is_b ? (grp >> 2) * 2 + (grp & 1) : grp >> 1;
-    const int32_t r_region = static_cast<int32_t>(is_b ? (grp & 3) >> 1 : grp & 1);
-    const int32_t last     = r_region * 2 + lo;
-    const int32_t r        = ilv ? (loc >> 2) : (loc & 15);
-    const int32_t t        = ilv ? (loc & 3) : (loc >> 4);
-    const int64_t base     = ((wi * kk + (kh << ku_shift)) * 64 + r) * 4;
-    return (base + u * 256 + g * 64 + last) * 4 + t;
-}
 
 // Convert one rotated group with its scales and scatter it into the packed blob. `out_row` is
 // the row of the packed operand and `group` the 32-block index along its contraction axis.
@@ -247,32 +214,22 @@ mxfp6_store_group(const float (&values)[kGroupSize], const bool all_zero, const 
     const packed_fp6x32_t fp6{};
 #endif
 
-    const int32_t step    = group / kGroupsPerKTile;
-    const int32_t k_group = group % kGroupsPerKTile;
-    int64_t       c0_base;
-    int64_t       c1_base;
-    int64_t       scale_address;
-    if (target.ts_k != 0) {
-        const int32_t k128 = target.ts_k / kKTile;
-        c0_base = ((out_row / 16) * k128 + step) * 1024 + (out_row % 16) * 64 + k_group * 16;
-        c1_base = static_cast<int64_t>(target.ts_rows) * (target.ts_k / 2) +
-                  ((out_row / 32) * k128 + step) * 1024 + (out_row % 32) * 32 + k_group * 8;
-        scale_address = ts_scale_byte(out_row, group, target.ts_is_b != 0, target.ts_k);
-    } else {
-        const int32_t tile_row  = static_cast<int32_t>(out_row / kTileRows);
-        const int32_t rem       = static_cast<int32_t>(out_row % kTileRows);
-        const int32_t row_block = rem / 16;
-        const int32_t row16     = rem % 16;
-        const int32_t block     = row_block * 64 + k_group * 16 + row16;
-        const int64_t tile_base =
-            (static_cast<int64_t>(tile_row) * target.nk_pad + step) * kPackedTileBytes;
-        c0_base                   = tile_base + block * kC0BytesPerBlock;
-        c1_base                   = tile_base + kC1PlaneOffset + block * kC1BytesPerBlock;
-        const int32_t scale_upper = rem / 128;
-        const int32_t scale_sub   = (rem % 128) / 16;
-        scale_address = (static_cast<int64_t>(tile_row) * target.nk_pad + step) * kScaleTileBytes +
-                        scale_upper * 512 + k_group * 128 + row16 * 8 + scale_sub;
-    }
+    const int32_t step      = group / kGroupsPerKTile;
+    const int32_t k_group   = group % kGroupsPerKTile;
+    const int32_t tile_row  = static_cast<int32_t>(out_row / kTileRows);
+    const int32_t rem       = static_cast<int32_t>(out_row % kTileRows);
+    const int32_t row_block = rem / 16;
+    const int32_t row16     = rem % 16;
+    const int32_t block     = row_block * 64 + k_group * 16 + row16;
+    const int64_t tile_base =
+        (static_cast<int64_t>(tile_row) * target.nk_pad + step) * kPackedTileBytes;
+    const int64_t c0_base     = tile_base + block * kC0BytesPerBlock;
+    const int64_t c1_base     = tile_base + kC1PlaneOffset + block * kC1BytesPerBlock;
+    const int32_t scale_upper = rem / 128;
+    const int32_t scale_sub   = (rem % 128) / 16;
+    const int64_t scale_address =
+        (static_cast<int64_t>(tile_row) * target.nk_pad + step) * kScaleTileBytes +
+        scale_upper * 512 + k_group * 128 + row16 * 8 + scale_sub;
     *reinterpret_cast<uint4_t *>(packed + c0_base) = *reinterpret_cast<const uint4_t *>(&fp6);
     *reinterpret_cast<uint2_t *>(packed + c1_base) =
         *reinterpret_cast<const uint2_t *>(reinterpret_cast<const uint8_t *>(&fp6) + 16);
@@ -396,7 +353,7 @@ mxfp6_emit_group(const uint16_t *src, const int stride, const int64_t out_row, c
 }
 
 // ---------------------------------------------------------------------------
-// MXFP4 (E2M1) direction, in the tilescale layout (MXFP6PackLayout::Fp4Tilescale*).
+// MXFP4 (E2M1) direction (MXFP6PackLayout::Fp4).
 //
 // The quantization is AITER's MXFP4 packer's (32-point Hadamard, then MXFP4), which is not the
 // MXFP6 emit with a narrower convert:
@@ -442,8 +399,8 @@ __device__ __forceinline__ void hadamard32_fp4(float (&values)[kGroupSize]) {
 using bf16x2_t = __bf16 __attribute__((ext_vector_type(2)));
 
 // Quantize one 32-value group, read from LDS at `src` with element stride `stride`, as MXFP4 and
-// store it in the tilescale layout of `target`: 16 code bytes at row `out_row`, byte 16 * group,
-// of the row-major [rows, K/2] codes, and the scale byte at its slab position.
+// store it row-major: 16 code bytes at row `out_row`, byte 16 * group, of the [rows, K/2] codes,
+// and the scale byte at (out_row, group) of the [rows, K/32] scales.
 template <typename DType>
 __device__ __forceinline__ void
 mxfp4_emit_group(const uint16_t *src, const int stride, const int64_t out_row, const int32_t group,
@@ -495,10 +452,9 @@ mxfp4_emit_group(const uint16_t *src, const int stride, const int64_t out_row, c
         words[w] = word;
     }
 #endif
-    const int64_t address = out_row * (target.ts_k / 2) + static_cast<int64_t>(group) * 16;
-    *reinterpret_cast<uint4_t *>(packed + address) = words;
-    packed_scale[ts_scale_byte(out_row, group, target.ts_is_b != 0, target.ts_k, target.ts_ilv)] =
-        scale_exp;
+    const int64_t address = out_row * (target.k / 2) + static_cast<int64_t>(group) * 16;
+    *reinterpret_cast<uint4_t *>(packed + address)          = words;
+    packed_scale[out_row * (target.k / kGroupSize) + group] = scale_exp;
 }
 
 // Issue the direct-to-LDS loads of a whole TILE_M x TILE_N patch that lies inside the operand.
@@ -605,7 +561,7 @@ emit_col_group(const uint16_t (*s_tile)[TILE_N], const int gi, const int32_t til
     }
 }
 
-// ROW_FP4 / COL_FP4: that direction is MXFP4 (its target an Fp4Tilescale* layout).
+// ROW_FP4 / COL_FP4: that direction is MXFP4 (MXFP6PackLayout::Fp4).
 template <typename DType, bool DO_ROW, bool DO_COL, int TILE_N, bool ROW_FP4 = false,
           bool COL_FP4 = false>
 __global__ __launch_bounds__(THREADS_PER_BLOCK) void quantize_mxfp6_kernel(
@@ -713,35 +669,13 @@ template <int TILE_N> LaunchGeometry geometry_for(const int M, const int N) {
             dim3(ceil_div(n_padded, TILE_N), ceil_div(m_padded, TILE_M))};
 }
 
-// Where a direction of an [rows, k] operand goes (rows: the packed operand's rows, k: its
-// contraction extent). The tilescale layout needs no guard tiles but k a multiple of 256, so the
-// grid -- which rounds k up to 256 -- writes exactly its data.
-// Role B's scale interleave in an FP4 direction (tilescale.py: ts_b_ilv): 4 when K spans an even
-// number, at least 4, of 256-blocks -- what the K-folding A4W4 kernels (FlyDSL's with prepacked
-// scales, the tilescale code object) read -- else 0.
-int ts_b_ilv(const int k) {
-    const int kb = ceil_div(k, kTileRows);
-    return kb >= 4 && kb % 2 == 0 ? 4 : 0;
-}
-
-PackTarget pack_target(const MXFP6PackLayout layout, const int rows, const int k,
-                       const int nk_pad) {
-    if (layout == MXFP6PackLayout::Aiter)
-        return {nk_pad, 0, 0, 0, 0, 0};
-    PRIMUS_TURBO_CHECK(
-        k % kTileRows == 0,
-        "MXFP6 pack: the tilescale layout needs the contraction extent a multiple of ", kTileRows,
-        ", got ", k);
-    const bool fp4 =
-        layout == MXFP6PackLayout::Fp4TilescaleA || layout == MXFP6PackLayout::Fp4TilescaleB;
-    const bool is_b =
-        layout == MXFP6PackLayout::TilescaleB || layout == MXFP6PackLayout::Fp4TilescaleB;
-    return {nk_pad,
-            k,
-            ceil_div(rows, kTileRows) * kTileRows,
-            is_b ? 1 : 0,
-            fp4 && is_b ? ts_b_ilv(k) : 0,
-            fp4 ? 1 : 0};
+// Where a direction that contracts `k` goes. An MXFP4 direction has no guard tiles, so k must be a
+// multiple of 256: the grid, which rounds k up to 256, then writes exactly its data.
+PackTarget pack_target(const MXFP6PackLayout layout, const int k, const int nk_pad) {
+    PRIMUS_TURBO_CHECK(layout == MXFP6PackLayout::Aiter || k % kTileRows == 0,
+                       "MXFP6 pack: an MXFP4 direction needs the contraction extent a multiple of ",
+                       kTileRows, ", got ", k);
+    return {nk_pad, k};
 }
 
 template <typename DType, bool DO_ROW, bool DO_COL, int TILE_N>
@@ -749,8 +683,8 @@ void launch(const DType *input, uint8_t *row_packed, uint8_t *row_scale, uint8_t
             uint8_t *col_scale, const int M, const int N, hipStream_t stream,
             const MXFP6PackLayout row_layout, const MXFP6PackLayout col_layout) {
     const auto       g          = geometry_for<TILE_N>(M, N);
-    const PackTarget row_target = pack_target(row_layout, M, N, g.row_nk_pad); // contracts N
-    const PackTarget col_target = pack_target(col_layout, N, M, g.col_nk_pad); // contracts M
+    const PackTarget row_target = pack_target(row_layout, N, g.row_nk_pad); // contracts N
+    const PackTarget col_target = pack_target(col_layout, M, g.col_nk_pad); // contracts M
     // Each direction's format is a template parameter: the MXFP4 emit's register use must not
     // weigh on the kernels that do not run it. A direction that is not packed takes the MXFP6 one.
     const auto run = [&](auto row_fp4, auto col_fp4) {
@@ -758,8 +692,8 @@ void launch(const DType *input, uint8_t *row_packed, uint8_t *row_scale, uint8_t
                               decltype(col_fp4)::value><<<g.grid, THREADS_PER_BLOCK, 0, stream>>>(
             input, row_packed, row_scale, col_packed, col_scale, M, N, row_target, col_target);
     };
-    const bool row_fp4 = DO_ROW && row_target.fp4;
-    const bool col_fp4 = DO_COL && col_target.fp4;
+    const bool row_fp4 = DO_ROW && row_layout == MXFP6PackLayout::Fp4;
+    const bool col_fp4 = DO_COL && col_layout == MXFP6PackLayout::Fp4;
     if constexpr (DO_ROW && DO_COL) {
         if (row_fp4 && col_fp4)
             run(std::true_type{}, std::true_type{});

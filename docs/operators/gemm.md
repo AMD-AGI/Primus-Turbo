@@ -18,8 +18,8 @@ themselves are in [`primus_turbo/kernels/gemm`](../../primus_turbo/kernels/gemm/
 | `gemm` | BF16, FP16, FP32 | ✅ | ✅ | ✅ | HIPBLASLT |
 | `gemm_fp8` | FP8, one scale per tensor | ✅ | ✅ | ✅ | HIPBLASLT |
 | | FP8, a scale per row or per block | ✅ | ✅ | ✅ | TRITON |
-| | MXFP8 | — | ✅ | ✅ | FLYDSL |
-| `gemm_fp6` | MXFP6 | — | ✅ | — | FLYDSL |
+| | MXFP8 | — | ✅ | ✅ | HIPBLASLT (gfx950), FLYDSL (gfx1250) |
+| `gemm_fp6` | MXFP6 | — | ✅ | — | AITER |
 | `gemm_fp4` | MXFP4 | — | ✅ | — | HIPBLASLT (AITER with `use_preshuffle`) |
 
 All four take the same arguments: `(a, b, trans_a=False, trans_b=False, out_dtype=None, ...)`.
@@ -83,6 +83,11 @@ y = turbo.ops.gemm_fp8(x, w, trans_b=True, config=config)
 
 Needs `trans_a=False, trans_b=True`, and `M`, `N`, `K` multiples of 16.
 
+On gfx950 the TURBO backend (`gemm/gfx950/mxfp8_nt_4wave_hip`) is faster than the default on most
+recorded shapes. It is not the default because its results are not guaranteed to repeat bit for bit
+between runs; pin it with `PRIMUS_TURBO_GEMM_BACKEND=FP8:TURBO`, or set
+`Float8QuantConfig(default_backend=BackendType.TURBO)`, where that does not matter.
+
 ### MXFP6
 
 ```python
@@ -102,7 +107,7 @@ y = turbo.ops.gemm_fp4(x, w, trans_b=True, config=Float4QuantConfig())
 ```
 
 Needs `trans_a=False, trans_b=True`. `b` is the weight: it is quantized in 32 x 32 blocks. The
-recipe, its options and the MLP and MoE operators around this GEMM are in [MXFP4 training](../features/mxfp4.md).
+recipe and its options are in [MXFP4 training](../features/mxfp4.md).
 
 ### Fused gradient accumulation
 
@@ -164,9 +169,9 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
 | Operator | Backends |
 |---|---|
 | `gemm` | HIPBLASLT, TRITON (no FP32), FLYDSL (gfx1250, NT), HIPKITTENS (gfx950, NT; pinned, or with `PRIMUS_TURBO_KERNEL_CELLS`) |
-| `gemm_fp8` | HIPBLASLT (`TENSORWISE`; MXFP8 on gfx950), CK (not MXFP8, not gfx1250), TRITON (not MXFP8), TURBO (MXFP8, gfx950), FLYDSL (`TENSORWISE` on gfx950; MXFP8) |
-| `gemm_fp6` | FLYDSL, AITER, FLYDSL_HYBRID (only when named) |
-| `gemm_fp4` | HIPBLASLT, AITER, FLYDSL |
+| `gemm_fp8` | HIPBLASLT (`TENSORWISE`; MXFP8 on gfx950), CK (not MXFP8, not gfx1250), TRITON (not MXFP8), TURBO (MXFP8, gfx950), FLYDSL (MXFP8, gfx1250) |
+| `gemm_fp6` | AITER |
+| `gemm_fp4` | HIPBLASLT, AITER |
 
 With `PRIMUS_TURBO_KERNEL_CELLS=1` a backend prefers its kernels from
 [the list below](#kernels-you-can-pin), auto-tune times each of them by itself, and FLYDSL also serves

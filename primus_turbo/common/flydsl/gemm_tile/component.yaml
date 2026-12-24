@@ -1,6 +1,0 @@
-owner: turbo-core
-description: >-
-  What the FlyDSL MFMA GEMMs of gfx950 are assembled from: loaders from global memory to LDS and
-  from LDS to registers, MFMA wrappers, stores of a tile, orders of the tiles, row-band resources.
-  Production kernels of several Cells compile it, so a change is validated in each of them.
-common_deps: [flydsl/buffer_ops, flydsl/prims, flydsl/launch_cache]

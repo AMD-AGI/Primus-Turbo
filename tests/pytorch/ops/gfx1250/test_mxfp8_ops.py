@@ -386,7 +386,7 @@ REFUSED = "MXFP8 on gfx1250 runs on its FlyDSL kernels"
 
 def test_gfx1250_recipes(arch, monkeypatch):
     """gfx1250 runs E4M3 with bf16 operands and a bf16 output in its MX GEMM layout; anything else is refused with
-    one error that says so (or, for a caller with another path, answered with None)."""
+    one error that says so."""
     arch("gfx1250")
     a, w, wg = _empty(32, 64), _empty(48, 64), _empty(2, 64, 64)
     qa, qa_t, qw = _qt((32, 64), MX_A), _qt((32, 64), MX_B, -2), _qt((48, 64), MX_W)
@@ -406,10 +406,10 @@ def test_gfx1250_recipes(arch, monkeypatch):
         with pytest.raises(NotImplementedError, match=REFUSED):
             mx1250_recipes("op", *args)
             pytest.fail(f"not refused: {what}")
-        assert mx1250_recipes("op", *args, strict=False) is None, what
     # with a fuse pattern: a main_grad the wgrad cannot add into (a view at an element offset)
     unaligned = _param(2, 64, 64, offset=1)
-    assert mx1250_recipes("op", MX, BF16, a, None, unaligned, fuse="megatron", strict=False) is None
+    with pytest.raises(NotImplementedError, match="adds into a main_grad"):
+        mx1250_recipes("op", MX, BF16, a, None, unaligned, fuse="megatron")
     with pytest.raises(NotImplementedError, match="intermediate width I of 128"):
         mx1250_recipes("op", MX, BF16, a, None, wg, None, wg, None, glu_width=64)
     for grouped, weight in ((False, w), (True, wg)):
@@ -567,7 +567,8 @@ _never = lambda what: lambda *a, **k: pytest.fail(what)  # noqa: E731
 
 def test_weight_cache_layout_by_arch(arch, monkeypatch):
     """create_quantized_weight (MXFP8): on gfx1250 both copies in its MX GEMM layout from one quantizer call, for a
-    weight its MXFP8 ops take in that layout; else, and elsewhere, upstream's raw 2-D blocks."""
+    weight its MXFP8 ops take in that layout, an error for another; elsewhere, and for a 1-D weight, the raw 2-D
+    blocks."""
     import primus_turbo.pytorch.ops.quantization as quantization
 
     w, calls, generic = torch.nn.Parameter(_empty(64, 64)), [], []
@@ -584,13 +585,14 @@ def test_weight_cache_layout_by_arch(arch, monkeypatch):
     assert calls == [dict(block_size=32, scaling_recipe=MX_W, scaling_recipe_for_trans=MX_W, detached=True)]
     assert (q.scaling_recipe, q.quantized_axis, q_t.scaling_recipe, q_t.quantized_axis) == (MX_W, 1, MX_W, 0)
     assert create_quantized_weight(w, float8_e4m3, MX)[1] is None and not generic
-    # a grouped weight the FlyDSL MX GEMMs do not take (HYBRID; expert dims not % 32): the generic copies
-    create_quantized_weight(_empty(2, 64, 64), float8_e4m3, _config(Format.HYBRID))
-    create_quantized_weight(_empty(2, 48, 64), float8_e4m3, MX)
-    create_quantized_weight(_empty(64), float8_e4m3, MX)  # nor a 1-D one: the generic path's answer
+    # a grouped weight the MX GEMMs do not take: HYBRID; expert dims not % 32
+    for grouped, config in ((_empty(2, 64, 64), _config(Format.HYBRID)), (_empty(2, 48, 64), MX)):
+        with pytest.raises(NotImplementedError, match="gfx1250"):
+            create_quantized_weight(grouped, float8_e4m3, config)
+    create_quantized_weight(_empty(64), float8_e4m3, MX)  # a 1-D one: the generic path's answer
     arch("gfx950")
     create_quantized_weight(w, float8_e4m3, MX)
-    assert generic == [RAW_W] * 4 and len(calls) == 2
+    assert generic == [RAW_W] * 2 and len(calls) == 2
 
 
 def test_gfx1250_ops_refuse_up_front(arch, monkeypatch):

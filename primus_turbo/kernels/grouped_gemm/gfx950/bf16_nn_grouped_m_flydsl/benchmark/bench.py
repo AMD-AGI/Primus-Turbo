@@ -11,14 +11,15 @@
 One GPU (gfx950). For each shape and precision the Cell is checked against the reference on every split, then
 timed on ragged groups in one interleaved run with the baselines:
 
-  triton_persistent   the Triton backend, the default of the grouped GEMM, with the copy into ``out`` it needs
+  ck                  Composable Kernel, the fallback of the public op, with the copy into ``out`` it needs
+  hipblaslt           hipBLASLt, one call per group, with the copy into ``out`` it needs
 
 ``--record`` appends a validate and a bench record per shape to the Cell's results.jsonl.
 """
 
-import primus_turbo.pytorch  # noqa: F401  before the Triton kernels: an import cycle
+import primus_turbo.pytorch  # noqa: F401  registers the ops of the baselines
 from primus_turbo.kernels import _bench
-from primus_turbo.triton.grouped_gemm.grouped_gemm_kernel import grouped_gemm_triton_kernel
+from primus_turbo.kernels.grouped_gemm._harness import _baselines
 
 PRECISIONS = ("bf16", "fp16")
 SHAPES = [  # (g, m, n, k)
@@ -32,12 +33,7 @@ SHAPES = [  # (g, m, n, k)
     (5, 3000, 1000, 512),  # m and n not multiples of a tile
 ]
 
-
-def triton_persistent(a, b, offs, out):
-    out.copy_(grouped_gemm_triton_kernel(a, b, offs, trans_b=False))
-
-
-BASELINES = {"triton_persistent": triton_persistent}
+BASELINES = {"ck": _baselines.ck(trans_b=False), "hipblaslt": _baselines.hipblaslt(trans_b=False)}
 
 if __name__ == "__main__":
     _bench.main(__file__)

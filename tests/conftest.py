@@ -118,12 +118,6 @@ def pytest_addoption(parser):
         default=False,
         help="Only run deterministic tests (marked with @pytest.mark.deterministic)",
     )
-    parser.addoption(
-        "--print-digests",
-        action="store_true",
-        default=False,
-        help="Print the generated-asm digests of test_mxfp6_asm_digest.py (to refresh its table)",
-    )
 
 
 def pytest_configure(config):

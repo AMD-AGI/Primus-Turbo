@@ -4,13 +4,14 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// Torch entry points for the MXFP6 packer (primus_turbo/common/hip/quantization/quantization_mxfp6_gfx950.cu).
+// Torch entry points for the MXFP6 packer
+// (primus_turbo/common/hip/quantization/quantization_mxfp6_gfx950.cu).
 //
 // The kernel is built only when gfx950 is an offload arch, so these entry points sit behind the
 // same condition (BUILD_MXFP6_BACKEND); otherwise they would reference a kernel nothing defined.
 
-#include "quantization.h"
 #include "primus_turbo/pytorch/bindings/extensions.h"
+#include "quantization.h"
 
 #ifdef BUILD_MXFP6_BACKEND
 
@@ -29,34 +30,24 @@ int64_t cdiv(const int64_t x, const int64_t m) {
     return (x + m - 1) / m;
 }
 
-bool is_fp4(const MXFP6PackLayout layout) {
-    return layout == MXFP6PackLayout::Fp4TilescaleA || layout == MXFP6PackLayout::Fp4TilescaleB;
-}
-
 // Byte sizes of the (operand, scale) blobs for a [rows, k] operand contracting k. AITER's blob
 // includes the guard tiles: never read, but the GEMM derives its row-tile stride from
-// ceil(k/128) + 2. The tilescale layout has none: rows padded to 256, 3/4 byte per code (1/2 for
-// an MXFP4 direction), one scale byte per 32 values.
+// ceil(k/128) + 2. An MXFP4 direction has none: rows padded to 256, half a byte per code, one scale
+// byte per 32 values.
 std::pair<int64_t, int64_t> pack_sizes(const int64_t rows, const int64_t k,
                                        const MXFP6PackLayout layout = MXFP6PackLayout::Aiter) {
     const int64_t row_tiles = cdiv(rows, kTileRows);
-    if (is_fp4(layout))
+    if (layout == MXFP6PackLayout::Fp4)
         return {row_tiles * kTileRows * k / 2, row_tiles * kTileRows * k / kBlockSize};
-    if (layout != MXFP6PackLayout::Aiter)
-        return {row_tiles * kTileRows * k * 3 / 4, row_tiles * kTileRows * k / kBlockSize};
     const int64_t k_tiles = cdiv(k, kKTile) + MXFP6_GUARD_K_TILES;
     return {row_tiles * k_tiles * kPackedTileBytes, row_tiles * k_tiles * kScaleTileBytes};
 }
 
 MXFP6PackLayout layout_from_int(const int64_t layout, const int64_t k) {
-    PRIMUS_TURBO_CHECK(layout >= 0 && layout <= 4,
-                       "MXFP6 pack: layout must be 0 (AITER blob), 1 (tilescale, role A), 2 "
-                       "(tilescale, role B), 3 (MXFP4 tilescale, role A) or 4 (MXFP4 tilescale, "
-                       "role B), got ",
-                       layout);
+    PRIMUS_TURBO_CHECK(layout == 0 || layout == 1,
+                       "MXFP6 pack: layout must be 0 (AITER blob) or 1 (MXFP4), got ", layout);
     PRIMUS_TURBO_CHECK(layout == 0 || k % kTileRows == 0,
-                       "MXFP6 pack: the tilescale layout needs the contraction extent a multiple "
-                       "of ",
+                       "MXFP6 pack: an MXFP4 direction needs the contraction extent a multiple of ",
                        kTileRows, ", got ", k);
     return static_cast<MXFP6PackLayout>(layout);
 }
@@ -133,7 +124,7 @@ std::vector<at::Tensor> quantize_mxfp6(const at::Tensor input, const int64_t axi
     uint8_t   *p                        = packed.data_ptr<uint8_t>();
     uint8_t   *s                        = scale.data_ptr<uint8_t>();
     // The direction that is not packed gets AITER's layout: its target is built but never written,
-    // and only a tilescale target checks its contraction extent.
+    // and only an MXFP4 target checks its contraction extent.
     launch(input, is_row ? p : nullptr, is_row ? s : nullptr, is_row ? nullptr : p,
            is_row ? nullptr : s, direction, is_row ? lay : MXFP6PackLayout::Aiter,
            is_row ? MXFP6PackLayout::Aiter : lay);

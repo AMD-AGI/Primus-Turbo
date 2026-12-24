@@ -1,4 +1,0 @@
-owner: turbo-core
-description: >-
-  Text tools for inline assembly blocks: splitting, operand kinds, wait states between
-  instructions, and a check that a block leaves with its counters drained. Plain Python.

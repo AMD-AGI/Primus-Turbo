@@ -8,7 +8,8 @@ import contextlib
 
 import torch
 
-from primus_turbo.pytorch.core.backend import AutoKernelDispatcher
+from primus_turbo.pytorch.core.backend import AutoKernelDispatcher, BackendType
+from primus_turbo.pytorch.core.utils import build_ck, is_gfx950, is_gfx1250
 
 
 def _rewritten_call():
@@ -19,6 +20,26 @@ def _rewritten_call():
     except ImportError:
         return contextlib.nullcontext()
     return rewritten_call()
+
+
+def default_grouped_backend(accumulate: bool = False, schedule: str = "static") -> int:
+    """The default backend of ``grouped_gemm``'s passes, as a ``BackendType`` value: the FlyDSL Kernel Cells on
+    gfx950 and gfx1250, CK elsewhere. ``accumulate`` (a wgrad added into ``out``) is hipBLASLt's where the
+    architecture's Cell has no beta=1 epilogue, and ``schedule="work_steal"`` is CK's alone. A shape the default does
+    not take falls back through the dispatcher."""
+    if schedule == "work_steal":
+        return BackendType.CK.value
+    if is_gfx1250() or (is_gfx950() and not accumulate):
+        return BackendType.FLYDSL.value
+    return default_grouped_fp8_backend(accumulate)
+
+
+def default_grouped_fp8_backend(accumulate: bool = False) -> int:
+    """The default backend of the tensorwise and rowwise grouped FP8 GEMMs, as a ``BackendType`` value: CK where it is
+    built and can run (it has no beta=1 epilogue and no gfx1250 kernels), else hipBLASLt."""
+    return (
+        BackendType.CK if build_ck() and not is_gfx1250() and not accumulate else BackendType.HIPBLASLT
+    ).value
 
 
 def _lb_group_lens(group_lens: torch.Tensor, total: int) -> torch.Tensor:

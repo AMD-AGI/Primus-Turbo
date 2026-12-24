@@ -114,6 +114,12 @@ def _stage_backend(config: Float8QuantConfig, builtin: BackendType) -> int:
     return (config.default_backend or builtin).value
 
 
+def _mx_backend(config: Float8QuantConfig) -> int:
+    """``_stage_backend`` of an MXFP8 GEMM: gfx1250's FlyDSL Cell, else hipBLASLt. The Turbo HIP Cell is faster on most
+    shapes but does not repeat bit for bit, so it runs only where the config or the user asks for it."""
+    return _stage_backend(config, BackendType.FLYDSL if is_gfx1250() else BackendType.HIPBLASLT)
+
+
 def _quantize_tensorwise_operand(
     x: Union[torch.Tensor, QuantizedTensor], fp8_dtype: torch.dtype, config: Float8QuantConfig
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -576,12 +582,12 @@ _DEFAULT_FP4_BACKWARD = Float4QuantConfig()
 
 
 # M is a row dimension of the forward and dgrad GEMMs and the contraction of wgrad. The MXFP4 backends need it in
-# multiples of 16 (hipBLASLt, AITER) or 64 (FlyDSL) as a row dimension, and the column quantizer zero-pads the
+# multiples of 16 as a row dimension, and the column quantizer zero-pads the
 # activation's and the gradient's columns to a multiple of 128 itself, which is the wgrad contraction every
 # backend gets. So the MXFP4 backward pads the tokens (M) to a multiple of 128 with zero rows before the forward
 # quantizes them, and returns the first M rows. The forward rows and the dgrad rows are computed row by row, the
-# zero rows add nothing to wgrad, and wgrad contracts over the same 128-padded length as in ``gemm_fp4``. 128
-# rather than the 64 FlyDSL needs keeps that length, and so wgrad's summation, the one ``gemm_fp4`` runs.
+# zero rows add nothing to wgrad, and wgrad contracts over the same 128-padded length as in ``gemm_fp4``: 128
+# rather than 16 keeps that length, and so wgrad's summation, the one ``gemm_fp4`` runs.
 # Aligned calls are not copied; an unaligned one copies x in forward, grad_out in backward and the output, and
 # runs the GEMMs on up to 127 extra rows. (K % 32 is checked by the quantizer.)
 _FP4_BACKWARD_TOKEN_ALIGN = 128
@@ -589,10 +595,9 @@ _FP4_BACKWARD_TOKEN_ALIGN = 128
 # blocks of 32 along it (a multiple of 32, not 16: N = 272 and N = 1008 fail in the backward).
 _FP4_BACKWARD_N_MULTIPLE = 32
 # The backward GEMMs write dX [M, K] (M rounded up to 128) and dW [N, K]. An FP4 GEMM output of 2**32 bytes or more
-# (2**31 elements of a 16-bit output) is refused by the hipBLASLt and AITER backends (``FP4_GEMM_MAX_OUT_BYTES``), so
-# dispatch runs it on FlyDSL. FlyDSL takes raw scales only, so with ``use_preshuffle`` no backend can run such a
-# GEMM, and the op refuses the call in forward instead of failing in backward. Operand sizes are not limited:
-# grad_out [M, N] past 2**31 elements runs on every backend.
+# (2**31 elements of a 16-bit output) is refused by every backend (``FP4_GEMM_MAX_OUT_BYTES``), so the op refuses the
+# call in forward instead of failing in backward. Operand sizes are not limited: grad_out [M, N] past 2**31 elements
+# runs on every backend.
 
 
 def _padded_tokens(m):
@@ -636,12 +641,10 @@ def _check_fp4_backward_call(
         and not isinstance(a, QuantizedTensor)
         and not isinstance(b, QuantizedTensor)
     ):
-        fp4_config = config.fp4_backward if config.fp4_backward is not None else _DEFAULT_FP4_BACKWARD
         main_grad = getattr(b, "main_grad", None) if fuse_bgrad_accum_pattern is not None else None
         _check_fp4_backward_servable(
             a,
             b,
-            fp4_config.use_preshuffle,
             accum_dtype=None if main_grad is None else main_grad.dtype,
             out_dtype=out_dtype,
         )
@@ -650,7 +653,6 @@ def _check_fp4_backward_call(
 def _check_fp4_backward_servable(
     a: torch.Tensor,
     b: torch.Tensor,
-    use_preshuffle: bool = False,
     accum_dtype: Optional[torch.dtype] = None,
     out_dtype: Optional[torch.dtype] = None,
 ) -> None:
@@ -658,12 +660,9 @@ def _check_fp4_backward_servable(
 
     Only checked when a gradient is needed (the caller decides: grad mode is off inside ``Function.forward``).
     M is padded to a multiple of ``_FP4_BACKWARD_TOKEN_ALIGN`` (see there), so it needs no check; N must be a
-    multiple of 32. With ``use_preshuffle``, dX [M, K] and dW [N, K] (of ``out_dtype``) must stay below
-    ``FP4_GEMM_MAX_OUT_BYTES``: only AITER takes preshuffled operands, and it refuses larger outputs. dW must also
-    stay below it when it is accumulated into a ``main_grad`` (of ``accum_dtype``) whose dtype is not the output's
-    (``out_dtype``, the dW GEMM's dtype): FlyDSL accumulates only into the GEMM's own 16-bit dtype, and hipBLASLt,
-    which takes the others, refuses larger outputs (an fp32 ``main_grad`` of 2**30 elements or more). The
-    dispatcher judges the rest, and raises "No compatible backend" in backward.
+    multiple of 32. dX [M, K] and dW [N, K] (of ``out_dtype``; dW of ``accum_dtype`` when it is accumulated into a
+    ``main_grad``) must stay below ``FP4_GEMM_MAX_OUT_BYTES``. The dispatcher judges the rest, and raises
+    "No compatible backend" in backward.
     """
     m, n, k = a.shape[0], b.shape[0], a.shape[1]
     if out_dtype is None:
@@ -673,27 +672,15 @@ def _check_fp4_backward_servable(
             f"gemm_fp8 with an MXFP4 backward needs N to be a multiple of {_FP4_BACKWARD_N_MULTIPLE} "
             f"(its backward cannot run otherwise), got N={n}"
         )
-    if (
-        accum_dtype is not None
-        and n * k * accum_dtype.itemsize >= FP4_GEMM_MAX_OUT_BYTES
-        and not (accum_dtype == out_dtype and out_dtype in (torch.bfloat16, torch.float16))
+    for name, rows, dtype in (
+        ("dX [M, K]", _padded_tokens(m), out_dtype),
+        ("dW [N, K]", n, accum_dtype or out_dtype),
     ):
-        raise ValueError(
-            f"gemm_fp8 with an MXFP4 backward and fuse_bgrad_accum_pattern cannot accumulate its dW [N, K] = "
-            f"{(n, k)}: {n * k} elements, into a {accum_dtype} main_grad with a {out_dtype} output. FlyDSL "
-            "accumulates only into a main_grad of the output's 16-bit dtype, and hipBLASLt, which takes the "
-            f"others, writes FP4 GEMM outputs of fewer than {FP4_GEMM_MAX_OUT_BYTES} (2**32) bytes. Keep this "
-            "weight's main_grad in the output's dtype, or run it without fuse_bgrad_accum_pattern."
-        )
-    if not use_preshuffle:
-        return
-    for name, rows in (("dX [M, K]", _padded_tokens(m)), ("dW [N, K]", n)):
-        if rows * k * out_dtype.itemsize >= FP4_GEMM_MAX_OUT_BYTES:
+        if rows * k * dtype.itemsize >= FP4_GEMM_MAX_OUT_BYTES:
             raise ValueError(
-                f"gemm_fp8 with an MXFP4 backward and fp4_backward.use_preshuffle=True cannot write its {name} = "
-                f"{(rows, k)}: {rows * k} elements of {out_dtype}. Only AITER takes preshuffled operands, and it "
-                f"writes FP4 GEMM outputs of fewer than {FP4_GEMM_MAX_OUT_BYTES} (2**32) bytes (2**31 16-bit "
-                "elements). Use use_preshuffle=False (FlyDSL runs it), or split the micro-batch."
+                f"gemm_fp8 with an MXFP4 backward cannot write its {name} = {(rows, k)}: {rows * k} elements of "
+                f"{dtype}. The FP4 GEMMs write outputs of fewer than {FP4_GEMM_MAX_OUT_BYTES} (2**32) bytes; split "
+                "the micro-batch, or keep main_grad in the output's 16-bit dtype."
             )
 
 
@@ -728,7 +715,7 @@ def _mx_forward_fp4_backward(
     if fuse_bgrad_accum_pattern is not None and fp4_config.use_preshuffle:
         raise ValueError(
             "fuse_bgrad_accum_pattern needs fp4_backward.use_preshuffle=False: the accumulate epilogue "
-            "lives in the hipBLASLt and FlyDSL backends, which take raw (non-preshuffled) scales"
+            "lives in the hipBLASLt backend, which takes raw (non-preshuffled) scales"
         )
 
     # Pad only a contiguous operand: like gemm_fp4, this path refuses a non-contiguous one (the quantizer
@@ -774,7 +761,7 @@ def _mx_forward_fp4_backward(
         out_dtype,
         False,
         granularity=config.granularity.value,
-        default_backend=_stage_backend(config, BackendType.FLYDSL),
+        default_backend=_mx_backend(config),
     )
 
     ctx.save_for_backward(a_col, a_col_scale, b_col, b_col_scale)
@@ -888,7 +875,7 @@ class FP8GemmMXFunction(torch.autograd.Function):
             out_dtype,
             False,
             granularity=granularity.value,
-            default_backend=_stage_backend(config, BackendType.FLYDSL),
+            default_backend=_mx_backend(config),
         )
 
         ctx.save_for_backward(a_col, a_col_scale, b_col, b_col_scale)
@@ -954,7 +941,7 @@ class FP8GemmMXFunction(torch.autograd.Function):
             ctx.out_dtype,
             False,
             granularity=ctx.config.granularity.value,
-            default_backend=_stage_backend(ctx.config, BackendType.FLYDSL),
+            default_backend=_mx_backend(ctx.config),
         )
 
         grad_b = (_mx1250_gemm if mx1250 else _bgrad_gemm_fp8_impl_wrapper)(
@@ -967,9 +954,7 @@ class FP8GemmMXFunction(torch.autograd.Function):
             ctx.out_dtype,
             False,
             granularity=ctx.config.granularity.value,
-            default_backend=_stage_backend(
-                ctx.config, BackendType.HIPBLASLT if ctx.fuse_bgrad_accum else BackendType.FLYDSL
-            ),
+            default_backend=_mx_backend(ctx.config),
             inplace_add_to_out=ctx.fuse_bgrad_accum,
             out=ctx.main_grad,
         )
@@ -1038,14 +1023,12 @@ def gemm_fp8(
     quantizer (``ValueError`` here, ``AssertionError`` in ``gemm_fp4``) and is not copied, unlike in the
     all-MXFP8 path), N a multiple of 32
     (checked in forward when a gradient is needed; the MXFP4 backward cannot run other sizes), K a multiple
-    of 32. Backward outputs (dX [M, K], dW [N, K]) of 2**31 elements or more run on FlyDSL; where it cannot take
-    them (``use_preshuffle``, or accumulation into a ``main_grad`` of another dtype than the output, from 2**30
-    elements of fp32) the forward raises. Any M of at least
+    of 32. A backward output (dX [M, K], dW [N, K]) of 2**32 bytes or more makes the forward raise.
+    Any M of at least
     1 runs: a token count off a multiple of 128 is padded with zero
     rows inside the op; the output is copied back without them, and dX is a view of the padded gradient's
     first M rows. The zero rows contribute exactly zero, and the gradients equal ``gemm_fp4``'s bytes where
-    both run the same library (not with ``default_backend=FLYDSL`` at M off a multiple of 64, which
-    ``gemm_fp4`` cannot run on FlyDSL). With stochastic rounding they match under the same seed with
+    both run the same library. With stochastic rounding they match under the same seed with
     ``use_preshuffle``, and without it for M a multiple of 64: below that ``gemm_fp4`` quantizes a bf16
     gradient with another kernel than the padded op, and the rounding draws differ.
     Other shapes ``gemm_fp4`` cannot run still fail in backward with the dispatcher's

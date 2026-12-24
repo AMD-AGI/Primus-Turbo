@@ -60,22 +60,6 @@ void quantize_tensorwise_pad_impl(const FType *x, const float *scale, QType *y, 
                                   const int64_t n_pen = 0, const int64_t np_pen = 0,
                                   float *amax_out = nullptr);
 
-// Segment-padded group offsets (each segment rounded up to block_size), on-device.
-template <typename IndexType>
-void compute_padded_group_offs(const IndexType *group_lens_ptr, IndexType *padded_lens_ptr,
-                               IndexType *padded_offs_ptr, const int64_t group_num,
-                               const IndexType block_size, hipStream_t stream);
-
-// Fused single-pass row + segment-padded col blockwise FP8 quant (grouped fwd/bwd).
-template <typename FType, typename QType>
-void quantize_blockwise_segment_m_row_col_impl(const FType *x, QType *y_row, QType *y_col_padded,
-                                               float *scales_row, float *scales_col_padded,
-                                               const int64_t *group_offs,
-                                               const int64_t *padded_group_offs, const int64_t M_in,
-                                               const int64_t N, const int64_t M_padded_max,
-                                               const int num_groups, const float fp8_max,
-                                               hipStream_t stream);
-
 // Blockwise FP8 weight quant: [B, M, N] (or [M, N]), one scalar scale per [128,128] tile.
 template <typename FType, typename QType>
 void quantize_blockwise_for_weight_impl(const FType *w, QType *w_fp8, float *w_scales_inv,
@@ -313,22 +297,18 @@ enum class MXFP6Direction {
 
 // The operand layout one direction is packed into.
 enum class MXFP6PackLayout {
-    Aiter,      // AITER's mxfp6_c0c1_256_padk2 blob (gemm_a6w6)
-    TilescaleA, // the tilescale layout (primus_turbo/pytorch/core/tilescale.py), GEMM role A
-    TilescaleB, // the tilescale layout, GEMM role B (scale interleave 0)
-    // MXFP4 (E2M1) instead of MXFP6, in the tilescale layout: codes row-major [rows, K/2] ("row"),
-    // the scale slab of role A, or of role B at the interleave the K-folding kernels read
-    // (tilescale.py: ts_b_ilv(K)). This is also the operand layout of the FlyDSL MXFP4 GEMM with
-    // prepacked scales. The FP4 quantization is AITER's MXFP4 packer's: the 32-point Hadamard
-    // normalised before the butterfly, rounded through bf16, RCEIL E8M0 scale, round to nearest.
-    Fp4TilescaleA,
-    Fp4TilescaleB,
+    Aiter, // AITER's mxfp6_c0c1_256_padk2 blob (gemm_a6w6)
+    // MXFP4 (E2M1) instead of MXFP6: codes [rows, K/2] and E8M0 scales [rows, K/32], both row-major
+    // with rows padded to 256, the operand of the MXFP4 GEMMs. The quantization is AITER's MXFP4
+    // packer's: the 32-point Hadamard normalised before the butterfly, rounded through bf16, RCEIL
+    // E8M0 scale, round to nearest.
+    Fp4,
 };
 
 // Writes (row_packed, row_scale) and/or (col_packed, col_scale) for a [M, N] input according
 // to `direction`. Pointers for a direction that is not requested are unused and may be null.
-// Each direction goes to its own layout; a tilescale direction needs its contraction extent (N
-// for the row direction, M for the column one) a multiple of 256.
+// Each direction goes to its own layout; an MXFP4 direction needs its contraction extent (N for the
+// row direction, M for the column one) a multiple of 256.
 // Blob sizes: see mxfp6_pack_sizes on the Python side (or pack_sizes in the torch binding).
 template <typename DType>
 void quantize_mxfp6_impl(const DType *input, uint8_t *row_packed, uint8_t *row_scale,

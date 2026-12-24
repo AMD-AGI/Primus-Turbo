@@ -30,8 +30,6 @@ Primus-Turbo uses or references the following third-party projects:
    - Repository: https://github.com/ROCm/FlyDSL.git
    - Note: the following files carry FlyDSL attribution and remain licensed under
      Apache-2.0 rather than the MIT license above:
-       primus_turbo/common/flydsl/asm/asm_block.py
-       primus_turbo/common/flydsl/asm/asm_check.py
        primus_turbo/common/flydsl/autotune/__init__.py
        primus_turbo/common/flydsl/autotune/engine.py
        primus_turbo/common/flydsl/autotune/op.py
@@ -39,31 +37,14 @@ Primus-Turbo uses or references the following third-party projects:
        primus_turbo/common/flydsl/autotune/race.py
        primus_turbo/common/flydsl/autotune/runtime.py
        primus_turbo/common/flydsl/buffer_ops/buffer_ops.py
-       primus_turbo/common/flydsl/gemm_tile/gemm_helper.py
        primus_turbo/common/flydsl/launch_cache/launch_cache.py
        primus_turbo/common/flydsl/prims/prims.py
        primus_turbo/common/flydsl/quantization/gfx1250/__init__.py
        primus_turbo/common/flydsl/quantization/gfx1250/mxfp8_quant_kernel.py
+       primus_turbo/common/flydsl/quantization/helpers.py
        primus_turbo/common/flydsl/quantization/mxfp4_grouped_quant.py
        primus_turbo/common/flydsl/quantization/mxfp4_quant_kernel.py
        primus_turbo/common/flydsl/quantization/mxfp8_quant_flydsl.py
-       primus_turbo/flydsl/__init__.py
-       primus_turbo/flydsl/gemm/__init__.py
-       primus_turbo/flydsl/gemm/gemm_fp8_kernel.py
-       primus_turbo/flydsl/gemm/gemm_mxfp4_kernel.py
-       primus_turbo/flydsl/gemm/gemm_mxfp6_hybrid_asm.py
-       primus_turbo/flydsl/gemm/gemm_mxfp6_hybrid_common.py
-       primus_turbo/flydsl/gemm/gemm_mxfp6_hybrid_kernel.py
-       primus_turbo/flydsl/gemm/gemm_mxfp6_native_kernel.py
-       primus_turbo/flydsl/gemm/gemm_mxfp8_kernel.py
-       primus_turbo/flydsl/gemm/tilescale/__init__.py
-       primus_turbo/flydsl/gemm/tilescale/ts_gemm_hybrid_asm.py
-       primus_turbo/flydsl/gemm/tilescale/ts_gemm_hybrid_kernel.py
-       primus_turbo/flydsl/gemm/tilescale/ts_gemm_hybrid_op.py
-       primus_turbo/flydsl/grouped_gemm/__init__.py
-       primus_turbo/flydsl/grouped_gemm/grouped_gemm_fp8_kernel.py
-       primus_turbo/flydsl/grouped_gemm/grouped_gemm_mxfp4_kernel.py
-       primus_turbo/flydsl/grouped_gemm/grouped_gemm_mxfp8_kernel.py
        primus_turbo/kernels/gemm/gfx1250/bf16_nt_tdm_flydsl/src/entry.py
        primus_turbo/kernels/gemm/gfx1250/bf16_nt_tdm_flydsl/src/kernel.py
        primus_turbo/kernels/gemm/gfx1250/mxfp8_nt_tdm_flydsl/src/config.py

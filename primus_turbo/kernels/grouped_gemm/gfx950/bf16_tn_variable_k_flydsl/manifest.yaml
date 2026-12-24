@@ -39,7 +39,7 @@ description: >-
   256 x 256 on 2 x 4 waves, two LDS stages per operand half filled two K steps ahead, both operands
   transposed while they are read from LDS, MFMA 16x16x32, one workgroup per tile, the longest groups
   first, a K loop whose length is read on the GPU. Production: the FLYDSL backend of the bf16 variable-K
-  grouped GEMM on gfx950 (the default is TRITON). Needs flydsl.
+  grouped GEMM on gfx950, its default. Needs flydsl.
 provenance:
   kind: migrated
   upstream: Primus-Turbo

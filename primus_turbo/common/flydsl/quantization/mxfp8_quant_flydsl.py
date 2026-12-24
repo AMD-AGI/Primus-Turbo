@@ -26,7 +26,7 @@ from flydsl.expr.typing import Vector as Vec
 
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops as bo
 from primus_turbo.common.flydsl.prims.prims import _readfirstlane_i32
-from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
+from primus_turbo.common.flydsl.quantization.helpers import (
     _lane_tbl_count_le,
     _lane_tbl_get,
     _lane_tbl_load,

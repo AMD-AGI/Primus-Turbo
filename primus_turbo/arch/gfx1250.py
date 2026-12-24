@@ -9,8 +9,8 @@
 Data only; importing it imports nothing else. ``tools/check_arch_layout.py`` (pre-commit) checks
 that everything listed exists and that every path under ``primus_turbo/`` whose name
 carries the ``gfx1250`` tag is listed here, so this file stays the complete answer to "where is the
-gfx1250 code". A new gfx1250 FlyDSL kernel goes in ``primus_turbo/flydsl/<op>/gfx1250/``; register
-it here in the pull request that adds it.
+gfx1250 code". A new gfx1250 kernel is a Kernel Cell, ``primus_turbo/kernels/<operator>/gfx1250/<cell>/``;
+register what other code asks for by name here, in the pull request that adds it.
 """
 
 ARCH = "gfx1250"

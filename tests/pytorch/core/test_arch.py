@@ -157,7 +157,7 @@ def test_the_query_imports_neither_torch_nor_a_kernel():
     code = (
         "import sys; from primus_turbo import capabilities; "
         "assert capabilities.has('gemm.flydsl.bf16', arch='gfx1250'); "
-        "bad = [m for m in sys.modules if m == 'torch' or m.startswith(('flydsl', 'primus_turbo.flydsl'))]; "
+        "bad = [m for m in sys.modules if m == 'torch' or m.startswith(('flydsl', 'primus_turbo.common.flydsl'))]; "
         "assert not bad, bad"
     )
     root = os.path.dirname(_PKG_DIR)
@@ -201,18 +201,18 @@ def _layout_errors(tmp_path, monkeypatch, files, kernels=None, impls=None, extra
     return errors
 
 
-_X = "primus_turbo/flydsl/x"
+_X = "primus_turbo/common/flydsl/x"
 
 
 def test_layout_check_passes_a_registered_tree(tmp_path, monkeypatch):
     files = [f"{_X}/gfx1250/__init__.py", f"{_X}/gfx1250/x_kernel.py", f"{_X}/x_kernel.py"]
-    kernels = {"x": "primus_turbo.flydsl.x.gfx1250.x_kernel"}
+    kernels = {"x": "primus_turbo.common.flydsl.x.gfx1250.x_kernel"}
     assert _layout_errors(tmp_path, monkeypatch, files, kernels) == []
 
 
 def test_layout_check_reports_an_unregistered_tagged_path(tmp_path, monkeypatch):
     files = [f"{_X}/gfx1250/__init__.py", f"{_X}/gfx1250/x_kernel.py", f"{_X}/gfx1250/y_kernel.py"]
-    kernels = {"x": "primus_turbo.flydsl.x.gfx1250.x_kernel"}
+    kernels = {"x": "primus_turbo.common.flydsl.x.gfx1250.x_kernel"}
     errors = _layout_errors(tmp_path, monkeypatch, files, kernels)
     assert len(errors) == 1 and errors[0].startswith(f"{_X}/gfx1250/y_kernel.py: carries the gfx1250 tag"), (
         errors
@@ -225,15 +225,15 @@ def test_layout_check_claims_only_the_init_of_an_arch_directory_in_use(tmp_path,
     assert [e.split(":")[0] for e in errors] == [f"{_X}/gfx1250/__init__.py"]
     # one level only: a package below the architecture directory is listed by name
     files = [f"{_X}/gfx1250/__init__.py", f"{_X}/gfx1250/sub/__init__.py", f"{_X}/gfx1250/sub/y_kernel.py"]
-    kernels = {"y": "primus_turbo.flydsl.x.gfx1250.sub.y_kernel"}
+    kernels = {"y": "primus_turbo.common.flydsl.x.gfx1250.sub.y_kernel"}
     errors = _layout_errors(tmp_path, monkeypatch, files, kernels)
     assert [e.split(":")[0] for e in errors] == [f"{_X}/gfx1250/sub/__init__.py"]
 
 
 def test_layout_check_reports_what_the_manifest_lists_but_the_tree_lacks(tmp_path, monkeypatch):
-    errors = _layout_errors(tmp_path, monkeypatch, [], {"x": "primus_turbo.flydsl.x.gfx1250.x_kernel"})
+    errors = _layout_errors(tmp_path, monkeypatch, [], {"x": "primus_turbo.common.flydsl.x.gfx1250.x_kernel"})
     assert errors == [
-        "primus_turbo/arch/gfx1250.py: KERNELS['x']: no module primus_turbo.flydsl.x.gfx1250.x_kernel"
+        "primus_turbo/arch/gfx1250.py: KERNELS['x']: no module primus_turbo.common.flydsl.x.gfx1250.x_kernel"
     ]
 
 
@@ -244,7 +244,7 @@ def test_layout_check_reports_a_glued_tag_and_a_product_name(tmp_path, monkeypat
     assert "must be a whole name segment" in by_path[f"{_X}/x_kernelgfx1250.py"]
     assert "not the product name" in by_path[f"{_X}/x_kernel_mi455x.py"]
     # every name of a path is read, also one inside an architecture directory
-    kernels = {"x": "primus_turbo.flydsl.x.gfx1250.x_kernelgfx1250"}
+    kernels = {"x": "primus_turbo.common.flydsl.x.gfx1250.x_kernelgfx1250"}
     errors = _layout_errors(tmp_path / "inside", monkeypatch, [f"{_X}/gfx1250/x_kernelgfx1250.py"], kernels)
     assert len(errors) == 1 and "must be a whole name segment" in errors[0], errors
 
@@ -259,9 +259,11 @@ def test_layout_check_reports_a_glued_tag_and_a_product_name(tmp_path, monkeypat
 )
 def test_layout_check_wants_the_architecture_as_a_directory_under_flydsl(tmp_path, monkeypatch, name, entry):
     files = [f"{_X}/{name}"]
-    kernels = {"x": "primus_turbo.flydsl.x." + name[: -len(".py")].replace("/", ".")}
+    kernels = {"x": "primus_turbo.common.flydsl.x." + name[: -len(".py")].replace("/", ".")}
     errors = _layout_errors(tmp_path, monkeypatch, files, kernels)
-    assert len(errors) == 1 and errors[0].startswith(f"{_X}/{name}: under primus_turbo/flydsl/"), errors
+    assert len(errors) == 1 and errors[0].startswith(f"{_X}/{name}: under primus_turbo/common/flydsl/"), (
+        errors
+    )
     # the manifest's legacy list exempts the name: a file by its path, a directory by its path and a slash
     legacy = f"LEGACY_TAGGED = ({f'{_X}/{entry}'!r},)\n"
     assert _layout_errors(tmp_path, monkeypatch, files, kernels, extra=legacy) == []
@@ -296,7 +298,7 @@ def test_layout_check_keeps_the_tag_in_the_name_of_an_impl(tmp_path, monkeypatch
 
 
 def test_layout_check_wants_a_tagged_directory_to_be_the_architecture_itself(tmp_path, monkeypatch):
-    # outside primus_turbo/flydsl/ a file name carries the tag, and so does a directory named gfx1250
+    # outside primus_turbo/common/flydsl/ a file name carries the tag, and so does a directory named gfx1250
     sources = "SOURCES = ('primus_turbo/native/x',)\n"
     files = ["primus_turbo/native/x/x_gfx1250.cu", "primus_turbo/native/x/gfx1250/y/y.hip"]
     assert _layout_errors(tmp_path, monkeypatch, files, extra=sources) == []
@@ -309,7 +311,11 @@ def test_layout_check_wants_a_tagged_directory_to_be_the_architecture_itself(tmp
 
 
 def test_layout_check_takes_a_file_or_a_directory_as_a_source(tmp_path, monkeypatch):
-    files = ["primus_turbo/native/x/x_gfx1250.cu", "primus_turbo/native/x/y_gfx1250.cu", "primus_turbo/native/x/gfx1250/z/z.hip"]
+    files = [
+        "primus_turbo/native/x/x_gfx1250.cu",
+        "primus_turbo/native/x/y_gfx1250.cu",
+        "primus_turbo/native/x/gfx1250/z/z.hip",
+    ]
     # a directory is listed with what is under it, a file alone
     sources = "SOURCES = ('primus_turbo/native/x/x_gfx1250.cu', 'primus_turbo/native/x/gfx1250')\n"
     errors = _layout_errors(tmp_path, monkeypatch, files, extra=sources)
@@ -331,7 +337,7 @@ def test_layout_check_reports_a_legacy_entry_that_exempts_nothing(tmp_path, monk
         f"{_X}/gfx1250/x_kernel.py",
         "primus_turbo/pytorch/kernels/x/x_flydsl_gfx1250_impl.py",
     ]
-    kernels = {"x": "primus_turbo.flydsl.x.gfx1250.x_kernel"}
+    kernels = {"x": "primus_turbo.common.flydsl.x.gfx1250.x_kernel"}
     impls = {"x": "primus_turbo.pytorch.kernels.x.x_flydsl_gfx1250_impl"}
     errors = _layout_errors(
         tmp_path, monkeypatch, files, kernels, impls, extra=f"LEGACY_TAGGED = ({entry!r},)\n"

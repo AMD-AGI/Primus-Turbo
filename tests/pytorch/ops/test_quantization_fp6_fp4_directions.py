@@ -4,26 +4,25 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""MXFP4 directions in the MXFP6 packers ("fp4_a" / "fp4_b") and the A4W4 GEMM on them (``layout="fp4"``).
+"""MXFP4 directions in the MXFP6 packers (``"fp4"``) and the A4W4 GEMM on them (``layout="fp4"``).
 
-Host only: pack sizes, layout names, the per-direction precision of ``Float6QuantConfig`` and of the autograd op's
-plan. gfx950 (skipped elsewhere):
+Host only: pack sizes, layout names, the per-direction precision of ``Float6QuantConfig`` and of the autograd
+op's plan, the blob checks, and the call ``layout="fp4"`` makes into Turbo's MXFP4 GEMM. gfx950 (skipped
+elsewhere):
   - an MXFP4 direction is AITER's MXFP4 quantization of that direction (normalised H32 first, bf16 rounding, RCEIL
-    scale, round to nearest) in the tilescale layout of its role, byte for byte against a host reference;
-  - the other direction of a mixed pack is unchanged, and every packer (row, column, dual, fused) writes the same
+    scale, round to nearest), codes and raw E8M0 scales row-major, byte for byte against a host reference;
+  - the other direction of a mixed pack is unchanged, and every packer (row, column, dual) writes the same
     bytes for a direction;
-  - ``layout="fp4"`` (FlyDSL's MXFP4 GEMM on the packed scales) gives the fp64 product of the decoded operands,
-    the out-variant writes the same bits in place;
+  - ``layout="fp4"`` gives the fp64 product of the decoded operands, the out-variant writes the same bits in
+    place;
   - ``gemm_fp6`` with an MXFP4 dgrad / wgrad keeps the MXFP6 forward and returns the gradients the manual
-    composition of packers and GEMMs gives; where the FlyDSL MXFP4 GEMM would tile a backward GEMM narrower than
-    256 x 256 (pinned: the contention-aware N tile these GEMMs launch with never narrows), that GEMM runs in MXFP6
-    and gives the bits of an MXFP6 backward, eager and under ``torch.compile``.
+    composition of packers and GEMMs gives, eager and under ``torch.compile``.
 """
 
 import pytest
 import torch
 
-import primus_turbo.pytorch.core.tilescale as TS
+from primus_turbo.pytorch.core import low_precision
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
     Float6QuantConfig,
@@ -35,44 +34,44 @@ from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as fp6_impl
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     MXFP6_LAYOUTS,
     _quantize_mxfp6_dual_impl_fake,
+    mxfp6_data_region,
     mxfp6_pack_sizes,
     quantize_mxfp6_col,
     quantize_mxfp6_dual,
     quantize_mxfp6_row,
 )
-from tests.pytorch.ref.tilescale_ref import dequant_ref
 
 requires_gfx950 = pytest.mark.skipif(
     not (torch.cuda.is_available() and is_gfx950()), reason="the MXFP6 packer requires gfx950"
+)
+# The host-logic tests view bytes as torch.float4_e2m1fn_x2, which Primus-Turbo aliases to None without MXFP4.
+requires_mxfp4 = pytest.mark.skipif(
+    low_precision.float4_e2m1fn_x2 is None, reason="no MXFP4 dtype on this device"
 )
 
 _GRAN = ScalingGranularity.MX_BLOCKWISE.value
 
 
-def _gemm_layouts(m, n, k, trans_a, trans_b, tilescale, dgrad_fp4=False, wgrad_fp4=False):
+def _plan(m, n, k, trans_a, trans_b, dgrad_fp4=False, wgrad_fp4=False):
     """The op's plan (``mxfp6_linear_plan``) as (fwd, dgrad, wgrad, packs)."""
     f4, f6 = Format.E2M1_X2, Format.E2M3
-    cfg = Float6QuantConfig(
-        dgrad_format=f4 if dgrad_fp4 else f6,
-        wgrad_format=f4 if wgrad_fp4 else f6,
-        operand_layout="auto" if tilescale else "aiter",
-        default_backend=BackendType.FLYDSL_HYBRID if tilescale else None,  # only the hybrid reads tilescale
-    )
+    cfg = Float6QuantConfig(dgrad_format=f4 if dgrad_fp4 else f6, wgrad_format=f4 if wgrad_fp4 else f6)
     return tuple(fp6_impl.mxfp6_linear_plan(m, n, k, trans_a=trans_a, trans_b=trans_b, config=cfg))
 
 
 # ── host only ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 
-def test_fp4_layouts_are_named_and_sized():
-    assert MXFP6_LAYOUTS["fp4_a"] == 3 and MXFP6_LAYOUTS["fp4_b"] == 4
-    for layout in ("fp4_a", "fp4_b"):
-        assert mxfp6_pack_sizes(300, 512, layout) == (512 * 512 // 2, 512 * 512 // 32)  # rows padded to 256
+def test_fp4_layout_is_named_and_sized():
+    assert MXFP6_LAYOUTS == {"aiter": 0, "fp4": 1}
+    assert mxfp6_pack_sizes(300, 512, "fp4") == (512 * 512 // 2, 512 * 512 // 32)  # rows padded to 256
     with pytest.raises(ValueError, match="multiple of 256"):
-        mxfp6_pack_sizes(256, 288, "fp4_a")
+        mxfp6_pack_sizes(256, 288, "fp4")
+    with pytest.raises(ValueError, match="pack layout must be one of"):
+        mxfp6_pack_sizes(256, 256, "tile")
 
 
-@pytest.mark.parametrize("row_layout,col_layout", [("ts_a", "fp4_b"), ("fp4_a", "fp4_a"), ("aiter", "fp4_b")])
+@pytest.mark.parametrize("row_layout,col_layout", [("aiter", "fp4"), ("fp4", "fp4"), ("fp4", "aiter")])
 def test_fake_sizes_follow_mixed_precision(row_layout, col_layout):
     m, n = 768, 1024
     x = torch.empty(m, n, dtype=torch.bfloat16, device="meta")
@@ -94,20 +93,64 @@ def test_float6_config_backward_formats():
         Float6QuantConfig(dgrad_format=Format.E4M3)
 
 
-def test_op_plan_puts_fp4_backward_gemms_on_fp4_roles(monkeypatch):
-    # FlyDSL's MXFP4 tile pinned to the packers' 256 x 256 (host test: no dependence on the device's CU count)
-    monkeypatch.setattr(fp6_impl, "mxfp4_packed_scale_tile", lambda m, n, k, **kw: (256, 256, TS.ts_b_ilv(k)))
-    monkeypatch.setattr(fp6_impl, "is_gfx950_device", lambda device: True)  # the plan resolves the backend
-    fp6_impl._PLAN_BACKEND.clear()
-    fp6_impl._flydsl_reads_tilescale.cache_clear()
-    fwd, dgrad, wgrad, packs = _gemm_layouts(4096, 1024, 3072, False, True, True, True, True)
-    assert (dgrad, wgrad) == ("fp4", "fp4")
-    assert packs["g_n"] == "fp4_a" and packs["g_m"] == "fp4_a"
-    assert packs["b_n"] == "fp4_b" and packs["a_m"] == "fp4_b"
-    assert packs["a_k"] in ("ts_a", "aiter") and packs["b_k"] in ("ts_b", "aiter")
-    # transposed operands: the GEMM roles swap
-    _, _, _, packs_t = _gemm_layouts(4096, 1024, 3072, True, False, True, True, False)
-    assert packs_t["b_n"] == "fp4_a" and packs_t["g_n"] == "fp4_b"
+def test_op_plan_puts_fp4_backward_gemms_on_fp4_packs():
+    assert _plan(4096, 1024, 3072, False, True) == (
+        "aiter",
+        "aiter",
+        "aiter",
+        {"a_k": "aiter", "b_k": "aiter", "b_n": "aiter", "g_n": "aiter", "g_m": "aiter", "a_m": "aiter"},
+    )
+    fwd, dgrad, wgrad, packs = _plan(4096, 1024, 3072, False, True, True, True)
+    assert (fwd, dgrad, wgrad) == ("aiter", "fp4", "fp4")
+    assert packs == {"a_k": "aiter", "b_k": "aiter", "b_n": "fp4", "g_n": "fp4", "g_m": "fp4", "a_m": "fp4"}
+    _, dgrad, wgrad, packs = _plan(4096, 1024, 3072, True, False, True, False)
+    assert (dgrad, wgrad) == ("fp4", "aiter") and packs["b_n"] == packs["g_n"] == "fp4"
+    assert packs["g_m"] == packs["a_m"] == "aiter"
+    # dgrad writes [M, K] = [65536, 16384] in bf16: 2 GiB, past the MXFP4 GEMM's output range
+    with pytest.raises(ValueError, match="no MXFP4 GEMM for the 65536x16384x256 GEMM"):
+        _plan(65536, 256, 16384, False, True, True, False)
+
+
+def test_fp4_blobs_must_be_aligned():
+    m, n, k = 256, 512, 1024
+    sizes = (*mxfp6_pack_sizes(m, k, "fp4"), *mxfp6_pack_sizes(n, k, "fp4"))
+    blobs = [torch.zeros(x, dtype=torch.uint8) for x in sizes]
+    fp6_impl._validate_blobs(*blobs, m, n, k, layout="fp4")
+    shifted = torch.zeros(blobs[1].numel() + 16, dtype=torch.uint8)[4 : 4 + blobs[1].numel()]
+    with pytest.raises(ValueError, match="a_scale must start 16-byte aligned"):
+        fp6_impl._validate_blobs(blobs[0], shifted, *blobs[2:], m, n, k, layout="fp4")
+
+
+@requires_mxfp4
+def test_fp4_layout_runs_on_the_mxfp4_gemm(monkeypatch):
+    """``layout="fp4"`` hands Turbo's MXFP4 GEMM the codes as ``[rows, K/2]`` E2M1 pairs and the raw E8M0
+    scales as ``[rows, K/32]``, NT, HIPBLASLT first; a bias is added afterwards, and the out-variant copies
+    the result into ``out``. Host logic on CPU tensors, with gfx950 pretended."""
+    seen = []
+
+    def gemm_fp4(a, a_scale, trans_a, b, b_scale, trans_b, out_dtype, trans_c, granularity, default_backend):
+        seen.append(
+            (a, a_scale, trans_a, b, b_scale, trans_b, out_dtype, trans_c, granularity, default_backend)
+        )
+        return torch.full((a.shape[0], b.shape[0]), 2.0, dtype=out_dtype)
+
+    monkeypatch.setattr(fp6_impl, "gemm_fp4_impl", gemm_fp4)
+    monkeypatch.setattr(fp6_impl, "is_gfx950_device", lambda device: True)
+    m, n, k = 512, 768, 3072
+    a, a_s = (torch.zeros(x, dtype=torch.uint8) for x in mxfp6_pack_sizes(m, k, "fp4"))
+    b, b_s = (torch.zeros(x, dtype=torch.uint8) for x in mxfp6_pack_sizes(n, k, "fp4"))
+    bias = torch.arange(n, dtype=torch.bfloat16)
+    got = fp6_impl._gemm_fp6(a, a_s, b, b_s, m, n, k, torch.bfloat16, _GRAN, bias, "fp4")
+    ((qa, sa, ta, qb, sb, tb, out_dtype, tc, gran, backend),) = seen
+    assert qa.shape == (m, k // 2) and qa.dtype == torch.float4_e2m1fn_x2
+    assert qb.shape == (n, k // 2) and qb.dtype == torch.float4_e2m1fn_x2
+    assert sa.shape == (m, k // 32) and sb.shape == (n, k // 32) and sa.dtype == torch.float8_e8m0fnu
+    assert (ta, tb, tc, out_dtype, gran) == (False, True, False, torch.bfloat16, _GRAN)
+    assert backend == BackendType.HIPBLASLT.value
+    assert torch.equal(got, (2.0 + bias).expand(m, n))
+    out = torch.full((m, n), float("nan"), dtype=torch.bfloat16)
+    fp6_impl._gemm_fp6_out(a, a_s, b, b_s, out, m, n, k, _GRAN, bias, False, "fp4")
+    assert torch.equal(out, got)
 
 
 # ── gfx950 ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -168,62 +211,61 @@ def _x(rows, cols, seed, scale=4.0):
     return x.to(torch.bfloat16)
 
 
-def _expected(x: torch.Tensor, is_b: bool):
-    """The tilescale MXFP4 pack of ``x``'s rows (contracting its last dim) in role A / B."""
+_E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+
+
+def _expected(x: torch.Tensor):
+    """The MXFP4 pack of ``x``'s rows (contracting its last dim): codes two per byte, the even one in the low
+    nibble, and the E8M0 scales, both row-major."""
     codes, scales = mxfp4_aiter_ref(x)
-    k = x.shape[1]
-    ilv = TS.ts_b_ilv(k) if is_b else 0
-    return TS.pack_fp4_codes(codes, "row"), TS.pack_scales(scales, is_b=is_b, ilv=ilv)
+    return (codes[:, 0::2] | (codes[:, 1::2] << 4)).reshape(-1), scales.reshape(-1)
+
+
+def _decode(p, s, rows, k):
+    """fp64 ``[rows, k]`` values of an MXFP4 pack."""
+    b = p.view(rows, k // 2)
+    codes = torch.stack((b & 15, b >> 4), -1).reshape(rows, k).to(torch.int64)
+    grid = torch.tensor(_E2M1, dtype=torch.float64, device=p.device)
+    values = torch.where(codes & 8 != 0, -grid[codes & 7], grid[codes & 7]).view(rows, k // 32, 32)
+    return (values * torch.exp2(s.view(rows, k // 32).double() - 127).unsqueeze(-1)).view(rows, k)
 
 
 @requires_gfx950
 @pytest.mark.parametrize("shape", [(256, 256), (512, 1024), (768, 2048), (256, 3072)])
-@pytest.mark.parametrize("layout", ["fp4_a", "fp4_b"])
-def test_fp4_row_matches_aiter_quantization(shape, layout):
+def test_fp4_row_matches_aiter_quantization(shape):
     x = _x(*shape, seed=1)
-    p, s = quantize_mxfp6_row(x, layout)
-    want_p, want_s = _expected(x, layout == "fp4_b")
-    assert torch.equal(p, want_p.view(-1)), "codes"
+    p, s = quantize_mxfp6_row(x, "fp4")
+    want_p, want_s = _expected(x)
+    assert torch.equal(p, want_p), "codes"
     assert torch.equal(s, want_s), "scales"
 
 
 @requires_gfx950
 @pytest.mark.parametrize("shape", [(512, 256), (1024, 768), (2048, 512)])
-@pytest.mark.parametrize("layout", ["fp4_a", "fp4_b"])
-def test_fp4_col_is_fp4_row_of_the_transpose(shape, layout):
+def test_fp4_col_is_fp4_row_of_the_transpose(shape):
     x = _x(*shape, seed=2)
-    p, s = quantize_mxfp6_col(x, layout)
-    want_p, want_s = _expected(x.t().contiguous(), layout == "fp4_b")
-    assert torch.equal(p, want_p.view(-1)) and torch.equal(s, want_s)
+    p, s = quantize_mxfp6_col(x, "fp4")
+    want_p, want_s = _expected(x.t().contiguous())
+    assert torch.equal(p, want_p) and torch.equal(s, want_s)
 
 
 @requires_gfx950
-@pytest.mark.parametrize(
-    "row_layout,col_layout",
-    [("ts_a", "fp4_b"), ("ts_b", "fp4_b"), ("aiter", "fp4_b"), ("fp4_a", "fp4_a"), ("fp4_a", "ts_b")],
-)
+@pytest.mark.parametrize("row_layout,col_layout", [("aiter", "fp4"), ("fp4", "fp4"), ("fp4", "aiter")])
 def test_mixed_dual_writes_each_direction_as_alone(row_layout, col_layout):
-    x = _x(1024, 768, seed=3)
+    m, n = 1024, 768
+    x = _x(m, n, seed=3)
     rp, rs, cp, cs = quantize_mxfp6_dual(x, row_layout, col_layout)
-    for (p, s), (wp, ws) in (
-        ((rp, rs), quantize_mxfp6_row(x, row_layout)),
-        ((cp, cs), quantize_mxfp6_col(x, col_layout)),
+    for (p, s), (wp, ws), layout, rows, k in (
+        ((rp, rs), quantize_mxfp6_row(x, row_layout), row_layout, m, n),
+        ((cp, cs), quantize_mxfp6_col(x, col_layout), col_layout, n, m),
     ):
-        if row_layout == "aiter" and p is rp:
-            from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import mxfp6_data_region
-
-            p, wp = mxfp6_data_region(p, 1024, 768), mxfp6_data_region(wp, 1024, 768)
+        if layout == "aiter":  # the guard tiles are left unwritten
+            p, wp = mxfp6_data_region(p, rows, k), mxfp6_data_region(wp, rows, k)
             s, ws = (
-                mxfp6_data_region(s, 1024, 768, is_scale=True),
-                mxfp6_data_region(ws, 1024, 768, is_scale=True),
+                mxfp6_data_region(s, rows, k, is_scale=True),
+                mxfp6_data_region(ws, rows, k, is_scale=True),
             )
         assert torch.equal(p, wp) and torch.equal(s, ws)
-
-
-def _decode(p, s, rows, k, is_b):
-    codes = TS.unpack_fp4_codes(p, rows, k, "row")
-    scales = TS.unpack_scales(s, rows, k, is_b=is_b, ilv=TS.ts_b_ilv(k) if is_b else 0)
-    return dequant_ref(codes, scales, TS.FP4)
 
 
 @requires_gfx950
@@ -231,10 +273,10 @@ def _decode(p, s, rows, k, is_b):
 def test_fp4_gemm_equals_decoded_product(mnk):
     m, n, k = mnk
     a, b = _x(m, k, seed=7, scale=1.0), _x(n, k, seed=8, scale=1.0)
-    ap, as_ = quantize_mxfp6_row(a, "fp4_a")
-    bp, bs = quantize_mxfp6_row(b, "fp4_b")
+    ap, as_ = quantize_mxfp6_row(a, "fp4")
+    bp, bs = quantize_mxfp6_row(b, "fp4")
     out = fp6_impl.gemm_fp6_impl(ap, as_, bp, bs, m, n, k, torch.bfloat16, _GRAN, layout="fp4")
-    ref = _decode(ap, as_, m, k, False) @ _decode(bp, bs, n, k, True).t()
+    ref = _decode(ap, as_, m, k) @ _decode(bp, bs, n, k).t()
     torch.testing.assert_close(out.double(), ref, rtol=1e-2, atol=1e-2 * ref.abs().max().item())
     # the out-variant, with a bias, into a row slice of a larger buffer
     bias = _x(1, n, seed=9).view(-1)
@@ -246,12 +288,12 @@ def test_fp4_gemm_equals_decoded_product(mnk):
 @requires_gfx950
 def test_fp4_gemm_rejects_unaligned_and_missized():
     a = _x(256, 512, seed=10)
-    ap, as_ = quantize_mxfp6_row(a, "fp4_a")
-    bp, bs = quantize_mxfp6_row(a, "fp4_b")
+    ap, as_ = quantize_mxfp6_row(a, "fp4")
+    bp, bs = quantize_mxfp6_row(a, "fp4")
     with pytest.raises(ValueError, match="does not match"):
         fp6_impl.gemm_fp6_impl(ap, as_, bp, bs, 256, 256, 768, torch.bfloat16, _GRAN, layout="fp4")
-    a6, a6s = quantize_mxfp6_row(a, "ts_a")  # a tilescale pack in an fp4 slot: its layout tag is rejected
-    with pytest.raises(ValueError, match="does not match|packed as 'ts_a'"):
+    a6, a6s = quantize_mxfp6_row(a)  # an MXFP6 pack in an fp4 slot: its layout tag is rejected
+    with pytest.raises(ValueError, match="does not match|packed as 'aiter'"):
         fp6_impl.gemm_fp6_impl(a6, a6s, bp, bs, 256, 256, 512, torch.bfloat16, _GRAN, layout="fp4")
     shifted = torch.empty(bp.numel() + 16, dtype=torch.uint8, device="cuda")[8 : 8 + bp.numel()]
     shifted.copy_(bp)
@@ -278,7 +320,7 @@ def test_gemm_fp6_backward_precision(dgrad_fp4, wgrad_fp4):
     assert torch.equal(out, out6), "the forward stays MXFP6"
     # the manual composition, on the op's plan: grad packed for dgrad / wgrad, the operands' backward directions
     ga, gw = a.grad, w.grad
-    _, dgrad, wgrad, packs = _gemm_layouts(m, n, k, False, True, True, dgrad_fp4, wgrad_fp4)
+    _, dgrad, wgrad, packs = _plan(m, n, k, False, True, dgrad_fp4, wgrad_fp4)
     assert (dgrad == "fp4") == dgrad_fp4 and (wgrad == "fp4") == wgrad_fp4
     g_n, g_n_s, g_m, g_m_s = quantize_mxfp6_dual(g, packs["g_n"], packs["g_m"])
     b_n, b_n_s = quantize_mxfp6_col(w.detach(), packs["b_n"])
@@ -293,43 +335,25 @@ def test_gemm_fp6_backward_precision(dgrad_fp4, wgrad_fp4):
 
 
 @requires_gfx950
-@pytest.mark.parametrize("compiled", [False, True])
-def test_gemm_fp6_fp4_backward_falls_back_where_flydsl_tiles_narrower(compiled, monkeypatch):
-    """A backward GEMM the FlyDSL MXFP4 GEMM tiles narrower than the packers' 256 x 256 runs in MXFP6: its gradient
-    has the bits of the MXFP6 backward, the other backward GEMM stays MXFP4. With the contention-aware N tile the
-    ``layout="fp4"`` GEMMs launch with, no shape tiles narrower on its own, so the plan's tile is pinned narrow for
-    the dgrad here."""
+def test_gemm_fp6_fp4_backward_compiles():
+    """An MXFP4 dgrad and wgrad under ``torch.compile`` give the eager bits."""
     from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6
 
-    # (m, n, k) of the forward; its dgrad is (m, k, n), its wgrad (n, k, m)
-    m, n, k = 3072, 8192, 3072
-    real = fp6_impl.mxfp4_packed_scale_tile
-    monkeypatch.setattr(
-        fp6_impl,
-        "mxfp4_packed_scale_tile",
-        lambda mm, nn, kk, **kw: (256, 192, 0) if (mm, nn, kk) == (m, k, n) else real(mm, nn, kk, **kw),
-    )
-    fp6_impl._flydsl_reads_tilescale.cache_clear()
-    try:
-        assert not fp6_impl._flydsl_reads_tilescale(m, k, n)
-        wgrad_fp4 = fp6_impl._flydsl_reads_tilescale(n, k, m)
-        a = _x(m, k, seed=21, scale=1.0).requires_grad_(True)
-        w = (_x(n, k, seed=22, scale=1.0) * 0.05).requires_grad_(True)
-        g = _x(m, n, seed=23, scale=1.0)
-        f4 = Format.E2M1_X2
-        cfg = Float6QuantConfig(dgrad_format=f4, wgrad_format=f4)
+    m, n, k = 1024, 768, 2048
+    a0 = _x(m, k, seed=21, scale=1.0)
+    w0 = _x(n, k, seed=22, scale=1.0) * 0.05
+    g = _x(m, n, seed=23, scale=1.0)
+    cfg = Float6QuantConfig(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2)
 
-        def fn(x, y):
-            return gemm_fp6(x, y, trans_b=True, config=cfg)
+    def fn(x, y):
+        return gemm_fp6(x, y, trans_b=True, config=cfg)
 
-        if compiled:
-            torch._dynamo.reset()
-            fn = torch.compile(fn, fullgraph=True)
-        out = fn(a, w)
+    torch._dynamo.reset()
+    grads = []
+    for f in (fn, torch.compile(fn, fullgraph=True)):
+        a, w = a0.clone().requires_grad_(True), w0.clone().requires_grad_(True)
+        out = f(a, w)
         out.backward(g)
-        a6, w6 = a.detach().clone().requires_grad_(True), w.detach().clone().requires_grad_(True)
-        gemm_fp6(a6, w6, trans_b=True).backward(g)
-        assert torch.equal(a.grad, a6.grad), "dgrad fell back to MXFP6"
-        assert torch.equal(w.grad, w6.grad) != wgrad_fp4
-    finally:
-        fp6_impl._flydsl_reads_tilescale.cache_clear()
+        grads.append((out, a.grad, w.grad))
+    for name, eager, compiled in zip(("out", "grad_a", "grad_b"), *grads):
+        assert torch.equal(eager, compiled), name

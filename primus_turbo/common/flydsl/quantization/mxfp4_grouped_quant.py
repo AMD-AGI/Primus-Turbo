@@ -35,6 +35,12 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops
+from primus_turbo.common.flydsl.prims.prims import _readfirstlane_i32
+from primus_turbo.common.flydsl.quantization.helpers import (
+    make_row_band_resource,
+    xcd_remap_pid,
+    xcd_remap_pid_blocked,
+)
 from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import (
     _SR_COL_SALT,
     _compute_scale_native,
@@ -45,12 +51,6 @@ from primus_turbo.common.flydsl.quantization.mxfp4_quant_kernel import (
     _next_sr_seed,
     _sr_hash,
     vf_exp_up,
-)
-from primus_turbo.common.flydsl.gemm_tile.gemm_helper import (
-    _readfirstlane_i32,
-    make_row_band_resource,
-    xcd_remap_pid,
-    xcd_remap_pid_blocked,
 )
 
 MB = 32  # MXFP4 microblock (elems per E8M0)

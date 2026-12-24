@@ -24,14 +24,14 @@ Variables owned by other projects (FlyDSL, Triton, and the launcher's `RANK` / `
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_GEMM_BACKEND` | `str \| None` | unset | GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL_HYBRID,FP8:AITER", with "other:&lt;backend&gt;" for the rest. Any slot also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT". A single backend (no precision) and "other:&lt;backend&gt;" apply to every precision they cover, MXFP6 (FP6) included: PRIMUS_TURBO_GEMM_BACKEND=hipblaslt or "...,other:hipblaslt" pins MXFP6 to a backend its dispatchers do not register, so every MXFP6 GEMM then raises; name the precisions you pin ("FP8:hipblaslt,FP6:FLYDSL") or leave FP6 unset. Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no code-level setting (`GlobalBackendManager.set_gemm_backend`); the five backend variables and PRIMUS_TURBO_AUTO_TUNE are read again after `GlobalBackendManager.reset()`. |
+| `PRIMUS_TURBO_GEMM_BACKEND` | `str \| None` | unset | GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a per-precision list: "FP4:HIPBLASLT,FP6:AITER,FP8:AITER", with "other:&lt;backend&gt;" for the rest. Any slot also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT". A single backend (no precision) and "other:&lt;backend&gt;" apply to every precision they cover, MXFP6 (FP6) included: PRIMUS_TURBO_GEMM_BACKEND=hipblaslt or "...,other:hipblaslt" pins MXFP6 to a backend its dispatcher does not register, so every MXFP6 GEMM then raises; name the precisions you pin ("FP8:hipblaslt,FP6:AITER") or leave FP6 unset. Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no code-level setting (`GlobalBackendManager.set_gemm_backend`); the five backend variables and PRIMUS_TURBO_AUTO_TUNE are read again after `GlobalBackendManager.reset()`. |
 | `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` | `str \| None` | unset | Grouped GEMM backend. Same format as PRIMUS_TURBO_GEMM_BACKEND. |
 
 ### Auto-tune
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_AUTO_TUNE` | `bool` | `False` | "1" turns auto-tuning across registered kernel backends on for every op, and the FlyDSL kernel-level tuners with it. An explicit per-op backend still wins over it, and so does `GlobalBackendManager.set_auto_tune`. Read at the first dispatch or FlyDSL launch. The MXFP6 GEMM's opt-in FLYDSL_HYBRID backend is not tuned by this switch alone: name it for FP6 (a pin, `Float6QuantConfig.default_backend`, or "fp6:autotune"). |
+| `PRIMUS_TURBO_AUTO_TUNE` | `bool` | `False` | "1" turns auto-tuning across registered kernel backends on for every op, and the FlyDSL kernel-level tuners with it. An explicit per-op backend still wins over it, and so does `GlobalBackendManager.set_auto_tune`. Read at the first dispatch or FlyDSL launch. |
 
 ### Dispatch diagnostics
 
@@ -44,7 +44,7 @@ Variables owned by other projects (FlyDSL, Triton, and the launcher's `RANK` / `
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT` | `bool` | `False` | "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite `out` with beta=0 instead of accumulating into it, when the caller allows it and no CUDA graph is being captured. The dense MXFP6 wgrad (`gemm_fp6` with a fused `main_grad`) follows the same switch for a bf16 `main_grad`. Both replace `out` on every write: one write per optimizer step only. On gfx1250 three fused wgrads into an fp32 `main_grad` follow it too, for the first write of a step alone (`core.grad_ownership.first_write_due`), so several micro-batches per step still add up: the MXFP8 expert wgrad (`grouped_gemm_fp8`), the dense MXFP8 wgrad (`gemm_fp8`) and the BF16 `grouped_gemm` wgrad with its backend pinned (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND`). |
+| `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT` | `bool` | `False` | "1" lets the dense MXFP6 wgrad (`gemm_fp6` with a fused bf16 `main_grad`) overwrite `out` with beta=0 instead of accumulating into it, when no CUDA graph is being captured. It replaces `out` on every write: one write per optimizer step only. On gfx1250 three fused wgrads into an fp32 `main_grad` follow it too, for the first write of a step alone (`core.grad_ownership.first_write_due`), so several micro-batches per step still add up: the MXFP8 expert wgrad (`grouped_gemm_fp8`), the dense MXFP8 wgrad (`gemm_fp8`) and the BF16 `grouped_gemm` wgrad. |
 | `PRIMUS_TURBO_WGRAD_ACCUM_MERGE` | `int` | `0` | The most micro-batches whose fused expert wgrads run as one GEMM over all their rows, so that `main_grad` is read and written once for them instead of once per micro-batch (0 and 1: off). On gfx1250 the BF16 `grouped_gemm` follows it where it derives the group offsets itself (`group_offs=None`), and so does the MXFP8 `grouped_gemm_fp8`. It needs a consumer that gives `core.grad_ownership.begin_step` the step's micro-batch count and calls `flush_held` before it reads a gradient buffer (Primus's gradient-buffer ownership patch); without one nothing is merged. Every micro-batch that is held keeps its wgrad operands alive until the merged GEMM, and an operand that arrives in the storage of one still held raises. A value that is not a non-negative integer raises ValueError. |
 
 ### JAX grouped GEMM (hipBLASLt / FlyDSL)
@@ -60,8 +60,6 @@ Variables owned by other projects (FlyDSL, Triton, and the launcher's `RANK` / `
 | `PRIMUS_FLYDSL_ZERO_PAD` | `bool` | `True` | Whether the FlyDSL grouped GEMM zeroes output rows past sum(group_lens) when the caller does not say. Only "0" turns it off. |
 | `PRIMUS_FLYDSL_ALLOW_NOZERO` | `bool` | `False` | "1" honours zero_pad=False in grouped_gemm_flydsl (valid only when sum(group_lens) == M); otherwise the output is always zero-padded. |
 | `PRIMUS_FLYDSL_WG_MAX_G` | `int` | `64` | Largest group count the FlyDSL variable-K (wgrad) kernel is used for. It ranks groups with one 64-lane wave, so 64 is the correct value; larger values are for sensitivity tests only. Read once, at import of grouped_gemm_flydsl. |
-| `PRIMUS_FP8_BWD` | `str` | `all` | Backward of the FlyDSL FP8 grouped GEMM: "all" (FP8 dA and dW, the default), "dgrad" (FP8 dA, bf16 dW) or "bf16" (bf16 for both). Read once, at import of grouped_gemm_flydsl_fp8. |
-| `PRIMUS_FP8_ROW_QUANT` | `bool` | `True` | Per-tensor FP8 quantization of the activation (forward) and output gradient (backward) of the FlyDSL FP8 grouped GEMM with the HIP kernel that reads only the rows below sum(group_lens), not the masked XLA reduction + convert over the whole buffer. Only "0" turns it off (bit-identical either way). Read once, at import of grouped_gemm_flydsl_fp8. |
 
 ### Read by the C++ extension
 

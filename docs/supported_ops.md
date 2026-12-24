@@ -1,7 +1,7 @@
 # Supported operators
 
-Primus-Turbo provides two operator families, dense GEMM and grouped GEMM, with the quantizers their
-low-precision forms need. Every operator below implements backward unless marked "fwd only".
+The operators of this branch: dense GEMM and grouped GEMM, with the quantizers their low-precision
+forms need. Every operator below implements backward unless marked "fwd only".
 
 Legend: ✅ supported · — not supported or not validated. GPUs: gfx942 (MI300X / MI325X), gfx950
 (MI350X / MI355X), gfx1250 (MI455X).
@@ -30,9 +30,9 @@ forward and the gradient of `a`, and a variable-K kernel for the gradient of `b`
 | Op | Precision | gfx942 | gfx950 | gfx1250 |
 |---|---|:-:|:-:|:-:|
 | `grouped_gemm` | BF16 / FP16 | ✅ | ✅ | ✅ |
-| `grouped_gemm_fp8` | FP8 tensorwise, rowwise, blockwise | ✅ | ✅ | ✅ |
+| `grouped_gemm_fp8` | FP8 tensorwise | ✅ | ✅ | ✅ |
+| | FP8 rowwise | ✅ | ✅ | — |
 | | MXFP8 | — | ✅ | ✅ |
-| `grouped_gemm_fp4` | MXFP4 | — | ✅ | ✅ |
 
 ### Quantization
 

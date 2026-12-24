@@ -11,16 +11,14 @@
 One GPU (gfx950). For each shape and precision the Cell is checked against the reference on every split, then
 timed on ragged groups in one interleaved run with the baselines:
 
-  triton_persistent   the Triton backend of the MXFP8 variable-K GEMM
+  torch_bf16          one torch.matmul per group on the dequantized operands, as no other MXFP8 grouped GEMM runs
+                      here; it is given the bf16 operands and the lengths on the host, for free
 
 ``--record`` appends a validate and a bench record per shape to the Cell's results.jsonl.
 """
 
-import primus_turbo.pytorch  # noqa: F401  before the Triton kernels: an import cycle
 from primus_turbo.kernels import _bench
-from primus_turbo.triton.grouped_gemm.grouped_gemm_fp8_kernel import (
-    grouped_gemm_mxfp8_variable_k_triton_kernel,
-)
+from primus_turbo.kernels.grouped_gemm._harness import _baselines
 
 PRECISIONS = ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp8_e5m2xe4m3", "mxfp8_e4m3xe5m2")
 SHAPES = [  # (g, m, n, k)
@@ -34,15 +32,8 @@ SHAPES = [  # (g, m, n, k)
     (5, 1000, 3000, 6400),  # m and n not multiples of a tile
 ]
 
-
-def triton_persistent(a, a_scale, b, b_scale, offs, out):
-    g, m, n = out.shape
-    grouped_gemm_mxfp8_variable_k_triton_kernel(
-        a, a_scale, b, b_scale, offs, m, n, g, out_dtype=out.dtype, out=out
-    )
-
-
-BASELINES = {"triton_persistent": triton_persistent}
+BASELINES = {"torch_bf16": _baselines.torch_bf16_mxfp8_variable_k}
+reset = _baselines.reset
 
 if __name__ == "__main__":
     _bench.main(__file__)

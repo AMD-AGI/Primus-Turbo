@@ -41,16 +41,6 @@ std::tuple<at::Tensor, at::Tensor> quantize_fp8_tensorwise_meta(
     const int64_t padding_align_size, const int64_t pad_penultimate_align_size,
     c10::optional<at::Tensor> amax_partials_opt, c10::optional<at::Tensor> amax_out_opt);
 
-std::vector<at::Tensor> quantize_fp8_blockwise_segment_m_row_col(const at::Tensor     input,
-                                                                 const at::ScalarType dest_dtype,
-                                                                 const int64_t        block_size,
-                                                                 const at::Tensor     group_lens,
-                                                                 const at::Tensor     group_offs);
-
-std::vector<at::Tensor> quantize_fp8_blockwise_segment_m_row_col_meta(
-    const at::Tensor input, const at::ScalarType dest_dtype, const int64_t block_size,
-    const at::Tensor group_lens, const at::Tensor group_offs);
-
 std::vector<at::Tensor> quantize_fp8_blockwise_for_weight(const at::Tensor     input,
                                                           const at::ScalarType dest_dtype,
                                                           const int64_t        block_size);
@@ -129,10 +119,11 @@ std::vector<at::Tensor> quantize_mxfp4_dual_meta(
     const int64_t scale_rounding_mode = 0);
 
 #ifdef BUILD_MXFP6_BACKEND
-// MXFP6 (E2M3) quantize + pack into AITER's A6W6 operand layout. Returns (packed, scale) 1-D
-// uint8 blobs for one direction (axis 1/-1 contracts columns, 0/-2 rows), or all four for the
-// dual form (row packed, row scale, col packed, col scale). The logical shape is not
-// recoverable from a blob and stays the caller's to carry.
+// MXFP6 (E2M3) quantize + pack into AITER's A6W6 operand layout, or MXFP4 (E2M1) codes and scales
+// (`layout`, per direction: 0 or 1). Returns (packed, scale) 1-D uint8 blobs for one direction
+// (axis 1/-1 contracts columns, 0/-2 rows), or all four for the dual form (row packed, row scale,
+// col packed, col scale). The logical shape is not recoverable from a blob and stays the caller's
+// to carry.
 std::vector<at::Tensor> quantize_mxfp6(const at::Tensor input, const int64_t axis,
                                        const int64_t layout);
 std::vector<at::Tensor> quantize_mxfp6_meta(const at::Tensor input, const int64_t axis,

@@ -12,7 +12,7 @@ and new code should use it rather than splitting the name again.
 
 **Manifests.** Architecture-specific code is not gathered in one place: a kernel stays with its
 operation. A FlyDSL kernel sits in a directory named after the architecture inside the
-operation's directory (``flydsl/quantization/gfx1250/``), a Kernel Cell in
+operation's directory (``common/flydsl/quantization/gfx1250/``), a Kernel Cell in
 ``kernels/<operator>/<arch>/``; the
 implementation-layer modules and the C++ sources carry the architecture as a tag in the file name
 (``*_gfx950.cu``). What says "this is the gfx1250 code,
@@ -25,7 +25,7 @@ features built on them. It is
   * what ``tools/check_arch_layout.py`` (a pre-commit hook) holds the tree to: every path
     tagged with an architecture that has a manifest must be listed in it, everything listed must
     exist, a directory that carries the tag must be named after the architecture alone, and under
-    ``primus_turbo/flydsl/`` no file name carries it (the names from before these rules are the
+    ``primus_turbo/common/flydsl/`` no file name carries it (the names from before these rules are the
     manifest's ``LEGACY_TAGGED``). Code that is specific to an architecture but carries no tag is
     invisible to the check, so tag it or list it,
   * the one file to read, or to route reviews by, for an architecture.

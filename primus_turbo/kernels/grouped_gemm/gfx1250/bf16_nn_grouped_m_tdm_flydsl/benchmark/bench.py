@@ -11,14 +11,14 @@
 One GPU (gfx1250), groups of random lengths. For each precision and shape the Cell is checked against the
 reference, then timed in one interleaved run with the baseline:
 
-  triton_persistent   the Triton backend of turbo.ops.grouped_gemm, the default there; it allocates its output
+  hipblaslt           hipBLASLt, one call per group, with the copy into ``out`` it needs
 
 ``--record`` appends a validate and a bench record per shape to the Cell's results.jsonl.
 """
 
-import primus_turbo.pytorch  # noqa: F401  before the Triton kernels: an import cycle
+import primus_turbo.pytorch  # noqa: F401  registers the ops of the baselines
 from primus_turbo.kernels import _bench
-from primus_turbo.triton.grouped_gemm.grouped_gemm_kernel import grouped_gemm_triton_kernel
+from primus_turbo.kernels.grouped_gemm._harness import _baselines
 
 PRECISIONS = ("bf16", "fp16")
 SHAPES = [  # (g, m, n, k)
@@ -34,12 +34,7 @@ SHAPES = [  # (g, m, n, k)
     (1, 256, 256, 256),
 ]
 
-
-def triton_persistent(a, b, group_offs, out):
-    grouped_gemm_triton_kernel(a, b, group_offs, trans_b=False)
-
-
-BASELINES = {"triton_persistent": triton_persistent}
+BASELINES = {"hipblaslt": _baselines.hipblaslt(trans_b=False)}
 
 CHECK_BASELINES = False
 

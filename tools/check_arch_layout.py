@@ -21,7 +21,7 @@ For every architecture that has a manifest:
     lists under that directory;
   * the architecture is a directory of its own: no directory name carries the tag next to other
     text (``gemm/gfx1250/mxfp8/``, not ``gemm/gfx1250_mxfp8/``), and under
-    ``primus_turbo/flydsl/`` no file name carries it either (``<op>/<arch>/...``). The names that
+    ``primus_turbo/common/flydsl/`` no file name carries it either (``<op>/<arch>/...``). The names that
     still do are the manifest's ``LEGACY_TAGGED``, one entry per name, a list that only gets
     shorter: an entry that is not such a name (its code moved, or it names a directory above
     one) is reported as well;
@@ -53,7 +53,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG = "primus_turbo"
 CHECKED_TREES = ("primus_turbo/",)
-FLYDSL_TREE = "primus_turbo/flydsl/"  # here no file name carries the tag either: <op>/<arch>/...
+FLYDSL_TREE = "primus_turbo/common/flydsl/"  # here no file name carries the tag either: <op>/<arch>/...
 BUILD_PRODUCTS = ("primus_turbo/lib/",)
 CELL_TREE = "primus_turbo/kernels/"  # Kernel Cells: checked by primus_turbo.kernels, not listed here
 # Not source when the tree is walked instead of read from git: caches at any depth, build output
@@ -297,7 +297,9 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--list", action="store_true", help="print what each manifest claims")
     args = parser.parse_args(argv)
-    if not (REPO_ROOT / "setup.py").is_file() or not all((REPO_ROOT / tree).is_dir() for tree in CHECKED_TREES):
+    if not (REPO_ROOT / "setup.py").is_file() or not all(
+        (REPO_ROOT / tree).is_dir() for tree in CHECKED_TREES
+    ):
         # e.g. next to an installed package (tools/ is installed with it, setup.py is not)
         print(
             f"{REPO_ROOT} is not a Primus-Turbo source tree (it lacks setup.py or {', '.join(CHECKED_TREES)})",

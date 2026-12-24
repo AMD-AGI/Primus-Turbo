@@ -34,7 +34,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops
 from primus_turbo.common.flydsl.prims.prims import _DPP_QUAD_SWAP1, _DPP_QUAD_SWAP2, _res_of
-from primus_turbo.common.flydsl.gemm_tile.gemm_helper import mxfp4_packed_scale_byte, xcd_remap_pid
+from primus_turbo.common.flydsl.quantization.helpers import mxfp4_packed_scale_byte, xcd_remap_pid
 
 _OOB = 0x7FFFFFFF  # word offset past any SRD -> buffer_load returns 0 / buffer_store dropped
 

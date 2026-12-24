@@ -61,8 +61,6 @@ if TYPE_CHECKING:
     PRIMUS_FLYDSL_ZERO_PAD: bool = True
     PRIMUS_FLYDSL_ALLOW_NOZERO: bool = False
     PRIMUS_FLYDSL_WG_MAX_G: int = 64
-    PRIMUS_FP8_BWD: str = "all"
-    PRIMUS_FP8_ROW_QUANT: bool = True
     PRIMUS_TURBO_HB_GG_TUNE_MAX_ROWS: int = 131072
     PRIMUS_TURBO_HB_GG_HOST_ROWS: str | None = None
     PRIMUS_TURBO_HB_GG_PICK_NN: int = 0
@@ -130,12 +128,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_LOG_LEVEL": lambda: os.getenv("PRIMUS_TURBO_LOG_LEVEL", "WARNING").upper(),
     # ================== Backend selection ==================
     # GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a
-    # per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL_HYBRID,FP8:AITER", with "other:<backend>" for the rest. Any slot
+    # per-precision list: "FP4:HIPBLASLT,FP6:AITER,FP8:AITER", with "other:<backend>" for the rest. Any slot
     # also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT".
     # A single backend (no precision) and "other:<backend>" apply to every precision they cover, MXFP6 (FP6)
-    # included: PRIMUS_TURBO_GEMM_BACKEND=hipblaslt or "...,other:hipblaslt" pins MXFP6 to a backend its dispatchers
-    # do not register, so every MXFP6 GEMM then raises; name the precisions you pin
-    # ("FP8:hipblaslt,FP6:FLYDSL") or leave FP6 unset.
+    # included: PRIMUS_TURBO_GEMM_BACKEND=hipblaslt or "...,other:hipblaslt" pins MXFP6 to a backend its
+    # dispatcher does not register, so every MXFP6 GEMM then raises; name the precisions you pin
+    # ("FP8:hipblaslt,FP6:AITER") or leave FP6 unset.
     # Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no
     # code-level setting (``GlobalBackendManager.set_gemm_backend``); the five backend variables
     # and PRIMUS_TURBO_AUTO_TUNE are read again after ``GlobalBackendManager.reset()``.
@@ -145,9 +143,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Auto-tune ==================
     # "1" turns auto-tuning across registered kernel backends on for every op, and the FlyDSL
     # kernel-level tuners with it. An explicit per-op backend still wins over it, and so does
-    # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch. The MXFP6 GEMM's
-    # opt-in FLYDSL_HYBRID backend is not tuned by this switch alone: name it for FP6 (a pin,
-    # ``Float6QuantConfig.default_backend``, or "fp6:autotune").
+    # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch.
     "PRIMUS_TURBO_AUTO_TUNE": lambda: os.getenv("PRIMUS_TURBO_AUTO_TUNE", "0") == "1",
     # ================== Dispatch diagnostics ==================
     # A file path: record which backend every dispatcher picked for every input shape, and why
@@ -160,15 +156,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # raises RuntimeError instead of warning and running another registered backend.
     "PRIMUS_TURBO_STRICT_DISPATCH": lambda: os.getenv("PRIMUS_TURBO_STRICT_DISPATCH", "0") == "1",
     # ================== Kernel behavior ==================
-    # "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite ``out`` with beta=0 instead of
-    # accumulating into it, when the caller allows it and no CUDA graph is being captured. The
-    # dense MXFP6 wgrad (``gemm_fp6`` with a fused ``main_grad``) follows the same switch for a
-    # bf16 ``main_grad``. Both replace ``out`` on every write: one write per optimizer step only.
+    # "1" lets the dense MXFP6 wgrad (``gemm_fp6`` with a fused bf16 ``main_grad``) overwrite
+    # ``out`` with beta=0 instead of accumulating into it, when no CUDA graph is being captured. It
+    # replaces ``out`` on every write: one write per optimizer step only.
     # On gfx1250 three fused wgrads into an fp32 ``main_grad`` follow it too, for the first write of
     # a step alone (``core.grad_ownership.first_write_due``), so several micro-batches per step
     # still add up: the MXFP8 expert wgrad (``grouped_gemm_fp8``), the dense MXFP8 wgrad
-    # (``gemm_fp8``) and the BF16 ``grouped_gemm`` wgrad with its backend pinned
-    # (``PRIMUS_TURBO_GROUPED_GEMM_BACKEND``).
+    # (``gemm_fp8``) and the BF16 ``grouped_gemm`` wgrad.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),
@@ -217,14 +211,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one 64-lane wave, so 64 is the correct value; larger values are for sensitivity tests only.
     # Read once, at import of grouped_gemm_flydsl.
     "PRIMUS_FLYDSL_WG_MAX_G": lambda: int(os.getenv("PRIMUS_FLYDSL_WG_MAX_G", "64")),
-    # Backward of the FlyDSL FP8 grouped GEMM: "all" (FP8 dA and dW, the default), "dgrad" (FP8 dA,
-    # bf16 dW) or "bf16" (bf16 for both). Read once, at import of grouped_gemm_flydsl_fp8.
-    "PRIMUS_FP8_BWD": lambda: os.getenv("PRIMUS_FP8_BWD", "all"),
-    # Per-tensor FP8 quantization of the activation (forward) and output gradient (backward) of the
-    # FlyDSL FP8 grouped GEMM with the HIP kernel that reads only the rows below sum(group_lens), not
-    # the masked XLA reduction + convert over the whole buffer. Only "0" turns it off (bit-identical
-    # either way). Read once, at import of grouped_gemm_flydsl_fp8.
-    "PRIMUS_FP8_ROW_QUANT": lambda: os.getenv("PRIMUS_FP8_ROW_QUANT", "1") != "0",
     # ================== Read by the C++ extension ==================
     # JAX hipBLASLt grouped GEMM (primus_turbo/jax/bindings/grouped_gemm/hipblaslt_grouped_gemm.cpp).
     #

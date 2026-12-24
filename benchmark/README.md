@@ -27,7 +27,7 @@ expert layers of MoE models), with batch sizes from `batch_size_config.json`.
 python benchmark/ops/training/bench_gemm_turbo.py --dtype bf16 -o gemm.csv
 python benchmark/ops/training/bench_gemm_turbo.py --dtype fp8 --granularity mxfp8
 python benchmark/ops/training/bench_grouped_gemm_turbo.py --dtype bf16 -o grouped.csv
-PRIMUS_TURBO_GROUPED_GEMM_BACKEND=FLYDSL python benchmark/ops/training/bench_grouped_gemm_turbo.py --dtype bf16
+PRIMUS_TURBO_GROUPED_GEMM_BACKEND=CK python benchmark/ops/training/bench_grouped_gemm_turbo.py --dtype bf16   # the same on CK
 ```
 
 Each row of the CSV names the model, the shape, the backend that ran and the throughput. The

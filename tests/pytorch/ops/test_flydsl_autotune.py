@@ -14,7 +14,6 @@ import gc
 import os
 import subprocess
 import sys
-import types
 import weakref
 
 import pytest
@@ -43,7 +42,6 @@ from primus_turbo.common.flydsl.autotune.policies import (
     Stage,
 )
 from primus_turbo.pytorch.core.backend import GlobalBackendManager
-from primus_turbo.pytorch.core.utils import is_gfx950
 
 
 @pytest.fixture(autouse=True)
@@ -428,110 +426,6 @@ def test_reproducible_is_a_race_check():
     assert type(Race(FakeBench({}), check="reproducible").checked_by("finite").check) is Finite
 
 
-class _CfgBench(Bench):
-    def __init__(self, time):
-        self.time = time
-
-    def times(self, launches, points):
-        return [[self.time(l.cfg)] * len(points) for l in launches]
-
-
-def _mx_fake_pick(tuner, unstable, time, build, keys):
-    """The mxfp8 search's ``pick``, run on ``tuner`` with fake timing: a stage held to
-    reproducible output rejects the configs ``unstable(cfg)`` names, a finite one keeps all."""
-
-    class Unstable(Check):
-        def check(self, launch, points, ref=None):
-            return not unstable(launch.cfg)
-
-    def pick(key, space):
-        keys.append(key)
-        stages = []
-        for st in space.stages:
-            assert type(st.check) in (Reproducible, Finite)
-            check = Unstable() if type(st.check) is Reproducible else st.check
-            stages.append(Stage(st.configs, _CfgBench(time), st.select, check, on_empty=st.on_empty))
-        return tuner.pick(key, Space(stages, space.base), probe=one_point(), build=build)
-
-    return pick
-
-
-def _mx_time(cfg):
-    # The (256, 8, 8) tile at group_n=8 is the fastest; the non-temporal C store never pays.
-    bm, gm, xcd, gn, ks, aux = cfg
-    return (1.0 if gm == 8 else 1.2) * {0: 1.0, 4: 0.95, 8: 0.9}[gn] * (1.5 if aux else 1.0)
-
-
-def _warned_unreproducible(recwarn):
-    return any("no reproducible config" in str(w.message) for w in recwarn)
-
-
-def test_mxfp8_tune_widens_the_band_when_the_seed_width_does_not_reproduce(host_sync, recwarn):
-    from primus_turbo.flydsl.gemm import gemm_mxfp8_kernel as mx
-
-    rt.force(True)
-    keys = []
-    pick = _mx_fake_pick(Tuner("test.mxfp8"), lambda c: c[3] == 0, _mx_time, ident(), keys)
-    res = mx._mx_search(pick, ("k",), 1024, 4096, 4096, 1)
-    # Stage 1 at every other width, and the band step stays off the seed width it started from.
-    assert res.config == (256, 8, 8, 8, 1, 0) and res.tuned
-    assert keys == [("k",), ("k", "any-width")] and not _warned_unreproducible(recwarn)
-
-
-def test_mxfp8_band_step_keeps_the_fallback_band():
-    from primus_turbo.flydsl.gemm import gemm_mxfp8_kernel as mx
-
-    band = mx._mx_space([], 4096, 1, mx._MX_RACES, skip_gn=(0,)).stages[1]
-    prev = (256, 8, 8, 8, 1, 0)
-    assert band.configs(prev) == [prev, (256, 8, 8, 4, 1, 0)]
-    assert band.on_empty == "base"
-
-
-def test_mxfp8_tune_warns_and_races_finite_when_nothing_reproduces(host_sync):
-    from primus_turbo.flydsl.gemm import gemm_mxfp8_kernel as mx
-
-    rt.force(True)
-    keys = []
-    pick = _mx_fake_pick(Tuner("test.mxfp8"), lambda c: True, _mx_time, ident(), keys)
-    with pytest.warns(RuntimeWarning, match=r"no reproducible config for M=1024 N=4096 K=4096"):
-        res = mx._mx_search(pick, ("k",), 1024, 4096, 4096, 1)
-    assert res.config == (256, 8, 8, 8, 1, 0) and res.tuned
-    assert keys == [("k",), ("k", "any-width"), ("k", "unchecked")]
-
-
-def test_mxfp8_tune_falls_back_when_no_wider_band_builds(host_sync):
-    from primus_turbo.flydsl.gemm import gemm_mxfp8_kernel as mx
-
-    rt.force(True)
-    keys = []
-
-    def build(cfg):
-        if cfg[3] != 0:
-            raise RuntimeError(f"cannot build {cfg}")
-        return Launch(cfg)
-
-    pick = _mx_fake_pick(Tuner("test.mxfp8"), lambda c: True, _mx_time, build, keys)
-    with pytest.warns(RuntimeWarning, match="no reproducible config"):
-        res = mx._mx_search(pick, ("k",), 1024, 4096, 4096, 1)
-    assert res.config == (256, 8, 8, 0, 1, 0)
-    assert keys == [("k",), ("k", "any-width"), ("k", "unchecked")]
-
-
-def test_mxfp8_tune_raises_when_nothing_builds(host_sync, recwarn):
-    from primus_turbo.flydsl.gemm import gemm_mxfp8_kernel as mx
-
-    rt.force(True)
-    keys = []
-
-    def never(cfg):
-        raise RuntimeError(f"cannot build {cfg}")
-
-    pick = _mx_fake_pick(Tuner("test.mxfp8"), lambda c: False, _mx_time, never, keys)
-    with pytest.raises(NoWorkingConfig) as ei:
-        mx._mx_search(pick, ("k",), 1024, 4096, 4096, 1)
-    assert not ei.value.data_dependent and keys == [("k",)] and not _warned_unreproducible(recwarn)
-
-
 # ── entries ─────────────────────────────────────────────────────────────────
 
 
@@ -738,283 +632,16 @@ def test_op_entry_races_on_a_miss_only(enabled):
     assert made == (["a", "b", "c"] if enabled else ["a"]) and bench.calls == int(enabled)
 
 
-# ── op level ────────────────────────────────────────────────────────────────
+# ── module-level launches ───────────────────────────────────────────────────
 
-
-requires_gfx950 = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_gfx950(), reason="FlyDSL fp8 GEMM is gfx950-only"
-)
-
-
-def _fp8_gemm(M, N, K, layout="NT", out=None):
-    from primus_turbo.flydsl.gemm.gemm_fp8_kernel import gemm_fp8_tensorwise_flydsl_kernel
-
-    trans_a, trans_b = layout[0] == "T", layout[1] == "T"
-    a = torch.randn((K, M) if trans_a else (M, K), device="cuda").to(torch.float8_e4m3fn)
-    b = torch.randn((N, K) if trans_b else (K, N), device="cuda").to(torch.float8_e4m3fn)
-    s = torch.ones(1, device="cuda")
-    am = a.float().t() if trans_a else a.float()
-    bm = b.float().t() if trans_b else b.float()
-    ref = (am @ bm).to(torch.bfloat16)
-    beta = 0.0 if out is None else 1.0
-
-    def run():
-        return gemm_fp8_tensorwise_flydsl_kernel(
-            a, s, b, s, trans_a=trans_a, trans_b=trans_b, beta=beta, out=out
-        )
-
-    return run, ref
-
-
-def _fp8_wgrad(G=2, m=512, N=512, K=512):
-    from primus_turbo.flydsl.grouped_gemm.grouped_gemm_fp8_kernel import (
-        grouped_gemm_fp8_variable_k_tensorwise_flydsl_kernel,
-    )
-
-    g = torch.Generator(device="cuda").manual_seed(5)
-    dy = torch.randn(G * m, N, device="cuda", generator=g).to(torch.float8_e4m3fn)
-    x = torch.randn(G * m, K, device="cuda", generator=g).to(torch.float8_e4m3fn)
-    s = torch.ones(1, device="cuda")
-    go = torch.arange(0, G * m + 1, m, device="cuda", dtype=torch.int64)
-    ref = torch.stack(
-        [dy[i * m : (i + 1) * m].float().t() @ x[i * m : (i + 1) * m].float() for i in range(G)]
-    )
-    return lambda: grouped_gemm_fp8_variable_k_tensorwise_flydsl_kernel(dy, x, s, s, go), ref.bfloat16()
-
-
-def _grouped_fp8(G=4, m=256, N=512, K=512):
-    from primus_turbo.flydsl.grouped_gemm.grouped_gemm_fp8_kernel import (
-        grouped_gemm_fp8_tensorwise_flydsl_kernel,
-    )
-
-    g = torch.Generator(device="cuda").manual_seed(7)
-    a = torch.randn(G * m, K, device="cuda", generator=g).to(torch.float8_e4m3fn)
-    b = torch.randn(G, N, K, device="cuda", generator=g).to(torch.float8_e4m3fn)
-    s = torch.ones(1, device="cuda")
-    go = torch.arange(0, G * m + 1, m, device="cuda", dtype=torch.int64)
-    return lambda: grouped_gemm_fp8_tensorwise_flydsl_kernel(a, b, s, s, go, trans_b=True)
-
-
-def _mxfp8_gemm(M=1024, N=1024, K=2048):
-    from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel import gemm_mxfp8_flydsl_kernel
-    from primus_turbo.pytorch.core.low_precision import check_mxfp8_support
-
-    ok, why = check_mxfp8_support()
-    if not ok:
-        pytest.skip(why)
-    g = torch.Generator(device="cuda").manual_seed(9)
-    a = torch.randn(M, K, device="cuda", generator=g).to(torch.float8_e4m3fn)
-    b = torch.randn(N, K, device="cuda", generator=g).to(torch.float8_e4m3fn)
-    sa = torch.full((M, K // 32), 127, device="cuda", dtype=torch.uint8)
-    sb = torch.full((N, K // 32), 127, device="cuda", dtype=torch.uint8)
-    return lambda: gemm_mxfp8_flydsl_kernel(a, sa, b, sb)
-
-
-def _mxfp4_gemm(M=2048, N=2048, K=4096):
-    from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import gemm_mxfp4_flydsl_kernel
-
-    g = torch.Generator(device="cuda").manual_seed(11)
-    a, b = (torch.randint(0, 256, (d, K // 2), device="cuda", dtype=torch.uint8, generator=g) for d in (M, N))
-    sa, sb = (
-        torch.randint(124, 130, (d, K // 32), device="cuda", dtype=torch.uint8, generator=g) for d in (M, N)
-    )
-    return lambda: gemm_mxfp4_flydsl_kernel(a, sa, b, sb)
-
-
-@pytest.fixture
-def raw_calls(monkeypatch):
-    """Top-level traces per ``@flyc.jit`` launch: a raw call or a flyc.compile. flydsl 0.5 runs
-    both through ``_compile_or_execute``; 0.3.4 compiles through one ``__call__``."""
-    from flydsl._mlir import ir
-    from flydsl.compiler.jit_function import JitFunction
-
-    calls = {}
-    # Holds every counted launch: one freed mid-test (a clear() drops it) could hand its id
-    # to a new launch, which would then look like a second raw call.
-    counted_launches = []
-    name = "_compile_or_execute" if hasattr(JitFunction, "_compile_or_execute") else "__call__"
-    call = getattr(JitFunction, name)
-
-    def counted(self, *args, **kwargs):
-        if ir.Context.current is None:
-            if id(self) not in calls:
-                counted_launches.append(self)
-            calls[id(self)] = calls.get(id(self), 0) + 1
-        return call(self, *args, **kwargs)
-
-    monkeypatch.setattr(JitFunction, name, counted)
-    return calls
-
-
-def _check(out, ref):
-    torch.testing.assert_close(out.float(), ref.float(), atol=1.0, rtol=2e-2)
-
-
-def _captured(run):
-    s = torch.cuda.Stream()
-    s.wait_stream(torch.cuda.current_stream())
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.stream(s):
-        with torch.cuda.graph(g, stream=s):
-            out = run()
-    torch.cuda.current_stream().wait_stream(s)
-    g.replay()
-    torch.cuda.synchronize()
-    return out
-
-
-# NT 1024^2 takes an 8-wave base; NT 4096^3 and TN 1024x512 a whole-loop one, whose launch
-# must never be compiled twice.
-OP_CASES = [
-    ((1024, 1024, 2048), "NT", "gemm_fp8_tensorwise.nt"),
-    ((4096, 4096, 4096), "NT", "gemm_fp8_tensorwise.nt"),
-    ((1024, 512, 1024), "TN", "gemm_fp8_tensorwise.tn4"),
-]
-
-
-@requires_gfx950
-@pytest.mark.parametrize("shape, layout, op", OP_CASES)
-def test_op_untuned_entry_is_tuned_once_enabled(shape, layout, op):
-    run, ref = _fp8_gemm(*shape, layout)
-    _check(run(), ref)
-    _check(run(), ref)
-    assert rt.report() == []
-    rt.force(True)
-    _check(run(), ref)
-    _check(run(), ref)
-    assert [r["op"] for r in rt.report()] == [op]
-
-
-@requires_gfx950
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("shape, layout, op", OP_CASES)
-def test_op_capture_takes_base(shape, layout, op, enabled):
-    rt.force(enabled)
-    run, ref = _fp8_gemm(*shape, layout)
-    _check(_captured(run), ref)
-    assert rt.report() == []
-    _check(run(), ref)
-    assert [r["op"] for r in rt.report()] == ([op] if enabled else [])
-
-
-# A launch is called raw by its compile only: every later run, eager or captured, takes the
-# compiled object.
-@requires_gfx950
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("shape, layout, op", OP_CASES)
-def test_op_launch_is_called_raw_once(shape, layout, op, enabled, raw_calls):
-    rt.force(enabled)
-    run, ref = _fp8_gemm(*shape, layout)
-    for step in (_captured, lambda r: r(), _captured, lambda r: r()):
-        _check(step(run), ref)
-    assert all(n == 1 for n in raw_calls.values()), sorted(raw_calls.values())
-
-
-# Once an op has run a shape, no later call -- eager or captured -- calls a launch raw.
-@requires_gfx950
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize(
-    "make", [_grouped_fp8, lambda: _fp8_wgrad()[0], _mxfp8_gemm], ids=["np", "wgrad", "mxfp8"]
-)
-def test_op_steady_state_never_calls_raw(make, enabled, raw_calls):
-    rt.force(enabled)
-    run = make()
-    run()
-    torch.cuda.synchronize()
-    raw_calls.clear()
-    for step in (lambda r: r(), _captured, lambda r: r()):
-        step(run)
-    torch.cuda.synchronize()
-    assert raw_calls == {}
-
-
-@requires_gfx950
-@pytest.mark.parametrize("enabled", [False, True])
-def test_op_accumulate_folds_in_once(enabled):
-    rt.force(enabled)
-    out = torch.zeros(4096, 4096, device="cuda", dtype=torch.bfloat16)
-    run, ref = _fp8_gemm(4096, 4096, 4096, "NT", out=out)
-    for n, step in enumerate((lambda r: r(), _captured, lambda r: r()), 1):
-        step(run)
-        torch.cuda.synchronize()
-        torch.testing.assert_close(out.float(), n * ref.float(), atol=n * 1.0, rtol=2e-2)
-
-
-# A clear() drops the compiles with the picks, so the re-tune compiles each launch again: a
-# second raw call, and with a fresh flydsl cache a second trace.
-@requires_gfx950
-@pytest.mark.parametrize("shape, layout, op", OP_CASES)
-def test_op_retunes_after_clear(shape, layout, op, raw_calls, monkeypatch, tmp_path):
-    from primus_turbo.common.flydsl.autotune import op as op_mod
-
-    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
-    rt.force(True)
-    run, ref = _fp8_gemm(*shape, layout)
-    _check(run(), ref)
-    rt.clear()
-    assert op_mod._COMPILED_ONCE == {}
-    monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "retrace"))
-    _check(_captured(run), ref)
-    _check(run(), ref)
-    assert [r["op"] for r in rt.report()] == [op]
-    # The TN whole-loop factory is not cached, so its re-tune builds fresh launches instead.
-    again = 1 if op == "gemm_fp8_tensorwise.tn4" else 2
-    assert raw_calls and max(raw_calls.values()) == again, sorted(raw_calls.values())
-
-
-# A compiled launch never re-reads the globals its trace read, so a mutable one (a dict, list or
-# set) changed after the compile leaves it running a stale specialization (and flydsl 0.3.4
-# snapshots such a global into its disk-cache key). No launch may read one; the whole-loop
-# launches below must be among those checked.
-_WHOLE_LOOP_LAUNCHES = {"launch_dense_wave4", "launch_dense_tn_wave4", "launch_grouped_tn_wgrad_4wave"}
-
-
-def _global_refs(fn):
-    """(name, module name, globals) of every global name ``fn`` and its nested functions use."""
-    g = fn.__globals__
-    names, todo = set(), [fn.__code__]
-    while todo:
-        code = todo.pop()
-        names.update(code.co_names)
-        todo.extend(c for c in code.co_consts if isinstance(c, types.CodeType))
-    return [(name, g.get("__name__"), g) for name in sorted(names) if name in g]
-
-
-@requires_gfx950
-def test_no_launch_reads_a_mutable_global():
-    from flydsl.compiler.jit_function import JitFunction
-
-    from primus_turbo.pytorch.core.low_precision import check_mxfp4_support
-
-    rt.force(True)
-    for run, ref in (_fp8_gemm(4096, 4096, 4096, "NT"), _fp8_gemm(1024, 512, 1024, "TN"), _fp8_wgrad()):
-        _check(run(), ref)
-    want = set(_WHOLE_LOOP_LAUNCHES)
-    if check_mxfp4_support()[0]:
-        _mxfp4_gemm()()
-        want.add("launch_mxfp4_fused")
-    torch.cuda.synchronize()
-    # type(), not isinstance(): gc also hands back weakref proxies, and a dead one raises on __class__.
-    launches = [o for o in gc.get_objects() if issubclass(type(o), JitFunction)]
-    assert want <= {o.func.__name__ for o in launches}
-    mutable = sorted(
-        f"{o.func.__qualname__} reads {mod}.{name}"
-        for o in launches
-        for name, mod, g in _global_refs(o.func)
-        if isinstance(g.get(name), (dict, list, set, bytearray))
-    )
-    assert mutable == []
-
-
-# The test above only sees the launches its own process has built, and it is skipped off gfx950.
-# A launch declared at module level exists as soon as its module is imported, whatever the GPU,
-# which is how the gfx1250 kernels came to read plain dicts unnoticed. So every flydsl module is
-# imported here and each of those launches is held to the same rule; in a fresh interpreter,
-# because some of these packages must not be imported into this one
-# (see test_attention_flydsl_mha.py). flydsl 0.5 no longer tracks the globals a launch reads,
-# so the sweep walks them itself: the launch, the launches and kernels it calls and the
-# primus_turbo.flydsl helpers among them, through nested functions (flydsl's AST rewrite turns loop
-# bodies into some) and closures.
+# A compiled launch never re-reads the globals its trace read, so a mutable one (a dict, list or set) changed
+# after the compile leaves it running a stale specialization (and flydsl 0.3.4 snapshots such a global into its
+# disk-cache key). No launch may read one. A launch declared at module level exists as soon as its module is
+# imported, whatever the GPU, so every module of the Cells and of the FlyDSL components is imported here, in a
+# fresh interpreter, and each of those launches is held to the rule. flydsl 0.5 no longer tracks the globals a
+# launch reads, so the sweep walks them itself: the launch, the launches and kernels it calls and the
+# primus_turbo helpers among them, through nested functions (flydsl's AST rewrite turns loop bodies into some)
+# and closures.
 _MODULE_LEVEL_SWEEP = """
 import gc
 import importlib
@@ -1023,11 +650,13 @@ import os
 import pkgutil
 import types
 
-import primus_turbo.flydsl as pkg
+import primus_turbo
+import primus_turbo.common.flydsl
+import primus_turbo.kernels
 from flydsl.compiler.jit_function import JitFunction
 from flydsl.compiler.kernel_function import KernelFunction
 
-ROOT = os.path.dirname(os.path.abspath(pkg.__file__)) + os.sep
+ROOT = os.path.dirname(os.path.abspath(primus_turbo.__file__)) + os.sep
 
 
 def underlying(obj):
@@ -1074,11 +703,14 @@ def global_refs(fn):
     return [(name, mod, g) for (name, mod), g in refs.items()]
 
 
-for module in pkgutil.walk_packages(pkg.__path__, pkg.__name__ + ".", onerror=lambda name: None):
-    try:
-        importlib.import_module(module.name)
-    except Exception:  # not importable here (arch, flydsl version): it declares no launch
-        pass
+for pkg in (primus_turbo.common.flydsl, primus_turbo.kernels):
+    for module in pkgutil.walk_packages(pkg.__path__, pkg.__name__ + ".", onerror=lambda name: None):
+        if ".tests" in module.name or ".benchmark" in module.name or module.name.endswith("__main__"):
+            continue
+        try:
+            importlib.import_module(module.name)
+        except Exception:  # not importable here (arch, flydsl version): it declares no launch
+            pass
 launches = [o for o in gc.get_objects() if issubclass(type(o), JitFunction)]
 print("launches", len(launches))
 for line in sorted(

@@ -10,21 +10,22 @@ Code shared across Primus-Turbo. Two kinds of things live here:
 
 | Component | Provides |
 |---|---|
-| `flydsl/asm` | Text tools for inline assembly blocks: splitting, operand kinds, wait states between instructions, and a check that a block leaves with its counters drained |
 | `flydsl/autotune` | The engine that races the configurations of a kernel at its first launch, checks the candidates, and keeps the pick; switched by PRIMUS_TURBO_AUTO_TUNE |
 | `flydsl/buffer_ops` | AMD buffer resource descriptors and raw buffer load/store for FlyDSL kernels (ROCDL raw_ptr_buffer_load/store on the FlyDSL 0.3 buffer API), plus the pointer helpers they need (extract_base_index, get_element_ptr, create_llvm_ptr) |
-| `flydsl/gemm_tile` | What the FlyDSL MFMA GEMMs of gfx950 are assembled from: loaders from global memory to LDS and from LDS to registers, MFMA wrappers, stores of a tile, orders of the tiles, row-band resources |
 | `flydsl/launch_cache` | Launches FlyDSL programs through the object compiled for them: a cache per process, and one on disk that is keyed on the sources of the kernel, so that a new process does not compile again |
 | `flydsl/prims` | Device-side primitives for FlyDSL kernels: clock and spin timeout, casts, memory fence and L2 invalidate, atomics, global and LDS load/store through element pointers, integer division helpers, wave-level DPP reductions and lane reads, wait counters and the LDS barrier |
 | `flydsl/quantization` | The FlyDSL quantizers whose outputs are the operands of the MXFP8 and MXFP4 GEMMs, dense and per expert; gfx1250/ holds the ones of MI455X |
 | `hip/base` | Basics every HIP kernel source needs: the GPU architecture of the build and of the current device (arch.h), the check and error macros (macros.h) and the host / device function qualifiers (platform.h) |
 | `hip/ck_gemm` | The FP8 GEMM of the Composable Kernel (ck_tile): tile configurations, instance selection per shape and launch, for gfx942 and gfx950 (ck_gemm.h, ck_gemm_fp8_run) |
+| `hip/ck_grouped_gemm` | The grouped GEMM of the Composable Kernel (ck_tile), bf16 / fp16 and FP8, with groups along M and with a variable K, and its work-stealing kernel (ck_grouped_gemm.h) |
 | `hip/device` | Device-side instruction wrappers for hand-written MFMA kernels: buffer resource descriptors and global / LDS loads with wait counters (memory.cuh), the MFMA instructions (mfma.cuh), and pinned VGPR / AGPR access (register.cuh) |
 | `hip/dtype` | The scalar types of HIP kernels: FP8 E4M3 / E5M2 / E8M0, FP4, and the fp16 / bf16 aliases, with their conversions |
+| `hip/group_offsets` | The offset of each group from the group lengths, computed on the device (group_offsets.h) |
 | `hip/hipblaslt_matmul` | One hipBLASLt matmul with optional operand scales: descriptors, algorithm heuristic and launch (hipblaslt_matmul.h), and the handle, workspace and C error reporting of a library that runs outside a framework (standalone.h) |
+| `hip/quantization` | The HIP quantizers and dequantizers of FP8, MXFP8, MXFP4 and MXFP6, the stochastic rounding seed, and the layout shuffles of scales and weights (quantization.h) |
+| `hip/transpose` | The transpose of a 2-D tensor on the device (transpose.h) |
 | `triton/grouped_rows` | Row operations around a grouped GEMM: clearing the rows of the output that belong to no group, and moving the weight gradients of a megatron-style merge |
 | `triton/quantization` | The Triton quantizers with one scale per block of 128, for the operands of the blockwise FP8 GEMMs |
-| `triton/tuning` | Host-side choice of tile sizes from the hardware limits (origami), and the scope that sets the AMD compiler knobs of Triton for one compilation |
 
 A component is found by its `component.yaml`; `python -m primus_turbo.kernels check` verifies each.
 The `hip` components are the only source of their headers, and a component that lists `sources`
@@ -55,14 +56,14 @@ provenance: {kind: migrated, upstream: ..., revision: ..., paths: [...], license
 1. **Stable low-level primitives**: hardware instruction wrappers, MFMA / WMMA and TDM primitives,
    buffer and LDS access, atomics and barriers, layout and address computation, DSL building blocks
    (`flydsl/prims`, `flydsl/buffer_ops`, `hip/device`, `hip/dtype`).
-2. **Building blocks that several production kernels are compiled from today** (`flydsl/gemm_tile`,
-   `triton/grouped_rows`, the quantizers). They are here because a copy per Cell would be thousands
+2. **Building blocks that several production kernels are compiled from today**
+   (`triton/grouped_rows`, the quantizers). They are here because a copy per Cell would be thousands
    of lines that must stay identical for the kernels to stay correct, and because a record's source
    hash covers components: a change makes the evidence of every Cell that uses one visibly stale.
    A Cell that wants a different strategy copies the block into its `src/` and diverges; the
    component is not bent to serve it.
 3. **Host-side engines and adapters of external libraries**: the launch cache and autotune engine
-   of FlyDSL, the Triton tuning helpers, the CK and hipBLASLt launch templates.
+   of FlyDSL, the CK and hipBLASLt launch templates.
 
 A component may be Python, native headers, or both, and holds no framework binding, autograd rule
 or public operator.

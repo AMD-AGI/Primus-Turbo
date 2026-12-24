@@ -55,13 +55,8 @@ _POOL_SMALL_BLOCKS = 64
 # (module, attribute) of every module-level FlyDSL workspace cache that holds pure scratch.
 # Handoff flags and work-steal counters must stay zero at rest and are left alone.
 _WORKSPACE_CACHES = [
-    ("primus_turbo.flydsl.gemm.gemm_fp8_kernel", "_TN4_WS_CACHE"),
     ("primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_grouped_m_flydsl.src.entry", "WORKSPACES"),
     ("primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_variable_k_flydsl.src.entry", "WORKSPACES"),
-    ("primus_turbo.flydsl.grouped_gemm.grouped_gemm_mxfp4_kernel", "_GMXFP4_WS_CACHE"),
-    ("primus_turbo.flydsl.grouped_gemm.grouped_gemm_mxfp4_kernel", "_GMXFP4_WGRAD_WS_CACHE"),
-    ("primus_turbo.flydsl.grouped_gemm.grouped_gemm_mxfp8_glu_kernel", "_DGLU_DACT_WS"),
-    ("primus_turbo.flydsl.grouped_gemm.grouped_gemm_fp8_kernel", "_WGRAD_SPLIT_WS_CACHE"),
 ]
 
 _INT_VIEW = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
@@ -115,16 +110,6 @@ def _workspace_caches():
 def _workspace_tensors():
     for mod, attr, cache in _workspace_caches():
         for key, value in list(cache.items()):
-            if attr == "_WGRAD_SPLIT_WS_CACHE":
-                # [bands * OUT_M + flag_rows, OUT_N]; the trailing flag rows are zero at rest, so
-                # their count is rebuilt from the cache key, checked against the tensor's width.
-                _, _, out_m, out_n, groups, block_m, block_n = key
-                if value.shape[1] != out_n:
-                    raise AssertionError(f"_WGRAD_SPLIT_WS_CACHE key layout changed: {key}")
-                tiles = -(-out_m // block_m) * -(-out_n // block_n)
-                frows = mod._wgrad_flag_rows(groups * tiles, out_n)
-                yield value[: value.shape[0] - frows]
-                continue
             stack = [value]
             while stack:
                 v = stack.pop()

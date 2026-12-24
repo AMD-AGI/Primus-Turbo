@@ -56,10 +56,6 @@ omit = [
 
 [tool.coverage.report]
 show_missing = true
-omit = [
-    "primus_turbo/triton/*",
-    "primus_turbo/flydsl/*",
-]
 
 [tool.coverage.paths]
 source = ["primus_turbo/", "*/primus_turbo/"]

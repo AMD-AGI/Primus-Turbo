@@ -87,7 +87,6 @@ def _bgrad_gemm_fp4_impl_wrapper(
     preshuffled: bool = False,
     inplace_add_to_out: bool = False,
     out: Optional[torch.Tensor] = None,
-    allow_narrow_n_tile: bool = True,
 ) -> torch.Tensor:
     """Run the wgrad GEMM, accumulating into ``out`` when asked to.
 
@@ -105,7 +104,6 @@ def _bgrad_gemm_fp4_impl_wrapper(
         granularity=granularity,
         default_backend=default_backend,
         preshuffled=preshuffled,
-        allow_narrow_n_tile=allow_narrow_n_tile,
     )
 
     if not inplace_add_to_out:
@@ -171,7 +169,6 @@ def _fp4_mx_backward(
             granularity=config.granularity.value,
             default_backend=default_backend,
             preshuffled=preshuffle,
-            allow_narrow_n_tile=not config.use_contention_aware_launch,
         )
 
     if need_b:
@@ -188,7 +185,6 @@ def _fp4_mx_backward(
             granularity=config.granularity.value,
             default_backend=default_backend,
             preshuffled=preshuffle,
-            allow_narrow_n_tile=not config.use_contention_aware_launch,
             inplace_add_to_out=fuse_bgrad_accum,
             out=main_grad,
         )
@@ -302,7 +298,6 @@ class FP4GemmMXFunction(torch.autograd.Function):
             granularity=config.granularity.value,
             default_backend=_fp4_gemm_backend(config),
             preshuffled=preshuffle,
-            allow_narrow_n_tile=not config.use_contention_aware_launch,
         )
 
         ctx.save_for_backward(a_col, a_col_scale, b_col, b_col_scale)
@@ -412,10 +407,9 @@ def gemm_fp4(
             directly instead of returning a gradient the framework then adds.
             ``"megatron"`` is the only supported pattern; ``b`` must carry
             ``main_grad`` / ``grad_added_to_main_grad``. The accumulate epilogue is
-            carried by the hipBLASLt and FlyDSL backends, so this requires
-            ``use_preshuffle=False``. hipBLASLt accumulates into an fp32 / bf16 / fp16
-            ``main_grad``; FlyDSL needs it in the weight's own dtype (its store is
-            16-bit). Defaults to None (no fusion).
+            carried by the hipBLASLt backend, so this requires
+            ``use_preshuffle=False``. It accumulates into an fp32 / bf16 / fp16
+            ``main_grad``. Defaults to None (no fusion).
 
     Returns:
         torch.Tensor: Output matrix with shape (M, N)
@@ -486,7 +480,7 @@ def _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_acc
 
     assert not (fuse_bgrad_accum_pattern is not None and config.use_preshuffle), (
         "fuse_bgrad_accum_pattern requires use_preshuffle=False: the FP4 beta=1 wgrad epilogue "
-        "lives in the hipBLASLt and FlyDSL backends, both of which take raw (non-preshuffled) "
+        "lives in the hipBLASLt backend, which takes raw (non-preshuffled) "
         "E8M0 scales; the AITER preshuffled path has no accumulate epilogue."
     )
 

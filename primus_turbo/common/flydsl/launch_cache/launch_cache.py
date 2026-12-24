@@ -27,8 +27,7 @@ of every other argument and, for a tensor, its dtype, rank and unit-stride axis 
 for a launch whose key the caller already holds.
 
 Both still trace each specialization once per process. A launcher defined at module level under
-``primus_turbo/flydsl`` or ``primus_turbo/common/flydsl`` skips that too: its first launch in a process loads the object exported
-for it by aiter's ``FlyDSLAotCache`` (one per module, under ``AITER_FLYDSL_AOT_CACHE_DIR``,
+``primus_turbo/common/flydsl`` skips that too: its first launch in a process loads the object exported for it by aiter's ``FlyDSLAotCache`` (one per module, under ``AITER_FLYDSL_AOT_CACHE_DIR``,
 default ``aot`` in ``FLYDSL_RUNTIME_CACHE_DIR``), exporting it first if no process has. The disk
 key is the launcher's module and name with the rest of the in-process key, plus the contents of
 that module and of the primus_turbo sources it imports, transitively (read from their text; one
@@ -64,8 +63,8 @@ _COMPILED = {}
 _AOT = {}
 _PACKAGE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
 _ROOT = os.path.dirname(_PACKAGE)
-# where a module-level launcher is exported to disk: the FlyDSL kernels outside a Cell and the components
-_AOT_DIRS = tuple(os.path.join(_PACKAGE, *d) + os.sep for d in (("flydsl",), ("common", "flydsl")))
+# where a module-level launcher is exported to disk: the FlyDSL components (a Cell's stays in-process)
+_AOT_DIRS = (os.path.join(_PACKAGE, "common", "flydsl") + os.sep,)
 # the switches that pick between implementations at import, whether or not a module imports them
 _AOT_SWITCHES = (os.path.join(_ROOT, "primus_turbo", "common", "envs.py"),)
 _AOT_ENV_PREFIXES = ("PRIMUS_",)

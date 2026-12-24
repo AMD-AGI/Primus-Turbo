@@ -35,7 +35,7 @@ description: >-
   Grouped-M bf16 / fp16 NN GEMM for MI355X, the dgrad of a mixture of experts: tiles of 256 x 256
   that hold rows of one group only, cut on the GPU, on 2 x 4 waves, two LDS stages per operand half
   filled two K steps ahead, MFMA 16x16x32, one workgroup per tile, b transposed while it is read from LDS.
-  Production: the FLYDSL backend of the bf16 grouped GEMM on gfx950 (the default is TRITON). Needs flydsl.
+  Production: the FLYDSL backend of the bf16 grouped GEMM on gfx950, its default. Needs flydsl.
 provenance:
   kind: migrated
   upstream: Primus-Turbo

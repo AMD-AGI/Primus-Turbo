@@ -2,9 +2,8 @@
 
 ## Summary
 
-MXFP4 runs dense and grouped GEMMs in 4-bit floating point, forward and backward: values
-in FP4 (E2M1, two per byte) with one E8M0 scale per block of 32 elements. To keep training accurate
-at 4 bits, every GEMM op quantizes its operands with a fixed recipe, after
+MXFP4 runs the dense GEMM in 4-bit floating point, forward and backward: values in FP4 (E2M1, two per byte) with one E8M0 scale per block of 32 elements. To keep training accurate
+at 4 bits, `gemm_fp4` quantizes its operands with a fixed recipe, after
 [arXiv:2509.25149](https://arxiv.org/pdf/2509.25149):
 
 - weights use 32 × 32 blocks (2D block quantization), so a weight and its transpose share scales;
@@ -17,11 +16,11 @@ at 4 bits, every GEMM op quantizes its operands with a fixed recipe, after
 | | gfx942 (MI300X / MI325X) | gfx950 (MI350X / MI355X) | gfx1250 (MI455X) |
 |---|:-:|:-:|:-:|
 | `gemm_fp4` | — | ✅ | — |
-| `grouped_gemm_fp4` | — | ✅ | ✅ |
 | `quantize_fp4` / `quantize_fp4_with_trans`, `dequantize_fp4` | — | ✅ | ✅ |
 | `grouped_quantize_fp4` / `_with_trans`, `grouped_dequantize_fp4` | — | ✅ | ✅ |
 
-These ops need gfx950 or later and raise on gfx942. Frameworks: PyTorch. See
+These ops need gfx950 or later and raise on gfx942. The grouped quantizers write the operands of a
+grouped MXFP4 GEMM; this branch has no kernel that multiplies them. Frameworks: PyTorch. See
 [Supported operators](../supported_ops.md).
 
 ## Usage
@@ -38,13 +37,7 @@ config = Float4QuantConfig()  # E2M1 values, E8M0 scales, MX blocks of 32
 c = turbo.ops.gemm_fp4(a, b, trans_b=True, config=config)  # a [M, K], b [N, K]
 ```
 
-MoE experts. `a` is the tokens sorted by expert, `group_lens` the number of tokens per expert:
-
-```python
-c = turbo.ops.grouped_gemm_fp4(a, b, group_lens, trans_b=True, config=config)  # b [E, N, K]
-```
-
-Already-quantized operands: every GEMM op also takes a `QuantizedTensor` (or a
+Already-quantized operands: `gemm_fp4` also takes a `QuantizedTensor` (or a
 `QuantizedTensorPair` with its column-wise copy), and then skips that quantization. This is how a
 framework caches the quantized weights across micro-batches.
 
@@ -59,7 +52,7 @@ Dense GEMM usage and backends: [Dense GEMM](../operators/gemm.md#mxfp4).
 | `use_gradient_sr` | `False` | Quantize gradients with stochastic rounding. |
 | `scale_rounding_mode` | `0` | Bias of the E8M0 scale exponent: 0 = half ULP, 1 = one ULP, 2 = three-eighths ULP ([arXiv:2607.24377](https://arxiv.org/abs/2607.24377)). |
 | `use_preshuffle` | `False` | Keep operands and scales in AITER's shuffled layout. |
-| `default_backend` | `None` | The backend `gemm_fp4` tries first for its forward and backward GEMMs: `BackendType.AITER`, `HIPBLASLT` or `FLYDSL`. `None` keeps today's default (AITER with `use_preshuffle=True`, otherwise HIPBLASLT). A default, not a pin: `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND` and auto-tune still take precedence, and a shape the backend cannot run falls back. `HIPBLASLT` or `FLYDSL` with `use_preshuffle=True` raises (the preshuffled scales are AITER's layout). Read by `gemm_fp4` only: `grouped_gemm_fp4`, `mlp_fp4` and `grouped_mlp_fp4` raise `ValueError` when it is set. |
+| `default_backend` | `None` | The backend `gemm_fp4` tries first for its forward and backward GEMMs: `BackendType.AITER` or `HIPBLASLT`. `None` keeps the default (AITER with `use_preshuffle=True`, otherwise HIPBLASLT). A default, not a pin: `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND` and auto-tune still take precedence, and a shape the backend cannot run falls back. `HIPBLASLT` with `use_preshuffle=True` raises (the preshuffled scales are AITER's layout). |
 
 The format (`E2M1_X2`), granularity (`MX_BLOCKWISE`), scale type (`E8M0`) and block size (32) are
 the only supported values; other values raise.
@@ -106,33 +99,26 @@ Constraints of this mode:
   applied. The remaining limits are the MXFP4 backends' own, as in `gemm_fp4`: a shape `gemm_fp4` cannot run
   fails in the backward with "No compatible backend".
 - Any token count `M` of at least 1 runs (`M = 0` raises `ValueError`). The MXFP4 backends need `M` in multiples
-  of 16 (hipBLASLt, AITER) or 64 (FlyDSL), and the weight gradient sums over it, so the op pads the tokens with
+  of 16, and the weight gradient sums over it, so the op pads the tokens with
   zero rows to a multiple of 128 before it quantizes them, and drops them again: the output is copied without
   them, and dX is a view of the padded gradient's first `M` rows. The zero rows contribute exactly zero, and 128
   is the length the column quantizer pads the weight gradient's sum to anyway, so the gradients are `gemm_fp4`'s
-  bytes at the same `M` wherever both run the same library. With `default_backend=FLYDSL` and `M` off a multiple
-  of 64 they do not: `gemm_fp4` cannot run FlyDSL there (it falls back, or raises under strict dispatch), while
-  the padded op can.
+  bytes at the same `M` wherever both run the same library.
 - With gradient stochastic rounding, the rounding draws depend on which quantizer kernel runs, not on the padding.
   With `use_preshuffle` both sides quantize the output gradient with the same kernel, so the gradients are
   `gemm_fp4`'s bytes under the same seed at any `M`. Without it, `gemm_fp4` quantizes a bf16 output gradient with
-  the FlyDSL kernel only when `M` and `N` are multiples of 64, and the op's padded `M` always is one. So the bytes
+  the FlyDSL quantizer only when `M` and `N` are multiples of 64, and the op's padded `M` always is one. So the bytes
   match when `M` is a multiple of 64; otherwise the gradients can be another stochastic rounding of the same
   values.
 - A call whose `M` is already a multiple of 128 is not copied. An unaligned one copies `x`, the output gradient
   and the output, which costs memory traffic in proportion to their size, and runs the GEMMs on up to 127 extra
   rows, which matters only for small `M`. Keep token counts multiples of 128 where the model allows it.
-- Size limits: the backward GEMMs write dX (`M * K`, with `M` rounded up to 128) and dW (`N * K`). An FP4 GEMM
-  output of 2**32 bytes or more (2**31 elements of `bfloat16` or `float16`, 2**30 of `float32`) is refused by the
-  hipBLASLt backend (it finds no algorithm) and the AITER backend (it writes wrong rows), in `gemm_fp4` too, so
-  dispatch runs it on FlyDSL. Where FlyDSL cannot take it,
-  the call is refused in forward (same conditions as above) with `ValueError`, before any kernel runs:
-  - with `fp4_backward.use_preshuffle=True` (only AITER takes preshuffled operands), when dX or dW reaches
-    2**31 elements: for example `M = 131072` with `K = 16384`. Use `use_preshuffle=False`, or split the
-    micro-batch (fewer tokens per call);
-  - with `fuse_bgrad_accum_pattern` into a `main_grad` whose dtype is not the output's, fp32 for example
-    (FlyDSL accumulates only into the output's 16-bit dtype, so only hipBLASLt takes it), when dW reaches
-    2**32 bytes of `main_grad`: 2**30 elements of `float32`.
+- Size limits: the backward GEMMs write dX (`M * K`, with `M` rounded up to 128) and dW (`N * K`). No MXFP4
+  backend writes an output of 2**32 bytes or more (2**31 elements of `bfloat16` or `float16`, 2**30 of
+  `float32`): hipBLASLt finds no algorithm and AITER writes wrong rows. Such a call is refused in forward (same
+  conditions as above) with `ValueError`, before any kernel runs; for dW with `fuse_bgrad_accum_pattern` the
+  bytes are those of `main_grad`. For example `M = 131072` with `K = 16384` is too large: split the micro-batch
+  (fewer tokens per call), or keep `main_grad` in the output's 16-bit dtype.
 
   Operand sizes are not limited: the output gradient (`M * N`) past 2**31 elements runs on every backend.
 - The one-read quantizer (`quantize_fp8_with_fp4_trans`, which quantizes `x` and the weight in forward) runs its
@@ -154,33 +140,19 @@ Constraints of this mode:
 
 ### Gradient accumulation into `main_grad`
 
-`fuse_bgrad_accum_pattern="megatron"` (`gemm_fp4`, `grouped_gemm_fp4`) adds the weight gradient
-straight into the weight's `main_grad` in the GEMM epilogue, following Megatron DDP's contract,
-instead of returning it for the framework to add. `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1` lets
-the expert wgrad overwrite `main_grad` on its first write of a step instead of reading it back.
+`fuse_bgrad_accum_pattern="megatron"` adds the weight gradient straight into the weight's
+`main_grad` in the GEMM epilogue, following Megatron DDP's contract, instead of returning it for the
+framework to add.
 
 ### Backends
 
-| Op | Backends |
-|---|---|
-| `gemm_fp4` | AITER (gfx950, NT only), HIPBLASLT, FLYDSL (gfx950) |
-| `grouped_gemm_fp4` | FLYDSL (gfx950), TRITON |
-
-Pick one with `PRIMUS_TURBO_GEMM_BACKEND` / `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` (for example
-`fp4:aiter`), or let `PRIMUS_TURBO_AUTO_TUNE=1` pick per shape. `PRIMUS_TURBO_DISPATCH_REPORT`
+`gemm_fp4` runs on HIPBLASLT or AITER (gfx950, NT only). Pick one with `PRIMUS_TURBO_GEMM_BACKEND`
+(for example `fp4:aiter`), or let `PRIMUS_TURBO_AUTO_TUNE=1` pick per shape. `PRIMUS_TURBO_DISPATCH_REPORT`
 shows which backend ran for each shape. See [Environment variables](../env.md#backend-selection).
 
 ## Performance
 
-No MXFP4-versus-BF16 comparison is published yet. Kernel results on MI355X, from the pull requests
-that made them:
-
-| Change | Result | Source |
-|---|---|---|
-| Dense GEMM: GPT-OSS shapes with a 2880 dimension run without a padded operand | 2.0–4.9% faster than AITER's best path on those shapes | [#487](https://github.com/AMD-AGI/Primus-Turbo/pull/487) |
-| Dense GEMM and its fused quantization, timed together as one step | GPT-OSS shapes +22.2%, Llama shapes +8.5% | [#514](https://github.com/AMD-AGI/Primus-Turbo/pull/514) |
-
-Benchmark for `gemm_fp4`:
+No MXFP4-versus-BF16 comparison is published yet. Benchmark for `gemm_fp4`:
 
 ```bash
 python benchmark/ops/training/bench_gemm_turbo.py --dtype fp4 --granularity mxfp4
@@ -193,14 +165,11 @@ The nightly benchmark machine (MI325X) cannot run MXFP4.
 - The GEMM and quantization ops need gfx950 or later.
 - One format: E2M1 values, E8M0 scales, MX blocks of 32.
 - Weights are NT: `trans_b=True`.
-- `grouped_gemm_fp4` on gfx950: FLYDSL covers the NT layout with N a multiple of 64. Other shapes
-  fall back to TRITON; `PRIMUS_TURBO_DISPATCH_REPORT` lists them, and
-  `PRIMUS_TURBO_STRICT_DISPATCH=1` turns the fallback into an error
-  ([Dispatch diagnostics](../env.md#dispatch-diagnostics)).
-- On gfx1250, the grouped GEMM and the quantization ops run; the dense GEMM does not.
+- An output of 2**32 bytes or more is refused (see the size limits above).
+- On gfx1250 the quantization ops run; the GEMM does not.
 
 ## Further reading
 
-- Usage: [Dense GEMM § MXFP4](../operators/gemm.md#mxfp4), [Grouped GEMM § MXFP4](../operators/grouped_gemm.md#mxfp4)
-- Tests: `tests/pytorch/ops/test_gemm_fp4.py`, `test_grouped_gemm_fp4.py`
+- Usage: [Dense GEMM § MXFP4](../operators/gemm.md#mxfp4)
+- Tests: `tests/pytorch/ops/test_gemm_fp4.py`
 - Benchmark: `benchmark/ops/training/bench_gemm_turbo.py`

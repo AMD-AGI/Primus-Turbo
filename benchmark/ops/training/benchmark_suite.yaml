@@ -194,12 +194,12 @@ tasks:
     output: grouped_gemm_ck_benchmark.csv
     shardable: true
 
-  - label: grouped_gemm_bf16_triton
+  - label: grouped_gemm_bf16_flydsl
     group: grouped_gemm_bf16
     script: bench_grouped_gemm_turbo.py
     args: [--dtype, bf16]
-    env: {PRIMUS_TURBO_GROUPED_GEMM_BACKEND: TRITON}
-    output: grouped_gemm_triton_benchmark.csv
+    env: {PRIMUS_TURBO_GROUPED_GEMM_BACKEND: FLYDSL}
+    output: grouped_gemm_flydsl_benchmark.csv
     shardable: true
 
   - label: grouped_gemm_bf16_autotune
@@ -233,14 +233,6 @@ tasks:
     output: grouped_gemm_fp8_tensorwise_ck_benchmark.csv
     shardable: true
 
-  - label: grouped_gemm_fp8_tensorwise_triton
-    group: grouped_gemm_fp8
-    script: bench_grouped_gemm_turbo.py
-    args: [--dtype, fp8, --granularity, tensorwise]
-    env: {PRIMUS_TURBO_GROUPED_GEMM_BACKEND: TRITON}
-    output: grouped_gemm_fp8_tensorwise_triton_benchmark.csv
-    shardable: true
-
   - label: grouped_gemm_fp8_tensorwise_autotune
     group: grouped_gemm_fp8
     script: bench_grouped_gemm_turbo.py
@@ -256,29 +248,4 @@ tasks:
     args: [--dtype, fp8, --granularity, rowwise]
     env: {PRIMUS_TURBO_GROUPED_GEMM_BACKEND: CK}
     output: grouped_gemm_fp8_rowwise_ck_benchmark.csv
-    shardable: true
-
-  - label: grouped_gemm_fp8_rowwise_triton
-    group: grouped_gemm_fp8
-    script: bench_grouped_gemm_turbo.py
-    args: [--dtype, fp8, --granularity, rowwise]
-    env: {PRIMUS_TURBO_GROUPED_GEMM_BACKEND: TRITON}
-    output: grouped_gemm_fp8_rowwise_triton_benchmark.csv
-    shardable: true
-
-  # ── Grouped GEMM FP8 Blockwise ───────────────────────────
-  - label: grouped_gemm_fp8_blockwise_ck
-    group: grouped_gemm_fp8
-    script: bench_grouped_gemm_turbo.py
-    args: [--dtype, fp8, --granularity, blockwise]
-    env: {PRIMUS_TURBO_GROUPED_GEMM_BACKEND: CK}
-    output: grouped_gemm_fp8_blockwise_ck_benchmark.csv
-    shardable: true
-
-  - label: grouped_gemm_fp8_blockwise_triton
-    group: grouped_gemm_fp8
-    script: bench_grouped_gemm_turbo.py
-    args: [--dtype, fp8, --granularity, blockwise]
-    env: {PRIMUS_TURBO_GROUPED_GEMM_BACKEND: TRITON}
-    output: grouped_gemm_fp8_blockwise_triton_benchmark.csv
     shardable: true

@@ -24,20 +24,15 @@ column direction never materialises ``x.t().contiguous()``. Its arithmetic is th
 AITER's own packer (``aiter.quant_mxfp6_gemm``) with the Hadamard normalised by fp32
 ``1/sqrt(32)``.
 
-Each direction can instead be packed into the tilescale layout (``primus_turbo.pytorch.core.tilescale``) that
-the tilescale GEMMs read, named per direction: ``"aiter"`` (the blob, the default), ``"ts_a"`` (tilescale, the
-operand is the GEMM's A) or ``"ts_b"`` (tilescale, the GEMM's B). The codes and scales are the same either way;
-only where the bytes go differs. A tilescale direction needs its contraction extent a multiple of 256. The
-allocating packers take a layout per direction.
-
-**Per-direction precision.** ``"fp4_a"`` / ``"fp4_b"`` pack a direction as MXFP4 (E2M1) instead, in the tilescale
-layout of an A4W4 GEMM's A / B operand: codes row-major ``[rows, K/2]`` (rows padded to 256) and the scale slab of
-that role, role B at the interleave ``tilescale.ts_b_ilv(K)``. That is the operand layout of the A4W4 GEMMs of
-``gemm_fp6_impl(layout="fp4")``. So one read of a tensor gives MXFP6 rows for the forward and MXFP4 columns for a
-backward GEMM (or MXFP4 both ways, a gradient for an A4W4 dgrad and wgrad). The MXFP4 quantization is AITER's
-MXFP4 packer's -- the 32-point Hadamard along the contraction axis normalised *before* the butterfly, the rotated
-values rounded to bf16, an RCEIL E8M0 scale (``ceil_pow2(amax / 6)``), round to nearest -- not the MXFP6 one with
-fewer bits, so both operands of an A4W4 GEMM must come from these packers (or carry the same rotation).
+**Per-direction precision.** The allocating packers take a layout per direction: ``"aiter"`` (the blob, the
+default) or ``"fp4"``, which packs the direction as MXFP4 (E2M1) instead: codes row-major ``[rows, K/2]`` and
+raw E8M0 scales row-major ``[rows, K/32]``, rows padded to 256, the contraction extent a multiple of 256. That
+is the operand layout of the A4W4 GEMMs of ``gemm_fp6_impl(layout="fp4")``. So one read of a tensor gives
+MXFP6 rows for the forward and MXFP4 columns for a backward GEMM (or MXFP4 both ways, a gradient for an A4W4
+dgrad and wgrad). The MXFP4 quantization is AITER's MXFP4 packer's -- the 32-point Hadamard along the
+contraction axis normalised *before* the butterfly, the rotated values rounded to bf16, an RCEIL E8M0 scale
+(``ceil_pow2(amax / 6)``), round to nearest -- not the MXFP6 one with fewer bits, so both operands of an A4W4
+GEMM must come from these packers (or carry the same rotation).
 """
 
 from typing import Optional, Tuple
@@ -56,7 +51,6 @@ from primus_turbo.pytorch.core.low_precision import (
 from primus_turbo.pytorch.core.utils import is_gfx950_device
 
 __all__ = [
-    "MXFP4_LAYOUTS",
     "MXFP6_LAYOUTS",
     "check_mxfp6_support",
     "mxfp6_pack_layout",
@@ -121,9 +115,8 @@ def _require_supported(device: torch.device) -> None:
         raise RuntimeError(reason)
 
 
-# Packed operand layouts by name, and the code the packer kernel takes for each. "fp4_*" directions are MXFP4.
-MXFP6_LAYOUTS = {"aiter": 0, "ts_a": 1, "ts_b": 2, "fp4_a": 3, "fp4_b": 4}
-MXFP4_LAYOUTS = ("fp4_a", "fp4_b")
+# Packed operand layouts by name, and the code the packer kernel takes for each. An "fp4" direction is MXFP4.
+MXFP6_LAYOUTS = {"aiter": 0, "fp4": 1}
 
 
 def _layout_code(layout: str, k: int) -> int:
@@ -131,7 +124,7 @@ def _layout_code(layout: str, k: int) -> int:
         raise ValueError(f"MXFP6 pack layout must be one of {sorted(MXFP6_LAYOUTS)}, got {layout!r}")
     if layout != "aiter" and k % MXFP6_TILE_SIZE:
         raise ValueError(
-            f"the tilescale layout needs the contraction extent a multiple of {MXFP6_TILE_SIZE}, got {k}"
+            f"an MXFP4 direction needs the contraction extent a multiple of {MXFP6_TILE_SIZE}, got {k}"
         )
     return MXFP6_LAYOUTS[layout]
 
@@ -141,15 +134,14 @@ def mxfp6_pack_sizes(rows: int, k: int, layout: str = "aiter") -> Tuple[int, int
 
     AITER's blob (``layout="aiter"``) includes the ``MXFP6_GUARD_K_TILES`` trailing tiles per row
     of tiles: never read by the GEMM, but it derives its row-tile stride from
-    ``ceil(k / 128) + 2``. A tilescale pack ("ts_a" / "ts_b") has rows padded to 256 and no
-    guard tiles; an MXFP4 one ("fp4_a" / "fp4_b") likewise, at half a byte per code. Pure
-    integer arithmetic, so it also works on SymInts inside a fake kernel.
+    ``ceil(k / 128) + 2``. An MXFP4 pack (``"fp4"``) has rows padded to 256, no guard tiles, half
+    a byte per code and one scale byte per 32 values. Pure integer arithmetic, so it also works
+    on SymInts inside a fake kernel.
     """
     if layout != "aiter":
         _layout_code(layout, k)
         rows_padded = _ceil(rows, MXFP6_TILE_SIZE)
-        code_bytes = rows_padded * k // 2 if layout in MXFP4_LAYOUTS else rows_padded * k * 3 // 4
-        return code_bytes, rows_padded * k // MXFP6_BLOCK_SIZE
+        return rows_padded * k // 2, rows_padded * k // MXFP6_BLOCK_SIZE
     n_row_tiles = _ceil(rows, MXFP6_TILE_SIZE) // MXFP6_TILE_SIZE
     n_k_tiles = _ceil(k, MXFP6_K_TILE_SIZE) // MXFP6_K_TILE_SIZE + MXFP6_GUARD_K_TILES
     return (
@@ -170,12 +162,12 @@ def mxfp6_data_region(blob: torch.Tensor, rows: int, k: int, *, is_scale: bool =
     return blob.view(n_row_tiles, n_k_tiles + MXFP6_GUARD_K_TILES, tile_bytes)[:, :n_k_tiles, :]
 
 
-# The pack layout a packer wrote, recorded on the blob as an extra, eager-only check. MXFP6 packs are raw uint8 byte
-# buffers, not ``QuantizedTensor`` s, so the counterpart of #536's ``b_k_blocked`` kwarg is the explicit ``layout=``
-# argument of every MXFP6 impl op: it is in the tune key and every backend's ``can_handle`` checks it. This attribute
-# adds a check on top (``gemm_fp6_impl._pack_tags_ok``) for what ``layout=`` and the blob sizes cannot tell apart (an A/B
-# role swap when M == N, a ``layout`` string that does not match the packs). It fails open: it is lost on a view, a
-# slice, a clone or a copy, and never exists under torch.compile; a blob without it is judged by its size as before.
+# The pack layout a packer wrote, recorded on the blob as an extra, eager-only check. MXFP6 packs are raw
+# uint8 byte buffers, not ``QuantizedTensor`` s, so the counterpart of #536's ``b_k_blocked`` kwarg is the
+# explicit ``layout=`` argument of every MXFP6 impl op: it is in the tune key and AITER's ``can_handle``
+# checks it. This attribute adds a check on top (``gemm_fp6_impl._pack_tags_ok``): a ``layout`` that does not
+# match the packs is refused by name. It fails open: it is lost on a view, a slice, a clone or a copy, and
+# never exists under torch.compile; a blob without it is judged by its size alone.
 _PACK_LAYOUT_ATTR = "_mxfp6_pack_layout"
 
 

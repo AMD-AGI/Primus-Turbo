@@ -33,7 +33,6 @@ from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fi
     fp4_config,
     make_generator,
     randn,
-    require_gfx950,
     require_mxfp4,
 )
 from tests.pytorch.ops.gemm_shapes_helper import GEMM_MX_SHAPES, GEMM_MX_SHAPES_SMALL
@@ -42,47 +41,12 @@ from tests.pytorch.test_utils import compute_snr
 torch.manual_seed(42)
 
 
-def test_gemm_fp4_dense_quant_tail_regression():
-    """Eligible dense shapes must not feed unwritten FlyDSL quant rows to GEMM."""
-    from primus_turbo.pytorch.core.low_precision import check_mxfp4_support
-
-    mxfp4_supported, reason = check_mxfp4_support()
-    if not mxfp4_supported:
-        pytest.skip(reason)
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if (props.major, props.minor) != (9, 5):
-        pytest.skip("FlyDSL MXFP4 GEMM requires gfx950")
-
-    torch.manual_seed(20260908)
-    a = torch.randn((128, 256), device="cuda", dtype=torch.bfloat16)
-    b = torch.randn((256, 256), device="cuda", dtype=torch.bfloat16)
-    reference = a @ b.T
-    config = Float4QuantConfig(
-        granularity=ScalingGranularity.MX_BLOCKWISE,
-        format=Format.E2M1_X2,
-        block_size=32,
-        scale_dtype=ScaleDtype.E8M0,
-        use_preshuffle=False,
-    )
-
-    GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL)
-    GlobalBackendManager.set_auto_tune(False)
-    try:
-        actual = gemm_fp4(a, b, trans_a=False, trans_b=True, out_dtype=torch.bfloat16, config=config)
-        torch.cuda.synchronize()
-    finally:
-        GlobalBackendManager.reset()
-
-    assert torch.isfinite(actual).all()
-    assert compute_snr(reference, actual) > 10
-
-
 # (backend, dtype, preshuffle): AITER is bf16-only and the only backend with preshuffle.
 MX_BACKEND_CONFIGS = [
     (BackendType.AITER, torch.bfloat16, False),
     (BackendType.AITER, torch.bfloat16, True),
-    (BackendType.FLYDSL, torch.bfloat16, False),
-    (BackendType.FLYDSL, torch.float16, False),
+    (BackendType.HIPBLASLT, torch.bfloat16, False),
+    (BackendType.HIPBLASLT, torch.float16, False),
 ]
 
 
@@ -92,10 +56,6 @@ MX_BACKEND_CONFIGS = [
 @pytest.mark.parametrize("granularity", [ScalingGranularity.MX_BLOCKWISE])
 @pytest.mark.parametrize("backend, dtype, preshuffle", MX_BACKEND_CONFIGS)
 def test_gemm_fp4_mx_blockwise(m, n, k, layout, format, granularity, backend, dtype, preshuffle):
-    if backend == BackendType.FLYDSL:
-        if not (m % 64 == 0 and n % 64 == 0 and k % 64 == 0):
-            pytest.skip("FlyDSL MXFP4 backend requires M/N/K all multiples of 64")
-
     from primus_turbo.pytorch.core.low_precision import check_mxfp4_support
 
     # Skip unit test on gfx942.
@@ -296,18 +256,15 @@ def _run_gemm_fp4_mx_quantized_tensor_test(
 @pytest.mark.parametrize("layout", ["NT"])
 @pytest.mark.parametrize("format", [Format.E2M1_X2])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("backend", [None, BackendType.HIPBLASLT, BackendType.FLYDSL])
+@pytest.mark.parametrize("backend", [None, BackendType.HIPBLASLT])
 def test_gemm_fp4_mx_blockwise_quantized_tensor(m, n, k, layout, format, dtype, backend):
     """MX_BLOCKWISE gemm_fp4 with pre-quantized QuantizedTensor inputs.
 
-    HipBLASLt / default-dispatch / FlyDSL coverage. AITER QT coverage is in
+    HipBLASLt / default-dispatch coverage. AITER QT coverage is in
     :func:`test_gemm_fp4_mx_blockwise_quantized_tensor_aiter_preshuffled`
     below because AITER lacks tuned GEMM configs for these small shapes
     (default config produces near-zero SNR).
     """
-    if backend == BackendType.FLYDSL and not (m % 64 == 0 and n % 64 == 0 and k % 64 == 0):
-        pytest.skip("FlyDSL MXFP4 backend requires M/N/K all multiples of 64")
-
     _run_gemm_fp4_mx_quantized_tensor_test(
         m=m,
         n=n,
@@ -321,12 +278,12 @@ def test_gemm_fp4_mx_blockwise_quantized_tensor(m, n, k, layout, format, dtype, 
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("backend", [None, BackendType.FLYDSL])
+@pytest.mark.parametrize("backend", [None, BackendType.HIPBLASLT])
 def test_gemm_fp4_mx_fused_grad_accum(dtype, backend):
     """``fuse_bgrad_accum_pattern`` must leave ``main_grad`` holding previous + wgrad.
 
-    FlyDSL is the only FP4 backend with the accumulate epilogue and its store is 16-bit,
-    so ``main_grad`` is allocated in the weight's own dtype rather than Megatron's fp32.
+    hipBLASLt is the only FP4 backend with the accumulate epilogue. ``main_grad`` is in the weight's own dtype
+    here; ``test_det_fused_grad_accum`` accumulates into Megatron's fp32.
     """
     from primus_turbo.pytorch.core.low_precision import check_mxfp4_support
 
@@ -339,7 +296,7 @@ def test_gemm_fp4_mx_fused_grad_accum(dtype, backend):
     torch.cuda.manual_seed_all(seed)
 
     device = "cuda:0"
-    m, n, k = 256, 512, 256  # FlyDSL MXFP4 needs M/N/K all multiples of 256
+    m, n, k = 256, 512, 256
 
     GlobalBackendManager.set_gemm_backend(backend)
     GlobalBackendManager.set_auto_tune(False)
@@ -554,15 +511,13 @@ MX4_COMPILE_SHAPES = [(256, 512, 256), (272, 512, 512), (384, 640, 384)]
 
 @pytest.mark.parametrize("m, n, k", MX4_COMPILE_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("backend", [None, BackendType.HIPBLASLT, BackendType.FLYDSL])
+@pytest.mark.parametrize("backend", [None, BackendType.HIPBLASLT])
 @pytest.mark.parametrize("preshuffle", [False, True])
 @pytest.mark.parametrize("scale_rounding_mode", [0, 1])
 def test_gemm_fp4_mx_compile(m, n, k, dtype, backend, preshuffle, scale_rounding_mode):
     """MXFP4 gemm_fp4 on plain tensors stays in the graph: one graph, no break, and a fullgraph compile of forward and
     backward is bit-identical to eager."""
     _skip_unless_traced_mx4()
-    if backend == BackendType.FLYDSL and m % 64:
-        pytest.skip("the FlyDSL MXFP4 GEMM does not take this row count (eager or compiled)")
     if preshuffle and (backend is not None or dtype != torch.bfloat16):
         pytest.skip("preshuffled operands take the AITER GEMM, which writes bf16 only")
     GlobalBackendManager.reset()
@@ -874,8 +829,6 @@ _DET_GEMM_FP4_BACKEND_DTYPES = [
     pytest.param(BackendType.AITER, torch.bfloat16, id="AITER-bf16"),
     pytest.param(BackendType.HIPBLASLT, torch.bfloat16, id="HIPBLASLT-bf16"),
     pytest.param(BackendType.HIPBLASLT, torch.float16, id="HIPBLASLT-fp16"),
-    pytest.param(BackendType.FLYDSL, torch.bfloat16, id="FLYDSL-bf16"),
-    pytest.param(BackendType.FLYDSL, torch.float16, id="FLYDSL-fp16"),
 ]
 
 
@@ -886,8 +839,6 @@ def test_det_gemm_fp4(request, det_seed, mnk, backend, dtype):
     """Dense MXFP4 NT GEMM fwd + bwd with SR off."""
     require_mxfp4()
     m, n, k = mnk
-    if backend == BackendType.FLYDSL and not (m % 64 == 0 and n % 64 == 0 and k % 64 == 0):
-        pytest.skip("FlyDSL MXFP4 backend requires M/N/K all multiples of 64")
     GlobalBackendManager.set_gemm_backend(backend)
     gen = make_generator(det_seed)
     a0 = randn((m, k), dtype, gen, normalize=True)
@@ -906,28 +857,17 @@ def test_det_gemm_fp4(request, det_seed, mnk, backend, dtype):
     check_determinism(request.node.nodeid, run_once, dense_ref(a0, b0, g), snr_floor=10)
 
 
-# MXFP4 FlyDSL beta=1 wgrad (contracting over M): M=1024 runs the accumulating epilogue
-# unsplit, M=4096 takes the 2-way split-K + fold.
-_DET_ACCUM_EPI = (1024, 2048, 1536)
-_DET_ACCUM_SPLIT = (4096, 2048, 1536)
-
-
-# (backend, main_grad dtype, shape). FlyDSL's 16-bit accumulate epilogue takes main_grad in
-# the output dtype.
 @pytest.mark.parametrize("microbatches", [1, 2], ids=["mb1", "mb2"])
 @pytest.mark.parametrize(
     "backend, main_grad_dtype, shape",
     [
         pytest.param(BackendType.HIPBLASLT, torch.float32, ACCUM_DENSE_SHAPE, id="gemm_fp4-HIPBLASLT"),
-        pytest.param(BackendType.FLYDSL, torch.bfloat16, _DET_ACCUM_EPI, id="gemm_fp4-FLYDSL-M1024"),
-        pytest.param(BackendType.FLYDSL, torch.bfloat16, _DET_ACCUM_SPLIT, id="gemm_fp4-FLYDSL-M4096"),
+        pytest.param(BackendType.HIPBLASLT, torch.bfloat16, ACCUM_DENSE_SHAPE, id="gemm_fp4-HIPBLASLT-bf16"),
     ],
 )
 @pytest.mark.deterministic
 def test_det_fused_grad_accum(request, det_seed, backend, main_grad_dtype, shape, microbatches):
     require_mxfp4()
-    if backend == BackendType.FLYDSL:
-        require_gfx950("FlyDSL")
     GlobalBackendManager.set_gemm_backend(backend)
     config = fp4_config()
     check_fused_grad_accum(
@@ -943,148 +883,11 @@ def test_det_fused_grad_accum(request, det_seed, backend, main_grad_dtype, shape
     )
 
 
-# ----------------------------------------------------------------------------- padded-K scale prepack
-# The quantisers pad the scale columns to ceil(K/128)*4; preshuffle_mxfp4_scales packs the first K/32
-# of them at the row stride. The host-side tests need flydsl only, the GEMM tests need gfx950.
-
-
-def _pk_flydsl_mxfp4():
-    pytest.importorskip("flydsl")
-    from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel
-
-    return gemm_mxfp4_kernel
+# ----------------------------------------------------------------------------- padded-K quantiser output
+# The quantisers pad the data to K = ceil(K/128)*128 and the scale columns with it.
 
 
 _PK_VOCAB_K = 202048  # Llama-4 vocab: K % 128 == 64, scales padded 6314 -> 6316
-
-
-def _pk_scales(rows, cols, device="cpu"):
-    return torch.zeros((rows, cols), dtype=torch.uint8, device=device)
-
-
-# ----------------------------------------------------------------------------- shape logic (CPU)
-
-
-def test_quantiser_padded_scale_rows_are_accepted():
-    G = _pk_flydsl_mxfp4()
-    width, pa, pb = G._mxfp4_canonical_scale_rows(_pk_scales(4096, 6316), _pk_scales(5120, 6316), _PK_VOCAB_K)
-    assert (width, pa, pb) == (6314, 6316, 6316)
-
-
-def test_bare_scale_rows_keep_their_width_as_pitch():
-    G = _pk_flydsl_mxfp4()
-    width, pa, pb = G._mxfp4_canonical_scale_rows(_pk_scales(256, 6314), _pk_scales(512, 6314), _PK_VOCAB_K)
-    assert (width, pa, pb) == (6314, 6314, 6314)
-
-
-def test_a_sliced_view_reads_at_its_parent_stride():
-    G = _pk_flydsl_mxfp4()
-    a = _pk_scales(256, 6316)[:, :6314]
-    width, pa, pb = G._mxfp4_canonical_scale_rows(a, _pk_scales(256, 6314), _PK_VOCAB_K)
-    assert (width, pa, pb) == (6314, 6316, 6314)
-
-
-@pytest.mark.parametrize("K", [_PK_VOCAB_K, 2880, 1088, 4096, 3200])
-def test_column_bounds(K):
-    G = _pk_flydsl_mxfp4()
-    width, top = K // 32, (K + 255) // 256 * 8
-    hip_cols = (K + 127) // 128 * 4  # what the HIP / FlyDSL quantisers emit
-    assert width <= hip_cols <= top
-    for cols in sorted({width, hip_cols, top}):
-        G._mxfp4_canonical_scale_rows(_pk_scales(64, cols), _pk_scales(64, cols), K)
-    for cols in (width - 1, top + 1):
-        with pytest.raises(AssertionError, match="scale K mismatch"):
-            G._mxfp4_canonical_scale_rows(_pk_scales(64, cols), _pk_scales(64, width), K)
-        with pytest.raises(AssertionError, match="scale K mismatch"):
-            G._mxfp4_canonical_scale_rows(_pk_scales(64, width), _pk_scales(64, cols), K)
-
-
-def test_aligned_k_still_needs_exact_columns():
-    G = _pk_flydsl_mxfp4()
-    # K % 256 == 0: nothing pads, so anything but K/32 columns is a caller error, as before.
-    G._mxfp4_canonical_scale_rows(_pk_scales(64, 128), _pk_scales(64, 128), 4096)
-    with pytest.raises(AssertionError, match="scale K mismatch"):
-        G._mxfp4_canonical_scale_rows(_pk_scales(64, 132), _pk_scales(64, 132), 4096)
-
-
-def test_quantiser_padding_is_always_within_bounds():
-    _pk_flydsl_mxfp4()
-    for K in range(64, 1 << 19, 64):
-        assert K // 32 <= (K + 127) // 128 * 4 <= (K + 255) // 256 * 8
-
-
-def test_k_must_be_on_64():
-    G = _pk_flydsl_mxfp4()
-    with pytest.raises(AssertionError, match="multiple of 64"):
-        G._mxfp4_canonical_scale_rows(_pk_scales(64, 3), _pk_scales(64, 3), 96)
-
-
-@pytest.mark.parametrize("K", [_PK_VOCAB_K, 2880, 1088])
-def test_preshuffle_accepts_quantiser_padded_scales(K, monkeypatch):
-    """The launch gets the true K/32 width and the tensor's row stride (captured, not run)."""
-    G = _pk_flydsl_mxfp4()
-    seen = {}
-
-    def fake_launch(**kw):
-        seen.update(kw)
-        raise RuntimeError("captured")
-
-    monkeypatch.setattr(G, "_get_mxfp4_preshuffle_launch", fake_launch)
-    pad = (K + 127) // 128 * 4
-    with pytest.raises(RuntimeError, match="captured"):
-        G.preshuffle_mxfp4_scales(_pk_scales(256, pad), _pk_scales(256, pad), 256, 256, K)
-    assert (seen["sc_row"], seen["src_pitch"], seen["k128"]) == (K // 32, pad, (K + 255) // 256 * 2)
-
-
-def _assert_preshuffle_variants_kept_apart(variants):
-    """Each preshuffle variant gets its own launch, and with it its own kernel.
-
-    flydsl 0.3 keys its JIT cache on a launch's source and closure scalars (nested kernels
-    included), so those must differ too; 0.5 keys it on the traced IR, which a baked value
-    changes by itself. Host-side only (no compile, no device)."""
-    G = _pk_flydsl_mxfp4()
-    from flydsl.compiler import jit_function
-
-    G._MXFP4_PRESHUF_LAUNCH_CACHE.clear()
-    launches = [G._get_mxfp4_preshuffle_launch(b_ilv=0, sc_row=6314, k128=1580, **kw) for kw in variants]
-    assert len(set(map(id, launches))) == len(variants)
-    cache_key = getattr(jit_function, "_jit_function_cache_key", None)
-    if cache_key is not None:
-        assert len({cache_key(launch.func) for launch in launches}) == len(variants)
-
-
-def test_row_pitch_keys_the_preshuffle_jit_cache():
-    """The source row stride is baked into the packer; two strides must not share a kernel."""
-    _assert_preshuffle_variants_kept_apart([dict(src_unit=2, src_pitch=pitch) for pitch in (0, 6316, 6320)])
-
-
-def test_tail_mask_keys_the_preshuffle_jit_cache():
-    """Dword loads with ``tail_mask`` are a different kernel from the 2-byte loads at the same pitch."""
-    _assert_preshuffle_variants_kept_apart(
-        [dict(src_unit=2, src_pitch=6316, tail_mask=False), dict(src_unit=4, src_pitch=6316, tail_mask=True)]
-    )
-
-
-@pytest.mark.parametrize("K", [_PK_VOCAB_K, 2880, 1088])
-def test_padded_rows_take_dword_loads(K, monkeypatch):
-    """Padded rows (pitch ceil(K/128)*4) load a dword at a time; bare K/32 rows keep width-limited loads."""
-    G = _pk_flydsl_mxfp4()
-    seen = {}
-
-    def fake_launch(**kw):
-        seen.update(kw)
-        raise RuntimeError("captured")
-
-    monkeypatch.setattr(G, "_get_mxfp4_preshuffle_launch", fake_launch)
-    pad = (K + 127) // 128 * 4
-    for cols, unit, tail in ((pad, 4, True), (K // 32, G._mxfp4_sc_unit(K // 32), False)):
-        seen.clear()
-        with pytest.raises(RuntimeError, match="captured"):
-            G.preshuffle_mxfp4_scales(_pk_scales(256, cols), _pk_scales(256, cols), 256, 256, K)
-        assert (seen["src_unit"], seen["tail_mask"]) == (unit, tail)
-
-
-# ----------------------------------------------------------------------------- gfx950
 
 
 def _pk_require_gfx950():
@@ -1092,7 +895,7 @@ def _pk_require_gfx950():
         pytest.skip("needs a GPU")
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     if (props.major, props.minor) != (9, 5):
-        pytest.skip("FlyDSL MXFP4 GEMM requires gfx950")
+        pytest.skip("the MXFP4 quantisers require gfx950")
 
 
 def _pk_quant(x, quantiser):
@@ -1115,19 +918,6 @@ def _pk_quant(x, quantiser):
     return row, row_sc
 
 
-_PK_FP4 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float64)
-
-
-def _pk_dequant(q, sc, K):
-    """fp4 [rows, >= K/2] + E8M0 [rows, >= K/32] -> float64 [rows, K], first K columns only."""
-    b = q.view(torch.uint8)[:, : K // 2].to(torch.int64)
-    nib = torch.stack((b & 0xF, b >> 4), dim=-1).reshape(b.shape[0], K)
-    lut = torch.cat((_PK_FP4, -_PK_FP4)).to(q.device)
-    v = lut[nib]
-    s = torch.exp2(sc.view(torch.uint8)[:, : K // 32].to(torch.float64) - 127)
-    return (v.view(b.shape[0], K // 32, 32) * s[..., None]).view(b.shape[0], K)
-
-
 # (M, N, K): the bench's vocab dgrad (cut down in M / N), and two more K % 128 == 64.
 _PK_SHAPES = [(256, 512, _PK_VOCAB_K), (512, 768, 2880), (256, 256, 1088)]
 
@@ -1135,8 +925,9 @@ _PK_SHAPES = [(256, 512, _PK_VOCAB_K), (512, 768, 2880), (256, 256, 1088)]
 @pytest.mark.parametrize("quantiser", ["hip", "flydsl_dual"])
 @pytest.mark.parametrize("M,N,K", _PK_SHAPES)
 def test_quantiser_pads_with_zeros(M, N, K, quantiser):
-    """What makes the canonical path's padded contraction exact: zero data, zero scales."""
-    _pk_flydsl_mxfp4()
+    """What makes the GEMMs' padded contraction exact: zero data, zero scales."""
+    if quantiser == "flydsl_dual":
+        pytest.importorskip("flydsl")
     _pk_require_gfx950()
     torch.manual_seed(0)
     q, sc = _pk_quant(torch.randn((M, K), dtype=torch.bfloat16, device="cuda"), quantiser)
@@ -1145,46 +936,3 @@ def test_quantiser_pads_with_zeros(M, N, K, quantiser):
     assert q.view(torch.uint8).shape[1] == cols * 16
     assert not sc.view(torch.uint8)[:, K // 32 :].any()
     assert not q.view(torch.uint8)[:, K // 2 :].any()
-
-
-@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("quantiser", ["hip", "flydsl_dual"])
-@pytest.mark.parametrize("M,N,K", _PK_SHAPES)
-def test_prepacked_matches_repacked_on_padded_scales(M, N, K, quantiser, out_dtype):
-    G = _pk_flydsl_mxfp4()
-    _pk_require_gfx950()
-    torch.manual_seed(1234)
-    a, a_s = _pk_quant(torch.randn((M, K), dtype=torch.bfloat16, device="cuda"), quantiser)
-    b, b_s = _pk_quant(torch.randn((N, K), dtype=torch.bfloat16, device="cuda"), quantiser)
-    assert a_s.shape[1] * 32 > K  # the quantiser padded: the case the packer used to reject
-    w = K // 32
-    a_bare, b_bare = a_s[:, :w].contiguous(), b_s[:, :w].contiguous()
-
-    # The packed layout is a function of the first K/32 columns alone: padded, bare and mixed
-    # (one operand padded, one bare: the packer falls back to bare rows for both) agree.
-    a_sp, b_sp = G.preshuffle_mxfp4_scales(a_s, b_s, M, N, K, out_dtype=out_dtype)
-    a_ref, b_ref = G.preshuffle_mxfp4_scales(a_bare, b_bare, M, N, K, out_dtype=out_dtype)
-    a_mix, b_mix = G.preshuffle_mxfp4_scales(a_s, b_bare, M, N, K, out_dtype=out_dtype)
-    assert torch.equal(a_sp, a_ref) and torch.equal(b_sp, b_ref)
-    assert torch.equal(a_mix, a_ref) and torch.equal(b_mix, b_ref)
-    # The dword loads of padded rows read the pad bytes; they must not reach the packed layout.
-    a_dirty, b_dirty = a_s.clone(), b_s.clone()
-    a_dirty.view(torch.uint8)[:, w:] = 0xFF
-    b_dirty.view(torch.uint8)[:, w:] = 0x7F
-    a_dp, b_dp = G.preshuffle_mxfp4_scales(a_dirty, b_dirty, M, N, K, out_dtype=out_dtype)
-    assert torch.equal(a_dp, a_ref) and torch.equal(b_dp, b_ref)
-
-    # Canonical, contracting over the quantiser's pad (K from the scale columns) ...
-    repacked = G.gemm_mxfp4_flydsl_kernel(a, a_s, b, b_s, out_dtype=out_dtype)
-    # ... canonical over the bare K/32 columns (the true K) ...
-    bare = G.gemm_mxfp4_flydsl_kernel(a, a_bare, b, b_bare, out_dtype=out_dtype)
-    # ... and prepacked with the true K: all the same bits.
-    packed = G.gemm_mxfp4_flydsl_kernel(a, a_sp, b, b_sp, out_dtype=out_dtype, scales_prepacked=True, k=K)
-    assert torch.isfinite(repacked.float()).all()
-    assert torch.equal(repacked, bare)
-    assert torch.equal(repacked, packed)
-
-    # And the bits are the true-K product, not something computed over garbage.
-    ref = _pk_dequant(a, a_s, K) @ _pk_dequant(b, b_s, K).T
-    err = (packed.double() - ref).abs().max().item()
-    assert err <= 1e-2 * ref.abs().max().item(), err
