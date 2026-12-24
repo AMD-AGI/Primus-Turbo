@@ -357,7 +357,7 @@ rows, an MXFP8 one 16x16 blocks with packed scales, so the two families have a h
 | Unchanged for callers | the public operators, autograd, the default backends, backend pinning, the auto-tune candidates, the choice of configuration for every shape |
 | Changed for callers | the dispatch report names the Cells. A process may run them on several GPUs: each compiles its own launcher. One expert of 7168 x 2048 (NT) with 2897 rows or more had 16 rows of every 128 wrong; it takes the epilogue that is right. The tuning arguments of the bf16 launchers are gone |
 | Deleted | `flydsl/gemm/gfx1250/` and `flydsl/grouped_gemm/gfx1250/`, with the seven test files of their knobs and tables. The Cells' tests hold what those checked of results |
-| Stays | `grouped_gemm_bf16_kernel_gfx1250.py`: device helpers of the kernels fused with communication (`flydsl/mega/gfx1250/bf16/`, `flydsl/fused_collective_gemm/gfx1250/`), and the function older Primus releases probe for the accumulating wgrad. `grouped_gemm_bf16_dispatch.py` forwards to the Cells on gfx1250 |
+| Stays | `grouped_gemm_bf16_kernel_gfx1250.py`: only the function older Primus releases probe for the accumulating wgrad. The device helpers it had for the kernels fused with communication are in `flydsl/mega/gfx1250/bf16/helpers.py`. `grouped_gemm_bf16_dispatch.py` forwards to the Cells on gfx1250 |
 
 A Cell has the branches its own configurations reach. That was checked, not argued: over every configuration the
 shipped tables and rules give, 72 for MXFP8 and 191 for bf16, the old and the new kernel ran in one process and gave

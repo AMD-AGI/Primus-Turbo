@@ -42,8 +42,8 @@ import torch.distributed as dist
 
 from primus_turbo.flydsl.fused_collective_gemm.gfx1250 import ag_gemm_kernel as _ag
 from primus_turbo.flydsl.fused_collective_gemm.gfx1250 import gemm_rs_kernel as _rs
-from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import _as_ptr
 from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile import EB, resolve_lds_cosched
+from primus_turbo.flydsl.mega.gfx1250.bf16.helpers import _as_ptr
 from primus_turbo.pytorch.kernels.zero.pusher import DEFAULT_NUM_QUEUES, get_zero_pusher
 from primus_turbo.pytorch.kernels.zero.runtime import available as zero_collective_available
 from primus_turbo.pytorch.kernels.zero.workspace import (

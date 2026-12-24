@@ -64,7 +64,7 @@ from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import Constexpr, T
 from flydsl.expr.typing import Vector as Vec
 
-from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
+from primus_turbo.flydsl.mega.gfx1250.bf16.helpers import (
     _WG_BARRIER,
     _as_ptr,
     _i32_table,

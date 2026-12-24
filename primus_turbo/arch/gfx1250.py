@@ -28,8 +28,8 @@ KERNELS = {
     "grouped_gemm.bf16.nt": "primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nt_grouped_m_tdm_flydsl.src.entry",
     "grouped_gemm.bf16.nn": "primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nn_grouped_m_tdm_flydsl.src.entry",
     "grouped_gemm.bf16.variable_k": "primus_turbo.kernels.grouped_gemm.gfx1250.bf16_variable_k_tdm_flydsl.src.entry",
-    # helpers the bf16 MegaMoE and the Zero collective GEMMs share with nothing else
-    "grouped_gemm.bf16.helpers": "primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250",
+    # no kernel: the function that older Primus releases look for at this path
+    "grouped_gemm.bf16.probe": "primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250",
     # bf16 dense GEMM, NT (gemm's FLYDSL backend): a Kernel Cell
     "gemm.bf16": "primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry",
     # dense MXFP8 GEMM (gemm_fp8): a Kernel Cell
@@ -79,8 +79,9 @@ SOURCES = (
 # Names that still carry the tag where the layout wants a gfx1250/ directory: a file or directory name
 # under primus_turbo/flydsl/, a directory name elsewhere under primus_turbo/ and csrc/. One entry per
 # name, as its path (a directory ends with "/"); a tagged name below a listed directory needs its own
-# entry. Other code imports these two by their names; an entry goes when its code moves, and nothing is
-# added here (tests/pytorch/core/test_arch.py holds the list): new gfx1250 kernels go in <op>/gfx1250/.
+# entry. Other code imports these two by their names (of the second, only older Primus releases do); an
+# entry goes when its code moves, and nothing is added here (tests/pytorch/core/test_arch.py holds the
+# list): new gfx1250 kernels go in <op>/gfx1250/.
 LEGACY_TAGGED = (
     "primus_turbo/flydsl/attention/gfx1250_sparse_mla/",
     "primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py",

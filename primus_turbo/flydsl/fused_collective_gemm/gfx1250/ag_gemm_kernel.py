@@ -45,10 +45,6 @@ from primus_turbo.flydsl.fused_collective_gemm.workspace import (
     FLAG_REGION_BYTES,
     get_collective_gemm_workspace,
 )
-from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
-    _as_ptr,
-    _require_gfx1250,
-)
 from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile import (
     EB,
     GFX1250_LDS_BYTES,
@@ -57,6 +53,10 @@ from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile import (
     nt_gemm_tile,
     resolve_lds_cosched,
     tile_geometry,
+)
+from primus_turbo.flydsl.mega.gfx1250.bf16.helpers import (
+    _as_ptr,
+    _require_gfx1250,
 )
 from primus_turbo.flydsl.mega.gfx1250.ep_intranode import spin_until_flag_reaches
 from primus_turbo.flydsl.mega.gfx1250.prims import (

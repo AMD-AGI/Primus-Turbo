@@ -18,8 +18,7 @@ wgrad can read the dispatched token buffer in pool order. Lives under
 ``mega.gfx1250.bf16``, apart from the non-gather variable-K kernel, the Kernel Cell
 ``grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl``.
 
-Shared tile helpers are in
-``primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250``.
+Shared tile helpers are in ``helpers.py``.
 """
 
 from __future__ import annotations
@@ -41,8 +40,7 @@ from flydsl.expr.typing import Constexpr, T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import ArithValue
 
-# Shared helpers / constants from the gfx1250 grouped GEMM (non-gather).
-from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
+from primus_turbo.flydsl.mega.gfx1250.bf16.helpers import (
     _F16,
     _GFX1250_LDS_BYTES,
     _TDM_TH_LOAD,
