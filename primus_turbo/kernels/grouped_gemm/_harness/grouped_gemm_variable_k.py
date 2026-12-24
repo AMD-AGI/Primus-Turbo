@@ -76,7 +76,7 @@ def inputs(shape, layout="TN", precision="bf16", split="ragged", padded=False, s
 def reference(a, b, group_offs, group_lens):
     """The product of each group in fp64, a list."""
     rows = [(lo, lo + n) for lo, n in zip(group_offs.tolist(), group_lens.tolist())]
-    return [a[lo:hi].double().T @ b[lo:hi].double() for lo, hi in rows]
+    return [_groups.product(a[lo:hi].double().T, b[lo:hi].double()) for lo, hi in rows]
 
 
 def _run(fn, shape, layout, precision, out_precision, accumulate, seed, device):

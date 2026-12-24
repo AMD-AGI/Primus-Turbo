@@ -195,6 +195,34 @@ def test_what_only_a_grouped_kernel_gets_wrong():
     assert _failed(vk.check, _vk_add, VK_SHAPE)  # adds to what was there
 
 
+@pytest.mark.parametrize("value", (float("nan"), float("inf")))
+def test_a_reference_that_is_not_finite_is_no_pass(value):
+    """Every comparison with NaN is false, so any output would be within the bounds."""
+    out = torch.ones((4, 8), dtype=torch.bfloat16, device="cuda")
+    ref = torch.ones((4, 8), dtype=torch.float64, device="cuda")
+    ref[2, 3] = value
+    with pytest.raises(RuntimeError, match="reference"):
+        _groups.compare([(out, ref)], _groups.TOLERANCE["bf16"])
+
+
+def test_parts_do_not_change_the_verdict(monkeypatch):
+    """A reference formed and compared in parts of a few rows, as for a group of 2^31 elements."""
+    a, b = (torch.randn(s, dtype=torch.float64, device="cuda") for s in ((101, 16), (16, 24)))
+    whole = a @ b
+    out = whole.to(torch.bfloat16)
+    wrong = out.clone()
+    wrong[-1, -1] += 1  # in the last part, which is a short one
+    tolerance = _groups.TOLERANCE["bf16"]
+    before = [_groups.compare([(x, whole)], tolerance)[0] for x in (out, wrong)]
+    monkeypatch.setattr(_groups, "PART_ELEMENTS", 24 * 7)
+    assert len(_groups._parts(101, 24)) == 15
+    assert torch.allclose(_groups.product(a, b), whole, rtol=1e-12, atol=1e-12)
+    assert _groups.product(a[:0], b).shape == (0, 24)
+    after = [_groups.compare([(x, whole)], tolerance)[0] for x in (out, wrong)]
+    assert after == before
+    assert all(after[0].values()) and not after[1]["elementwise_bound"]
+
+
 def test_requests_the_harness_does_not_define():
     with pytest.raises(ValueError):
         gm.inputs(SHAPE, "TN")

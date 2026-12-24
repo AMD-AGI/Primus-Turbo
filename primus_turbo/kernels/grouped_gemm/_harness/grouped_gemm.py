@@ -72,7 +72,7 @@ def reference(a, b, group_offs, layout="NT"):
     """The product of each group in fp64, a list."""
     offs = group_offs.tolist()
     return [
-        a[lo:hi].double() @ (b[i].double().T if layout == "NT" else b[i].double())
+        _groups.product(a[lo:hi].double(), b[i].double().T if layout == "NT" else b[i].double())
         for i, (lo, hi) in enumerate(zip(offs, offs[1:]))
     ]
 

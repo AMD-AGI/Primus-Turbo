@@ -88,7 +88,7 @@ def reference(a, a_scale, b, b_scale, group_offs, group_offs_out):
     for i, lo in enumerate(group_offs.tolist()[:-1]):
         rows = slice(lo, lo + bounds[i + 1] - bounds[i])
         left = _groups.mx_dequantize(a[rows], a_scale[rows])
-        products.append(left @ _groups.mx_dequantize(b[i], b_scale[i]).T)
+        products.append(_groups.product(left, _groups.mx_dequantize(b[i], b_scale[i]).T))
     return products
 
 
