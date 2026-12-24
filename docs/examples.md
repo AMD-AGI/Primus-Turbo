@@ -395,7 +395,9 @@ print(c)
 print(c.shape) # [128, 256]
 ```
 
-Under `torch.compile`, a `TENSORWISE` `gemm_fp8` on plain tensors is traced into the graph, forward and backward, and so is an `MX_BLOCKWISE` one on gfx950 with a BF16 / FP16 output. The other granularities, pre-quantized `QuantizedTensor` inputs and `fuse_bgrad_accum_pattern` run outside it, as a graph break.
+Under `torch.compile`, a `TENSORWISE` `gemm_fp8` on plain tensors is traced into the graph, forward and backward, and so is an `MX_BLOCKWISE` one on gfx950 with a BF16 / FP16 output. The other granularities, pre-quantized `QuantizedTensor` inputs, `fuse_bgrad_accum_pattern` and a `wgrad_sink` (below) run outside it, as a graph break.
+
+`gemm`, `gemm_fp8` and `gemm_fp4` take a keyword-only `wgrad_sink`, an object with `push(task)`, to defer the weight gradient: backward computes dX as usual and, instead of dW, pushes a `WgradTask` (`primus_turbo.pytorch.core.deferred_wgrad`) and returns no gradient for the weight. The task's `compute()` runs the same weight-gradient GEMM later, with the same operands, and the caller hands the result to the weight. This serves pipeline schedules that split the input and weight gradients (zero-bubble, DualPipeV). The weight must be a leaf `Parameter`, and the call is not combined with `fuse_bgrad_accum_pattern`.
 
 For selective activation checkpointing of a compiled model, `turbo.ops.GEMM_FP8_KEPT_OPS` and `turbo.ops.GEMM_FP4_KEPT_OPS` name the custom ops whose outputs a keep policy saves instead of recomputing (the GEMM outputs of `gemm_fp8` and `gemm_fp4`).
 

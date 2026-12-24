@@ -1138,10 +1138,13 @@ def gemm_fp8(
             ``main_grad`` / ``grad_added_to_main_grad``. TENSORWISE and
             MX_BLOCKWISE only. Defaults to None (no fusion).
         wgrad_sink: Defers the weight gradient (keyword-only, every granularity and the MXFP4 backward). An
-            object with ``push(task)``: backward quantizes the output gradient and runs the dX GEMM as usual
-            but, instead of the dW GEMM, pushes a :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask`
-            and returns no gradient for ``b``; the task's ``compute()`` runs the same dW call later, with the
-            same operands, and the caller hands the result to ``b``. ``b`` must be a leaf ``Parameter``
+            object with ``push(task)``: backward quantizes the output gradient (ROWWISE: along its last axis
+            only) and runs the dX GEMM as usual but, instead of the dW GEMM, pushes a
+            :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask` and returns no gradient for ``b``; the
+            task's ``compute()`` runs the same dW call later, with the same operands, and the caller hands the
+            result to ``b``. With ROWWISE the task also holds the bf16 output gradient until ``compute()`` or
+            ``release()``, because the quantization along the other axis happens inside the task (the other
+            granularities hold already-quantized copies, a smaller footprint). ``b`` must be a leaf ``Parameter``
             (``ValueError`` otherwise, also for a ``QuantizedTensor`` / ``QuantizedTensorPair`` weight and with
             ``fuse_bgrad_accum_pattern``). The call runs outside ``torch.compile`` (a graph break). Defaults
             to None: the ordinary autograd path, unchanged.
