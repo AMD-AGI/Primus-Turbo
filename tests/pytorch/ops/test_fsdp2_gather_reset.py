@@ -1422,20 +1422,22 @@ SCENARIOS = {
 }
 
 
-def _worker(rank, world, port, mesh_shape, device_type, compiled, reshards, scenario, helper_file):
+def _worker(
+    rank, world, port, store_file, mesh_shape, device_type, compiled, reshards, scenario, helper_file
+):
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
 
     spec = importlib.util.spec_from_file_location("fsdp2_gather_reset_worker", helper_file)
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     if device_type == "cuda":
+        os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
         torch.cuda.set_device(rank)
         dist.init_process_group("nccl", rank=rank, world_size=world, device_id=torch.device("cuda", rank))
         device = torch.device("cuda", rank)
     else:
-        dist.init_process_group("gloo", rank=rank, world_size=world)
+        dist.init_process_group("gloo", rank=rank, world_size=world, init_method=f"file://{store_file}")
         device = torch.device("cpu")
     try:
         if len(mesh_shape) == 1:
@@ -1459,23 +1461,30 @@ def _worker(rank, world, port, mesh_shape, device_type, compiled, reshards, scen
 
 
 def _spawn(world, mesh_shape, device_type, scenario, compiled=False, reshards=None):
+    """Run ``scenario`` in ``world`` processes. The CPU (gloo) tests run in the xdist job next to other tests, so their
+    ranks meet through a file store in a fresh directory: a port picked by bind-and-close (``_free_port``) can be taken by
+    another process before rank 0 binds it. The GPU tests are serial (``multigpu``) and keep the TCP rendezvous."""
+    import tempfile
+
     import torch.multiprocessing as mp
 
-    mp.spawn(
-        _worker,
-        args=(
-            world,
-            _free_port(),
-            mesh_shape,
-            device_type,
-            compiled,
-            RESHARDS if reshards is None else reshards,
-            scenario,
-            str(HELPER_FILE),
-        ),
-        nprocs=world,
-        join=True,
-    )
+    with tempfile.TemporaryDirectory() as store_dir:
+        mp.spawn(
+            _worker,
+            args=(
+                world,
+                _free_port() if device_type == "cuda" else None,
+                os.path.join(store_dir, "rendezvous"),
+                mesh_shape,
+                device_type,
+                compiled,
+                RESHARDS if reshards is None else reshards,
+                scenario,
+                str(HELPER_FILE),
+            ),
+            nprocs=world,
+            join=True,
+        )
 
 
 RESHARDS = [True, False]
