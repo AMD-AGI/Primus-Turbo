@@ -378,6 +378,12 @@ def mlp_fp4(
     """
     if config is None:
         config = Float4QuantConfig()
+    if config.default_backend is not None:
+        raise ValueError(
+            "Float4QuantConfig.default_backend is read by gemm_fp4 only; "
+            "mlp_fp4 picks its backends per stage. Use a config without it, or "
+            "set_gemm_backend() / PRIMUS_TURBO_GEMM_BACKEND."
+        )
     if activation is None:
         activation = "silu"
 
