@@ -73,7 +73,9 @@ def test_edit_changes_the_key_only_of_modules_that_import_it(tree):
 
 
 def test_kernel_sources_leave_out_unrelated_kernels():
-    cells = os.path.join(launch_cache._ROOT, "primus_turbo", "kernels", "gemm", "gfx1250")
-    sources = launch_cache._sources_of(os.path.join(cells, "mxfp8_nt_tdm_flydsl", "src", "entry.py"))
+    cells = os.path.join(launch_cache._ROOT, "primus_turbo", "kernels", "grouped_gemm", "gfx950")
+    # a Cell whose tuned launches go through the cache (common/flydsl/autotune)
+    sources = launch_cache._sources_of(os.path.join(cells, "mxfp8_nt_grouped_m_flydsl", "src", "entry.py"))
     assert os.path.realpath(launch_cache.__file__) in sources
-    assert os.path.join(cells, "bf16_nt_tdm_flydsl", "src", "entry.py") not in sources
+    assert os.path.join(cells, "mxfp8_nt_grouped_m_flydsl", "src", "config.py") in sources
+    assert not [s for s in sources if s.startswith(os.path.join(cells, "mxfp8_nt_variable_k_flydsl"))]

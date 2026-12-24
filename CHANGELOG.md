@@ -30,6 +30,8 @@ The entries after this section are of `main`; the operators of the branch are in
   features and answers, and now also checks that the entries and components a feature needs are there.
   `normalize_arch` and `device_arch` are in `primus_turbo.common.device`. `pyyaml` is a dependency of
   the package.
+- `torch.compile` with MXFP4: code that Inductor cached with an earlier version calls the MXFP4 GEMM with
+  an argument that is gone (`expected at most 11 argument(s)`). Clear the Inductor cache after updating.
 - Calls that no remaining kernel takes raise in the forward: an MXFP4 backward whose output has 2**32
   bytes or more, `grouped_gemm_fp8` ROWWISE with `fuse_bgrad_accum_pattern`, and an MXFP8 grouped
   weight on gfx1250 outside its MX layout.

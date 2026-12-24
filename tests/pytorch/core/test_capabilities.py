@@ -246,7 +246,7 @@ def test_mxfp8_needs_the_quantizers(package):
 
 
 def test_a_missing_component_reads_false(package):
-    (package / "common/flydsl/launch_cache/component.yaml").unlink()  # what the quantizers are built from
+    (package / "common/flydsl/prims/component.yaml").unlink()  # what the quantizers are built from
     assert capabilities.features("gfx1250") == _only_missing(MXFP8)
     shutil.rmtree(package / "common/flydsl/buffer_ops")  # what every one of these kernels is built from
     assert not any(capabilities.features("gfx1250").values())

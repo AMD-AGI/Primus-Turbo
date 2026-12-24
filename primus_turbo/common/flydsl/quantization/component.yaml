@@ -3,4 +3,4 @@ description: >-
   The FlyDSL quantizers whose outputs are the operands of the MXFP8 and MXFP4 GEMMs, dense and per
   expert; gfx1250/ holds the ones of MI455X. turbo.ops.quantize_* and the GEMM operators call
   them.
-common_deps: [flydsl/buffer_ops, flydsl/prims, flydsl/launch_cache]
+common_deps: [flydsl/buffer_ops, flydsl/prims]
