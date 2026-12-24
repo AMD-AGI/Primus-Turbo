@@ -16,8 +16,9 @@ plan. gfx950 (skipped elsewhere):
     the out-variant writes the same bits in place;
   - ``gemm_fp6`` with an MXFP4 dgrad / wgrad keeps the MXFP6 forward and returns the gradients the manual
     composition of packers and GEMMs gives; where the FlyDSL MXFP4 GEMM would tile a backward GEMM narrower than
-    256 x 256 (pinned: the contention-aware N tile these GEMMs launch with never narrows), that GEMM runs in MXFP6
-    and gives the bits of an MXFP6 backward, eager and under ``torch.compile``.
+    256 x 256 (pinned: the contention-aware N tile these GEMMs launch with never narrows), that GEMM raises a
+    ``ValueError`` naming the format field (eager and under ``torch.compile``), and ``E2M3`` for it gives the MXFP6
+    gradient.
 """
 
 import pytest
