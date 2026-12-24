@@ -27,7 +27,9 @@ another kernel, so a timing or a report is always of the implementation it names
 ``PRIMUS_TURBO_KERNEL_CELLS`` (or :func:`set_kernel_cells`) makes Cells candidates of the first two
 modes: ``1`` for every Cell whose correctness is on record for its current source and that can be
 loaded here, or a comma-separated list of kernel IDs, which are taken as named. While it is off
-(the default) a backend is its existing kernel and nothing else.
+(the default) a backend is its existing kernel and nothing else, outside auto-tune: auto-tune takes
+those Cells without the switch, and leaves them out only when the switch says ``0`` or the code
+``set_kernel_cells(False)`` (:func:`tune_selection`).
 
 A legacy kernel that has been migrated runs a Cell whatever the switch says: the Cell is then the
 implementation of that backend for those calls (``kernel_id`` of the backend names it).
@@ -48,9 +50,12 @@ __all__ = [
     "cell_backend",
     "kernel_backend",
     "kernel_cells",
+    "refusal",
     "set_kernel_cells",
+    "signature",
     "tune_candidates",
     "tune_key",
+    "tune_selection",
     "with_cells",
 ]
 
@@ -77,6 +82,15 @@ def set_kernel_cells(cells: Union[None, bool, Iterable[str]]) -> None:
     _of_backend.cache_clear()
     _candidates.cache_clear()
     AutoKernelDispatcher.clear_all_caches()  # a tuned winner may be a Cell that is no longer on
+
+
+def tune_selection() -> Union[None, bool, Tuple[str, ...]]:
+    """The Cells auto-tune times: those of :func:`kernel_cells` when the switch is set, and every Cell
+    with current correctness evidence that can be loaded here (``True``) when it is not. ``None`` only
+    when the switch turns them off explicitly (``PRIMUS_TURBO_KERNEL_CELLS=0``, ``set_kernel_cells(False)``)."""
+    if _setting is _UNSET and envs.PRIMUS_TURBO_KERNEL_CELLS is None:
+        return True
+    return kernel_cells()
 
 
 def kernel_cells() -> Union[None, bool, Tuple[str, ...]]:
@@ -214,7 +228,7 @@ def tune_key(a, b, inplace_add_to_out=False, out=None, **kwargs) -> tuple:
     """What the dispatcher's own key (shape, dtypes, transpositions) leaves out and which
     implementation can run a call, or is the fastest, depends on: the architecture, the strides and
     alignment of the operands, and accumulation into ``out`` with its dtype and strides."""
-    into = (out.dtype, tuple(out.stride())) if inplace_add_to_out and out is not None else None
+    into = (out.dtype, tuple(out.stride()), _aligned(out)) if inplace_add_to_out and out is not None else None
     return (
         arch_of(a.device.index) if a.is_cuda else "",
         tuple(a.stride()),
@@ -224,6 +238,65 @@ def tune_key(a, b, inplace_add_to_out=False, out=None, **kwargs) -> tuple:
         bool(inplace_add_to_out),
         into,
     )
+
+
+def _dtype_name(dtype) -> str:
+    return str(dtype).replace("torch.", "")
+
+
+def signature(
+    restrict,
+    a,
+    trans_a,
+    b,
+    trans_b,
+    out_dtype,
+    trans_c,
+    inplace_add_to_out=False,
+    out=None,
+    **kwargs,
+) -> dict:
+    """The record key of a call in the tuning file: the dispatcher's key (shape, dtypes,
+    transpositions) and :func:`tune_key` (architecture, strides, alignment, accumulation and the
+    output it accumulates into), with the backend the user pinned (``restrict``), as JSON values."""
+    m = a.shape[1] if trans_a else a.shape[0]
+    k = a.shape[0] if trans_a else a.shape[1]
+    n = b.shape[0] if trans_b else b.shape[1]
+    into = None
+    if inplace_add_to_out and out is not None:
+        into = {"dtype": _dtype_name(out.dtype), "stride": list(out.stride()), "aligned": _aligned(out)}
+    return {
+        "m": m,
+        "n": n,
+        "k": k,
+        "a_dtype": _dtype_name(a.dtype),
+        "b_dtype": _dtype_name(b.dtype),
+        "out_dtype": _dtype_name(out_dtype),
+        "trans_a": bool(trans_a),
+        "trans_b": bool(trans_b),
+        "trans_c": bool(trans_c),
+        "arch": arch_of(a.device.index) if a.is_cuda else "",
+        "a_stride": list(a.stride()),
+        "b_stride": list(b.stride()),
+        "a_aligned": _aligned(a),
+        "b_aligned": _aligned(b),
+        "accumulate": bool(inplace_add_to_out),
+        "into": into,
+        "backend": None if restrict is None else restrict.name,
+    }
+
+
+@functools.lru_cache(maxsize=None)
+def source_fingerprint(kernel_id: str) -> Optional[str]:
+    """The hash of the source a Cell's correctness records are tied to (manifest, ``src/``, the
+    components it uses), or None for an ID that names no Cell. Once per process."""
+    from primus_turbo.kernels import _records as records
+
+    try:
+        cell = _cell(kernel_id)
+    except Exception:  # noqa: BLE001 -- legacy/<backend> and the like
+        return None
+    return records.source_hash(cell.path, cell.root)
 
 
 @functools.lru_cache(maxsize=None)
@@ -306,15 +379,16 @@ def with_cells(existing: Optional[Type[KernelBackend]], backend: str) -> Type[Ke
     return _WithCells
 
 
-def tune_candidates(backends, **kwargs) -> List[Type[KernelBackend]]:
+def tune_candidates(backends, pinned=False, **kwargs) -> List[Type[KernelBackend]]:
     """What auto-tune times for a call: every implementation that takes it, once and by itself. The
-    existing kernel of each backend and, with Cells on, each Cell. An existing kernel that runs a
-    Cell already in the race (it was migrated to it) is not timed a second time."""
-    selection = kernel_cells()
+    existing kernel of each backend and each Cell of :func:`tune_selection`. An existing kernel that
+    runs a Cell already in the race (it was migrated to it) is not timed a second time. ``pinned``:
+    ``backends`` is the one backend the user pinned, which competes whatever its ``autotune`` flag."""
+    selection = tune_selection()
     request = _request(**kwargs) if selection is not None else None
     candidates = []
     for entry in backends.values():
-        if not entry.autotune:
+        if not entry.autotune and not pinned:
             continue
         cells = ()
         if request is not None:
@@ -328,23 +402,73 @@ def tune_candidates(backends, **kwargs) -> List[Type[KernelBackend]]:
     return candidates
 
 
-def kernel_backend(kernel_id: str, **kwargs) -> Type[KernelBackend]:
-    """The implementation for a pinned kernel ID. Raises for a call this Cell does not take."""
-    cell = _cell(kernel_id)  # raises for an ID that names no Cell
+def refusal(kernel_id: str, **kwargs) -> Optional[str]:
+    """Why the Cell ``kernel_id`` cannot run this GEMM call, or None when it can: the Cell exists,
+    implements this operator for this GPU, and takes the precision, the layout, the shape and the
+    output of the call (its manifest, then its ``supports`` function). Loading it is not tried."""
+    try:
+        cell = _cell(kernel_id)
+    except Exception as e:  # noqa: BLE001 -- the message says what is wrong with the ID
+        return f"no Kernel Cell has this ID ({e})"
     if cell.operator != "gemm" or cell.harness != "gemm":
-        raise ValueError(
-            f"{kernel_id} is a Cell of {cell.operator} ({cell.harness}), not of the bf16 / fp16 / fp32 GEMM"
-        )
+        return f"it is a Cell of {cell.operator} ({cell.harness}), not of the bf16 / fp16 / fp32 GEMM"
     if kwargs.get("inplace_add_to_out"):
-        raise ValueError(
-            f"The pinned Kernel Cell {kernel_id} does not accumulate into an existing output (the fused "
-            f"weight gradient, fuse_bgrad_accum_pattern). Turn the fusion off, or pin a backend."
+        return (
+            "it does not accumulate into an existing output (the fused weight gradient, "
+            "fuse_bgrad_accum_pattern); turn the fusion off, or pin a backend"
         )
-    backend = cell_backend(kernel_id)
-    if not backend.can_handle(**kwargs):
-        raise ValueError(
-            f"The pinned Kernel Cell {kernel_id} cannot handle the given inputs "
-            f"(layouts {cell.layouts}, precisions {cell.precisions}, shapes {cell.shapes}, "
-            f"and its supports function). Pin another Cell or a backend."
+    a, b, out_dtype = kwargs["a"], kwargs["b"], kwargs["out_dtype"]
+    if a.ndim != 2 or b.ndim != 2:
+        return f"the operands are not 2-D ({a.ndim}-D and {b.ndim}-D)"
+    if not a.is_cuda or not b.is_cuda or a.device != b.device:
+        return "the operands are not on one GPU"
+    if a.dtype not in _PRECISION or b.dtype != a.dtype:
+        return (
+            f"it takes {cell.precisions}, the operands are {_dtype_name(a.dtype)} and {_dtype_name(b.dtype)}"
         )
-    return backend
+    if out_dtype != a.dtype:
+        return f"it writes the operands' precision ({_dtype_name(a.dtype)}), not {_dtype_name(out_dtype)}"
+    request = _request(**kwargs)
+    if request is None:
+        return (
+            "the transpositions name no GEMM layout (NT, NN, TN), or the shapes of the operands do not agree"
+        )
+    arch = arch_of(a.device.index)
+    if not (cell.arch == arch or arch in cell.archs):
+        return f"it is for {', '.join(cell.archs)}, this GPU is {arch or 'not identified'}"
+    if cell.status != "active":
+        return f"its status is {cell.status}"
+    if "pytorch" not in cell.frameworks:
+        return f"it is for {cell.frameworks}, not PyTorch"
+    layout, precision, m, n, k, contiguous = request[2]
+    if layout not in cell.layouts:
+        return f"it has the layouts {cell.layouts}, the call is {layout}"
+    if precision not in cell.precisions:
+        return f"it takes {cell.precisions}, the call is {precision}"
+    if not cell.covers({"m": m, "n": n, "k": k}):
+        return f"m={m}, n={n}, k={k} is outside its shapes {cell.shapes}"
+    if not _supported(kernel_id, *request[2]):
+        return (
+            f"its supports function refuses {dict(zip(_REQUEST, request[2]))} "
+            f"(the conditions are in its manifest's contract)"
+        )
+    return None
+
+
+def kernel_backend(kernel_id: str, **kwargs) -> Type[KernelBackend]:
+    """The implementation for a pinned kernel ID. Raises ``ValueError`` naming the Cell and the
+    reason for a call this Cell does not take, or a Cell that cannot be loaded here: a pin never
+    runs another kernel."""
+    reason = refusal(kernel_id, **kwargs)
+    if reason is not None:
+        raise ValueError(
+            f"The pinned Kernel Cell {kernel_id} cannot handle this call: {reason}. Pin another Cell or a backend."
+        )
+    layout = _request(**kwargs)[2][0]
+    try:
+        _entry(kernel_id, layout)  # imports, or builds and loads, its code: once per process
+    except Exception as e:  # noqa: BLE001 -- said with the Cell's ID, not run elsewhere
+        raise ValueError(
+            f"The pinned Kernel Cell {kernel_id} cannot be loaded here: {type(e).__name__}: {e}"
+        ) from e
+    return cell_backend(kernel_id)

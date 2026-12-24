@@ -5,6 +5,9 @@
 ###############################################################################
 
 import atexit
+import functools
+import hashlib
+import inspect
 import json
 import os
 import statistics
@@ -12,12 +15,16 @@ import warnings
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum, auto
 from typing import Any, Dict, Hashable, List, Optional, Tuple, Type
 
 import torch
 
 import primus_turbo.common.envs as envs
+
+# by module, not from its package: the FlyDSL launch cache keys on what this file imports
+import primus_turbo.pytorch.core.tune_store as tune_store
 from primus_turbo.common.logger import logger
 
 __all__ = [
@@ -448,6 +455,10 @@ class DispatchSource(Enum):
 _dispatch_counts: Dict[Tuple[type, str, str, Optional[str]], int] = {}
 # (dispatcher, make_key(), backend, source, kernel) -> calls. Only under PRIMUS_TURBO_DISPATCH_REPORT.
 _dispatch_shapes: Dict[Tuple[type, Hashable, str, str, Optional[str]], int] = {}
+# The same keys -> {how: calls} for the calls whose implementation auto-tune chose: "fresh" (timed by
+# this call), "memory" (this process's cache) or "disk" (a tuning file, see tune_store).
+_dispatch_tunes: Dict[Tuple, Dict[str, int]] = {}
+_dispatch_shape_tunes: Dict[Tuple, Dict[str, int]] = {}
 # Shape-varying calls (grouped GEMMs) mint a key per batch; past this, keep counting
 # totals but stop adding shapes rather than grow without bound.
 _DISPATCH_SHAPES_CAPACITY = 10000
@@ -460,6 +471,7 @@ def _record_dispatch(
     source: DispatchSource,
     kwargs: dict,
     impl: Optional[Type[KernelBackend]] = None,
+    tune: Optional[str] = None,
 ) -> None:
     # Same reason as _on_fallback: nothing host-side should be traced into the graph.
     if torch.compiler.is_compiling():
@@ -468,6 +480,9 @@ def _record_dispatch(
     kernel = impl.kernel_id(**kwargs) if impl is not None else None
     counts_key = (dispatcher, backend_name, source_name, kernel)
     _dispatch_counts[counts_key] = _dispatch_counts.get(counts_key, 0) + 1
+    if tune is not None:
+        hows = _dispatch_tunes.setdefault(counts_key, {})
+        hows[tune] = hows.get(tune, 0) + 1
 
     if envs.PRIMUS_TURBO_DISPATCH_REPORT is None:
         return
@@ -480,6 +495,9 @@ def _record_dispatch(
     seen = _dispatch_shapes.get(shape_key)
     if seen is not None:
         _dispatch_shapes[shape_key] = seen + 1
+        if tune is not None:
+            hows = _dispatch_shape_tunes.setdefault(shape_key, {})
+            hows[tune] = hows.get(tune, 0) + 1
         return
     if len(_dispatch_shapes) >= _DISPATCH_SHAPES_CAPACITY:
         logger.warning(
@@ -489,7 +507,12 @@ def _record_dispatch(
         )
         return
     _dispatch_shapes[shape_key] = 1
-    logger.info(f"[dispatch] {dispatcher.__name__} {shape!r} -> {kernel or backend_name} ({source_name})")
+    if tune is not None:
+        _dispatch_shape_tunes[shape_key] = {tune: 1}
+    how = f", {tune}" if tune is not None else ""
+    logger.info(
+        f"[dispatch] {dispatcher.__name__} {shape!r} -> {kernel or backend_name} ({source_name}{how})"
+    )
 
 
 def _register_dispatch_atexit() -> None:
@@ -514,23 +537,40 @@ def dispatch_report(by_shape: bool = False) -> List[Dict[str, Any]]:
     """Return the backend choices made so far, most-called first.
 
     Each row is ``{"dispatcher", "backend", "source", "calls"}``; ``source`` is one of the
-    ``DispatchSource`` values. A backend that says which kernel it ran (``KernelBackend.kernel_id``)
-    adds ``"kernel"``: a Kernel Cell's ID, or ``legacy/<backend>`` for a kernel outside Cells.
+    ``DispatchSource`` values: ``user`` (a pinned backend or kernel), ``autotune``, ``default`` or
+    ``fallback``. A backend that says which kernel it ran (``KernelBackend.kernel_id``) adds
+    ``"kernel"``: a Kernel Cell's ID, or ``legacy/<backend>`` for a kernel outside Cells. Calls whose
+    implementation auto-tune chose add ``"tune"``, ``{how: calls}`` with ``how`` one of ``fresh``
+    (timed at that call), ``memory`` (found in this process's cache) and ``disk`` (found in a tuning
+    file written by an earlier process, ``PRIMUS_TURBO_AUTOTUNE_CACHE``).
     With ``by_shape=True`` the rows are per input shape (the dispatcher's ``make_key``, as a string) and need PRIMUS_TURBO_DISPATCH_REPORT to have been
     set while dispatching -- without it there are none.
     """
 
-    def named(kernel):
-        return {} if kernel is None else {"kernel": kernel}
+    def named(kernel, hows):
+        return {**({} if kernel is None else {"kernel": kernel}), **({"tune": dict(hows)} if hows else {})}
 
     if by_shape:
         rows = [
-            {"dispatcher": d.__name__, "shape": repr(s), "backend": b, "source": src, "calls": n, **named(k)}
+            {
+                "dispatcher": d.__name__,
+                "shape": repr(s),
+                "backend": b,
+                "source": src,
+                "calls": n,
+                **named(k, _dispatch_shape_tunes.get((d, s, b, src, k))),
+            }
             for (d, s, b, src, k), n in _dispatch_shapes.items()
         ]
     else:
         rows = [
-            {"dispatcher": d.__name__, "backend": b, "source": src, "calls": n, **named(k)}
+            {
+                "dispatcher": d.__name__,
+                "backend": b,
+                "source": src,
+                "calls": n,
+                **named(k, _dispatch_tunes.get((d, b, src, k))),
+            }
             for (d, b, src, k), n in _dispatch_counts.items()
         ]
     rows.sort(key=lambda r: (-r["calls"], r["dispatcher"]))
@@ -551,6 +591,8 @@ def reset_dispatch_report() -> None:
     """Forget every recorded choice."""
     _dispatch_counts.clear()
     _dispatch_shapes.clear()
+    _dispatch_tunes.clear()
+    _dispatch_shape_tunes.clear()
 
 
 class AutoKernelDispatcher(ABC):  # noqa: B024
@@ -627,33 +669,246 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         ]
 
     @classmethod
-    def tune(cls, **kwargs) -> Optional[Type[KernelBackend]]:
-        """Profile all compatible backends and cache the fastest one."""
-        key = cls.make_key(**kwargs)
+    def _pinned_candidates(cls, backend: BackendType, **kwargs) -> List[Type[KernelBackend]]:
+        """What auto-tune times for a call when the user pinned ``backend`` (``_tune_pinned``): the
+        implementations of that backend alone. By default the one it selects."""
+        entry = cls._backends[backend]
+        return [entry.impl.select(**kwargs)] if entry.impl.can_handle(**kwargs) else []
 
-        cached_backend = cls._cache.get(key)
-        if cached_backend is not None:
-            return cached_backend
+    @classmethod
+    def _candidates_for(cls, kwargs: dict, restrict: Optional[BackendType]) -> List[Type[KernelBackend]]:
+        if restrict is None:
+            return cls._tune_candidates(**kwargs)
+        return cls._pinned_candidates(restrict, **kwargs)
+
+    @classmethod
+    def _tuning_inputs(cls, kwargs: dict) -> dict:
+        """The arguments the candidates are timed with: a dispatcher whose call writes into a buffer
+        it was given (``out += ...``) returns a scratch buffer of the same kind in its place."""
+        return kwargs
+
+    @classmethod
+    def tune(cls, **kwargs) -> Optional[Type[KernelBackend]]:
+        """The fastest compatible backend for these arguments: from this process's cache, from the
+        tuning file when the dispatcher keeps one (``_store``), or timed now and kept in both."""
+        return cls._tune(kwargs)[0]
+
+    @classmethod
+    def _tune_key(cls, kwargs: dict, restrict: Optional[BackendType]) -> Hashable:
+        key = cls.make_key(**kwargs)
+        return key if restrict is None else (key, "pinned", restrict.name)
+
+    @classmethod
+    def _tune(
+        cls, kwargs: dict, restrict: Optional[BackendType] = None
+    ) -> Tuple[Optional[Type[KernelBackend]], Optional[str]]:
+        """``(winner, how)``, ``how`` being ``"memory"``, ``"disk"`` or ``"fresh"``; ``(None, None)``
+        when no candidate ran. ``restrict``: the backend the user pinned, whose implementations alone
+        compete, under a key of their own."""
+        key = cls._tune_key(kwargs, restrict)
+        cached = cls._cache.get(key)
+        if cached is not None:
+            return cached, "memory"
+        return cls._tune_miss(key, kwargs, restrict)
+
+    # ---- the tuning file (tune_store); a dispatcher keeps one by setting ``_store`` ----
+
+    # The TuneStore of this dispatcher, or None: its winners last as long as the process.
+    _store: Optional[tune_store.TuneStore] = None
+    # Whether auto-tune also times the implementations of a pinned backend (that backend's alone).
+    _tune_pinned: bool = False
+
+    @classmethod
+    def _signature(cls, kwargs: dict, restrict: Optional[BackendType]) -> Dict[str, Any]:
+        """What a record in the tuning file is for: every property of a call that decides which
+        implementation can run it or which one is the fastest, as JSON values. No address."""
+        raise NotImplementedError(f"{cls.__name__} keeps a tuning file but does not define _signature")
+
+    @classmethod
+    def _device_index(cls, kwargs: dict) -> int:
+        for value in kwargs.values():
+            if isinstance(value, torch.Tensor) and value.is_cuda:
+                return value.device.index
+        return torch.cuda.current_device()
+
+    @classmethod
+    def _impl_id(cls, impl: Type[KernelBackend], kwargs: dict) -> Optional[str]:
+        """The stable name of an implementation in the tuning file: its kernel ID."""
+        return impl.kernel_id(**kwargs)
+
+    @staticmethod
+    @functools.lru_cache(maxsize=None)
+    def _files_fingerprint(*files: str) -> str:
+        digest = hashlib.sha256()
+        for file in files:
+            try:
+                digest.update(file.encode() + b"\0" + open(file, "rb").read() + b"\0")
+            except OSError:
+                digest.update(file.encode() + b"\0missing\0")
+        return digest.hexdigest()
+
+    @classmethod
+    def _selector_fingerprint(cls) -> str:
+        """A hash of the code that decides which implementations compete and how they are timed:
+        this module and the dispatcher's. A record of other code is not used."""
+        return cls._files_fingerprint(__file__, inspect.getsourcefile(cls) or "")
+
+    @classmethod
+    def _impl_fingerprint(cls, impl: Type[KernelBackend], kwargs: dict) -> str:
+        """A hash of the code of one implementation; a record whose candidates had other code is not used."""
+        return cls._selector_fingerprint()
+
+    @classmethod
+    def _ids(cls, impls: List[Type[KernelBackend]], kwargs: dict) -> Optional[Dict[str, Type[KernelBackend]]]:
+        """``{kernel ID: implementation}``, or None when two share an ID or one has none."""
+        ids = {cls._impl_id(impl, kwargs): impl for impl in impls}
+        return None if None in ids or len(ids) != len(impls) else ids
+
+    @classmethod
+    def _resolve(
+        cls, record: dict, kwargs: dict, restrict: Optional[BackendType]
+    ) -> Tuple[Optional[Type[KernelBackend]], Optional[str]]:
+        """The implementation a record names, if the record holds for this call here: tuned by the
+        same dispatch code, among the same candidates with the same code. Else ``(None, why)``."""
+        if record.get("selector") != cls._selector_fingerprint():
+            return None, "the dispatch code is not the code that tuned it"
+        ids = cls._ids(cls._candidates_for(kwargs, restrict), kwargs)
+        if ids is None:
+            return None, "the candidates of this call have no distinct kernel IDs"
+        recorded = record.get("candidates")
+        if not isinstance(recorded, dict):
+            return None, "it lists no candidates"
+        current = {name: cls._impl_fingerprint(impl, kwargs) for name, impl in ids.items()}
+        if current != recorded:
+            added, removed = sorted(set(current) - set(recorded)), sorted(set(recorded) - set(current))
+            changed = sorted(name for name in set(current) & set(recorded) if current[name] != recorded[name])
+            return None, f"its candidates changed (new: {added}, gone: {removed}, other code: {changed})"
+        winner = ids.get(record.get("winner"))
+        if winner is None:
+            return None, f"its winner {record.get('winner')!r} is not one of its candidates"
+        return winner, None
+
+    @classmethod
+    def _from_disk(cls, path, record_key: str, kwargs: dict, restrict) -> Optional[Type[KernelBackend]]:
+        record = cls._store.lookup(path, record_key)
+        if record is None:
+            return None
+        winner, why = cls._resolve(record, kwargs, restrict)
+        if winner is None:
+            logger.warning(
+                f"Auto-tune: the record of {record_key} in {path} is not used: {why}. Tuning it again.",
+                once=True,
+            )
+        return winner
+
+    @classmethod
+    def _tune_miss(
+        cls, key: Hashable, kwargs: dict, restrict: Optional[BackendType]
+    ) -> Tuple[Optional[Type[KernelBackend]], Optional[str]]:
+        path = record_key = None
+        if cls._store is not None:
+            try:
+                path = cls._store.path(cls._device_index(kwargs))
+                record_key = json.dumps(
+                    cls._signature(kwargs, restrict), sort_keys=True, separators=(",", ":")
+                )
+            except Exception as e:  # noqa: BLE001 -- the file is an optimization: tune without it
+                logger.warning(
+                    f"Auto-tune: {cls.__name__} tunes without its file: {type(e).__name__}: {e}", once=True
+                )
+                path = None
+        if path is None:
+            return cls._tune_now(key, kwargs, restrict, None, None)
+        winner = cls._from_disk(path, record_key, kwargs, restrict)
+        if winner is None:
+            with cls._store.signature_lock(path, record_key):
+                # Another process may have tuned it while this one waited for the lock.
+                winner = cls._from_disk(path, record_key, kwargs, restrict)
+                if winner is None:
+                    return cls._tune_now(key, kwargs, restrict, path, record_key)
+        cls._cache.put(key, winner)
+        return winner, "disk"
+
+    @classmethod
+    def _tune_now(cls, key, kwargs, restrict, path, record_key):
+        winner, times, failures, cands = cls._race(kwargs, restrict)
+        if winner is None:
+            why = (
+                "; ".join(f"{impl.__name__}: {e}" for impl, e in failures.items())
+                or "no candidate takes the call"
+            )
+            logger.warning(
+                f"Auto-tune of {cls.__name__} chose nothing for {key!r} ({why}); the call goes on without it.",
+                once=True,
+            )
+            return None, None
+        cls._cache.put(key, winner)
+        if path is not None:
+            cls._save(path, record_key, kwargs, restrict, winner, times, failures, cands)
+        return winner, "fresh"
+
+    @classmethod
+    def _save(cls, path, record_key, kwargs, restrict, winner, times, failures, cands) -> None:
+        ids = cls._ids(cands, kwargs)
+        if ids is None:
+            logger.warning(
+                f"Auto-tune: {cls.__name__} cannot name its candidates; {record_key} is not saved.", once=True
+            )
+            return
+        name = {impl: n for n, impl in ids.items()}
+        record = {
+            "signature": json.loads(record_key),
+            "winner": name[winner],
+            "times_ms": {name[impl]: round(t, 6) for impl, t in times.items()},
+            "failed": {name[impl]: str(e)[:500] for impl, e in failures.items()},
+            "candidates": {n: cls._impl_fingerprint(impl, kwargs) for n, impl in ids.items()},
+            "selector": cls._selector_fingerprint(),
+            "timing": {
+                "warmup_calls": cls._warmup_iters,
+                "timed_calls": cls._profile_iters,
+                "passes": 2 * cls._tune_rounds,
+                "statistic": "median of the passes, ms per call",
+            },
+            "tuned_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        _, device = tune_store.device_profile(cls._device_index(kwargs))
+        _, runtime = tune_store.runtime_profile()
+        header = {
+            "operator": cls._store.name,
+            "commit": tune_store.turbo_commit(),
+            "device": device,
+            "runtime": runtime,
+        }
+        if cls._store.save(path, record_key, record, header):
+            logger.info(f"[autotune] {cls.__name__} {record_key} -> {record['winner']}; saved to {path}")
+
+    @classmethod
+    def _race(cls, kwargs: dict, restrict: Optional[BackendType] = None):
+        """Time every candidate; ``(winner, {impl: median ms}, {impl: exception}, candidates)``."""
+        kwargs = cls._tuning_inputs(kwargs)
+        cands = cls._candidates_for(kwargs, restrict)
+        if not cands:
+            return None, {}, {}, cands
 
         # Resolved once per candidate, not once per timing: a backend that allocates its own
         # operands here would otherwise get fresh pages on every read, and the variance that
         # comes with them would land on that backend alone.
         tune_args: Dict[Type[KernelBackend], dict] = {}
+        failures: Dict[Type[KernelBackend], Exception] = {}
+
+        sync = torch.cuda.synchronize if torch.cuda.is_available() else (lambda: None)
 
         def _time(impl):
-            torch.cuda.synchronize()
+            sync()
             try:
                 if impl not in tune_args:
                     tune_args[impl] = impl.tuning_kwargs(**kwargs)
                 return cls.profile(impl, **tune_args[impl])
-            except Exception:  # noqa: BLE001 -- a backend that cannot run is not a candidate
+            except Exception as e:  # noqa: BLE001 -- a backend that cannot run is not a candidate
+                failures.setdefault(impl, e)
                 return float("inf")
             finally:
-                torch.cuda.synchronize()
-
-        cands = cls._tune_candidates(**kwargs)
-        if not cands:
-            return None
+                sync()
 
         # Timing each candidate's whole batch before starting the next one puts the card's
         # drift on whichever ran later, which is worth several percent here -- more than the
@@ -670,13 +925,15 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         # the caller to fall through to its default rather than dispatch to something that
         # just failed. One raise is disqualifying: `min` would keep a backend that succeeded
         # once, and a median over its good samples could then win and be cached.
-        ranked = [(statistics.median(v), impl) for impl, v in samples.items() if max(v) != float("inf")]
-        if not ranked:
-            return None
+        times = {impl: statistics.median(v) for impl, v in samples.items() if max(v) != float("inf")}
+        if not times:
+            return None, {}, failures, cands
+        return min(times, key=times.get), times, failures, cands
 
-        best_backend = min(ranked, key=lambda t: t[0])[1]
-        cls._cache.put(key, best_backend)
-        return best_backend
+    @classmethod
+    def _overrides_tune(cls) -> bool:
+        """Whether a subclass replaced ``tune`` (and with it how a choice is found)."""
+        return getattr(cls.tune, "__func__", None) is not AutoKernelDispatcher.tune.__func__
 
     @classmethod
     def dispatch(
@@ -687,13 +944,21 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         tuning_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Any:
-        # 0. User specified kernel: one Kernel Cell, for a dispatcher that has Cells
+        # 0. User specified kernel: one Kernel Cell, for a dispatcher that has Cells. Nothing is tuned for it.
         if user_backend_choice is not None and user_backend_choice.kernel is not None:
             kernel_impl = cls._kernel_backend(user_backend_choice.kernel, **kwargs)
             kernel_enum = cls._enum_for_impl(kernel_impl)
             if kernel_enum is not None:
                 _record_dispatch(cls, kernel_enum, DispatchSource.USER, kwargs, kernel_impl)
             return kernel_impl.execute(**kwargs)
+
+        def auto_tune() -> bool:
+            # NOTE: Skip autotune during cuda graph capture.
+            return (
+                (user_backend_choice is not None and user_backend_choice.auto_tune)
+                or default_backend_choice.auto_tune
+                or GlobalBackendManager.auto_tune_enabled()
+            ) and not cls._is_graph_capturing()
 
         # 1. User specified backend (env or code) - highest priority
         if user_backend_choice is not None and user_backend_choice.backend is not None:
@@ -709,23 +974,28 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
                     f"User specified backend {user_backend_enum.name} cannot handle the given inputs: {_format_kwargs(kwargs)}. "
                     f"Please check input constraints or choose a different backend."
                 )
-            impl = entry.impl.select(**kwargs)
-            _record_dispatch(cls, user_backend_enum, DispatchSource.USER, kwargs, impl)
+            impl, how = entry.impl.select(**kwargs), None
+            # With auto-tune on, the implementations of the pinned backend compete, and only they.
+            if cls._tune_pinned and auto_tune():
+                tuned, how = cls._tune(
+                    tuning_kwargs if tuning_kwargs is not None else kwargs, user_backend_enum
+                )
+                impl = tuned if tuned is not None else impl
+            _record_dispatch(cls, user_backend_enum, DispatchSource.USER, kwargs, impl, how)
             return impl.execute(**kwargs)
 
         # 2. Auto tune
-        # NOTE: Skip autotune during cuda graph capture.
-        if (
-            (user_backend_choice is not None and user_backend_choice.auto_tune)
-            or default_backend_choice.auto_tune
-            or GlobalBackendManager.auto_tune_enabled()
-        ) and not cls._is_graph_capturing():
+        if auto_tune():
             # Mutating ops can profile with scratch tensors while executing with ``kwargs``.
-            backend_cls = cls.tune(**(tuning_kwargs if tuning_kwargs is not None else kwargs))
+            tune_args = tuning_kwargs if tuning_kwargs is not None else kwargs
+            if cls._overrides_tune():
+                backend_cls, how = cls.tune(**tune_args), None
+            else:
+                backend_cls, how = cls._tune(tune_args)
             if backend_cls is not None:
                 tuned_enum = cls._enum_for_impl(backend_cls)
                 if tuned_enum is not None:
-                    _record_dispatch(cls, tuned_enum, DispatchSource.AUTOTUNE, kwargs, backend_cls)
+                    _record_dispatch(cls, tuned_enum, DispatchSource.AUTOTUNE, kwargs, backend_cls, how)
                 return backend_cls.execute(**kwargs)
 
         # 3. Default backend

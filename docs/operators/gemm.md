@@ -139,10 +139,10 @@ To choose, use an environment variable or code; code wins.
 
 | To | Environment | Code (`GlobalBackendManager`) |
 |---|---|---|
-| let every shape find its fastest kernel | `PRIMUS_TURBO_AUTO_TUNE=1` (every operator), or `PRIMUS_TURBO_GEMM_BACKEND=autotune` | `set_auto_tune(True)`, or `set_gemm_backend(auto_tune=True)` |
+| let every shape find its fastest kernel, and keep it on disk (`gemm`) | `PRIMUS_TURBO_AUTO_TUNE=1` (every operator), or `PRIMUS_TURBO_GEMM_BACKEND=autotune` | `set_auto_tune(True)`, or `set_gemm_backend(auto_tune=True)` |
 | pin a backend | `PRIMUS_TURBO_GEMM_BACKEND=BF16:TRITON,FP8:CK` | `set_gemm_backend(BackendType.TRITON, PrecisionType.BF16_FP16_FP32)` |
 | pin one kernel (`gemm` only) | `PRIMUS_TURBO_GEMM_BACKEND=BF16:gemm/gfx950/general_hipblaslt` | `set_gemm_backend(kernel="gemm/gfx950/general_hipblaslt", precision=...)` |
-| add [these kernels](#kernels-you-can-pin) to auto-tune and to the backends (`gemm` only) | `PRIMUS_TURBO_KERNEL_CELLS=1`, or a list of kernel IDs | `gemm_cell.set_kernel_cells(True)` |
+| let the backends run [these kernels](#kernels-you-can-pin) (`gemm` only; auto-tune times them anyway) | `PRIMUS_TURBO_KERNEL_CELLS=1`, or a list of kernel IDs | `gemm_cell.set_kernel_cells(True)` |
 
 ```python
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType, dispatch_report
@@ -162,7 +162,8 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
 - **Name the precision.** `PRIMUS_TURBO_GEMM_BACKEND=CK` applies to every precision, and `gemm` has
   no CK backend.
 - **Auto-tune** times the candidates at the first call of each shape and keeps the winner for the
-  process. It suits stable shapes, and is skipped during CUDA graph capture.
+  process. It suits stable shapes, and is skipped during CUDA graph capture. For `gemm` it also keeps
+  the winner on disk, see [below](#auto-tune-of-gemm).
 - `PRIMUS_TURBO_DISPATCH_REPORT=<file>` writes the choice for every shape at exit;
   `PRIMUS_TURBO_STRICT_DISPATCH=1` makes a fallback from the default backend an error. All variables:
   [environment](../env.md).
@@ -175,8 +176,64 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
 | `gemm_fp4` | HIPBLASLT, AITER |
 
 With `PRIMUS_TURBO_KERNEL_CELLS=1` a backend prefers its kernels from
-[the list below](#kernels-you-can-pin), auto-tune times each of them by itself, and FLYDSL also serves
-NT BF16 / FP16 on gfx950. It changes `gemm` only, and not its fused gradient accumulation.
+[the list below](#kernels-you-can-pin), and FLYDSL also serves NT BF16 / FP16 on gfx950. It changes
+`gemm` only, and not its fused gradient accumulation.
+
+### Auto-tune of `gemm`
+
+A training job only turns it on:
+
+```python
+GlobalBackendManager.set_auto_tune(True)        # or PRIMUS_TURBO_AUTO_TUNE=1
+```
+
+The first call of each signature times every implementation that takes it, each by itself:
+hipBLASLt (`legacy/hipblaslt`), the Triton kernel, and every kernel of
+[the list below](#kernels-you-can-pin) that has a passing correctness record for its current source
+and can be loaded here, shape-specialized ones included. No other setting is needed;
+`PRIMUS_TURBO_KERNEL_CELLS=0` or `set_kernel_cells(False)` leaves those kernels out. The fastest
+runs. Its kernel ID is kept in the process and written to a file, where a later process with the
+same Primus-Turbo commit, GPU model and libraries finds it without timing anything:
+
+```text
+~/.cache/primus_turbo/autotune/<commit>/<gfx>-<CUs>cu-<hash>/hip<version>-<hash>/gemm.json
+```
+
+| Step of a call | Where the winner comes from | `dispatch_report()` row |
+|---|---|---|
+| a pinned kernel (`kernel=` or `BF16:<kernel id>`) | the pin: nothing is read, timed or written | `source: user` |
+| a pinned backend, auto-tune off | the backend's own choice | `source: user` |
+| a pinned backend, auto-tune on | the implementations of that backend alone, timed under a key of their own | `source: user`, `tune` |
+| auto-tune, signature seen in this process | memory | `tune: {"memory": n}` |
+| auto-tune, signature in the file | the file; nothing is timed | `tune: {"disk": n}` |
+| auto-tune, signature new | timed now, then written to the file | `tune: {"fresh": n}` |
+| none of the above | the default backend, hipBLASLt | `source: default` |
+
+```python
+from primus_turbo.pytorch.core.backend import dispatch_report
+
+turbo.ops.gemm(x, w, trans_b=True)
+for row in dispatch_report():
+    print(row["source"], row.get("kernel"), row.get("tune"))   # autotune gemm/gfx950/... {'fresh': 1}
+```
+
+- **The signature** is `M`, `N`, `K`, the dtypes of the operands and of the output, the
+  transpositions, the architecture, the strides and alignment of the operands, whether the call
+  accumulates into `out` (and the dtype, strides and alignment of `out`), and the backend pinned, if
+  any. It holds no address.
+- **A record is used** only by the commit that wrote it, on the same GPU model, torch, HIP,
+  hipBLASLt, Triton and FlyDSL; and only while the dispatch code, the set of candidates and the code
+  of each candidate are those it was tuned with (a source checkout edited without a commit tunes again).
+  A record that does not hold is tuned again and replaced; the other records are kept. Another
+  commit writes to a directory of its own, so switching back finds the old records.
+- **Several processes** (the ranks of a job) that meet the same new signature tune it once: one
+  times it, the others wait for its record. Different signatures are tuned at the same time. The
+  file is replaced in one rename and its locks end with their process, so a killed job leaves a
+  readable file and nothing that blocks the next one.
+- **Accumulating calls** (`out += a @ b`, the fused weight gradient) are timed on a scratch buffer;
+  `out` is written once, by the winner.
+- **The directory**: `PRIMUS_TURBO_AUTOTUNE_CACHE=<dir>` puts the files elsewhere,
+  `PRIMUS_TURBO_AUTOTUNE_CACHE=off` keeps them in memory only. The files can be deleted at any time.
 
 ## Limits and known problems
 

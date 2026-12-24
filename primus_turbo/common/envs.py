@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_GEMM_BACKEND: str | None = None
     PRIMUS_TURBO_GROUPED_GEMM_BACKEND: str | None = None
     PRIMUS_TURBO_AUTO_TUNE: bool = False
+    PRIMUS_TURBO_AUTOTUNE_CACHE: str | None = None
     PRIMUS_TURBO_KERNEL_CACHE: str | None = None
     PRIMUS_TURBO_KERNEL_CELLS: str | None = None
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
@@ -145,6 +146,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel-level tuners with it. An explicit per-op backend still wins over it, and so does
     # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch.
     "PRIMUS_TURBO_AUTO_TUNE": lambda: os.getenv("PRIMUS_TURBO_AUTO_TUNE", "0") == "1",
+    # Directory where auto-tune keeps the winners it found, so that another process with the same
+    # Primus-Turbo commit, GPU model and libraries runs them without timing again (dense GEMM, bf16 /
+    # fp16 / fp32, so far). Below it: <commit>/<device profile>/<runtime profile>/gemm.json.
+    # Unset: "$PRIMUS_TURBO_CACHE/autotune" (~/.cache/primus_turbo/autotune). "0" or "off": nothing
+    # is read or written, and every process tunes for itself. Read at the first tuning.
+    "PRIMUS_TURBO_AUTOTUNE_CACHE": lambda: os.getenv("PRIMUS_TURBO_AUTOTUNE_CACHE") or None,
     # ================== Dispatch diagnostics ==================
     # A file path: record which backend every dispatcher picked for every input shape, and why
     # (user, autotune, default or fallback), log each new choice at INFO, and write the report
@@ -180,7 +187,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # ================== JAX grouped GEMM (hipBLASLt / FlyDSL) ==================
     # Directory for the FlyDSL FFI trampoline library (libflydsl_launch.so), built with hipcc on
-    # first use. Read when the trampoline is first built.
+    # first use. Read when the trampoline is first built. The auto-tune files are under it too,
+    # unless PRIMUS_TURBO_AUTOTUNE_CACHE says otherwise.
     "PRIMUS_TURBO_CACHE": lambda: os.getenv(
         "PRIMUS_TURBO_CACHE", os.path.expanduser("~/.cache/primus_turbo")
     ),
