@@ -139,7 +139,7 @@ def quantize_fp8_h16_weight_shard_impl(
     fp4, fp8 = float4_e2m1fn_x2, float8_e4m3
     if h16.fp8_dual_eligible(ns, k):
         # the tensorwise cast's arithmetic: a tensor division, not `448.0 / t`, which is reciprocal-then-multiply and differs by an ulp
-        scale = torch.full_like(amax, 448.0) / amax.clamp(min=1e-12)
+        scale = torch.full_like(amax, torch.finfo(fp8).max) / amax.clamp(min=1e-12)
         q, col_q, col_s, _ = h16.flydsl_quant_fp8_mxfp4_dual(w, fp4, fp8, scale)
         scale_inv = (1.0 / scale).reshape(())
     else:
