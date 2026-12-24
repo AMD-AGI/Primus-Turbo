@@ -45,11 +45,6 @@ import torch
 from flydsl.expr import arith, const_expr, rocdl
 from flydsl.expr.typing import Constexpr, T
 
-from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
-    _as_ptr,
-    _i32_table,
-    _require_gfx1250,
-)
 from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile import (
     EB,
     GFX1250_LDS_BYTES,
@@ -58,6 +53,11 @@ from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile import (
     nt_gemm_tile,
     resolve_lds_cosched,
     tile_geometry,
+)
+from primus_turbo.flydsl.mega.gfx1250.bf16.helpers import (
+    _as_ptr,
+    _i32_table,
+    _require_gfx1250,
 )
 from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import DispatchHandle
 from primus_turbo.flydsl.mega.gfx1250.ep_intranode import (
