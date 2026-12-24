@@ -317,10 +317,10 @@ def test_grouped_gemm(shape, skew):
 
 
 @on_gfx1250
-def test_grouped_gemm_upstream_path():
-    """A call the FlyDSL MX GEMMs do not take (HYBRID: E5M2 gradients, a 2-bit mantissa) runs as on main, on the
-    Triton kernels."""
-    _check_grouped_gemm(TOY, True, _config(Format.HYBRID), "TRITON", snr_min=20)
+def test_grouped_gemm_refuses_another_format():
+    """HYBRID (E5M2 gradients) has no MX GEMM on gfx1250: the call raises, no other backend runs it."""
+    with pytest.raises(NotImplementedError, match="gfx1250"):
+        _check_grouped_gemm(TOY, True, _config(Format.HYBRID), "FLYDSL")
 
 
 def _combine(rows, order, k):
@@ -490,14 +490,14 @@ def _mx_operands(dtype, packed, k=384, groups=()):
 
 
 def test_gfx1250_backends_take_mx(arch):
-    """Which backends take an MXFP8 GEMM on gfx1250: FlyDSL alone the operands in its MX GEMM layout; raw operands
-    the Triton grouped kernels, as on main, and no dense backend."""
+    """Which backends take an MXFP8 GEMM on gfx1250: FlyDSL alone, and only the operands in its MX GEMM
+    layout; no backend takes raw operands."""
     arch("gfx1250")
     mx, offs = ScalingGranularity.MX_BLOCKWISE, torch.tensor([0, 32, 64])
     keys = {}  # dispatcher -> its tune-cache key per layout
-    # raw operands in this process's E4M3 dtype (the Triton kernels'), the layout's in gfx1250's
+    # raw operands in this process's E4M3 dtype, the layout's in gfx1250's
     for packed, dtype, want in (
-        (False, float8_e4m3, [set(), {"TRITON"}, {"TRITON"}]),
+        (False, float8_e4m3, [set()] * 3),
         (True, torch.float8_e4m3fn, [{"FLYDSL"}] * 3),
     ):
         a, sa, b, sb = _mx_operands(dtype, packed)

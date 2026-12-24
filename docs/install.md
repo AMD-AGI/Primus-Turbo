@@ -46,7 +46,7 @@ pip3 install --no-build-isolation "primus-turbo[pytorch]==0.8.0" \
 ### Install from Source
 
 ```bash
-git clone -b refactor/turbo-gemm-core-cells https://github.com/AMD-AGI/Primus-Turbo.git
+git clone -b refactor/kernel-cell https://github.com/AMD-AGI/Primus-Turbo.git
 cd Primus-Turbo
 
 # Install build/runtime dependencies first
@@ -66,7 +66,7 @@ PRIMUS_TURBO_FRAMEWORK="JAX" pip3 install --no-build-isolation ".[jax]"
 pip3 install --no-build-isolation "git+https://github.com/AMD-AGI/Primus-Turbo.git"
 
 # Install from a specific branch
-pip3 install --no-build-isolation "git+https://github.com/AMD-AGI/Primus-Turbo.git@refactor/turbo-gemm-core-cells"
+pip3 install --no-build-isolation "git+https://github.com/AMD-AGI/Primus-Turbo.git@refactor/kernel-cell"
 ```
 
 > Note:

@@ -1598,14 +1598,15 @@ def test_packaging_covers_every_file_of_the_cells_and_components():
     for cell in kernels.discover()[0]:
         for path in cell.path.rglob("*"):
             skip = "__pycache__" in path.parts or _build.PREBUILT in path.parts or not path.is_file()
-            if not skip and path not in covered:
+            if not skip and not _cell._generated_by_hipify(path) and path not in covered:
                 missing.append(path.relative_to(root).as_posix())
     harnesses = [p for p in root.glob("kernels/*/_harness/*") if p.name != "__pycache__"]
     assert harnesses
     missing += [p.relative_to(root).as_posix() for p in harnesses if p not in covered]
     for component in _cell.component_paths():
         for path in (root / "common" / component).rglob("*"):
-            packaged = path.suffix == ".py"  # a component is a package: find_packages installs its modules
+            # a component is a package: find_packages installs its modules
+            packaged = path.suffix == ".py" or _cell._generated_by_hipify(path)
             if path.is_file() and "__pycache__" not in path.parts and not packaged and path not in covered:
                 missing.append(path.relative_to(root).as_posix())
     assert missing == [], missing
