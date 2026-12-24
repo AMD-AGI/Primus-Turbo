@@ -1,6 +1,6 @@
 ---
 name: develop-feature
-description: Change a public Primus-Turbo operator - its Python API and autograd (ops), its backend dispatch (pytorch/kernels), a framework binding in csrc, or a module - and wire a Kernel Cell into production. Kernels themselves are Kernel Cells and follow kernel-develop. Use when the task is the operator around a kernel, not the kernel.
+description: Change a public Primus-Turbo operator - its Python API and autograd (ops), its backend dispatch (pytorch/kernels), a framework binding (pytorch/bindings, jax/bindings), or a module - and wire a Kernel Cell into production. Kernels themselves are Kernel Cells and follow kernel-develop. Use when the task is the operator around a kernel, not the kernel.
 ---
 
 # Changing an Operator in Primus-Turbo
@@ -15,7 +15,7 @@ what surrounds it.
 1. The math or speed of a kernel            → its Cell (kernel-develop), nothing here.
 2. Which kernel a backend runs, or when      → pytorch/kernels/<operator>/*_impl.py
 3. Arguments, autograd, quantization flow    → pytorch/ops/<operator>.py
-4. A native binding or a library launcher    → csrc/pytorch, csrc/jax, csrc/kernels  (rebuild)
+4. A native binding or a library launcher    → pytorch/bindings, jax/bindings, common/hip  (rebuild)
 5. A layer for model code                    → pytorch/modules
 ```
 
@@ -47,15 +47,16 @@ code it replaces is deleted in the same PR, the operator's tests pass on the GPU
 are timed in one run. A Cell enters only with current evidence (`python -m primus_turbo.kernels
 evidence`).
 
-## `csrc/`: bindings and launchers (rebuild)
+## Bindings and launchers (rebuild)
 
-1. Declare the host function and its `_meta` twin in `csrc/pytorch/extensions.h`.
-2. Register it in `csrc/pytorch/bindings_pytorch.cpp`: the schema, the CUDA implementation, the
+1. Declare the host function and its `_meta` twin in `primus_turbo/pytorch/bindings/extensions.h`.
+2. Register it in `primus_turbo/pytorch/bindings/bindings_pytorch.cpp`: the schema, the CUDA implementation, the
    Meta shape function.
 3. Call it as `torch.ops.primus_turbo_cpp_extension.<name>`.
 
 The templates of the CK and hipBLASLt launchers are components (`primus_turbo/common/hip`); a native
-kernel's source lives in its Cell and the extension compiles it from there. Rebuild with
+kernel's source lives in its Cell, which lists its compile units under `sources` in its manifest: the
+build compiles what the manifests list, and `setup.py` has no source list. Rebuild with
 `GPU_ARCHS=<arch> pip install --no-build-isolation -e . -v`.
 
 ## After the change

@@ -464,6 +464,13 @@ def _build_errors(manifest):
     return errors
 
 
+def _patterns(manifest):
+    """The ``sources`` of a manifest, or nothing when they are not a list of strings (reported by
+    the validation of that manifest)."""
+    sources = manifest.get("sources")
+    return sources if _strings(sources) else []
+
+
 def _unit_files(base, patterns):
     """The files that ``sources`` names under ``base``: paths, or glob patterns of one directory."""
     files = []
@@ -506,14 +513,22 @@ def native_units(root=PACKAGE_ROOT):
     ID; ``option`` the build option of a component, or None. The build of the package compiles
     exactly these into its kernels library, so a new Cell or component joins it by its manifest."""
     root, units = Path(root), []
+
+    def _yaml_or_empty(path):  # a manifest that cannot be read is reported where it is validated
+        try:
+            manifest = _yaml(path)
+        except CellError:
+            return {}
+        return manifest if isinstance(manifest, dict) else {}
+
     for component in component_paths(root):
-        manifest = _yaml(root / COMMON / component / COMPONENT) or {}
-        for file in _unit_files(root / COMMON / component, manifest.get("sources") or []):
+        manifest = _yaml_or_empty(root / COMMON / component / COMPONENT)
+        for file in _unit_files(root / COMMON / component, _patterns(manifest)):
             units.append((file, f"{COMMON}/{component}", manifest.get("option")))
     for manifest_file in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
-        manifest = _yaml(manifest_file) or {}
+        manifest = _yaml_or_empty(manifest_file)
         kernel_id = manifest_file.parent.relative_to(root / KERNELS).as_posix()
-        for file in _unit_files(manifest_file.parent, manifest.get("sources") or []):
+        for file in _unit_files(manifest_file.parent, _patterns(manifest)):
             units.append((file, kernel_id, None))
     return units
 
@@ -526,6 +541,29 @@ def native_include_dirs(root=PACKAGE_ROOT):
         root / COMMON / component
         for component in component_paths(root)
         if any(p.suffix in NATIVE_SUFFIXES for p in (root / COMMON / component).rglob("*") if p.is_file())
+    ]
+
+
+def package_files(root=PACKAGE_ROOT):
+    """What a package of ``root`` must carry besides its Python packages, relative to ``root``: the
+    files of the Cells (their directories are not packages), the harnesses, and what a component
+    holds besides modules. File by file, because a build writes beside the sources: what hipify
+    generates (``x_hip.h``, ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
+    root = Path(root)
+    files = [root / KERNELS / "README.md", root / COMMON / "README.md"]
+    files += sorted((root / KERNELS).glob("*/README.md"))
+    files += sorted((root / KERNELS).glob(f"*/{HARNESS}/*.py"))
+    for manifest in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
+        files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
+    for component in component_paths(root):
+        files += sorted(p for p in (root / COMMON / component).rglob("*") if p.is_file() and p.suffix != ".py")
+    return [
+        f.relative_to(root).as_posix()
+        for f in files
+        if f.is_file()
+        and not {"__pycache__", "_built"} & set(f.parts)
+        and f.suffix not in (".pyc", ".so")
+        and not _generated_by_hipify(f)
     ]
 
 

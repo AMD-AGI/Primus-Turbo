@@ -4,7 +4,7 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// Torch entry points for the MXFP6 packer (csrc/kernels/quantization/quantization_mxfp6_gfx950.cu).
+// Torch entry points for the MXFP6 packer (primus_turbo/common/hip/quantization/quantization_mxfp6_gfx950.cu).
 //
 // The kernel is built only when gfx950 is an offload arch, so these entry points sit behind the
 // same condition (BUILD_MXFP6_BACKEND); otherwise they would reference a kernel nothing defined.

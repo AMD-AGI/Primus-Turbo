@@ -7,7 +7,7 @@
 """Manifest of gfx1250 (MI455X): the code Primus-Turbo has for it and the features built on it.
 
 Data only; importing it imports nothing else. ``tools/check_arch_layout.py`` (pre-commit) checks
-that everything listed exists and that every path under ``primus_turbo/`` and ``csrc/`` whose name
+that everything listed exists and that every path under ``primus_turbo/`` whose name
 carries the ``gfx1250`` tag is listed here, so this file stays the complete answer to "where is the
 gfx1250 code". A new gfx1250 FlyDSL kernel goes in ``primus_turbo/flydsl/<op>/gfx1250/``; register
 it here in the pull request that adds it.

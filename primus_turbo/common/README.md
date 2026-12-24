@@ -27,8 +27,9 @@ Code shared across Primus-Turbo. Two kinds of things live here:
 | `triton/tuning` | Host-side choice of tile sizes from the hardware limits (origami), and the scope that sets the AMD compiler knobs of Triton for one compilation |
 
 A component is found by its `component.yaml`; `python -m primus_turbo.kernels check` verifies each.
-The `hip` components are the only source of their headers: all of `csrc` compiles
-them, so a change to one rebuilds, and may change, every HIP kernel.
+The `hip` components are the only source of their headers, and a component that lists `sources`
+in its `component.yaml` has those compile units built into the kernels library of the package: a
+change to one rebuilds, and may change, every HIP kernel.
 
 ```text
 primus_turbo/common/

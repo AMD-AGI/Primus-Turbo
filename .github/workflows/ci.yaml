@@ -224,13 +224,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Only HIP sources and the build configuration reach the fat binary: a PR that changes none of them
+          # Only native sources (anywhere in the package) and the build configuration reach the fat binary: a PR that changes none of them
           # skips the multi-arch build. A failed lookup runs it.
           run=1
           if [[ "${{ github.event_name }}" == "pull_request" ]] &&
             files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename') &&
             [[ -n "${files}" ]] &&
-            ! grep -qP '^(csrc|tools|3rdparty)/|^(setup\.py|pyproject\.toml|requirements\.txt|\.gitmodules)$|^\.github/workflows/ci\.yaml$' <<< "${files}"; then
+            ! grep -qP '^(tools|3rdparty)/|^primus_turbo/.*\.(cu|cuh|cpp|cc|h|hpp|yaml)$|^(setup\.py|MANIFEST\.in|pyproject\.toml|requirements\.txt|\.gitmodules)$|^\.github/workflows/ci\.yaml$' <<< "${files}"; then
             run=0
           fi
           echo "run=${run}" >> "$GITHUB_OUTPUT"
@@ -295,8 +295,8 @@ jobs:
             files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename') &&
             [[ -n "${files}" ]]; then
             skip='\.md$|^docs/|^agent/|^\.cursor/|^benchmark/|^\.github/(?!workflows/ci\.yaml$|scripts/)|_gfx942\.(cu|hip)$'
-            grep -qvP "${skip}|^(csrc|primus_turbo|tests)/jax/" <<< "${files}" || run=0
-            grep -qvP "${skip}|^(csrc|primus_turbo|tests)/pytorch/" <<< "${files}" || jax=0
+            grep -qvP "${skip}|^(primus_turbo|tests)/jax/" <<< "${files}" || run=0
+            grep -qvP "${skip}|^(primus_turbo|tests)/pytorch/" <<< "${files}" || jax=0
           fi
           echo "run=${run}" >> "$GITHUB_OUTPUT"
           echo "jax=${jax}" >> "$GITHUB_OUTPUT"

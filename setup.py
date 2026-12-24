@@ -117,26 +117,9 @@ def check_submodules():
 def kernel_cell_package_data():
     """The files of the Cells, the components and the harnesses that are not Python modules of a
     package (a Cell's directories have no __init__.py, so find_packages does not see them), relative
-    to primus_turbo/. Listed file by file: what hipify writes beside a source (x_hip.h, x.hip) and
-    the caches of a run are not part of a Cell. tests/pytorch/core/test_kernel_cell.py holds this to
-    the files on disk."""
-    package = PROJECT_ROOT / "primus_turbo"
-    skipped = ("__pycache__", "_built")
-    files = [package / "kernels" / "README.md", package / "common" / "README.md"]
-    files += sorted((package / "kernels").glob("*/README.md"))
-    files += sorted((package / "kernels").glob("*/_harness/*.py"))
-    for cell in sorted((package / "kernels").glob("*/*/*/manifest.yaml")):
-        files += sorted(p for p in cell.parent.rglob("*") if p.is_file())
-    for component in sorted((package / "common").rglob("component.yaml")):
-        files += sorted(p for p in component.parent.rglob("*") if p.is_file() and p.suffix != ".py")
-    return [
-        f.relative_to(package).as_posix()
-        for f in files
-        if f.is_file()
-        and not any(part in skipped for part in f.parts)
-        and f.suffix not in (".pyc", ".so")
-        and not CELL_METADATA._generated_by_hipify(f)
-    ]
+    to primus_turbo/: primus_turbo.kernels._cell.package_files lists them file by file, and
+    tests/pytorch/core/test_kernel_cell.py holds that list to the files on disk."""
+    return CELL_METADATA.package_files(PROJECT_ROOT / "primus_turbo")
 
 
 def build_kernel_cells(offload_arch_list):

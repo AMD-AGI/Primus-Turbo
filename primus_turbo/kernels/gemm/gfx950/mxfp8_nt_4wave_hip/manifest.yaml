@@ -37,7 +37,7 @@ benchmarks: [benchmark/bench.py]
 description: >-
   The Turbo MXFP8 GEMM of production's TURBO backend (turbo_gemm_fp8, MX_BLOCKWISE): the
   256x256x128 tile, 16x16x128 MFMA, 4-wave HIP kernel and its scale preshuffle, as a Cell with
-  its own library. The only source of that kernel: csrc/kernels/gemm/turbo_gemm.cu includes
+  its own library. The only source of that kernel: src/turbo_gemm.cu (compiled into the kernels library of the package, see sources) includes
   src/launch.h, so production's TURBO backend runs it from the extension of the package,
   whatever PRIMUS_TURBO_KERNEL_CELLS says, with a workspace tensor allocated per call and without the upper bound on m, n
   and k. The library of the Cell keeps a workspace per stream.

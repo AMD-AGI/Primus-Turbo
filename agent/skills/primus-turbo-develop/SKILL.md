@@ -1,6 +1,6 @@
 ---
 name: primus-turbo-develop
-description: Develop, debug and validate the Primus-Turbo operators (dense GEMM, grouped GEMM and their quantizers) on AMD GPUs. Covers the build, the layers a call passes through (ops, backend dispatch, Kernel Cells, components, csrc), the backend system, and how to verify accuracy and performance through the public operators. Use it for build problems, for a change to a public operator or to dispatch, and as the map before kernel work.
+description: Develop, debug and validate the Primus-Turbo operators (dense GEMM, grouped GEMM and their quantizers) on AMD GPUs. Covers the build, the layers a call passes through (ops, backend dispatch, Kernel Cells, components, framework bindings), the backend system, and how to verify accuracy and performance through the public operators. Use it for build problems, for a change to a public operator or to dispatch, and as the map before kernel work.
 ---
 
 # Primus-Turbo Development Guide
@@ -42,17 +42,17 @@ GPU_ARCHS=gfx942 pip install --no-build-isolation -e . -v
 | You changed | Rebuild needed? |
 |-------------|-----------------|
 | Python / Triton (`primus_turbo/**.py`) | No (editable install picks it up immediately) |
-| C++ / HIP (`csrc/**`) or op schema in `bindings_pytorch.cpp` | Yes: re-run the editable install command |
+| C++ / HIP (any `.cu`, `.cpp`, `.h`, `.cuh` under `primus_turbo/`), a `sources` list in a manifest, or an op schema in `bindings_pytorch.cpp` | Yes: re-run the editable install command |
 
-Arch-specialized sources are filtered by filename suffix: `*_gfx942.{cu,hip}` and `*_gfx950.{cu,hip}` compile only when that arch is in `GPU_ARCHS` (see `setup.py: filter_files_by_arch`). gfx1250 code carries the `gfx1250` tag in its file or directory name and is listed in the architecture manifest `primus_turbo/arch/gfx1250.py`; `tools/check_arch_layout.py` (pre-commit) fails for a tagged path that is not listed (see `CONTRIBUTING.md`, *Architecture-specific kernels*). Zero (`csrc/kernels/zero`) builds for one arch per build, gfx1250 if listed else gfx950 (`setup.py: zero_arch`), and its `gfx1250/` / `gfx950/` directories build for that arch only.
+Arch-specialized sources are filtered by path: a unit under an `<arch>/` directory (a Cell's), or named `*_gfx942.{cu,hip}` / `*_gfx950.{cu,hip}`, compiles only when that arch is in `GPU_ARCHS` (see `setup.py: filter_files_by_arch`). gfx1250 code carries the `gfx1250` tag in its file or directory name and is listed in the architecture manifest `primus_turbo/arch/gfx1250.py`; `tools/check_arch_layout.py` (pre-commit) fails for a tagged path that is not listed (see `CONTRIBUTING.md`, *Architecture-specific kernels*).
 
 ### Build artifacts (3 layers, kernel lib decoupled from frontends)
 
 | Artifact | Source | Notes |
 |----------|--------|-------|
-| `libprimus_turbo_kernels.so` | `csrc/kernels/` | All HIP/CK/hipBLASLt/turbo kernels, frontend-agnostic |
-| `primus_turbo.pytorch._C` | `csrc/pytorch/` | PyTorch bindings, links the `.so` above |
-| `primus_turbo.jax._C` | `csrc/jax/` | JAX bindings (`PRIMUS_TURBO_FRAMEWORK=JAX`) |
+| `libprimus_turbo_kernels.so` | the `sources` of every Cell (`manifest.yaml`) and component (`component.yaml`) | All HIP/CK/hipBLASLt/turbo kernels, frontend-agnostic; no source list in `setup.py` |
+| `primus_turbo.pytorch._C` | `primus_turbo/pytorch/bindings/` | PyTorch bindings, links the `.so` above |
+| `primus_turbo.jax._C` | `primus_turbo/jax/bindings/` | JAX bindings (`PRIMUS_TURBO_FRAMEWORK=JAX`) |
 
 ### Key environment variables
 
@@ -79,7 +79,7 @@ primus_turbo/kernels/<op>/<arch>/<cell>   Kernel Cells: one kernel each, with te
 primus_turbo/kernels/<op>/_harness    reference, tolerances and timing shared by the Cells of a signature
 primus_turbo/common/<tech>/<component>    what several Cells are built from
 primus_turbo/flydsl, triton           kernels that are not Cells yet (changed in place, nothing added)
-csrc                                  native extension: bindings, CK / hipBLASLt launchers, quantization
+primus_turbo/pytorch/bindings, jax/bindings   C++: operator registration and tensor conversion
 ```
 
 A call goes `ops` → dispatcher → backend → the entry of a Cell. The entry a backend runs is the one
@@ -91,7 +91,7 @@ the Cell's tests check; do not add a second implementation behind an operator.
 |---|---|---|---|---|---|
 | Dense GEMM | `gemm.py`, `gemm_fp8.py`, `gemm_fp6.py`, `gemm_fp4.py` | `gemm/` | `kernels/gemm/` | `ops/test_gemm*.py` | `bench_gemm_turbo.py` |
 | Grouped GEMM | `grouped_gemm.py`, `grouped_gemm_fp8.py`, `grouped_gemm_fp4.py` | `grouped_gemm/` | `kernels/grouped_gemm/` | `ops/test_grouped_gemm*.py`, `tests/jax` | `bench_grouped_gemm_turbo.py` |
-| Quantization | `quantization.py` | `quantization/` | `common/*/quantization`, `csrc/kernels/quantization` | `ops/test_quantization*.py` | — |
+| Quantization | `quantization.py` | `quantization/` | `common/*/quantization` (`common/hip/quantization` is the native one) | `ops/test_quantization*.py` | — |
 
 `python -m primus_turbo.kernels list` prints the Cells of this checkout.
 
@@ -102,7 +102,7 @@ Each operator registers several backends and picks one per call: a pin in code, 
 
 | Backend | Kernels |
 |---|---|
-| `HIPBLASLT`, `CK` | library kernels, through launchers in `csrc` |
+| `HIPBLASLT`, `CK` | library kernels, through launchers in `common/hip` |
 | `TRITON` | Triton kernels |
 | `FLYDSL`, `FLYDSL_HYBRID` | FlyDSL kernels |
 | `TURBO` | HIP kernels of this repository |

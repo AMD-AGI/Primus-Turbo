@@ -35,7 +35,7 @@ tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
 description: >-
   The hipBLASLt GEMM that production uses for BackendType.HIPBLASLT, as a Cell of its own: the
-  matmul call of csrc/kernels/gemm/hipblaslt_gemm.cu without the low-precision scale branch, in a
+  matmul call of common/hip/hipblaslt_matmul/hipblaslt_gemm.cu without the low-precision scale branch, in a
   library that this Cell builds, with a C entry per layout instead of a torch custom operator.
   It keeps its own handle and workspace instead of torch's handle and a workspace tensor per
   call. The matmul is
@@ -45,7 +45,7 @@ provenance:
   upstream: Primus-Turbo
   upstream_revision: 2875775c
   upstream_paths:
-    - csrc/kernels/gemm/hipblaslt_gemm.cu
+    - common/hip/hipblaslt_matmul/hipblaslt_gemm.cu
     - csrc/pytorch/gemm/hipblaslt_gemm.cpp
   changes: >-
     bf16, fp16 and fp32 with an output of the operands' precision, beta = 0, out always given; C entries per layout instead of transpose

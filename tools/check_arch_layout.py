@@ -14,7 +14,7 @@ For every architecture that has a manifest:
   * everything the manifest lists exists: the modules of ``KERNELS`` and ``IMPLS``, the paths of
     ``SOURCES`` (a file, or a directory with what is under it; build products under
     ``primus_turbo/lib`` excepted), and every name and symbol ``FEATURES`` refers to;
-  * every tracked path under ``primus_turbo/`` and ``csrc/`` whose name carries the architecture's
+  * every tracked path under ``primus_turbo/`` whose name carries the architecture's
     tag is listed: the tag is a whole segment of a file or directory name, segments being
     separated by ``_`` or ``.`` (``gemm/gfx1250/``, ``gemm_flydsl_gfx1250_impl.py``).
     The ``__init__.py`` of a directory named after the architecture goes with what the manifest
@@ -36,7 +36,7 @@ architecture in its own ``manifest.yaml``, which ``python -m primus_turbo.kernel
 to its directory, so adding one edits no shared file.
 
 ``--list`` prints what each manifest claims. Exits 1 if anything is reported, 2 when it is not run
-in a source tree (next to an installed package there is no ``csrc/`` to check). Imports nothing of
+in a source tree (an installed package is not checked: its tree is not a git checkout). Imports nothing of
 Primus-Turbo: the manifests are data-only modules, loaded by path.
 """
 
@@ -52,7 +52,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG = "primus_turbo"
-CHECKED_TREES = ("primus_turbo/", "csrc/")
+CHECKED_TREES = ("primus_turbo/",)
 FLYDSL_TREE = "primus_turbo/flydsl/"  # here no file name carries the tag either: <op>/<arch>/...
 BUILD_PRODUCTS = ("primus_turbo/lib/",)
 CELL_TREE = "primus_turbo/kernels/"  # Kernel Cells: checked by primus_turbo.kernels, not listed here
@@ -297,11 +297,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--list", action="store_true", help="print what each manifest claims")
     args = parser.parse_args(argv)
-    if not all((REPO_ROOT / tree).is_dir() for tree in CHECKED_TREES):
-        # e.g. next to an installed package (tools/ is installed with it, csrc/ is not): the manifests'
-        # sources are not there to be checked
+    if not (REPO_ROOT / "setup.py").is_file() or not all((REPO_ROOT / tree).is_dir() for tree in CHECKED_TREES):
+        # e.g. next to an installed package (tools/ is installed with it, setup.py is not)
         print(
-            f"{REPO_ROOT} is not a Primus-Turbo source tree (it lacks one of {', '.join(CHECKED_TREES)})",
+            f"{REPO_ROOT} is not a Primus-Turbo source tree (it lacks setup.py or {', '.join(CHECKED_TREES)})",
             file=sys.stderr,
         )
         return 2

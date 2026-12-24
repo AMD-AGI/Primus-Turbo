@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build of gemm/gfx950/fp8_tensorwise_ck, run by `python -m primus_turbo.kernels build` in the
-# Cell directory. The flags are those setup.py gives the CK sources of csrc/kernels, for one arch.
+# Cell directory. The flags are those setup.py gives the CK sources of the package, for one arch.
 set -euo pipefail
 
 CK="$THIRD_PARTY/composable_kernel/include"

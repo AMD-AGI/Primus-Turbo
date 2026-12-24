@@ -34,7 +34,7 @@ benchmarks: [benchmark/bench.py]
 description: >-
   The hipBLASLt MXFP8 GEMM that production uses for BackendType.HIPBLASLT with MX block scales
   (hipblaslt_gemm_fp8, MX_BLOCKWISE), as a Cell of its own: the matmul call of
-  csrc/kernels/gemm/hipblaslt_gemm.cu with the E8M0 vector scale mode, in a library that this
+  common/hip/hipblaslt_matmul/hipblaslt_gemm.cu with the E8M0 vector scale mode, in a library that this
   Cell builds. An fp32 output and accumulation into out are other contracts and not in this Cell. The matmul is
   the component hip/hipblaslt_matmul, which production calls too.
 provenance:
@@ -42,7 +42,7 @@ provenance:
   upstream: Primus-Turbo
   upstream_revision: 2875775ce089f7353838f51f1e79dc6a8e788e4d
   upstream_paths:
-    - csrc/kernels/gemm/hipblaslt_gemm.cu
+    - common/hip/hipblaslt_matmul/hipblaslt_gemm.cu
     - csrc/pytorch/gemm/hipblaslt_gemm.cpp
   changes: >-
     bf16 and fp16 output, beta = 0, out always given; one C entry; own hipBLASLt handle

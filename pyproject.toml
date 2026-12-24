@@ -3,6 +3,7 @@ requires = [
     "setuptools==69.5.1",
     "setuptools_scm[toml]>=8",
     "wheel",
+    "pyyaml",  # setup.py reads the manifests of Cells and components for what to compile
 ]
 build-backend = "setuptools.build_meta"
 

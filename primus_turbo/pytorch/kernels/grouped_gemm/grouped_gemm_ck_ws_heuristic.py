@@ -23,7 +23,7 @@ the 288-shape Primus-Turbo MoE bench:
 (``tpc`` = total_tiles / num_cus, the "tiles per CU" workload density.)
 
 This module must stay in sync with ``NUM_XCDS_WS`` in
-``csrc/kernels/grouped_gemm/grouped_gemm_kernel_ws.hpp``.
+``primus_turbo/common/hip/ck_grouped_gemm/grouped_gemm_kernel_ws.hpp``.
 """
 
 from __future__ import annotations

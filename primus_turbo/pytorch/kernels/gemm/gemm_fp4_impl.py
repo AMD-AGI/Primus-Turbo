@@ -99,7 +99,7 @@ class GEMMFP4HipBLASLtBackend(KernelBackend):
         **kwargs,
     ) -> bool:
         # HipBLASLt vendor wrapper has no preshuffle plumbing (see
-        # csrc/kernels/gemm/hipblaslt_gemm.cu) and would silently produce
+        # primus_turbo/common/hip/hipblaslt_matmul/hipblaslt_gemm.cu) and would silently produce
         # garbage on AITER-preshuffled inputs. Refuse the layout cleanly.
         if preshuffled:
             return False

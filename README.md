@@ -71,11 +71,11 @@ reproduces it. The shapes of whole models through the public operators:
 
 ```text
 primus_turbo/
-  pytorch/   jax/      # public operators, autograd, backend dispatch
+  pytorch/   jax/      # public operators, autograd, backend dispatch, framework bindings (C++)
   kernels/             # Kernel Cells: <operator>/<arch>/<cell>/, and each operator's harness
   common/              # components several Cells are built from, and package utilities
   flydsl/   triton/    # kernels that are not Cells yet (see Architecture)
-csrc/                  # native extension: bindings, library launchers, quantization primitives
+tools/  setup.py       # build: compiles what the manifests of Cells and components list
 tests/                 # public operators and tooling; a Cell's own tests are in the Cell
 benchmark/             # model shapes through the public operators
 docs/                  # usage, architecture, install, environment variables

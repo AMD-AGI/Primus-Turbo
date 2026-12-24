@@ -1,42 +1,127 @@
 # Architecture
 
-Primus-Turbo is organised around two operator families, dense GEMM and grouped GEMM, and around one
-unit of kernel work, the **Kernel Cell**. This page says where each kind of code lives, how a call
-reaches a kernel, and how a kernel is developed, tested and benchmarked.
+Primus-Turbo has two operator families, dense GEMM and grouped GEMM, and one unit of kernel work,
+the **Kernel Cell**. This page answers three questions in order: where code lives, how it is
+built, and how it is used. The rest explains the Cell, its tests and its benchmarks.
 
-## The path of a call
+## 1. Layout
 
 ```text
-turbo.ops.gemm / grouped_gemm (+ _fp8, _fp6, _fp4)      primus_turbo/pytorch/ops/        public API, autograd
-        │                                                primus_turbo/jax/lax/            (grouped GEMM)
-        ▼
-backend dispatch                                         primus_turbo/pytorch/kernels/<operator>/*_impl.py
-  a pin in code > PRIMUS_TURBO_*_BACKEND > auto-tune     primus_turbo/pytorch/core/backend.py
-  > the operator's default
-        ▼
-a kernel                                                 primus_turbo/kernels/<operator>/<arch>/<cell>/src/
-        ▼
-device primitives, library launchers                     primus_turbo/common/<technology>/<component>/
+primus_turbo/
+  pytorch/                          the PyTorch front end
+    ops/  modules/                  public operators and layers (turbo.ops.gemm ...), autograd
+    kernels/<operator>/             backend dispatch: which kernel takes a call
+    core/                           backend registry, auto-tune, quantization configs
+    bindings/                       C++: registers the torch operators, converts their tensors
+  jax/                              the JAX front end
+    lax/  primitive/  core/         public functions and JAX primitives
+    bindings/                       C++: the FFI handlers
+  kernels/                          Kernel Cells and the tools that read them
+    <operator>/_harness/            what correct means and how time is measured, per call signature
+    <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
+  common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
+  flydsl/  triton/                  kernels that are not Cells yet (the end of this page)
+  arch/  capabilities.py            what each architecture has, for other repositories to ask
+tests/                              the public operators and the tooling
+benchmark/                          the GEMMs of whole models through the public operators
+tools/  setup.py  MANIFEST.in       build and packaging
+3rdparty/                           Composable Kernel (submodule)
+docs/  agent/skills/                documentation; skills for coding agents
 ```
+
+Every source file has one owner, and it is changed in its owner's directory:
+
+| Code | Owner |
+|---|---|
+| a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
+| source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
+| registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
+| the public API, autograd, and the choice of a kernel | the front end: `pytorch/ops`, `pytorch/kernels`, `jax/lax` |
+
+There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,
+and the build finds them there.
+
+## 2. Build
+
+```text
+pip install --no-build-isolation .        (-e . for development; python setup.py build_ext --inplace)
+   │
+   ├─ libprimus_turbo_kernels.so      every compile unit that a Cell's manifest.yaml or a component's
+   │                                  component.yaml lists under `sources`
+   ├─ primus_turbo/pytorch/_C*.so     primus_turbo/pytorch/bindings/**, linked against the library
+   └─ primus_turbo/jax/_C*.so         primus_turbo/jax/bindings/**   (PRIMUS_TURBO_FRAMEWORK=JAX)
+```
+
+- **No source list in `setup.py`.** A Cell or a component joins the build by naming its compile
+  units in its own manifest (`sources: [src/x.cu]`); everything else native in its directory is a
+  header. `python -m primus_turbo.kernels check` refuses a unit that is declared twice and two
+  headers of one name. A new native kernel therefore changes no build file.
+- **Includes.** A component's headers are included by file name (every component directory is an
+  include directory). A binding names a Cell's header by its path from the repository root.
+- **Architectures.** `GPU_ARCHS="gfx942;gfx950"` chooses the targets (default: the GPUs of the
+  machine). A unit under an `<arch>/` directory, or named `*_<arch>.cu`, is compiled only when
+  that architecture is a target.
+- **Options.** `PRIMUS_TURBO_BUILD_CK=0` leaves out the components that name `option: ck`.
+- **Python kernels** (Triton, FlyDSL) are not built: they compile on their first call.
+- **Packages.** The sdist carries every native source under `primus_turbo/`; a wheel carries the
+  three libraries, the Python, and the manifests, tests and benchmarks of the Cells.
+
+All variables: [Environment variables](./env.md). Every install method: [Install](./install.md).
+
+## 3. Use
+
+**Call an operator.** This is the public interface, and the only one a model needs:
+
+```python
+import torch
+import primus_turbo.pytorch as turbo
+
+y = turbo.ops.gemm(a, w, trans_b=True)               # a [M, K] @ w [N, K].T
+y = turbo.ops.grouped_gemm(a, w, group_lens, trans_b=True)
+```
+
+Operands, precisions and gradients of each operator: [Dense GEMM](./operators/gemm.md),
+[Grouped GEMM](./operators/grouped_gemm.md).
+
+**Choose the kernel.** By default each operator runs its default backend. A process, or a block of
+code, can pin a backend or let each shape find its fastest kernel:
+
+```bash
+PRIMUS_TURBO_GEMM_BACKEND=BF16:TRITON,FP8:CK    # pin per precision
+PRIMUS_TURBO_AUTO_TUNE=1                         # time the candidates of each shape once
+PRIMUS_TURBO_DISPATCH_REPORT=report.json         # which kernel ran each shape
+```
+
+**Call one kernel.** A Cell is callable by its ID, without the dispatch, for measurements and for
+code that has already chosen:
+
+```python
+from primus_turbo import kernels
+
+gemm_nt = kernels.entry("gemm/gfx950/bf16_persistent_triton", "nt")
+gemm_nt(a, w, out)                                    # the contract is in the Cell's manifest
+```
+
+**Work on a kernel.** `python -m primus_turbo.kernels` is the tool: `list`, `new`, `check`,
+`explain`, `run`, `test`, `bench`, `evidence`. The table is under
+[Working on a kernel](#working-on-a-kernel).
+
+## One call, end to end
+
+`turbo.ops.gemm(a, w, trans_b=True)` with bf16 operands on gfx950 and `PRIMUS_TURBO_GEMM_BACKEND=BF16:TRITON`:
+
+| Step | Where |
+|---|---|
+| public operator, autograd | `primus_turbo/pytorch/ops/gemm.py` |
+| the backend that takes the call | `GEMMTritonBackend` in `primus_turbo/pytorch/kernels/gemm/gemm_impl.py` |
+| the Cell it runs | `gemm/gfx950/bf16_persistent_triton`, entry `src/entry.py:gemm_into` |
+| the kernel and its launch configuration | the Cell's `src/gemm_kernel.py`, `src/origami_select.py`, `src/knobs.py` |
+| its tests | the Cell's `tests/test_correctness.py`: `python -m primus_turbo.kernels test gemm/gfx950/bf16_persistent_triton` |
+| its benchmark | the Cell's `benchmark/bench.py`: `python -m primus_turbo.kernels bench gemm/gfx950/bf16_persistent_triton` |
 
 The entry a backend calls is the entry its Cell's tests check and its benchmark times: there is no
 second implementation behind the public operator. A backend never passes a call it accepted to
 another kernel; what a kernel cannot take, it refuses.
-
-## Where things live
-
-| Directory | Holds | Changes when |
-|---|---|---|
-| `primus_turbo/pytorch/ops`, `modules` | public operators and layers, autograd | the public API changes |
-| `primus_turbo/pytorch/kernels` | backends and their `can_handle`, dispatch per operator | a kernel enters or leaves production |
-| `primus_turbo/pytorch/core` | backend registry and auto-tune, quantization configs | rarely |
-| `primus_turbo/jax` | JAX bindings of grouped GEMM and quantization | the JAX API changes |
-| `primus_turbo/kernels/<operator>/_harness` | what correct means and how time is measured, per call signature | a new signature appears |
-| `primus_turbo/kernels/<operator>/<arch>/<cell>` | one kernel: source, manifest, tests, benchmark, records | that kernel changes |
-| `primus_turbo/common/<technology>/<component>` | what several Cells are built from | a PR of its own, see [components](../primus_turbo/common/README.md) |
-| `csrc` | the native extension: framework bindings, launchers of CK and hipBLASLt, quantization, reduce, shuffle, transpose | a binding or primitive changes |
-| `primus_turbo/arch` | what each architecture has, for `primus_turbo.capabilities` | a feature other repositories ask for |
-| `tools`, `setup.py` | build, packaging, checks | rarely |
 
 ## A Kernel Cell
 
@@ -113,7 +198,7 @@ are changed in place, and a new kernel is never added beside them:
 | `primus_turbo/flydsl/gemm` | gfx950 FlyDSL dense GEMM: FP8 tensorwise, MXFP8, MXFP4, MXFP6 |
 | `primus_turbo/flydsl/grouped_gemm` | gfx950 FlyDSL grouped GEMM: FP8 tensorwise, MXFP4 |
 | `primus_turbo/triton/grouped_gemm` | Triton grouped GEMM, every precision, all architectures |
-| `csrc/kernels/gemm`, `csrc/kernels/grouped_gemm` | the launchers of CK and hipBLASLt; gfx942 and gfx1250 have no Cell around them |
+| `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm`, `common/hip/ck_grouped_gemm` and their bindings | the hipBLASLt and CK paths of production. On gfx950 six native Cells still build a library of their own around the same components (`build:` in their manifest), so those kernels have two launch paths; gfx942, gfx1250 and grouped GEMM have no Cell around them |
 
 Cells that still import from these trees declare it in `legacy_deps`. Moving one of them is a PR of
 its own: `new`, the source under `src/`, the backend pointed at the Cell's entry, the old file

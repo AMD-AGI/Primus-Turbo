@@ -5,7 +5,7 @@
  **************************************************************************************************/
 
 // One hipBLASLt matmul: descriptors, algorithm heuristic, launch. The production backends
-// (csrc/kernels/gemm/hipblaslt_gemm.cu) and the hipBLASLt Cells of kernels/gemm both call matmul(),
+// (hipblaslt_gemm.cu, beside this file) and the hipBLASLt Cells of kernels/gemm both call matmul(),
 // so what a Cell validates is what production runs. Host code only: hipBLASLt owns the device
 // kernels, and the caller owns the handle and the workspace.
 #pragma once

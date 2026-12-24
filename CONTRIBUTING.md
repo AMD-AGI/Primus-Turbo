@@ -34,13 +34,13 @@ Before contributing, please:
 ```
 Primus-Turbo/
 ├── primus_turbo/          # Python package
-│   ├── pytorch/           # public operators, autograd, backend dispatch
-│   ├── jax/               # JAX bindings
+│   ├── pytorch/           # public operators, autograd, backend dispatch, bindings/ (C++)
+│   ├── jax/               # JAX front end, bindings/ (C++)
 │   ├── kernels/           # Kernel Cells: <operator>/<arch>/<cell>/, and each operator's _harness/
 │   ├── common/            # components several Cells are built from; package utilities
 │   ├── flydsl/, triton/   # kernels that are not Cells yet
 │   └── arch/              # what each GPU architecture has (primus_turbo.capabilities)
-├── csrc/                  # native extension: bindings, library launchers, quantization
+├── tools/, setup.py       # build: compiles what the manifests of Cells and components list
 ├── tests/                 # public operators and tooling (a Cell's tests are in the Cell)
 ├── benchmark/             # model shapes through the public operators
 ├── docs/                  # usage, architecture, install

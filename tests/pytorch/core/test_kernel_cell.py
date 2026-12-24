@@ -1641,21 +1641,17 @@ def test_a_cell_names_the_harness_of_its_variant(tmp_path):
 
 
 def test_packaging_covers_every_file_of_the_cells_and_components():
-    """setup.py's KERNEL_CELL_PACKAGE_DATA against the files on disk: what find_packages does not
-    install (a Cell's directories are not packages) must match a pattern."""
-    import ast
-
+    """_cell.package_files, which setup.py installs as package data, against the files on disk: what
+    find_packages does not install (a Cell's directories are not packages) must be listed, and what
+    a build writes beside the sources must not."""
     root = Path(primus_turbo.__file__).parent
     setup_py = root.parent / "setup.py"
     if not setup_py.is_file():
         pytest.skip("not a source checkout")
-    tree = ast.parse(setup_py.read_text(encoding="utf-8"))
-    patterns = next(
-        ast.literal_eval(node.value)
-        for node in tree.body
-        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "KERNEL_CELL_PACKAGE_DATA"
-    )
-    covered = {p for pattern in patterns for p in root.glob(pattern) if p.is_file()}
+    assert "CELL_METADATA.package_files(" in setup_py.read_text(encoding="utf-8")
+    listed = _cell.package_files(root)
+    assert not [f for f in listed if f.endswith((".hip", ".pyc", ".so")) or "_hip." in f or "/_built/" in f]
+    covered = {root / f for f in listed}
     missing = []
     for cell in kernels.discover()[0]:
         for path in cell.path.rglob("*"):
@@ -1810,3 +1806,59 @@ def test_a_benchmark_is_data_for_the_one_driver(cell):
             if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == name:
                 assert set(ast.literal_eval(node.value)) <= set(known), (path, name)
     assert harness["FIELDS"]
+
+
+# ---- the one native build: compile units are named by the manifests ----
+
+
+def test_the_build_compiles_what_the_manifests_name(tmp_path):
+    """``sources`` of a component and of a Cell are the compile units of the package's kernels
+    library; a header beside them is not, and nothing else lists them."""
+    make_component(
+        tmp_path,
+        "hip/matmul",
+        files={"matmul.cu": "", "matmul.h": "", "instances/a.cu": "", "instances/b.cu": ""},
+        sources=["matmul.cu", "instances/*.cu"],
+        option="ck",
+    )
+    cell = make_cell(tmp_path, files={"src/launch.cu": "", "src/launch.h": ""}, sources=["src/launch.cu"])
+    units = [(f.relative_to(tmp_path).as_posix(), owner, option) for f, owner, option in _cell.native_units(tmp_path)]
+    assert units == [
+        ("common/hip/matmul/matmul.cu", "common/hip/matmul", "ck"),
+        ("common/hip/matmul/instances/a.cu", "common/hip/matmul", "ck"),
+        ("common/hip/matmul/instances/b.cu", "common/hip/matmul", "ck"),
+        ("kernels/gemm/gfx950/exact_4096/src/launch.cu", "gemm/gfx950/exact_4096", None),
+    ]
+    assert [d.relative_to(tmp_path).as_posix() for d in _cell.native_include_dirs(tmp_path)] == ["common/hip/matmul"]
+    assert kernels.check(tmp_path) == []
+    listed = _cell.package_files(tmp_path)
+    assert "common/hip/matmul/matmul.cu" in listed and "kernels/gemm/gfx950/exact_4096/src/launch.cu" in listed
+    # what a build writes beside the sources is neither a header of the component nor packaged
+    (tmp_path / "common/hip/matmul/matmul_hip.h").write_text("")
+    (tmp_path / "common/hip/matmul/matmul.hip").write_text("")
+    assert _cell.package_files(tmp_path) == listed and kernels.check(tmp_path) == []
+    assert cell.is_dir()
+
+
+@pytest.mark.parametrize(
+    "sources, message",
+    [
+        (["src/launch.h"], "is not a compile unit"),
+        (["src/missing.cu"], "not found"),
+        (["launch.cu"], "must be under src/"),
+        ("src/launch.cu", "must be a nonempty list"),
+        ([], "must be a nonempty list"),
+    ],
+)
+def test_sources_that_the_build_could_not_compile_are_errors(tmp_path, sources, message):
+    make_cell(tmp_path, files={"src/launch.cu": "", "src/launch.h": ""}, sources=sources)
+    errors = kernels.check(tmp_path)
+    assert len(errors) == 1 and message in errors[0], errors
+
+
+def test_two_components_cannot_hold_a_header_of_one_name(tmp_path):
+    """Components' headers are included by file name, so a name belongs to one component."""
+    make_component(tmp_path, "hip/a", files={"types.h": ""})
+    make_component(tmp_path, "hip/b", files={"types.h": ""})
+    errors = kernels.check(tmp_path)
+    assert len(errors) == 1 and "header types.h is in common/hip/a and common/hip/b" in errors[0], errors

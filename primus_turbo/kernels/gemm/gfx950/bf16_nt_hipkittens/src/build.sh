@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build of gemm/gfx950/bf16_nt_hipkittens, run by `python -m primus_turbo.kernels build` in the Cell
-# directory. The flags are those setup.py gives the device sources of csrc/kernels, for one arch.
+# directory. The flags are those setup.py gives the device sources of the package, for one arch.
 set -euo pipefail
 
 HK="$THIRD_PARTY/hipkittens/include"

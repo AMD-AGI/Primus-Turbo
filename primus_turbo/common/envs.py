@@ -226,7 +226,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # either way). Read once, at import of grouped_gemm_flydsl_fp8.
     "PRIMUS_FP8_ROW_QUANT": lambda: os.getenv("PRIMUS_FP8_ROW_QUANT", "1") != "0",
     # ================== Read by the C++ extension ==================
-    # JAX hipBLASLt grouped GEMM (csrc/jax/grouped_gemm/hipblaslt_grouped_gemm.cpp).
+    # JAX hipBLASLt grouped GEMM (primus_turbo/jax/bindings/grouped_gemm/hipblaslt_grouped_gemm.cpp).
     #
     # Rows of the tuning problem; larger M share one tuned entry. Python's tuner reads it too.
     "PRIMUS_TURBO_HB_GG_TUNE_MAX_ROWS": lambda: int(os.getenv("PRIMUS_TURBO_HB_GG_TUNE_MAX_ROWS", "131072")),

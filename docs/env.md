@@ -65,7 +65,7 @@ Variables owned by other projects (FlyDSL, Triton, and the launcher's `RANK` / `
 
 ### Read by the C++ extension
 
-JAX hipBLASLt grouped GEMM (csrc/jax/grouped_gemm/hipblaslt_grouped_gemm.cpp).
+JAX hipBLASLt grouped GEMM (primus_turbo/jax/bindings/grouped_gemm/hipblaslt_grouped_gemm.cpp).
 
 | Variable | Type | Default | Description |
 |---|---|---|---|

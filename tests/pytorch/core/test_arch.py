@@ -72,8 +72,8 @@ def test_every_listed_module_is_in_the_package():
 
 def test_the_tree_matches_the_manifests():
     checker = _PKG_DIR.parent / "tools" / "check_arch_layout.py"
-    if not checker.is_file() or not (_PKG_DIR.parent / "csrc").is_dir():
-        # an installed package: tools/ is installed next to it, the sources the manifests list are not
+    if not checker.is_file() or not (_PKG_DIR.parent / "setup.py").is_file():
+        # an installed package: tools/ is installed next to it, the source tree is not
         pytest.skip("the package is not in a source tree")
     run = subprocess.run([sys.executable, str(checker)], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
@@ -188,7 +188,7 @@ def _layout_errors(tmp_path, monkeypatch, files, kernels=None, impls=None, extra
     spec = importlib.util.spec_from_file_location("_check_arch_layout", path)
     checker = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(checker)
-    for name in ("csrc/keep.txt", "primus_turbo/arch/__init__.py", *files):
+    for name in ("setup.py", "primus_turbo/arch/__init__.py", *files):
         file = tmp_path / name
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text("")
@@ -297,23 +297,23 @@ def test_layout_check_keeps_the_tag_in_the_name_of_an_impl(tmp_path, monkeypatch
 
 def test_layout_check_wants_a_tagged_directory_to_be_the_architecture_itself(tmp_path, monkeypatch):
     # outside primus_turbo/flydsl/ a file name carries the tag, and so does a directory named gfx1250
-    sources = "SOURCES = ('csrc/kernels/x',)\n"
-    files = ["csrc/kernels/x/x_gfx1250.cu", "csrc/kernels/x/gfx1250/y/y.hip"]
+    sources = "SOURCES = ('primus_turbo/native/x',)\n"
+    files = ["primus_turbo/native/x/x_gfx1250.cu", "primus_turbo/native/x/gfx1250/y/y.hip"]
     assert _layout_errors(tmp_path, monkeypatch, files, extra=sources) == []
     # a directory that glues the tag to other text is reported, listed or not, unless the legacy list has it
-    files = ["csrc/kernels/x/gfx1250_y/y.hip"]
+    files = ["primus_turbo/native/x/gfx1250_y/y.hip"]
     errors = _layout_errors(tmp_path, monkeypatch, files, extra=sources)
     assert len(errors) == 1 and errors[0].startswith(f"{files[0]}: a directory for the gfx1250 code"), errors
-    legacy = "LEGACY_TAGGED = ('csrc/kernels/x/gfx1250_y/',)\n"
+    legacy = "LEGACY_TAGGED = ('primus_turbo/native/x/gfx1250_y/',)\n"
     assert _layout_errors(tmp_path, monkeypatch, files, extra=sources + legacy) == []
 
 
 def test_layout_check_takes_a_file_or_a_directory_as_a_source(tmp_path, monkeypatch):
-    files = ["csrc/kernels/x/x_gfx1250.cu", "csrc/kernels/x/y_gfx1250.cu", "csrc/kernels/x/gfx1250/z/z.hip"]
+    files = ["primus_turbo/native/x/x_gfx1250.cu", "primus_turbo/native/x/y_gfx1250.cu", "primus_turbo/native/x/gfx1250/z/z.hip"]
     # a directory is listed with what is under it, a file alone
-    sources = "SOURCES = ('csrc/kernels/x/x_gfx1250.cu', 'csrc/kernels/x/gfx1250')\n"
+    sources = "SOURCES = ('primus_turbo/native/x/x_gfx1250.cu', 'primus_turbo/native/x/gfx1250')\n"
     errors = _layout_errors(tmp_path, monkeypatch, files, extra=sources)
-    assert [e.split(":")[0] for e in errors] == ["csrc/kernels/x/y_gfx1250.cu"], errors
+    assert [e.split(":")[0] for e in errors] == ["primus_turbo/native/x/y_gfx1250.cu"], errors
     assert "carries the gfx1250 tag" in errors[0]
 
 
