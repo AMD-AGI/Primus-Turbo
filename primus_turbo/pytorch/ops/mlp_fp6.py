@@ -154,9 +154,9 @@ class FP6MLPMXFunction(torch.autograd.Function):
             ctx.k,
             want_b1_grad,
             ctx.default_backend,
-            ctx.triton_colsum,
             w1_main_grad is not None,
             w2_main_grad is not None,
+            ctx.triton_colsum,
         )
         # One op per buffer: the buffers are views of one gradient buffer, and the compiler clones the storage of
         # every mutated argument of an op after the first on a storage (impl module docstring)

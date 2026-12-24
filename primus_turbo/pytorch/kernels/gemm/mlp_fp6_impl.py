@@ -318,9 +318,9 @@ def _mlp_fp6_bwd(
     k: int,
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
-    triton_colsum: bool = False,
     w1_to_main_grad: bool = False,
     w2_to_main_grad: bool = False,
+    triton_colsum: bool = False,
 ):
     """Body of ``mlp_fp6_bwd_impl``; returns ``(grad_x, grad_w1, grad_b1, grad_w2, g1_col, g1_col_s, g2_col,
     g2_col_s)``: a weight gradient whose ``*_to_main_grad`` is set is empty and the packs its wgrad GEMM reads
@@ -441,9 +441,9 @@ def mlp_fp6_bwd_impl(
     k: int,
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
-    triton_colsum: bool = False,
     w1_to_main_grad: bool = False,
     w2_to_main_grad: bool = False,
+    triton_colsum: bool = False,
 ) -> Tuple[
     torch.Tensor,
     torch.Tensor,
@@ -483,9 +483,9 @@ def mlp_fp6_bwd_impl(
         k,
         want_b1_grad,
         default_backend,
-        triton_colsum,
         w1_to_main_grad,
         w2_to_main_grad,
+        triton_colsum,
     )
 
 
@@ -507,9 +507,9 @@ def _mlp_fp6_bwd_impl_fake(
     k: int,
     want_b1_grad: bool,
     default_backend: Optional[int] = None,
-    triton_colsum: bool = False,
     w1_to_main_grad: bool = False,
     w2_to_main_grad: bool = False,
+    triton_colsum: bool = False,
 ):
     m, f = y1.shape
     h = grad_out.shape[1]

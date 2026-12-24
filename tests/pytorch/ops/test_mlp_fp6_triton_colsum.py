@@ -70,7 +70,7 @@ def test_triton_colsum_reaches_the_backward_op(monkeypatch, which):
             )  # out, y1, 8 blobs
 
         def bwd(grad_out, *rest):
-            seen["flag"] = rest[-3]  # triton_colsum, then w1_to_main_grad and w2_to_main_grad
+            seen["flag"] = rest[-1]  # triton_colsum, after w1_to_main_grad and w2_to_main_grad
             empty = torch.zeros(0, dtype=torch.uint8)
             return (
                 torch.zeros(m, k),
