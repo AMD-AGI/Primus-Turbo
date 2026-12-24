@@ -464,7 +464,7 @@ def test_fake_of_the_backward_op_covers_the_weights_sent_to_main_grad(monkeypatc
     l1, l2 = impl.join_mlp_fp6_layouts(p1), impl.join_mlp_fp6_layouts(p2)
     x, w1, b1, w2, _ = _operands(M, K, F_, H, b2=False, requires_grad=False)
     real_fwd = torch.ops.primus_turbo.mlp_fp6_fwd_impl(x, w1, b1, w2, l1, l2, True, None)
-    args = (torch.randn(M, H).to(BF16), *real_fwd[1:], b1, l1, l2, K, True, None, False, *to_main_grad)
+    args = (torch.randn(M, H).to(BF16), *real_fwd[1:], b1, l1, l2, K, True, None, *to_main_grad)
 
     real_bwd = torch.ops.primus_turbo.mlp_fp6_bwd_impl(*args)
     with FakeTensorMode() as mode:
@@ -2081,7 +2081,7 @@ def test_main_grad_ops_fake_matches_real():
     fwd = impl.mlp_fp6_fwd_impl(x, w1, b1, w2, l1, l2, True, None)
     _, _, x_col, x_col_s, a_col, a_col_s, *_ = fwd
     grad_out = torch.randn(m, h, device="cuda").to(BF16)
-    args = (grad_out, *fwd[1:], b1, l1, l2, k, True, None, False, True, True)
+    args = (grad_out, *fwd[1:], b1, l1, l2, k, True, None, True, True)
     real = impl.mlp_fp6_bwd_impl(*args)
     with FakeTensorMode() as mode:
         fake = impl.mlp_fp6_bwd_impl(
