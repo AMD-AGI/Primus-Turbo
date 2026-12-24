@@ -114,15 +114,15 @@ paths.
 
 | Layer | Where the architecture goes | Example |
 |-------|-----------------------------|---------|
-| FlyDSL kernels | `flydsl/<op>/<arch>/`, files named as above without the architecture | `flydsl/gemm/gfx1250/gemm_mxfp8_kernel.py` |
+| FlyDSL kernels | `flydsl/<op>/<arch>/`, files named as above without the architecture | `flydsl/quantization/gfx1250/mxfp8_quant_kernel.py` |
 | ... several kernel families of one op | one more level, `flydsl/<op>/<arch>/<variant>/` | `flydsl/attention/gfx1250/mha/`, `flydsl/attention/gfx1250/mla/` |
 | PyTorch frontend | a tag in the file name, `<op>_<backend>_<arch>[_<variant>]_impl.py` | `attention_flydsl_gfx1250_mla_impl.py` |
 | C++ / HIP sources | a tag in the file name, `<name>_<arch>.cu`, or an `<arch>/` directory. The build selects the extension's sources by the file-name tag alone, so a `.cu` keeps it inside an `<arch>/` directory too | `hk_attn_fwd_d128_gfx950.cu`, `hipkittens/gfx1250/mla/` |
 | Tests | `tests/pytorch/ops/<arch>/`, files named without the architecture | `tests/pytorch/ops/gfx1250/test_gemm_mxfp8.py` |
 
 * **Mirror the counterpart.** A file in an architecture directory carries the name the
-  same kernel has, or would have, without an architecture (`gemm/gemm_mxfp8_kernel.py` and
-  `gemm/gfx1250/gemm_mxfp8_kernel.py`), so the two can be read side by side.
+  same kernel has, or would have, without an architecture (`<op>/x_kernel.py` and
+  `<op>/gfx1250/x_kernel.py`), so the two can be read side by side.
 * **Register it in the architecture's manifest.** `primus_turbo/arch/<arch>.py` lists the
   kernel packages, the implementation modules and the features built on them. It is the
   place that says where an architecture's code is, and what
@@ -147,11 +147,11 @@ paths.
   constant the launchers read, as `flydsl/attention/gfx1250/mla/__init__.py` does);
   otherwise an edit to it keeps serving kernels compiled before the edit.
 * **Tuning tables and selection logic** belong in a `*_heuristic.py` next to the kernel
-  (`gemm/gfx1250/gemm_mxfp8_heuristic.py`; most existing tables are still inside the
-  kernel files).
+  (most existing tables are still inside the kernel files), and in `src/config.py` of a
+  Kernel Cell.
 * **Names that are looked up at run time do not follow the directory rule.** FlyDSL
   kernel names, `torch.library` op names (`primus_turbo::flash_attn_flydsl_gfx1250_forward`),
-  entry points (`grouped_gemm_mxfp8_gfx1250`) and environment variables keep the architecture in
+  entry points (`dispatch_only_gfx1250`) and environment variables keep the architecture in
   the name.
 * **Tests on gfx1250.** Tests are skipped on gfx1250 unless they opt in: a test under a
   `gfx1250/` directory, or in a file whose name carries the `gfx1250` tag, runs there, and

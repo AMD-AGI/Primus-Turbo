@@ -24,18 +24,19 @@ KERNELS = {
     "attention.mla": "primus_turbo.flydsl.attention.gfx1250.mla",
     # DeepSeek-V4 sparse MLA
     "attention.sparse_mla": "primus_turbo.flydsl.attention.gfx1250_sparse_mla",
-    # bf16 grouped GEMM: NT, NN and the variable-K weight gradient (the public module: entry points and shape keys)
-    "grouped_gemm.bf16": "primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250",
-    # its internals, which that module re-exports: the kernel bodies, the one-launch tile / expert tables, constants
-    "grouped_gemm.bf16.internals": "primus_turbo.flydsl.grouped_gemm.gfx1250",
+    # bf16 grouped GEMM: forward (NT), dgrad (NN) and the variable-K weight gradient, a Kernel Cell each
+    "grouped_gemm.bf16.nt": "primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nt_grouped_m_tdm_flydsl.src.entry",
+    "grouped_gemm.bf16.nn": "primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nn_grouped_m_tdm_flydsl.src.entry",
+    "grouped_gemm.bf16.variable_k": "primus_turbo.kernels.grouped_gemm.gfx1250.bf16_variable_k_tdm_flydsl.src.entry",
+    # helpers the bf16 MegaMoE and the Zero collective GEMMs share with nothing else
+    "grouped_gemm.bf16.helpers": "primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250",
     # bf16 dense GEMM, NT (gemm's FLYDSL backend): a Kernel Cell
     "gemm.bf16": "primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry",
     # dense MXFP8 GEMM (gemm_fp8): a Kernel Cell
     "gemm.mxfp8.dense": "primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry",
-    # MXFP8 GEMMs of the routed experts: the grouped-M and variable-K modes, one mainloop
-    "gemm.mxfp8": "primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel",
-    # their static configs per shape (no runtime autotune)
-    "gemm.mxfp8.heuristic": "primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic",
+    # MXFP8 GEMMs of the routed experts: forward and dgrad (grouped-M), weight gradient (variable-K), a Kernel Cell each
+    "grouped_gemm.mxfp8.nt": "primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src.entry",
+    "grouped_gemm.mxfp8.variable_k": "primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src.entry",
     # MXFP8 quantizers: the operands of the MX GEMMs, and MegaMoE's wire format
     "quantization.mxfp8": "primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel",
     # MegaMoE: dispatch + GEMM + combine in fused kernels (shared infrastructure and bf16/)
@@ -98,20 +99,29 @@ FEATURES = {
     "attention.hipkittens.mla": ("attention.mla.hipkittens", "files:lib/hk_gfx1250_mla/*.hsaco"),
     "mega_moe.bf16": ("mega_moe", "mega_moe.bf16"),
     "gemm.flydsl.bf16": ("gemm.bf16:gemm_nt",),
-    # gemm_fp8 / grouped_gemm_fp8 / grouped_mlp_fp8 in MXFP8: the GEMMs, their configs and the quantizers
-    "gemm.flydsl.mxfp8": ("gemm.mxfp8.dense", "gemm.mxfp8", "gemm.mxfp8.heuristic", "quantization.mxfp8"),
-    "mega_moe.mxfp8": ("mega_moe", "gemm.mxfp8", "quantization.mxfp8", "mega_moe.mxfp8"),
+    # gemm_fp8 / grouped_gemm_fp8 / grouped_mlp_fp8 in MXFP8: the GEMMs and the quantizers
+    "gemm.flydsl.mxfp8": (
+        "gemm.mxfp8.dense",
+        "grouped_gemm.mxfp8.nt",
+        "grouped_gemm.mxfp8.variable_k",
+        "quantization.mxfp8",
+    ),
+    "mega_moe.mxfp8": (
+        "mega_moe",
+        "grouped_gemm.mxfp8.nt",
+        "grouped_gemm.mxfp8.variable_k",
+        "quantization.mxfp8",
+        "mega_moe.mxfp8",
+    ),
     # the MXFP8 stages with an alpha in the gate's sigmoid and an offset on up: Megatron's quick_geglu
     # (``GLUActivation.swigluoai``, MiniMax-M3's activation)
     "mega_moe.mxfp8.glu_alpha_offset": (
         "mega_moe",
-        "gemm.mxfp8",
+        "grouped_gemm.mxfp8.nt",
+        "grouped_gemm.mxfp8.variable_k",
         "quantization.mxfp8:grouped_dglu_quant_mxfp8",
         "mega_moe.mxfp8:glu_form",
     ),
-    "grouped_gemm.flydsl.bf16.wgrad_accum": (
-        "grouped_gemm.bf16:grouped_gemm_bf16_variable_k_accum_supported",
-        "grouped_gemm.bf16.internals",
-    ),
+    "grouped_gemm.flydsl.bf16.wgrad_accum": ("grouped_gemm.bf16.variable_k:grouped_gemm_variable_k_into",),
     "deep_ep.flydsl": ("deep_ep.intranode",),
 }

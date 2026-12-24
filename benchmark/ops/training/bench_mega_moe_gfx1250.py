@@ -60,9 +60,9 @@ import flydsl.expr as fx  # noqa: E402
 
 # import primus_turbo.pytorch first to dodge the mega kernels' circular import
 import primus_turbo.pytorch  # noqa: E402,F401
-from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (  # noqa: E402
-    grouped_gemm_bf16_nn_flydsl_kernel,
-    grouped_gemm_bf16_nt_flydsl_kernel,
+from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_dispatch import (  # noqa: E402
+    grouped_gemm_bf16_nn,
+    grouped_gemm_bf16_nt,
 )
 from primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel import (  # noqa: E402
     dispatch_gemm_nt_gfx1250,
@@ -372,7 +372,7 @@ def dense_ms(M, N, K, iters):
     a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) / 8
     b = torch.randn(1, N, K, device="cuda", dtype=torch.bfloat16) / 8
     offs = torch.tensor([0, M], device="cuda", dtype=torch.int64)
-    return timed(lambda: grouped_gemm_bf16_nt_flydsl_kernel(a, b, offs), iters)
+    return timed(lambda: grouped_gemm_bf16_nt(a, b, offs), iters)
 
 
 def _per_expert_wgrad(lhs, rhs, offs, num_experts_per_rank):
@@ -490,13 +490,13 @@ def _bench_case(group, args, case):
         )
 
     # 1. L1 fwd: dispatch x + pool @ w1.T (NT, N = 2I, K = H)
-    ref = grouped_gemm_bf16_nt_flydsl_kernel(pool_x, w1, offs)
+    ref = grouped_gemm_bf16_nt(pool_x, w1, offs)
     got = dispatch_gemm_nt_gfx1250(x, w1, handle)[:M_eff]
     record(
         "L1 fwd dispatch_gemm (NT)",
         2 * I,
         H,
-        timed(lambda: grouped_gemm_bf16_nt_flydsl_kernel(pool_x, w1, offs), iters),
+        timed(lambda: grouped_gemm_bf16_nt(pool_x, w1, offs), iters),
         timed(lambda: dispatch_only_gfx1250(x, handle, num_dispatch_cu=_DISPATCH_CU), iters),
         timed(lambda: dispatch_gemm_nt_gfx1250(x, w1, handle), iters),
         worst_check(got[real], ref[real]),
@@ -504,13 +504,13 @@ def _bench_case(group, args, case):
     )
 
     # 2. L2 fwd: act @ w2.T + combine + top-k reduce (NT, N = H, K = I)
-    ref = combine_ref(grouped_gemm_bf16_nt_flydsl_kernel(act[:M_eff].contiguous(), w2, offs))
+    ref = combine_ref(grouped_gemm_bf16_nt(act[:M_eff].contiguous(), w2, offs))
     got = gemm_combine_nt_gfx1250(act, w2, handle, idx)
     record(
         "L2 fwd gemm_combine (NT)",
         H,
         I,
-        timed(lambda: grouped_gemm_bf16_nt_flydsl_kernel(act[:M_eff], w2, offs), iters),
+        timed(lambda: grouped_gemm_bf16_nt(act[:M_eff], w2, offs), iters),
         timed(lambda: combine_only(handle, l2_rows), iters),
         timed(lambda: gemm_combine_nt_gfx1250(act, w2, handle, idx), iters),
         worst_check(got, ref),
@@ -518,8 +518,8 @@ def _bench_case(group, args, case):
     )
 
     # 3. L2 dgrad: dispatch dy + pool @ w2 (NN, N = I, K = H); leaves dy in the token buffer for dW2
-    ref = grouped_gemm_bf16_nn_flydsl_kernel(pool_dy, w2, offs)
-    t_gemm = timed(lambda: grouped_gemm_bf16_nn_flydsl_kernel(pool_dy, w2, offs), iters)
+    ref = grouped_gemm_bf16_nn(pool_dy, w2, offs)
+    t_gemm = timed(lambda: grouped_gemm_bf16_nn(pool_dy, w2, offs), iters)
     t_comm = timed(lambda: dispatch_only_gfx1250(dy, handle, num_dispatch_cu=_DISPATCH_CU), iters)
     t_fused = timed(lambda: dispatch_gemm_nt_gfx1250(dy, w2, handle, b_nn=True), iters)
     got = dispatch_gemm_nt_gfx1250(dy, w2, handle, b_nn=True)[:M_eff]
@@ -552,7 +552,7 @@ def _bench_case(group, args, case):
         x_redispatch.wait()
         return out
 
-    ref = combine_ref(grouped_gemm_bf16_nn_flydsl_kernel(grad_l1[:M_eff].contiguous(), w1, offs), grad_gate)
+    ref = combine_ref(grouped_gemm_bf16_nn(grad_l1[:M_eff].contiguous(), w1, offs), grad_gate)
     got = l1_dgrad_fused()[0]
     t_combine = timed(lambda: combine_only(handle, l2_rows, grad_gate), iters)
     t_x_copy = timed(lambda: (x_redispatch.push(x), x_redispatch.wait()), iters)
@@ -560,7 +560,7 @@ def _bench_case(group, args, case):
         "L1 dgrad gemm_combine (NN) + x re-dispatch",
         H,
         2 * I,
-        timed(lambda: grouped_gemm_bf16_nn_flydsl_kernel(grad_l1[:M_eff], w1, offs), iters),
+        timed(lambda: grouped_gemm_bf16_nn(grad_l1[:M_eff], w1, offs), iters),
         t_combine + t_x_copy,
         timed(l1_dgrad_fused, iters),
         worst_check(got, ref),

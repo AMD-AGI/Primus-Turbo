@@ -107,6 +107,8 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - A build for gfx1250 together with gfx942 / gfx950 keeps the TURBO backend (the MFMA GEMM
   kernels) for gfx942 / gfx950, which such a build used to drop together with CK; CK stays disabled
   for the whole mixed build ([#790](https://github.com/AMD-AGI/Primus-Turbo/pull/790)).
+- BF16 grouped GEMM on MI455X, `FLYDSL` backend: the forward of a single expert of 7168 x 2048 with 2897
+  tokens or more wrote 16 rows of every 128 wrong.
 - BF16 grouped GEMM on MI455X: the NT launcher raises on `nt_half=1` with `nt_c1=0`, which wrote
   wrong output under skewed routing; no shipped key uses that combination ([#786](https://github.com/AMD-AGI/Primus-Turbo/pull/786)).
 - BF16 MegaMoE on MI455X: the dispatch + GEMM tiles wait for their gathered A loads to read their
@@ -134,13 +136,16 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 - The gfx1250 kernels sit in per-op `gfx1250/` directories: `primus_turbo.flydsl.attention.gfx1250.mha`
   and `.mla` (were `attention.gfx1250` and `attention.gfx1250_mla`),
-  `primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel` and `.gemm_mxfp8_heuristic` (were
-  `gemm.gemm_mxfp8_kernel_gfx1250` and `gemm.gemm_mxfp8_gfx1250_configs`),
   `primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel` (was
   `quantization.mxfp8_quant_gfx1250`), and the frontend module `attention_flydsl_gfx1250_mha_impl`
   (was `attention_flydsl_gfx1250_impl`). Ops, entry points, kernel names, environment variables and
   feature names are unchanged; the manifest `primus_turbo/arch/gfx1250.py` lists the current paths
   ([#825](https://github.com/AMD-AGI/Primus-Turbo/pull/825)).
+- The gfx1250 GEMM and grouped GEMM kernels are Kernel Cells, `primus_turbo/kernels/gemm/gfx1250/` and
+  `primus_turbo/kernels/grouped_gemm/gfx1250/`: `primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250` and
+  `.gemm_mxfp8_gfx1250_configs`, and the launchers and tile tables of
+  `primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250`, are gone with their tuning
+  arguments. The operators are unchanged; the dispatch report names the Cells.
 
 ## v0.8.0 — 2026/12/08
 

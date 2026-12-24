@@ -13,7 +13,7 @@ rank's ``N / tp`` weight rows) and RS_LAYERS (``a @ w.T`` before the reduce-scat
 iterations; TFLOPS from the median):
 
     zero      ``zero_gemm`` on the default tile (or ``--tile``)
-    flydsl    FlyDSL's grouped NT GEMM on one group (``grouped_gemm_bf16_nt_flydsl_kernel``)
+    flydsl    FlyDSL's grouped NT GEMM on one group (``grouped_gemm_bf16_dispatch.grouped_gemm_bf16_nt``)
     blaslt    ``torch.matmul`` (hipBLASLt)
     z/blaslt  zero / blaslt: below 1, the Zero GEMM is faster
     zero_tf   TFLOPS of ``zero``
@@ -101,14 +101,10 @@ def bench_shape(M, N, K, tile, flydsl):
     t["z/blaslt"] = t["zero"] / t["blaslt"]
     t["err"] = _try(lambda: (zero_gemm(a, w, tile=tile).float() - ref.float()).abs().max().item())
     if flydsl:
-        from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
-            grouped_gemm_bf16_nt_flydsl_kernel,
-        )
+        from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_dispatch import grouped_gemm_bf16_nt
 
         offs = torch.tensor([0, M], dtype=torch.int64, device="cuda")
-        t["flydsl"] = _try(
-            lambda: timeit(lambda: grouped_gemm_bf16_nt_flydsl_kernel(a, w.unsqueeze(0), offs))
-        )
+        t["flydsl"] = _try(lambda: timeit(lambda: grouped_gemm_bf16_nt(a, w.unsqueeze(0), offs)))
     return t
 
 

@@ -10,11 +10,19 @@ MiniMax up to 3072 rows with at most 32 local experts), and every other call kee
 
 import pytest
 
-from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
-    GROUPED_M,
-    VARIABLE_K,
-    pick_grouped_config,
-)
+from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src import config as grouped_m
+from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src import config as variable_k
+
+GROUPED_M, VARIABLE_K = 0, 1
+
+
+def pick_grouped_config(mode, N, K, bf16_out=True, M=0, G=0, beta1=False):
+    """The configuration of the Cell that runs the call; variable-K: ``K`` = the token bound, ``M`` = the out rows."""
+    if mode == GROUPED_M:
+        assert not beta1, "the forward and the dgrad do not accumulate"
+        return grouped_m.pick_config(N, K, bf16_out, M, G)
+    return variable_k.pick_config(M, N, K, bf16_out, G, beta1)
+
 
 G = 224  # Kimi K3.1 Pro's local experts: 896 at EP 4
 FC1, FC2 = (6144, 3584), (3584, 3072)  # (N_out, K_in)
@@ -82,7 +90,7 @@ def test_table_needs_its_conditions(g, proj, rows):
     main_grad) takes the rule."""
     for mode, N, K, M in _calls(*proj, rows, g):
         assert pick_grouped_config(mode, N, K, False, M, G=g) == _rule(mode, N, K, False, M)
-        for bf16 in (True, False):
+        for bf16 in (True, False) if mode == VARIABLE_K else ():
             assert pick_grouped_config(mode, N, K, bf16, M, G=g, beta1=True) == _rule(mode, N, K, bf16, M)
 
 
@@ -131,7 +139,7 @@ OTHERS = [
 def test_other_shapes_keep_the_rule(n_out, k_in, g, rows):
     for mode, N, K, M in _calls(n_out, k_in, rows, g):
         tabled = (n_out, k_in) == FC1 and _served(G, mode, N, K, rows)
-        for bf16, beta1 in ((True, False), (True, True), (False, True)):
+        for bf16, beta1 in ((True, False), (True, True), (False, True))[: 3 if mode == VARIABLE_K else 1]:
             cfg = pick_grouped_config(mode, N, K, bf16, M, G=g, beta1=beta1)
             assert (cfg != _rule(mode, N, K, bf16, M)) == (tabled and bf16 and not beta1)
 

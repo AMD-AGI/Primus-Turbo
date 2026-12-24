@@ -126,12 +126,14 @@ def check_stages(group, T, H, I, E, topk, seed, skew=False, activation=SWIGLU):
         if (message := _diff(got, want, what)) is not None:
             mismatches.append(message)
 
-    from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
-        grouped_gemm_mxfp8_gfx1250,
-        grouped_gemm_mxfp8_variable_k_gfx1250,
-    )
     from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import DispatchHandle
     from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
+    from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src.entry import (
+        grouped_gemm_nt_into,
+    )
+    from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src.entry import (
+        grouped_gemm_variable_k_into,
+    )
     from primus_turbo.pytorch.kernels.fused_mega_moe import advance_weight_generation
     from primus_turbo.pytorch.kernels.fused_mega_moe import fused_mega_moe_gfx1250_fp8_impl as MX
 
@@ -152,10 +154,15 @@ def check_stages(group, T, H, I, E, topk, seed, skew=False, activation=SWIGLU):
     x_recv, dy_recv = _recv_rows(x, group), _recv_rows(dy, group)
 
     def gemm(a, w):
-        return grouped_gemm_mxfp8_gfx1250(a[0], a[1], w[0], w[1], offs, offs, P)
+        out = torch.empty((P, w[0].shape[1]), dtype=torch.bfloat16, device=w[0].device)
+        grouped_gemm_nt_into(a[0], a[1], w[0], w[1], offs, offs, out)
+        return out
 
-    def wgrad(a, b, **kw):
-        return grouped_gemm_mxfp8_variable_k_gfx1250(a[0], a[1], b[0], b[1], offs, **kw)
+    def wgrad(a, b, out_dtype=torch.bfloat16):
+        shape = (offs.numel() - 1, a[0].shape[0], b[0].shape[0])
+        out = torch.empty(shape, dtype=out_dtype, device=a[0].device)
+        grouped_gemm_variable_k_into(a[0], a[1], b[0], b[1], offs, out)
+        return out
 
     W1, W1t = MX._weights(w1)[:2], MX._weights(w1)[2:]
     W2, W2t = MX._weights(w2)[:2], MX._weights(w2)[2:]

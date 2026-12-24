@@ -9,7 +9,7 @@
 The bf16 Mega's protocol (``fused_mega_moe_gfx1250_impl``: the dispatch prologue, the per-expert dispatch flags, the
 combine and reduce) with E4M3 rows + raw E8M0 scale rows on the wire, quantized once on the token's rank, and the
 stock gfx1250 MX kernels in between: the quantizers (``quantization/gfx1250/mxfp8_quant_kernel``) and the grouped /
-variable-K GEMMs (``gemm/gfx1250/gemm_mxfp8_kernel``) of the routed-expert grouped path. A dispatched row is
+variable-K GEMMs (the Kernel Cells ``grouped_gemm/gfx1250/mxfp8_*``) of the routed-expert grouped path. A dispatched row is
 gathered into pool order with its codes and scales kept and its column copy re-quantized
 (``grouped_gather_fp8_quant_mxfp8``). The pool's padding rows are zero, so one offsets table, the prologue's
 256-aligned ``num_tokens_per_expert_prefix``, serves every grouped kernel, and a GEMM row comes out as the grouped
@@ -26,10 +26,6 @@ from typing import Optional
 
 import torch
 
-from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
-    grouped_gemm_mxfp8_gfx1250,
-    grouped_gemm_mxfp8_variable_k_gfx1250,
-)
 from primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel import dispatch_only_gfx1250
 from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_combine_kernel import combine_only_gfx1250
 from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import (
@@ -43,6 +39,12 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
 )
 from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
+from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src.entry import (
+    grouped_gemm_nt_into,
+)
+from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src.entry import (
+    grouped_gemm_variable_k_into,
+)
 from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import _version_keyed_weight_prep
 
 # The quantizer's ``layout``: both copies in 16x16 blocks, the MX GEMM's operand layout (MX_A / MX_B).
@@ -142,16 +144,22 @@ def _grouped(a, sa, w, sw, handle: DispatchHandle) -> torch.Tensor:
     """``out[p] = a[p] @ w[e(p)]^T`` over the pool rows (bf16): expert rows, A rows and output rows all at the pool's
     offsets (whole 256-row blocks, so 32-row aligned as the A layout needs)."""
     offs = handle.num_tokens_per_expert_prefix
-    return grouped_gemm_mxfp8_gfx1250(a, sa, w, sw, offs, offs, handle.pool_row_to_route.numel())
+    out = torch.empty((handle.pool_row_to_route.numel(), w.shape[1]), dtype=torch.bfloat16, device=a.device)
+    grouped_gemm_nt_into(a, sa, w, sw, offs, offs, out)
+    return out
 
 
 def _wgrad(a, b, handle: DispatchHandle, out: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
     """``dW[e] = a[:, T_e] @ b[:, T_e]^T`` over the column copies (expert e's pool tokens; padding columns are 0),
     added into ``out`` when given (and None returned)."""
-    dw = grouped_gemm_mxfp8_variable_k_gfx1250(
-        a[0], a[1], b[0], b[1], handle.num_tokens_per_expert_prefix, out=out, accumulate=out is not None
-    )
-    return None if out is not None else dw
+    offs = handle.num_tokens_per_expert_prefix
+    if out is not None:
+        grouped_gemm_variable_k_into(*a, *b, offs, out, accumulate=True)
+        return None
+    shape = (offs.numel() - 1, a[0].shape[0], b[0].shape[0])
+    dw = torch.empty(shape, dtype=torch.bfloat16, device=a[0].device)
+    grouped_gemm_variable_k_into(*a, *b, offs, dw)
+    return dw
 
 
 def stage1_forward(x, w1, group, topk_idx, topk_weights, save_bwd: bool = True):
