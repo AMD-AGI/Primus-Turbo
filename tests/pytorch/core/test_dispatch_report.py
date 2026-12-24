@@ -10,15 +10,13 @@ import os
 import pytest
 
 import primus_turbo.common.envs as envs
-from primus_turbo.pytorch.core import backend as backend_mod
+from primus_turbo.kernels import _dispatch as backend_mod
+from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend
 from primus_turbo.pytorch.core.backend import (
-    AutoKernelDispatcher,
     BackendChoice,
-    BackendEntry,
     BackendType,
     DispatchSource,
     GlobalBackendManager,
-    KernelBackend,
     dispatch_report,
     dump_dispatch_report,
     reset_dispatch_report,

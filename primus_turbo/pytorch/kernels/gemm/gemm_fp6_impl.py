@@ -51,16 +51,8 @@ from typing import Dict, NamedTuple, Optional, Tuple
 import torch
 
 from primus_turbo.common.aiter_utils import get_aiter
-from primus_turbo.pytorch.core.backend import (
-    AutoKernelDispatcher,
-    BackendChoice,
-    BackendEntry,
-    BackendType,
-    GlobalBackendManager,
-    KernelBackend,
-    PrecisionType,
-    TuneCache,
-)
+from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_K_TILE_SIZE,
     MXFP6_TILE_SIZE,

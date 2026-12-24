@@ -972,11 +972,7 @@ def _mxfp8_expert_weight_k_blocked(weight, dest_dtype, quant_config, need_weight
     operands are then B of the FlyDSL MXFP8 grouped NT GEMM (gfx950), which contracts over
     256 and up; the one-launch dual quant that writes the layout takes a 16-bit input. A
     user-forced grouped GEMM backend other than FlyDSL cannot read the layout."""
-    from primus_turbo.pytorch.core.backend import (
-        BackendType,
-        GlobalBackendManager,
-        PrecisionType,
-    )
+    from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
     from primus_turbo.pytorch.core.utils import is_gfx950
 
     if not (

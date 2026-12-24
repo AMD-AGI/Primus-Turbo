@@ -73,7 +73,7 @@ if TYPE_CHECKING:
 def backend_spec(name: str) -> Callable[[], str | None]:
     """A getter for a backend selection string; unset, empty and whitespace-only all read as None.
 
-    Parsing the value needs ``BackendType``, so ``primus_turbo.pytorch.core.backend`` does it.
+    Parsing the value needs ``BackendType``, so ``primus_turbo.common.backend`` does it.
     """
 
     def _get() -> str | None:

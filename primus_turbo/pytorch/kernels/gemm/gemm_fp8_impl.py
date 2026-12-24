@@ -14,15 +14,12 @@ from primus_turbo.pytorch.core import grad_ownership
 
 _torch_custom_op_wrapper = torch.library.custom_op
 
-from primus_turbo.pytorch.core.backend import (
+from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.kernels._dispatch import (
     AutoKernelDispatcher,
-    BackendChoice,
     BackendEntry,
-    BackendType,
     DispatchSource,
-    GlobalBackendManager,
     KernelBackend,
-    PrecisionType,
     TuneCache,
     _record_dispatch,
 )

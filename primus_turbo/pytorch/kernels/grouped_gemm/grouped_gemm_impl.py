@@ -6,17 +6,10 @@
 
 import torch
 
+from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
+from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
 from primus_turbo.pytorch.core import grad_ownership
-from primus_turbo.pytorch.core.backend import (
-    BackendChoice,
-    BackendEntry,
-    BackendType,
-    GlobalBackendManager,
-    KernelBackend,
-    PrecisionType,
-    TuneCache,
-)
 from primus_turbo.pytorch.core.utils import build_ck, is_gfx950, is_gfx1250
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_ck_ws_heuristic import (
     approximate_ck_standard_total_tiles,

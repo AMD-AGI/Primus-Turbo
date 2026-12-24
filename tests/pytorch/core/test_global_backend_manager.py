@@ -6,12 +6,7 @@
 
 import pytest
 
-from primus_turbo.pytorch.core.backend import (
-    BackendChoice,
-    BackendType,
-    GlobalBackendManager,
-    PrecisionType,
-)
+from primus_turbo.pytorch.core.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 
 
 @pytest.fixture(autouse=True)

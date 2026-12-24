@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Auto-tune winners on disk (``core/tune_store.py`` and the tuning of ``AutoKernelDispatcher``), with
+"""Auto-tune winners on disk (``kernels/_tune_store.py`` and the tuning of ``AutoKernelDispatcher``), with
 a dispatcher whose implementations and timer the tests control (``autotune_fakes``). No GPU: the
 real GEMM is in ``tests/pytorch/ops/test_gemm_autotune.py``."""
 
@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from primus_turbo.pytorch.core import tune_store
+from primus_turbo.kernels import _tune_store as tune_store
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,

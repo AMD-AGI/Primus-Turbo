@@ -10,11 +10,7 @@ from typing import Optional
 
 import torch
 
-from primus_turbo.pytorch.core.backend import (
-    BackendType,
-    GlobalBackendManager,
-    PrecisionType,
-)
+from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScalingRecipe,

@@ -7,11 +7,7 @@
 import pytest
 import torch
 
-from primus_turbo.pytorch.core.backend import (
-    BackendType,
-    GlobalBackendManager,
-    PrecisionType,
-)
+from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.pytorch.core.utils import (
     get_device_compute_capability,
     is_gfx1250,

@@ -8,9 +8,7 @@ from typing import Optional, Union
 
 import torch
 
-from primus_turbo.pytorch.core.backend import (
-    BackendType,
-)
+from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     ScalingGranularity,

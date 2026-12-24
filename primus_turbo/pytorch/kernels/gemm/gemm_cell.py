@@ -43,7 +43,7 @@ import torch
 
 import primus_turbo.common.envs as envs
 from primus_turbo.common.logger import logger
-from primus_turbo.pytorch.core.backend import AutoKernelDispatcher, KernelBackend
+from primus_turbo.kernels._dispatch import AutoKernelDispatcher, KernelBackend
 
 __all__ = [
     "arch_of",

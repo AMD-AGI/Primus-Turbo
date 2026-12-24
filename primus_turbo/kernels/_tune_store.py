@@ -127,8 +127,7 @@ def device_profile(device_index: int) -> Tuple[str, Dict[str, Any]]:
 
 def _rocm_homes():
     """Where the hipBLASLt headers may be: ``ROCM_HOME`` / ``ROCM_PATH``, the ROCm SDK Python packages,
-    ``/opt/rocm``. (``primus_turbo.kernels._build`` has the same search; it is not imported here, as
-    what this module imports counts in the FlyDSL launch cache's keys.)"""
+    ``/opt/rocm``."""
     for name in ("ROCM_HOME", "ROCM_PATH"):
         if os.environ.get(name):  # envs: allow (ROCm's variables)
             yield Path(os.environ[name])  # envs: allow (ROCm's variables)

@@ -8,7 +8,8 @@ import contextlib
 
 import torch
 
-from primus_turbo.pytorch.core.backend import AutoKernelDispatcher, BackendType
+from primus_turbo.common.backend import BackendType
+from primus_turbo.kernels._dispatch import AutoKernelDispatcher
 from primus_turbo.pytorch.core.utils import build_ck, is_gfx950, is_gfx1250
 
 

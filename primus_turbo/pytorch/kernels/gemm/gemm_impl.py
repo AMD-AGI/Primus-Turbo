@@ -12,17 +12,10 @@ import torch
 
 _torch_custom_op_wrapper = torch.library.custom_op
 
-import primus_turbo.pytorch.core.tune_store as tune_store
-from primus_turbo.pytorch.core.backend import (
-    AutoKernelDispatcher,
-    BackendChoice,
-    BackendEntry,
-    BackendType,
-    GlobalBackendManager,
-    KernelBackend,
-    PrecisionType,
-    TuneCache,
-)
+from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.kernels import _dispatch
+from primus_turbo.kernels import _tune_store as tune_store
+from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.gemm import gemm_cell
 from primus_turbo.pytorch.kernels.gemm.gemm_cell import (
@@ -265,9 +258,7 @@ class GEMMKernelDispatcher(AutoKernelDispatcher):
 
     @classmethod
     def _selector_fingerprint(cls):
-        core = Path(tune_store.__file__).parent
-        files = (core / "backend.py", core / "tune_store.py", Path(gemm_cell.__file__), Path(__file__))
-        return cls._files_fingerprint(*map(str, files))
+        return cls._files_fingerprint(_dispatch.__file__, tune_store.__file__, gemm_cell.__file__, __file__)
 
     @classmethod
     def _impl_fingerprint(cls, impl, kwargs):

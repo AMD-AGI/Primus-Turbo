@@ -339,11 +339,7 @@ def test_gemm_fp6_impl_fake_on_meta():
 
 def test_gemm_fp6_backend_selection(monkeypatch):
     """AITER by default and when selected; a backend without an MXFP6 GEMM rejected."""
-    from primus_turbo.pytorch.core.backend import (
-        BackendType,
-        GlobalBackendManager,
-        PrecisionType,
-    )
+    from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 
     calls = _stub_backends(monkeypatch)
     m, n, k = 256, 512, 512
@@ -510,11 +506,7 @@ def test_gemm_fp6_out_body_off_gpu(monkeypatch, with_bias_epilogue, record):
     """The out-variant's control flow with a fake aiter: bias in the epilogue when aiter has
     one and added in place otherwise, the tuned kernel name passed through, and ownership
     recorded only when asked for."""
-    from primus_turbo.pytorch.core.backend import (
-        BackendType,
-        GlobalBackendManager,
-        PrecisionType,
-    )
+    from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 
     fake = _FakeAiter(with_bias_epilogue)
     monkeypatch.setattr(impl_module, "get_aiter", lambda: fake)

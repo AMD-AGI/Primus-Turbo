@@ -395,7 +395,7 @@ def test_cells_need_current_correctness_evidence_unless_named(monkeypatch):
 
 
 def test_a_kernel_pin_is_refused_by_a_dispatcher_without_cells():
-    from primus_turbo.pytorch.core.backend import AutoKernelDispatcher
+    from primus_turbo.kernels._dispatch import AutoKernelDispatcher
 
     with pytest.raises(ValueError, match="has no Kernel Cells"):
         AutoKernelDispatcher.dispatch(

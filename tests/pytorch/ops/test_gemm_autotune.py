@@ -23,7 +23,7 @@ import torch
 import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.kernels import _build
-from primus_turbo.pytorch.core import tune_store
+from primus_turbo.kernels import _tune_store as tune_store
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,

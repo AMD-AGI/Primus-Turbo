@@ -6,17 +6,10 @@
 
 import torch
 
+from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
+from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
 from primus_turbo.pytorch.core import grad_ownership
-from primus_turbo.pytorch.core.backend import (
-    BackendChoice,
-    BackendEntry,
-    BackendType,
-    GlobalBackendManager,
-    KernelBackend,
-    PrecisionType,
-    TuneCache,
-)
 from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     float8_e4m3,
