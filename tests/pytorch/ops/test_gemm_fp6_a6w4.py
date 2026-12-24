@@ -785,6 +785,18 @@ def test_the_backward_gemms_run_flydsl_whatever_autotune_or_the_other_backends_s
             ValueError,
             "fuse_bgrad_accum_pattern='megatron'",
         ),
+        (
+            dict(fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=True),
+            ((256, 1024), (256, 1024)),
+            ValueError,
+            "fuse_bgrad_accum_pattern='megatron'",
+        ),
+        (
+            dict(wgrad_overwrite=False),
+            ((256, 1024), (256, 1024)),
+            ValueError,
+            "wgrad_overwrite is not supported by the A6W4 forward",
+        ),
         (dict(out_dtype=torch.float32), ((256, 1024), (256, 1024)), ValueError, "bf16 output"),
     ],
 )
@@ -797,6 +809,27 @@ def test_the_route_refuses_before_any_work_naming_the_argument(
     with pytest.raises(error, match=match):
         fp6_ops.gemm_fp6(_t(*shapes[0]), _t(*shapes[1]), **call)
     assert not ran and _plan_rows() == {}
+
+
+@pytest.mark.parametrize("grad", [False, True])
+def test_the_main_grad_arguments_are_refused_with_or_without_a_gradient_to_compute(
+    host_gfx950, monkeypatch, grad
+):
+    """The same call raises whether or not the weight needs a gradient, and a refused call leaves the weight unmarked."""
+    ran = []
+    monkeypatch.setattr(fp6_ops.A6W4GemmFunction, "apply", staticmethod(lambda *a: ran.append(a)))
+    a, b = _t(256, 1024), _t(256, 1024).requires_grad_(grad)
+    b.main_grad = _t(*b.shape)
+    b.grad_added_to_main_grad = False
+    for kwargs in (
+        dict(fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=True),
+        dict(fuse_bgrad_accum_pattern="megatron", wgrad_overwrite=False),
+        dict(fuse_bgrad_accum_pattern="megatron"),
+    ):
+        with pytest.raises(ValueError, match="not supported by the A6W4 forward"):
+            fp6_ops.gemm_fp6(a, b, trans_b=True, config=A6W4, **kwargs)
+    assert not ran and _plan_rows() == {}
+    assert b.grad_added_to_main_grad is False
 
 
 def test_the_route_refuses_fp16_a_non_gfx950_device_and_unfit_shapes(monkeypatch):

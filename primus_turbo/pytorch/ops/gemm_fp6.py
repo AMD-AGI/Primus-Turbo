@@ -49,8 +49,9 @@ A6W4 recipe instead: an MXFP6 activation by an MXFP4 weight, both on the 16-poin
 ``gemm_fp6`` runs it on its own two custom ops (``primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl``; the FlyDSL kernels
 load when the first call runs, importing this module loads none of them), not on ``gemm_fp6_impl``: it takes ``a`` ``[M, K]``
 and a ``[N, K]`` weight (``trans_a=False``, ``trans_b=True``) in bf16, N a multiple of 256 and K of 1024, and any M (padded to
-256 inside). ``fuse_bgrad_accum_pattern`` is refused (the weight gradient is returned), and so is every other config the
-recipe does not support (``mxfp6_fprop_is_a6w4``): each refusal names the argument or the config field and comes before
+256 inside). ``fuse_bgrad_accum_pattern`` and ``wgrad_overwrite`` are refused whether or not a weight gradient is
+computed (the weight gradient is returned), and so is every other config the recipe does not support
+(``mxfp6_fprop_is_a6w4``): each refusal names the argument or the config field and comes before
 anything is packed. It adds an ``A6W4`` row to ``dispatch_report()`` (``MXFP6PlanReport``) and has no layout plan:
 ``mxfp6_linear_plan`` and the fused MLP ops refuse the recipe. The default (``fprop_weight_format=E2M3``) changes nothing.
 
@@ -356,6 +357,22 @@ class A6W4GemmFunction(torch.autograd.Function):
         )
 
 
+def _refuse_a6w4_main_grad(fuse_bgrad_accum_pattern: Optional[str], wgrad_overwrite=None) -> None:
+    """The A6W4 forward returns its weight gradient; it has no main_grad accumulation. ``fuse_bgrad_accum_pattern`` and
+    ``wgrad_overwrite`` both send the weight gradient to ``main_grad``, so a caller that passes either gets an error naming
+    it, whether or not a gradient is computed, before anything is claimed (the fused MLP ops refuse the same way)."""
+    if fuse_bgrad_accum_pattern is not None:
+        raise ValueError(
+            f"fuse_bgrad_accum_pattern={fuse_bgrad_accum_pattern!r} is not supported by the A6W4 forward "
+            "(Float6QuantConfig fprop_weight_format=E2M1_X2): its weight gradient is returned, not accumulated into main_grad."
+        )
+    if wgrad_overwrite is not None:
+        raise ValueError(
+            "wgrad_overwrite is not supported by the A6W4 forward (Float6QuantConfig fprop_weight_format=E2M1_X2): "
+            "it chooses how the weight gradient goes to main_grad, and the A6W4 forward returns its weight gradient."
+        )
+
+
 def _gemm_fp6_a6w4(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -489,6 +506,8 @@ def gemm_fp6(
         out_dtype = torch.bfloat16
     if out_dtype != torch.bfloat16:
         raise ValueError(f"MXFP6 GEMM only supports a bf16 output, got {out_dtype}.")
+    if a6w4:  # before main_grad is claimed: the refusal names the A6W4 forward, not a main_grad error
+        _refuse_a6w4_main_grad(fuse_bgrad_accum_pattern, wgrad_overwrite)
     claimed = []
     if wgrad_overwrite is not None:
         if not isinstance(wgrad_overwrite, bool):
