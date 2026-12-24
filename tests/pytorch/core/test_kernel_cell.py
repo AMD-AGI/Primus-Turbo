@@ -764,20 +764,23 @@ def test_a_cell_can_hold_kernels_that_share_an_execution_protocol(tmp_path):
 
 
 def test_one_abi_for_each_entry(tmp_path):
-    """A Python context with native kernels: the entries need not share a calling convention."""
+    """A Python context with native kernels: the entries need not share a calling convention, and without a
+    ``layout`` none is named after one."""
     entry = {
         "create": "src/runtime.py:create",
         "dispatch": "libcell.so:dispatch",
         "combine": "libcell.so:combine",
     }
     abi = {"create": "python", "dispatch": "c", "combine": "c"}
-    path = make_cell(tmp_path, files={"src/runtime.py": ""}, entry=entry, abi=abi, build="make -C src")
+    path = make_cell(
+        tmp_path, files={"src/runtime.py": ""}, entry=entry, abi=abi, build="make -C src", layout=None
+    )
     cell = kernels.load(path, tmp_path)
     assert cell.abis == abi and cell.entries == entry
     assert kernels.load(make_cell(tmp_path, "gemm/gfx950/single"), tmp_path).abis == {"entry": "python"}
     # one name still covers every entry
     entry = {"create": "src/runtime.py:create", "run": "src/entry.py:gemm_nt"}
-    path = make_cell(tmp_path, "gemm/gfx950/two", files={"src/runtime.py": ""}, entry=entry)
+    path = make_cell(tmp_path, "gemm/gfx950/two", files={"src/runtime.py": ""}, entry=entry, layout=None)
     assert kernels.load(path, tmp_path).abis == {"create": "python", "run": "python"}
     # an XLA FFI entry makes the Cell JAX's
     abi = {"create": "python", "dispatch": "xla_ffi", "combine": "xla_ffi"}
@@ -787,7 +790,13 @@ def test_one_abi_for_each_entry(tmp_path):
         "combine": "libcell.so:Combine",
     }
     path = make_cell(
-        tmp_path, "gemm/gfx950/ffi", files={"src/runtime.py": ""}, entry=entry, abi=abi, build="make"
+        tmp_path,
+        "gemm/gfx950/ffi",
+        files={"src/runtime.py": ""},
+        entry=entry,
+        abi=abi,
+        build="make",
+        layout=None,
     )
     with pytest.raises(CellError, match="abi xla_ffi is JAX's"):
         kernels.load(path, tmp_path)
@@ -799,6 +808,7 @@ def test_one_abi_for_each_entry(tmp_path):
         abi=abi,
         build="make",
         frameworks=["jax"],
+        layout=None,
     )
     assert kernels.load(path, tmp_path).frameworks == ["jax"]
 
@@ -1424,6 +1434,7 @@ def test_a_cell_of_several_layouts_names_an_entry_for_each(tmp_path):
         {"layout": ["NT", "NN"], "entry": {"nt": "src/entry.py:gemm_nt", "tn": "src/entry.py:gemm_nt"}},
         {"layout": ["NT", "NT"], "entry": {"nt": "src/entry.py:gemm_nt"}},
         {"layout": ["NT"], "entry": {"nt": "src/entry.py:gemm_nt"}},  # one layout is a name, not a list
+        {"layout": "NT", "entry": {"dense": "src/entry.py:gemm_nt", "dense_into": "src/entry.py:gemm_nt"}},
         {"layout": []},
         {"layout": ["N T", "NN"], "entry": LAYOUT_ENTRIES},
     ],

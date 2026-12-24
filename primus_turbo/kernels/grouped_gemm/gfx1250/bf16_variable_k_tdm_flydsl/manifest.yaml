@@ -25,8 +25,8 @@ contract: >-
   without reading it, bit for bit what 1 leaves in a zeroed one. Both need m and n that are multiples of the
   tile, 256, or 64 where one of them is less than 256.
 entry:
-  variable_k: src/entry.py:grouped_gemm_variable_k
-  variable_k_into: src/entry.py:grouped_gemm_variable_k_into
+  tn: src/entry.py:grouped_gemm_variable_k
+  tn_into: src/entry.py:grouped_gemm_variable_k_into
 supports: src/supports.py:supports
 explain: src/config.py:explain
 owner: turbo-core

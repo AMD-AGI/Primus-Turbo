@@ -27,8 +27,8 @@ contract: >-
   accurate to fp32, since the scaled dot products of the hardware round. config overrides the static
   choice of tile, pipeline and cluster. It also takes empty operands.
 entry:
-  variable_k: src/entry.py:grouped_gemm_variable_k
-  variable_k_into: src/entry.py:grouped_gemm_variable_k_into
+  nt: src/entry.py:grouped_gemm_variable_k
+  nt_into: src/entry.py:grouped_gemm_variable_k_into
 supports: src/supports.py:supports
 explain: src/config.py:explain
 owner: turbo-core
