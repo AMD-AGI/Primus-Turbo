@@ -272,6 +272,25 @@ def _past_the_end(x, y, out, res):
     out.as_strided((1,), (1,), out.storage_offset() + out.numel()).fill_(0.0)
 
 
+def _mx_kernel(write):
+    def fn(x, x_scale, y, y_scale, out):
+        write(out, mx.dequantize(x, x_scale) @ mx.dequantize(y, y_scale).T)
+
+    return fn
+
+
+@pytest.mark.parametrize("out_precision", mx.OUT_PRECISIONS)
+@pytest.mark.parametrize("precision", mx.PRECISIONS)
+def test_mxfp8_formats_and_outputs(precision, out_precision):
+    """Every pair of operand formats, into bf16 and fp16: a correct kernel passes, one off by 2% does not."""
+    shape, kw = {"m": 48, "n": 32, "k": 256}, {"precision": precision, "out_precision": out_precision}
+    a, _, b, _ = mx.inputs(shape, precision=precision)
+    assert (a.dtype, b.dtype) == tuple(mx._dtype(fmt) for fmt in mx.formats(precision))
+    good = mx.check(_mx_kernel(lambda out, res: out.copy_(res)), shape, **kw)
+    assert good["status"] == "pass", good
+    assert mx.check(_mx_kernel(lambda out, res: out.copy_(res * 1.02)), shape, **kw)["status"] == "fail"
+
+
 BLOCKED_SHAPE = {"m": 40, "n": 48, "k": 256}
 
 

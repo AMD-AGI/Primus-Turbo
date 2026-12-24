@@ -188,6 +188,13 @@ def build_kernel_cells(offload_arch_list):
     return ["kernels/*/*/*/_built/*/*"] if built else []
 
 
+# The HIP components (primus_turbo/common/hip) include each other by file name. The headers of
+# csrc/include/primus_turbo forward to them, and csrc/kernels compiles the sources of migrated Cells.
+HIP_COMPONENT_INCLUDES = [
+    PROJECT_ROOT / "primus_turbo" / "common" / "hip" / part for part in ("base", "dtype", "device")
+]
+
+
 def get_extras_require():
     extras = {
         "pytorch": [
@@ -564,6 +571,7 @@ def build_kernels_extension():
     include_dirs = [
         Path(PROJECT_ROOT / "csrc"),
         Path(PROJECT_ROOT / "csrc" / "include"),
+        *HIP_COMPONENT_INCLUDES,
         Path(PROJECT_ROOT / "3rdparty" / "composable_kernel" / "include"),
         Path(PROJECT_ROOT / "3rdparty" / "hipkittens" / "include"),
     ]
@@ -625,6 +633,7 @@ def build_torch_extension():
         include_dirs=[
             Path(PROJECT_ROOT / "csrc"),
             Path(PROJECT_ROOT / "csrc" / "include"),
+            *HIP_COMPONENT_INCLUDES,
             Path(PROJECT_ROOT / "3rdparty" / "composable_kernel" / "include"),
             Path(PROJECT_ROOT / "3rdparty" / "hipkittens" / "include"),
         ],
@@ -662,6 +671,7 @@ def build_jax_extension():
         include_dirs=[
             Path(PROJECT_ROOT / "csrc"),
             Path(PROJECT_ROOT / "csrc" / "include"),
+            *HIP_COMPONENT_INCLUDES,
             Path(PROJECT_ROOT / "3rdparty" / "composable_kernel" / "include"),
             ffi.include_dir(),
             pybind11.get_include(),

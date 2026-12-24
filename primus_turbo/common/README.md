@@ -8,13 +8,16 @@ Code shared across Primus-Turbo. Two kinds of things live here:
   a directory of its own with a `component.yaml`. Directories are created by the first component
   that needs them, not ahead of time.
 
-| Component | Provides | Copied from (unchanged, still used by the existing kernels) |
+| Component | Provides | From |
 |---|---|---|
 | `flydsl/buffer_ops` | buffer resources, raw buffer load and store, pointer helpers | `primus_turbo/flydsl/utils/buffer_ops.py` |
 | `flydsl/prims` | clock, casts, fences, atomics, element-pointer load and store, integer helpers, wave-level DPP reductions, wait counters, LDS barrier | `primus_turbo/flydsl/utils/prims.py` |
-| `hip/base` | architecture of the build and of the current device, check and error macros, host / device qualifiers | `csrc/include/primus_turbo/{arch,macros,platform}.h` |
-| `hip/dtype` | FP8 (E4M3, E5M2, E8M0), FP4 and the fp16 / bf16 aliases, with conversions | `csrc/include/primus_turbo/{dtype,float4,float8,floating_point_utils}.h` |
-| `hip/device` | buffer descriptors and global / LDS loads with wait counters, MFMA instructions, pinned VGPR / AGPR access | `csrc/include/primus_turbo/device/{memory,mfma,register}.cuh` |
+| `hip/base` | architecture of the build and of the current device, check and error macros, host / device qualifiers | `csrc/include/primus_turbo/{arch,macros,platform}.h`, which forward here |
+| `hip/dtype` | FP8 (E4M3, E5M2, E8M0), FP4 and the fp16 / bf16 aliases, with conversions | `csrc/include/primus_turbo/{dtype,float4,float8,floating_point_utils}.h`, which forward here |
+| `hip/device` | buffer descriptors and global / LDS loads with wait counters, MFMA instructions, pinned VGPR / AGPR access | `csrc/include/primus_turbo/device/{memory,mfma,register}.cuh`, which forward here |
+
+The `flydsl` components are copies: the existing kernels still use the originals. The `hip` ones are the only
+source: all of `csrc` compiles them, so a change to one rebuilds, and may change, every HIP kernel.
 
 ```text
 primus_turbo/common/

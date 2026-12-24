@@ -357,6 +357,10 @@ class GEMMFP8TurboBackend(KernelBackend):
     SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
 
     @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "gemm/gfx950/mxfp8_nt_4wave_hip"  # its source, compiled into the extension
+
+    @staticmethod
     def can_handle(
         a: torch.Tensor,
         a_scale_inv: torch.Tensor,

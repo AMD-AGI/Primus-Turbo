@@ -43,6 +43,9 @@ SHAPES = [  # (m, n, k)
     (1008, 3024, 512),  # m and n no multiple of a tile
 ]
 
+FORMATS = ("mxfp8_e5m2", "mxfp8_e5m2xe4m3", "mxfp8_e4m3xe5m2")
+FORMAT_SHAPES = [(256, 256, 512), (2048, 4096, 4096), (4096, 4096, 4096)]
+
 
 def baselines():
     ops = torch.ops.primus_turbo_cpp_extension
@@ -76,6 +79,14 @@ def main():
         extra = {"command": command, "layout": LAYOUT, "precision": PRECISION}
         if args.record:
             records.append(CELL_DIR, "validate", KERNEL, shape, verdict, environment, **extra)
+        for precision in FORMATS if (m, n, k) in FORMAT_SHAPES else ():  # correctness only
+            other = harness.check(entry, shape, LAYOUT, precision)
+            if args.record:
+                tags = {**extra, "precision": precision}
+                records.append(CELL_DIR, "validate", KERNEL, shape, other, environment, **tags)
+            if other["status"] != "pass":
+                failed = True
+                print(f"{m}x{n}x{k} {precision}: FAILED the correctness check: {other}")
         if verdict["status"] != "pass":
             failed = True
             print(f"{m}x{n}x{k}: FAILED the correctness check, not timed: {verdict}")

@@ -5,8 +5,8 @@
  **************************************************************************************************/
 
 // MXFP8 GEMM through hipBLASLt, with the C signature of gemm/_harness/gemm_mxfp8.py
-// (NATIVE_SIGNATURE). FP8 E4M3 operands with E8M0 scales per row and block of 32 along k, a
-// bfloat16 output, NT; the scales are applied by hipBLASLt. Host code
+// (NATIVE_SIGNATURE). FP8 operands (E4M3 or E5M2 each) with E8M0 scales per row and block of
+// 32 along k, a bf16 or fp16 output, NT; the scales are applied by hipBLASLt. Host code
 // only: hipBLASLt owns the device kernels.
 //
 // State, for the life of the process: one hipBLASLt handle per device, and one workspace of
@@ -101,7 +101,8 @@ struct Matrix {
 
 // D[rows_d x cols_d] = op(x) * op(y) in hipBLASLt's column-major terms, fp32 accumulation.
 int32_t matmul(const Matrix &x, const Matrix &y, void *out, int64_t rows_d, int64_t cols_d,
-               void *stream_, char *error, int64_t error_size) {
+               hipDataType type_x, hipDataType type_y, hipDataType type_d, void *stream_,
+               char *error, int64_t error_size) {
     hipStream_t       stream    = static_cast<hipStream_t>(stream_);
     hipblasLtHandle_t handle    = nullptr;
     void             *workspace = nullptr;
@@ -117,11 +118,11 @@ int32_t matmul(const Matrix &x, const Matrix &y, void *out, int64_t rows_d, int6
     if ((status = (call)) != HIPBLAS_STATUS_SUCCESS) {                                             \
         return fail(RUNTIME, error, error_size, what, static_cast<int>(status));                   \
     }
-    CELL_CHECK(hipblasLtMatrixLayoutCreate(&desc.a, HIP_R_8F_E4M3, x.rows, x.cols, x.ld),
+    CELL_CHECK(hipblasLtMatrixLayoutCreate(&desc.a, type_x, x.rows, x.cols, x.ld),
                "layout of the first matrix");
-    CELL_CHECK(hipblasLtMatrixLayoutCreate(&desc.b, HIP_R_8F_E4M3, y.rows, y.cols, y.ld),
+    CELL_CHECK(hipblasLtMatrixLayoutCreate(&desc.b, type_y, y.rows, y.cols, y.ld),
                "layout of the second matrix");
-    CELL_CHECK(hipblasLtMatrixLayoutCreate(&desc.d, HIP_R_16BF, rows_d, cols_d, rows_d),
+    CELL_CHECK(hipblasLtMatrixLayoutCreate(&desc.d, type_d, rows_d, cols_d, rows_d),
                "layout of the output");
     CELL_CHECK(hipblasLtMatmulDescCreate(&desc.operation, HIPBLAS_COMPUTE_32F, HIP_R_32F),
                "matmul descriptor");
@@ -178,12 +179,17 @@ int32_t matmul(const Matrix &x, const Matrix &y, void *out, int64_t rows_d, int6
 // matrix, so the product is computed as out^T = b @ a^T: the second operand goes first, as
 // production's hipBLASLt binding does.
 CELL_EXPORT int32_t gemm_nt(const void *a, const void *b, void *out, const void *a_scale,
-                            const void *b_scale, int64_t m, int64_t n, int64_t k, void *stream,
-                            char *error, int64_t error_size) {
+                            const void *b_scale, int64_t m, int64_t n, int64_t k, int32_t a_format,
+                            int32_t b_format, int32_t out_precision, void *stream, char *error,
+                            int64_t error_size) {
     if (a == nullptr || b == nullptr || out == nullptr || a_scale == nullptr ||
         b_scale == nullptr) {
         return fail(BAD_ARGUMENT, error, error_size,
                     "a, b, out and the two scales are device buffers");
+    }
+    if ((a_format | b_format | out_precision) & ~1) {
+        return fail(BAD_ARGUMENT, error, error_size,
+                    "a format is 0 (E4M3) or 1 (E5M2), the output 0 (bf16) or 1 (fp16)");
     }
     if (m < 16 || n < 16 || k < 128 || m > MAX_DIM || n > MAX_DIM || k > MAX_DIM) {
         return fail(OUT_OF_CONTRACT, error, error_size,
@@ -193,6 +199,7 @@ CELL_EXPORT int32_t gemm_nt(const void *a, const void *b, void *out, const void 
         return fail(OUT_OF_CONTRACT, error, error_size,
                     "m and n are multiples of 16 and k a multiple of 128");
     }
+    const hipDataType fp8[] = {HIP_R_8F_E4M3, HIP_R_8F_E5M2}, fp16[] = {HIP_R_16BF, HIP_R_16F};
     return matmul({b, b_scale, k, n, k, HIPBLAS_OP_T}, {a, a_scale, k, m, k, HIPBLAS_OP_N}, out, n,
-                  m, stream, error, error_size);
+                  m, fp8[b_format], fp8[a_format], fp16[out_precision], stream, error, error_size);
 }

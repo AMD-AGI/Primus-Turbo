@@ -10,16 +10,19 @@ Kernel signature (``frameworks: [pytorch]``, ``abi: python``)::
 
     fn(a, a_scale, b, b_scale, out) -> None
 
-``a`` ``[m, k]`` and ``b`` ``[n, k]`` are 2-D torch tensors of dtype ``torch.float8_e4m3fn`` on one
+``a`` ``[m, k]`` and ``b`` ``[n, k]`` are 2-D FP8 torch tensors on one
 GPU; ``a_scale`` ``[m, k / 32]`` and ``b_scale`` ``[n, k / 32]`` are ``torch.float8_e8m0fnu``
 tensors on the same GPU, one power of two per row and block of ``BLOCK`` (32) consecutive
 elements along ``k``: the stored FP8 values of a block times ``2 ** (bits - 127)`` are the real
-ones. ``k`` is a multiple of 32. ``out`` is bfloat16, preallocated and overwritten. The kernel is
+ones. ``k`` is a multiple of 32. ``out`` is bf16 or fp16, preallocated and overwritten. The kernel is
 enqueued on torch's current stream and does not synchronize. Quantizing is not part of the
 operator: the kernel gets operands that are MXFP8 already. One layout, NT.
 
+The precision names the formats of ``a`` and ``b``: ``mxfp8_e4m3``, ``mxfp8_e5m2``, or
+``mxfp8_e5m2xe4m3`` for an E5M2 ``a`` with an E4M3 ``b``, which the hybrid format gives the backward.
+
 Correctness (``check``): the reference is the same product in fp64 from the same FP8 operands and
-scales, so the quantization error is not in it and the bounds are those of a bfloat16 result
+scales, so the quantization error is not in it and the bounds are those of a bf16 or fp16 result
 (``gemm/_harness/gemm.py``); ``out`` is handed over filled with NaN between two guard regions
 that must come back untouched.
 
@@ -36,9 +39,8 @@ FIELDS = ("m", "n", "k")
 LAYOUTS = {
     "NT": {"a": ("m", "k"), "b": ("n", "k")},  # out = a @ b.T, the forward of a linear layer
 }
-PRECISIONS = ("mxfp8_e4m3",)  # FP8 E4M3 operands with E8M0 block scales, bfloat16 output
-OUT_PRECISION = "bf16"
-TOLERANCE = {"mxfp8_e4m3": {"rtol": 1 / 128, "atol_rms_fraction": 1 / 128, "min_snr_db": 40.0}}
+PRECISIONS = ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp8_e5m2xe4m3", "mxfp8_e4m3xe5m2")
+OUT_PRECISIONS = ("bf16", "fp16")  # the bounds are those of gemm.py for the output
 PROTOCOL = {
     "name": "gemm-latency-v1",
     "warmup_calls": 5,
@@ -49,13 +51,34 @@ PROTOCOL = {
     "order": "interleaved, reversed every other round",
 }
 BLOCK = 32  # elements along k that share one scale
-FP8_MAX = 448.0  # the largest finite E4M3 value
+FORMATS = ("e4m3", "e5m2")
+FP8_MAX = {"e4m3": 448.0, "e5m2": 57344.0}  # the largest finite value
+TOP_EXPONENT = {"e4m3": 8, "e5m2": 15}  # of the top binade
 E8M0_BIAS = 127
 
 
 def _precision(precision):
     if precision not in PRECISIONS:
         raise ValueError(f"precision must be one of {list(PRECISIONS)}, not {precision!r}")
+
+
+def formats(precision):
+    """``(format of a, format of b)`` of ``mxfp8_<a>`` or ``mxfp8_<a>x<b>``."""
+    _precision(precision)
+    names = precision.removeprefix("mxfp8_").split("x")
+    return names[0], names[-1]
+
+
+def _dtype(fmt):
+    import torch
+
+    return {"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}[fmt]
+
+
+def _out(out_precision):
+    if out_precision not in OUT_PRECISIONS:
+        raise ValueError(f"out is one of {list(OUT_PRECISIONS)}, not {out_precision!r}")
+    return out_precision
 
 
 def _shape(shape, layout):
@@ -71,18 +94,18 @@ def flops(shape):
     return _gemm.flops(shape)
 
 
-def quantize(x):
+def quantize(x, fmt="e4m3"):
     """``(x_fp8, scale)`` of a float ``[rows, k]``: per row and block of 32 the power of two that
-    brings the block's largest magnitude into ``[256, 512)`` (values above ``FP8_MAX`` saturate),
-    as an E8M0 tensor ``[rows, k / 32]``, and the block divided by it, rounded to E4M3."""
+    brings the block's largest magnitude into the top binade of the format (values above
+    ``FP8_MAX`` saturate), as an E8M0 tensor ``[rows, k / 32]``, and the block divided by it, rounded."""
     import torch
 
     rows, k = x.shape
     blocks = x.reshape(rows, k // BLOCK, BLOCK)
     amax = blocks.abs().amax(dim=-1).clamp_min(2.0**-100)
-    bits = (torch.floor(torch.log2(amax)) - 8 + E8M0_BIAS).clamp(0, 254)
+    bits = (torch.floor(torch.log2(amax)) - TOP_EXPONENT[fmt] + E8M0_BIAS).clamp(0, 254)
     factor = torch.exp2(bits - E8M0_BIAS).unsqueeze(-1)
-    q = (blocks / factor).clamp(-FP8_MAX, FP8_MAX).reshape(rows, k).to(torch.float8_e4m3fn)
+    q = (blocks / factor).clamp(-FP8_MAX[fmt], FP8_MAX[fmt]).reshape(rows, k).to(_dtype(fmt))
     return q, bits.to(torch.uint8).view(torch.float8_e8m0fnu)
 
 
@@ -100,20 +123,20 @@ def inputs(shape, layout="NT", precision="mxfp8_e4m3", seed=0, device=None):
     operands."""
     import torch
 
-    _precision(precision)
+    fmt_a, fmt_b = formats(precision)
     device = torch.device("cuda" if device is None else device)
     a_dims, b_dims = _shape(shape, layout)
     g = torch.Generator(device=device)
     g.manual_seed(seed * 1000003 + shape["m"] * 10007 + shape["n"] * 101 + shape["k"])
 
-    def operand(dims):
+    def operand(dims, fmt):
         rows, k = dims
         x = torch.randn(dims, generator=g, device=device, dtype=torch.float32)
         spread = torch.randint(-3, 4, (rows, k // BLOCK), generator=g, device=device)
-        return quantize(x * torch.exp2(spread.float()).repeat_interleave(BLOCK, dim=1))
+        return quantize(x * torch.exp2(spread.float()).repeat_interleave(BLOCK, dim=1), fmt)
 
-    a, a_scale = operand(a_dims)
-    b, b_scale = operand(b_dims)
+    a, a_scale = operand(a_dims, fmt_a)
+    b, b_scale = operand(b_dims, fmt_b)
     return a, a_scale, b, b_scale
 
 
@@ -122,29 +145,31 @@ def reference(a, a_scale, b, b_scale, layout="NT"):
     return dequantize(a, a_scale) @ dequantize(b, b_scale).T
 
 
-def compare(out, ref, precision="mxfp8_e4m3"):
-    """The checks and metrics of one bfloat16 output against its reference."""
+def compare(out, ref, precision="mxfp8_e4m3", out_precision="bf16"):
+    """The checks and metrics of one output against its reference."""
     _precision(precision)
-    return _gemm.compare(out, ref, OUT_PRECISION)
+    _out(out_precision)
+    return _gemm.compare(out, ref, out_precision)
 
 
-def check(fn, shape, layout="NT", precision="mxfp8_e4m3", seed=20261222, device=None):
+def check(fn, shape, layout="NT", precision="mxfp8_e4m3", seed=20261222, device=None, out_precision="bf16"):
     """Run ``fn`` on the operands of ``shape`` and compare it with the reference.
 
     Returns ``{"status": "pass" | "fail", "checks": {...}, "metrics": {...}, "observations": {...}}``;
     an exception of the kernel propagates."""
     import torch
 
+    _out(out_precision)
     operands = inputs(shape, layout, precision, seed, device)
     ref = reference(*operands, layout)
     m, n = shape["m"], shape["n"]
     device = operands[0].device
-    buf, out = _gemm.guarded_out(m, n, OUT_PRECISION, device)
+    buf, out = _gemm.guarded_out(m, n, out_precision, device)
     fn(*operands, out)
     torch.cuda.synchronize(device)
-    checks, metrics = compare(out, ref, precision)
+    checks, metrics = compare(out, ref, precision, out_precision)
     checks = {"guard_intact": _gemm.guard_intact(buf, m * n), **checks}
-    _, again = _gemm.guarded_out(m, n, OUT_PRECISION, device)
+    _, again = _gemm.guarded_out(m, n, out_precision, device)
     fn(*operands, again)
     torch.cuda.synchronize(device)
     return {
@@ -169,7 +194,7 @@ def _time_batch(fn, operands, out, calls):
     return int(start.elapsed_time(end) * 1e6 / calls)
 
 
-def bench(fns, shape, layout="NT", precision="mxfp8_e4m3", seed=7, device=None):
+def bench(fns, shape, layout="NT", precision="mxfp8_e4m3", seed=7, device=None, out_precision="bf16"):
     """Time the kernels ``{name: fn}`` on the same operands in one interleaved run.
 
     Returns ``{name: {"median_ns", "p25_ns", "p75_ns", "samples_ns", "batch"}}`` per call. Check the
@@ -179,7 +204,8 @@ def bench(fns, shape, layout="NT", precision="mxfp8_e4m3", seed=7, device=None):
     p = PROTOCOL
     operands = inputs(shape, layout, precision, seed, device)
     device = operands[0].device
-    outs = {name: torch.empty((shape["m"], shape["n"]), dtype=torch.bfloat16, device=device) for name in fns}
+    dtype = _gemm._dtype(_out(out_precision))
+    outs = {name: torch.empty((shape["m"], shape["n"]), dtype=dtype, device=device) for name in fns}
     order, batch = sorted(fns), {}
     for name in order:
         for _ in range(p["warmup_calls"]):
@@ -215,15 +241,16 @@ def request(shape, layout="NT", precision="mxfp8_e4m3", contiguous=True):
 supported = _gemm.supported
 
 # The C signature of a native entry (``abi: c``): ``a`` ``[m, k]`` and ``b`` ``[n, k]`` are dense
-# row-major FP8 E4M3 device buffers, ``a_scale`` ``[m, k / 32]`` and ``b_scale`` ``[n, k / 32]``
-# dense row-major E8M0 device buffers, ``out`` a preallocated bfloat16 ``[m, n]``. The work is
+# row-major FP8 device buffers, ``a_scale`` ``[m, k / 32]`` and ``b_scale`` ``[n, k / 32]``
+# dense row-major E8M0 device buffers, ``out`` a preallocated ``[m, n]``. ``a_format`` and
+# ``b_format`` are indices into FORMATS, ``out_precision`` one into OUT_PRECISIONS. The work is
 # enqueued on ``stream`` and not synchronized. Returns 0, 1 (an argument is wrong) or 2 (outside
 # the contract), nothing written in either case, or another value for a failure at run time;
 # ``error`` gets a message.
 NATIVE_SIGNATURE = (
     "int32_t f(const void *a, const void *b, void *out, const void *a_scale, "
-    "const void *b_scale, int64_t m, int64_t n, int64_t k, void *stream, char *error, "
-    "int64_t error_size)"
+    "const void *b_scale, int64_t m, int64_t n, int64_t k, int32_t a_format, "
+    "int32_t b_format, int32_t out_precision, void *stream, char *error, int64_t error_size)"
 )
 
 
@@ -237,10 +264,15 @@ def bind_native(function, cell, name="entry"):
     import torch
 
     function.restype = ctypes.c_int32
-    function.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 3 + [ctypes.c_void_p]
-    function.argtypes += [ctypes.c_char_p, ctypes.c_int64]
+    function.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 3
+    function.argtypes += [ctypes.c_int32] * 3 + [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int64]
     label = f"{cell.kernel_id} (NT)"
-    fp8, e8m0, error_size = torch.float8_e4m3fn, torch.float8_e8m0fnu, 512
+    e8m0, error_size = torch.float8_e8m0fnu, 512
+    operands = {}  # (dtype of a, dtype of b) -> their codes
+    for precision in cell.precisions:
+        fmt_a, fmt_b = formats(precision)
+        operands[_dtype(fmt_a), _dtype(fmt_b)] = (FORMATS.index(fmt_a), FORMATS.index(fmt_b))
+    results = {_gemm._dtype(p): code for code, p in enumerate(OUT_PRECISIONS)}
 
     def fn(a, a_scale, b, b_scale, out):
         tensors = (a, b, out, a_scale, b_scale)
@@ -248,8 +280,9 @@ def bind_native(function, cell, name="entry"):
             raise ValueError(f"{label}: a, b, out and the two scales are 2-D torch tensors")
         if not a.is_cuda or any(t.device != a.device for t in tensors):
             raise ValueError(f"{label}: the operands, the scales and out are on one GPU")
-        if a.dtype != fp8 or b.dtype != fp8 or out.dtype != torch.bfloat16:
-            raise ValueError(f"{label}: a and b are float8_e4m3fn and out is bfloat16")
+        codes, result = operands.get((a.dtype, b.dtype)), results.get(out.dtype)
+        if codes is None or result is None:
+            raise ValueError(f"{label}: takes {list(cell.precisions)} into {list(OUT_PRECISIONS)}")
         if a_scale.dtype != e8m0 or b_scale.dtype != e8m0:
             raise ValueError(f"{label}: a_scale and b_scale are float8_e8m0fnu")
         if not all(t.is_contiguous() for t in tensors):
@@ -266,7 +299,7 @@ def bind_native(function, cell, name="entry"):
         def call():
             return function(
                 a.data_ptr(), b.data_ptr(), out.data_ptr(), a_scale.data_ptr(), b_scale.data_ptr(),
-                m, n, k, torch.cuda.current_stream(a.device).cuda_stream, error, error_size,
+                m, n, k, *codes, result, torch.cuda.current_stream(a.device).cuda_stream, error, error_size,
             )  # fmt: skip
 
         if torch.cuda.current_device() == a.device.index:
