@@ -32,8 +32,8 @@ strings.
 The weight gradients (fc1's and fc2's) and fc1's bias gradient can go into caller-owned buffers instead of being
 returned: the gradient buffers a framework accumulates into, e.g. Megatron's ``main_grad``. The backward op
 mutates nothing. For a weight whose gradient goes to a buffer (``w1_to_main_grad`` / ``w2_to_main_grad``) it skips the
-wgrad GEMM and returns the packs that GEMM reads; ``mxfp6_wgrad_into_`` (a generic op: any
-weight gradient from its two packs, which ``gemm_fp6`` and ``mlp_proj_fp6`` use as well) then runs it into the buffer, and
+wgrad GEMM and returns the packs that GEMM reads; ``mxfp6_wgrad_into_`` (a generic op: it takes
+any weight's two packs; ``mlp_fp6`` is its first caller) then runs it into the buffer, and
 ``mlp_fp6_bgrad_into_`` writes the bias gradient the backward op returns. Each buffer is stored with beta = 0
 (``overwrite``, reported to ``core.grad_ownership``; the buffer's previous contents are replaced) or added into
 (beta = 1, ``add_`` of the gradient, which the A6W6 GEMM has no epilogue for). ``overwrite=None`` lets the body
