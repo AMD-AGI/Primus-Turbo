@@ -30,6 +30,11 @@ The entries after this section are of `main`; the operators of the branch are in
   features and answers, and now also checks that the entries and components a feature needs are there.
   `normalize_arch` and `device_arch` are in `primus_turbo.common.device`. `pyyaml` is a dependency of
   the package.
+- Native Cells: `python -m primus_turbo.kernels build --force` publishes a new directory beside the
+  build before, which stays valid for a process that has its path, and is the current build from then
+  on, also where the package ships one. A failed or interrupted build changes nothing. An edited
+  third-party header is seen by the next build in the same process. Builds of different Cells or keys
+  do not wait for each other. Old builds stay in `PRIMUS_TURBO_KERNEL_CACHE` until it is deleted.
 - `torch.compile` with MXFP4: code that Inductor cached with an earlier version calls the MXFP4 GEMM with
   an argument that is gone (`expected at most 11 argument(s)`). Clear the Inductor cache after updating.
 - Calls that no remaining kernel takes raise in the forward: an MXFP4 backward whose output has 2**32

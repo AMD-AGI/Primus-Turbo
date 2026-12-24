@@ -10,6 +10,8 @@ temporary directory; none of them is a kernel."""
 
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -1458,7 +1460,9 @@ def test_build_runs_in_the_cell_and_is_cached_by_source(tmp_path, cache):
     info = json.loads((out / _build.INFO).read_text())
     assert info["kernel"] == "gemm/gfx950/built" and info["source"] == _build.source_hash(cell)
     assert _build.build(cell) == out and counter.read_text().count("run") == 1  # cached
-    assert _build.build(cell, force=True) == out and counter.read_text().count("run") == 2
+    forced = _build.build(cell, force=True)  # another directory, and the current build from now on
+    assert forced != out and forced.parent == out.parent and counter.read_text().count("run") == 2
+    assert _build.build(cell) == forced == _build.built(cell) and counter.read_text().count("run") == 2
     (cell.path / "src" / "k.c").write_text("int answer(void) { return 43; }\n")
     again = _build.build(cell)  # the source changed: another build, the old one untouched
     assert again != out and (out / "copy.c").read_text() != (again / "copy.c").read_text()
@@ -1652,6 +1656,236 @@ def test_a_build_reads_the_third_party_sources_once(tmp_path, cache, monkeypatch
         read.clear()
         query(cell)
         assert read == [header.parent], query
+
+
+# ---- the build tool: what a reader of a build sees while another one is made ----
+
+
+def _versioned_cell(tmp_path, name="built", before="true"):
+    """A Cell whose library answers with the number in the file ``version``. The build key does not know
+    that file, so builds of one key can be told apart. ``before`` is a command that runs first."""
+    version, runs = tmp_path / f"{name}.version", tmp_path / f"{name}.runs"
+    version.write_text("1")
+    compiled = f'{_compiler()} -shared -fPIC -DVERSION="$(cat {version})" src/k.c -o "$OUT/libk.so"'
+    cell = _native_cell(tmp_path, [f"echo run >> {runs}", before, compiled], name=name)
+    (cell.path / "src" / "k.c").write_text("int answer(void) { return VERSION; }\n")
+    return cell, version, lambda: runs.read_text().count("run")
+
+
+class _Gate:
+    """A point in a build command where the test decides what happens next, while the file ``slow``
+    exists. The command says that it is there and waits; both ways are pipes, so nothing here depends
+    on how long anything takes."""
+
+    def __init__(self, directory):
+        here, go, self.slow = (directory / name for name in ("gate.here", "gate.go", "slow"))
+        self.fds = []
+        for fifo in (here, go):
+            os.mkfifo(fifo)
+            self.fds.append(os.open(fifo, os.O_RDWR | os.O_NONBLOCK))  # both ends: opening never waits
+        wait = f"echo here > {here}; read -r answer < {go}; test $answer = go"
+        self.command = f"if [ -e {self.slow} ]; then {wait}; fi"
+
+    def reached(self):
+        assert select.select([self.fds[0]], [], [], 120)[0], "the build did not reach the gate"
+        os.read(self.fds[0], 64)
+
+    def answer(self, word="go"):
+        os.write(self.fds[1], f"{word}\n".encode())
+
+
+@pytest.fixture
+def gate(tmp_path):
+    gate = _Gate(tmp_path)
+    yield gate
+    for fd in gate.fds:
+        os.close(fd)
+
+
+class _Process:
+    """Another Python process with the Cells of ``root``, which runs one line of code when it is told to
+    and returns what that line prints."""
+
+    PROGRAM = """
+import ctypes, fcntl, json, sys
+from pathlib import Path
+from primus_turbo import kernels
+from primus_turbo.kernels import _build
+
+def cell(name):
+    return kernels.load(Path(sys.argv[1]) / "kernels/gemm/gfx950" / name, Path(sys.argv[1]))
+
+flock = fcntl.flock
+def announced(fd, operation):  # says when it has to wait for the lock
+    try:
+        flock(fd, operation | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('"waiting"', flush=True)
+        flock(fd, operation)
+fcntl.flock = announced
+
+for line in sys.stdin:
+    try:
+        exec("result = " + line)
+    except Exception as e:
+        result = f"{type(e).__name__}"
+    print(json.dumps(result, default=str), flush=True)
+"""
+
+    def __init__(self, root):
+        self.process = subprocess.Popen(
+            [sys.executable, "-c", self.PROGRAM, str(root)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            cwd=Path(primus_turbo.__file__).parents[1],
+            start_new_session=True,  # to kill it with the commands it started
+        )
+
+    def tell(self, line):
+        self.process.stdin.write(line + "\n")
+        self.process.stdin.flush()
+
+    def hear(self):
+        assert select.select([self.process.stdout], [], [], 120)[0], "no answer from the process"
+        return json.loads(self.process.stdout.readline())
+
+    def ask(self, line):
+        self.tell(line)
+        return self.hear()
+
+    def kill(self):
+        os.killpg(self.process.pid, signal.SIGKILL)
+        self.process.wait(timeout=120)
+
+
+@pytest.fixture
+def process(tmp_path, cache):
+    """Start processes that share the Cells and the cache of the test."""
+    started = []
+
+    def start():
+        started.append(_Process(tmp_path))
+        return started[-1]
+
+    yield start
+    for one in started:
+        if one.process.poll() is None:
+            one.kill()
+        one.process.stdin.close()
+        one.process.stdout.close()
+
+
+ANSWER = '_build.library(cell("built"), "libk.so").answer()'
+
+
+def test_a_reader_keeps_its_build_and_a_new_query_gets_the_forced_one(tmp_path, cache, process):
+    cell, version, runs = _versioned_cell(tmp_path)
+    reader, user = process(), process()
+    old = Path(reader.ask('_build.build(cell("built"))'))  # has the path, and has loaded nothing
+    assert user.ask(ANSWER) == 1  # has loaded it
+    version.write_text("2")
+    new = _build.build(cell, force=True)
+    assert new != old and _build.built(cell) == new and runs() == 2
+    assert reader.ask(f'ctypes.CDLL("{old}/libk.so").answer()') == 1  # loaded only now
+    assert reader.ask(ANSWER) == 2 and user.ask(ANSWER) == 2  # a query after the switch, in every process
+    assert process().ask(ANSWER) == 2 and runs() == 2
+
+
+def test_a_process_loads_each_forced_build_and_keeps_what_it_had(tmp_path, cache):
+    cell, version, runs = _versioned_cell(tmp_path)
+    libraries = [_build.library(cell, "libk.so")]
+    for number in ("2", "3"):
+        version.write_text(number)
+        _build.build(cell, force=True)
+        libraries.append(_build.library(cell, "libk.so"))
+        assert _build.library(cell, "libk.so") is libraries[-1]  # loaded once
+    assert [library.answer() for library in libraries] == [1, 2, 3] and runs() == 3
+
+
+def test_during_a_forced_build_the_build_before_is_the_current_one(tmp_path, cache, process, gate):
+    cell, version, runs = _versioned_cell(tmp_path, before=gate.command)
+    first = _build.build(cell)
+    gate.slow.touch()
+    version.write_text("2")
+    builder = process()
+    builder.tell('_build.build(cell("built"), force=True)')
+    gate.reached()
+    assert _build.built(cell) == first == _build.build(cell)  # and an ordinary build does not wait for it
+    assert _build.library(cell, "libk.so").answer() == 1
+    gate.answer()
+    forced = Path(builder.hear())
+    assert _build.built(cell) == forced != first
+    assert _build.library(cell, "libk.so").answer() == 2 and runs() == 2
+
+
+@pytest.mark.parametrize("ends", ["fails", "is killed"])
+@pytest.mark.parametrize("place", ["cache", "package"])
+def test_a_forced_build_that_does_not_finish_changes_nothing(tmp_path, cache, process, gate, ends, place):
+    cell, version, runs = _versioned_cell(tmp_path, before=gate.command)
+    first = _build.build(cell, into=cell.path / _build.PREBUILT if place == "package" else None)
+    assert _build.library(cell, "libk.so").answer() == 1
+    gate.slow.touch()
+    version.write_text("2")
+    builder = process()
+    builder.tell('_build.build(cell("built"), force=True)')
+    gate.reached()
+    if ends == "fails":
+        gate.answer("stop")
+        assert builder.hear() == "BuildError"
+    else:
+        builder.kill()  # no chance to clean up: what it wrote stays, and is nobody's build
+    gate.slow.unlink()
+    assert _build.build(cell) == _build.built(cell) == first and runs() == 2  # a cache hit
+    assert _build.library(cell, "libk.so").answer() == 1 and process().ask(ANSWER) == 1
+    after = _build.build(cell, force=True)  # and nothing is in the way of the next one
+    assert _build.built(cell) == after != first and process().ask(ANSWER) == 2
+
+
+def test_a_forced_build_is_the_current_one_where_the_package_ships_one(tmp_path, cache, process):
+    cell, version, runs = _versioned_cell(tmp_path)
+    shipped = _build.build(cell, into=cell.path / _build.PREBUILT)
+    assert _build.library(cell, "libk.so").answer() == 1 and _build.build(cell) == shipped and runs() == 1
+    version.write_text("2")
+    forced = _build.build(cell, force=True)
+    assert forced.is_relative_to(cache) and _build.built(cell) == forced == _build.build(cell) and runs() == 2
+    assert _build.library(cell, "libk.so").answer() == 2 and process().ask(ANSWER) == 2 and runs() == 2
+    # the last forced build counts, wherever it was put
+    version.write_text("3")
+    packaged = _build.build(cell, force=True, into=cell.path / _build.PREBUILT)
+    assert packaged.parent == shipped.parent and _build.built(cell) == packaged and runs() == 3
+    assert _build.build(cell, into=cell.path / _build.PREBUILT) == packaged  # what a package would ship
+    assert _build.library(cell, "libk.so").answer() == 3 and process().ask(ANSWER) == 3
+    # a forced build is of its source: after an edit there is no build again
+    (cell.path / "src" / "k.c").write_text("int answer(void) { return 10 * VERSION; }\n")
+    assert _build.built(cell) is None and _build.library(cell, "libk.so").answer() == 30
+
+
+def test_two_processes_that_need_one_build_make_it_once(tmp_path, cache, process, gate):
+    gate.slow.touch()
+    cell, version, runs = _versioned_cell(tmp_path, before=gate.command)
+    first, second = process(), process()
+    first.tell('_build.build(cell("built"))')
+    gate.reached()
+    second.tell('_build.build(cell("built"))')
+    assert second.hear() == "waiting"
+    gate.answer()
+    assert first.hear() == second.hear() == str(_build.built(cell)) and runs() == 1
+
+
+def test_a_build_waits_for_no_other_cell_and_no_other_key(tmp_path, cache, process, gate):
+    cell, _, _ = _versioned_cell(tmp_path, before=gate.command)
+    _versioned_cell(tmp_path, name="other")
+    gate.slow.touch()
+    slow, quick = process(), process()
+    slow.tell('_build.build(cell("built"))')
+    gate.reached()
+    gate.slow.unlink()
+    assert quick.ask('_build.library(cell("other"), "libk.so").answer()') == 1
+    (cell.path / "src" / "k.c").write_text("int answer(void) { return 10 * VERSION; }\n")
+    assert quick.ask(ANSWER) == 10  # the same Cell, from another source
+    gate.answer()
+    assert Path(slow.hear()).is_dir()
 
 
 def test_evidence_is_the_validation_of_the_current_source_and_harness(tmp_path, capsys):

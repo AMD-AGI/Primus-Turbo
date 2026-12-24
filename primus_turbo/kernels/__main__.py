@@ -222,7 +222,9 @@ def main(argv=None) -> int:
     showing.add_argument("kernel_id", nargs="*")
     building = commands.add_parser("build", help="compile the native code of Cells")
     building.add_argument("kernel_id", nargs="*")
-    building.add_argument("--force", action="store_true", help="rebuild even when the cache is current")
+    building.add_argument(
+        "--force", action="store_true", help="build again and use that build; the one before stays on disk"
+    )
     building.add_argument(
         "--into-package", action="store_true", help="write to <cell>/_built, to ship the build"
     )

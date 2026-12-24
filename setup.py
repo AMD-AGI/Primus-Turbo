@@ -139,17 +139,17 @@ def build_kernel_cells(offload_arch_list):
     except Exception as e:  # noqa: BLE001 -- optional: never fail the install
         print(f"[Primus-Turbo Setup] WARNING: Kernel Cells not built: {type(e).__name__}: {e}")
         return []
-    built = 0
+    built = []
     for cell in cells:
         try:
             out = _build.build(cell, into=cell.path / _build.PREBUILT)
             print(f"[Primus-Turbo Setup] Kernel Cell {cell.kernel_id}: {out}")
-            built += 1
+            built.append(f"{out.relative_to(cell.root).as_posix()}/*")  # not an earlier build beside it
         except Exception as e:  # noqa: BLE001 -- optional: never fail the install
             print(
                 f"[Primus-Turbo Setup] WARNING: Kernel Cell {cell.kernel_id} not built: {type(e).__name__}: {e}"
             )
-    return ["kernels/*/*/*/_built/*/*"] if built else []
+    return built
 
 
 def native_include_dirs():

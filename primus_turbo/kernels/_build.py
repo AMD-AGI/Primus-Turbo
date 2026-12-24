@@ -9,8 +9,14 @@
 ``build(cell)`` runs the commands of the manifest's ``build`` key in the Cell directory and
 returns the directory they wrote to. The output is cached: a Cell is rebuilt only when something it
 is built from changes: its source hash (manifest, ``src/``, the components it uses), the toolchain,
-or what it takes from outside (``external``). One Cell builds into one directory of its own; a Cell
+or what it takes from outside (``external``). One Cell builds into directories of its own; a Cell
 that does not compile fails alone.
+
+A published build is never changed or removed: a process may have its path and load it later, and a
+library is loaded once per path. A build is made in a temporary directory and renamed to ``<key>`` when
+it is complete. A forced one is renamed to a directory of its own, ``<key>.<id>``, and then the file
+``<key>.current`` is replaced by one that names it, in one step; until then, and if the build fails, the
+previous build is the current one. Which build is current is decided in one place (``_built``).
 
 ``entry(cell)`` returns a Cell's entry as a callable with its operator's calling convention: a
 Python entry is imported, a native entry is built if needed, loaded with ctypes and bound by the
@@ -20,7 +26,9 @@ Nothing here chooses a Cell, checks a request against it, or is called by a publ
 that operator was asked to use a Cell. Importing this module imports no framework.
 """
 
+import contextlib
 import ctypes
+import fcntl
 import functools
 import hashlib
 import importlib
@@ -28,6 +36,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -40,6 +49,8 @@ from . import _cell
 
 CACHE_ENV = "PRIMUS_TURBO_KERNEL_CACHE"
 PREBUILT = "_built"  # <cell>/_built/<key>/: a build shipped inside an installed package
+CURRENT = ".current"  # <key>.current names the forced build that is the current one of <key>
+TEMPORARY = ".tmp."  # <key>.tmp.<random>/: a build that is not complete, or was interrupted
 INFO = "build.json"
 LOG = "build.log"
 _ROCM_FALLBACK = "/opt/rocm"
@@ -197,41 +208,71 @@ def cache_dir():
     return Path(envs.PRIMUS_TURBO_KERNEL_CACHE or Path.home() / ".cache" / "primus_turbo" / "kernels")
 
 
+def _cache_of(cell):
+    """Where the builds of a Cell are in the cache."""
+    return cache_dir().joinpath(*cell.kernel_id.split("/"))
+
+
 def _complete(directory):
     return (Path(directory) / INFO).is_file()
 
 
-def _shipped(inputs):
-    """A build shipped inside the package (``<cell>/_built/*``) of the Cell's current source. The
-    compiler is not asked: the machine that runs an installed package need not have the one that
-    built it, or any. Third-party sources count where they are (a checkout), not where they are not."""
-    infos = sorted((inputs.cell.path / PREBUILT).glob(f"*/{INFO}"))
-    if not infos:
+def _forced(pointer):
+    """The build that a ``<key>.current`` file names, or None."""
+    try:
+        name = pointer.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
         return None
+    directory = pointer.parent / name
+    named = name.startswith(pointer.name[: -len(CURRENT)] + ".") and "/" not in name
+    return directory if named and _complete(directory) else None
+
+
+def _published(parent, key):
+    """The current build of ``key`` under ``parent``, or None: the last forced one, else the ordinary."""
+    directory = parent / key
+    return _forced(parent / f"{key}{CURRENT}") or (directory if _complete(directory) else None)
+
+
+def _shipped(inputs):
+    """A build shipped inside the package (``<cell>/_built/*``) of the Cell's current source; of several,
+    the last forced one. The compiler is not asked: the machine that runs an installed package need not
+    have the one that built it, or any. Third-party sources count where they are (a checkout), not where
+    they are not."""
+    parent = inputs.cell.path / PREBUILT
+    builds = sorted(info.parent for info in parent.glob(f"*/{INFO}") if TEMPORARY not in info.parent.name)
+    if not builds:
+        return None
+    pointers = sorted(parent.glob(f"*{CURRENT}"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    builds = [forced for forced in map(_forced, pointers) if forced is not None] + builds
     source, sources = inputs.source, {p: h for p, h in inputs.third_party.items() if h is not None}
-    for info in infos:
+    for directory in builds:
         try:
-            found = json.loads(info.read_text(encoding="utf-8"))
+            found = json.loads((directory / INFO).read_text(encoding="utf-8"))
             used = found.get("external", {}).get("third_party", {})
             if found.get("source") == source and all(used.get(p) == h for p, h in sources.items()):
-                return info.parent
+                return directory
         except (OSError, ValueError):
             continue
     return None
 
 
 def built(cell):
-    """The directory holding the current build of a Cell, or None: one shipped with the package
-    first, then the cache (keyed by source and compiler)."""
+    """The directory holding the current build of a Cell, or None. It stays where it is, whatever is
+    built after this call. In this order: a build forced on this machine (keyed by source and compiler),
+    one shipped with the package, an ordinary one in the cache."""
     return _built(_Inputs(cell))
 
 
 def _built(inputs):
-    shipped = _shipped(inputs)
-    if shipped is not None:
-        return shipped
-    directory = cache_dir().joinpath(*inputs.cell.kernel_id.split("/")) / inputs.key
-    return directory if _complete(directory) else None
+    cache = _cache_of(inputs.cell)
+    # without a forced build the key is not needed here: it asks the compiler for its version, which an
+    # installed package with a shipped build may not have
+    if any(cache.glob(f"*{CURRENT}")):
+        forced = _forced(cache / f"{inputs.key}{CURRENT}")
+        if forced is not None:
+            return forced
+    return _shipped(inputs) or _published(cache, inputs.key)
 
 
 def available(cell):
@@ -264,28 +305,62 @@ def environment(cell, out):
     return env
 
 
+@contextlib.contextmanager
+def _lock(path):
+    """Hold the lock file ``path`` for the length of a build. It keeps a second process or thread from
+    making the same build at the same time, and nothing else: each publishes a complete build in one step
+    with or without it (a file system that has no locks)."""
+    fd = None
+    while fd is None:
+        fd, held = os.open(path, os.O_RDWR | os.O_CREAT, 0o666), False
+        try:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            # the last holder removed its file: a lock on a file that is not at the path any more is none
+            with contextlib.suppress(FileNotFoundError):
+                held = os.path.samestat(os.fstat(fd), os.stat(path))
+        finally:
+            if not held:
+                os.close(fd)
+                fd = None
+    try:
+        yield
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        os.close(fd)
+
+
 def build(cell, force=False, into=None):
-    """Build a Cell and return the directory of the result.
+    """The directory of the current build of a Cell, which is built if there is none, or if ``force``.
 
     The commands run with ``bash -euo pipefail`` in the Cell directory and write to ``$OUT``, a new
-    directory that becomes the cached build only when every command succeeded. ``into`` names the
-    parent directory to publish under instead of the cache (``<cell>/_built`` when packaging).
-    Raises ``BuildError`` with the end of the log when a command fails."""
-    commands = steps(cell)
-    if not commands:
+    directory that is published only when every command succeeded. A forced build is a new directory and
+    becomes the current build, also where the package was shipped with one; the one before stays for who
+    has it. ``into`` names the parent directory to look and publish under instead of the cache
+    (``<cell>/_built`` when packaging). Two calls for the same Cell and key wait for each other, and
+    others do not. Raises ``BuildError`` with the end of the log when a command fails."""
+    if not steps(cell):
         raise BuildError(f"{cell.kernel_id}: no build step in its manifest")
     inputs = _Inputs(cell)
-    if not force and into is None:
-        found = _built(inputs)
-        if found is not None:
-            return found
-    key = inputs.key
-    parent = Path(into) if into is not None else cache_dir().joinpath(*cell.kernel_id.split("/"))
-    final = parent / key
-    if not force and _complete(final):
-        return final
+    parent = Path(into) if into is not None else _cache_of(cell)
+
+    def current():
+        return _built(inputs) if into is None else _published(parent, inputs.key)
+
+    found = None if force else current()
+    if found is not None:
+        return found
     parent.mkdir(parents=True, exist_ok=True)
-    out = Path(tempfile.mkdtemp(prefix=f"{key}.tmp.", dir=parent))
+    with _lock(parent / f".{inputs.key}.lock"):
+        found = None if force else current()  # by whoever held the lock
+        return found if found is not None else _make(inputs, parent, force)
+
+
+def _make(inputs, parent, force):
+    """Run the build commands of a Cell and publish the result under ``parent``."""
+    cell, key, commands = inputs.cell, inputs.key, steps(inputs.cell)
+    out = Path(tempfile.mkdtemp(prefix=f"{key}{TEMPORARY}", dir=parent))
     try:
         env = environment(cell, out)
         with open(out / LOG, "w", encoding="utf-8") as log:
@@ -313,23 +388,42 @@ def build(cell, force=False, into=None):
             "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         (out / INFO).write_text(json.dumps(info, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        if force and final.exists():
-            shutil.rmtree(final)
-        try:
-            os.rename(out, final)
-        except OSError:  # another process published the same build first
-            if not _complete(final):
-                raise
-            shutil.rmtree(out, ignore_errors=True)
+        return _publish_forced(cell, key, out, parent) if force else _publish(key, out, parent)
     except BaseException:
         shutil.rmtree(out, ignore_errors=True)
         raise
+
+
+def _publish(key, out, parent):
+    """Make a complete build the ordinary one of its key."""
+    final = parent / key
+    try:
+        os.rename(out, final)
+    except OSError:  # published meanwhile, where there are no locks
+        if not _complete(final):
+            raise
+        shutil.rmtree(out, ignore_errors=True)
+    return final
+
+
+def _publish_forced(cell, key, out, parent):
+    """Give a complete build a directory of its own, then make it the current one."""
+    final = parent / f"{key}.{secrets.token_hex(6)}"
+    os.rename(out, final)
+    pointer = parent / f"{key}{CURRENT}"
+    new = parent / f".{final.name}.new"
+    new.write_text(final.name + "\n", encoding="utf-8")
+    os.replace(new, pointer)
+    if parent == cell.path / PREBUILT:  # the last forced build counts, and it is not the one in the cache
+        (_cache_of(cell) / pointer.name).unlink(missing_ok=True)
     return final
 
 
 def library(cell, file):
-    """The built library ``file`` of a Cell, loaded once per process (building it if needed)."""
-    out = build(cell)  # the current build where there is one
+    """The library ``file`` of the current build of a Cell (built if there is none). Each build is loaded
+    once per process: after another one has become current, that one is loaded, and functions taken from
+    the one before stay valid."""
+    out = build(cell)
     path = (out / file).resolve()
     if not path.is_relative_to(out.resolve()) or not path.is_file():
         raise BuildError(f"{cell.kernel_id}: {file} is not a file of its build output {out}")

@@ -227,7 +227,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_HB_GG_VERBOSE": lambda: os.getenv("PRIMUS_TURBO_HB_GG_VERBOSE") is not None,
     # ================== Kernel Cells ==================
     # Directory where the native code of Kernel Cells (``primus_turbo/kernels``) is built and
-    # cached, one subdirectory per Cell and build key (source, toolchain, libraries). Unset: ``~/.cache/primus_turbo/kernels``.
+    # cached, one subdirectory per Cell and build key (source, toolchain, libraries), and one per forced
+    # build of a key. No build is deleted, since a process may still load it: delete the directory to
+    # free the space. Unset: ``~/.cache/primus_turbo/kernels``.
     # Read at the first build or load of a Cell.
     "PRIMUS_TURBO_KERNEL_CACHE": lambda: os.getenv("PRIMUS_TURBO_KERNEL_CACHE") or None,
     # Kernel Cells (primus_turbo/kernels) in the dispatch. Unset or "0": off, every backend runs its
