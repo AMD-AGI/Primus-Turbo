@@ -10,16 +10,27 @@ The all-to-all is emulated in-process: row ``j`` of rank ``i``'s send buffer bec
 of rank ``j``'s receive buffer, which is what ``all_to_all_single`` does with equal splits.
 """
 
+import inspect
+
 import pytest
 import torch
 
 from primus_turbo.pytorch.ops.attention.usp.attention_a2a_helper import (
+    AttentionCPA2AHelper,
     check_usp_fp8_seqlens,
     check_usp_qkv_shapes,
     get_attention_cp_a2a_helper,
 )
 
 SEQ_DIM_OF = {"sbhd": 0, "bshd": 1, "bhsd": 2}
+
+
+def test_the_key_value_length_parameter_is_named_s_kv():
+    """Primus reads these two signatures (``usp_accepts_kv_length``) to learn that this Primus-Turbo takes keys of another
+    length than the queries: Turbo exports no capability flag. Renaming the parameter fails no other test and would turn
+    that path off in Primus, which then falls back to its own attention without an error."""
+    for fn in (AttentionCPA2AHelper, get_attention_cp_a2a_helper):
+        assert "s_kv" in inspect.signature(fn).parameters, fn
 
 
 def _a2a(bufs):

@@ -125,12 +125,21 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
     @skip_if_lt_x_gpu(2)
     def test_attention_with_cp_q_ne_kv(self):
         """q and kv sequence lengths differ: Ulysses only (ring group of size 1)."""
+        world_size = self.world_size
+        # the Ulysses degree is the device count: both lengths and both head counts must divide by it
+        configs = [
+            c
+            for c in test_cases_q_ne_kv
+            if all(x % world_size == 0 for x in (c.seqlen_q, c.seqlen_kv, c.num_head_q, c.num_head_kv))
+        ]
+        if not configs:
+            self.skipTest(f"no q != kv config has lengths and head counts divisible by {world_size}")
         self._init_process()
         dtype = torch.bfloat16
         device = torch.device("cuda", self.rank)
 
         for batch, config, causal, fp8, qkv_format in itertools.product(
-            [2], test_cases_q_ne_kv, [True, False], [True, False], ["bshd", "sbhd", "bhsd"]
+            [2], configs, [True, False], [True, False], ["bshd", "sbhd", "bhsd"]
         ):
             if causal and config.seqlen_q > config.seqlen_kv:
                 # Bottom-right causal masking leaves the first q - kv query rows with no key. That
@@ -147,6 +156,8 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
     @skip_if_lt_x_gpu(2)
     def test_attention_with_cp_q_ne_kv_ring_refused(self):
         """q != kv with a ring group larger than 1 is refused, not silently wrong."""
+        if self.world_size % 2:
+            self.skipTest("the (2, world_size // 2) ring x Ulysses mesh needs an even device count")
         self._init_process()
         device = torch.device("cuda", self.rank)
         device_mesh = init_device_mesh("cuda", (2, self.world_size // 2), mesh_dim_names=("ring", "ulysses"))
