@@ -32,7 +32,7 @@ an independent review.
 1. Pin the base and head SHA, list the changed files, and decide what kind of PR it is: **new
    Cell**, **existing Cell**, **legacy migration**, **common component**,
    **new operator**, **harness**, or another shared change (dispatcher, tools, docs, build, CI). The kind decides which paths may
-   change and what must be shown ([where things live](../../../docs/architecture.md#where-things-live));
+   change and what must be shown ([where things live](../../../docs/architecture.md#1-layout));
    a PR that mixes kinds is split.
 2. Let the tools do their part first:
 

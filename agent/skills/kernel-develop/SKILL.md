@@ -15,8 +15,8 @@ The specification is in these files; read the first before starting and look thi
 - [`primus_turbo/common/README.md`](../../../primus_turbo/common/README.md): what may be shared;
 - `primus_turbo/kernels/<operator>/_harness/`: the contracts that judge every Cell of an operator the
   same way (for the GEMM, [here](../../../primus_turbo/kernels/gemm/_harness/__init__.py));
-- [`docs/architecture.md`](../../../docs/architecture.md): where each kind of code lives, the
-  commands of every step, and which kernels are not Cells yet.
+- [`docs/architecture.md`](../../../docs/architecture.md): where each kind of code lives and
+  the commands of every step.
 
 `python -m primus_turbo.kernels check` enforces what a tool can enforce. Run it often, and spend
 your attention on what it cannot see. Build and environment:
@@ -25,13 +25,13 @@ your attention on what it cannot see. Build and environment:
 ## First: which kind of change is this?
 
 Decide before writing code, and do one kind per PR. Where each kind of code lives is in
-[the architecture page](../../../docs/architecture.md#where-things-live).
+[the architecture page](../../../docs/architecture.md#1-layout).
 
 | Kind | Scope | You are done when |
 |---|---|---|
 | **New Cell** | one new directory and nothing else: no README above it lists Cells | the harness passes, it is timed against the baselines in one run, `evidence` says pass |
 | **Existing Cell** | that Cell's directory, contract unchanged | the same on the final source, plus old against new version in one run, no claimed shape lost. If production runs the Cell, also the public operator's tests |
-| **Legacy migration** | the legacy file, the lines that call it, the Cell | same results and no slower than the old code, which is then deleted. One of [these](../../../docs/architecture.md#kernels-that-are-not-cells-yet) per PR |
+| **Legacy migration** | the legacy file, the lines that call it, the Cell | same results and no slower than the old code, which is then deleted. One kernel per PR |
 | **Common component** | `primus_turbo/common/<component>/` | every dependent Cell is validated and recorded again |
 | **New operator** | `kernels/<operator>/README.md` and `_harness/`, its row in `kernels/README.md`, the harness's tests | the harness accepts a correct kernel and rejects each kind of wrong one; its Cells follow, one PR each |
 | **Harness** | `kernels/<operator>/_harness/` and its tests | every Cell it judges is recorded again |
@@ -129,9 +129,9 @@ interleaved run; two `results.jsonl` lines from different days are not a compari
 contract, algorithm or technology is a new Cell. Claims may widen with their tests, never narrow
 for callers. Leave Cells with similar code alone.
 
-**A legacy migration.** `new`, the source moved under `src/` unchanged, the backend pointed at the
-Cell's entry, the old file deleted, records made on the GPU
-([what is left](../../../docs/architecture.md#kernels-that-are-not-cells-yet)). What goes wrong:
+**A legacy migration** (a kernel from outside this tree, or from an older branch). `new`, the source
+moved under `src/` unchanged, the backend pointed at the Cell's entry, the old file deleted, records
+made on the GPU. What goes wrong:
 callers other than the dispatcher; behaviour the harness has no word for (accumulation, output
 dtype, views); a "same failures as before" that compared counts, not test names; a small-shape cost
 that large shapes hide; and measuring stale code, so print the revision the GPU machine really
