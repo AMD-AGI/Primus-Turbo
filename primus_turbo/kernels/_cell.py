@@ -100,6 +100,8 @@ NATIVE_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".cu", ".h", ".hpp", ".cuh", ".h
 # start with a letter, which keeps them apart from this package's own modules (_cell.py, __main__.py).
 _IDENT = re.compile(r"[a-z][a-z0-9_]*\Z")
 _ARCH = re.compile(r"gfx[0-9][0-9a-z]*\Z")
+_GFX_ID = re.compile(r"gfx[0-9]", re.I)
+_PRODUCT = re.compile(r"mi[0-9]{3}[a-z]?", re.I)
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]*\Z")  # backend, precision, owner: attributes, never paths
 _LAYOUT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 _PARENT_DIR = re.compile(r"(^|[\s'\"=:/])\.\.([/\s'\"]|$)")
@@ -211,7 +213,7 @@ def _item_covers(item, shape):
 
 def _yaml(path):
     try:
-        import yaml  # a development dependency (requirements.txt), needed only to read metadata
+        import yaml  # needed only to read metadata, so importing this module does not need it
     except ImportError:
         raise CellError("reading Kernel Cell metadata needs PyYAML (pip install pyyaml)") from None
     try:
@@ -412,6 +414,41 @@ def _python_ref_error(ref, path):
     if not (path / file).is_file():
         return f"file {file} not found"
     return None
+
+
+def function_parameters(file, name):
+    """The parameter names of the function ``name`` that a Python file defines at module level, read
+    from its source; None when it defines none (or there is no such file)."""
+    try:
+        body = ast.parse(Path(file).read_text(encoding="utf-8")).body
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    for node in body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            args = node.args
+            return [arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
+    return None
+
+
+def entry_parameters(cell, name):
+    """``function_parameters`` of the Python entry ``name`` of a Cell; None for a native entry, which
+    only the built library has."""
+    file, symbol = cell.entries[name].split(":")
+    return function_parameters(cell.path / file, symbol) if file.endswith(".py") else None
+
+
+def _symbol_errors(cell):
+    """The Python functions the manifest names that their files do not define."""
+    named = {f"entry {name}": ref for name, ref in cell.entries.items() if ref.split(":")[0].endswith(".py")}
+    named.update({key: cell.manifest[key] for key in ("supports", "explain") if key in cell.manifest})
+    errors = []
+    for label, ref in named.items():
+        file, symbol = ref.split(":")
+        if _file_imports(cell.path / file)[1]:
+            continue  # cannot be parsed: import_errors reports it
+        if function_parameters(cell.path / file, symbol) is None:
+            errors.append(f"{cell.kernel_id}: {label}: {file} defines no function {symbol}")
+    return errors
 
 
 def _entry_errors(manifest, path):
@@ -762,6 +799,32 @@ def layout_errors(root=PACKAGE_ROOT):
                     for m in sorted(cell_dir.rglob(MANIFEST))
                     if m.parent != cell_dir
                 ]
+    return errors
+
+
+def naming_errors(root=PACKAGE_ROOT):
+    """Names under ``kernels/`` and ``common/`` that say an architecture in a way nothing else reads. The
+    build takes a compile unit for one architecture only by a directory that is the gfx ID or by an ID
+    that is a whole part of the file name (``x_gfx950.cu``), so any other spelling is compiled for
+    every architecture. A Python module of one architecture goes in a directory named after it."""
+    errors = []
+    for tree in (KERNELS, COMMON):
+        for dirpath, dirnames, filenames in os.walk(Path(root) / tree):
+            dirnames[:] = sorted(d for d in dirnames if not _ignored(d) and d != "_built")
+            where = Path(dirpath).relative_to(root).as_posix()
+            for name in [*dirnames, *sorted(f for f in filenames if not _ignored(f))]:
+                parts = re.split(r"[_.]", name)
+                if any(_PRODUCT.fullmatch(part) for part in parts):
+                    errors.append(f"{where}/{name}: name an architecture by its gfx ID, not by a product")
+                elif any(_GFX_ID.search(part) and not _ARCH.fullmatch(part) for part in parts):
+                    errors.append(f"{where}/{name}: a gfx ID is a whole part of a name, between '_' or '.'")
+                elif any(_ARCH.fullmatch(part) for part in parts) and (
+                    name.endswith(".py") or (name in dirnames and len(parts) > 1)
+                ):
+                    errors.append(
+                        f"{where}/{name}: the code of one architecture goes in a directory that is "
+                        "exactly its gfx ID"
+                    )
     return errors
 
 
@@ -1193,18 +1256,19 @@ def shape_field_errors(cells):
 
 def check(root=PACKAGE_ROOT):
     """Every violation of the Cell and component contracts under ``root``, as error strings: files
-    under ``kernels/`` that are in no Cell, Cells without a manifest, invalid manifests, undeclared,
+    under ``kernels/`` that are in no Cell, Cells without a manifest, invalid manifests, functions a
+    manifest names that its source does not define, architectures misspelled in names, undeclared,
     missing or cyclic components, implementation code reaching into another Cell (Python imports and
     native includes) or into other code of the package, Cells that do not use the shape fields, layouts
     and precisions of their operator's harness (or, without one, the shape fields of the operator's
     other Cells), harnesses with an import they must not have, unreadable or incomplete records, and anything under ``common/`` depending on a
     Cell."""
     root = Path(root).resolve()
-    errors = layout_errors(root)
+    errors = layout_errors(root) + naming_errors(root)
     cells, invalid = discover(root)
     errors += invalid
     for cell in cells:
-        errors += boundary_errors(cell) + _results_errors(cell)
+        errors += _symbol_errors(cell) + boundary_errors(cell) + _results_errors(cell)
     harness, with_harness = harness_errors(root, cells)
     errors += harness_import_errors(root)
     errors += harness + shape_field_errors([c for c in cells if (c.operator, c.harness) not in with_harness])

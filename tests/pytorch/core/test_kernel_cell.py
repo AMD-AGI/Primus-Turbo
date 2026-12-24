@@ -50,12 +50,11 @@ def make_cell(root, kernel_id="gemm/gfx950/exact_4096", files=None, **changes):
     path = root / "kernels" / kernel_id
     manifest = {**MANIFEST, "operator": operator, "arch": arch, **changes}
     manifest = {k: v for k, v in manifest.items() if v is not None}
-    content = {
-        "src/entry.py": "def gemm_nt(a, b, out):\n    raise NotImplementedError\n",
-        "tests/test_correctness.py": "",
-        "benchmark/bench.py": "",
-        **(files or {}),
-    }
+    function = "def gemm_nt(a, b, out):\n    raise NotImplementedError\n"
+    content = {"tests/test_correctness.py": "", "benchmark/bench.py": "", **(files or {})}
+    # what a test puts in src/entry.py is its subject: the function that the manifest names goes with it
+    text = content.get("src/entry.py", "")
+    content["src/entry.py"] = text if "def gemm_nt" in text else text + function
     for name, text in content.items():
         (path / name).parent.mkdir(parents=True, exist_ok=True)
         (path / name).write_text(text)
@@ -743,7 +742,11 @@ def test_a_cell_can_hold_kernels_that_share_an_execution_protocol(tmp_path):
     path = make_cell(
         tmp_path,
         "deep_ep/gfx950/intranode_v2",
-        files={"src/runtime.py": "", "src/dispatch.py": "from . import runtime\n", "src/combine.py": ""},
+        files={
+            "src/runtime.py": "def create():\n    pass\n\n\ndef destroy():\n    pass\n",
+            "src/dispatch.py": "from . import runtime\n\n\ndef dispatch():\n    pass\n",
+            "src/combine.py": "def combine():\n    pass\n",
+        },
         entry=entry,
         backend="flydsl",
         layout=None,
@@ -935,6 +938,65 @@ def test_kernel_source_at_an_illegal_level_is_reported(tmp_path, name, message):
     _write(tmp_path, name)
     errors = kernels.check(tmp_path)
     assert errors and errors[0].startswith(message), errors
+
+
+def test_a_function_the_manifest_names_must_be_in_its_file(tmp_path):
+    names = dict(entry={"nt": "src/entry.py:gemm_nt", "nn": "src/entry.py:gemm_nn"}, layout=["NT", "NN"])
+    source = "class K:\n    def gemm_nn(self): pass\n\n\ndef supports(request): return True\n"
+    make_cell(
+        tmp_path,
+        files={"src/entry.py": source},
+        supports="src/entry.py:supports",
+        explain="src/entry.py:explain",
+        **names,
+    )
+    label = "gemm/gfx950/exact_4096"
+    assert kernels.check(tmp_path) == [
+        f"{label}: entry nn: src/entry.py defines no function gemm_nn",
+        f"{label}: explain: src/entry.py defines no function explain",
+    ]
+
+
+def test_the_parameters_of_an_entry_are_read_from_its_source(tmp_path):
+    source = "def gemm_nt(a, /, b, out, *, accumulate=False): pass\n"
+    cell = kernels.load(make_cell(tmp_path, files={"src/entry.py": source}), tmp_path)
+    assert _cell.entry_parameters(cell, "entry") == ["a", "b", "out", "accumulate"]
+    assert _cell.function_parameters(cell.path / "src/entry.py", "gemm_nn") is None
+    assert _cell.function_parameters(cell.path / "src/none.py", "gemm_nt") is None
+
+
+@pytest.mark.parametrize(
+    "name, message",
+    [
+        ("common/hip/x/x_kernelgfx950.cu", "a gfx ID is a whole part of a name"),
+        ("common/hip/x/x-gfx950.cu", "a gfx ID is a whole part of a name"),
+        ("common/hip/x/GFX950/x.cu", "a gfx ID is a whole part of a name"),
+        ("common/hip/x/x_mi355x.cu", "name an architecture by its gfx ID"),
+        ("common/hip/x/MI455/x.cu", "name an architecture by its gfx ID"),
+        ("common/hip/x/gfx950_x/x.cu", "the code of one architecture goes in a directory"),
+        ("common/flydsl/x/x_gfx1250.py", "the code of one architecture goes in a directory"),
+        (
+            "kernels/gemm/gfx950/exact_4096/src/x_gfx950.py",
+            "the code of one architecture goes in a directory",
+        ),
+        ("kernels/gemm/gfx950/exact_4096/src/xgfx950.cuh", "a gfx ID is a whole part of a name"),
+    ],
+)
+def test_a_name_that_misspells_an_architecture_is_reported(tmp_path, name, message):
+    make_cell(tmp_path)
+    _write(tmp_path, name)
+    errors = kernels.check(tmp_path)
+    assert len(errors) == 1 and message in errors[0], errors
+    assert name.startswith(errors[0].split(":")[0]), errors
+
+
+def test_the_names_the_build_reads_an_architecture_from_are_not_reported(tmp_path):
+    make_cell(tmp_path)
+    for name in ("hip/x/x_gfx950.cu", "hip/x/gfx950/x.cu", "flydsl/x/gfx1250/__init__.py", "flydsl/x/mix.py"):
+        _write(tmp_path, f"common/{name}")
+    _write(tmp_path, "kernels/gemm/gfx950/exact_4096/src/arch_gfx950.cuh")
+    _write(tmp_path, "common/hip/x/__pycache__/x_gfx950.cpython-312.pyc")
+    assert kernels.check(tmp_path) == []
 
 
 def test_the_package_files_and_caches_are_not_kernels(tmp_path):
