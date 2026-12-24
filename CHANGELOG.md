@@ -30,6 +30,32 @@ The entries after this section are of `main`; the operators of the branch are in
   features and answers, and now also checks that the entries and components a feature needs are there.
   `normalize_arch` and `device_arch` are in `primus_turbo.common.device`. `pyyaml` is a dependency of
   the package.
+- `primus_turbo/pytorch/kernels/` is gone. Which kernel runs a call is decided beside the kernels, in
+  `primus_turbo/kernels/<operator>/dispatch*.py`; `primus_turbo/pytorch/ops` keeps the operators, their
+  autograd and the registered ops, and `primus_turbo.pytorch.core.backend` the settings. The paths of
+  `primus_turbo.pytorch.ops`, `.modules` and `.core` are unchanged; code that imported the internal modules
+  changes as follows:
+
+  | Was in `primus_turbo.pytorch.kernels` | Is in |
+  |---|---|
+  | `gemm.gemm_impl`: `gemm_impl` | `primus_turbo.pytorch.ops.gemm` |
+  | `gemm.gemm_fp8_impl`: `gemm_fp8_impl`, `gemm_fp8_accum_impl` | `primus_turbo.pytorch.ops.gemm_fp8`; `default_backend` is a `BackendType` value or `None` for the operator's default |
+  | `gemm.gemm_fp4_impl`: `gemm_fp4_impl`, `gemm_fp4_accum_impl` | `primus_turbo.pytorch.ops.gemm_fp4`, likewise |
+  | `gemm.gemm_fp4_impl`: `_gemm_fp4_impl_eager` | `primus_turbo.kernels.gemm.dispatch_fp4.gemm_fp4` |
+  | `gemm.gemm_fp6_impl`: `gemm_fp6_impl`, `gemm_fp6_out_impl`, `mxfp6_linear_plan` | `primus_turbo.pytorch.ops.gemm_fp6` |
+  | `grouped_gemm.grouped_gemm_impl`, `grouped_gemm_fp8_impl`: the registered ops | `primus_turbo.pytorch.ops.grouped_gemm`, `grouped_gemm_fp8` |
+  | `grouped_gemm.grouped_gemm_utils`: `group_offs_from_lens` | `primus_turbo.kernels.grouped_gemm.dispatch` |
+  | `quantization.quantization_impl`: `*_impl` | `primus_turbo.pytorch.ops.quantization` |
+  | `quantization.quantization_fp6_impl`: the packers | `primus_turbo.pytorch.ops.quantization_fp6` |
+  | `quantization.quantization_fp6_impl`: sizes, layouts, `check_mxfp6_support` | `primus_turbo.common.mxfp6` |
+  | the backends and dispatchers of any of them | `primus_turbo.kernels.<operator>.dispatch*` |
+
+  The schemas of the registered FP8, FP4 and grouped ops changed: clear the Inductor cache after updating.
+- Fixed: with auto-tune on, an FP8 weight gradient added into `main_grad` could run on the backend tuned
+  for the returned gradient of the same shape. When that was CK, `grouped_gemm_fp8` left `main_grad` unchanged
+  without an error and `gemm_fp8` raised `TypeError`.
+- Fixed: the hipBLASLt grouped GEMM read the group lengths before they were written when the backward ran
+  right after the operator that computes them, which gave wrong gradients or a GPU memory fault.
 - Native Cells: `python -m primus_turbo.kernels build --force` publishes a new directory beside the
   build before, which stays valid for a process that has its path, and is the current build from then
   on, also where the package ships one. A failed or interrupted build changes nothing. An edited

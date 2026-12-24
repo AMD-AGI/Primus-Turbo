@@ -14,10 +14,9 @@ are properties of a Cell, never directories.
 |---|---|
 | Dense GEMM, every operand format | [`gemm/`](gemm/README.md) |
 | Grouped GEMM: one GEMM per expert, grouped-M and variable-K | [`grouped_gemm/`](grouped_gemm/README.md) |
+| Quantization of the operands of both; its kernels are components, not Cells | [`quantization/`](quantization/README.md) |
 
-`python -m primus_turbo.kernels list` prints the Cells. The kernels that are not Cells yet are
-[listed](../../docs/architecture.md#kernels-that-are-not-cells-yet); they are changed in place, and
-nothing new is added beside them.
+`python -m primus_turbo.kernels list` prints the Cells.
 
 ## Layout and names
 

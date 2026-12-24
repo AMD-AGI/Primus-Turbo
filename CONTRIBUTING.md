@@ -34,9 +34,9 @@ Before contributing, please:
 ```
 Primus-Turbo/
 ├── primus_turbo/          # Python package
-│   ├── pytorch/           # public operators, autograd, backend dispatch, bindings/ (C++)
+│   ├── pytorch/           # public operators, autograd, bindings/ (C++)
 │   ├── jax/               # JAX front end, bindings/ (C++)
-│   ├── kernels/           # Kernel Cells: <operator>/<arch>/<cell>/, and each operator's _harness/
+│   ├── kernels/           # each operator's dispatch, _harness/ and Kernel Cells: <operator>/<arch>/<cell>/
 │   ├── common/            # components several Cells are built from; package utilities
 │   └── capabilities.py    # what an installed Primus-Turbo has, for other repositories to ask
 ├── tools/, setup.py       # build: compiles what the manifests of Cells and components list
@@ -56,7 +56,8 @@ How a call reaches a kernel, and what each directory is for: [docs/architecture.
 | a new kernel, or a faster one for some shapes | a new Kernel Cell, `primus_turbo/kernels/<operator>/<arch>/<cell>/` | [Kernel Cell rules](primus_turbo/kernels/README.md), [kernel-develop](agent/skills/kernel-develop/SKILL.md) |
 | a fix or tuning of an existing kernel | that Cell's directory only | the same |
 | code several kernels are built from | a component, in a PR of its own | [components](primus_turbo/common/README.md) |
-| which kernel an operator runs, its arguments or autograd | `primus_turbo/pytorch/ops`, `primus_turbo/pytorch/kernels` | [develop-feature](agent/skills/primus-turbo-develop/develop-feature/SKILL.md) |
+| which kernel an operator runs: default, limits, fallback | `primus_turbo/kernels/<operator>/dispatch*.py` | [develop-feature](agent/skills/primus-turbo-develop/develop-feature/SKILL.md) |
+| an operator's arguments or autograd | `primus_turbo/pytorch/ops` | the same |
 | what correct means or how time is measured | `primus_turbo/kernels/<operator>/_harness/`, in a PR of its own | [Kernel Cell rules](primus_turbo/kernels/README.md) |
 
 One kind of change per PR, and one Cell per PR. A new Cell edits nothing outside its directory.
@@ -77,9 +78,9 @@ python -m primus_turbo.kernels bench <kernel id> --record
   Cell whose source fits several. Product names (`MI455X`) are not used in paths. In a component, a
   compile unit for one architecture is in such a directory or ends in `_<gfx ID>`; `kernels check`
   reports any other spelling, which the build would compile for every architecture.
-* **Dispatch files** are `primus_turbo/pytorch/kernels/<op>/<op>_<family>_impl.py`, where
+* **Dispatch files** are `primus_turbo/kernels/<operator>/dispatch.py` and `dispatch_<family>.py`, where
   `<family>` is the dtype family the dispatcher handles (`fp8` covers tensorwise, rowwise, blockwise
-  and MX-blockwise).
+  and MX-blockwise). They import no front end.
 * **Tuning tables and the rule that picks a row** are `src/config.py` of the Cell.
 * **Names looked up at run time** (FlyDSL kernel names, `torch.library` op names, environment
   variables) keep the architecture in the name.

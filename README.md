@@ -44,7 +44,7 @@ y = turbo.ops.grouped_gemm(a, w, group_lens, trans_b=True)   # bf16, MI355X, no 
 | Step | What happens |
 |---|---|
 | Framework | [`pytorch/ops/grouped_gemm.py`](primus_turbo/pytorch/ops/grouped_gemm.py): the public operator and its backward |
-| Dispatch | [`pytorch/kernels/grouped_gemm/`](primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_impl.py): the default backend on MI355X is FLYDSL; CK or hipBLASLt takes a shape it does not |
+| Dispatch | [`kernels/grouped_gemm/dispatch.py`](primus_turbo/kernels/grouped_gemm/dispatch.py): the default backend on MI355X is FLYDSL; CK or hipBLASLt takes a shape it does not |
 | Cell | [`bf16_nt_grouped_m_flydsl`](primus_turbo/kernels/grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl/manifest.yaml): `src/entry.py` checks the operands and launches the kernel |
 | Correctness | `python -m primus_turbo.kernels test grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`: the same entry against the reference every grouped GEMM is judged by |
 | Performance | `python -m primus_turbo.kernels bench grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`: the same entry, timed beside CK and hipBLASLt |

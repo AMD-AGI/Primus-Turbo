@@ -10,13 +10,13 @@ built, and how it is used. The rest explains the Cell, its tests and its benchma
 primus_turbo/
   pytorch/                          the PyTorch front end
     ops/  modules/                  public operators and layers (turbo.ops.gemm ...), autograd
-    kernels/<operator>/             backend dispatch: which kernel takes a call
-    core/                           backend registry, auto-tune, quantization configs
+    core/                           the backend settings, quantization configs, gradient ownership
     bindings/                       C++: registers the torch operators, converts their tensors
   jax/                              the JAX front end
     lax/  primitive/  core/         public functions and JAX primitives
     bindings/                       C++: the FFI handlers
   kernels/                          Kernel Cells and the tools that read them
+    <operator>/dispatch*.py         which kernel runs a call: default, pins, auto-tune, fallback
     <operator>/_harness/            what correct means and how time is measured, per call signature
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
@@ -35,7 +35,8 @@ Every source file has one owner, and it is changed in its owner's directory:
 | a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
 | source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
 | registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
-| the public API, autograd, and the choice of a kernel | the front end: `pytorch/ops`, `pytorch/kernels`, `jax/lax` |
+| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `kernels/<operator>/dispatch*.py` |
+| the public API, autograd, what a gradient is written to | the front end: `pytorch/ops`, `pytorch/modules`, `jax/lax` |
 
 There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,
 and the build finds them there.
@@ -112,8 +113,8 @@ gemm_nt(a, w, out)                                    # the contract is in the C
 | Step | Where |
 |---|---|
 | public operator, autograd | `primus_turbo/pytorch/ops/grouped_gemm.py` |
-| the default backend | `default_grouped_backend` in `primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_utils.py` |
-| the backend that takes the call | `GroupedGEMMFlyDSLBackend` in `primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_impl.py` |
+| the operator's entry, and its default backend | `grouped_gemm` and `_default` in `primus_turbo/kernels/grouped_gemm/dispatch.py` |
+| the backend that takes the call | `GroupedGEMMFlyDSLBackend` in the same file; its table `FLYDSL_CELLS` names the Cell of each architecture |
 | the Cell it runs | `grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`, entry `src/entry.py:grouped_gemm_nt_into` |
 | the kernel and the shapes it takes | the Cell's `src/kernel.py` and `src/supports.py` |
 | its tests | the Cell's `tests/test_correctness.py`: `python -m primus_turbo.kernels test grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl` |
@@ -122,6 +123,23 @@ gemm_nt(a, w, out)                                    # the contract is in the C
 The backward goes the same way: the gradient of `a` to `bf16_nn_grouped_m_flydsl`, the gradient of
 `w` to `bf16_tn_variable_k_flydsl`. A shape the Cell does not take falls back to a library backend,
 and `PRIMUS_TURBO_DISPATCH_REPORT` says so.
+
+The two sides of that call divide the work, and neither knows the other's part:
+
+- **The front end** knows the training step: which gradients are computed and what they need saved, whether
+  the gradient of `w` is returned or added to `w.main_grad`, and whether that addition may replace what is
+  there because it is the first of the step. It passes operands, the tensor to write and `may_store`. It
+  names no architecture and no Cell.
+- **The operator** knows the kernels: the default on this device, what each takes, the pin of the user,
+  auto-tune, the fallback, and that a single group is a dense GEMM. It answers what it did, for example that it
+  stored into the tensor instead of adding, and the front end records that. It imports no front end
+  (`python -m primus_turbo.kernels check` refuses it).
+
+So a new variable-K Cell changes `kernels/grouped_gemm/` only, and a new rule for merging or owning
+`main_grad` changes `pytorch/ops` only. One exception is left: for MXFP8 on gfx1250 the front end still picks
+the layout an operand is quantized in by architecture (`mx1250_recipes` in `pytorch/ops/utils.py`), because
+pre-quantized weights carry that layout in the public API. The quantizers follow the same split: `kernels/quantization/dispatch.py`
+chooses among the kernels in `common/*/quantization`, which are components and not Cells.
 
 The entry a backend calls is the entry its Cell's tests check and its benchmark times: there is no
 second implementation behind the public operator. A backend never passes a call it accepted to
