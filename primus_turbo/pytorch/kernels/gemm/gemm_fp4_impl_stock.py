@@ -86,6 +86,19 @@ _COMMON_SUPPORTED_DTYPES = (
 )
 
 
+# The hipBLASLt and AITER FP4 GEMMs cannot write an output of 2**32 bytes or more: 2**31 elements of a 16-bit
+# output, 2**30 of an fp32 one (hipBLASLt accumulating into an fp32 buffer). hipBLASLt finds no algorithm, and AITER
+# writes wrong values into the rows of the tile that crosses the boundary. Both refuse such a GEMM, so dispatch runs
+# it on FlyDSL, which writes it correctly (or raises where FlyDSL cannot take it).
+FP4_GEMM_MAX_OUT_BYTES = 1 << 32
+
+
+def fp4_gemm_out_fits(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> bool:
+    """Whether the NT GEMM ``[M, N] = a [M, K] @ b [N, K]^T`` writes fewer than ``FP4_GEMM_MAX_OUT_BYTES`` bytes of
+    ``out_dtype``. Plain arithmetic, safe inside compiled regions."""
+    return a.size(0) * b.size(0) * out_dtype.itemsize < FP4_GEMM_MAX_OUT_BYTES
+
+
 class GEMMFP4HipBLASLtBackend(KernelBackend):
     SUPPORTED_GRANULARITIES = {
         ScalingGranularity.MX_BLOCKWISE,
@@ -135,6 +148,8 @@ class GEMMFP4HipBLASLtBackend(KernelBackend):
                 torch.float16,
             )
         supported &= not is_gfx942()
+        written_dtype = out.dtype if inplace_add_to_out and out is not None else out_dtype
+        supported &= fp4_gemm_out_fits(a, b, written_dtype)
         # check ScalingGranularity
         supported &= granularity in GEMMFP4HipBLASLtBackend.SUPPORTED_GRANULARITIES
         # check dtype
@@ -256,6 +271,7 @@ class GEMMFP4AITERBackend(KernelBackend):
         supported &= not inplace_add_to_out
         # TODO(ruibin): add gfx1250 support for aiter backend.
         supported &= is_gfx950()
+        supported &= fp4_gemm_out_fits(a, b, out_dtype)
         # check ScalingGranularity
         supported &= granularity in GEMMFP4AITERBackend.SUPPORTED_GRANULARITIES
         # check dtype

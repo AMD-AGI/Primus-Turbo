@@ -754,6 +754,29 @@ def test_grouped_gemm_variable_k_backend(B, M, N, K, dtype, trans_c, backend):
     torch.testing.assert_close(out, ref, **get_tolerances(dtype))
 
 
+@pytest.mark.parametrize("trans_a", [False, True], ids=["forward_or_dgrad", "wgrad"])
+def test_flydsl_declines_an_odd_width_gfx950(trans_a):
+    """Rows of an odd number of 2-byte elements are not 4-byte aligned, which the LDS copy of the gfx950 NN and
+    variable-K kernels needs: the NN one gave wrong output and the variable-K one failed. The backend declines
+    them, so an unpinned call takes another backend and a pinned one raises."""
+    if not torch.cuda.is_available() or get_device_compute_capability() != (9, 5):
+        pytest.skip("gfx950 only")
+    from primus_turbo.pytorch.kernels.grouped_gemm import grouped_gemm_impl as impl
+
+    lens = torch.tensor([100, 156], device="cuda")
+    offs = torch.tensor([0, 100, 256], device="cuda")
+    a = torch.randn((256, 192), dtype=torch.bfloat16, device="cuda")
+    common = dict(group_lens=lens, group_offs=offs, trans_a=trans_a, trans_b=False, num_cu=None)
+    for n in (64, 33):
+        if trans_a:
+            b = torch.randn((256, n), dtype=torch.bfloat16, device="cuda")
+            backend, extra = impl.GroupedGEMMVariableKFlyDSLBackend, {"trans_c": False}
+        else:
+            b = torch.randn((2, 192, n), dtype=torch.bfloat16, device="cuda")
+            backend, extra = impl.GroupedGEMMFlyDSLBackend, {}
+        assert backend.can_handle(a, b, **common, **extra) == (n % 2 == 0)
+
+
 # An OUT_N that is not a multiple of the tile width leaves a partial last N tile. With beta=1 every
 # output store is a read-modify-write, so columns of that tile must not be stored onto another tile's
 # columns: the wgrad would be added twice whenever the two tiles do not run at the same moment. A

@@ -1402,6 +1402,11 @@ LAYOUT_ENTRIES = {
 def test_a_cell_of_several_layouts_names_an_entry_for_each(tmp_path):
     cell = kernels.load(make_cell(tmp_path, layout=["NT", "NN", "TN"], entry=LAYOUT_ENTRIES), tmp_path)
     assert cell.layouts == ["NT", "NN", "TN"] and sorted(cell.entries) == ["nn", "nt", "tn"]
+    more = {**LAYOUT_ENTRIES, "into": "src/entry.py:gemm_nt"}  # an entry of its own form, beside them
+    cell = kernels.load(
+        make_cell(tmp_path, "gemm/gfx950/more", layout=["NT", "NN", "TN"], entry=more), tmp_path
+    )
+    assert sorted(cell.entries) == ["into", "nn", "nt", "tn"]
     assert kernels.load(make_cell(tmp_path, "gemm/gfx950/one"), tmp_path).layouts == ["NT"]
     assert kernels.load(make_cell(tmp_path, "gemm/gfx950/none", layout=None), tmp_path).layouts == []
 

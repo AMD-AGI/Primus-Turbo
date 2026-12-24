@@ -40,7 +40,7 @@ a = torch.randn(512, 768, dtype=torch.bfloat16, device="cuda")  # [m, k]
 b = torch.randn(384, 768, dtype=torch.bfloat16, device="cuda")  # [n, k]
 out = torch.empty(512, 384, dtype=torch.bfloat16, device="cuda")  # [m, n]
 
-gemm_nt = kernels.entry("gemm/gfx950/bf16_nt_persistent_triton", "nt")
+gemm_nt = kernels.entry("gemm/gfx950/bf16_persistent_triton", "nt")
 gemm_nt(a, b, out)  # out = a @ b.T
 ```
 

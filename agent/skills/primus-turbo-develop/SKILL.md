@@ -94,8 +94,8 @@ Three op wiring patterns exist (see [develop-feature/SKILL.md](develop-feature/S
 
 | Operator family | API (`ops/`) | `kernels/` (dispatcher/impl) | Triton (`triton/`) | C++/HIP (`csrc/kernels/`) | Tests | Bench |
 |-----------------|--------------|--------------------------|--------------------|----------------------------|-------|-------|
-| GEMM (bf16/fp16/fp32) | `gemm.py` | `gemm/gemm_impl.py` | `gemm/gemm_kernel.py` | `gemm/` (hipBLASLt) | `ops/test_gemm.py` | `bench_gemm_turbo.py` |
-| GEMM FP8 | `gemm_fp8.py` | `gemm/gemm_fp8_impl.py` | `gemm/gemm_fp8_kernel.py` | `gemm/ck`, `gemm/turbo` | `ops/test_gemm_fp8.py` | `bench_gemm_turbo.py --dtype fp8` |
+| GEMM (bf16/fp16/fp32) | `gemm.py` | `gemm/gemm_impl.py` | `primus_turbo/kernels/gemm/<arch>/*_triton/` | `gemm/` (hipBLASLt) | `ops/test_gemm.py` | `bench_gemm_turbo.py` |
+| GEMM FP8 | `gemm_fp8.py` | `gemm/gemm_fp8_impl.py` | `primus_turbo/kernels/gemm/<arch>/fp8_*_triton/` | `gemm/ck`, `gemm/turbo` | `ops/test_gemm_fp8.py` | `bench_gemm_turbo.py --dtype fp8` |
 | GEMM FP4 | `gemm_fp4.py` | `gemm/gemm_fp4_impl.py` | — | `gemm/` (hipBLASLt fp4) | `ops/test_gemm_fp4.py` | `bench_gemm_turbo.py --dtype fp4` |
 | Grouped GEMM | `grouped_gemm.py`, `grouped_gemm_fp8.py` | `grouped_gemm/` | `grouped_gemm/` | `grouped_gemm/ck` | `ops/test_grouped_gemm*.py` | `bench_grouped_gemm_turbo.py` |
 | Attention | `attention/` | `attention/` (aiter/triton/turbo) | `attention/attention_kernel.py` | `attention/turbo` | `ops/test_attention*.py` | `bench_attention_turbo.py` |

@@ -110,20 +110,20 @@ What fits none of them:
 
 ## The pilot Cell
 
-`primus_turbo/kernels/gemm/gfx950/bf16_nt_persistent_triton/` is the first real Cell, the worked
-example, and the first one in production: the persistent Triton GEMM of `BackendType.TRITON` with
-its gfx950 launch configuration, for the NT layout, bf16 and fp16. The device kernel, the launch
-configuration, the origami tile selection and the compiler knob helper are all files of the Cell,
-and it imports nothing from the rest of `primus_turbo`.
+`primus_turbo/kernels/gemm/gfx950/bf16_persistent_triton/` is the first real Cell, the worked
+example, and the first one in production: the persistent Triton GEMM of `BackendType.TRITON`, bf16
+and fp16, for every layout. The device kernel, the launch configuration, the origami tile selection
+and the compiler knob helper are all files of the Cell, and it imports nothing from the rest of
+`primus_turbo`.
 
 ```bash
-pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/bf16_nt_persistent_triton       # one gfx950 GPU
-python -m primus_turbo.kernels.gemm.gfx950.bf16_nt_persistent_triton.benchmark.bench [--record]
+pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/bf16_persistent_triton       # one gfx950 GPU
+python -m primus_turbo.kernels.gemm.gfx950.bf16_persistent_triton.benchmark.bench [--record]
 ```
 
-Its `results.jsonl` holds the recorded runs. hipBLASLt is faster on every recorded shape (the Cell
-takes 1.17x to 1.7x its time on the large ones), so the default backend stays `HIPBLASLT`: the
-migration replaced what `TRITON` runs, not what callers get by default.
+Its `results.jsonl` holds the recorded runs. hipBLASLt is faster on most recorded shapes, so the
+default backend stays `HIPBLASLT`: the migration replaced what `TRITON` runs, not what callers get
+by default.
 
 ### A second Cell of the same operator
 
@@ -140,11 +140,8 @@ itself it uses only two common components of low-level primitives, `flydsl/buffe
 collective kernels keep their tile in the existing tree; a change there no longer reaches this
 Cell, and the reverse.
 
-`primus_turbo/kernels/gemm/gfx950/fp8_nt_tensorwise_persistent_triton/` is the first Cell of a second
-operator, with its own harness (`gemm/_harness/gemm_fp8_tensorwise.py`): the persistent Triton
-FP8 GEMM with one scale per tensor, E4M3 operands and a bfloat16 output, NT layout. It claims `k`
-from 2: with `k = 1` the device kernel, like the production kernel it is a copy of, faults and the
-GPU queue aborts, so the Cell refuses that shape instead of launching it.
+`primus_turbo/kernels/gemm/gfx950/fp8_tensorwise_persistent_triton/` is the first Cell with a harness
+other than `gemm`: E4M3 operands with one scale per tensor (`gemm/_harness/gemm_fp8_tensorwise.py`).
 
 ## Adding a Cell
 
@@ -230,26 +227,45 @@ In order:
    - an installed wheel, outside the checkout.
 5. **Write down** what was deleted, what stays and why.
 
-### The first production migration
+### The Triton GEMMs
 
-`gemm/gfx950/bf16_nt_persistent_triton`, from `primus_turbo/triton/gemm/gemm_kernel.py`.
+`primus_turbo/triton/gemm/` is gone. What it did is four Cells for each of gfx942, gfx950 and gfx1250:
+`bf16_persistent_triton`, `fp8_tensorwise_persistent_triton`, `fp8_rowwise_persistent_triton` and
+`fp8_blockwise_autotune_triton`.
 
 | | |
 |---|---|
-| Moved | the NT product of `gemm_triton_kernel` on gfx950, bf16 and fp16, with accumulation into `out` and bf16 / fp16 / fp32 output (entry `nt_into`). NT is decided by the flags, or by the inner dimension being contiguous in both operands, as before |
-| Unchanged for callers | `turbo.ops.gemm`, `gemm_triton_kernel` and its signature, autograd, the default backend (`HIPBLASLT`) |
-| Deleted | the gfx950 NT launch configuration (`BLK_K=64`, two stages) and its occupancy branch in the legacy launcher |
-| Stays | the legacy device kernel and launcher, for NN, TN and TT on gfx950 and for gfx942, which the Cell does not claim; `NUM_XCDS` and `_chiplet_transform_chunked`, which `gemm_fp8_kernel.py` imports |
+| Moved | every call of `BackendType.TRITON` in `gemm` and `gemm_fp8`: NT, NN, TN and TT, bf16 / fp16 / E4M3 / E5M2 and their mix, every output dtype, accumulation. The entries `nt`, `nn` and `tn` have the harness's form; `into` has the rest, and is what the backends call |
+| Unchanged for callers | `turbo.ops.gemm`, `turbo.ops.gemm_fp8`, autograd, the default backends |
+| Changed for callers | the dispatch report names the Cells. FP8 results at edge tiles, below |
+| Deleted | `gemm_kernel.py` and `gemm_fp8_kernel.py` with their Python entry points `gemm_triton_kernel` and `gemm_fp8_*_triton_kernel` |
+| Stays | `triton/utils/`, which other Triton kernels use |
 
-The device kernel source therefore exists in both places, each for calls the other never gets: a
-fix to one is considered for the other, as between any two Cells. The legacy one goes when NN, TN,
-TT and gfx942 have Cells. The wrapper imports the Cell directly, so this path needs neither PyYAML
-nor the Cell tools nor `PRIMUS_TURBO_KERNEL_CELLS`.
+Each architecture has a copy, because evidence belongs to one architecture. gfx1250 takes the launch
+configuration of gfx942, as it always did. The wrappers import the Cells by module path, so these paths
+need neither PyYAML nor the Cell tools nor `PRIMUS_TURBO_KERNEL_CELLS`.
 
-Measured on MI355X against the code it replaced, same process: 11 shapes in bf16 and fp16 are
-bit-identical, and so are fp32 output and accumulation. Shapes from 1000x3000x500 up take 0.98x to
-1.01x the old time. At 256x256x256 a call takes about 2 to 3 us more (27.7 to 30 us, 1.08x to
-1.10x), most of it the Cell checking its contract.
+**A fault found and fixed.** The FP8 kernels declared the indices of a tile contiguous also where they wrap
+around at the edge of the matrix. With one scale per tensor or per row, `M` or `N` not a multiple of 256
+could give wrong values in the first rows and columns, or a read past the operands (a GPU memory
+fault), and `K = 1` aborted the queue. Of 66 such cases the old kernels got 19 wrong with the gfx942
+configuration, 24 on gfx1250, and faulted on gfx950; the Cells pass all 66 on each. Shapes of whole tiles
+give the same bits as before.
+
+**Checked** against the code they replaced: over at least 6000 random calls per architecture the launch
+arguments are the same, except for bf16 calls on gfx950 that are stored as NT and flagged otherwise, which take
+the NT configuration since the pilot. Time per call on MI355X and MI455X: bf16 0.99x to 1.02x on
+large shapes, FP8 0.85x to 1.07x. Small shapes take 2 to 4 us more (at 256x256x256, 1.06x for bf16 and up to 1.19x for FP8),
+most of it the check of the contract. TN at 1000x3000x512 with FP8 on gfx1250 takes 1.6x: its edge tiles were wrong before.
+
+**FP8 on gfx1250 loses accuracy with `K`.** The relative rms error grows with the square root of `K`
+(2.4e-4 at 8192, 2.7e-3 at 1048576; about 1.5e-5 up to 1048576 on gfx950). It is a property of the migrated kernels, not
+of the move. The Cells claim `K` up to 262144 there, where every test meets the bound; the backend
+still accepts more.
+
+**gfx942 is not validated.** No gfx942 GPU was available. Its Cells have no records, so nothing selects them by
+itself but the `TRITON` backend they were moved from. Their configuration was compared with the old one, and
+run on a gfx950 GPU; that says nothing about the code compiled for gfx942.
 
 ### The gfx1250 dense GEMMs
 
@@ -276,6 +292,52 @@ hipBLASLt's bf16 GEMM of the same shape.
 Measured on MI455X against the code they replaced, same process: outputs are bit-identical; the time per
 call is 0.98x to 1.02x the old one from 256x256x256 to 8192x8192x8192. `turbo.ops.gemm` with the backend
 pinned takes about 1 to 2 us more per call (22.3 to 23.7 us at 256x256x256).
+
+### The gfx950 grouped GEMMs, FlyDSL
+
+Five Cells under `grouped_gemm/gfx950/`. Grouped-M and variable-K are separate, as either can be replaced alone.
+
+| Cell | From `primus_turbo/flydsl/grouped_gemm/` | Production |
+|---|---|---|
+| `mxfp8_nt_grouped_m_flydsl` | the grouped-M half of `grouped_gemm_mxfp8_kernel.py` | forward and dgrad of `grouped_gemm_fp8` MX, `FLYDSL`, the default; the GEMM stage of the fused MXFP8 GLU |
+| `mxfp8_nt_variable_k_flydsl` | its variable-K half | wgrad of the same, and into an fp32 `main_grad` |
+| `bf16_nt_grouped_m_flydsl` | the NT launch of `grouped_gemm_bf16_kernel.py` and its tile in `gemm_bf16_kernel.py` | forward of `grouped_gemm`, `FLYDSL` (the default is `TRITON`) |
+| `bf16_nn_grouped_m_flydsl` | the NN launch and its tile | dgrad, `FLYDSL` |
+| `bf16_tn_variable_k_flydsl` | the variable-K launch and tile | wgrad, `FLYDSL` |
+
+| | |
+|---|---|
+| Unchanged for callers | the public operators, autograd, the default backends, backend pinning, the auto-tune candidates |
+| Changed for callers | the dispatch report names the Cells. Operands past what a 32-bit offset reaches raise. A process may run them on several GPUs: each compiles its own launcher. The `FLYDSL` backend of the bf16 grouped GEMM declines, on gfx950, an odd n for NN and an odd m or n for variable-K, and k below 128 or not a multiple of 64: the first gave wrong output, the others failed in the kernel. An unpinned call then takes another backend, a pinned one raises |
+| Deleted | the MXFP8 kernels: `grouped_gemm_mxfp8_kernel.py` keeps the two functions the backend and the GLU kernel call, as forwarding of about 100 lines |
+| Stays | `grouped_gemm_bf16_kernel.py`, all of it: the JAX grouped GEMM, the MegaMoE backward, `flydsl/mega/bf16/`, the kernels fused with communication (`flydsl/fused_collective_gemm/`), `grouped_gemm_bf16_dispatch.py` and two benchmarks run it. It goes when they have their own copies |
+
+The helpers these kernels used serve many kernels by mode flags. A Cell has only what its own launch reaches, and
+the result was compared: 67 launches over shapes, formats and modes compile to the same final assembly as before,
+and give the same bits. `gemm_helper` can be switched to another variant by the environment; the Cells carry
+the stock one and do not follow the switch.
+
+Measured on MI355X against the code they replaced, same process, interleaved: outputs are bit-identical, and the
+shapes of DeepSeek-V3 with 8 or 32 experts take 0.99x to 1.01x the old time, accumulation of 256 rows per expert
+0.92x to 0.96x. A call costs 4 to 6 us more on the host, most of it the Cell checking its contract. It shows
+where the launch is all there is: MXFP8 with 4 groups and 256 x 256 weights takes 20 to 22 us instead of 16
+(1.25x to 1.35x).
+
+### Grouped GEMM on gfx950: still to migrate
+
+| Source | What | Used by |
+|---|---|---|
+| `flydsl/grouped_gemm/grouped_gemm_fp8_kernel.py` | FP8 tensorwise NT, NN and variable-K, five launchers in 5000 lines | `grouped_gemm_fp8` tensorwise, `FLYDSL`, the default; the fused FP8 GLU and MXFP4 kernels import its helpers; JAX |
+| `flydsl/grouped_gemm/grouped_gemm_mxfp4_kernel.py` | MXFP4 NT and variable-K (needs a harness) | `grouped_gemm_fp4`, `FLYDSL`, the default; the fused MXFP4 GLU |
+| `triton/grouped_gemm/grouped_gemm_kernel.py` | bf16 / fp16 grouped-M and variable-K, work stealing, segments, accumulation | `grouped_gemm`, `TRITON`, the default; also on gfx942 and gfx1250 |
+| `triton/grouped_gemm/grouped_gemm_fp8_kernel.py` | FP8 tensorwise, rowwise, blockwise, MXFP8 | `grouped_gemm_fp8`, `TRITON`: the default of rowwise and blockwise |
+| `triton/grouped_gemm/grouped_gemm_fp4_kernel.py` | MXFP4 | `grouped_gemm_fp4`, `TRITON` |
+| `csrc/kernels/grouped_gemm/ck_grouped_gemm.cu`, `ck/` | bf16 and FP8, static and work stealing | `CK`, an auto-tune candidate |
+| `csrc/kernels/grouped_gemm/hipblaslt_grouped_gemm.cu` | one hipBLASLt GEMM per group | `HIPBLASLT`, when pinned. (`grouped_gemm` runs a single group as a dense GEMM) |
+| `flydsl/grouped_gemm/*_glu_kernel.py`, `flydsl/mega/`, `flydsl/fused_collective_gemm/` | GEMMs fused with an activation, quantization or communication | operators of their own, not of `grouped_gemm` |
+
+FP8 tensorwise is the next one: it is the default in training. Its variable-K kernel has two unrelated launchers and a
+split of long groups over workgroups, so it is a migration of its own.
 
 ### The gfx1250 grouped GEMMs, FlyDSL
 
@@ -322,10 +384,8 @@ to 447; those of `grouped_gemm_fp8` 361 to 499 us instead of 356 to 501.
 
 | Source | What |
 |---|---|
-| `primus_turbo/triton/gemm/gemm_kernel.py` | NN, TN and TT on gfx950 and every layout on gfx942; the device kernel stays there for them |
-| `csrc/kernels/gemm/ck/` | FP8 BLOCKWISE (needs a `gemm_fp8_blockwise` harness) |
+| `csrc/kernels/gemm/ck/` | FP8 BLOCKWISE |
 | `csrc/kernels/gemm/hipblaslt_gemm.cu` | MXFP4 (needs a `gemm_mxfp4` harness) |
-| `primus_turbo/triton/gemm/gemm_fp8_kernel.py` | FP8 ROWWISE and BLOCKWISE |
 | `primus_turbo/flydsl/gemm/` | FP8 tensorwise, MXFP8, MXFP4, MXFP6, a6w4 (gfx950) |
 | `csrc/kernels/zero/gemm/gfx1250/` | the Zero GEMM (bf16) on gfx1250 |
 | `csrc/kernels/gemm/hipblaslt_gemm.cu` on gfx1250 | bf16 / fp16 / fp32 and tensorwise FP8: the hipBLASLt Cells claim gfx950 only |
@@ -416,11 +476,10 @@ any toolchain exists:
   include paths, macros and link lines are not resolved.
 - That a kernel ID's contract never changes, and that a Cell's tests keep an independent
   reference, are review rules, not tool checks.
-- Only GEMM has a harness. Cells of another operator are only known to be comparable as far as
+- Only GEMM and grouped GEMM have harnesses. Cells of another operator are only known to be comparable as far as
   their shape fields: `contract` is free text, and each such Cell is judged by its own tests and
   benchmark.
-- Every Cell but the Triton pilot is a copy of code that production still runs: a change to one does
-  not reach the other.
+- Where production still runs the code a Cell was copied from, a change to one does not reach the other.
 - Evidence covers the recorded shapes on the machine that recorded them. The driver and the versions
   of triton and flydsl are in each record's `environment` but do not make it stale.
 - A record's source hash covers the Cell's own files and the components it uses, not its
@@ -440,8 +499,8 @@ any toolchain exists:
 
 These are intentions recorded so that Cells written now do not paint them out. Each item says how far it is.
 
-- **Operator harnesses (phase 2, started).** The GEMM has four for PyTorch entries, with the C
-  signature of a native entry. Still to come: other operators as their first Cells arrive, JAX and
+- **Operator harnesses (phase 2, started).** The GEMM and the grouped GEMM have them for PyTorch entries, the
+  GEMM's with the C signature of a native entry. Still to come: other operators as their first Cells arrive, JAX and
   framework-independent entries. The manifest keys `contract`, `tests` and `benchmarks` narrow as
   harnesses take over what they define.
 - **Evidence (phase 2, done for selection).** Still to come: the checks that need the base revision
