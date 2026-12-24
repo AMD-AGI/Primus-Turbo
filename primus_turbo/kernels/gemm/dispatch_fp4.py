@@ -22,6 +22,7 @@ from primus_turbo.kernels._dispatch import (
     BackendEntry,
     KernelBackend,
     TuneCache,
+    written_buffer_key,
 )
 from primus_turbo.kernels.gemm.dispatch import get_gemm_logical_shape
 
@@ -316,7 +317,7 @@ class GEMMFP4KernelDispatcher(AutoKernelDispatcher):
             trans_c,
             granularity,
             preshuffled,
-            inplace_add_to_out,
+            written_buffer_key(inplace_add_to_out, out),
             a.stride(0),
             b.stride(0),
         )

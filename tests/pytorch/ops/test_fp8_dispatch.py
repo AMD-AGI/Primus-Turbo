@@ -13,10 +13,13 @@ import torch
 from primus_turbo.kernels.gemm import dispatch_fp4, dispatch_fp8
 from primus_turbo.kernels.grouped_gemm import dispatch as dispatch_grouped
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
-from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager
 from primus_turbo.pytorch.core.low_precision import (
+    Float8QuantConfig,
     ScalingGranularity,
+    float8_e4m3,
 )
+from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8
 
 BF16 = torch.bfloat16
 TENSORWISE, ROWWISE = ScalingGranularity.TENSORWISE, ScalingGranularity.ROWWISE
@@ -57,3 +60,64 @@ def test_the_default_backends(arch, name):
     library = "HIPBLASLT" if name == "gfx1250" else "CK"
     assert [grouped(TENSORWISE), grouped(ROWWISE), grouped(TENSORWISE, True)] == [library] * 2 + ["HIPBLASLT"]
     assert grouped(MX) == grouped(MX, True) == "FLYDSL"
+
+
+def test_a_choice_for_a_returning_call_does_not_serve_an_accumulating_one():
+    """A cached choice runs without ``can_handle``: a backend without a beta=1 epilogue, tuned for the call that
+    returns its result, would leave ``out`` as it was. One ``out`` is told from another by what ``can_handle`` asks
+    about it."""
+    a, scale = torch.zeros(64, 64, dtype=float8_e4m3), torch.ones(1)
+    dense = dict(a=a, b=a, a_scale_inv=scale, b_scale_inv=scale, trans_a=False, trans_b=True, trans_c=False)
+    dense.update(out_dtype=BF16, granularity=TENSORWISE)
+    lens, offs = torch.tensor([32, 32]), torch.tensor([0, 32, 64])
+    grouped = dict(a=a, b=a, a_scales=scale, b_scales=scale, group_lens=lens, group_offs=offs, num_cu=None)
+    grouped.update(trans_a=True, trans_b=False, trans_c=False, out_dtype=BF16, granularity=TENSORWISE)
+    for dispatcher, call, shape in (
+        (dispatch_fp8.GEMMFP8KernelDispatcher, dense, (64, 64)),
+        (dispatch_fp4.GEMMFP4KernelDispatcher, dense, (64, 64)),
+        (dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher, grouped, (2, 64, 64)),
+    ):
+        fp32, bf16 = torch.zeros(shape), torch.zeros(shape, dtype=BF16)
+        wide = torch.zeros(*shape[:-1], 128)[..., ::2]
+        keys = [dispatcher.make_key(**call)]
+        keys += [dispatcher.make_key(**call, inplace_add_to_out=True, out=out) for out in (fp32, bf16, wide)]
+        assert len(set(keys)) == 4, dispatcher.__name__
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
+def test_auto_tune_keeps_a_fused_gradient(monkeypatch, grouped):
+    """A returned weight gradient, then a fused one of the same shape, with auto-tune on and CK the winner of the first:
+    CK does not accumulate, and the second must reach ``main_grad`` all the same, once."""
+    if not dispatch_fp8.build_ck() or dispatch_fp8.is_gfx1250():
+        pytest.skip("CK runs neither here nor in this build")
+    dispatcher = (
+        dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher
+        if grouped
+        else dispatch_fp8.GEMMFP8KernelDispatcher
+    )
+    ck = dispatcher._backends[BackendType.CK].impl
+    monkeypatch.setattr(dispatcher, "_cache", type(dispatcher._cache)(16))
+    monkeypatch.setattr(
+        dispatcher, "profile", classmethod(lambda cls, impl, **kw: 1.0 if impl is ck else 2.0)
+    )
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    x, dy = (torch.randn(256, 256, device="cuda", generator=gen).to(BF16) for _ in range(2))
+    lens = torch.tensor([100, 156], device="cuda")
+    w0 = torch.randn(*((2,) if grouped else ()), 256, 256, device="cuda", generator=gen).to(BF16)
+
+    def backward(fuse):
+        w = torch.nn.Parameter(w0.clone())
+        w.main_grad, w.grad_added_to_main_grad = torch.full(w.shape, 2.0, device="cuda"), False
+        options = dict(trans_b=True, config=Float8QuantConfig(), fuse_bgrad_accum_pattern=fuse)
+        inputs = (x.clone().requires_grad_(), w) + ((lens,) if grouped else ())
+        (grouped_gemm_fp8 if grouped else gemm_fp8)(*inputs, **options).backward(dy)
+        return w.main_grad - 2.0 if fuse else w.grad.float()
+
+    GlobalBackendManager.set_auto_tune(True)
+    try:
+        returned, fused = backward(None), backward("megatron")
+    finally:
+        GlobalBackendManager.reset()
+    assert returned.abs().max() > 1
+    assert (fused - returned).norm() < 1e-2 * returned.norm()

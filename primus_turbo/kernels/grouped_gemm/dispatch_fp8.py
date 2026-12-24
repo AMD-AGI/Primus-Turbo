@@ -22,7 +22,7 @@ from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBacken
 from primus_turbo.common.device import arch_of, build_ck, is_gfx950, is_gfx1250
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, float8_e5m2
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
-from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
+from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache, written_buffer_key
 from primus_turbo.kernels.gemm.dispatch_fp8 import mx1250_only_flydsl, mx1250_operands_ok, mx1250_out_ok
 from primus_turbo.kernels.grouped_gemm.dispatch import HIPBLASLT_WAITS, GroupedDispatcher, library_default
 
@@ -634,7 +634,7 @@ class GroupedGEMMFP8VariableKKernelDispatcher(GroupedDispatcher):
         if trans_c:
             m, n = n, m
         key = (bs, m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity)
-        return (*key, _scale_layout(a_scales, b_scales))
+        return (*key, _scale_layout(a_scales, b_scales), written_buffer_key(inplace_add_to_out, out))
 
 
 # ---- the calls ----

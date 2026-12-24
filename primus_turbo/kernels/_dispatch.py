@@ -134,6 +134,15 @@ class TuneCache:
         return key in self._cache
 
 
+def written_buffer_key(inplace_add_to_out: bool = False, out: Optional[torch.Tensor] = None) -> Hashable:
+    """The part of a tune key that tells an accumulating call (``out += ...``) from one that returns its result, and
+    one ``out`` from another. A cached choice runs without ``can_handle``: without this, a backend that cannot
+    accumulate, chosen for the returning call, would run the accumulating one."""
+    if not inplace_add_to_out or out is None:
+        return bool(inplace_add_to_out)
+    return out.dtype, out.is_contiguous(), out.data_ptr() % 16 == 0
+
+
 def _format_kwargs(kwargs: Dict[str, Any]) -> str:
     def _format_value(v):
         if isinstance(v, torch.Tensor):
@@ -413,8 +422,12 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
 
     @classmethod
     def _tuning_inputs(cls, kwargs: dict) -> dict:
-        """The arguments the candidates are timed with: a dispatcher whose call writes into a buffer
-        it was given (``out += ...``) returns a scratch buffer of the same kind in its place."""
+        """The arguments the candidates are timed with. Each is launched many times, so a call that adds to a
+        buffer it was given (``out += ...``) is timed on a scratch buffer of the same dtype and strides, and the
+        caller's ``out`` is written once, by the winner. Zeroed, not empty: beta=1 reads it, and NaNs would skew
+        the times."""
+        if kwargs.get("inplace_add_to_out") and kwargs.get("out") is not None:
+            return {**kwargs, "out": torch.zeros_like(kwargs["out"])}
         return kwargs
 
     @classmethod

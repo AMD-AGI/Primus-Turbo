@@ -263,15 +263,6 @@ class GEMMKernelDispatcher(AutoKernelDispatcher):
     def _pinned_candidates(cls, backend, **kwargs):
         return tune_candidates({backend: cls._backends[backend]}, pinned=True, **kwargs)
 
-    @classmethod
-    def _tuning_inputs(cls, kwargs):
-        # The race launches every candidate many times: an accumulating call (out += a @ b, the fused weight
-        # gradient) is timed on a scratch buffer of the same dtype and strides, and the caller's ``out`` is
-        # written once, by the winner. Zeroed, not empty: beta=1 reads it, and NaNs would skew the times.
-        if kwargs.get("inplace_add_to_out") and kwargs.get("out") is not None:
-            return {**kwargs, "out": torch.zeros_like(kwargs["out"])}
-        return kwargs
-
     # The tuning file (tune_store).
     @classmethod
     def _signature(cls, kwargs, restrict):

@@ -31,7 +31,13 @@ from primus_turbo.common.hip.ck_grouped_gemm.work_steal import (
     resolve_ck_ws_local_per_xcd,
 )
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
-from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
+from primus_turbo.kernels._dispatch import (
+    AutoKernelDispatcher,
+    BackendEntry,
+    KernelBackend,
+    TuneCache,
+    written_buffer_key,
+)
 from primus_turbo.kernels.gemm import dispatch as dense
 
 __all__ = [
@@ -681,11 +687,9 @@ class GroupedGEMMVariableKKernelDispatcher(GroupedDispatcher):
         k = a.shape[0] if trans_a else a.shape[1]
         if trans_c:
             m, n = n, m
-        # CK cannot accumulate and FlyDSL only on gfx1250 into some outs, while hipBLASLt can: an accumulating call
-        # shares no choice with another kind of call, nor with one into an out of another dtype or alignment.
-        into = (out.dtype, out.data_ptr() % 16 == 0) if inplace_add_to_out and out is not None else None
-        key = (bs, m, n, k, a.dtype, b.dtype, a.dtype, trans_a, trans_b, trans_c, inplace_add_to_out, into)
-        return (*key, *_conditions(a, b, num_cu, schedule))
+        key = (bs, m, n, k, a.dtype, b.dtype, a.dtype, trans_a, trans_b, trans_c)
+        into = written_buffer_key(inplace_add_to_out, out)
+        return (*key, into, *_conditions(a, b, num_cu, schedule))
 
 
 def _conditions(a, b, num_cu, schedule) -> tuple:

@@ -26,6 +26,7 @@ from primus_turbo.kernels._dispatch import (
     KernelBackend,
     TuneCache,
     _record_dispatch,
+    written_buffer_key,
 )
 from primus_turbo.kernels.gemm.dispatch import get_gemm_logical_shape
 
@@ -531,7 +532,8 @@ class GEMMFP8KernelDispatcher(AutoKernelDispatcher):
         **kwargs,
     ):
         m, n, k = get_gemm_logical_shape(a, b, trans_a, trans_b)
-        return (m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity)
+        into = written_buffer_key(inplace_add_to_out, out)
+        return (m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity, into)
 
 
 # ---- the calls ----
