@@ -1,0 +1,221 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""``kernels/grouped_gemm/_harness/``: each harness accepts a correct kernel and fails each kind of wrong one.
+Needs one GPU of any architecture; the kernels here are torch expressions, not Cells."""
+
+import pytest
+import torch
+
+from primus_turbo.kernels.grouped_gemm._harness import _groups
+from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm as gm
+from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm_mxfp8 as mx
+from primus_turbo.kernels.grouped_gemm._harness import (
+    grouped_gemm_mxfp8_variable_k as mxvk,
+)
+from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm_variable_k as vk
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+SHAPE = {"g": 5, "m": 700, "n": 96, "k": 1280}
+VK_SHAPE = {"g": 5, "m": 96, "n": 160, "k": 1280}
+
+
+def _rows(out, offs, products):
+    offs = offs.tolist()
+    for lo, hi, p in zip(offs, offs[1:], products):
+        out[lo:hi] = p.to(out.dtype)
+
+
+def _slices(out, products, add=False):
+    for i, p in enumerate(products):
+        out[i] = (p + out[i].double() if add else p).to(out.dtype)
+
+
+def _gm(layout="NT"):
+    return lambda a, b, offs, out: _rows(out, offs, gm.reference(a, b, offs, layout))
+
+
+def _mx(*args):
+    _rows(args[-1], args[-2], mx.reference(*args[:-1]))
+
+
+def _vk(*args):
+    _slices(args[-1], vk.reference(*args[:-1]))
+
+
+def _vk_add(*args):
+    _slices(args[-1], vk.reference(*args[:-1]), add=True)
+
+
+def _mxvk(*args):
+    _slices(args[-1], mxvk.reference(*args[:-1]))
+
+
+def _mxvk_add(*args):
+    _slices(args[-1], mxvk.reference(*args[:-1]), add=True)
+
+
+@pytest.mark.parametrize("g", [1, 2, 7, 64])
+@pytest.mark.parametrize("name", _groups.SPLITS)
+def test_splits(name, g):
+    for total in (1, 5, 1000, 4096):
+        lens = _groups.split(name, total, g)
+        assert len(lens) == g and sum(lens) == total and min(lens) >= 0
+        assert lens == _groups.split(name, total, g)
+    if g > 1 and name in ("empty", "single"):
+        assert 0 in lens
+
+
+@pytest.mark.parametrize("layout", gm.LAYOUTS)
+@pytest.mark.parametrize("precision", gm.PRECISIONS)
+def test_grouped_m_accepts_a_correct_kernel(layout, precision):
+    result = gm.check(_gm(layout), SHAPE, layout, precision)
+    assert result["status"] == "pass" and result["observations"]["bitwise_repeatable"], result
+
+
+@pytest.mark.parametrize("precision", vk.PRECISIONS)
+def test_variable_k_accepts_a_correct_kernel(precision):
+    assert vk.check(_vk, VK_SHAPE, precision=precision)["status"] == "pass"
+    for out_precision in (precision, "fp32"):
+        result = vk.check_accumulate(_vk_add, VK_SHAPE, precision=precision, out_precision=out_precision)
+        assert result["status"] == "pass", result
+
+
+@pytest.mark.parametrize("precision", mx.PRECISIONS)
+def test_mxfp8_accepts_a_correct_kernel(precision):
+    for out_precision in mx.OUT_PRECISIONS:
+        assert mx.check(_mx, SHAPE, precision=precision, out_precision=out_precision)["status"] == "pass"
+    for out_precision in mxvk.OUT_PRECISIONS:
+        kw = dict(precision=precision, out_precision=out_precision)
+        assert mxvk.check(_mxvk, VK_SHAPE, **kw)["status"] == "pass"
+        assert mxvk.check_accumulate(_mxvk_add, VK_SHAPE, **kw)["status"] == "pass"
+
+
+def _after(correct, change):
+    """``correct``, then ``change(args, out)``."""
+
+    def fn(*args):
+        correct(*args)
+        change(args, args[-1])
+
+    return fn
+
+
+def _poke(offset):
+    def change(args, out):
+        at = out.storage_offset() + (out.numel() if offset > 0 else -1)
+        out.as_strided((1,), (1,), at).zero_()
+
+    return change
+
+
+def _one_element(args, out):
+    out.view(-1)[3] += 1e4
+
+
+def _unwritten(args, out):
+    out.view(-1)[7] = float("nan")
+
+
+COMMON = {
+    "scaled": (lambda args, out: out.mul_(1.03), "elementwise_bound"),
+    "one_element": (_one_element, "elementwise_bound"),
+    "unwritten": (_unwritten, "all_finite"),
+    "past_the_end": (_poke(1), "guard_intact"),
+    "before_the_start": (_poke(-1), "guard_intact"),
+}
+HARNESSES = {
+    "grouped_m": (gm.check, _gm(), SHAPE),
+    "variable_k": (vk.check, _vk, VK_SHAPE),
+    "variable_k_add": (vk.check_accumulate, _vk_add, VK_SHAPE),
+    "mxfp8": (mx.check, _mx, SHAPE),
+    "mxfp8_variable_k": (mxvk.check, _mxvk, VK_SHAPE),
+    "mxfp8_variable_k_add": (mxvk.check_accumulate, _mxvk_add, VK_SHAPE),
+}
+
+
+@pytest.mark.parametrize("wrong", COMMON)
+@pytest.mark.parametrize("name", HARNESSES)
+def test_a_wrong_kernel_fails(name, wrong):
+    check, correct, shape = HARNESSES[name]
+    change, failed = COMMON[wrong]
+    result = check(_after(correct, change), shape)
+    assert result["status"] == "fail" and result["checks"][failed] is False and result["failed"], result
+
+
+def _equal_offsets(offs):
+    g = offs.numel() - 1
+    return _groups.offsets(_groups.split("balanced", int(offs[-1]), g), offs.device)
+
+
+def _failed(check, fn, shape):
+    result = check(fn, shape)
+    assert result["status"] == "fail", result
+    return set(result["failed"])
+
+
+def test_what_only_a_grouped_kernel_gets_wrong():
+    """Each defect is right for some splits: the harness must run the others."""
+
+    def equal_groups(a, b, offs, out):
+        _gm()(a, b, _equal_offsets(offs), out)
+
+    failed = _failed(gm.check, equal_groups, SHAPE)
+    assert "balanced" not in failed and {"ragged", "skewed", "empty", "single"} <= failed
+
+    def stale_empty(*args):  # a group without rows is skipped instead of cleared
+        for i, p in enumerate(vk.reference(*args[:-1])):
+            if args[3][i]:
+                args[-1][i] = p.to(args[-1].dtype)
+
+    failed = _failed(vk.check, stale_empty, VK_SHAPE)
+    assert "balanced" not in failed and {"empty", "single"} <= failed
+
+    def reads_padding(a, b, offs, lens, out):
+        _vk(a, b, offs, offs[1:] - offs[:-1], out)
+
+    assert _failed(vk.check, reads_padding, VK_SHAPE) == {"padded"}
+
+    def reads_the_last_columns(a, sa, b, sb, offs, out):
+        offs = offs.clone()
+        offs[-1] = a.shape[1]
+        _mxvk(a, sa, b, sb, offs, out)
+
+    assert _failed(mxvk.check, reads_the_last_columns, VK_SHAPE) == {"unfilled"}
+
+    def tight_reads(a, sa, b, sb, offs, offs_out, out):  # ignores the padding of a
+        _mx(a, sa, b, sb, offs_out, offs_out, out)
+
+    assert "ragged" in _failed(mx.check, tight_reads, SHAPE)
+    assert _failed(vk.check_accumulate, _vk, VK_SHAPE)  # overwrites
+    assert _failed(vk.check, _vk_add, VK_SHAPE)  # adds to what was there
+
+
+def test_requests_the_harness_does_not_define():
+    with pytest.raises(ValueError):
+        gm.inputs(SHAPE, "TN")
+    with pytest.raises(ValueError):
+        vk.inputs(VK_SHAPE, precision="fp32")
+    with pytest.raises(ValueError):
+        mx.inputs({**SHAPE, "k": 100})
+    with pytest.raises(ValueError):
+        gm.inputs({"m": 1, "n": 1, "k": 1})
+
+
+def test_bench_times_every_kernel():
+    kernels = {
+        gm: (lambda a, b, offs, out: out.zero_(), SHAPE),
+        vk: (lambda *args: args[-1].zero_(), VK_SHAPE),
+        mx: (lambda *args: args[-1].zero_(), SHAPE),
+        mxvk: (lambda *args: args[-1].zero_(), VK_SHAPE),
+    }
+    for harness, (fn, shape) in kernels.items():
+        stats = harness.bench({"x": fn, "y": fn}, shape)
+        assert sorted(stats) == ["x", "y"]
+        assert all(
+            len(s["samples_ns"]) == harness.PROTOCOL["rounds"] and s["median_ns"] > 0 for s in stats.values()
+        )
