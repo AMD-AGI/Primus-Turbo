@@ -18,7 +18,6 @@ with no tokens gets an all-zero slice exactly as on the immediate path.
 import dataclasses
 import gc
 import importlib
-import inspect
 import threading
 import weakref
 from dataclasses import dataclass
@@ -754,34 +753,6 @@ def test_grouped_fp8_fp4_backward_config_still_refused_with_a_sink():
         kw = {} if sink is None else {"wgrad_sink": sink}
         with pytest.raises(ValueError, match="fp4_backward"):
             grouped_gemm_fp8(a0, w, lens, trans_b=True, config=cfg, **kw)
-
-
-MEGA_MOE_REFUSALS = [
-    "fused_mega_moe",
-    "fused_mega_moe_stage1",
-    "fused_mega_moe_stage2",
-    "fused_mega_moe_fp8_stage1",
-    "fused_mega_moe_fp8_stage2",
-]
-
-
-@pytest.mark.parametrize("name", MEGA_MOE_REFUSALS)
-def test_mega_moe_refuses_wgrad_sink(name):
-    """The mega-MoE ops redispatch x across ranks in the dW1 backward: a deferred dW1 cannot be replayed."""
-    mod = pytest.importorskip(
-        "primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8"
-        if "fp8" in name
-        else "primus_turbo.pytorch.ops.moe.fused_mega_moe"
-    )
-    fn = getattr(mod, name)
-    required = sum(
-        1
-        for p in inspect.signature(fn).parameters.values()
-        if p.default is p.empty and p.kind == p.POSITIONAL_OR_KEYWORD
-    )
-    # refused before any argument is looked at: nothing is dispatched
-    with pytest.raises(ValueError, match="wgrad_sink"):
-        fn(*([None] * required), wgrad_sink=ListSink())
 
 
 def test_wgrad_sink_refuses_weight_segments():

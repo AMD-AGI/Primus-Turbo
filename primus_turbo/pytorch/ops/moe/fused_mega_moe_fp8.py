@@ -51,7 +51,6 @@ import torch.nn.functional as F
 from torch.distributed import ProcessGroup
 
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
-from primus_turbo.pytorch.core.deferred_wgrad import refuse_wgrad_sink
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.fused_mega_moe import (
     fused_mega_moe_stage1_backward_fp8_impl,
@@ -66,11 +65,7 @@ from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import (
     unpad_w1_grad,
     unpad_w2_grad,
 )
-from primus_turbo.pytorch.ops.moe.fused_mega_moe import (
-    _WGRAD_SINK_REASON,
-    _fused_wgrad,
-    _wgrad_accum_target,
-)
+from primus_turbo.pytorch.ops.moe.fused_mega_moe import _fused_wgrad, _wgrad_accum_target
 
 
 def _mx1250():
@@ -467,7 +462,6 @@ def fused_mega_moe_fp8_stage1(
     fuse_wgrad_accum_pattern: Optional[str] = None,
     *,
     activation=_NOT_GIVEN,
-    wgrad_sink=None,
 ):
     """Stage1 gate-up (MXFP8). Returns ``(l1, dispatch_weights, handle, state)`` to feed stage2.
 
@@ -486,10 +480,7 @@ def fused_mega_moe_fp8_stage1(
     DeepEP's notify), so every tensor indexed by dispatched row -- ``l1``, the dW1 operand, the
     handle's row maps and the per-call intermediates of both stages, forward and backward -- is
     allocated at this rank's real rows. That sync also keeps the op out of CUDA graphs.
-
-    ``wgrad_sink`` is refused (``ValueError``): dW1 re-dispatches x across ranks, so it cannot be deferred.
     """
-    refuse_wgrad_sink(wgrad_sink, op="fused_mega_moe_fp8_stage1", reason=_WGRAD_SINK_REASON)
     if is_gfx1250():
         _mx1250().check(w1, *(() if activation is _NOT_GIVEN else (activation,)))
     state = _Fp8StageState()
@@ -513,8 +504,6 @@ def fused_mega_moe_fp8_stage2(
     fc1_bias: Optional[torch.Tensor] = None,
     fc2_bias: Optional[torch.Tensor] = None,
     fuse_wgrad_accum_pattern: Optional[str] = None,
-    *,
-    wgrad_sink=None,
 ) -> torch.Tensor:
     """Stage2 gate-down (MXFP8). Consumes stage1's forward state; returns y.
 
@@ -527,10 +516,7 @@ def fused_mega_moe_fp8_stage2(
     ``fc1_bias`` [E_local, 2I] before the activation, ``fc2_bias`` [E_local, H] scaled by the routing
     weight, i.e. ``y = sum_k p_k (act_k @ w2^T + fc2_bias)``. Not on gfx1250: either bias raises
     NotImplementedError there.
-
-    ``wgrad_sink`` is refused (``ValueError``), as in stage1.
     """
-    refuse_wgrad_sink(wgrad_sink, op="fused_mega_moe_fp8_stage2", reason=_WGRAD_SINK_REASON)
     if fc2_bias is not None and is_gfx1250():
         raise NotImplementedError("MXFP8 MegaMoE on gfx1250: no fc2 bias")
     state.w2_wgrad_accum_pattern = fuse_wgrad_accum_pattern

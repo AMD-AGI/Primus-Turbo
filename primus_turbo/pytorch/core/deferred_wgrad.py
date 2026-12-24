@@ -26,7 +26,6 @@ __all__ = [
     "check_wgrad_sink_call",
     "prepare_wgrad_sink",
     "prepare_wgrad_sink_group",
-    "refuse_wgrad_sink",
 ]
 
 
@@ -177,12 +176,6 @@ class WgradDefer:
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise RuntimeError("deferred wgrad: a task cannot be pushed while a CUDA graph is being captured")
         self.sink.push(WgradTask(self.params, fn, operands, label))
-
-
-def refuse_wgrad_sink(wgrad_sink: Any, *, op: str, reason: str) -> None:
-    """``ValueError`` when an op that cannot defer its weight gradient is given a sink."""
-    if wgrad_sink is not None:
-        raise ValueError(f"{op}: wgrad_sink is not supported: {reason}")
 
 
 def check_wgrad_sink_call(
