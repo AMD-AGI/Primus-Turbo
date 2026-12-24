@@ -91,6 +91,14 @@ def _fresh_envs_cache():
     envs.reset_cache()
 
 
+@pytest.fixture(autouse=True)
+def _private_autotune_cache(tmp_path, monkeypatch):
+    """Auto-tune keeps its winners on disk (``PRIMUS_TURBO_AUTOTUNE_CACHE``): each test, and the processes
+    it starts, gets a directory of its own, so no test reads a winner another one timed, nor writes
+    into the user's cache."""
+    monkeypatch.setenv("PRIMUS_TURBO_AUTOTUNE_CACHE", str(tmp_path / "autotune"))
+
+
 @pytest.fixture
 def grad_ownership_log(monkeypatch):
     """``core.grad_ownership`` with a fresh log that no consumer has begun a step on."""

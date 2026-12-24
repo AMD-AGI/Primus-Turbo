@@ -1,0 +1,302 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Auto-tune winners on disk (``core/tune_store.py`` and the tuning of ``AutoKernelDispatcher``), with
+a dispatcher whose implementations and timer the tests control (``autotune_fakes``). No GPU: the
+real GEMM is in ``tests/pytorch/ops/test_gemm_autotune.py``."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+import torch
+
+from primus_turbo.pytorch.core import tune_store
+from primus_turbo.pytorch.core.backend import (
+    BackendChoice,
+    BackendType,
+    GlobalBackendManager,
+    dispatch_report,
+    reset_dispatch_report,
+)
+from tests.pytorch.core import autotune_fakes as fakes
+from tests.pytorch.core.autotune_fakes import LT, NARROW, WIDE, FakeDispatcher
+
+A, B = "a" * 40, "b" * 40
+_CHECKOUT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture(autouse=True)
+def fake_machine(monkeypatch, tmp_path):
+    for name in ("turbo_commit", "device_profile", "runtime_profile"):
+        monkeypatch.setattr(tune_store, name, getattr(tune_store, name))  # restored after the test
+    fakes.install(A)
+    fakes.reset()
+    fakes.TIMES.update({LT.kernel_id(): 3.0, WIDE.kernel_id(): 2.0, NARROW.kernel_id(): 1.0})
+    monkeypatch.setenv("PRIMUS_TURBO_AUTOTUNE_CACHE", str(tmp_path / "cache"))
+    GlobalBackendManager.reset()
+    reset_dispatch_report()
+    yield
+    fakes.reset()
+    GlobalBackendManager.reset()
+    reset_dispatch_report()
+
+
+def file_of(commit=A):
+    return (
+        Path(os.environ["PRIMUS_TURBO_AUTOTUNE_CACHE"])
+        / commit
+        / "fakegpu-1cu-00000000"
+        / "hipfake-000000000000"
+        / "fake.json"
+    )
+
+
+def records(commit=A):
+    return json.loads(file_of(commit).read_text())["records"]
+
+
+def tune(x, restrict=None, **more):
+    """(winner's kernel ID, how, timings this call ran)."""
+    before = len(fakes.PROFILED)
+    winner, how = FakeDispatcher._tune({"x": x, **more}, restrict)
+    return (None if winner is None else winner.kernel_id()), how, len(fakes.PROFILED) - before
+
+
+def new_process():
+    """What a new process starts with: no winner in memory."""
+    FakeDispatcher._cache.clear()
+
+
+def test_tuned_once_then_from_memory_then_from_disk():
+    assert tune(1) == (NARROW.kernel_id(), "fresh", 6)  # 3 candidates, timed forward and back
+    record = next(iter(records().values()))
+    assert record["winner"] == NARROW.kernel_id()
+    assert record["times_ms"] == {LT.kernel_id(): 3.0, WIDE.kernel_id(): 2.0, NARROW.kernel_id(): 1.0}
+    assert set(record["candidates"]) == {LT.kernel_id(), WIDE.kernel_id(), NARROW.kernel_id()}
+    assert json.loads(file_of().read_text())["commit"] == A
+    assert tune(1) == (NARROW.kernel_id(), "memory", 0)
+    new_process()
+    assert tune(1) == (NARROW.kernel_id(), "disk", 0)
+    assert tune(1) == (NARROW.kernel_id(), "memory", 0)
+
+
+def test_the_fastest_wins_and_a_candidate_that_does_not_take_the_call_is_not_timed():
+    fakes.TIMES[LT.kernel_id()] = 0.5
+    assert tune(1)[0] == LT.kernel_id()
+    fakes.PROFILED.clear()
+    assert tune(4096) == (LT.kernel_id(), "fresh", 4)  # NARROW takes x <= 1024 only
+    assert NARROW.kernel_id() not in fakes.PROFILED
+
+
+def test_a_candidate_that_fails_is_out_and_nothing_false_is_written():
+    def broken(**kwargs):
+        raise RuntimeError("no kernel for this shape")
+
+    class Broken(fakes.impl("gemm/fake/broken_triton", BackendType.TRITON)):
+        execute = staticmethod(broken)
+
+    fakes.TIMES[Broken.kernel_id()] = 0.01  # it would win if it ran
+    FakeDispatcher.candidates = [Broken, LT]
+    assert tune(1)[:2] == (LT.kernel_id(), "fresh")
+    assert next(iter(records().values()))["failed"] == {Broken.kernel_id(): "no kernel for this shape"}
+    new_process()
+    FakeDispatcher.candidates = [Broken]
+    assert tune(2) == (None, None, 2)
+    assert len(records()) == 1  # no winner was invented for x = 2
+
+
+def test_another_commit_tunes_what_it_meets_and_keeps_the_records_of_the_first():
+    tune(1)
+    tune(2)
+    new_process()
+    fakes.install(B)
+    assert tune(1)[1:] == ("fresh", 6)
+    assert set(json.loads(k)["x"] for k in records(B)) == {1}  # x = 2 is not tuned before it is met
+    new_process()
+    fakes.install(A)
+    assert tune(1)[1:] == ("disk", 0) and tune(2)[1:] == ("disk", 0)
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["the winner's code", "the dispatch code", "a new candidate", "the winner is gone"],
+)
+def test_a_record_of_other_code_or_other_candidates_is_tuned_again(change):
+    tune(1)
+    tune(4096)
+    new_process()
+    if change == "the winner's code":
+        fakes.CODE[NARROW.kernel_id()] = "code-2"
+    elif change == "the dispatch code":
+        fakes.SELECTOR[0] = "selector-2"
+    elif change == "a new candidate":
+        FakeDispatcher.candidates = [*fakes.ALL, fakes.impl("gemm/fake/new_triton", BackendType.TRITON)]
+    else:
+        FakeDispatcher.candidates = [LT, WIDE]
+    winner, how, timed = tune(1)
+    assert how == "fresh" and timed > 0
+    key = json.dumps({"accumulate": False, "backend": None, "x": 1}, separators=(",", ":"), sort_keys=True)
+    assert records()[key]["winner"] == winner
+    # the other record is still there, and still used where it holds
+    assert len(records()) == 2
+    if change == "the winner's code":  # NARROW does not take x = 4096: that record has other candidates
+        assert tune(4096)[1] == "disk"
+
+
+def test_a_damaged_record_is_a_miss_and_the_others_are_kept():
+    tune(1)
+    tune(2)
+    data = json.loads(file_of().read_text())
+    key = next(k for k in data["records"] if json.loads(k)["x"] == 1)
+    data["records"][key] = {"winner": 7}
+    file_of().write_text(json.dumps(data))
+    new_process()
+    assert tune(2)[1] == "disk"
+    assert tune(1)[1] == "fresh"
+    assert len(records()) == 2
+
+
+def test_a_file_that_cannot_be_read_is_a_miss_and_is_replaced():
+    tune(1)
+    file_of().write_text('{"schema": 1, "records": {')  # cut off
+    new_process()
+    assert tune(1)[1] == "fresh"
+    assert len(records()) == 1
+
+
+def test_a_file_of_a_newer_format_is_not_overwritten():
+    tune(1)
+    text = json.dumps({"schema": tune_store.SCHEMA + 1, "records": {}})
+    file_of().write_text(text)
+    new_process()
+    assert tune(1)[1] == "fresh"  # tuned and used in this process
+    assert file_of().read_text() == text
+
+
+@pytest.mark.parametrize("where", ["json.dump", "os.replace"])
+def test_an_interrupted_write_leaves_the_file_as_it_was(where):
+    tune(1)
+    before = file_of().read_text()
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt  # the process is stopped there
+
+    new_process()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            tune_store.json if where == "json.dump" else tune_store.os, where.split(".")[1], interrupted
+        )
+        with pytest.raises(KeyboardInterrupt):
+            tune(2)
+    assert file_of().read_text() == before
+    assert [p.name for p in file_of().parent.iterdir() if p.name.endswith(".tmp")] == []
+    new_process()
+    assert tune(1)[1] == "disk"
+
+
+def test_off_reads_and_writes_nothing(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRIMUS_TURBO_AUTOTUNE_CACHE", "off")
+    assert tune_store.cache_root() is None
+    assert tune(1)[1] == "fresh"
+    new_process()
+    assert tune(1)[1] == "fresh"
+    assert not (tmp_path / "cache").exists()
+
+
+def test_the_default_directory_is_under_the_primus_turbo_cache(monkeypatch, tmp_path):
+    monkeypatch.delenv("PRIMUS_TURBO_AUTOTUNE_CACHE")
+    monkeypatch.setenv("PRIMUS_TURBO_CACHE", str(tmp_path / "pt"))
+    assert tune_store.cache_root() == tmp_path / "pt" / "autotune"
+
+
+def test_a_pinned_backend_competes_alone_under_a_key_of_its_own():
+    fakes.TIMES[LT.kernel_id()] = 0.1  # fastest of all, but not of the TRITON backend
+    assert tune(1, BackendType.TRITON) == (NARROW.kernel_id(), "fresh", 4)
+    assert tune(1) == (LT.kernel_id(), "fresh", 6)
+    keys = {json.loads(k)["backend"] for k in records()}
+    assert keys == {"TRITON", None}
+
+
+def test_dispatch_reports_how_the_winner_was_found():
+    GlobalBackendManager.set_auto_tune(True)
+    default = BackendChoice(BackendType.HIPBLASLT)
+    assert FakeDispatcher.dispatch(default, x=1) == NARROW.kernel_id()
+    assert FakeDispatcher.dispatch(default, x=1) == NARROW.kernel_id()
+    new_process()
+    assert FakeDispatcher.dispatch(default, x=1) == NARROW.kernel_id()
+    (row,) = [r for r in dispatch_report() if r["dispatcher"] == "FakeDispatcher"]
+    assert row["source"] == "autotune" and row["kernel"] == NARROW.kernel_id()
+    assert row["tune"] == {"fresh": 1, "memory": 1, "disk": 1}
+    # a pinned backend is "user"; with auto-tune on its own implementations compete
+    GlobalBackendManager.set_auto_tune(None)
+    reset_dispatch_report()
+    pinned = BackendChoice(backend=BackendType.TRITON)
+    assert FakeDispatcher.dispatch(default, pinned, x=1) == WIDE.kernel_id()  # the backend's own choice
+    GlobalBackendManager.set_auto_tune(True)
+    assert FakeDispatcher.dispatch(default, pinned, x=1) == NARROW.kernel_id()
+    rows = {(r["source"], r["kernel"]): r.get("tune") for r in dispatch_report()}
+    assert rows == {("user", WIDE.kernel_id()): None, ("user", NARROW.kernel_id()): {"fresh": 1}}
+
+
+def test_an_accumulating_call_is_timed_on_scratch_and_adds_once():
+    GlobalBackendManager.set_auto_tune(True)
+    out = torch.full((4,), 3.0)
+    FakeDispatcher.dispatch(BackendChoice(BackendType.HIPBLASLT), x=5, accumulate=True, out=out)
+    assert len(fakes.PROFILED) == 6
+    torch.testing.assert_close(out, torch.full((4,), 8.0))
+
+
+# ---- several processes ----
+
+
+def run_tuner(tmp_path, name, x, delay, commit=A):
+    env = dict(os.environ, PYTHONPATH=f"{_CHECKOUT}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
+    result = tmp_path / f"{name}.json"
+    process = subprocess.Popen(
+        [sys.executable, "-m", "tests.pytorch.core.autotune_fakes", commit, str(x), str(delay), str(result)],
+        cwd=_CHECKOUT,
+        env=env,
+    )
+    return process, result
+
+
+def wait(processes):
+    for process, result in processes:
+        assert process.wait(timeout=300) == 0
+    return [json.loads(result.read_text()) for _, result in processes]
+
+
+def test_processes_that_miss_the_same_call_tune_it_once(tmp_path):
+    results = wait([run_tuner(tmp_path, f"p{i}", 1, 0.3) for i in range(4)])
+    assert sorted(r["how"] for r in results) == ["disk", "disk", "disk", "fresh"]
+    assert sum(r["profiled"] for r in results) == 6
+    assert {r["winner"] for r in results} == {NARROW.kernel_id()}
+
+
+def test_processes_that_tune_different_calls_keep_both_records(tmp_path):
+    results = wait([run_tuner(tmp_path, "one", 1, 0.3), run_tuner(tmp_path, "two", 4096, 0.3)])
+    assert [r["how"] for r in results] == ["fresh", "fresh"]
+    assert {json.loads(k)["x"] for k in records()} == {1, 4096}
+
+
+def test_a_process_killed_while_it_tunes_does_not_block_the_next(tmp_path):
+    victim, _ = run_tuner(tmp_path, "victim", 1, 30.0)  # holds the lock of x = 1 while it is timed
+    lock_dir = file_of().parent / ".locks"
+    deadline = time.monotonic() + 120
+    while not (lock_dir.is_dir() and any(lock_dir.iterdir())) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    time.sleep(1.0)  # past taking the lock
+    victim.send_signal(signal.SIGKILL)
+    victim.wait()
+    start = time.monotonic()
+    assert tune(1) == (NARROW.kernel_id(), "fresh", 6)
+    assert time.monotonic() - start < 10

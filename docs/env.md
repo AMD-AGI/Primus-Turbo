@@ -32,6 +32,7 @@ Variables owned by other projects (FlyDSL, Triton, and the launcher's `RANK` / `
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `PRIMUS_TURBO_AUTO_TUNE` | `bool` | `False` | "1" turns auto-tuning across registered kernel backends on for every op, and the FlyDSL kernel-level tuners with it. An explicit per-op backend still wins over it, and so does `GlobalBackendManager.set_auto_tune`. Read at the first dispatch or FlyDSL launch. |
+| `PRIMUS_TURBO_AUTOTUNE_CACHE` | `str \| None` | unset | Directory where auto-tune keeps the winners it found, so that another process with the same Primus-Turbo commit, GPU model and libraries runs them without timing again (dense GEMM, bf16 / fp16 / fp32, so far). Below it: &lt;commit&gt;/&lt;device profile&gt;/&lt;runtime profile&gt;/gemm.json. Unset: "$PRIMUS_TURBO_CACHE/autotune" (~/.cache/primus_turbo/autotune). "0" or "off": nothing is read or written, and every process tunes for itself. Read at the first tuning. |
 
 ### Dispatch diagnostics
 
@@ -51,7 +52,7 @@ Variables owned by other projects (FlyDSL, Triton, and the launcher's `RANK` / `
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_CACHE` | `str` | `~/.cache/primus_turbo` | Directory for the FlyDSL FFI trampoline library (libflydsl_launch.so), built with hipcc on first use. Read when the trampoline is first built. |
+| `PRIMUS_TURBO_CACHE` | `str` | `~/.cache/primus_turbo` | Directory for the FlyDSL FFI trampoline library (libflydsl_launch.so), built with hipcc on first use. Read when the trampoline is first built. The auto-tune files are under it too, unless PRIMUS_TURBO_AUTOTUNE_CACHE says otherwise. |
 | `PRIMUS_TURBO_HB_GG_TUNE` | `str` | `subprocess` | How the hipBLASLt grouped GEMM picks its kernel at trace time: "subprocess" (the default; time the candidates in a child process on the same GPU), "inproc", or "0" to keep hipBLASLt's heuristic choice. |
 | `PRIMUS_TURBO_HB_GG_TUNE_CANDIDATES` | `int` | `256` | Maximum number of hipBLASLt grouped GEMM candidates the tuner times. |
 | `PRIMUS_TURBO_HB_GG_TUNE_CACHE` | `str` | `~/.cache/primus_turbo/hipblaslt_grouped_gemm_tune.json` | On-disk cache of tuned hipBLASLt grouped GEMM algorithms (JSON). |
