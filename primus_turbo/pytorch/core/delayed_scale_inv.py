@@ -15,20 +15,18 @@ recipe, the call is the update. An operand that has no scale yet (``ready`` is F
 ``reset()``) measures its amax first and casts with that; afterwards it is delayed. The arithmetic is that of the fused
 quantizer ``flydsl_quant_fp8_mxfp4_dual_delayed``, whose docstring states it.
 
-Where a ``DelayedScalingState`` exists (the state of a ``DelayedScaling`` recipe, which updates its scales once per
-optimizer step with ``recipe.step()``), ``DelayedScalingStateOnUse`` is its sibling and mirrors its interface: made from a
-``Float8QuantConfig`` and a device, passed as ``gemm_fp8(..., scaling_state=state)``, ``scale_inv`` a triple of 0-d float32
-tensors ``(input, weight, output gradient)`` as its ``scale``, ``ready`` true once every operand has a scale, ``to(device)``
-(from the meta device it starts over as a new state), ``copy.deepcopy`` (clones the tensors), plain attributes and not
-buffers. The differences, on purpose:
+``DelayedScalingStateOnUse`` is made from a ``Float8QuantConfig`` and a device and passed as ``gemm_fp8(..., scaling_state=state)``.
+Its ``scale_inv`` is a triple of 0-d float32 tensors ``(input, weight, output gradient)``; ``ready`` is true once every
+operand has a scale; ``to(device)`` moves it (from the meta device it starts over as a new state) and ``copy.deepcopy``
+clones the tensors. They are plain attributes, not buffers. Its design:
 
-  - it stores ``scale_inv = amax / 448`` (the arithmetic above) and not ``scale = 448 / max(amax, 1e-12)``;
+  - it stores ``scale_inv = amax / 448`` (the arithmetic above);
   - it has no ``amax`` buffers, no recipe and no ``step()``: the quantizer writes the next scale itself, so a cast with a
     scale found in the previous call is the whole protocol;
   - the output-gradient slot is never used (an MXFP4 backward has no FP8 gradient cast): its ``ready`` is True from the
     start, so ``ready`` means "the input and the weight have scales";
-  - ``ready`` turns True when ``gemm_fp8`` has used the state, not in a ``step()``;
-  - its private cast arguments (``_on_use_cast_args``) are four items, not the nine of ``DelayedScalingState._cast_args``;
+  - ``ready`` turns True when ``gemm_fp8`` has used the state;
+  - its private cast arguments (``_on_use_cast_args``) are four items;
   - it adds ``reset()``, ``snapshot()`` / ``restore()`` and ``preserve_scaling_states`` (below).
 
 One state belongs to one GEMM site and is held by the module that owns the site, as the module holds its weight: the
@@ -59,8 +57,7 @@ What a test of one call cannot show, and the caller must know:
   - A zero or non-finite amax. The next scale is ``amax.float().clamp(min=1e-12) / 448`` and the previous scale is not kept,
     so a tensor that was all zeros leaves a scale at which the next call saturates every value of that operand (it
     dequantizes to about 1e-12 for that call), and a non-finite amax makes the next scale non-finite and poisons exactly
-    one call. This is the arithmetic of the fused quantizer, kept bit for bit, and it differs from a recipe that keeps the
-    previous scale in these cases.
+    one call. This is the arithmetic of the fused quantizer, kept bit for bit.
 """
 
 import contextlib
