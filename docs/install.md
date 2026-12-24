@@ -1,6 +1,10 @@
 # Installation and Development
 
-The [README](../README.md) lists the requirements and the two shortest ways to install (the Docker image and the prebuilt index). This page covers the rest: every install method, editable installs for development, running the tests and building packages.
+Every install method, editable installs for development, running the tests and building packages. The
+requirements are in the [README](../README.md#quick-start).
+
+> Releases, the Docker images and the prebuilt index carry the operators of `main`. What this branch
+> describes is installed [from its source](#install-from-source).
 
 - [1. Installation](#1-installation)
 - [2. Development](#2-development)
@@ -42,7 +46,7 @@ pip3 install --no-build-isolation "primus-turbo[pytorch]==0.8.0" \
 ### Install from Source
 
 ```bash
-git clone https://github.com/AMD-AGI/Primus-Turbo.git
+git clone -b refactor/turbo-gemm-core-cells https://github.com/AMD-AGI/Primus-Turbo.git
 cd Primus-Turbo
 
 # Install build/runtime dependencies first
@@ -62,7 +66,7 @@ PRIMUS_TURBO_FRAMEWORK="JAX" pip3 install --no-build-isolation ".[jax]"
 pip3 install --no-build-isolation "git+https://github.com/AMD-AGI/Primus-Turbo.git"
 
 # Install from a specific branch
-pip3 install --no-build-isolation "git+https://github.com/AMD-AGI/Primus-Turbo.git@main"
+pip3 install --no-build-isolation "git+https://github.com/AMD-AGI/Primus-Turbo.git@refactor/turbo-gemm-core-cells"
 ```
 
 > Note:

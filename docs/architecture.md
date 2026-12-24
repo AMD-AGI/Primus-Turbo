@@ -1,7 +1,7 @@
 # Architecture
 
-Primus-Turbo has two operator families, dense GEMM and grouped GEMM, and one unit of kernel work,
-the **Kernel Cell**. This page answers three questions in order: where code lives, how it is
+The unit of kernel work is the **Kernel Cell**. Two operator families are built from it on this
+branch, dense GEMM and grouped GEMM. This page answers three questions in order: where code lives, how it is
 built, and how it is used. The rest explains the Cell, its tests and its benchmarks.
 
 ## 1. Layout
@@ -20,7 +20,6 @@ primus_turbo/
     <operator>/_harness/            what correct means and how time is measured, per call signature
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
-  flydsl/  triton/                  kernels that are not Cells yet (the end of this page)
   arch/  capabilities.py            what each architecture has, for other repositories to ask
 tests/                              the public operators and the tooling
 benchmark/                          the GEMMs of whole models through the public operators
@@ -108,16 +107,21 @@ gemm_nt(a, w, out)                                    # the contract is in the C
 
 ## One call, end to end
 
-`turbo.ops.gemm(a, w, trans_b=True)` with bf16 operands on gfx950 and `PRIMUS_TURBO_GEMM_BACKEND=BF16:TRITON`:
+`turbo.ops.grouped_gemm(a, w, group_lens, trans_b=True)` with bf16 operands on gfx950, with no setting:
 
 | Step | Where |
 |---|---|
-| public operator, autograd | `primus_turbo/pytorch/ops/gemm.py` |
-| the backend that takes the call | `GEMMTritonBackend` in `primus_turbo/pytorch/kernels/gemm/gemm_impl.py` |
-| the Cell it runs | `gemm/gfx950/bf16_persistent_triton`, entry `src/entry.py:gemm_into` |
-| the kernel and its launch configuration | the Cell's `src/gemm_kernel.py`, `src/origami_select.py`, `src/knobs.py` |
-| its tests | the Cell's `tests/test_correctness.py`: `python -m primus_turbo.kernels test gemm/gfx950/bf16_persistent_triton` |
-| its benchmark | the Cell's `benchmark/bench.py`: `python -m primus_turbo.kernels bench gemm/gfx950/bf16_persistent_triton` |
+| public operator, autograd | `primus_turbo/pytorch/ops/grouped_gemm.py` |
+| the default backend | `default_grouped_backend` in `primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_utils.py` |
+| the backend that takes the call | `GroupedGEMMFlyDSLBackend` in `primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_impl.py` |
+| the Cell it runs | `grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`, entry `src/entry.py:grouped_gemm_nt_into` |
+| the kernel and the shapes it takes | the Cell's `src/kernel.py` and `src/supports.py` |
+| its tests | the Cell's `tests/test_correctness.py`: `python -m primus_turbo.kernels test grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl` |
+| its benchmark | the Cell's `benchmark/bench.py`: `python -m primus_turbo.kernels bench grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl` |
+
+The backward goes the same way: the gradient of `a` to `bf16_nn_grouped_m_flydsl`, the gradient of
+`w` to `bf16_tn_variable_k_flydsl`. A shape the Cell does not take falls back to a library backend,
+and `PRIMUS_TURBO_DISPATCH_REPORT` says so.
 
 The entry a backend calls is the entry its Cell's tests check and its benchmark times: there is no
 second implementation behind the public operator. A backend never passes a call it accepted to
@@ -188,21 +192,17 @@ only when it opts in: it is under a `gfx1250/` directory or carries `pytest.mark
 
 Times of different protocols are not compared; a harness names its protocol in every record.
 
-## Kernels that are not Cells yet
+## Library backends
 
-Every kernel in production is meant to be a Cell. These still live where they were written; they
-are changed in place, and a new kernel is never added beside them:
+Every kernel of Primus-Turbo's own is a Cell. hipBLASLt and Composable Kernel are libraries: their
+calls are the components `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm` and
+`common/hip/ck_grouped_gemm`, which the front end binds as the HIPBLASLT and CK backends. AITER is a
+Python package that a backend imports.
 
-| Where | What |
-|---|---|
-| `primus_turbo/flydsl/gemm` | gfx950 FlyDSL dense GEMM: FP8 tensorwise, MXFP8, MXFP4, MXFP6 |
-| `primus_turbo/flydsl/grouped_gemm` | gfx950 FlyDSL grouped GEMM: FP8 tensorwise, MXFP4 |
-| `primus_turbo/triton/grouped_gemm` | Triton grouped GEMM, every precision, all architectures |
-| `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm`, `common/hip/ck_grouped_gemm` and their bindings | the hipBLASLt and CK paths of production. On gfx950 six native Cells still build a library of their own around the same components (`build:` in their manifest), so those kernels have two launch paths; gfx942, gfx1250 and grouped GEMM have no Cell around them |
-
-Cells that still import from these trees declare it in `legacy_deps`. Moving one of them is a PR of
-its own: `new`, the source under `src/`, the backend pointed at the Cell's entry, the old file
-deleted, and records made on the GPU before it merges.
+Five gfx950 Cells of the dense GEMM wrap the same components (`fp8_*_ck`, `*_hipblaslt`) in a library
+that they build themselves (`build:` in the manifest). Those library calls therefore have two launch
+paths on gfx950: the backend of the public operator, and the Cell, which measures the call and can be
+pinned by its ID.
 
 ## Why it is built this way
 
