@@ -32,7 +32,7 @@ benchmarks: [benchmark/bench.py]
 description: >-
   The persistent Triton GEMM of BackendType.TRITON on gfx942, with its launch configuration,
   origami tile selection and compiler knobs. In production: the TRITON backend of turbo.ops.gemm
-  (primus_turbo/pytorch/kernels/gemm/gemm_impl.py) runs this Cell for every call on gfx942.
+  (primus_turbo/kernels/gemm/dispatch.py) runs this Cell for every call on gfx942.
   Imports nothing from the rest of primus_turbo. Needs triton; uses origami when it is installed.
 provenance:
   kind: migrated
