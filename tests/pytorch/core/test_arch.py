@@ -114,7 +114,7 @@ def _arch_packages():
 
 def test_the_arch_packages_are_found():
     # the list of the next test is read from the tree: an empty one would run no test
-    today = {"flydsl/quantization/gfx1250"}
+    today = {"common/flydsl/quantization/gfx1250"}
     assert today <= set(_arch_packages())
 
 

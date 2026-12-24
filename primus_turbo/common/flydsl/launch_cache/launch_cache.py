@@ -27,7 +27,7 @@ of every other argument and, for a tensor, its dtype, rank and unit-stride axis 
 for a launch whose key the caller already holds.
 
 Both still trace each specialization once per process. A launcher defined at module level under
-``primus_turbo/flydsl`` skips that too: its first launch in a process loads the object exported
+``primus_turbo/flydsl`` or ``primus_turbo/common/flydsl`` skips that too: its first launch in a process loads the object exported
 for it by aiter's ``FlyDSLAotCache`` (one per module, under ``AITER_FLYDSL_AOT_CACHE_DIR``,
 default ``aot`` in ``FLYDSL_RUNTIME_CACHE_DIR``), exporting it first if no process has. The disk
 key is the launcher's module and name with the rest of the in-process key, plus the contents of
@@ -62,8 +62,10 @@ __all__ = ["bind_args", "launch_key", "run_compiled", "run_launcher", "run_launc
 _COMPILED = {}
 # module -> aiter's FlyDSLAotCache for its launchers, made at their first in-process miss; None without one
 _AOT = {}
-_FLYDSL_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-_ROOT = os.path.dirname(os.path.dirname(_FLYDSL_DIR))
+_PACKAGE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+_ROOT = os.path.dirname(_PACKAGE)
+# where a module-level launcher is exported to disk: the FlyDSL kernels outside a Cell and the components
+_AOT_DIRS = tuple(os.path.join(_PACKAGE, *d) + os.sep for d in (("flydsl",), ("common", "flydsl")))
 # the switches that pick between implementations at import, whether or not a module imports them
 _AOT_SWITCHES = (os.path.join(_ROOT, "primus_turbo", "common", "envs.py"),)
 _AOT_ENV_PREFIXES = ("PRIMUS_",)
@@ -155,7 +157,7 @@ def _aot_key(launcher, args):
     func = launcher.func
     module = sys.modules.get(func.__module__)
     path = getattr(module, "__file__", None)
-    if path is None or not os.path.realpath(path).startswith(_FLYDSL_DIR + os.sep):
+    if path is None or not os.path.realpath(path).startswith(_AOT_DIRS):
         return None
     owner = module
     for name in func.__qualname__.split("."):

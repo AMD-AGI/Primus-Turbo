@@ -74,6 +74,6 @@ def test_edit_changes_the_key_only_of_modules_that_import_it(tree):
 def test_kernel_sources_leave_out_unrelated_kernels():
     flydsl = os.path.join(launch_cache._ROOT, "primus_turbo", "flydsl")
     sources = launch_cache._sources_of(os.path.join(flydsl, "gemm", "gemm_fp8_kernel.py"))
-    assert os.path.join(flydsl, "utils", "launch_cache.py") in sources
+    assert os.path.realpath(launch_cache.__file__) in sources
     assert os.path.join(flydsl, "grouped_gemm", "grouped_gemm_fp8_kernel.py") not in sources
     assert os.path.join(flydsl, "gemm", "gemm_mxfp4_kernel.py") not in sources
