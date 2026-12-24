@@ -108,6 +108,9 @@ class GEMMFP8HipBLASLtBackend(KernelBackend):
             supported &= not trans_a and trans_b
             m, n, k = get_gemm_logical_shape(a, b, trans_a, trans_b)
             supported &= m % 16 == 0 and n % 16 == 0 and k % 128 == 0
+            # it finds no algorithm for an output of 2**32 bytes or more
+            written = out.dtype if inplace_add_to_out and out is not None else out_dtype
+            supported &= m * n * written.itemsize < 1 << 32
         # check ScalingGranularity
         supported &= granularity in GEMMFP8HipBLASLtBackend.SUPPORTED_GRANULARITIES
         # check dtype

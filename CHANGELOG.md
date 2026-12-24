@@ -41,6 +41,9 @@ The entries after this section are of `main`; the operators of the branch are in
   not a multiple of 16 (the FLYDSL backend took them); an MXFP4 backward whose output has 2**32
   bytes or more, `grouped_gemm_fp8` ROWWISE with `fuse_bgrad_accum_pattern`, and an MXFP8 grouped
   weight on gfx1250 outside its MX layout.
+- MXFP8 `gemm_fp8` on gfx950 with an output of 4 GiB or more runs on the TURBO backend
+  instead of the default, hipBLASLt, which has no kernel for it. TURBO does not accumulate and needs K
+  of 384 or more; other such calls raise.
 
 ### New features
 

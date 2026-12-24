@@ -81,12 +81,13 @@ config = Float8QuantConfig(
 y = turbo.ops.gemm_fp8(x, w, trans_b=True, config=config)
 ```
 
-Needs `trans_a=False, trans_b=True`, and `M`, `N`, `K` multiples of 16.
+Needs `trans_a=False, trans_b=True`, and `M`, `N`, `K` multiples of 16 (`K` of 128 on gfx950).
 
 On gfx950 the TURBO backend (`gemm/gfx950/mxfp8_nt_4wave_hip`) is faster than the default on most
 recorded shapes. It is not the default because its results are not guaranteed to repeat bit for bit
 between runs; pin it with `PRIMUS_TURBO_GEMM_BACKEND=FP8:TURBO`, or set
-`Float8QuantConfig(default_backend=BackendType.TURBO)`, where that does not matter.
+`Float8QuantConfig(default_backend=BackendType.TURBO)`, where that does not matter. An output of 4 GiB
+or more always runs on it, as hipBLASLt does not take one.
 
 ### MXFP6
 

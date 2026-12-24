@@ -22,6 +22,7 @@ import primus_turbo.common.envs as _envs
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
+    PrecisionType,
     dispatch_report,
     reset_dispatch_report,
 )
@@ -373,10 +374,11 @@ def _free_gib() -> float:
     return torch.cuda.mem_get_info()[0] / 2**30
 
 
-def test_grad_out_past_2p31_elements_runs():
+def test_grad_out_past_2p31_elements_runs(dispatch_state):
     """grad_out [M, N] past 2**31 elements, on the default backends: the output and dX equal the same call on
     the two row halves byte for byte (rows are independent), and dW the sum of the halves' dW to within the
-    summation order."""
+    summation order. The halves' forward is pinned to the backend that ran the whole one: hipBLASLt, the
+    default for the halves on gfx950, does not take an output of 4 GiB, and rounds to bf16 differently."""
     require_mxfp4()
     require_mxfp8()
     if _free_gib() < 48:
@@ -386,6 +388,8 @@ def test_grad_out_past_2p31_elements_runs():
     x0, w0, dy = _inputs(m, n, k, seed=5)
     config = _mx8_fp4_bwd()
     out, dx, dw = _fwd_bwd(gemm_fp8, config, x0, w0, dy)
+    (forward,) = [r for r in dispatch_report() if r["dispatcher"] == "GEMMFP8KernelDispatcher"]
+    GlobalBackendManager.set_gemm_backend(BackendType[forward["backend"]], PrecisionType.FP8)
     h = m // 2
     dw_sum = torch.zeros_like(dw, dtype=torch.float32)
     for rows in (slice(0, h), slice(h, m)):
