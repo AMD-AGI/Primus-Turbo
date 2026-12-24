@@ -13,6 +13,7 @@ are properties of a Cell, never directories.
 | Operator | Directory |
 |---|---|
 | Dense GEMM, every operand format | [`gemm/`](gemm/README.md) |
+| Grouped GEMM: one GEMM per expert, grouped-M and variable-K | [`grouped_gemm/`](grouped_gemm/README.md) |
 
 `python -m primus_turbo.kernels list` prints the Cells. A kernel that is not here is in the existing
 trees (`primus_turbo/flydsl/`, `triton/`, `csrc/`) and is changed there.
