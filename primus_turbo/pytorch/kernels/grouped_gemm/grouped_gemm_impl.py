@@ -17,6 +17,7 @@ from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_ck_ws_heuristic impo
     resolve_ck_ws_local_per_xcd,
 )
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
+    HIPBLASLT_WAITS,
     BaseGroupedGEMMKernelDispatcher,
     BaseGroupedGEMMVariableKKernelDispatcher,
 )
@@ -250,12 +251,11 @@ class GroupedGEMMHipblasltBackend(KernelBackend):
         trans_a: bool,
         trans_b: bool,
         num_cu: int | None,
-        maybe_pre_sync: bool = False,
         schedule: str = "static",
         **kwargs,
     ) -> torch.Tensor:
         return torch.ops.primus_turbo_cpp_extension.hipblaslt_grouped_gemm(
-            a, b, group_lens, group_offs, trans_a, trans_b, maybe_pre_sync
+            a, b, group_lens, group_offs, trans_a, trans_b, HIPBLASLT_WAITS
         )
 
 
@@ -297,7 +297,6 @@ class GroupedGEMMVariableKHipblasltBackend(KernelBackend):
         trans_b: bool,
         trans_c: bool,
         num_cu: int | None,
-        maybe_pre_sync: bool = False,
         schedule: str = "static",
         inplace_add_to_out: bool = False,
         out: torch.Tensor | None = None,
@@ -312,7 +311,7 @@ class GroupedGEMMVariableKHipblasltBackend(KernelBackend):
 
         beta = 1.0 if inplace_add_to_out else 0.0
         return torch.ops.primus_turbo_cpp_extension.hipblaslt_grouped_gemm(
-            lhs, rhs, group_lens, group_offs, trans_lhs, trans_rhs, maybe_pre_sync, beta, out
+            lhs, rhs, group_lens, group_offs, trans_lhs, trans_rhs, HIPBLASLT_WAITS, beta, out
         )
 
 
@@ -654,7 +653,6 @@ class GroupedGEMMVariableKKernelDispatcher(BaseGroupedGEMMVariableKKernelDispatc
         trans_b,
         trans_c,
         num_cu,
-        maybe_pre_sync,
         inplace_add_to_out=False,
         **kwargs,
     ):
@@ -678,7 +676,6 @@ class GroupedGEMMVariableKKernelDispatcher(BaseGroupedGEMMVariableKKernelDispatc
             trans_a,
             trans_b,
             trans_c,
-            maybe_pre_sync,
             inplace_add_to_out,
             getattr(kwargs.get("out"), "dtype", None) if inplace_add_to_out else None,
         )
@@ -697,7 +694,6 @@ def grouped_gemm_impl(
     trans_b: bool,
     num_cu: int | None,
     default_backend: int,
-    maybe_pre_sync: bool = False,
     schedule: str = "static",
 ) -> torch.Tensor:
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
@@ -711,7 +707,6 @@ def grouped_gemm_impl(
         trans_a=trans_a,
         trans_b=trans_b,
         num_cu=num_cu,
-        maybe_pre_sync=maybe_pre_sync,
         schedule=schedule,
     )
 
@@ -731,7 +726,6 @@ def grouped_gemm_variable_k_impl(
     trans_c: bool,
     num_cu: int | None,
     default_backend: int,
-    maybe_pre_sync: bool = False,
     schedule: str = "static",
 ) -> torch.Tensor:
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
@@ -745,7 +739,6 @@ def grouped_gemm_variable_k_impl(
         trans_b=trans_b,
         trans_c=trans_c,
         num_cu=num_cu,
-        maybe_pre_sync=maybe_pre_sync,
         schedule=schedule,
     )
     return GroupedGEMMVariableKKernelDispatcher.dispatch(
@@ -763,7 +756,6 @@ def grouped_gemm_impl_meta(
     trans_b: bool,
     num_cu: int | None,
     default_backend: int,
-    maybe_pre_sync: bool = False,
     schedule: str = "static",
 ) -> torch.Tensor:
     assert a.dim() == 2, f"a must be 2D, got {a.shape}"
@@ -791,7 +783,6 @@ def grouped_gemm_variable_k_accum_impl(
     num_cu: int | None,
     default_backend: int,
     out: torch.Tensor,
-    maybe_pre_sync: bool = False,
     schedule: str = "static",
     allow_overwrite: bool = False,
 ) -> None:
@@ -818,7 +809,6 @@ def grouped_gemm_variable_k_accum_impl(
         trans_b=trans_b,
         trans_c=trans_c,
         num_cu=num_cu,
-        maybe_pre_sync=maybe_pre_sync,
         schedule=schedule,
         inplace_add_to_out=True,
         out=out,
@@ -862,7 +852,6 @@ def grouped_gemm_variable_k_accum_impl_meta(
     num_cu: int | None,
     default_backend: int,
     out: torch.Tensor,
-    maybe_pre_sync: bool = False,
     schedule: str = "static",
     allow_overwrite: bool = False,
 ) -> None:
@@ -883,7 +872,6 @@ def grouped_gemm_variable_k_impl_meta(
     trans_c: bool,
     num_cu: int | None,
     default_backend: int,
-    maybe_pre_sync: bool = False,
     schedule: str = "static",
 ) -> torch.Tensor:
     assert a.dim() == 2, f"a must be 2D, got {a.shape}"

@@ -115,7 +115,6 @@ class GroupedGemmFunc(torch.autograd.Function):
                 trans_b=trans_b,
                 num_cu=num_cu,
                 default_backend=default_grouped_backend(schedule=schedule),
-                maybe_pre_sync=True,
                 schedule=schedule,
             )
         ctx.save_for_backward(a, b, group_lens, group_offs)

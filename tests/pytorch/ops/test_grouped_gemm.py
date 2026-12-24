@@ -15,7 +15,7 @@ from primus_turbo.pytorch.core.utils import (
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
     grouped_gemm_variable_k_impl,
 )
-from primus_turbo.pytorch.ops import grouped_gemm
+from primus_turbo.pytorch.ops import grouped_gemm, grouped_gemm_fp8
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     ACCUM_GROUPED_SHAPE,
     DET_DTYPES,
@@ -205,6 +205,36 @@ def test_grouped_gemm_fused_grad_accum_auto_tune(auto_tune, request):
     else:
         GlobalBackendManager.set_auto_tune(True)
     _check_fused_grad_accum(torch.bfloat16, trans_b=True, num_zero=0)
+
+
+@pytest.mark.parametrize("precision", ["bf16", "fp8"])
+def test_grouped_gemm_wgrad_uses_the_lengths_of_its_call(precision):
+    """The group lengths may still be on their way when backward runs: every kernel before the wgrad only queues
+    work. A backend that reads them on the host (hipBLASLt, which accumulates where the default backend cannot) has
+    to wait for them. The memory of the lengths holds other valid lengths until the GPU gets there."""
+    g, n, k = 4, 256, 512
+    lens, other = [700, 100, 900, 348], [512] * 4
+    a, dy = (torch.randn(sum(lens), d, device="cuda", dtype=torch.bfloat16) for d in (k, n))
+    w = torch.randn(g, n, k, device="cuda", dtype=torch.bfloat16)
+    ready, stale = torch.tensor(lens, device="cuda"), torch.tensor(other, device="cuda")
+    slow = torch.randn(8192, 8192, device="cuda")
+
+    def main_grad(delay):
+        weight = torch.nn.Parameter(w.clone())
+        weight.main_grad = torch.zeros(w.shape, device="cuda", dtype=torch.float32)
+        weight.grad_added_to_main_grad = False
+        group_lens, x = stale.clone(), a.clone().requires_grad_(True)
+        torch.cuda.synchronize()
+        for _ in range(delay):
+            torch.mm(slow, slow)
+        group_lens.copy_(ready, non_blocking=True)
+        op = grouped_gemm if precision == "bf16" else grouped_gemm_fp8
+        op(x, weight, group_lens, trans_b=True, fuse_bgrad_accum_pattern="megatron").backward(dy)
+        torch.cuda.synchronize()
+        return weight.main_grad
+
+    main_grad(0)  # compiles and loads what the calls need, so that the next ones only queue
+    assert torch.equal(main_grad(20), main_grad(0))
 
 
 def _check_fused_grad_accum(dtype, trans_b, num_zero):

@@ -25,6 +25,7 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import (
     mx1250_out_ok,
 )
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
+    HIPBLASLT_WAITS,
     BaseGroupedGEMMKernelDispatcher,
     BaseGroupedGEMMVariableKKernelDispatcher,
 )
@@ -225,7 +226,6 @@ class GroupedGEMMFP8HipblasltBackend(KernelBackend):
         out_dtype: torch.dtype,
         granularity: ScalingGranularity,
         num_cu: int | None,
-        maybe_pre_sync: bool = False,
         **kwargs,
     ):
         return torch.ops.primus_turbo_cpp_extension.hipblaslt_grouped_gemm_fp8(
@@ -239,7 +239,7 @@ class GroupedGEMMFP8HipblasltBackend(KernelBackend):
             trans_b,
             out_dtype,
             granularity.name,
-            maybe_pre_sync,
+            HIPBLASLT_WAITS,
         )
 
 
@@ -298,7 +298,6 @@ class GroupedGEMMFP8VariableKHipblasltBackend(KernelBackend):
         out_dtype: torch.dtype,
         granularity: ScalingGranularity,
         num_cu: int | None,
-        maybe_pre_sync: bool = False,
         inplace_add_to_out: bool = False,
         out: torch.Tensor | None = None,
         **kwargs,
@@ -323,7 +322,7 @@ class GroupedGEMMFP8VariableKHipblasltBackend(KernelBackend):
             trans_rhs,
             out_dtype,
             granularity.name,
-            maybe_pre_sync,
+            HIPBLASLT_WAITS,
             beta,
             out,
         )
@@ -639,7 +638,6 @@ def grouped_gemm_fp8_impl(
     granularity: int,
     num_cu: int | None,
     default_backend: int,
-    maybe_pre_sync: bool = False,
     group_offs_out: torch.Tensor | None = None,
     b_k_blocked: bool = False,
 ) -> torch.Tensor:
@@ -659,7 +657,6 @@ def grouped_gemm_fp8_impl(
         out_dtype=out_dtype,
         granularity=granularity_enum,
         num_cu=num_cu,
-        maybe_pre_sync=maybe_pre_sync,
         group_offs_out=group_offs_out,
         b_k_blocked=b_k_blocked,
     )
@@ -689,7 +686,6 @@ def grouped_gemm_fp8_variable_k_impl(
     granularity: int,
     num_cu: int | None,
     default_backend: int,
-    maybe_pre_sync: bool = False,
 ) -> torch.Tensor:
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
     user_backend_choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
@@ -708,7 +704,6 @@ def grouped_gemm_fp8_variable_k_impl(
         out_dtype=out_dtype,
         granularity=granularity_enum,
         num_cu=num_cu,
-        maybe_pre_sync=maybe_pre_sync,
     )
 
     return GroupedGEMMFP8VariableKKernelDispatcher.dispatch(
@@ -734,7 +729,6 @@ def grouped_gemm_fp8_variable_k_accum_impl(
     num_cu: int | None,
     default_backend: int,
     out: torch.Tensor,
-    maybe_pre_sync: bool = False,
     allow_overwrite: bool = False,
 ) -> None:
     """Variable-K grouped FP8 GEMM that accumulates into ``out`` instead of returning.
@@ -765,7 +759,6 @@ def grouped_gemm_fp8_variable_k_accum_impl(
         out_dtype=out_dtype,
         granularity=granularity_enum,
         num_cu=num_cu,
-        maybe_pre_sync=maybe_pre_sync,
         inplace_add_to_out=True,
         out=out,
         allow_overwrite=allow_overwrite,
@@ -801,7 +794,6 @@ def grouped_gemm_fp8_variable_k_accum_impl_meta(
     num_cu: int | None,
     default_backend: int,
     out: torch.Tensor,
-    maybe_pre_sync: bool = False,
     allow_overwrite: bool = False,
 ) -> None:
     assert a.dim() == 2, f"a must be 2D, got {a.shape}"
@@ -824,7 +816,6 @@ def grouped_gemm_fp8_impl_meta(
     granularity: int,
     num_cu: int | None,
     default_backend: int,
-    maybe_pre_sync: bool = False,
     group_offs_out: torch.Tensor | None = None,
     b_k_blocked: bool = False,
 ) -> torch.Tensor:
@@ -858,7 +849,6 @@ def grouped_gemm_fp8_variable_k_impl_meta(
     granularity: int,
     num_cu: int | None,
     default_backend: int,
-    maybe_pre_sync: bool = False,
 ) -> torch.Tensor:
     assert a.dim() == 2, f"a must be 2D, got {a.shape}"
     assert b.dim() == 2, f"b must be 2D, got {b.shape}"

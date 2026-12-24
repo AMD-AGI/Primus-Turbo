@@ -342,7 +342,6 @@ class FP8GroupedGemmTensorFunc(torch.autograd.Function):
             granularity=config.granularity.value,
             num_cu=num_cu,
             default_backend=default_grouped_fp8_backend(),
-            maybe_pre_sync=True,
         )
 
         ctx.save_for_backward(

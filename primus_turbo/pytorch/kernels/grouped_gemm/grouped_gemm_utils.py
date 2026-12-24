@@ -12,6 +12,10 @@ from primus_turbo.common.backend import BackendType
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher
 from primus_turbo.pytorch.core.utils import build_ck, is_gfx950, is_gfx1250
 
+# hipBLASLt's grouped launch reads ``group_lens`` on the host, to cut the operands into one GEMM per group: it waits
+# for the stream first (``pre_sync``), or it could read lengths that a queued kernel has yet to write.
+HIPBLASLT_WAITS = True
+
 
 def _rewritten_call():
     """Marks the profile runs below, whose group layout is not the caller's, so a FlyDSL kernel

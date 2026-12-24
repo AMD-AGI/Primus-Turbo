@@ -291,7 +291,7 @@ def test_dispatcher_key_tells_the_out_dtypes_apart():
 
     x, dy, lens, offs, _ = _problem(512, 512, [300])
     kw = dict(a=x, b=dy, group_lens=lens, group_offs=offs, trans_a=True, trans_b=False, trans_c=True)
-    kw.update(num_cu=None, maybe_pre_sync=False)
+    kw.update(num_cu=None)
     keys = {
         dispatcher.make_key(
             **kw, inplace_add_to_out=True, out=torch.empty(1, 512, 512, dtype=dt, device="cuda")
