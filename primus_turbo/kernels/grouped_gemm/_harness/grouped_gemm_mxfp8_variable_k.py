@@ -86,7 +86,7 @@ def reference(a, a_scale, b, b_scale, group_offs):
     for lo, hi in zip(offs, offs[1:]):
         scales = slice(lo // _groups.MX_BLOCK, hi // _groups.MX_BLOCK)
         left = _groups.mx_dequantize(a[:, lo:hi], a_scale[:, scales])
-        products.append(left @ _groups.mx_dequantize(b[:, lo:hi], b_scale[:, scales]).T)
+        products.append(_groups.product(left, _groups.mx_dequantize(b[:, lo:hi], b_scale[:, scales]).T))
     return products
 
 

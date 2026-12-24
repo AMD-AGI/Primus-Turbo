@@ -33,6 +33,7 @@ import math
 
 SPLITS = ("balanced", "ragged", "skewed", "empty", "single")
 GUARD = 4096  # elements on each side of an output
+PART_ELEMENTS = 1 << 30  # elements of a reference formed or compared at once, see _parts
 _GUARD_BITS = {"bf16": 0x7FA5, "fp16": 0x7FA5, "fp32": 0x7FA5A5A5}  # NaN payloads no kernel computes
 _QUIET_NAN = {"bf16": 0x7FC0, "fp16": 0x7E00, "fp32": 0x7FC00000}
 # By the precision of the output, as for the dense GEMM: about 4 ulp for the rounding of the result and
@@ -137,8 +138,24 @@ def _sci(x):
     return "nan" if x != x else f"{x:.6e}"
 
 
+def _parts(rows, cols):
+    """Slices of ``rows`` rows with fewer than 2^31 elements each: past that, torch gave wrong fp64 products on gfx1250."""
+    step = max(1, PART_ELEMENTS // max(cols, 1))
+    return [slice(lo, min(lo + step, rows)) for lo in range(0, rows, step)]
+
+
+def product(left, right):
+    """``left @ right`` in fp64 for a reference, formed in parts of the rows of ``left``."""
+    import torch
+
+    rows, cols = left.shape[0], right.shape[1]
+    parts = [left[part] @ right for part in _parts(rows, cols)]
+    return parts[0] if len(parts) == 1 else torch.cat(parts) if parts else left @ right
+
+
 def compare(pairs, tolerance):
-    """``(checks, metrics)`` over the groups of one output: ``pairs`` yields ``(out, ref)`` per group."""
+    """``(checks, metrics)`` over the groups of one output: ``pairs`` yields ``(out, ref)`` per group. Raises
+    RuntimeError for a reference that is not finite: every comparison with it is false, so a wrong output would pass."""
     import torch
 
     elements = nonfinite = violations = 0
@@ -146,17 +163,23 @@ def compare(pairs, tolerance):
     for got, ref in pairs:
         if not got.numel():
             continue
-        got, ref = got.double(), ref.double()
+        parts = [(got[part], ref[part].double()) for part in _parts(got.shape[0], got[0].numel())]
         elements += got.numel()
-        bad = int((~torch.isfinite(got)).sum())
+        if not all(bool(torch.isfinite(r).all()) for _, r in parts):
+            raise RuntimeError("the reference of a group is not finite: there is nothing to compare with")
+        bad = sum(int((~torch.isfinite(x)).sum()) for x, _ in parts)
         nonfinite += bad
         if bad:
             violations, worst_snr, max_rel = violations + got.numel(), -math.inf, math.inf
             continue
-        err, rms = (got - ref).abs(), float(ref.pow(2).mean().sqrt())
-        bound = tolerance["rtol"] * ref.abs() + tolerance["atol_rms_fraction"] * rms
-        violations += int((err > bound).sum())
-        rms_err, peak = float(err.pow(2).mean().sqrt()), float(err.max())
+        rms = math.sqrt(sum(float(r.pow(2).sum()) for _, r in parts) / got.numel())
+        square, peak = 0.0, 0.0
+        for x, r in parts:
+            err = (x.double() - r).abs()
+            bound = tolerance["rtol"] * r.abs() + tolerance["atol_rms_fraction"] * rms
+            violations += int((err > bound).sum())
+            square, peak = square + float(err.pow(2).sum()), max(peak, float(err.max()))
+        rms_err = math.sqrt(square / got.numel())
         if rms_err:
             worst_snr = min(worst_snr, 20 * math.log10(rms / rms_err) if rms else -math.inf)
         if peak:
