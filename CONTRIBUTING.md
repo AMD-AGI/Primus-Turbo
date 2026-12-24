@@ -185,10 +185,12 @@ Ruff rules live in `pyproject.toml`; tool versions are pinned in `.pre-commit-co
 
 ## 🧪 Unit Tests in CI
 
-On a pull request, CI runs the PyTorch test files that import what the PR changes, directly or through other modules
-(`tools/ci/select_tests.py`), and all of them when it changes C++, the build or shared code. A push to `main` runs every
-unit test, and so does a manual run of the workflow on a branch. The selection reads imports, so a test should import the
-module it covers rather than reach it by a path or a name built at run time.
+On a pull request, CI runs the PyTorch test files that use what the PR changes: the functions, classes and variables that
+differ from the base branch, and the C++ operators that depend on changed C++ code, directly or through other code
+(`tools/ci/select_tests.py`; the log of the `unittest-scope` job says why each file was selected). It runs all of them when
+the PR changes the build, how CI runs the tests, or a hook or autouse fixture in `tests/conftest.py`. A push to `main` runs
+every unit test, and so does a manual run of the workflow on a branch. The selection reads imports and names in the source,
+so a test should import what it covers, and code should spell out the names it looks up at run time.
 
 When tests fail, CI retries only those (`tools/ci/run_pytest.py`) and names them in a warning on the run. A test that passes
 on the retry may be flaky, or depend on the tests that ran before it.

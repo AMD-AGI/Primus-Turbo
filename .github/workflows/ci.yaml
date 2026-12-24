@@ -385,6 +385,8 @@ jobs:
       pytorch-tests: ${{ steps.scope.outputs.pytorch-tests }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # a PR is checked out merged into its base branch, which is then HEAD^1
       - id: scope
         env:
           GH_TOKEN: ${{ github.token }}
@@ -411,8 +413,8 @@ jobs:
           scope pytorch-gfx950 '_gfx942\.(cu|hip)$|^(csrc|primus_turbo|tests)/jax/'
           scope jax-gfx942 "${gfx950}|^(csrc|primus_turbo|tests)/pytorch/"
           scope jax-gfx950 '_gfx942\.(cu|hip)$|^(csrc|primus_turbo|tests)/pytorch/'
-          # The PyTorch jobs run the test files that import what changed; no changed files, or an error, is all.
-          tests=$(grep -vP "${skip}|^(csrc|primus_turbo|tests)/jax/" <<< "${files}" | python3 tools/ci/select_tests.py) || tests=
+          # The PyTorch jobs run the test files that use what changed; no changed files, or an error, is all.
+          tests=$(grep -vP "${skip}|^(csrc|primus_turbo|tests)/jax/" <<< "${files}" | python3 tools/ci/select_tests.py HEAD^1) || tests=
           echo "pytorch-tests=${tests:-tests/pytorch}" >> "$GITHUB_OUTPUT"
 
   unittest-pytorch-gfx950:
