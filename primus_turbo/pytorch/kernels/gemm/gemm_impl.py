@@ -6,11 +6,13 @@
 
 import functools
 import importlib
+from pathlib import Path
 
 import torch
 
 _torch_custom_op_wrapper = torch.library.custom_op
 
+import primus_turbo.pytorch.core.tune_store as tune_store
 from primus_turbo.pytorch.core.backend import (
     AutoKernelDispatcher,
     BackendChoice,
@@ -22,10 +24,11 @@ from primus_turbo.pytorch.core.backend import (
     TuneCache,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.kernels.gemm import gemm_cell
 from primus_turbo.pytorch.kernels.gemm.gemm_cell import (
     arch_of,
     kernel_backend,
-    kernel_cells,
+    signature,
     tune_candidates,
     tune_key,
     with_cells,
@@ -198,23 +201,80 @@ _GEMM_BACKENDS = {
 }
 
 
+def _native_libraries():
+    """The compiled libraries of the package: the code of the existing kernels (``legacy/hipblaslt``)."""
+    package = Path(__file__).resolve().parents[3]
+    return sorted([*package.glob("lib/*.so"), *package.glob("pytorch/_C*.so")])
+
+
+@functools.lru_cache(maxsize=None)
+def _native_fingerprint() -> str:
+    """Size and time of the package's compiled libraries: a rebuild makes another fingerprint."""
+    stats = []
+    for lib in _native_libraries():
+        try:
+            st = lib.stat()
+            stats.append(f"{lib.name}:{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            stats.append(f"{lib.name}:missing")
+    return ",".join(stats)
+
+
 class GEMMKernelDispatcher(AutoKernelDispatcher):
+    """The bf16 / fp16 / fp32 GEMM. Auto-tune times every implementation that takes a call, the Kernel
+    Cells included (``gemm_cell.tune_selection``), keeps the winner in this process and in the tuning
+    file (``tune_store``, ``PRIMUS_TURBO_AUTOTUNE_CACHE``), and with a backend pinned times that
+    backend's implementations alone."""
+
     _backends = _GEMM_BACKENDS
     _cache = TuneCache(1024)
+    _store = tune_store.TuneStore("gemm")
+    _tune_pinned = True
 
     @classmethod
     def make_key(cls, a, b, trans_a, trans_b, out_dtype, trans_c, **kwargs):
         M = a.shape[1] if trans_a else a.shape[0]
         Ka = a.shape[0] if trans_a else a.shape[1]
         N = b.shape[0] if trans_b else b.shape[1]
-        key = (M, N, Ka, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c)
-        # A Cell may take a call of this shape and not another one of it, so with Cells on the key has the rest.
-        return key if kernel_cells() is None else key + tune_key(a, b, **kwargs)
+        # A Cell may take a call of this shape and not another one of it, and not every kernel accumulates into
+        # ``out``: the key has the rest of what decides that (tune_key).
+        return (M, N, Ka, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c) + tune_key(a, b, **kwargs)
 
-    # Kernel Cells (see gemm_cell.py). With Cells off these are the base class's behaviour.
+    # Kernel Cells (see gemm_cell.py).
     @classmethod
     def _tune_candidates(cls, **kwargs):
         return tune_candidates(cls._backends, **kwargs)
+
+    @classmethod
+    def _pinned_candidates(cls, backend, **kwargs):
+        return tune_candidates({backend: cls._backends[backend]}, pinned=True, **kwargs)
+
+    @classmethod
+    def _tuning_inputs(cls, kwargs):
+        # The race launches every candidate many times: an accumulating call (out += a @ b, the fused weight
+        # gradient) is timed on a scratch buffer of the same dtype and strides, and the caller's ``out`` is
+        # written once, by the winner. Zeroed, not empty: beta=1 reads it, and NaNs would skew the times.
+        if kwargs.get("inplace_add_to_out") and kwargs.get("out") is not None:
+            return {**kwargs, "out": torch.zeros_like(kwargs["out"])}
+        return kwargs
+
+    # The tuning file (tune_store).
+    @classmethod
+    def _signature(cls, kwargs, restrict):
+        return signature(restrict, **kwargs)
+
+    @classmethod
+    def _selector_fingerprint(cls):
+        core = Path(tune_store.__file__).parent
+        files = (core / "backend.py", core / "tune_store.py", Path(gemm_cell.__file__), Path(__file__))
+        return cls._files_fingerprint(*map(str, files))
+
+    @classmethod
+    def _impl_fingerprint(cls, impl, kwargs):
+        # A Cell, or an existing kernel that runs one: the Cell's source hash. Another existing kernel is code of
+        # the compiled libraries (hipBLASLt's version is part of the file's runtime profile).
+        kernel = impl.kernel_id(**kwargs)
+        return gemm_cell.source_fingerprint(kernel) or f"native:{_native_fingerprint()}"
 
     @classmethod
     def _kernel_backend(cls, kernel, **kwargs):
@@ -307,18 +367,8 @@ def gemm_accum_impl(
         out=out,
     )
 
-    # The tuner benchmarks a backend by launching it repeatedly, so letting it tune on
-    # the caller's buffer would accumulate the wgrad once per warmup and timing
-    # iteration. Prime the cache on a scratch buffer first: the tune key ignores `out`,
-    # so the dispatch below hits that cache and runs exactly once on the real buffer.
-    # Zeroed, not empty -- beta=1 reads the buffer back and NaNs would skew the timings.
-    # Auto-tune may be on for this op alone (set_gemm_backend(auto_tune=True), "BF16:autotune").
-    auto_tune = user_backend_choice is not None and user_backend_choice.auto_tune
-    if (
-        auto_tune or GlobalBackendManager.auto_tune_enabled()
-    ) and not GEMMKernelDispatcher._is_graph_capturing():
-        GEMMKernelDispatcher.tune(**{**kwargs, "out": torch.zeros_like(out)})
-
+    # Auto-tune times the candidates on a scratch buffer (GEMMKernelDispatcher._tuning_inputs): the
+    # winner then runs once, on ``out``.
     GEMMKernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
 
 

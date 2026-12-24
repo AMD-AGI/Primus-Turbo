@@ -133,15 +133,14 @@ def test_the_default_backend_runs_its_cell(m, n, k, layout, dtype):
     assert kernels_run() == {HIPBLASLT: 3}
 
 
-def test_off_is_the_dispatch_as_it_was():
+@pytest.mark.parametrize("off", [None, False], ids=["unset", "turned off"])
+def test_off_is_the_dispatch_as_it_was(off):
     """The default: no Cell runs, a wrapped backend handles what the class it wraps handles, and the
-    backend made of Cells handles nothing, so it is no default, fallback or auto-tune candidate."""
-    cells(None)
+    backend made of Cells handles nothing, so it is no default or fallback."""
+    cells(off)
     a, b = operands(512, 258, 136, "NT", torch.bfloat16)
     forward_and_backward(a, b, "NT", torch.bfloat16)
     assert backends_used() == {"HIPBLASLT"} and kernels_run() == {"legacy/hipblaslt": 3}
-    # the tune key is the one from before Cells: shape, dtypes, transpositions
-    assert len(GEMMKernelDispatcher.make_key(**kw(a, b))) == 9
     for backend, existing in (
         (BackendType.HIPBLASLT, GEMMHipBLASLtBackend),
         (BackendType.TRITON, GEMMTritonBackend),
@@ -261,7 +260,12 @@ def test_auto_tune_times_every_implementation_by_itself():
     assert names(GEMMKernelDispatcher._tune_candidates(**kw(x, y, "NN"))) == sorted(
         ["GEMMHipBLASLtBackend", HIPBLASLT, TRITON]
     )
+    # unset, auto-tune takes the Cells all the same; turned off, it times the existing kernels alone
     cells(None)
+    assert names(GEMMKernelDispatcher._tune_candidates(**kw(a, b))) == sorted(
+        ["GEMMHipBLASLtBackend", FLYDSL, HIPBLASLT, HIPKITTENS, TRITON]
+    )
+    cells(False)
     assert GEMMKernelDispatcher._tune_candidates(**kw(a, b)) == [GEMMHipBLASLtBackend, GEMMTritonBackend]
     # a Cell that is not a candidate does not remove the backend that runs it
     cells((HIPBLASLT,))
@@ -368,6 +372,7 @@ def test_a_kernel_id_pins_one_cell():
 
     # accumulation into out is not a call Cells take: refused like any other, never run elsewhere
     GlobalBackendManager.set_gemm_backend(kernel=TRITON, precision=BF16_GROUP)
+    GlobalBackendManager.set_auto_tune(True)  # not even timed for it
     out = torch.zeros((512, 258), dtype=torch.bfloat16, device="cuda")
     with pytest.raises(ValueError, match="does not accumulate"):
         gemm_accum_impl(a, False, b, True, torch.bfloat16, False, out, BackendType.HIPBLASLT.value)
