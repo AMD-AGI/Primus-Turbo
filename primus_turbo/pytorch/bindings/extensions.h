@@ -1,0 +1,375 @@
+/***************************************************************************************************
+ * Copyright (c) 2025, Advanced Micro Devices, Inc. All rights reserved.
+ *
+ * See LICENSE for license information.
+ **************************************************************************************************/
+
+#pragma once
+
+#include <ATen/ATen.h>
+#include <ATen/Dispatch.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <ATen/miopen/Handle.h>
+#include <ATen/native/DispatchStub.h>
+#include <c10/macros/Macros.h>
+#include <torch/extension.h>
+#include <torch/torch.h>
+
+#include <ATen/cuda/CUDAGraphsUtils.cuh>
+
+#include "turbo_common.h"
+
+namespace primus_turbo::pytorch {
+
+//==================================================================
+//  Quantization
+//==================================================================
+
+// Base seed of the MXFP4 stochastic-rounding quantizers (restarts their launch count), and the
+// seed of the next SR launch. The 64 bits of `seed` are taken as unsigned.
+void    set_sr_seed(const int64_t seed);
+int64_t sr_next_seed();
+
+std::tuple<at::Tensor, at::Tensor> quantize_fp8_tensorwise(
+    const at::Tensor input, const at::ScalarType dest_dtype, c10::optional<at::Tensor> scale_opt,
+    const int64_t padding_align_size, const int64_t pad_penultimate_align_size,
+    c10::optional<at::Tensor> amax_partials_opt, c10::optional<at::Tensor> amax_out_opt);
+
+std::tuple<at::Tensor, at::Tensor> quantize_fp8_tensorwise_meta(
+    const at::Tensor input, const at::ScalarType dest_dtype, c10::optional<at::Tensor> scale_opt,
+    const int64_t padding_align_size, const int64_t pad_penultimate_align_size,
+    c10::optional<at::Tensor> amax_partials_opt, c10::optional<at::Tensor> amax_out_opt);
+
+std::vector<at::Tensor> quantize_fp8_blockwise_segment_m_row_col(const at::Tensor     input,
+                                                                 const at::ScalarType dest_dtype,
+                                                                 const int64_t        block_size,
+                                                                 const at::Tensor     group_lens,
+                                                                 const at::Tensor     group_offs);
+
+std::vector<at::Tensor> quantize_fp8_blockwise_segment_m_row_col_meta(
+    const at::Tensor input, const at::ScalarType dest_dtype, const int64_t block_size,
+    const at::Tensor group_lens, const at::Tensor group_offs);
+
+std::vector<at::Tensor> quantize_fp8_blockwise_for_weight(const at::Tensor     input,
+                                                          const at::ScalarType dest_dtype,
+                                                          const int64_t        block_size);
+
+std::vector<at::Tensor> quantize_fp8_blockwise_for_weight_meta(const at::Tensor     input,
+                                                               const at::ScalarType dest_dtype,
+                                                               const int64_t        block_size);
+
+std::vector<at::Tensor> quantize_fp8_rowwise(const at::Tensor     input,
+                                             const at::ScalarType dest_dtype, const int64_t axis,
+                                             c10::optional<at::Tensor> scale_opt);
+
+std::vector<at::Tensor> quantize_fp8_rowwise_meta(const at::Tensor          input,
+                                                  const at::ScalarType      dest_dtype,
+                                                  const int64_t             axis,
+                                                  c10::optional<at::Tensor> scale_opt);
+
+// ********* Transpose *********
+at::Tensor transpose_2d(const at::Tensor input, const int64_t dim0, const int64_t dim1);
+
+at::Tensor transpose_2d_meta(const at::Tensor input, const int64_t dim0, const int64_t dim1);
+
+at::Tensor dequantize_fp8_tensorwise(const at::Tensor input, const at::Tensor scale_inv,
+                                     const at::ScalarType dest_dtype);
+
+at::Tensor dequantize_fp8_tensorwise_meta(const at::Tensor input, const at::Tensor scale_inv,
+                                          const at::ScalarType dest_dtype);
+
+std::vector<at::Tensor>
+quantize_mxfp4_dual(const at::Tensor input, const at::ScalarType dest_dtype,
+                    const int64_t padding_align_size, const bool rowwise_use_2d_block,
+                    const bool rowwise_use_sr, const bool rowwise_use_rht,
+                    const bool colwise_use_2d_block, const bool colwise_use_sr,
+                    const bool colwise_use_rht, const bool shuffle_rowwise_scale = false,
+                    const bool shuffle_rowwise = false, const bool shuffle_colwise_scale = false,
+                    const bool shuffle_colwise = false, const int64_t scale_rounding_mode = 0);
+
+at::Tensor dequantize_fp8_rowwise(const at::Tensor input, const at::Tensor scale_inv,
+                                  const int64_t axis, const at::ScalarType dest_dtype);
+
+at::Tensor dequantize_fp8_rowwise_meta(const at::Tensor input, const at::Tensor scale_inv,
+                                       const int64_t axis, const at::ScalarType dest_dtype);
+
+at::Tensor dequantize_mxfp8(const at::Tensor input, const at::Tensor scale_inv, const int64_t axis,
+                            const int64_t block_size, const at::ScalarType dest_dtype);
+
+at::Tensor dequantize_mxfp8_meta(const at::Tensor input, const at::Tensor scale_inv,
+                                 const int64_t axis, const int64_t block_size,
+                                 const at::ScalarType dest_dtype);
+
+at::Tensor grouped_dequantize_mxfp8(const at::Tensor input, const at::Tensor scale_inv,
+                                    const at::Tensor group_offs, const at::Tensor group_offs_padded,
+                                    const int64_t axis, const int64_t block_size,
+                                    const at::ScalarType   dest_dtype,
+                                    c10::optional<int64_t> total_M = c10::nullopt);
+
+at::Tensor grouped_dequantize_mxfp8_meta(const at::Tensor input, const at::Tensor scale_inv,
+                                         const at::Tensor group_offs,
+                                         const at::Tensor group_offs_padded, const int64_t axis,
+                                         const int64_t block_size, const at::ScalarType dest_dtype,
+                                         c10::optional<int64_t> total_M = c10::nullopt);
+
+at::Tensor dequantize_mxfp4(const at::Tensor input, const at::Tensor scale_inv, const int64_t axis,
+                            const int64_t block_size, const at::ScalarType dest_dtype);
+
+at::Tensor dequantize_mxfp4_meta(const at::Tensor input, const at::Tensor scale_inv,
+                                 const int64_t axis, const int64_t block_size,
+                                 const at::ScalarType dest_dtype);
+
+std::vector<at::Tensor> quantize_mxfp4_dual_meta(
+    const at::Tensor input, const at::ScalarType dest_dtype, const int64_t padding_align_size,
+    const bool rowwise_use_2d_block, const bool rowwise_use_sr, const bool rowwise_use_rht,
+    const bool colwise_use_2d_block, const bool colwise_use_sr, const bool colwise_use_rht,
+    const bool shuffle_rowwise_scale = false, const bool shuffle_rowwise = false,
+    const bool shuffle_colwise_scale = false, const bool shuffle_colwise = false,
+    const int64_t scale_rounding_mode = 0);
+
+#ifdef BUILD_MXFP6_BACKEND
+// MXFP6 (E2M3) quantize + pack into AITER's A6W6 operand layout. Returns (packed, scale) 1-D
+// uint8 blobs for one direction (axis 1/-1 contracts columns, 0/-2 rows), or all four for the
+// dual form (row packed, row scale, col packed, col scale). The logical shape is not
+// recoverable from a blob and stays the caller's to carry.
+std::vector<at::Tensor> quantize_mxfp6(const at::Tensor input, const int64_t axis,
+                                       const int64_t layout);
+std::vector<at::Tensor> quantize_mxfp6_meta(const at::Tensor input, const int64_t axis,
+                                            const int64_t layout);
+std::vector<at::Tensor> quantize_mxfp6_dual(const at::Tensor input, const int64_t row_layout,
+                                            const int64_t col_layout);
+std::vector<at::Tensor> quantize_mxfp6_dual_meta(const at::Tensor input, const int64_t row_layout,
+                                                 const int64_t col_layout);
+#endif // BUILD_MXFP6_BACKEND
+
+std::vector<at::Tensor> quantize_mxfp4(const at::Tensor input, const at::ScalarType dest_dtype,
+                                       const int64_t axis, const int64_t padding_align_size,
+                                       const bool use_2d_block, const bool use_sr,
+                                       const bool use_rht, const bool shuffle_scale = false,
+                                       const bool    shuffle_out         = false,
+                                       const int64_t scale_rounding_mode = 0);
+
+std::vector<at::Tensor> quantize_mxfp4_meta(const at::Tensor input, const at::ScalarType dest_dtype,
+                                            const int64_t axis, const int64_t padding_align_size,
+                                            const bool use_2d_block, const bool use_sr,
+                                            const bool use_rht, const bool shuffle_scale = false,
+                                            const bool    shuffle_out         = false,
+                                            const int64_t scale_rounding_mode = 0);
+
+std::vector<at::Tensor>
+quantize_mxfp8_dual(const at::Tensor input, const at::ScalarType dest_dtype,
+                    const int64_t padding_align_size, const bool rowwise_use_2d_block,
+                    const bool colwise_use_2d_block, const bool shuffle_rowwise_scale = false,
+                    const bool shuffle_rowwise = false, const bool shuffle_colwise_scale = false,
+                    const bool shuffle_colwise = false);
+
+std::vector<at::Tensor> quantize_mxfp8_dual_meta(
+    const at::Tensor input, const at::ScalarType dest_dtype, const int64_t padding_align_size,
+    const bool rowwise_use_2d_block, const bool colwise_use_2d_block,
+    const bool shuffle_rowwise_scale = false, const bool shuffle_rowwise = false,
+    const bool shuffle_colwise_scale = false, const bool shuffle_colwise = false);
+
+std::vector<at::Tensor> quantize_mxfp8(const at::Tensor input, const at::ScalarType dest_dtype,
+                                       const int64_t axis, const int64_t padding_align_size,
+                                       const bool use_2d_block, const bool shuffle_scale = false,
+                                       const bool shuffle_out = false);
+
+std::vector<at::Tensor> quantize_mxfp8_meta(const at::Tensor input, const at::ScalarType dest_dtype,
+                                            const int64_t axis, const int64_t padding_align_size,
+                                            const bool use_2d_block,
+                                            const bool shuffle_scale = false,
+                                            const bool shuffle_out   = false);
+
+std::vector<at::Tensor> grouped_quantize_mxfp8_dual(
+    const at::Tensor input, const at::Tensor group_lens, const at::Tensor group_offs,
+    const at::ScalarType dest_dtype, const bool rowwise_use_2d_block,
+    const bool colwise_use_2d_block, const bool shuffle_rowwise_scale = false,
+    const bool shuffle_rowwise = false, const bool shuffle_colwise_scale = false,
+    const bool shuffle_colwise = false);
+
+std::vector<at::Tensor> grouped_quantize_mxfp8_dual_meta(
+    const at::Tensor input, const at::Tensor group_lens, const at::Tensor group_offs,
+    const at::ScalarType dest_dtype, const bool rowwise_use_2d_block,
+    const bool colwise_use_2d_block, const bool shuffle_rowwise_scale = false,
+    const bool shuffle_rowwise = false, const bool shuffle_colwise_scale = false,
+    const bool shuffle_colwise = false);
+
+std::vector<at::Tensor> grouped_quantize_mxfp8(
+    const at::Tensor input, const at::Tensor group_lens, const at::Tensor group_offs,
+    const at::ScalarType dest_dtype, const int64_t axis, const int64_t padding_align_size,
+    const bool use_2d_block, const bool shuffle_scale = false, const bool shuffle_out = false);
+
+std::vector<at::Tensor> grouped_quantize_mxfp8_meta(
+    const at::Tensor input, const at::Tensor group_lens, const at::Tensor group_offs,
+    const at::ScalarType dest_dtype, const int64_t axis, const int64_t padding_align_size,
+    const bool use_2d_block, const bool shuffle_scale = false, const bool shuffle_out = false);
+
+std::vector<at::Tensor> grouped_quantize_mxfp4_dual(
+    const at::Tensor input, const at::Tensor group_lens, const at::Tensor group_offs,
+    const at::ScalarType dest_dtype, const bool rowwise_use_2d_block, const bool rowwise_use_sr,
+    const bool rowwise_use_rht, const bool colwise_use_2d_block, const bool colwise_use_sr,
+    const bool colwise_use_rht, const int64_t scale_rounding_mode = 0);
+
+std::vector<at::Tensor> grouped_quantize_mxfp4_dual_meta(
+    const at::Tensor input, const at::Tensor group_lens, const at::Tensor group_offs,
+    const at::ScalarType dest_dtype, const bool rowwise_use_2d_block, const bool rowwise_use_sr,
+    const bool rowwise_use_rht, const bool colwise_use_2d_block, const bool colwise_use_sr,
+    const bool colwise_use_rht, const int64_t scale_rounding_mode = 0);
+
+std::vector<at::Tensor> grouped_quantize_mxfp4(const at::Tensor input, const at::Tensor group_lens,
+                                               const at::Tensor     group_offs,
+                                               const at::ScalarType dest_dtype, const int64_t axis,
+                                               const bool use_2d_block, const bool use_sr,
+                                               const bool    use_rht,
+                                               const int64_t scale_rounding_mode = 0);
+
+std::vector<at::Tensor>
+grouped_quantize_mxfp4_meta(const at::Tensor input, const at::Tensor group_lens,
+                            const at::Tensor group_offs, const at::ScalarType dest_dtype,
+                            const int64_t axis, const bool use_2d_block, const bool use_sr,
+                            const bool use_rht, const int64_t scale_rounding_mode = 0);
+
+//==================================================================
+//  Shuffle
+//==================================================================
+
+at::Tensor shuffle_scale_impl(const at::Tensor scale, at::IntArrayRef layout);
+
+at::Tensor shuffle_scale_impl_meta(const at::Tensor scale, at::IntArrayRef layout);
+
+at::Tensor shuffle_weight_impl(const at::Tensor weight, at::IntArrayRef layout);
+
+at::Tensor shuffle_weight_impl_meta(const at::Tensor weight, at::IntArrayRef layout);
+
+//==================================================================
+//  GEMM
+//==================================================================
+
+at::Tensor hipblaslt_gemm(at::Tensor A, at::Tensor B, const at::ScalarType out_dtype, bool transA,
+                          bool transB, bool transC, const double beta,
+                          c10::optional<at::Tensor> out);
+
+at::Tensor hipblaslt_gemm_meta(at::Tensor A, at::Tensor B, const at::ScalarType out_dtype,
+                               bool transA, bool transB, bool transC, const double beta,
+                               c10::optional<at::Tensor> out);
+
+at::Tensor hipblaslt_gemm_fp8(at::Tensor A, at::Tensor scaleA_inv, at::Tensor B,
+                              at::Tensor scaleB_inv, const at::ScalarType out_dtype, bool transA,
+                              bool transB, bool transC, const std::string &granularity,
+                              const double beta, c10::optional<at::Tensor> out);
+
+at::Tensor hipblaslt_gemm_fp8_meta(at::Tensor A, at::Tensor scaleA_inv, at::Tensor B,
+                                   at::Tensor scaleB_inv, const at::ScalarType out_dtype,
+                                   bool transA, bool transB, bool transC,
+                                   const std::string &granularity, const double beta,
+                                   c10::optional<at::Tensor> out);
+
+at::Tensor hipblaslt_gemm_fp4(at::Tensor A, at::Tensor scaleA_inv, at::Tensor B,
+                              at::Tensor scaleB_inv, const at::ScalarType out_dtype, bool transA,
+                              bool transB, bool transC, const std::string &granularity,
+                              const double beta, c10::optional<at::Tensor> out);
+
+at::Tensor hipblaslt_gemm_fp4_meta(at::Tensor A, at::Tensor scaleA_inv, at::Tensor B,
+                                   at::Tensor scaleB_inv, const at::ScalarType out_dtype,
+                                   bool transA, bool transB, bool transC,
+                                   const std::string &granularity, const double beta,
+                                   c10::optional<at::Tensor> out);
+
+at::Tensor ck_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::Tensor &b_scales,
+                       const bool transA, const bool transB, at::ScalarType out_dtype,
+                       const std::string &granularity);
+
+at::Tensor ck_gemm_fp8_meta(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
+                            at::Tensor &b_scales, const bool transA, const bool transB,
+                            at::ScalarType out_dtype, const std::string &granularity);
+
+at::Tensor turbo_gemm_fp8(at::Tensor A, at::Tensor scaleA_inv, at::Tensor B, at::Tensor scaleB_inv,
+                          const at::ScalarType out_dtype, bool transA, bool transB, bool transC,
+                          const std::string &granularity);
+
+at::Tensor turbo_gemm_fp8_meta(at::Tensor A, at::Tensor scaleA_inv, at::Tensor B,
+                               at::Tensor scaleB_inv, const at::ScalarType out_dtype, bool transA,
+                               bool transB, bool transC, const std::string &granularity);
+
+//==================================================================
+//  Grouped GEMM
+//==================================================================
+
+at::Tensor ck_grouped_gemm(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
+                           at::Tensor &group_offs, const bool transA, const bool transB,
+                           c10::optional<int64_t> num_cu, const bool work_steal,
+                           c10::optional<at::Tensor> ws_counter, int64_t ws_local_per_xcd);
+
+at::Tensor ck_grouped_gemm_meta(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
+                                at::Tensor &group_offs, const bool transA, const bool transB,
+                                c10::optional<int64_t> num_cu, const bool work_steal,
+                                c10::optional<at::Tensor> ws_counter, int64_t ws_local_per_xcd);
+
+at::Tensor ck_grouped_gemm_variable_k(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
+                                      at::Tensor &group_offs, const bool transA, const bool transB,
+                                      c10::optional<int64_t> num_cu, const bool work_steal,
+                                      c10::optional<at::Tensor> ws_counter,
+                                      int64_t                   ws_local_per_xcd);
+
+at::Tensor ck_grouped_gemm_variable_k_meta(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
+                                           at::Tensor &group_offs, const bool transA,
+                                           const bool transB, c10::optional<int64_t> num_cu,
+                                           const bool                work_steal,
+                                           c10::optional<at::Tensor> ws_counter,
+                                           int64_t                   ws_local_per_xcd);
+
+at::Tensor ck_grouped_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
+                               at::Tensor &b_scales, at::Tensor &group_lens, at::Tensor &group_offs,
+                               const bool transA, const bool transB, at::ScalarType out_dtype,
+                               const std::string &granularity, c10::optional<int64_t> num_cu);
+
+at::Tensor ck_grouped_gemm_fp8_meta(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
+                                    at::Tensor &b_scales, at::Tensor &group_lens,
+                                    at::Tensor &group_offs, const bool transA, const bool transB,
+                                    at::ScalarType out_dtype, const std::string &granularity,
+                                    c10::optional<int64_t> num_cu);
+
+at::Tensor ck_grouped_gemm_fp8_variable_k(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
+                                          at::Tensor &b_scales, at::Tensor &group_lens,
+                                          at::Tensor &group_offs, const bool transA,
+                                          const bool transB, at::ScalarType out_dtype,
+                                          const std::string     &granularity,
+                                          c10::optional<int64_t> num_cu);
+
+at::Tensor ck_grouped_gemm_fp8_variable_k_meta(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
+                                               at::Tensor &b_scales, at::Tensor &group_lens,
+                                               at::Tensor &group_offs, const bool transA,
+                                               const bool transB, at::ScalarType out_dtype,
+                                               const std::string     &granularity,
+                                               c10::optional<int64_t> num_cu);
+
+at::Tensor hipblaslt_grouped_gemm(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
+                                  at::Tensor &group_offs, const bool transA, const bool transB,
+                                  const bool pre_sync, const double beta,
+                                  c10::optional<at::Tensor> out);
+
+at::Tensor hipblaslt_grouped_gemm_meta(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
+                                       at::Tensor &group_offs, const bool transA, const bool transB,
+                                       const bool pre_sync, const double beta,
+                                       c10::optional<at::Tensor> out);
+
+at::Tensor hipblaslt_grouped_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
+                                      at::Tensor &b_scales, at::Tensor &group_lens,
+                                      at::Tensor &group_offs, const bool transA, const bool transB,
+                                      at::ScalarType out_dtype, const std::string &granularity,
+                                      const bool pre_sync, const double beta,
+                                      c10::optional<at::Tensor> out);
+
+at::Tensor hipblaslt_grouped_gemm_fp8_meta(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
+                                           at::Tensor &b_scales, at::Tensor &group_lens,
+                                           at::Tensor &group_offs, const bool transA,
+                                           const bool transB, at::ScalarType out_dtype,
+                                           const std::string &granularity, const bool pre_sync,
+                                           const double beta, c10::optional<at::Tensor> out);
+
+at::Tensor grouped_gemm_compute_offs(at::Tensor &group_lens);
+
+at::Tensor grouped_gemm_compute_offs_meta(at::Tensor &group_lens);
+
+} // namespace primus_turbo::pytorch

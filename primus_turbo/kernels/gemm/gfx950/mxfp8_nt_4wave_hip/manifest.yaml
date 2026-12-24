@@ -28,6 +28,7 @@ build: >-
   -DPRIMUS_TURBO_GFX950 -I"$COMMON/hip/device" -I"$COMMON/hip/dtype" -I"$COMMON/hip/base"
   -I"$ROCM_HOME/include" -Isrc src/gemm.cu
   -o "$OUT/libgemm_mxfp8_hip.so" -lamdhip64
+sources: [src/turbo_gemm.cu]
 common_deps: [hip/device, hip/dtype, hip/base]
 supports: src/supports.py:supports
 owner: turbo-core

@@ -1,0 +1,18 @@
+owner: turbo-core
+description: >-
+  The grouped GEMM of the Composable Kernel (ck_tile), bf16 / fp16 and FP8, with groups along M and
+  with a variable K: tile configurations, instance selection, the work-stealing kernel and the
+  launches (ck_grouped_gemm.h, ck_grouped_gemm.cu). An adapter of an external library: the kernel
+  is ck_tile's. The CK grouped GEMM Cells share it; instantiations/ holds one compile unit per
+  operand types and architecture. Needs the Composable Kernel headers of a source checkout.
+sources:
+  - ck_grouped_gemm.cu
+  - ck_grouped_gemm_kernel_instance_factory.cu
+  - "instantiations/*.cu"
+option: ck
+common_deps: [hip/base]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: 2feb9111
+  paths: [csrc/kernels/grouped_gemm/ck, csrc/kernels/grouped_gemm/ck_grouped_gemm.cu]

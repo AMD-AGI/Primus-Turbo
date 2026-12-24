@@ -1,0 +1,10 @@
+owner: turbo-core
+description: >-
+  The offset of each group from the group lengths, computed on the device (group_offsets.h,
+  compute_group_offs.cu). Every grouped GEMM entry calls it through its framework binding.
+sources: [compute_group_offs.cu]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: 2feb9111
+  paths: [csrc/kernels/grouped_gemm/compute_group_offs.cu]

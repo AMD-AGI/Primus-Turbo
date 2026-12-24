@@ -60,6 +60,7 @@ OPTIONAL = (
     "archs",
     "layout",
     "build",
+    "sources",
     "common_deps",
     "legacy_deps",
     "supports",
@@ -71,7 +72,12 @@ OPTIONAL = (
     "provenance",
 )
 COMPONENT_REQUIRED = ("owner", "description")
-COMPONENT_OPTIONAL = ("common_deps", "provenance")
+COMPONENT_OPTIONAL = ("common_deps", "provenance", "sources", "option")
+# ``sources`` (a Cell, a component): the compile units that the build of the package compiles into
+# its kernels library, once each. Everything else native in the directory is a header. A component
+# may name the build option without which it is left out (``option: ck``).
+COMPILE_UNIT_SUFFIXES = (".cu", ".cpp", ".cc")
+BUILD_OPTIONS = ("ck",)
 STATUSES = ("active", "archived")
 PROVENANCE_KINDS = ("new", "migrated", "external-library-adapter")
 NOT_AN_OWNER = ("unconfirmed", "unknown", "none", "nobody", "tbd", "todo")
@@ -275,6 +281,7 @@ def validate(manifest, path, root=PACKAGE_ROOT):
             if os.path.islink(os.path.join(dirpath, n))
         ]
     errors += _entry_errors(manifest, path) + _build_errors(manifest)
+    errors += _sources_errors(manifest, path, "Cell", inside="src")
     harness = manifest.get("harness")
     if "harness" in manifest and not (isinstance(harness, str) and harness.isidentifier()):
         errors.append(f"harness {harness!r} must be the name of a harness module ({HARNESS}/<harness>.py)")
@@ -455,6 +462,101 @@ def _build_errors(manifest):
         if not any(used == d or used.startswith(d + "/") for d in deps):
             errors.append(f"build uses $COMMON/{used} without declaring the component in common_deps")
     return errors
+
+
+def _unit_files(base, patterns):
+    """The files that ``sources`` names under ``base``: paths, or glob patterns of one directory."""
+    files = []
+    for pattern in patterns:
+        found = sorted(base.glob(pattern)) if any(c in pattern for c in "*?[") else [base / pattern]
+        files += [f for f in found if f not in files]
+    return files
+
+
+def _sources_errors(manifest, path, what, inside=None):
+    """``sources``: compile units of the directory (for a Cell, under src/), each named once, and not
+    also built by the Cell's own ``build``."""
+    sources = manifest.get("sources")
+    if sources is None:
+        return []
+    if not _strings(sources) or not sources:
+        return [f"sources must be a nonempty list of compile units of the {what}"]
+    errors, path = [], Path(path)
+    for pattern in sources:
+        if _relative_file_error(pattern):
+            errors.append(f"sources: {pattern} " + _relative_file_error(pattern))
+        elif inside and PurePosixPath(pattern).parts[0] != inside:
+            errors.append(f"sources: {pattern} must be under {inside}/")
+        elif PurePosixPath(pattern).suffix not in COMPILE_UNIT_SUFFIXES:
+            errors.append(f"sources: {pattern} is not a compile unit ({', '.join(COMPILE_UNIT_SUFFIXES)})")
+        elif not [f for f in _unit_files(path, [pattern]) if f.is_file()]:
+            errors.append(f"sources: {pattern} not found")
+    names = [f.relative_to(path).as_posix() for f in _unit_files(path, sources)] if not errors else []
+    steps = manifest.get("build") or []
+    steps = [steps] if isinstance(steps, str) else steps
+    for name in names:
+        if any(name in step for step in steps if isinstance(step, str)):
+            errors.append(f"sources: {name} is also compiled by build (one build per compile unit)")
+    return errors
+
+
+def native_units(root=PACKAGE_ROOT):
+    """``[(file, owner, option)]``: every compile unit that the components and the Cells under
+    ``root`` declare (``sources``), in a fixed order. ``owner`` is ``common/<component>`` or a kernel
+    ID; ``option`` the build option of a component, or None. The build of the package compiles
+    exactly these into its kernels library, so a new Cell or component joins it by its manifest."""
+    root, units = Path(root), []
+    for component in component_paths(root):
+        manifest = _yaml(root / COMMON / component / COMPONENT) or {}
+        for file in _unit_files(root / COMMON / component, manifest.get("sources") or []):
+            units.append((file, f"{COMMON}/{component}", manifest.get("option")))
+    for manifest_file in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
+        manifest = _yaml(manifest_file) or {}
+        kernel_id = manifest_file.parent.relative_to(root / KERNELS).as_posix()
+        for file in _unit_files(manifest_file.parent, manifest.get("sources") or []):
+            units.append((file, kernel_id, None))
+    return units
+
+
+def native_include_dirs(root=PACKAGE_ROOT):
+    """The directories whose headers native sources include by file name: every component that holds
+    native files."""
+    root = Path(root)
+    return [
+        root / COMMON / component
+        for component in component_paths(root)
+        if any(p.suffix in NATIVE_SUFFIXES for p in (root / COMMON / component).rglob("*") if p.is_file())
+    ]
+
+
+def native_errors(root=PACKAGE_ROOT):
+    """What would make the one build ambiguous: a compile unit declared twice, and two headers of the
+    include directories with one file name."""
+    root, errors, seen = Path(root), [], {}
+    for file, owner, _ in native_units(root):
+        if file in seen:
+            errors.append(f"{file.relative_to(root).as_posix()} is a compile unit of {seen[file]} and of {owner}")
+        seen[file] = owner
+    names = {}
+    for directory in native_include_dirs(root):
+        for header in sorted(directory.iterdir()):
+            if header.is_file() and header.suffix in NATIVE_SUFFIXES and header.suffix not in COMPILE_UNIT_SUFFIXES:
+                if _generated_by_hipify(header):
+                    continue
+                names.setdefault(header.name, []).append(directory.relative_to(root).as_posix())
+    errors += [
+        f"header {name} is in {' and '.join(where)}: headers of components are included by file name"
+        for name, where in sorted(names.items())
+        if len(where) > 1
+    ]
+    return errors
+
+
+def _generated_by_hipify(path):
+    """Whether a build wrote ``path`` beside its source (``x_hip.h`` from ``x.h``, ``x.hip`` from ``x.cu``)."""
+    if path.suffix == ".hip":
+        return path.with_suffix(".cu").is_file()
+    return path.stem.endswith("_hip") and path.with_name(path.name.replace("_hip.", ".")).is_file()
 
 
 def _files_errors(key, value, path):
@@ -647,6 +749,8 @@ def validate_component(manifest):
         return errors
     if not isinstance(manifest["description"], str) or not manifest["description"].strip():
         errors.append("description must say what the component provides")
+    if "option" in manifest and manifest["option"] not in BUILD_OPTIONS:
+        errors.append(f"option must be one of {list(BUILD_OPTIONS)}")
     return errors + _owner_errors(manifest["owner"]) + _deps_errors(manifest)
 
 
@@ -1094,7 +1198,11 @@ def check(root=PACKAGE_ROOT):
     components, graph = component_paths(root), {}
     for path in components:
         try:
-            graph[path] = list(load_component(path, root).get("common_deps") or [])
+            component = load_component(path, root)
+            graph[path] = list(component.get("common_deps") or [])
+            errors += [
+                f"{COMMON}/{path}: {e}" for e in _sources_errors(component, root / COMMON / path, "component")
+            ]
         except CellError as e:
             errors.append(str(e))
     for path, deps in graph.items():
@@ -1105,6 +1213,10 @@ def check(root=PACKAGE_ROOT):
         errors += import_errors(root, root / COMMON / path, own, {path, *deps}, "component")
         errors += include_errors(root, root / COMMON / path, None, {path, *deps}, "component")
     errors += cycle_errors(graph)
+    try:
+        errors += native_errors(root)
+    except CellError as e:
+        errors.append(str(e))
     # the rest of common/ (the existing utilities) depends on no Cell either
     inside = tuple(f"{p}/" for p in components)
     common = root / COMMON

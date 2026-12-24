@@ -1,6 +1,9 @@
 owner: turbo-core
 description: >-
-  Device-side instruction wrappers for hand-written MFMA kernels: buffer resource descriptors and global / LDS loads with wait counters (memory.cuh), the MFMA instructions (mfma.cuh), and pinned VGPR / AGPR access (register.cuh). No tile, pipeline or schedule. Headers only; add -I$COMMON/hip/device (and hip/dtype, hip/base) and include them by file name.
+  Device-side helpers for hand-written kernels: buffer resource descriptors and global / LDS loads
+  with wait counters (memory.cuh), the MFMA instructions (mfma.cuh), pinned VGPR / AGPR access
+  (register.cuh), and block / thread index and vector load helpers (device_utils.cuh). Headers
+  only; include them by file name.
 common_deps: [hip/dtype, hip/base]
 provenance:
   kind: migrated
@@ -10,3 +13,4 @@ provenance:
     - csrc/include/primus_turbo/device/memory.cuh
     - csrc/include/primus_turbo/device/mfma.cuh
     - csrc/include/primus_turbo/device/register.cuh
+    - csrc/include/primus_turbo/device/utils.cuh

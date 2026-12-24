@@ -30,6 +30,24 @@ from tools.build_utils import (
 
 # -------- Framework Switches ---------
 # PRIMUS_TURBO_FRAMEWORK="PYTORCH;JAX"
+
+
+def _load_cell_metadata():
+    """primus_turbo/kernels/_cell.py as a module of its own: it reads manifest.yaml and component.yaml
+    (PyYAML) and imports nothing of the package, which is not built yet."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_primus_turbo_cell_metadata", PROJECT_ROOT / "primus_turbo" / "kernels" / "_cell.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+CELL_METADATA = _load_cell_metadata()
+
 PRIMUS_TURBO_FRAMEWORK = [
     fw.strip().upper() for fw in os.environ.get("PRIMUS_TURBO_FRAMEWORK", "PYTORCH").split(";")
 ]
@@ -46,16 +64,10 @@ SUPPORTED_GPU_ARCHS = ["gfx942", "gfx950", "gfx1250"]
 # when disabled the sources are excluded and the host bindings fall back to stubs.
 # CK is additionally force-disabled on gfx1250 (unsupported), regardless of the env var.
 #
-# The turbo (MFMA) GEMM backend is always built. It is skipped at compile time only on
-# gfx1250, via the PRIMUS_TURBO_GFX1250 guard macro inside csrc.
-
-# Path fragments of the kernel sources that depend on CK, skipped when the CK backend is disabled.
-CK_DISABLED_SOURCE_MARKERS = (
-    "/hip/ck_gemm/",
-    "/gemm/ck_gemm.cu",
-    "/grouped_gemm/ck/",
-    "/grouped_gemm/ck_grouped_gemm.cu",
-)
+# A component that needs CK says so in its component.yaml (option: ck).
+#
+# A Cell under kernels/<operator>/<arch>/ is built when <arch> is one of the build's architectures,
+# and a binding guards what it calls of such a Cell with the PRIMUS_TURBO_<ARCH> macro.
 
 
 def get_submodule_folders():
@@ -102,29 +114,29 @@ def check_submodules():
 
 
 # -------- Kernel Cells (primus_turbo/kernels) --------
-# The files of the Cells, the components and the harnesses that are not Python modules of a package
-# (a Cell's directories have no __init__.py, so find_packages does not see them). Relative to
-# primus_turbo/. tests/pytorch/core/test_kernel_cell.py holds this list to the files on disk.
-KERNEL_CELL_PACKAGE_DATA = [
-    "kernels/README.md",
-    "kernels/*/README.md",
-    "kernels/*/_harness/*.py",
-    "kernels/*/*/*/manifest.yaml",
-    "kernels/*/*/*/LICENSE",
-    "kernels/*/*/*/results.jsonl",
-    "kernels/*/*/*/src/*",
-    "kernels/*/*/*/src/*/*",
-    "kernels/*/*/*/src/*/*/*",
-    "kernels/*/*/*/tests/*.py",
-    "kernels/*/*/*/benchmark/*.py",
-    "common/README.md",
-    "common/*/*/component.yaml",
-    "common/*/*/LICENSE",
-    "common/*/*/*.h",
-    "common/*/*/*.cuh",
-    "common/*/*/*.cu",
-    "common/*/*/*/*.cu",
-]
+def kernel_cell_package_data():
+    """The files of the Cells, the components and the harnesses that are not Python modules of a
+    package (a Cell's directories have no __init__.py, so find_packages does not see them), relative
+    to primus_turbo/. Listed file by file: what hipify writes beside a source (x_hip.h, x.hip) and
+    the caches of a run are not part of a Cell. tests/pytorch/core/test_kernel_cell.py holds this to
+    the files on disk."""
+    package = PROJECT_ROOT / "primus_turbo"
+    skipped = ("__pycache__", "_built")
+    files = [package / "kernels" / "README.md", package / "common" / "README.md"]
+    files += sorted((package / "kernels").glob("*/README.md"))
+    files += sorted((package / "kernels").glob("*/_harness/*.py"))
+    for cell in sorted((package / "kernels").glob("*/*/*/manifest.yaml")):
+        files += sorted(p for p in cell.parent.rglob("*") if p.is_file())
+    for component in sorted((package / "common").rglob("component.yaml")):
+        files += sorted(p for p in component.parent.rglob("*") if p.is_file() and p.suffix != ".py")
+    return [
+        f.relative_to(package).as_posix()
+        for f in files
+        if f.is_file()
+        and not any(part in skipped for part in f.parts)
+        and f.suffix not in (".pyc", ".so")
+        and not CELL_METADATA._generated_by_hipify(f)
+    ]
 
 
 def build_kernel_cells(offload_arch_list):
@@ -157,12 +169,26 @@ def build_kernel_cells(offload_arch_list):
     return ["kernels/*/*/*/_built/*/*"] if built else []
 
 
-# The HIP components (primus_turbo/common/hip) include each other by file name. The headers of
-# csrc/include/primus_turbo forward to them, and csrc/kernels compiles the sources of migrated Cells.
-HIP_COMPONENT_INCLUDES = [
-    PROJECT_ROOT / "primus_turbo" / "common" / "hip" / part
-    for part in ("base", "dtype", "device", "hipblaslt_matmul", "ck_gemm")
-]
+def native_include_dirs():
+    """What every native source of the package is compiled with: the repository root (a binding
+    names a Cell's header by its path, primus_turbo/kernels/<operator>/<arch>/<cell>/src/x.h) and
+    the components that hold headers, which are included by file name."""
+    return [PROJECT_ROOT, *CELL_METADATA.native_include_dirs(PROJECT_ROOT / "primus_turbo")]
+
+
+def kernel_library_sources():
+    """The compile units of libprimus_turbo_kernels: what the components (component.yaml) and the
+    Cells (manifest.yaml) declare as ``sources``, for the architectures and the options of this
+    build. There is no list here: a Cell or a component joins the build by its own manifest."""
+    enabled = {"ck": ck_backend_enabled()}
+    units = [
+        file
+        for file, _owner, option in CELL_METADATA.native_units(PROJECT_ROOT / "primus_turbo")
+        if option is None or enabled[option]
+    ]
+    if len(set(units)) != len(units):
+        raise RuntimeError("a compile unit is declared twice: run `python -m primus_turbo.kernels check`")
+    return filter_files_by_arch(units)
 
 
 def get_extras_require():
@@ -195,14 +221,11 @@ def filter_files_by_arch(files):
     enabled_gfx942 = "--offload-arch=gfx942" in offload_arch_list
     enabled_gfx950 = "--offload-arch=gfx950" in offload_arch_list
     enable_gfx1250 = "--offload-arch=gfx1250" in offload_arch_list
-    ck_disabled = not ck_backend_enabled()
 
     filtered_files = []
     for file in files:
         # Normalize to forward slashes so markers match regardless of platform.
         file_str = str(file).replace(os.sep, "/")
-        if ck_disabled and any(marker in file_str for marker in CK_DISABLED_SOURCE_MARKERS):
-            continue
         # A source under an <arch>/ directory builds when the arch is in the build.
         arch_dirs = [d for d in file_str.split("/")[:-1] if d in SUPPORTED_GPU_ARCHS]
         if arch_dirs and f"--offload-arch={arch_dirs[-1]}" not in offload_arch_list:
@@ -438,16 +461,10 @@ def build_kernels_extension():
         "-Wl,-soname,libprimus_turbo_kernels.so",
     ]
 
-    kernels_source_files = Path(PROJECT_ROOT / "csrc" / "kernels")
-    kernels_sources = all_files_in_dir(kernels_source_files, name_extensions=["cpp", "cc", "cu"])
-    kernels_sources += all_files_in_dir(
-        PROJECT_ROOT / "primus_turbo" / "common" / "hip" / "ck_gemm", name_extensions=["cu"]
-    )
+    kernels_sources = kernel_library_sources()
 
     include_dirs = [
-        Path(PROJECT_ROOT / "csrc"),
-        Path(PROJECT_ROOT / "csrc" / "include"),
-        *HIP_COMPONENT_INCLUDES,
+        *native_include_dirs(),
         Path(PROJECT_ROOT / "3rdparty" / "composable_kernel" / "include"),
     ]
     return HIPExtension(
@@ -474,17 +491,16 @@ def build_torch_extension():
         *extra_flags.get("extra_link_args", []),
     ]
 
-    # CPP
-    pytorch_csrc_source_files = Path(PROJECT_ROOT / "csrc" / "pytorch")
-    sources = all_files_in_dir(pytorch_csrc_source_files, name_extensions=["cpp", "cc", "cu"])
+    # The binding: operator registration and tensor conversion (primus_turbo/pytorch/bindings)
+    sources = all_files_in_dir(
+        PROJECT_ROOT / "primus_turbo" / "pytorch" / "bindings", name_extensions=["cpp", "cc", "cu"]
+    )
 
     return CUDAExtension(
         name="primus_turbo.pytorch._C",
         sources=sources,
         include_dirs=[
-            Path(PROJECT_ROOT / "csrc"),
-            Path(PROJECT_ROOT / "csrc" / "include"),
-            *HIP_COMPONENT_INCLUDES,
+            *native_include_dirs(),
             Path(PROJECT_ROOT / "3rdparty" / "composable_kernel" / "include"),
         ],
         **extra_flags,
@@ -507,17 +523,16 @@ def build_jax_extension():
         *extra_flags.get("extra_link_args", []),
     ]
 
-    # CPP
-    jax_csrc_source_files = Path(PROJECT_ROOT / "csrc" / "jax")
-    sources = all_files_in_dir(jax_csrc_source_files, name_extensions=["cpp", "cc", "cu"])
+    # The binding: XLA FFI handlers and their registration (primus_turbo/jax/bindings)
+    sources = all_files_in_dir(
+        PROJECT_ROOT / "primus_turbo" / "jax" / "bindings", name_extensions=["cpp", "cc", "cu"]
+    )
 
     return HIPExtension(
         name="primus_turbo.jax._C",
         sources=sources,
         include_dirs=[
-            Path(PROJECT_ROOT / "csrc"),
-            Path(PROJECT_ROOT / "csrc" / "include"),
-            *HIP_COMPONENT_INCLUDES,
+            *native_include_dirs(),
             Path(PROJECT_ROOT / "3rdparty" / "composable_kernel" / "include"),
             ffi.include_dir(),
             pybind11.get_include(),
@@ -538,7 +553,7 @@ if __name__ == "__main__":
     write_build_info()
 
     # Extensions (hipified here; see keep_timestamps_of_unchanged_hipify_outputs)
-    with keep_timestamps_of_unchanged_hipify_outputs(PROJECT_ROOT / "csrc", PROJECT_ROOT / "3rdparty"):
+    with keep_timestamps_of_unchanged_hipify_outputs(PROJECT_ROOT / "primus_turbo", PROJECT_ROOT / "3rdparty"):
         kernels_ext = build_kernels_extension()
         torch_ext = build_torch_extension()
         jax_ext = build_jax_extension()
@@ -551,7 +566,7 @@ if __name__ == "__main__":
     ]
 
     offload_arch_list, _ = get_offload_archs()
-    kernel_cell_package_data = KERNEL_CELL_PACKAGE_DATA + build_kernel_cells(offload_arch_list)
+    cell_package_data = kernel_cell_package_data() + build_kernel_cells(offload_arch_list)
 
     # flydsl 0.3.4.1 does support gfx1250: the four symbols the gfx1250 kernels need
     # (rocdl.WMMA, rocdl.make_tdm_atom, rocdl.tdm_ops, rocdl.ds_load_tr16_b128) are all
@@ -591,7 +606,7 @@ if __name__ == "__main__":
         long_description_content_type="text/markdown",
         packages=find_packages(exclude=["tests", "tests.*"]),
         # jax/lax/*.cc: compiled with hipcc on first use from the installed package (grouped_gemm_flydsl.py).
-        package_data={"primus_turbo": ["lib/*.so", "jax/lax/*.cc", *kernel_cell_package_data]},
+        package_data={"primus_turbo": ["lib/*.so", "jax/lax/*.cc", *cell_package_data]},
         ext_modules=ext_modules,
         cmdclass={"build_ext": TurboBuildExt.with_options(use_ninja=True)},
         entry_points=entry_points,

@@ -1,0 +1,12 @@
+owner: turbo-core
+description: >-
+  The transpose of a 2-D tensor of 1, 2, 4 or 8 byte elements on the device (transpose.h,
+  transpose_2d.cu): what gives an FP8 operand the layout a kernel reads. QuantizedTensor and the FP8
+  GEMM operator call it through the PyTorch binding.
+sources: [transpose_2d.cu]
+common_deps: [hip/base]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: 2feb9111
+  paths: [csrc/kernels/transpose, csrc/include/primus_turbo/transpose.h]
