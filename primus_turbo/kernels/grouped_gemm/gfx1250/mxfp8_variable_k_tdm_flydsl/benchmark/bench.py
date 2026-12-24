@@ -6,7 +6,7 @@
 
 """Benchmark of grouped_gemm/gfx1250/mxfp8_variable_k_tdm_flydsl with its harness (protocol grouped-gemm-latency-v1).
 
-    python -m primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.benchmark.bench [--record]
+    python -m primus_turbo.kernels bench grouped_gemm/gfx1250/mxfp8_variable_k_tdm_flydsl [--record]
 
 One GPU (gfx1250), groups of random lengths. For each shape the Cell is checked against the reference, then timed in
 one interleaved run with the same product in another precision and form, as no other MXFP8 grouped GEMM runs on
@@ -18,21 +18,11 @@ gfx1250:
 ``--record`` appends a validate and a bench record per shape to the Cell's results.jsonl.
 """
 
-import argparse
-import sys
-from pathlib import Path
-
 import torch
 
-from primus_turbo.kernels import _records as records
-from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm_mxfp8_blocked_variable_k as harness
-from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src.entry import (
-    grouped_gemm_variable_k,
-)
+from primus_turbo.kernels import _bench
 
-KERNEL = "grouped_gemm/gfx1250/mxfp8_variable_k_tdm_flydsl"
-CELL_DIR = Path(__file__).resolve().parents[1]
-LAYOUT, PRECISION = "NT", "mxfp8_e4m3"
+PRECISIONS = ("mxfp8_e4m3",)
 SHAPES = [  # (g, m, n, k)
     (32, 6144, 6144, 32 * 512),  # 32 experts at 16384 routed tokens: fc1 of a 6144-wide MLP
     (32, 6144, 3072, 32 * 1024),  # fc2
@@ -45,7 +35,9 @@ SHAPES = [  # (g, m, n, k)
     (1, 256, 256, 256),
 ]
 
-_bf16 = {}  # the operands of the last call: (their address, their bfloat16 values and the offsets on the host)
+_bf16 = (
+    {}
+)  # the operands of the last call: (their address, their bfloat16 values and the offsets on the host)
 
 
 def _unblock(x, scale):
@@ -74,48 +66,12 @@ def torch_bf16(a, a_scale, b, b_scale, offs, out):
 
 BASELINES = {"torch_bf16": torch_bf16}
 
+CHECK_BASELINES = False
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--record", action="store_true", help="append the results to results.jsonl")
-    args = parser.parse_args()
-    if tuple(torch.cuda.get_device_capability()) != (12, 5):
-        sys.exit("this Cell is written and validated for gfx1250")
-    environment = records.environment(libraries=("flydsl",))
-    command = " ".join(
-        [
-            "python -m primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.benchmark.bench",
-            *sys.argv[1:],
-        ]
-    )
-    print(f"{KERNEL} on {environment['gpu']} ({environment['arch']}), {environment['versions']}")
-    print(f"protocol {harness.PROTOCOL['name']}; median ns per call, and TFLOP/s")
-    failed = False
-    for dims in SHAPES:
-        shape = dict(zip(harness.FIELDS, dims))
-        common = dict(command=command, layout=LAYOUT, precision=PRECISION)
-        verdict = harness.check(grouped_gemm_variable_k, shape, LAYOUT, PRECISION)
-        if args.record:
-            records.append(CELL_DIR, "validate", KERNEL, shape, verdict, environment, **common)
-        if verdict["status"] != "pass":
-            failed = True
-            print(f"{shape}: FAILED the correctness check, not timed: {verdict}")
-            continue
-        _bf16.clear()  # (new operands may be at an old address)
-        stats = harness.bench({"cell": grouped_gemm_variable_k, **BASELINES}, shape, LAYOUT, PRECISION)
-        if args.record:
-            protocol = harness.PROTOCOL["name"]
-            records.append(CELL_DIR, "bench", KERNEL, shape, stats, environment, protocol=protocol, **common)
-        cells = "  ".join(
-            f"{name} {s['median_ns']:>10d} ns {harness.flops(shape) / s['median_ns'] / 1e3:7.1f}"
-            for name, s in stats.items()
-        )
-        print(
-            f"{'x'.join(map(str, dims)):>22s}  snr {float(verdict['metrics']['snr_db']):5.1f} dB  {cells}",
-            flush=True,
-        )
-    sys.exit(1 if failed else 0)
+
+def reset():
+    _bf16.clear()  # new operands may be at an old address
 
 
 if __name__ == "__main__":
-    main()
+    _bench.main(__file__)

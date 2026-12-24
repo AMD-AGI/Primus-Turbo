@@ -95,7 +95,8 @@ def source_hash(cell_dir, root=None):
 
 def harness_hash(cell):
     """sha256 over the harness that judges a Cell (``_harness/<harness>.py`` and the modules beside
-    it that it imports, directly or through another): what "correct" and the operands of a call mean. None for a Cell without one."""
+    it that it imports, directly or through another): what "correct" and the operands of a call mean. None for a Cell without one.
+    """
     names = harness_modules(cell.root, cell.operator, cell.harness)
     if not names:
         return None
