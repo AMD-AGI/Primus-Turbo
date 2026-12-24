@@ -49,7 +49,7 @@ def _chiplet_transform_chunked(
 
 
 def offline_select_bf16(
-    M: int, N: int, K: int, s_ak: int, s_bk: int
+    M: int, N: int, K: int, s_ak: int, s_bk: int, narrow: bool = False
 ) -> tuple[int, int, int, int, int, int, str, str]:
     """BF16 config selection from MI300X bench data (out_bf16_gemm.yaml, 186 entries).
 
@@ -59,10 +59,12 @@ def offline_select_bf16(
       TN (trans_a=True,  trans_b=False): s_ak≠1, s_bk≠1   → C = A^T @ B
       TT (trans_a=True,  trans_b=True):  s_ak≠1, s_bk=1   → C = A^T @ B^T
 
+    ``narrow`` halves the tiles in N, for a launch whose 256 x 256 tiles do not fit in the LDS.
+
     Returns (BM, BN, BK, GM, NUM_SMS, CHUNK, CA, CB).
     """
     # ── Block sizes (256×256×64 covers ~93% of bench entries) ──
-    BM, BN, BK = 256, 256, 64
+    BM, BN, BK = 256, 128 if narrow else 256, 64
 
     tiles_m = (M + BM - 1) // BM
     tiles_n = (N + BN - 1) // BN
@@ -256,8 +258,12 @@ def launch(
     s_ak = A_view.stride(1)
     s_bk = B_view.stride(0)
 
+    # Accumulating reads ``out`` through the LDS as well, unless its tiles are whole and dense: 256 x 256 of
+    # them do not fit in the 64 KB of gfx942.
+    narrow = accumulate and (M % 256 != 0 or N % 256 != 0 or out.stride(1) != 1)
+    narrow = narrow or K == 1  # so does op(a) with one element per row
     BLOCK_M, BLOCK_N, BLOCK_K, group_m, num_sms, chunk_size, cache_a, cache_b = offline_select_bf16(
-        M, N, K, s_ak, s_bk
+        M, N, K, s_ak, s_bk, narrow
     )
     num_stages, waves_per_eu = 2, 0
     # A gradient accumulated into an fp32 buffer keeps the tiles of the 16-bit output it is.

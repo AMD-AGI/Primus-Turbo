@@ -51,7 +51,7 @@ _BUILD = textwrap.dedent(
     import sys
     import flydsl.compiler as flyc
     import torch
-    import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock as G
+    import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel as G
 
     class _Stream:
         cuda_stream = 0
@@ -79,7 +79,7 @@ _BUILD_GROUPED = textwrap.dedent(
     import sys
     import flydsl.compiler as flyc
     import torch
-    import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock as G
+    import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel as G
     import primus_turbo.flydsl.grouped_gemm.grouped_gemm_mxfp4_kernel as GK
 
     class _Stream:
@@ -113,7 +113,7 @@ _BUILD_GROUPED = textwrap.dedent(
 
 # The checkout under test. The builds run in child processes, some of them in a temporary directory, so put the
 # checkout first on their path: otherwise they import the image's installed ``primus_turbo`` (rocm/primus:v26.10
-# ships a ``gemm_mxfp4_kernel_stock`` without the deferred drain) and test that instead.
+# ships a ``gemm_mxfp4_kernel`` without the deferred drain) and test that instead.
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 
@@ -240,7 +240,7 @@ _BUILD_GLU = textwrap.dedent(
     import sys
     import flydsl.compiler as flyc
     import torch
-    import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock as G
+    import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel as G
 
     class _Stream:
         cuda_stream = 0
@@ -280,7 +280,7 @@ _WORKER = textwrap.dedent(
     """
     import sys
     import torch
-    import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock as G
+    import primus_turbo.flydsl.gemm.gemm_mxfp4_kernel as G
 
     defer, out_path = sys.argv[1] == "1", sys.argv[2]
     shapes = [tuple(map(int, s.split("x"))) for s in sys.argv[3:]]

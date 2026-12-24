@@ -663,7 +663,7 @@ def test_fp4_gemms_use_the_contention_aware_n_tile(monkeypatch):
     ``Float4QuantConfig.use_contention_aware_launch`` asks for): the plan's tile check, the dispatch and the replay
     all carry it. On 256 CUs 3072 x 3072 x 8192 is a shape the default launch tiles 192 wide, so without the
     option this backward GEMM would fall back to MXFP6; with it FlyDSL reads the packers' 256 x 256 slabs."""
-    from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel_stock as G
+    from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel as G
 
     monkeypatch.setattr(G, "_MXFP4_NCU", [256])
     impl._flydsl_reads_tilescale.cache_clear()
@@ -1286,7 +1286,7 @@ def test_kernel_choice_under_capture_is_the_provisional_base(monkeypatch):
 def test_tilescale_scale_slab_is_the_kblk_packed_layout(K):
     """``ts_scale_byte`` (role A; role B at interleave 0 and 4) equals the MXFP4 kernel's packed scale byte at the
     256 tile (``b_nt = a_nt = 4``), which is what the kblk entry reads (interleave 0 for both roles)."""
-    from primus_turbo.flydsl.utils.gemm_helper_stock import mxfp4_packed_scale_byte
+    from primus_turbo.flydsl.utils.gemm_helper import mxfp4_packed_scale_byte
 
     rows = list(range(0, 512, 3)) + [255, 256, 511]
     kblks = list(range(K // 32))
@@ -1507,7 +1507,7 @@ def test_cuda_graph_capture_after_warm_up(auto_tune):
 
 @requires_mxfp4
 def test_fp4_layout_goes_through_the_mxfp4_dispatcher(monkeypatch):
-    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl_stock as fp4
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as fp4
 
     seen = []
     monkeypatch.setattr(
@@ -1542,7 +1542,7 @@ def test_fp4_layout_goes_through_the_mxfp4_dispatcher(monkeypatch):
 @requires_mxfp4
 def test_only_flydsl_reads_a_tilescale_mxfp4_slab(monkeypatch):
     """Host logic on CPU tensors, with gfx950 and FlyDSL's tile choice pinned."""
-    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl_stock as fp4
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as fp4
 
     monkeypatch.setattr(fp4, "is_gfx950", lambda *a, **kw: True)
     m, n, k = 512, 768, 3072
@@ -1578,7 +1578,7 @@ def test_only_flydsl_reads_a_tilescale_mxfp4_slab(monkeypatch):
 def test_fp4_layout_bits_match_the_direct_kernel(m, n, k, auto_tune):
     """The dispatcher path stores what the FlyDSL MXFP4 kernel stores on the prepacked slabs (the direct call),
     autotune on or off, into a caller's buffer or a new one."""
-    from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import gemm_mxfp4_flydsl_kernel
+    from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import gemm_mxfp4_flydsl_kernel
     from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import quantize_mxfp6_row
 
     ap, a_s = quantize_mxfp6_row(_x(m, k, 41), "fp4_a")

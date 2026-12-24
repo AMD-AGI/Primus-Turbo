@@ -43,7 +43,7 @@ provenance:
   upstream_paths:
     - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel.py
     - primus_turbo/flydsl/gemm/gemm_bf16_kernel.py
-    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/flydsl/utils/gemm_helper.py
   changes: >-
     src/kernel.py is the grouped NT launch of grouped_gemm_bf16_kernel.py and the tile of
     gemm_bf16_kernel.py, src/helpers.py what they use of the helpers, both reduced to the modes this

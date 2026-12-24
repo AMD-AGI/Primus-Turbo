@@ -18,12 +18,6 @@ namespace ffi = xla::ffi;
 namespace primus_turbo::jax {
 
 //==================================================================
-//  RMSNorm
-//==================================================================
-XLA_FFI_DECLARE_HANDLER_SYMBOL(RMSNormFwdHandler);
-XLA_FFI_DECLARE_HANDLER_SYMBOL(RMSNormBwdHandler);
-
-//==================================================================
 //  Grouped GEMM
 //==================================================================
 XLA_FFI_DECLARE_HANDLER_SYMBOL(CKGroupedGemmHandler);
@@ -57,26 +51,6 @@ XLA_FFI_DECLARE_HANDLER_SYMBOL(QuantizeFP8TensorwiseRowsHandler);
 int64_t GetQuantizeFP8TensorwiseWorkspaceSize(int64_t n);
 int64_t GetQuantizeFP8RowwiseWorkspaceSize(const std::vector<int64_t> &shape, int64_t axis);
 int64_t GetQuantizeFP8TensorwiseRowsWorkspaceSize();
-
-//==================================================================
-//  DeepEP
-//==================================================================
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEDispatchHandler);
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoECachedDispatchHandler);
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoECombineHandler);
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEDispatchPerProcessHandler);
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoECachedDispatchPerProcessHandler);
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoECombinePerProcessHandler);
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEInternodeDispatchPerProcessHandler);
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEInternodeCachedDispatchPerProcessHandler);
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEInternodeCombinePerProcessHandler);
-
-//==================================================================
-//  MoE permute / unpermute
-//==================================================================
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEPermutePreprocessHandler);
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEPermuteHandler);
-XLA_FFI_DECLARE_HANDLER_SYMBOL(MoEUnpermuteHandler);
 
 //==================================================================
 //  Rows past a device-side count

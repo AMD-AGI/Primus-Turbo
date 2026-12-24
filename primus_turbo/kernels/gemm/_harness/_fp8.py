@@ -15,7 +15,6 @@ kernel filled with NaN between two guard regions. Timing follows ``gemm-latency-
 
 from primus_turbo.kernels.gemm._harness import gemm as _gemm
 
-FP8_MAX = 448.0  # the largest finite E4M3 value
 OUT_PRECISION = "bf16"
 
 
@@ -29,18 +28,24 @@ def seeded(shape, seed, device=None):
     return g, device
 
 
-def to_fp8(x, scale_inv):
-    """``x / scale_inv`` rounded to E4M3; ``scale_inv`` broadcasts against ``x``."""
+def e4m3(device):
+    """E4M3 as the matrix instructions of the GPU read it: ``fnuz`` on gfx942, OCP from gfx950 on."""
     import torch
 
-    return (x / scale_inv).to(torch.float8_e4m3fn)
+    fnuz = torch.cuda.get_device_capability(device) == (9, 4)
+    return torch.float8_e4m3fnuz if fnuz else torch.float8_e4m3fn
+
+
+def to_fp8(x, scale_inv):
+    """``x / scale_inv`` rounded to E4M3; ``scale_inv`` broadcasts against ``x``."""
+    return (x / scale_inv).to(e4m3(x.device))
 
 
 def scale_of(amax):
     """The float32 factor that maps E4M3's range onto magnitudes up to ``amax``."""
     import torch
 
-    return (amax.clamp_min(1e-12) / FP8_MAX).to(torch.float32)
+    return (amax.clamp_min(1e-12) / torch.finfo(e4m3(amax.device)).max).to(torch.float32)
 
 
 def check(fn, operands, ref, shape):

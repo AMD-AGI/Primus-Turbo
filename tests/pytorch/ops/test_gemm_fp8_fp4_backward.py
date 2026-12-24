@@ -39,7 +39,6 @@ from primus_turbo.pytorch.core.low_precision import (
 from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensor
 from primus_turbo.pytorch.ops import gemm_fp4, gemm_fp8
 from primus_turbo.pytorch.ops.grouped_gemm_fp8 import grouped_gemm_fp8
-from primus_turbo.pytorch.ops.grouped_mlp_fp8 import grouped_mlp_fp8
 from primus_turbo.pytorch.ops.quantization import set_sr_seed
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     _det_seed,
@@ -189,29 +188,6 @@ def test_hybrid_is_still_accepted_without_an_fp4_backward():
     assert _mx8(format=Format.HYBRID).format == Format.HYBRID
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        dict(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2),
-        dict(
-            dgrad_format=Format.E2M1_X2,
-            wgrad_format=Format.E2M1_X2,
-            fp4_backward=Float4QuantConfig(use_gradient_sr=True),
-        ),
-    ],
-    ids=["formats", "formats+fp4_backward"],
-)
-def test_grouped_ops_reject_the_fp4_backward_fields(kwargs):
-    """One config shared by dense and grouped layers must not give MXFP4 gradients on the dense layers and
-    MXFP8 on the experts without a word: the grouped ops raise (CPU: the check runs before any tensor is read)."""
-    config = _mx8(**kwargs)
-    x, w, lens = torch.zeros(1, 1), torch.zeros(1, 1, 1), torch.ones(1, dtype=torch.int64)
-    with pytest.raises(ValueError, match="grouped_gemm_fp8"):
-        grouped_gemm_fp8(x, w, lens, config=config)
-    with pytest.raises(ValueError, match="grouped_mlp_fp8"):
-        grouped_mlp_fp8(x, w, w, lens, torch.ones(1), config=config)
-
-
 # ---------------------------------------------------------------------------
 # GPU
 # ---------------------------------------------------------------------------
@@ -359,9 +335,9 @@ def test_fp4_backends_refuse_outputs_of_2p31_elements():
     stock implementation and in the one the selector loaded. Importing the other packaged implementation would
     register ``primus_turbo::gemm_fp4_impl`` again and switch the process to it, so it is not imported here."""
     from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as selector
-    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl_stock
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl
 
-    impls = {gemm_fp4_impl_stock, selector._implementation}
+    impls = {gemm_fp4_impl, selector._implementation}
 
     def ops(m, n, k=8192):
         a = torch.empty((m, k // 2), dtype=torch.float4_e2m1fn_x2, device="meta")
@@ -798,31 +774,6 @@ def test_saved_tensors_are_the_fp4_columns_only(m, n, k):
     assert {d for d, _ in fp8_saved.saved} & {float8_e4m3}
 
 
-@pytest.mark.parametrize(
-    "x_grad, w_grad", [(True, False), (False, True)], ids=["frozen_weight", "frozen_activation"]
-)
-@pytest.mark.parametrize("op", ["gemm_fp4", "gemm_fp8_fp4_backward"])
-def test_needs_input_grad_is_honoured(dispatch_state, op, x_grad, w_grad):
-    """A gradient that is not needed is neither computed nor returned, and the other one does not
-    change."""
-    require_mxfp4()
-    require_mxfp8()
-    m, n, k = 512, 768, 1024
-    x0, w0, dy = _inputs(m, n, k, seed=11)
-    fn, config = (gemm_fp4, Float4QuantConfig()) if op == "gemm_fp4" else (gemm_fp8, _mx8_fp4_bwd())
-
-    _, full_dx, full_dw = _fwd_bwd(fn, config, x0, w0, dy)
-    reset_dispatch_report()
-    _, dx, dw = _fwd_bwd(fn, config, x0, w0, dy, x_grad=x_grad, w_grad=w_grad)
-
-    if x_grad:
-        assert dw is None and torch.equal(dx, full_dx)
-    else:
-        assert dx is None and torch.equal(dw, full_dw)
-    # gemm_fp4: forward + the one gradient GEMM; the new path: one MXFP4 GEMM.
-    assert _calls("GEMMFP4KernelDispatcher") == (2 if op == "gemm_fp4" else 1)
-
-
 @pytest.mark.parametrize("backend", [BackendType.HIPBLASLT, BackendType.FLYDSL])
 def test_fuse_bgrad_accum_matches_gemm_fp4(dispatch_state, backend):
     """The Megatron accumulate-into-``main_grad`` epilogue gives ``gemm_fp4``'s main_grad bytes."""
@@ -1173,3 +1124,49 @@ def test_det_gemm_fp8_fp4_backward(request, det_seed, mnk, backend):
         return {"out": c, "dgrad": a.grad, "wgrad": b.grad}
 
     check_determinism(request.node.nodeid, run_once, dense_ref(a0, b0, g), snr_floor=10)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2),
+        dict(
+            dgrad_format=Format.E2M1_X2,
+            wgrad_format=Format.E2M1_X2,
+            fp4_backward=Float4QuantConfig(use_gradient_sr=True),
+        ),
+    ],
+    ids=["formats", "formats+fp4_backward"],
+)
+def test_grouped_gemm_rejects_the_fp4_backward_fields(kwargs):
+    """One config shared by dense and grouped layers must not give MXFP4 gradients on the dense layers and
+    MXFP8 on the experts without a word: the grouped op raises (CPU: the check runs before any tensor is read)."""
+    config = _mx8(**kwargs)
+    x, w, lens = torch.zeros(1, 1), torch.zeros(1, 1, 1), torch.ones(1, dtype=torch.int64)
+    with pytest.raises(ValueError, match="grouped_gemm_fp8"):
+        grouped_gemm_fp8(x, w, lens, config=config)
+
+
+@pytest.mark.parametrize(
+    "x_grad, w_grad", [(True, False), (False, True)], ids=["frozen_weight", "frozen_activation"]
+)
+@pytest.mark.parametrize("op", ["gemm_fp4", "gemm_fp8_fp4_backward"])
+def test_needs_input_grad_is_honoured(dispatch_state, op, x_grad, w_grad):
+    """A gradient that is not needed is neither computed nor returned, and the other one does not
+    change."""
+    require_mxfp4()
+    require_mxfp8()
+    m, n, k = 512, 768, 1024
+    x0, w0, dy = _inputs(m, n, k, seed=11)
+    fn, config = (gemm_fp4, Float4QuantConfig()) if op == "gemm_fp4" else (gemm_fp8, _mx8_fp4_bwd())
+
+    _, full_dx, full_dw = _fwd_bwd(fn, config, x0, w0, dy)
+    reset_dispatch_report()
+    _, dx, dw = _fwd_bwd(fn, config, x0, w0, dy, x_grad=x_grad, w_grad=w_grad)
+
+    if x_grad:
+        assert dw is None and torch.equal(dx, full_dx)
+    else:
+        assert dx is None and torch.equal(dw, full_dw)
+    # gemm_fp4: forward + the one gradient GEMM; the new path: one MXFP4 GEMM.
+    assert _calls("GEMMFP4KernelDispatcher") == (2 if op == "gemm_fp4" else 1)

@@ -270,26 +270,6 @@ def HIPExtension(name, sources, *args, **kwargs):
     return setuptools.Extension(name, sources, *args, **kwargs)
 
 
-def find_mpi_home():
-    return _find_library_home(
-        ["MPI_HOME", "MPI_PATH", "MPI_DIR"],
-        ["mpirun", "mpicc", "ompi_info"],
-        fallback_path="/opt/rocm/ompi",
-    )
-
-
-def find_rocshmem_home():
-
-    def _rocshmem_fallback_library_home():
-        rocshmem_library_home = rocm_sdk_devel_library_home()
-
-        return rocshmem_library_home if rocshmem_library_home is not None else "/opt/rocm/rocshmem"
-
-    return _find_library_home(
-        ["ROCSHMEM_HOME", "ROCSHMEM_PATH", "ROCSHMEM_DIR"], fallback_path=_rocshmem_fallback_library_home()
-    )
-
-
 def _default_library_search_dirs() -> List[str]:
     library_dirs = []
     for env_name in ("LD_LIBRARY_PATH", "LIBRARY_PATH"):
@@ -321,49 +301,6 @@ def _find_linkable_library(name: str, library_dirs: List[str]) -> Optional[Path]
         if candidate.exists():
             return candidate.resolve()
     return None
-
-
-def find_rocshmem_library() -> Library:
-    rocshmem_home = find_rocshmem_home()
-    mpi_home = find_mpi_home()
-    if rocshmem_home is None or mpi_home is None:
-        warnings.warn(
-            "rocSHMEM or MPI library is not found, internode of DeepEP will be disabled. Please set 'MPI_HOME' and 'ROCSHMEM_HOME' env variables and reinstall."
-        )
-        return None
-
-    rocshmem_home = Path(rocshmem_home).resolve()
-    mpi_home = Path(mpi_home).resolve()
-
-    rocshmem_library_dir = str(rocshmem_home / "lib")
-    rocshmem_include_dir = str(rocshmem_home / "include")
-    mpi_library_dir = str(mpi_home / "lib")
-    mpi_include_dir = str(mpi_home / "include")
-    library_dirs = [rocshmem_library_dir, mpi_library_dir]
-    extra_link_args = [
-        f"-Wl,-rpath,{rocshmem_library_dir}",
-        "-l:librocshmem.a",
-        "-fgpu-rdc",
-        "--hip-link",
-        "-lamdhip64",
-        "-lhsa-runtime64",
-        "-l:libmpi.so",
-        f"-Wl,-rpath,{mpi_library_dir}",
-        "-libverbs",
-        "-lmlx5",
-    ]
-    ionic_library = _find_linkable_library("ionic", library_dirs)
-    if ionic_library is not None:
-        extra_link_args.extend([str(ionic_library), f"-Wl,-rpath,{ionic_library.parent}"])
-
-    rocshmem_library = Library(
-        name="rocshmem",
-        libraries=[],
-        library_dirs=library_dirs,
-        include_dirs=[rocshmem_include_dir, mpi_include_dir],
-        extra_link_args=extra_link_args,
-    )
-    return rocshmem_library
 
 
 def get_gpu_arch(gpu_id: int = 0) -> str:

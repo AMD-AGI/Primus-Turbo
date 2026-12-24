@@ -186,7 +186,7 @@ def test_gemm_mxfp6_hybrid_kblk_layout(m, n, k, with_bias):
 def test_preshuffle_for_tile_is_the_mxfp4_preshuffle(m, n, k):
     """``preshuffle_mxfp4_scales_for_tile`` (the builder ``preshuffle_mxfp6_scales`` calls) at the MXFP4 GEMM's own
     tile and interleave packs the bytes ``preshuffle_mxfp4_scales`` packs."""
-    from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel_stock as G4
+    from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel as G4
 
     torch.manual_seed(m + n + k)
     asc = torch.randint(100, 140, (m, k // 32), dtype=torch.uint8, device="cuda")

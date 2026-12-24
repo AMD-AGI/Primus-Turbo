@@ -46,7 +46,7 @@ provenance:
   upstream_revision: 61a0dcb5d098ae24a7af009d6fb9e505bc87cefa
   upstream_paths:
     - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel.py
-    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/flydsl/utils/gemm_helper.py
   changes: >-
     src/kernel.py is the variable-K half of grouped_gemm_bf16_kernel.py without the hooks of the
     kernels fused with communication, src/helpers.py what it uses of the helpers. What is left compiles

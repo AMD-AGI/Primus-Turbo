@@ -51,16 +51,6 @@ def check_fp8_support() -> Tuple[bool, str]:
     )
 
 
-def check_fp4_support() -> Tuple[bool, str]:
-    """Return if fp4 support is available"""
-    if get_device_compute_capability() >= (9, 5):
-        return True, ""
-    return (
-        False,
-        "Device compute capability gfx950 or higher required for FP4 execution.",
-    )
-
-
 def check_fp8_ocp_support() -> Tuple[bool, str]:
     """Return if fp8 ocp support is available"""
     if get_device_compute_capability() >= (9, 5):

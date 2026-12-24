@@ -18,7 +18,6 @@
 
 #include <ATen/cuda/CUDAGraphsUtils.cuh>
 
-#include "deep_ep/deep_ep.hpp"
 #include "primus_turbo/common.h"
 
 namespace primus_turbo::pytorch {
@@ -142,49 +141,6 @@ std::vector<at::Tensor> quantize_mxfp6_dual(const at::Tensor input, const int64_
                                             const int64_t col_layout);
 std::vector<at::Tensor> quantize_mxfp6_dual_meta(const at::Tensor input, const int64_t row_layout,
                                                  const int64_t col_layout);
-// Dual pack of prologue(input), prologue 0 identity, 1 bias + GELU, 2 bias + GELU backward (the
-// only one reading aux, the incoming gradient). Returns the four blobs, each direction in its
-// layout as for quantize_mxfp6_dual, and the column-sum partials ([mxfp6_col_sum_rows(M), N]
-// fp32, empty unless want_col_sum).
-std::vector<at::Tensor> quantize_mxfp6_fused_dual(const at::Tensor                input,
-                                                  const c10::optional<at::Tensor> aux,
-                                                  const c10::optional<at::Tensor> bias,
-                                                  const int64_t prologue, const bool want_col_sum,
-                                                  const int64_t row_layout,
-                                                  const int64_t col_layout);
-std::vector<at::Tensor>
-quantize_mxfp6_fused_dual_meta(const at::Tensor input, const c10::optional<at::Tensor> aux,
-                               const c10::optional<at::Tensor> bias, const int64_t prologue,
-                               const bool want_col_sum, const int64_t row_layout,
-                               const int64_t col_layout);
-// Dual pack of d(mixed_qkv) for an [M, N] QKV projection output `input` (N = heads * 3 * D),
-// computed while staging from dq / dk / dv [M, heads * D], cos / sin [M, D], wq / wk [D] (D =
-// head_dim, 128 or 64) and rstd_q / rstd_k [M * heads] fp32 (the QK-norm + RoPE backward; the
-// RoPE interleaved, or half-split when !rotary_interleaved). Returns the four blobs (layouts as
-// for quantize_mxfp6_dual), the column-sum partials (empty unless want_col_sum) and the norm
-// weights' gradient partials [mxfp6_col_sum_rows(M), heads, D] x 2.
-std::vector<at::Tensor> quantize_mxfp6_qk_norm_rope_bwd(
-    const at::Tensor input, const at::Tensor dq, const at::Tensor dk, const at::Tensor dv,
-    const at::Tensor cos, const at::Tensor sin, const at::Tensor wq, const at::Tensor wk,
-    const at::Tensor rstd_q, const at::Tensor rstd_k, const bool want_col_sum,
-    const int64_t row_layout, const int64_t col_layout, const bool rotary_interleaved);
-// Dual pack of input * gate[g(m)] for an [M, N] `input` and a [B, N] gate, the product formed
-// while staging: g(m) = m % B for sbhd rows (m = s * B + b), m / (M / B) for bshd rows
-// (m = b * S + s); M a multiple of B. Returns the four blobs
-// (layouts as for quantize_mxfp6_dual) and the column-sum partials of the product (empty unless
-// want_col_sum).
-std::vector<at::Tensor> quantize_mxfp6_gate_mul(const at::Tensor input, const at::Tensor gate,
-                                                const bool want_col_sum, const int64_t row_layout,
-                                                const int64_t col_layout, const bool bshd);
-std::vector<at::Tensor> quantize_mxfp6_gate_mul_meta(const at::Tensor input, const at::Tensor gate,
-                                                     const bool    want_col_sum,
-                                                     const int64_t row_layout,
-                                                     const int64_t col_layout, const bool bshd);
-std::vector<at::Tensor> quantize_mxfp6_qk_norm_rope_bwd_meta(
-    const at::Tensor input, const at::Tensor dq, const at::Tensor dk, const at::Tensor dv,
-    const at::Tensor cos, const at::Tensor sin, const at::Tensor wq, const at::Tensor wk,
-    const at::Tensor rstd_q, const at::Tensor rstd_k, const bool want_col_sum,
-    const int64_t row_layout, const int64_t col_layout, const bool rotary_interleaved);
 #endif // BUILD_MXFP6_BACKEND
 
 std::vector<at::Tensor> quantize_mxfp4(const at::Tensor input, const at::ScalarType dest_dtype,
@@ -285,38 +241,6 @@ at::Tensor shuffle_scale_impl_meta(const at::Tensor scale, at::IntArrayRef layou
 at::Tensor shuffle_weight_impl(const at::Tensor weight, at::IntArrayRef layout);
 
 at::Tensor shuffle_weight_impl_meta(const at::Tensor weight, at::IntArrayRef layout);
-
-//==================================================================
-//  Weight de-oscillation
-//==================================================================
-
-void weight_deosc_qdq(at::Tensor master, at::Tensor previous, at::Tensor previous_qdq,
-                      at::Tensor dist, at::Tensor dist_qdq, int64_t rows, int64_t cols,
-                      int64_t start, int64_t scale_rounding_mode, bool seed, bool close,
-                      double ratio_threshold, double eps, c10::optional<at::Tensor> reset_count,
-                      bool grouped);
-
-void weight_deosc_qdq_meta(at::Tensor master, at::Tensor previous, at::Tensor previous_qdq,
-                           at::Tensor dist, at::Tensor dist_qdq, int64_t rows, int64_t cols,
-                           int64_t start, int64_t scale_rounding_mode, bool seed, bool close,
-                           double ratio_threshold, double eps,
-                           c10::optional<at::Tensor> reset_count, bool grouped);
-
-void weight_deosc_update(const at::Tensor current, const at::Tensor current_qdq,
-                         const at::Tensor previous, const at::Tensor previous_qdq, at::Tensor dist,
-                         at::Tensor dist_qdq);
-
-void weight_deosc_update_meta(const at::Tensor current, const at::Tensor current_qdq,
-                              const at::Tensor previous, const at::Tensor previous_qdq,
-                              at::Tensor dist, at::Tensor dist_qdq);
-
-void weight_deosc_close(at::Tensor master, at::Tensor previous, const at::Tensor current_qdq,
-                        at::Tensor dist, at::Tensor dist_qdq, double ratio_threshold, double eps,
-                        c10::optional<at::Tensor> reset_count);
-
-void weight_deosc_close_meta(at::Tensor master, at::Tensor previous, const at::Tensor current_qdq,
-                             at::Tensor dist, at::Tensor dist_qdq, double ratio_threshold,
-                             double eps, c10::optional<at::Tensor> reset_count);
 
 //==================================================================
 //  GEMM
@@ -447,116 +371,5 @@ at::Tensor hipblaslt_grouped_gemm_fp8_meta(at::Tensor &a, at::Tensor &b, at::Ten
 at::Tensor grouped_gemm_compute_offs(at::Tensor &group_lens);
 
 at::Tensor grouped_gemm_compute_offs_meta(at::Tensor &group_lens);
-
-//==================================================================
-//  Permute (MoE token (un)permute)
-//==================================================================
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-permute_preprocessing(at::Tensor expert_map, int64_t num_local_experts, int64_t num_topk,
-                      int64_t pad_multiple, int64_t num_permuted_tokens, int64_t probs_topk_stride);
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-permute_preprocessing_meta(at::Tensor expert_map, int64_t num_local_experts, int64_t num_topk,
-                           int64_t pad_multiple, int64_t num_permuted_tokens,
-                           int64_t probs_topk_stride);
-
-void permute(at::Tensor tokens, at::Tensor output_tokens, c10::optional<at::Tensor> scaling_factor,
-             c10::optional<at::Tensor> output_scaling_factor, c10::optional<at::Tensor> probs,
-             c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
-             at::Tensor num_dispatched_token_tensor, int64_t pad_multiple,
-             int64_t num_local_experts, int64_t hidden_size, int64_t scales_per_token, bool use_fp8,
-             bool with_probs, int64_t num_permuted_token, int64_t probs_stride);
-
-void permute_meta(at::Tensor tokens, at::Tensor output_tokens,
-                  c10::optional<at::Tensor> scaling_factor,
-                  c10::optional<at::Tensor> output_scaling_factor, c10::optional<at::Tensor> probs,
-                  c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
-                  at::Tensor num_dispatched_token_tensor, int64_t pad_multiple,
-                  int64_t num_local_experts, int64_t hidden_size, int64_t scales_per_token,
-                  bool use_fp8, bool with_probs, int64_t num_permuted_token, int64_t probs_stride);
-
-void unpermute(at::Tensor permuted_tokens, at::Tensor output_tokens,
-               c10::optional<at::Tensor> permuted_probs, c10::optional<at::Tensor> output_probs,
-               at::Tensor row_id_map, at::Tensor num_dispatched_tokens_tensor,
-               int64_t num_local_experts, int64_t hidden_size, bool with_probs,
-               int64_t probs_stride);
-
-at::Tensor permute_routed_amax(at::Tensor tokens, at::Tensor row_id_map,
-                               at::Tensor num_dispatched_token_tensor, int64_t num_local_experts);
-
-at::Tensor permute_routed_amax_meta(at::Tensor tokens, at::Tensor row_id_map,
-                                    at::Tensor num_dispatched_token_tensor,
-                                    int64_t    num_local_experts);
-
-void unpermute_meta(at::Tensor permuted_tokens, at::Tensor output_tokens,
-                    c10::optional<at::Tensor> permuted_probs,
-                    c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
-                    at::Tensor num_dispatched_tokens_tensor, int64_t num_local_experts,
-                    int64_t hidden_size, bool with_probs, int64_t probs_stride);
-
-//==================================================================
-//  Runtime
-//==================================================================
-
-int64_t create_stream_with_cu_masks(const int device_id, const std::vector<uint32_t> &cu_masks);
-
-void destroy_stream(const int device_id, const int64_t stream_ptr);
-
-//==================================================================
-//  ODC rocSHMEM distributed backends (single-node host + multi-node GDA)
-//==================================================================
-
-#ifndef DISABLE_ROCSHMEM
-void register_odc_rocshmem_host(pybind11::module_ &m);
-void register_odc_rocshmem_gda(pybind11::module_ &m);
-#endif
-
-//==================================================================
-//  HipKittens attention (gfx950)
-//==================================================================
-// Only present when the *_gfx950.cu kernels were built; see setup.py.
-#ifdef BUILD_HIPKITTENS_BACKEND
-
-void hk_attn_fwd_d64(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, at::Tensor &o,
-                     at::Tensor &lse, int64_t Sq, int64_t Skv, int64_t B, int64_t Hq, int64_t Hkv,
-                     int64_t window_left, double softmax_scale);
-
-void hk_attn_fwd_d128(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, at::Tensor &o,
-                      at::Tensor &lse, int64_t Sq, int64_t Skv, int64_t B, int64_t Hq, int64_t Hkv,
-                      int64_t window_left, double softmax_scale);
-
-void hk_attn_bwd_d64(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-                     const at::Tensor &o, const at::Tensor &dO, at::Tensor &dq, at::Tensor &dk,
-                     at::Tensor &dv, const at::Tensor &lse, at::Tensor &delta, at::Tensor &lneg,
-                     at::Tensor &wsk, at::Tensor &wsv, int64_t Sq, int64_t Skv, int64_t B,
-                     int64_t Hq, int64_t Hkv, int64_t window_left, double softmax_scale,
-                     int64_t n_split_req);
-
-void hk_attn_bwd_d128(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-                      const at::Tensor &o, const at::Tensor &dO, at::Tensor &dq, at::Tensor &dk,
-                      at::Tensor &dv, const at::Tensor &lse, at::Tensor &delta, at::Tensor &lneg,
-                      at::Tensor &wsk, at::Tensor &wsv, int64_t Sq, int64_t Skv, int64_t B,
-                      int64_t Hq, int64_t Hkv, int64_t window_left, double softmax_scale,
-                      int64_t n_split_req);
-
-void hk_attn_bwd_fused_d64(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-                           const at::Tensor &o, const at::Tensor &dO, at::Tensor &dq,
-                           at::Tensor &dk, at::Tensor &dv, at::Tensor &ws, const at::Tensor &lse,
-                           at::Tensor &delta, int64_t Sq, int64_t Skv, int64_t B, int64_t Hq,
-                           int64_t Hkv, int64_t window_left, double softmax_scale);
-
-void hk_attn_bwd_fused_d128(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-                            const at::Tensor &o, const at::Tensor &dO, at::Tensor &dq,
-                            at::Tensor &dk, at::Tensor &dv, at::Tensor &ws, const at::Tensor &lse,
-                            at::Tensor &delta, int64_t Sq, int64_t Skv, int64_t B, int64_t Hq,
-                            int64_t Hkv, int64_t window_left, double softmax_scale);
-
-int64_t hk_attn_dkdv_head_split(int64_t head_dim, int64_t Sq, int64_t Skv, int64_t B, int64_t Hq,
-                                int64_t Hkv, int64_t window_left);
-
-std::vector<int64_t> hk_attn_block_sizes(int64_t head_dim);
-
-#endif // BUILD_HIPKITTENS_BACKEND
 
 } // namespace primus_turbo::pytorch

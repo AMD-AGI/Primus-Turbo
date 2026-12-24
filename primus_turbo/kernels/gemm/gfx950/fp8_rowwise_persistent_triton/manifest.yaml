@@ -16,7 +16,8 @@ contract: >-
   layout, accumulated in fp32, every element of out overwritten. a and b may be views with any
   strides (an expanded operand is copied first); out is any view with positive strides that
   overlaps neither operand. Enqueued on torch's current stream, not synchronized. The first call
-  for a new launch configuration compiles with Triton. , and m, n or k outside [1, 16777216].
+  for a new launch configuration compiles with Triton. Outside
+  the claim: operands that are not on one GPU, and m, n or k outside [1, 16777216].
   Written and validated for gfx950; on another architecture it is outside its claim. A further
   entry, gemm_fp8_into, is the same product with what the harness has no form for: trans_a and
   trans_b flags (both may be set), E5M2 or mixed operands, and an out of bfloat16 or float16.

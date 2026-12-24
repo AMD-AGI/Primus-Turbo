@@ -21,8 +21,6 @@ from primus_turbo.pytorch.core.backend import (
 from primus_turbo.pytorch.core.low_precision import Float4QuantConfig
 from primus_turbo.pytorch.ops.gemm_fp4 import _fp4_gemm_backend, gemm_fp4
 from primus_turbo.pytorch.ops.grouped_gemm_fp4 import grouped_gemm_fp4
-from primus_turbo.pytorch.ops.grouped_mlp_fp4 import grouped_mlp_fp4
-from primus_turbo.pytorch.ops.mlp_fp4 import mlp_fp4
 from tests.pytorch.ops.determinism_helper import require_gfx950, require_mxfp4
 
 _SHAPE = (512, 1024, 1024)  # M, N, K
@@ -65,21 +63,6 @@ def test_preshuffle_with_aiter_or_no_backend_is_accepted():
 
 def _one_by_one():
     return torch.zeros(1, 1), torch.zeros(1, 1), torch.zeros(1, 1)
-
-
-@pytest.mark.parametrize("backend", [BackendType.AITER, BackendType.HIPBLASLT, BackendType.FLYDSL])
-def test_ops_that_pick_their_own_backends_reject_default_backend(backend):
-    """grouped_gemm_fp4, mlp_fp4 and grouped_mlp_fp4 do not read the field: a shared config must
-    not silently ignore it (the grouped FP8 ops reject Float8QuantConfig.default_backend alike)."""
-    config = Float4QuantConfig(default_backend=backend)
-    x, w1, w2 = _one_by_one()
-    lens = torch.ones(1, dtype=torch.int64)
-    with pytest.raises(ValueError, match="grouped_gemm_fp4"):
-        grouped_gemm_fp4(x, w1.unsqueeze(0), lens, config=config)
-    with pytest.raises(ValueError, match="mlp_fp4"):
-        mlp_fp4(x, w1, w2, config=config)
-    with pytest.raises(ValueError, match="grouped_mlp_fp4"):
-        grouped_mlp_fp4(x, w1.unsqueeze(0), w2.unsqueeze(0), lens, torch.ones(1), config=config)
 
 
 def test_fx_repr_hash_and_equality():
@@ -189,3 +172,14 @@ def test_a_default_backend_that_cannot_run_the_shape_falls_back(dispatch_state):
     assert sum(choices.values()) == 3
     assert any(source == "fallback" for _, source in choices), choices
     assert not any(backend == "FLYDSL" for backend, _ in choices), choices
+
+
+@pytest.mark.parametrize("backend", [BackendType.AITER, BackendType.HIPBLASLT, BackendType.FLYDSL])
+def test_grouped_gemm_fp4_rejects_default_backend(backend):
+    """grouped_gemm_fp4 does not read the field: a shared config must
+    not silently ignore it (the grouped FP8 ops reject Float8QuantConfig.default_backend alike)."""
+    config = Float4QuantConfig(default_backend=backend)
+    x, w1, _ = _one_by_one()
+    lens = torch.ones(1, dtype=torch.int64)
+    with pytest.raises(ValueError, match="grouped_gemm_fp4"):
+        grouped_gemm_fp4(x, w1.unsqueeze(0), lens, config=config)

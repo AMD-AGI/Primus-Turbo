@@ -11,15 +11,15 @@ shapes:
 contract: >-
   gemm_fp8_nt, gemm_fp8_nn and gemm_fp8_tn(a, a_scale_inv, b, b_scale_inv, out) -> None, the
   kernel signature of gemm/_harness/gemm_fp8_tensorwise.py: 2-D torch tensors on one GPU, a and b
-  float8_e4m3fn, a_scale_inv and b_scale_inv float32 with one element, out [m, n] bfloat16 and
+  float8_e4m3fnuz, a_scale_inv and b_scale_inv float32 with one element, out [m, n] bfloat16 and
   preallocated; the scaled product of the layout, accumulated in fp32, every element of out
   overwritten. a and b may be views with any strides (an expanded operand is copied first); out is
   any view with positive strides that overlaps neither operand. Enqueued on torch's current
-  stream, not synchronized. The first call for a new launch configuration compiles with Triton. ,
-  and m, n or k outside [1, 16777216]. Written for gfx942; on another architecture it is outside
+  stream, not synchronized. The first call for a new launch configuration compiles with Triton. Outside
+  the claim: operands that are not on one GPU, and m, n or k outside [1, 16777216]. Written for gfx942; on another architecture it is outside
   its claim. Validated on gfx942 (MI300X). A further entry,
   gemm_fp8_into, is the same product with what the harness has no form for: trans_a and trans_b
-  flags (both may be set), E5M2 or mixed operands, an out of bfloat16, float16 or float32, and
+  flags (both may be set), E5M2 (fnuz) or mixed operands, an out of bfloat16, float16 or float32, and
   with beta=1 accumulation into out. A float32 out is not accurate to float32: the FP8 matrix
   instructions round their products (relative rms error about 1.5e-5 on gfx950).
 entry:

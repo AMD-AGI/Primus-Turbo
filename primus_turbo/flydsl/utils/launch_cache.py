@@ -65,12 +65,8 @@ _AOT = {}
 _FLYDSL_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _ROOT = os.path.dirname(os.path.dirname(_FLYDSL_DIR))
 # the switches that pick between implementations at import, whether or not a module imports them
-_AOT_SWITCHES = (
-    os.path.join(_ROOT, "primus_turbo", "common", "envs.py"),
-    os.path.join(_ROOT, "primus_turbo", "common", "flux.py"),
-)
-# flux.enabled(name) reads switches by a name no source spells out
-_AOT_ENV_PREFIXES = ("FLUX_", "PRIMUS_", "PT_")
+_AOT_SWITCHES = (os.path.join(_ROOT, "primus_turbo", "common", "envs.py"),)
+_AOT_ENV_PREFIXES = ("PRIMUS_",)
 _AOT_FAILED = set()
 # launcher -> (signature, positions of its trace-time arguments, default of each parameter)
 _SPECS = {}

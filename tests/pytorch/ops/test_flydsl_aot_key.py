@@ -76,4 +76,4 @@ def test_kernel_sources_leave_out_unrelated_kernels():
     sources = launch_cache._sources_of(os.path.join(flydsl, "fused_collective_gemm", "a2a_gemm_kernel.py"))
     assert os.path.join(flydsl, "utils", "launch_cache.py") in sources
     assert os.path.join(flydsl, "attention", "flash_attn_bwd_stock.py") not in sources
-    assert os.path.join(flydsl, "gemm", "gemm_mxfp4_kernel_stock.py") not in sources
+    assert os.path.join(flydsl, "gemm", "gemm_mxfp4_kernel.py") not in sources

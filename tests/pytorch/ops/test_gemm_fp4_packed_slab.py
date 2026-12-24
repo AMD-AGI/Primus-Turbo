@@ -23,9 +23,9 @@ import torch
 
 pytest.importorskip("flydsl")
 
-from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel_stock as G  # noqa: E402
+from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel as G  # noqa: E402
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity  # noqa: E402
-from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl_stock as S  # noqa: E402
+from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as S  # noqa: E402
 
 B = S.GEMMFP4FlyDSLBackend
 

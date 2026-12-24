@@ -80,9 +80,9 @@ def test_the_tree_matches_the_manifests():
 
 
 def test_has():
-    assert capabilities.has("mega_moe.bf16", arch="gfx1250")
-    assert capabilities.has("mega_moe.bf16", arch="gfx1250:sramecc+:xnack-")
-    assert not capabilities.has("mega_moe.bf16", arch="gfx000")
+    assert capabilities.has("gemm.flydsl.bf16", arch="gfx1250")
+    assert capabilities.has("gemm.flydsl.bf16", arch="gfx1250:sramecc+:xnack-")
+    assert not capabilities.has("gemm.flydsl.bf16", arch="gfx000")
     assert not capabilities.has("no.such.feature", arch="gfx1250")
     table = capabilities.features("gfx1250")
     assert set(table) == set(gfx1250.FEATURES)
@@ -95,28 +95,13 @@ def test_has():
 
 
 def test_a_feature_naming_something_unlisted_reads_false(monkeypatch):
-    monkeypatch.setitem(gfx1250.FEATURES, "attention.flydsl.mha", ("no.such.family",))
-    assert not capabilities.has("attention.flydsl.mha", arch="gfx1250")
+    monkeypatch.setitem(gfx1250.FEATURES, "gemm.flydsl.mxfp8", ("no.such.family",))
+    assert not capabilities.has("gemm.flydsl.mxfp8", arch="gfx1250")
 
 
-def test_what_older_primus_releases_probe_is_still_there():
-    """Primus releases that predate primus_turbo.capabilities look for two directories and import one
-    function from one module path. Whoever moves one of them switches a feature off there without an
-    error (keep an alias or a stub for a release)."""
-    flydsl = _PKG_DIR / "flydsl"
-    assert (flydsl / "attention" / "gfx1250").is_dir()
-    assert (flydsl / "mega" / "gfx1250").is_dir()
-    old = flydsl / "grouped_gemm" / "grouped_gemm_bf16_kernel_gfx1250.py"
-    assert old.is_file() and "grouped_gemm_bf16_variable_k_accum_supported" in old.read_text()
-
-
-def test_the_legacy_list_only_gets_shorter():
-    """New gfx1250 kernels go in <op>/gfx1250/ (CONTRIBUTING.md). The layout check reports an entry that
-    exempts nothing; that nothing is added is held here."""
-    assert set(getattr(gfx1250, "LEGACY_TAGGED", ())) <= {
-        "primus_turbo/flydsl/attention/gfx1250_sparse_mla/",
-        "primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py",
-    }
+def test_no_tagged_name_sits_outside_a_gfx1250_directory():
+    """gfx1250 code goes in a gfx1250/ directory (CONTRIBUTING.md); the layout check reports the rest."""
+    assert not getattr(gfx1250, "LEGACY_TAGGED", ())
 
 
 def _arch_packages():
@@ -129,7 +114,7 @@ def _arch_packages():
 
 def test_the_arch_packages_are_found():
     # the list of the next test is read from the tree: an empty one would run no test
-    today = {"flydsl/attention/gfx1250", "flydsl/quantization/gfx1250"}
+    today = {"flydsl/quantization/gfx1250"}
     assert today <= set(_arch_packages())
 
 
@@ -142,24 +127,24 @@ def test_an_arch_package_module_imports_nothing(package):
 
 
 def test_a_missing_module_reads_false(monkeypatch):
-    monkeypatch.setitem(gfx1250.KERNELS, "attention.mha", "primus_turbo.flydsl.attention.no_such_package")
-    assert not capabilities.has("attention.flydsl.mha", arch="gfx1250")
-    assert capabilities.has("mega_moe.bf16", arch="gfx1250")
+    monkeypatch.setitem(gfx1250.KERNELS, "gemm.mxfp8.dense", "primus_turbo.kernels.gemm.no_such_package")
+    assert not capabilities.has("gemm.flydsl.mxfp8", arch="gfx1250")
+    assert capabilities.has("gemm.flydsl.bf16", arch="gfx1250")
 
 
 def test_default_arch_is_the_current_device(monkeypatch):
     monkeypatch.setattr(arch, "device_arch", lambda device=None: "gfx1250")
-    assert capabilities.has("mega_moe.bf16")
-    assert capabilities.features()["mega_moe.bf16"]
+    assert capabilities.has("gemm.flydsl.bf16")
+    assert capabilities.features()["gemm.flydsl.bf16"]
     monkeypatch.setattr(arch, "device_arch", lambda device=None: "")
-    assert not capabilities.has("mega_moe.bf16")
+    assert not capabilities.has("gemm.flydsl.bf16")
     assert capabilities.features() == {}
 
 
 def test_cli(capsys):
-    assert capabilities._main(["--arch", "gfx1250", "mega_moe.bf16", "attention.flydsl.mha"]) == 0
+    assert capabilities._main(["--arch", "gfx1250", "gemm.flydsl.bf16", "gemm.flydsl.mxfp8"]) == 0
     assert capsys.readouterr().out.split() == ["True", "True"]
-    assert capabilities._main(["--arch", "gfx1250", "mega_moe.bf16", "no.such.feature"]) == 1
+    assert capabilities._main(["--arch", "gfx1250", "gemm.flydsl.bf16", "no.such.feature"]) == 1
     assert capsys.readouterr().out.split() == ["True", "False"]
     assert capabilities._main(["--arch", "gfx1250"]) == 0
     lines = capsys.readouterr().out.splitlines()
@@ -171,7 +156,7 @@ def test_the_query_imports_neither_torch_nor_a_kernel():
     # on a kernel module's import.
     code = (
         "import sys; from primus_turbo import capabilities; "
-        "assert capabilities.has('mega_moe.bf16', arch='gfx1250'); "
+        "assert capabilities.has('gemm.flydsl.bf16', arch='gfx1250'); "
         "bad = [m for m in sys.modules if m == 'torch' or m.startswith(('flydsl', 'primus_turbo.flydsl'))]; "
         "assert not bad, bad"
     )

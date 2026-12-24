@@ -382,8 +382,7 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
     # Launch the FlyDSL MXFP4 dense GEMMs for running alongside a collective (an FSDP / ZeRO
     # all-gather, a gradient reduce-scatter) rather than for an idle GPU: the 256-wide N tile on
     # every shape, never the 192-wide one that fills the last dispatch round of an idle GPU.
-    # Same bits either way; the other backends ignore it. The Flux P3 variant has no narrow N
-    # tile; both options are ignored there.
+    # Same bits either way; the other backends ignore it. 
     use_contention_aware_launch: bool = False
     default_backend: Optional[BackendType] = None
 

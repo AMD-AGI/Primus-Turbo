@@ -1128,7 +1128,7 @@ def test_mxfp4_2d_block_weight_one_pass_matches_hip(shape):
     weight shapes, including K = 2880, whose padded tile (Kp = 2944) is partly pad."""
     _load_mxfp4_flydsl_kernel(require_gfx950=True)
     # The stock module directly: it is the one that dispatches 2D-block weights to wq2d.
-    from primus_turbo.flydsl.quantization import mxfp4_quant_kernel_stock as kernel
+    from primus_turbo.flydsl.quantization import mxfp4_quant_kernel as kernel
 
     recipe = ScalingRecipe(use_2d_block=True)
     N, K = shape[-2], shape[-1]

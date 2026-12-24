@@ -18,7 +18,5 @@ BATCHING_TABLE: Dict[Primitive, Any] = {}
 # Import primitives to register them
 from . import (  # noqa: F401
     grouped_gemm,
-    moe,  # noqa: F401
-    normalization,
     quantization,
 )

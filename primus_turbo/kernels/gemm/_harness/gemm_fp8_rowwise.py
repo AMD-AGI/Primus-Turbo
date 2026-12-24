@@ -11,7 +11,7 @@ Kernel signature (``frameworks: [pytorch]``, ``abi: python``)::
 
     fn(a, a_scale_inv, b, b_scale_inv, out) -> None
 
-``a`` and ``b`` are 2-D torch tensors of dtype ``torch.float8_e4m3fn`` on one GPU, with the shapes
+``a`` and ``b`` are 2-D torch tensors of dtype E4M3 (``_fp8.e4m3``) on one GPU, with the shapes
 of the layout (``LAYOUTS``); ``a_scale_inv`` is float32 of shape ``(m,)``, one factor for each
 vector of ``a`` along ``k``, and ``b_scale_inv`` float32 of shape ``(n,)``, one for each vector of
 ``b`` along ``k``; ``out`` is bfloat16, preallocated and overwritten. The kernel is enqueued on
@@ -48,7 +48,6 @@ PROTOCOL = {
     "rounds": 9,
     "order": "interleaved, reversed every other round",
 }
-FP8_MAX = 448.0  # the largest finite E4M3 value
 
 
 def _precision(precision):
@@ -66,7 +65,7 @@ def _k_axis(layout, operand):
 
 def quantize(x, k_axis):
     """``(x_fp8, scale_inv)``: every vector of ``x`` along ``k_axis`` scaled so that its largest
-    magnitude is ``FP8_MAX`` and rounded to E4M3, and the float32 factors, one per vector."""
+    magnitude is the largest finite E4M3 value and rounded to E4M3, and the float32 factors, one per vector."""
     scale_inv = _fp8.scale_of(x.abs().amax(dim=k_axis, keepdim=True))
     return _fp8.to_fp8(x, scale_inv), scale_inv.reshape(-1).contiguous()
 

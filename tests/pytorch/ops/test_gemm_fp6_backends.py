@@ -37,7 +37,6 @@ from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     mxfp6_pack_layout,
     quantize_mxfp6_col,
     quantize_mxfp6_dual,
-    quantize_mxfp6_fused_dual,
     quantize_mxfp6_row,
     tag_mxfp6_pack,
 )
@@ -195,7 +194,6 @@ def test_packers_tag_their_blobs_and_the_tag_reaches_the_gemm_custom_op():
         row_s,
         col,
         col_s,
-        *quantize_mxfp6_fused_dual(x)[:4],
     )
     assert all(mxfp6_pack_layout(t) == "aiter" for t in packs)
     gemm_fp6_impl(row, row_s, row, row_s, 256, 256, 256, torch.bfloat16, MX)  # an aiter-tagged pair runs

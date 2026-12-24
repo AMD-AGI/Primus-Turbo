@@ -40,11 +40,11 @@ provenance:
   upstream_paths:
     - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel.py
     - primus_turbo/flydsl/gemm/gemm_bf16_kernel.py
-    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/flydsl/utils/gemm_helper.py
   changes: >-
     src/kernel.py is grouped_gemm_bf16_kernel.py reduced to the NT forward (the variable-K, wgrad
     and NN kernels and the launch wrappers removed); src/tile_gemm.py is gemm_bf16_kernel.py and
-    src/gemm_helper.py is gemm_helper_stock.py, both unchanged except for imports; the
+    src/gemm_helper.py is gemm_helper.py, both unchanged except for imports; the
     environment-selected gemm_helper (stock or flux) is replaced by the stock variant;
     src/entry.py is new
   license: Apache-2.0

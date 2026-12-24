@@ -21,10 +21,10 @@ import inspect
 import pytest
 import torch
 
-from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel_stock as G4
+from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel as G4
 from primus_turbo.flydsl.gemm import gemm_mxfp6_hybrid_kernel as K6
 from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_op
-from primus_turbo.flydsl.utils import gemm_helper_stock as gemm_helper
+from primus_turbo.flydsl.utils import gemm_helper as gemm_helper
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -32,7 +32,7 @@ from primus_turbo.pytorch.core.backend import (
 )
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity
 from primus_turbo.pytorch.core.utils import is_gfx950
-from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl_stock as fp4
+from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as fp4
 from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as impl
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     mxfp6_pack_sizes,

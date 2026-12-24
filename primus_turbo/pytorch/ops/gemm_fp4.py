@@ -33,9 +33,7 @@ __all__ = ["gemm_fp4", "GEMM_FP4_KEPT_OPS"]
 
 # Keep list for selective activation checkpointing: the forward GEMM of ``gemm_fp4`` as an op name in torch's
 # ``namespace::name`` form. A policy that keeps this op's output recomputes only the quantize kernels, not the GEMM.
-# The forward GEMM runs through the op under torch.compile, and eagerly with one exception: the packed-scale (P3)
-# implementation with host dispatch on (``FLUX_FP4_DISPATCH=host_dispatch`` or ``FLUX_FP4_HOST_DISPATCH=1``) skips the
-# dispatcher on eager calls, so an eager keep policy does not see that GEMM and recomputes it.
+# The forward GEMM runs through the op eagerly and under torch.compile.
 GEMM_FP4_KEPT_OPS = ("primus_turbo::gemm_fp4_impl",)
 
 

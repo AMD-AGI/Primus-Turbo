@@ -50,13 +50,15 @@ def _chiplet_transform_chunked(
     return chunk_idx * NUM_XCDS * CHUNK_SIZE + xcd * CHUNK_SIZE + pos_in_chunk
 
 
-def offline_select_fp8(M, N, K, s_ak, s_bk):
+def offline_select_fp8(M, N, K, s_ak, s_bk, narrow=False):
     """FP8 config selection from MI300X bench data (out_fp8_gemm_persistent_full.yaml, 184 entries).
 
     Stride → layout:
       TN (trans_a=False, trans_b=True):  s_ak=1, s_bk=1   → C = A @ B^T
       TT (trans_a=False, trans_b=False): s_ak=1, s_bk≠1   → C = A @ B
       NT (trans_a=True,  trans_b=False): s_ak≠1, s_bk≠1   → C = A^T @ B
+
+    ``narrow`` halves the tiles in N, for a launch whose 256 x 256 tiles do not fit in the LDS.
 
     Returns (BM, BN, BK, GM, NUM_SMS, CHUNK, CA, CB).
     """
@@ -73,6 +75,8 @@ def offline_select_fp8(M, N, K, s_ak, s_bk):
     # quadruples tile count for CU utilisation (448→1792)
     if is_tn and tiles_n <= 14 and tiles_m >= 32:
         BM, BN, BK = 128, 128, 128
+    elif narrow:
+        BN = 128
 
     # Recalculate tiles with actual block sizes
     tiles_m = (M + BM - 1) // BM
@@ -275,8 +279,11 @@ def launch(
     s_ak = A_view.stride(1)
     s_bk = B_view.stride(0)
 
+    # Accumulating reads ``out`` through the LDS as well, unless its tiles are whole and dense: 256 x 256 of
+    # them do not fit in the 64 KB of gfx942.
+    narrow = accumulate and (M % 256 != 0 or N % 256 != 0 or out.stride(1) != 1)
     block_m, block_n, block_k, group_m, num_sms, chunk_size, cache_a, cache_b = offline_select_fp8(
-        M, N, K, s_ak, s_bk
+        M, N, K, s_ak, s_bk, narrow
     )
     waves_per_eu = 0
     # A gradient accumulated into an fp32 buffer keeps the tiles of the 16-bit output it is.

@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""MXFP8 (MX_BLOCKWISE) through the op layer on gfx1250: gemm_fp8, grouped_gemm_fp8 and grouped_mlp_fp8 on the FlyDSL
+"""MXFP8 (MX_BLOCKWISE) through the op layer on gfx1250: gemm_fp8 and grouped_gemm_fp8 on the FlyDSL
 MX kernels and their one operand layout (``ops.utils.MX_A`` / ``MX_B`` / ``MX_W``). On the card, against BF16 and
 the fp32 emulation of the recipe; host-only, on a faked arch: what gfx1250 refuses or leaves to upstream's path."""
 
@@ -46,17 +46,14 @@ from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.ops import (
     gemm_fp8,
     grouped_gemm_fp8,
-    moe_gather,
     mx_wgrad_accum_supported,
 )
-from primus_turbo.pytorch.ops.grouped_mlp_fp8 import grouped_mlp_fp8
 from primus_turbo.pytorch.ops.utils import MX_A, MX_B, MX_W, mx1250_recipes
 from tests.pytorch.ref.mxfp8_ref import dequant, quant_2d, quant_dual, snr_db
 
 # the modules (``primus_turbo.pytorch.ops`` re-exports the functions under the same names)
 gemm_fp8_mod = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
 grouped_gemm_fp8_mod = importlib.import_module("primus_turbo.pytorch.ops.grouped_gemm_fp8")
-grouped_mlp_fp8_mod = importlib.import_module("primus_turbo.pytorch.ops.grouped_mlp_fp8")
 
 on_gfx1250 = pytest.mark.skipif(
     not (torch.cuda.is_available() and is_gfx1250()), reason="gfx1250 MXFP8 kernels"
@@ -288,13 +285,6 @@ def _mlp_bf16(x, w1, w2, lens, probs):
     return torch.cat(out)
 
 
-def _mlp(x, w1, w2, lens, probs, fuse=None):
-    return grouped_mlp_fp8(
-        x, w1, w2, lens, probs, trans_w1=True, trans_w2=True, config=MX, activation="silu",
-        fuse_wgrad_accum_pattern=fuse,
-    )  # fmt: skip
-
-
 def _check_grouped_gemm(shape, skew, config, backend, snr_min=25):
     """fc1-shaped grouped_gemm_fp8: y / dx / dw against per-expert BF16 GEMMs, on ``backend``'s grouped GEMMs."""
     G, M, H, I = shape
@@ -333,119 +323,6 @@ def test_grouped_gemm_upstream_path():
     _check_grouped_gemm(TOY, True, _config(Format.HYBRID), "TRITON", snr_min=20)
 
 
-@on_gfx1250
-@pytest.mark.parametrize("shape, skew", _cases([False, True], dsv3=(True,)))
-def test_grouped_mlp(shape, skew):
-    """grouped_mlp_fp8 (the GLU and its gradient fused with the dual quantization of their results): y and every
-    gradient against BF16."""
-    x, w1, w2, probs, dy, lens = _mlp_data(shape, skew)
-    leaves, refs = _leaves(x, w1, w2, probs), _leaves(x, w1, w2, probs)
-    y = _mlp(leaves[0], leaves[1], leaves[2], lens, leaves[3])
-    y.backward(dy)
-    ref_y = _mlp_bf16(*refs[:3], lens, refs[3])
-    ref_y.backward(dy)
-    _check("y", y, ref_y, 20)
-    for name, got, ref in zip(("dx", "dw1", "dw2", "dprobs"), leaves, refs):
-        _check(name, got.grad, ref.grad, 20)
-
-
-@on_gfx1250
-@pytest.mark.parametrize(
-    "shape, main_grad_dtype", _cases([torch.bfloat16, torch.float32], dsv3=(torch.float32,))
-)
-def test_grouped_mlp_cached(shape, main_grad_dtype):
-    """The experts as a framework runs them: w1 / w2 cached by ``create_quantized_weight``, the wgrads accumulated
-    into main_grad. y / dx / dprobs are bitwise those of plain weights (the same operands); each main_grad increment
-    against the plain run's dw (one rounding against two) and BF16."""
-    x, w1, w2, probs, dy, lens = _mlp_data(shape)
-
-    def run(wa, wb, fuse):
-        xl, pl = _leaves(x, probs)
-        y = _mlp(xl, wa, wb, lens, pl, fuse)
-        y.backward(dy)
-        return y, xl.grad, pl.grad
-
-    plain = _leaves(w1, w2)
-    ref = run(*plain, None)
-    cached = [_cached(w, main_grad_dtype) for w in (w1, w2)]
-    main_grad0 = [p.data.main_grad.clone() for p in cached]
-    for name, a, b in zip(("y", "dx", "dprobs"), run(*cached, "megatron"), ref):
-        assert torch.equal(a, b), name
-    bf = _leaves(x, w1, w2, probs)
-    _mlp_bf16(*bf[:3], lens, bf[3]).backward(dy)
-    for name, p, g0, dw, dw_bf in zip(("dw1", "dw2"), cached, main_grad0, plain, bf[1:3]):
-        assert p.data.grad_added_to_main_grad, name
-        inc = p.data.main_grad.double() - g0.double()
-        assert snr_db(inc, dw.grad) >= 40, f"{name}: main_grad increment vs the unfused wgrad"
-        _check(name, inc, dw_bf.grad, 20)
-
-
-def _first_write_case(kind):
-    """``two_microbatches(fill)`` of the expert MLP or the dense linear: the fp32 main_grads, filled with ``fill``
-    first, after two fused wgrads."""
-    if kind == "mlp":
-        x, w1, w2, probs, dy, lens = _mlp_data(TOY)
-        weights = (w1, w2)
-
-        def run(cached):
-            xl, pl = _leaves(x, probs)
-            _mlp(xl, *cached, lens, pl, "megatron").backward(dy)
-
-    else:
-        x, w, dy = _dense_data(512, 1536, 1024)
-        weights = (w,)
-
-        def run(cached):
-            out = gemm_fp8(x.clone().requires_grad_(), *cached, trans_b=True, out_dtype=BF16, config=MX,
-                           fuse_bgrad_accum_pattern="megatron")  # fmt: skip
-            out.backward(dy)
-
-    def two_microbatches(fill, after_first=lambda main_grads: None):
-        cached = [_cached(w, torch.float32) for w in weights]
-        main_grads = [p.data.main_grad for p in cached]
-        for main_grad in main_grads:
-            main_grad.fill_(fill)
-        run(cached)
-        after_first(main_grads)
-        run(cached)
-        return main_grads
-
-    return two_microbatches
-
-
-@on_gfx1250
-@pytest.mark.parametrize("kind", ["mlp", "linear"])
-def test_fused_wgrad_first_write(first_write, kind):
-    """The first fused wgrad after the consumer's ``begin_step`` replaces an fp32 main_grad, whatever it held, and
-    the next one accumulates: bitwise two micro-batches accumulated into a zeroed main_grad, the slices logged as
-    first-write ones. Without a consumer every wgrad accumulates."""
-    two_microbatches = _first_write_case(kind)
-    ref, kept = two_microbatches(0.0), two_microbatches(3.0)
-    assert not any(torch.equal(a, b) for a, b in zip(kept, ref)), "no consumer: the old sum stays"
-    first_write.begin_step()
-    got = two_microbatches(3.0)
-    assert all(torch.equal(a, b) for a, b in zip(got, ref))
-    first_write.begin_step()
-    assert {(g.data_ptr(), g.numel(), g.dtype) for g in got} <= first_write.first_write_slices()
-
-
-@on_gfx1250
-def test_fused_wgrad_merged(first_write, monkeypatch):
-    """``PRIMUS_TURBO_WGRAD_ACCUM_MERGE=2`` under a consumer that announces two writes per step: the first
-    micro-batch's expert wgrads are held, the second runs both as one GEMM per weight, whose sums are those of the
-    two separate GEMMs up to the order of the fp32 additions."""
-    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_MERGE", "2")
-    two_microbatches = _first_write_case("mlp")
-    ref = two_microbatches(0.0)  # no consumer: nothing is held
-
-    def held(main_grads):
-        assert all((g == 3.0).all() for g in main_grads), "written before the step's last micro-batch"
-
-    first_write.begin_step(writes_per_step=2)
-    for got, want in zip(two_microbatches(3.0, held), ref):
-        assert snr_db(got, want) >= 100
-
-
 def _combine(rows, order, k):
     """Each token's k permuted rows summed in a fixed order (fp32): a deterministic unpermute / permute backward."""
     return rows.float().index_select(0, order).view(-1, k, rows.shape[1]).sum(1).to(rows.dtype)
@@ -466,80 +343,9 @@ class _Permute(torch.autograd.Function):
         return _combine(grad, ctx.order, ctx.k), None, None, None, None
 
 
-class _Unpermute(torch.autograd.Function):
-    """Stand-in for a framework's MoE unpermute: claims the MLP's output; its backward defers dOut's gather."""
-
-    @staticmethod
-    def forward(ctx, y, d2s, row_id_map, order, k, T, E):
-        ctx.plan = moe_gather.claim_backward_gather_output(y, row_id_map, None, None, T, E, y.shape[1])
-        ctx.d2s = d2s
-        return _combine(y, order, k)
-
-    @staticmethod
-    def backward(ctx, dout):
-        lazy = moe_gather.make_backward_gather(dout.contiguous(), ctx.plan) if ctx.plan is not None else None
-        grad = lazy if lazy is not None else dout.index_select(0, ctx.d2s.long())
-        return grad, None, None, None, None, None, None
-
-
-@on_gfx1250
-@pytest.mark.parametrize(
-    "shape, skew", _cases([False, True], dsv3=(True,), toy=(257, 512, 256, 24), big=(8192, 7168, 2048, 32))
-)
-def test_grouped_mlp_permute_handoff(shape, skew, monkeypatch):
-    """A framework's MoE permute -> grouped_mlp_fp8 -> unpermute with the permute handed over (ops/moe_gather.py;
-    top-8 over 24 or 32 experts): x and dOut are quantized straight from the token rows through dest2src, and the
-    output and every gradient are bitwise those of the materialized permute."""
-    (T, H, I, E), k = shape, 8
-    g = torch.Generator(device="cuda").manual_seed(T + H)
-    if skew:  # hot experts, empty ones
-        w = torch.rand(E, generator=g, device="cuda") ** 4
-        w[3:9] = 0
-        experts = torch.multinomial(w.expand(T, E), k, generator=g)
-    else:
-        experts = (torch.arange(T, device="cuda")[:, None] + (E // k) * torch.arange(k, device="cuda")) % E
-    rmap = torch.zeros(T, E, dtype=torch.bool, device="cuda").scatter_(1, experts, True)
-    probs = (0.1 + torch.rand(T, E, generator=g, device="cuda")) * rmap
-    e_idx, t_idx = rmap.T.nonzero(as_tuple=True)  # the permuted rows: expert-major, tokens in order
-    d2s, pprobs = t_idx.to(torch.int32), probs[t_idx, e_idx]
-    order = torch.argsort(t_idx, stable=True)  # each token's permuted rows, in expert order
-    lens = rmap.sum(0)
-    row_id_map = torch.zeros(T, 2 * E + 1, dtype=torch.int32, device="cuda")
-    x, dout = _randn(T, H, seed=1), _randn(T, H, seed=4)
-    w1, w2 = _randn(E, 2 * I, H, scale=H**-0.5, seed=2), _randn(E, H, I, scale=I**-0.5, seed=3)
-
-    gathered, quant = [], grouped_mlp_fp8_mod.grouped_quantize_fp8_with_trans
-    monkeypatch.setattr(
-        grouped_mlp_fp8_mod,
-        "grouped_quantize_fp8_with_trans",
-        lambda *a, **kw: gathered.append(kw.get("dest2src") is not None) or quant(*a, **kw),
-    )
-
-    def run(handoff):
-        leaves = _leaves(x, w1, w2, pprobs)
-        xp = _Permute.apply(leaves[0], d2s, order, k, handoff)
-        if handoff:
-            moe_gather.register_permuted_activation_seam(
-                xp, leaves[0].detach(), d2s, pprobs, row_id_map, fuse_backward_permute_quant=True
-            )
-        y = _mlp(xp, leaves[1], leaves[2], lens, leaves[3])
-        out = _Unpermute.apply(y, d2s, row_id_map, order, k, T, E) if handoff else _combine(y, order, k)
-        out.backward(dout)
-        return [out] + [t.grad for t in leaves]
-
-    ref = run(False)
-    assert gathered == [False, False]
-    gathered.clear()
-    got = run(True)
-    assert gathered == [True, True], f"the handoff did not run (dest2src per quantization: {gathered})"
-    assert not moe_gather._PERMUTED_ACTIVATION_SEAM_TABLE and not moe_gather._BACKWARD_GATHER_OUTPUTS
-    for name, a, b in zip(("out", "dx", "dw1", "dw2", "dprobs"), got, ref):
-        assert torch.equal(a, b), name
-
-
 # ------------------------------------------------------------------------------------- host-only, on a faked arch
 
-_OPS = (gemm_fp8_mod, grouped_gemm_fp8_mod, grouped_mlp_fp8_mod)
+_OPS = (gemm_fp8_mod, grouped_gemm_fp8_mod)
 
 
 @pytest.fixture
@@ -638,46 +444,6 @@ def _param(*shape, main_grad_dtype=torch.float32, offset=0):
     p.main_grad = torch.zeros(p.numel() + offset, dtype=main_grad_dtype)[offset:].view(shape)
     p.grad_added_to_main_grad = False
     return p
-
-
-def test_gfx1250_ops_refuse_up_front(arch, monkeypatch):
-    """gemm_fp8, grouped_mlp_fp8 and create_quantized_weight raise that error before anything is quantized. So do
-    the two ops for a main_grad the fused wgrad cannot add into, before the weight is marked."""
-    arch("gfx1250")
-    for mod in _OPS:
-        for name in ("quantize_mxfp8_impl", "grouped_quantize_fp8_with_trans", "quantize_fp8_with_trans"):
-            if hasattr(mod, name):
-                monkeypatch.setattr(mod, name, lambda *a, **k: pytest.fail("quantized before the check"))
-    hybrid, lens, offs = _config(Format.HYBRID), torch.tensor([16, 16]), torch.tensor([0, 16, 32])
-    x, w = _empty(32, 64), _empty(64, 64)
-    w1, w2, probs = _empty(2, 256, 64), _empty(2, 64, 128), torch.empty(32)
-    mlp = dict(group_offs=offs, trans_w1=True, trans_w2=True, activation="silu", out_dtype=BF16)
-    calls = (
-        lambda: gemm_fp8(x, w, trans_b=True, out_dtype=BF16, config=hybrid),
-        # the fused GLU's own shape rule (its activation is not padded): I = 64
-        lambda: grouped_mlp_fp8(x, _empty(2, 128, 64), _empty(2, 64, 64), lens, probs, config=MX, **mlp),
-        lambda: create_quantized_weight(w, float8_e4m3, hybrid),
-    )
-    for call in calls:
-        with pytest.raises(NotImplementedError, match=REFUSED):
-            call()
-
-    dense = dict(trans_b=True, out_dtype=BF16, config=MX, fuse_bgrad_accum_pattern="megatron")
-    fused = dict(config=MX, fuse_wgrad_accum_pattern="megatron", **mlp)
-    accum = (
-        lambda ws: gemm_fp8(x, ws[0], **dense),
-        lambda ws: grouped_mlp_fp8(x, *ws[1:], lens, probs, **fused),
-    )
-    # a main_grad at an element offset into a flat gradient buffer (data_ptr % 16 = 4); then an aligned one under a
-    # per-op auto-tune request, whose tuner would run the accumulation on main_grad
-    for offset in (1, 0):
-        ws = [_param(*t.shape, offset=offset) for t in (w, w1, w2)]
-        for call in accum:
-            with pytest.raises(NotImplementedError, match="main_grad that is bf16 or fp32"):
-                call(ws)
-        assert not any(p.grad_added_to_main_grad for p in ws), "a weight was marked before the check"
-        for grouped in (False, True):
-            _pin(monkeypatch, None, grouped, auto_tune=True)
 
 
 def test_gfx1250_view_refused(arch):
@@ -799,51 +565,6 @@ _QUANTIZERS = {"grouped_quantize_fp8_with_trans": 8, "quantize_fp8_with_trans": 
 _never = lambda what: lambda *a, **k: pytest.fail(what)  # noqa: E731
 
 
-def test_other_archs_keep_upstream_path(arch, monkeypatch):
-    """Off gfx1250 the three MXFP8 ops ask the quantizers for none of gfx1250's layouts, run none of its kernels and
-    do not look up the permute handoff (a registered placeholder is handed on as it is)."""
-    arch("gfx950")
-    lens, offs = torch.tensor([16, 16]), torch.tensor([0, 16, 32])
-    x, dy = _empty(32, 64).requires_grad_(), _empty(32, 64)
-    rec = _Recorder(
-        monkeypatch,
-        gemm_fp8_mod,
-        {"quantize_mxfp8_impl": 4},
-        gemm_fp8_impl=lambda *a, **k: _empty(64, 64),
-        mx1250_gemm_direct=_never("the gfx1250 direct path ran"),
-    )
-    square = _empty(64, 64).requires_grad_(), _empty(64, 64).requires_grad_()
-    gemm_fp8(*square, trans_b=True, out_dtype=BF16, config=MX).backward(_empty(64, 64))
-    assert rec.gfx1250() == [False] * 3  # a, b, grad_out
-
-    rec = _Recorder(
-        monkeypatch,
-        grouped_gemm_fp8_mod,
-        _QUANTIZERS,
-        grouped_gemm_fp8_impl=lambda *a, **k: _empty(32, 64),
-        grouped_gemm_fp8_variable_k_impl=lambda *a, **k: _empty(2, 64, 64),
-    )
-    grouped_gemm_fp8(x, _empty(2, 64, 64).requires_grad_(), lens, offs, trans_b=True, config=MX).backward(dy)
-    assert rec.gfx1250() == [False] * 3
-
-    w1, w2, probs = _empty(2, 256, 64).requires_grad_(), _empty(2, 64, 128).requires_grad_(), torch.empty(32)
-    wgrads = iter((_empty(2, 64, 128), _empty(2, 256, 64)))  # dw2, then dw1
-    rec = _Recorder(
-        monkeypatch,
-        grouped_mlp_fp8_mod,
-        _QUANTIZERS,
-        grouped_gemm_mxfp8_glu_impl=lambda *a, **k: (_empty(32, 256),) + (torch.empty(1),) * 4,
-        grouped_gemm_mxfp8_dglu_impl=lambda *a, **k: (torch.empty(32),) + (torch.empty(1),) * 4,
-        grouped_gemm_mxfp8_glu_gfx1250=_never("gfx1250's fused GLU ran"),
-        grouped_gemm_fp8_impl=lambda *a, **k: _empty(32, 64),
-        grouped_gemm_fp8_variable_k_impl=lambda *a, **k: next(wgrads),
-        lookup_permuted_activation_seam=_never("the permute handoff was looked up"),
-    )
-    mlp = dict(trans_w1=True, trans_w2=True, config=MX, activation="silu")
-    grouped_mlp_fp8(x, w1, w2, lens, probs, offs, **mlp).backward(dy)
-    assert rec.gfx1250() == [False] * 4  # x, w1, w2, grad_out
-
-
 def test_weight_cache_layout_by_arch(arch, monkeypatch):
     """create_quantized_weight (MXFP8): on gfx1250 both copies in its MX GEMM layout from one quantizer call, for a
     weight its MXFP8 ops take in that layout; else, and elsewhere, upstream's raw 2-D blocks."""
@@ -870,3 +591,61 @@ def test_weight_cache_layout_by_arch(arch, monkeypatch):
     arch("gfx950")
     create_quantized_weight(w, float8_e4m3, MX)
     assert generic == [RAW_W] * 4 and len(calls) == 2
+
+
+def test_gfx1250_ops_refuse_up_front(arch, monkeypatch):
+    """gemm_fp8 and create_quantized_weight raise that error before anything is quantized. So does
+    gemm_fp8 for a main_grad the fused wgrad cannot add into, before the weight is marked."""
+    arch("gfx1250")
+    for mod in _OPS:
+        for name in ("quantize_mxfp8_impl", "grouped_quantize_fp8_with_trans", "quantize_fp8_with_trans"):
+            if hasattr(mod, name):
+                monkeypatch.setattr(mod, name, lambda *a, **k: pytest.fail("quantized before the check"))
+    hybrid = _config(Format.HYBRID)
+    x, w = _empty(32, 64), _empty(64, 64)
+    calls = (
+        lambda: gemm_fp8(x, w, trans_b=True, out_dtype=BF16, config=hybrid),
+        lambda: create_quantized_weight(w, float8_e4m3, hybrid),
+    )
+    for call in calls:
+        with pytest.raises(NotImplementedError, match=REFUSED):
+            call()
+
+    dense = dict(trans_b=True, out_dtype=BF16, config=MX, fuse_bgrad_accum_pattern="megatron")
+    # a main_grad at an element offset into a flat gradient buffer (data_ptr % 16 = 4); then an aligned one under a
+    # per-op auto-tune request, whose tuner would run the accumulation on main_grad
+    for offset in (1, 0):
+        p = _param(*w.shape, offset=offset)
+        with pytest.raises(NotImplementedError, match="main_grad that is bf16 or fp32"):
+            gemm_fp8(x, p, **dense)
+        assert not p.grad_added_to_main_grad, "the weight was marked before the check"
+        for grouped in (False, True):
+            _pin(monkeypatch, None, grouped, auto_tune=True)
+
+
+def test_other_archs_keep_upstream_path(arch, monkeypatch):
+    """Off gfx1250 the MXFP8 ops ask the quantizers for none of gfx1250's layouts and run none of its
+    kernels."""
+    arch("gfx950")
+    lens, offs = torch.tensor([16, 16]), torch.tensor([0, 16, 32])
+    x, dy = _empty(32, 64).requires_grad_(), _empty(32, 64)
+    rec = _Recorder(
+        monkeypatch,
+        gemm_fp8_mod,
+        {"quantize_mxfp8_impl": 4},
+        gemm_fp8_impl=lambda *a, **k: _empty(64, 64),
+        mx1250_gemm_direct=_never("the gfx1250 direct path ran"),
+    )
+    square = _empty(64, 64).requires_grad_(), _empty(64, 64).requires_grad_()
+    gemm_fp8(*square, trans_b=True, out_dtype=BF16, config=MX).backward(_empty(64, 64))
+    assert rec.gfx1250() == [False] * 3  # a, b, grad_out
+
+    rec = _Recorder(
+        monkeypatch,
+        grouped_gemm_fp8_mod,
+        _QUANTIZERS,
+        grouped_gemm_fp8_impl=lambda *a, **k: _empty(32, 64),
+        grouped_gemm_fp8_variable_k_impl=lambda *a, **k: _empty(2, 64, 64),
+    )
+    grouped_gemm_fp8(x, _empty(2, 64, 64).requires_grad_(), lens, offs, trans_b=True, config=MX).backward(dy)
+    assert rec.gfx1250() == [False] * 3

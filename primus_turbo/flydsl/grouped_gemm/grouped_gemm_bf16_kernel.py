@@ -559,12 +559,6 @@ def _compile_grouped_bf16_wgrad(
 _COMPILED_GROUPED_GEMM_CACHE = {}
 
 
-@functools.lru_cache(maxsize=8)
-def _row_starts(total_m: int, block_m: int, device) -> torch.Tensor:
-    """Row index of every M block; depends on nothing but the shape, so it is built once."""
-    return torch.arange(0, total_m, block_m, device=device, dtype=torch.int64)
-
-
 def m_tile_upper_bound(total_m: int, block_m: int, groups: int) -> int:
     """Tiles the M axis can need, from the shape alone: cutting at expert boundaries costs at
     most one short tile per expert, so this holds for any group lengths."""
@@ -589,75 +583,6 @@ def build_m_tile_table(group_lens, group_offs, block_m: int, upper: int) -> torc
 
 def _ptr_only_view(t: torch.Tensor) -> torch.Tensor:
     return t.contiguous().view(torch.int32)
-
-
-def grouped_gemm_bf16_variable_k_flydsl_kernel(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    group_k_offsets: torch.Tensor,
-    masked_k: torch.Tensor = None,
-    out_dtype: torch.dtype = torch.bfloat16,
-    BLOCK_M: int = 256,
-    BLOCK_N: int = 256,
-    # An XCD remap reorders tiles across groups, so a skewed token count skews the per-XCD cost.
-    num_xcd: int = 8,
-    # Super-tile width in M blocks: co-resident workgroups share an A column slice.  Retune with the tile.
-    group_m: int = 4,
-    # Band-cyclic run length in tiles; it tracks co-residency rather than grid divisibility.
-    xcd_band: int = 32,
-    # CUs this launch may occupy; None/0 = the whole device, which keeps the tuned
-    # one-tile-per-WG launch. A real budget switches to a capped persistent grid.
-    cap_cu: int = 0,
-    trans_c: bool = False,
-) -> torch.Tensor:
-    """Variable-K grouped wgrad: out[g]=a[g_rows].T@b[g_rows], K=[offsets[g],offsets[g]+masked_k[g])."""
-    assert a.dim() == 2 and b.dim() == 2 and a.shape[0] == b.shape[0]
-    assert a.dtype in _F16 and b.dtype == a.dtype, f"16-bit float operands only, got {a.dtype}/{b.dtype}"
-    OUT_M = a.shape[1]
-    OUT_N = b.shape[1]
-    G = group_k_offsets.numel() - 1
-    out_fp16 = out_dtype == torch.float16
-    out_shape = (G, OUT_N, OUT_M) if trans_c else (G, OUT_M, OUT_N)
-    out = torch.empty(out_shape, device=a.device, dtype=out_dtype)
-    # index tables loaded as i64 in-kernel
-    offsets_i64 = group_k_offsets if group_k_offsets.dtype == torch.int64 else group_k_offsets.to(torch.int64)
-    # per-expert valid K length; default = padded span
-    if masked_k is None:
-        masked_k_i64 = (offsets_i64[1:] - offsets_i64[:-1]).contiguous()
-    else:
-        assert masked_k.numel() == G, f"masked_k len {masked_k.numel()} != G {G}"
-        masked_k_i64 = (masked_k if masked_k.dtype == torch.int64 else masked_k.to(torch.int64)).contiguous()
-    args = (
-        _ptr_only_view(a),
-        _ptr_only_view(b),
-        flyc.from_torch_tensor(out),
-        offsets_i64,
-        masked_k_i64,
-        OUT_M,
-        OUT_N,
-        torch.cuda.current_stream(),
-    )
-    key = (OUT_M, OUT_N, G, BLOCK_M, BLOCK_N, num_xcd, group_m, xcd_band, a.dtype, out_fp16, trans_c, cap_cu)
-    compiled = _COMPILED_GROUPED_GEMM_CACHE.get(key)
-    if compiled is None:
-        launch = _compile_grouped_bf16_wgrad(
-            OUT_M,
-            OUT_N,
-            G,
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=BLOCK_N,
-            num_xcd=num_xcd,
-            ab_ty=_ab_ty(a.dtype),
-            out_fp16=out_fp16,
-            trans_c=trans_c,
-            group_m=group_m,
-            xcd_band=xcd_band,
-            cap_cu=cap_cu,
-        )
-        compiled = flyc.compile(launch, *args)
-        _COMPILED_GROUPED_GEMM_CACHE[key] = compiled
-    compiled(*args)
-    return out
 
 
 _COMPILED_GROUPED_NT_CACHE = {}
@@ -778,62 +703,6 @@ def _compile_grouped_bf16_nt(
     return launch_grouped_nt
 
 
-def grouped_gemm_bf16_nt_flydsl_kernel(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    group_offs: torch.Tensor,
-    out_dtype: torch.dtype = torch.bfloat16,
-    BLOCK_M: int = 256,
-    BLOCK_N: int = 256,
-    # Super-tile width in row blocks, a power of two: co-resident workgroups share B column blocks.
-    GROUP_M: int = 4,
-    # Band-cyclic XCD partition: a compact patch of one expert's B slab, still sampling the token range.
-    num_xcd: int = 8,
-    xcd_band: int = 32,
-    # CUs this launch may occupy; None/0 = the whole device, which keeps the tuned
-    # one-tile-per-WG launch. A real budget switches to a capped persistent grid.
-    cap_cu: int = 0,
-) -> torch.Tensor:
-    """Grouped NT forward: out[rows] = a[rows] @ b[g]^T for the expert g owning each row run."""
-    assert a.dim() == 2 and b.dim() == 3 and a.dtype == b.dtype and a.dtype in _F16
-    TOTAL_M, K = a.shape
-    G, N, Kb = b.shape
-    assert Kb == K, f"b K={Kb} != a K={K}"
-    out = torch.empty(TOTAL_M, N, device=a.device, dtype=out_dtype)
-    offs = group_offs if group_offs.dtype == torch.int64 else group_offs.to(torch.int64)
-    m_upper = m_tile_upper_bound(TOTAL_M, BLOCK_M, G)
-    m_tiles = build_m_tile_table(offs[1:] - offs[:-1], offs, BLOCK_M, m_upper)
-    args = (
-        _ptr_only_view(a),
-        flyc.from_torch_tensor(b.reshape(-1)),
-        flyc.from_torch_tensor(out),
-        m_tiles.reshape(-1),
-        N,
-        torch.cuda.current_stream(),
-    )
-    key = (m_upper, N, K, G, BLOCK_M, BLOCK_N, GROUP_M, num_xcd, xcd_band, a.dtype, out_dtype, cap_cu)
-    compiled = _COMPILED_GROUPED_NT_CACHE.get(key)
-    if compiled is None:
-        launch = _compile_grouped_bf16_nt(
-            m_upper,
-            N,
-            K,
-            G,
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=BLOCK_N,
-            GROUP_M=GROUP_M,
-            num_xcd=num_xcd,
-            xcd_band=xcd_band,
-            cap_cu=cap_cu,
-            ab_ty=_ab_ty(a.dtype),
-            out_fp16=out_dtype == torch.float16,
-        )
-        compiled = flyc.compile(launch, *args)
-        _COMPILED_GROUPED_NT_CACHE[key] = compiled
-    compiled(*args)
-    return out
-
-
 _COMPILED_GROUPED_NN_CACHE = {}
 
 
@@ -944,61 +813,3 @@ def _compile_grouped_bf16_nn(
         ).launch(grid=(_grid_x(TOTAL_TILES, cap_cu), 1, 1), block=(512, 1, 1), stream=stream)
 
     return launch_grouped_nn
-
-
-def grouped_gemm_bf16_nn_flydsl_kernel(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    group_offs: torch.Tensor,
-    out_dtype: torch.dtype = torch.bfloat16,
-    BLOCK_M: int = 256,
-    BLOCK_N: int = 256,
-    # Same band-cyclic mapping as the NT path; 0 picks the super-tile height from the weight slab.
-    GROUP_M: int = 0,
-    num_xcd: int = 8,
-    xcd_band: int = 32,
-    # CUs this launch may occupy; None/0 = the whole device, which keeps the tuned
-    # one-tile-per-WG launch. A real budget switches to a capped persistent grid.
-    cap_cu: int = 0,
-) -> torch.Tensor:
-    """Grouped NN: out[rows] = a[rows] @ b[g] for the expert g owning each row run."""
-    assert a.dim() == 2 and b.dim() == 3 and a.dtype == b.dtype and a.dtype in _F16
-    TOTAL_M, K = a.shape
-    G, Kb, N = b.shape
-    assert Kb == K, f"b K={Kb} != a K={K}"
-    # A super-tile trades A-slab against B-slab reuse and the balance moves with the weight slab.
-    if GROUP_M == 0:
-        GROUP_M = 8 if K * N * a.element_size() > 24 << 20 else 4
-    out = torch.empty(TOTAL_M, N, device=a.device, dtype=out_dtype)
-    offs = group_offs if group_offs.dtype == torch.int64 else group_offs.to(torch.int64)
-    m_upper = m_tile_upper_bound(TOTAL_M, BLOCK_M, G)
-    m_tiles = build_m_tile_table(offs[1:] - offs[:-1], offs, BLOCK_M, m_upper)
-    args = (
-        _ptr_only_view(a),
-        flyc.from_torch_tensor(b.reshape(-1)),
-        flyc.from_torch_tensor(out),
-        m_tiles.reshape(-1),
-        N,
-        torch.cuda.current_stream(),
-    )
-    key = (m_upper, N, K, G, BLOCK_M, BLOCK_N, GROUP_M, num_xcd, xcd_band, a.dtype, out_dtype, cap_cu)
-    compiled = _COMPILED_GROUPED_NN_CACHE.get(key)
-    if compiled is None:
-        launch = _compile_grouped_bf16_nn(
-            m_upper,
-            N,
-            K,
-            G,
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=BLOCK_N,
-            GROUP_M=GROUP_M,
-            num_xcd=num_xcd,
-            xcd_band=xcd_band,
-            cap_cu=cap_cu,
-            ab_ty=_ab_ty(a.dtype),
-            out_fp16=out_dtype == torch.float16,
-        )
-        compiled = flyc.compile(launch, *args)
-        _COMPILED_GROUPED_NN_CACHE[key] = compiled
-    compiled(*args)
-    return out

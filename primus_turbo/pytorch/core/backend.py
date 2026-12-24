@@ -111,9 +111,6 @@ class GlobalBackendManager:
 
     _gemm_backend: Optional[Dict[PrecisionType, BackendChoice]] = None
     _grouped_gemm_backend: Optional[Dict[PrecisionType, BackendChoice]] = None
-    _moe_dispatch_combine_backend: Optional[Dict[PrecisionType, BackendChoice]] = None
-    _attn_backend: Optional[Dict[PrecisionType, Optional[BackendType]]] = None
-    _sparse_attn_backend: Optional[Dict[PrecisionType, BackendChoice]] = None
     _auto_tune: Optional[bool] = None
     _env_cache: Dict[str, Dict["PrecisionType", "BackendChoice"]] = {}
 
@@ -279,20 +276,6 @@ class GlobalBackendManager:
         )
 
     @classmethod
-    def set_moe_dispatch_combine_backend(
-        cls,
-        backend: Optional[BackendType] = None,
-        precision: Optional[PrecisionType] = None,
-        auto_tune: bool = False,
-    ) -> None:
-        """Set the MoE dispatch/combine backend in code."""
-        assert auto_tune is False, "Auto-tune is not supported for MOE dispatch combine backend"
-
-        cls._moe_dispatch_combine_backend = cls._updated_backend_table(
-            cls._moe_dispatch_combine_backend, backend, precision, auto_tune
-        )
-
-    @classmethod
     def set_auto_tune(cls, enabled: Optional[bool]) -> None:
         """Set whether auto-tune is enabled in code."""
         cls._auto_tune = enabled
@@ -313,86 +296,6 @@ class GlobalBackendManager:
         return cls._backend_from_env("PRIMUS_TURBO_GROUPED_GEMM_BACKEND", precision)
 
     @classmethod
-    def set_attn_backend(
-        cls, backend: Optional[BackendType] = None, precision: Optional[PrecisionType] = None
-    ) -> None:
-        """Set the flash-attention backend in code (dense and varlen alike)."""
-        if backend is None:
-            cls._attn_backend = None
-            return
-
-        if cls._attn_backend is None:
-            cls._attn_backend = {}
-
-        if precision is None:
-            cls._attn_backend = {precision: backend for precision in _PRECISION_TYPE_SET}
-        else:
-            cls._attn_backend[precision] = backend
-
-    @classmethod
-    def get_attn_backend(cls, precision: PrecisionType) -> Optional[BackendType]:
-        """Get the flash-attention backend configuration. Returns None if not set."""
-        if cls._attn_backend is not None:
-            return cls._attn_backend.get(precision)
-        # env parsing yields BackendChoice; attn dispatch consumes the bare enum.
-        choice = cls._backend_from_env("PRIMUS_TURBO_ATTN_BACKEND", precision)
-        return choice.backend if choice is not None else None
-
-    @classmethod
-    def set_sparse_attn_backend(
-        cls,
-        backend: Optional[BackendType] = None,
-        precision: Optional[PrecisionType] = None,
-        auto_tune: bool = False,
-    ) -> None:
-        """Set the sparse-attention backend in code."""
-        cls._sparse_attn_backend = cls._updated_backend_table(
-            cls._sparse_attn_backend, backend, precision, auto_tune
-        )
-
-    @classmethod
-    def get_sparse_attn_backend(cls, precision: PrecisionType) -> Optional[BackendChoice]:
-        """Get the sparse-attention backend configuration. Returns None if not set.
-
-        Unlike get_attn_backend this hands back the whole BackendChoice, so
-        PRIMUS_TURBO_SPARSE_ATTN_BACKEND=AUTOTUNE reaches dispatch() as an auto-tune
-        request instead of being flattened to "no preference".
-        """
-        if cls._sparse_attn_backend is not None:
-            return cls._sparse_attn_backend.get(precision)
-        return cls._backend_from_env("PRIMUS_TURBO_SPARSE_ATTN_BACKEND", precision)
-
-    @classmethod
-    def get_moe_dispatch_combine_backend(cls, precision: PrecisionType) -> Optional[BackendChoice]:
-        """Get the MoE dispatch combine backend configuration. Returns None if not set.
-
-        If the environment variable contains a value that is not a valid ``BackendType``
-        (e.g. a custom EP backend name like ``UCCL_EP``), this method returns ``None`` so
-        the EP-specific backend registry in ``moe_dispatch_combine_impl`` can handle it.
-        """
-        if cls._moe_dispatch_combine_backend is not None:
-            return cls._moe_dispatch_combine_backend.get(precision)
-
-        choice = cls._backend_from_env(
-            "PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND", precision, allow_unknown_backend=True
-        )
-        if choice is None:
-            return None
-
-        # Dispatch/combine picks an EP backend that owns persistent communication
-        # buffers, so there is nothing to profile and swap per call.
-        assert not choice.auto_tune, (
-            "PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND=AUTOTUNE is not supported: "
-            "MoE dispatch/combine has no auto-tune path."
-        )
-
-        if choice.backend == BackendType.DEEP_EP:
-            assert HAVE_DEEP_EP, (
-                "DeepEP is required for this module. Install from https://github.com/uccl-project/uccl or https://github.com/ROCm/DeepEP"
-            )
-        return choice
-
-    @classmethod
     def auto_tune_enabled(cls) -> bool:
         """Check whether the global auto-tune switch is on.
 
@@ -411,17 +314,11 @@ class GlobalBackendManager:
         """
         cls._gemm_backend = None
         cls._grouped_gemm_backend = None
-        cls._moe_dispatch_combine_backend = None
-        cls._attn_backend = None
-        cls._sparse_attn_backend = None
         cls._auto_tune = None
         cls._env_cache = {}
         envs.reset_cache(
             "PRIMUS_TURBO_GEMM_BACKEND",
             "PRIMUS_TURBO_GROUPED_GEMM_BACKEND",
-            "PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND",
-            "PRIMUS_TURBO_ATTN_BACKEND",
-            "PRIMUS_TURBO_SPARSE_ATTN_BACKEND",
             "PRIMUS_TURBO_AUTO_TUNE",
         )
         AutoKernelDispatcher.clear_all_caches()

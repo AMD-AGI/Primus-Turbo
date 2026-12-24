@@ -127,26 +127,6 @@ def _h4(v0, v1, v2, v3):
     return a0 + a2, a1 + a3, a0 - a2, a1 - a3
 
 
-def _rht16_unscaled(v):
-    """H16 without its 1/4, i.e. 4x the transform's value.
-
-    The factor is a power of two shared by all 16 outputs, so leaving it out and
-    handing the extra exponent to :func:`_scale_from_amax` is exact and saves a
-    multiply per value.
-    """
-    o = [None] * 16
-    for b in range_constexpr(4):
-        y = _h4(v[4 * b + 0], v[4 * b + 1], v[4 * b + 2], v[4 * b + 3])
-        for j in range_constexpr(4):
-            o[4 * b + j] = y[j]
-    r = [None] * 16
-    for lc in range_constexpr(4):
-        y = _h4(o[lc], o[4 + lc], o[8 + lc], o[12 + lc])
-        for j in range_constexpr(4):
-            r[4 * j + lc] = y[j]
-    return r
-
-
 def _parity4(x):
     """Parity of a 4-bit i32, as 0 or 1."""
     y = x ^ (x >> fx.Int32(2))

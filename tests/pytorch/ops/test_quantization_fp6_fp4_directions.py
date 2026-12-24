@@ -34,12 +34,10 @@ from primus_turbo.pytorch.core.utils import is_gfx950
 from primus_turbo.pytorch.kernels.gemm import gemm_fp6_impl as fp6_impl
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     MXFP6_LAYOUTS,
-    MXFP6Prologue,
     _quantize_mxfp6_dual_impl_fake,
     mxfp6_pack_sizes,
     quantize_mxfp6_col,
     quantize_mxfp6_dual,
-    quantize_mxfp6_fused_dual,
     quantize_mxfp6_row,
 )
 from tests.pytorch.ref.tilescale_ref import dequant_ref
@@ -220,35 +218,6 @@ def test_mixed_dual_writes_each_direction_as_alone(row_layout, col_layout):
                 mxfp6_data_region(ws, 1024, 768, is_scale=True),
             )
         assert torch.equal(p, wp) and torch.equal(s, ws)
-
-
-@requires_gfx950
-@pytest.mark.parametrize(
-    "prologue", [MXFP6Prologue.IDENTITY, MXFP6Prologue.BIAS_GELU, MXFP6Prologue.BIAS_GELU_BACKWARD]
-)
-def test_fused_fp4_directions_pack_the_prologue_output(prologue):
-    m, n = 768, 1024
-    x = _x(m, n, seed=4, scale=2.0)
-    bias = None if prologue == MXFP6Prologue.IDENTITY else _x(1, n, seed=5).view(-1) * 0.25
-    aux = _x(m, n, seed=6) if prologue == MXFP6Prologue.BIAS_GELU_BACKWARD else None
-    fp6 = quantize_mxfp6_fused_dual(x, aux, bias, prologue, True, "ts_a", "ts_b")
-    fp4 = quantize_mxfp6_fused_dual(x, aux, bias, prologue, True, "fp4_a", "fp4_b")
-    mix = quantize_mxfp6_fused_dual(x, aux, bias, prologue, True, "ts_a", "fp4_b")
-    assert torch.equal(fp6[4], fp4[4]) and torch.equal(fp6[4], mix[4]), (
-        "column sums do not depend on the layout"
-    )
-    assert torch.equal(mix[0], fp6[0]) and torch.equal(mix[1], fp6[1]), (
-        "MXFP6 rows unchanged next to FP4 columns"
-    )
-    assert torch.equal(mix[2], fp4[2]) and torch.equal(mix[3], fp4[3]), (
-        "FP4 columns unchanged next to FP6 rows"
-    )
-    # the prologue output itself: the FP6 tilescale rows decode to it within FP6 rounding; the FP4 rows must be the
-    # FP4 quantization of that same tensor -- recover it from the identity packer on the materialised output
-    if prologue == MXFP6Prologue.IDENTITY:
-        rp, rs, cp, cs = quantize_mxfp6_dual(x, "fp4_a", "fp4_b")
-        assert torch.equal(fp4[0], rp) and torch.equal(fp4[1], rs)
-        assert torch.equal(fp4[2], cp) and torch.equal(fp4[3], cs)
 
 
 def _decode(p, s, rows, k, is_b):
