@@ -189,8 +189,8 @@ class GEMMFP4AITERBackend(KernelBackend):
         ScalingGranularity.MX_BLOCKWISE,
     }
 
-    # (a_dtype, b_dtype, c_dtype)
-    SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES)
+    # (a_dtype, b_dtype, c_dtype): it writes bf16 only
+    SUPPORTED_DTYPES = {(float4_e2m1fn_x2, float4_e2m1fn_x2, torch.bfloat16)}
 
     # (trans_a, trans_b, trans_c)
     SUPPORTED_LAYOUTS = ((False, True, False),)

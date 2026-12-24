@@ -44,6 +44,8 @@ The entries after this section are of `main`; the operators of the branch are in
 - MXFP8 `gemm_fp8` on gfx950 with an output of 4 GiB or more runs on the TURBO backend
   instead of the default, hipBLASLt, which has no kernel for it. TURBO does not accumulate and needs K
   of 384 or more; other such calls raise.
+- The AITER backend of `gemm_fp4` takes bf16 outputs only, which is what AITER writes; other outputs
+  run on hipBLASLt, and with `use_preshuffle`, which only AITER takes, raise.
 
 ### New features
 
