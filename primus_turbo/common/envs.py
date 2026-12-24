@@ -61,9 +61,6 @@ if TYPE_CHECKING:
     PRIMUS_FLYDSL_ZERO_PAD: bool = True
     PRIMUS_FLYDSL_ALLOW_NOZERO: bool = False
     PRIMUS_FLYDSL_WG_MAX_G: int = 64
-    PRIMUS_FLYDSL_NN: str = ""
-    PRIMUS_FLYDSL_NT: str = ""
-    PRIMUS_FLYDSL_WG: str = ""
     PRIMUS_FP8_BWD: str = "all"
     PRIMUS_FP8_ROW_QUANT: bool = True
     PRIMUS_TURBO_HB_GG_TUNE_MAX_ROWS: int = 131072
@@ -220,11 +217,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one 64-lane wave, so 64 is the correct value; larger values are for sensitivity tests only.
     # Read once, at import of grouped_gemm_flydsl.
     "PRIMUS_FLYDSL_WG_MAX_G": lambda: int(os.getenv("PRIMUS_FLYDSL_WG_MAX_G", "64")),
-    # FlyDSL grouped GEMM tile overrides for the forward (NN), input-gradient (NT) and
-    # weight-gradient (WG) kernels, e.g. "BM=128,GROUP_M=2"; they apply to every shape.
-    "PRIMUS_FLYDSL_NN": lambda: os.getenv("PRIMUS_FLYDSL_NN", ""),
-    "PRIMUS_FLYDSL_NT": lambda: os.getenv("PRIMUS_FLYDSL_NT", ""),
-    "PRIMUS_FLYDSL_WG": lambda: os.getenv("PRIMUS_FLYDSL_WG", ""),
     # Backward of the FlyDSL FP8 grouped GEMM: "all" (FP8 dA and dW, the default), "dgrad" (FP8 dA,
     # bf16 dW) or "bf16" (bf16 for both). Read once, at import of grouped_gemm_flydsl_fp8.
     "PRIMUS_FP8_BWD": lambda: os.getenv("PRIMUS_FP8_BWD", "all"),

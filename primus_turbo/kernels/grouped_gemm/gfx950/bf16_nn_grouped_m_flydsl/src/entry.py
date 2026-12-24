@@ -77,7 +77,7 @@ def tile_table(group_offs, block_m, tiles):
     return torch.stack([group, start, rows], dim=1).to(torch.int32).contiguous()
 
 
-def _group_m(n, k):
+def group_m_of(n, k):
     """Row blocks of a band, see tile_block_mn: more where one group's b is large and worth more reuse."""
     return 8 if k * n * 2 > 24 << 20 else 4
 
@@ -103,7 +103,7 @@ def grouped_gemm_nn_into(
     key = (tiles, n, k, g, a.dtype, cap_cu, torch.cuda.current_device())
     compiled = _COMPILED.get(key)
     if compiled is None:
-        launch = build_launch(tiles, n, k, g, _group_m(n, k), _ELEMENT[a.dtype], cap_cu)
+        launch = build_launch(tiles, n, k, g, group_m_of(n, k), _ELEMENT[a.dtype], cap_cu)
         # compiles and runs this call (None: compile only)
         compiled = flyc.compile(launch, *args)
         if compiled is not None:
