@@ -19,11 +19,25 @@ def _ops():
     )  # registered by primus_turbo.pytorch, which the benchmark imports
 
 
+_last = (None, None)  # the offsets of the last call and their lengths
+
+
+def _lens(offs):
+    """The group lengths, computed: the hipBLASLt backend reads them on the host as they are at the call, and
+    the public op gives it lengths that are there. Once per ``offs``, so it is not in the time of a call."""
+    global _last
+    if _last[0] is not offs:
+        lens = offs.diff()
+        torch.cuda.synchronize()
+        _last = (offs, lens)
+    return _last[1]
+
+
 def ck(trans_b):
     """Composable Kernel, grouped-M (``grouped_gemm``). Not on gfx1250, which CK has no kernels for."""
 
     def run(a, b, offs, out):
-        out.copy_(_ops().ck_grouped_gemm(a, b, offs.diff(), offs, False, trans_b, 0, False, None, 0))
+        out.copy_(_ops().ck_grouped_gemm(a, b, _lens(offs), offs, False, trans_b, 0, False, None, 0))
 
     return run
 
@@ -32,7 +46,7 @@ def hipblaslt(trans_b):
     """hipBLASLt, one call per group, which reads the lengths on the host (``grouped_gemm``)."""
 
     def run(a, b, offs, out):
-        out.copy_(_ops().hipblaslt_grouped_gemm(a, b, offs.diff(), offs, False, trans_b, False))
+        out.copy_(_ops().hipblaslt_grouped_gemm(a, b, _lens(offs), offs, False, trans_b, False))
 
     return run
 
