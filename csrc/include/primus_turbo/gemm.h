@@ -11,6 +11,7 @@
 #define BUILD_TURBO_BACKEND
 
 #ifdef BUILD_CK_BACKEND
+#include "ck_gemm_params.h"
 #include "ck_tile/ops/gemm_quant/pipeline/tile_gemm_quant_traits.hpp"
 #endif
 #include "primus_turbo/dtype.h"
@@ -65,24 +66,6 @@ void hipblaslt_gemm_impl(const void *A, const hipDataType A_type, const int64_t 
 //  CK GEMM
 //==================================================================
 #ifdef BUILD_CK_BACKEND
-
-template <typename AType, typename BType, typename CType, typename ACCType = float>
-struct CKGemmFP8Params {
-    const AType   *a_ptr  = nullptr;
-    const BType   *b_ptr  = nullptr;
-    CType         *c_ptr  = nullptr;
-    const ACCType *aq_ptr = nullptr;
-    const ACCType *bq_ptr = nullptr;
-
-    bool transA = false;
-    bool transB = false;
-
-    int32_t m = 0;
-    int32_t n = 0;
-    int32_t k = 0;
-
-    hipStream_t stream = nullptr;
-};
 
 template <typename ADataType, typename BDataType, typename CDataType, typename AccDataType,
           ck_tile::QuantType QuantMode>

@@ -4,19 +4,16 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// The host side of this Cell: the C entries of the FP8 E4M3 GEMM with per-tensor scales on the
-// Composable Kernel (ck_tile) quantized GEMM, with the native signature of
-// gemm/_harness/gemm_fp8_rowwise.py. It replaces production's launcher
-// (csrc/kernels/gemm/ck_gemm.cu, csrc/pytorch/gemm/ck_gemm.cpp) for RowColQuant and a bf16 output:
-// the same instance selection (ck_gemm_kernel_instance_factory.cu) and kernel arguments, and a
-// status instead of an exception.
+// The host side of this Cell: the C entries of the FP8 E4M3 GEMM with one scale per output row
+// and column on the Composable Kernel (ck_tile) quantized GEMM, with the native signature of
+// gemm/_harness/gemm_fp8_rowwise.py. The kernel, its tile configurations, the choice among them and
+// the launch are the component hip/ck_gemm, which production's CK backend compiles too; this file
+// adds the C entries, the argument checks and a status instead of an exception.
 #include <cstdint>
 #include <cstdio>
 #include <exception>
 
-#include "ck_gemm_kernel_instance_factory.h"
-#include "ck_gemm_kernel_template.h"
-#include "ck_tile/ops/gemm_quant.hpp"
+#include "ck_gemm.h"
 
 #define CELL_EXPORT extern "C" __attribute__((visibility("default")))
 
@@ -36,7 +33,6 @@ int32_t fail(Status status, char *error, int64_t error_size, const char *what) {
 }
 
 // a and b are FP8 E4M3, out is bf16 [m, n], the scales are fp32 [m] and [n] on the device.
-template <typename ALayout, typename BLayout>
 int32_t run(const void *a, const void *b, void *out, const void *a_scale_inv,
             const void *b_scale_inv, int64_t m, int64_t n, int64_t k, bool trans_a, bool trans_b,
             void *stream, char *error, int64_t error_size) {
@@ -59,29 +55,20 @@ int32_t run(const void *a, const void *b, void *out, const void *a_scale_inv,
                     "n is a multiple of 8, and m a multiple of 4 for the TN layout");
     }
     try {
-        auto runner =
-            get_ck_gemm_instance<ck_tile::fp8_t, ck_tile::fp8_t, ck_tile::bfloat16_t, float,
-                                 ALayout, BLayout, RowMajor, ck_tile::QuantType::RowColQuant>(
-                static_cast<ck_tile::index_t>(m), static_cast<ck_tile::index_t>(n),
-                static_cast<ck_tile::index_t>(k));
-        ck_tile::QuantGemmKernelArgs args;
-        args.a_ptr     = a;
-        args.b_ptr     = b;
-        args.c_ptr     = out;
-        args.aq_ptr    = a_scale_inv;
-        args.bq_ptr    = b_scale_inv;
-        args.M         = static_cast<ck_tile::index_t>(m);
-        args.N         = static_cast<ck_tile::index_t>(n);
-        args.K         = static_cast<ck_tile::index_t>(k);
-        args.QK_A      = 1; // one scale per output row and per output column
-        args.QK_B      = 1;
-        args.stride_A  = static_cast<ck_tile::index_t>(trans_a ? m : k);
-        args.stride_B  = static_cast<ck_tile::index_t>(trans_b ? k : n);
-        args.stride_C  = static_cast<ck_tile::index_t>(n);
-        args.stride_AQ = 1;
-        args.stride_BQ = 1;
-        args.k_batch   = 1; // no split-k
-        runner->run(ck_tile::stream_config{static_cast<hipStream_t>(stream)}, args);
+        CKGemmFP8Params<ck_tile::fp8_t, ck_tile::fp8_t, ck_tile::bfloat16_t> params;
+        params.a_ptr  = static_cast<const ck_tile::fp8_t *>(a);
+        params.b_ptr  = static_cast<const ck_tile::fp8_t *>(b);
+        params.c_ptr  = static_cast<ck_tile::bfloat16_t *>(out);
+        params.aq_ptr = static_cast<const float *>(a_scale_inv);
+        params.bq_ptr = static_cast<const float *>(b_scale_inv);
+        params.transA = trans_a;
+        params.transB = trans_b;
+        params.m      = static_cast<int32_t>(m);
+        params.n      = static_cast<int32_t>(n);
+        params.k      = static_cast<int32_t>(k);
+        params.stream = static_cast<hipStream_t>(stream);
+        ck_gemm_fp8_run<ck_tile::fp8_t, ck_tile::fp8_t, ck_tile::bfloat16_t, float,
+                        ck_tile::QuantType::RowColQuant>(params);
     } catch (const std::exception &e) {
         return fail(RUNTIME, error, error_size, e.what());
     }
@@ -94,22 +81,22 @@ int32_t run(const void *a, const void *b, void *out, const void *a_scale_inv,
 CELL_EXPORT int32_t gemm_nt(const void *a, const void *b, void *out, const void *a_scale_inv,
                             const void *b_scale_inv, int64_t m, int64_t n, int64_t k, void *stream,
                             char *error, int64_t error_size) {
-    return run<RowMajor, ColMajor>(a, b, out, a_scale_inv, b_scale_inv, m, n, k, false, true,
-                                   stream, error, error_size);
+    return run(a, b, out, a_scale_inv, b_scale_inv, m, n, k, false, true, stream, error,
+               error_size);
 }
 
 // NN: a [m, k], b [k, n], out = a @ b.
 CELL_EXPORT int32_t gemm_nn(const void *a, const void *b, void *out, const void *a_scale_inv,
                             const void *b_scale_inv, int64_t m, int64_t n, int64_t k, void *stream,
                             char *error, int64_t error_size) {
-    return run<RowMajor, RowMajor>(a, b, out, a_scale_inv, b_scale_inv, m, n, k, false, false,
-                                   stream, error, error_size);
+    return run(a, b, out, a_scale_inv, b_scale_inv, m, n, k, false, false, stream, error,
+               error_size);
 }
 
 // TN: a [k, m], b [k, n], out = a^T @ b.
 CELL_EXPORT int32_t gemm_tn(const void *a, const void *b, void *out, const void *a_scale_inv,
                             const void *b_scale_inv, int64_t m, int64_t n, int64_t k, void *stream,
                             char *error, int64_t error_size) {
-    return run<ColMajor, RowMajor>(a, b, out, a_scale_inv, b_scale_inv, m, n, k, true, false,
-                                   stream, error, error_size);
+    return run(a, b, out, a_scale_inv, b_scale_inv, m, n, k, true, false, stream, error,
+               error_size);
 }

@@ -49,9 +49,9 @@ SUPPORTED_GPU_ARCHS = ["gfx942", "gfx950", "gfx1250"]
 # The turbo (MFMA) GEMM backend is always built. It is skipped at compile time only on
 # gfx1250, via the PRIMUS_TURBO_GFX1250 guard macro inside csrc.
 
-# csrc/kernels path fragments that depend on CK, skipped when the CK backend is disabled.
+# Path fragments of the kernel sources that depend on CK, skipped when the CK backend is disabled.
 CK_DISABLED_SOURCE_MARKERS = (
-    "/gemm/ck/",
+    "/hip/ck_gemm/",
     "/gemm/ck_gemm.cu",
     "/grouped_gemm/ck/",
     "/grouped_gemm/ck_grouped_gemm.cu",
@@ -122,6 +122,8 @@ KERNEL_CELL_PACKAGE_DATA = [
     "common/*/*/LICENSE",
     "common/*/*/*.h",
     "common/*/*/*.cuh",
+    "common/*/*/*.cu",
+    "common/*/*/*/*.cu",
 ]
 
 
@@ -158,7 +160,8 @@ def build_kernel_cells(offload_arch_list):
 # The HIP components (primus_turbo/common/hip) include each other by file name. The headers of
 # csrc/include/primus_turbo forward to them, and csrc/kernels compiles the sources of migrated Cells.
 HIP_COMPONENT_INCLUDES = [
-    PROJECT_ROOT / "primus_turbo" / "common" / "hip" / part for part in ("base", "dtype", "device")
+    PROJECT_ROOT / "primus_turbo" / "common" / "hip" / part
+    for part in ("base", "dtype", "device", "hipblaslt_matmul", "ck_gemm")
 ]
 
 
@@ -437,6 +440,9 @@ def build_kernels_extension():
 
     kernels_source_files = Path(PROJECT_ROOT / "csrc" / "kernels")
     kernels_sources = all_files_in_dir(kernels_source_files, name_extensions=["cpp", "cc", "cu"])
+    kernels_sources += all_files_in_dir(
+        PROJECT_ROOT / "primus_turbo" / "common" / "hip" / "ck_gemm", name_extensions=["cu"]
+    )
 
     include_dirs = [
         Path(PROJECT_ROOT / "csrc"),
@@ -480,7 +486,7 @@ def build_torch_extension():
             Path(PROJECT_ROOT / "csrc" / "include"),
             *HIP_COMPONENT_INCLUDES,
             Path(PROJECT_ROOT / "3rdparty" / "composable_kernel" / "include"),
-            ],
+        ],
         **extra_flags,
     )
 
@@ -585,9 +591,7 @@ if __name__ == "__main__":
         long_description_content_type="text/markdown",
         packages=find_packages(exclude=["tests", "tests.*"]),
         # jax/lax/*.cc: compiled with hipcc on first use from the installed package (grouped_gemm_flydsl.py).
-        package_data={
-            "primus_turbo": ["lib/*.so", "jax/lax/*.cc", *kernel_cell_package_data]
-        },
+        package_data={"primus_turbo": ["lib/*.so", "jax/lax/*.cc", *kernel_cell_package_data]},
         ext_modules=ext_modules,
         cmdclass={"build_ext": TurboBuildExt.with_options(use_ninja=True)},
         entry_points=entry_points,

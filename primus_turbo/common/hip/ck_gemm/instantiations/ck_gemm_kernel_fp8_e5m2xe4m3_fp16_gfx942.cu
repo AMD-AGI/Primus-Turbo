@@ -4,7 +4,7 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-#include "kernels/gemm/ck/ck_gemm_kernel_template.h"
+#include "ck_gemm_kernel_template.h"
 
 namespace primus_turbo {
 // clang-format off

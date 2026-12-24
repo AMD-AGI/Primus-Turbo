@@ -23,8 +23,10 @@ contract: >-
   ROCm runtime (importing torch does). Validated on gfx950 only.
 entry: libgemm_mxfp8_hipblaslt.so:gemm_nt
 build: >-
-  "$HIPCC" $ARCH_FLAGS -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -I"$ROCM_HOME/include" src/gemm.cpp
+  "$HIPCC" $ARCH_FLAGS -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -I"$COMMON/hip/hipblaslt_matmul"
+  -I"$ROCM_HOME/include" src/gemm.cpp
   -o "$OUT/libgemm_mxfp8_hipblaslt.so" -L"$ROCM_HOME/lib" -lhipblaslt -lamdhip64
+common_deps: [hip/hipblaslt_matmul]
 supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_correctness.py]
@@ -33,8 +35,8 @@ description: >-
   The hipBLASLt MXFP8 GEMM that production uses for BackendType.HIPBLASLT with MX block scales
   (hipblaslt_gemm_fp8, MX_BLOCKWISE), as a Cell of its own: the matmul call of
   csrc/kernels/gemm/hipblaslt_gemm.cu with the E8M0 vector scale mode, in a library that this
-  Cell builds. An fp32 output and accumulation into out are other contracts and not in this Cell. The production
-  path is unchanged.
+  Cell builds. An fp32 output and accumulation into out are other contracts and not in this Cell. The matmul is
+  the component hip/hipblaslt_matmul, which production calls too.
 provenance:
   kind: external-library-adapter
   upstream: Primus-Turbo

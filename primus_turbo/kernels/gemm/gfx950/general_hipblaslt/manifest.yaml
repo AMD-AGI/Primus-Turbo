@@ -25,8 +25,10 @@ entry:
   nn: libgemm_hipblaslt.so:gemm_nn
   tn: libgemm_hipblaslt.so:gemm_tn
 build: >-
-  "$HIPCC" $ARCH_FLAGS -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -I"$ROCM_HOME/include" src/gemm.cpp
+  "$HIPCC" $ARCH_FLAGS -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -I"$COMMON/hip/hipblaslt_matmul"
+  -I"$ROCM_HOME/include" src/gemm.cpp
   -o "$OUT/libgemm_hipblaslt.so" -L"$ROCM_HOME/lib" -lhipblaslt -lamdhip64
+common_deps: [hip/hipblaslt_matmul]
 supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_correctness.py]
@@ -36,7 +38,8 @@ description: >-
   matmul call of csrc/kernels/gemm/hipblaslt_gemm.cu without the low-precision scale branch, in a
   library that this Cell builds, with a C entry per layout instead of a torch custom operator.
   It keeps its own handle and workspace instead of torch's handle and a workspace tensor per
-  call. The production path is unchanged.
+  call. The matmul is
+  the component hip/hipblaslt_matmul, which production calls too.
 provenance:
   kind: external-library-adapter
   upstream: Primus-Turbo

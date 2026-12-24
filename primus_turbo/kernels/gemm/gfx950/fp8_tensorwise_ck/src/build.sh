@@ -20,8 +20,9 @@ fi
     -U__HIP_NO_BFLOAT162_OPERATORS__ -U__HIP_NO_BFLOAT162_CONVERSIONS__ \
     -fno-offload-uniform-block -mllvm --lsr-drop-solution=1 -mllvm -enable-post-misched=0 \
     -mllvm -amdgpu-early-inline-all=true -Wno-unknown-warning-option \
-    -DBUILD_CK_BACKEND -DCK_TILE_USE_OCP_FP8 -DPRIMUS_TURBO_GFX950 \
-    -I"$COMMON/hip/base" -I"$CK" -I"$ROCM_HOME/include" -Isrc \
+    -DBUILD_CK_BACKEND -DCK_TILE_USE_OCP_FP8 -DPRIMUS_TURBO_GFX950 -DPRIMUS_TURBO_CK_GEMM_E4M3_BF16_ONLY \
+    -I"$COMMON/hip/base" -I"$COMMON/hip/ck_gemm" -I"$CK" -I"$ROCM_HOME/include" -Isrc \
     -Wl,-Bsymbolic \
-    src/gemm.cu src/ck_gemm_kernel_instance_factory.cu src/ck_gemm_kernel_fp8_e4m3_bf16_gfx950.cu \
+    src/gemm.cu "$COMMON/hip/ck_gemm/ck_gemm_kernel_instance_factory.cu" \
+    "$COMMON/hip/ck_gemm/instantiations/ck_gemm_kernel_fp8_e4m3_bf16_gfx950.cu" \
     -o "$OUT/libgemm_fp8_ck.so" -L"$ROCM_HOME/lib" -lamdhip64
