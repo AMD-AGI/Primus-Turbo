@@ -161,6 +161,51 @@ def test_loading_the_stock_module_again_reuses_every_op_and_registers_no_fake():
     assert out["same_op"] == [True] * 4
 
 
+def test_a_compiled_gemm_fp4_runs_after_the_stock_module_and_then_the_p3_module():
+    """gfx950: the order that segfaulted, compiled. The stock module loads first (the package import, no selector flag);
+    the P3 module is then imported by name and keeps its definition as a plain function. ``torch.compile`` of a
+    ``gemm_fp4`` call, which goes through ``primus_turbo::gemm_fp4_impl``, must run with ``fullgraph=True`` and give
+    the bits of the eager call."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    from primus_turbo.pytorch.core.low_precision import check_mxfp4_support
+    from primus_turbo.pytorch.core.utils import is_gfx950
+
+    ok, reason = check_mxfp4_support()
+    if not ok:
+        pytest.skip(reason)
+    if not is_gfx950():
+        pytest.skip("the MXFP4 GEMM of this test is gfx950-only")
+    out = _run(
+        """
+        import primus_turbo.pytorch  # noqa  (loads the stock module first: no FLUX_* variable is set)
+        import primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_stock as stock
+        import primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_p3 as p3  # by name, after the stock module
+        from primus_turbo.pytorch.core.low_precision import Float4QuantConfig, Format, ScaleDtype, ScalingGranularity
+        from primus_turbo.pytorch.ops.gemm_fp4 import gemm_fp4
+        config = Float4QuantConfig(
+            granularity=ScalingGranularity.MX_BLOCKWISE, format=Format.E2M1_X2, block_size=32, scale_dtype=ScaleDtype.E8M0
+        )
+        torch.manual_seed(0)
+        a = torch.randn(256, 256, dtype=torch.bfloat16, device="cuda")
+        b = torch.randn(512, 256, dtype=torch.bfloat16, device="cuda")
+        fn = lambda x, w: gemm_fp4(x, w, False, True, torch.bfloat16, config)
+        eager = fn(a, b)
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, fullgraph=True)(a, b)
+        torch.cuda.synchronize()
+        print(json.dumps({
+            "stock_is_op": type(stock.gemm_fp4_impl).__name__ == "CustomOpDef",
+            "p3_is_plain": type(p3.gemm_fp4_impl).__name__ == "function",
+            "finite": bool(torch.isfinite(compiled).all()),
+            "bitwise": bool(torch.equal(eager, compiled)),
+        }))
+        """
+    )
+    assert out["stock_is_op"] and out["p3_is_plain"]
+    assert out["finite"] and out["bitwise"]
+
+
 _NS = "primus_turbo_once_test"  # a namespace nothing else registers into
 
 
