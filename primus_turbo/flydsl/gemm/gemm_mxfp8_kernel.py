@@ -54,8 +54,8 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     wait_barrier,
     xcd_remap_pid,
 )
-from primus_turbo.flydsl.utils.prims import _lds_barrier, ceildiv
-from primus_turbo.flydsl.utils import buffer_ops
+from primus_turbo.common.flydsl.prims.prims import _lds_barrier, ceildiv
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops
 from primus_turbo.flydsl.utils.launch_cache import run_launcher
 from primus_turbo.flydsl.autotune import Compile, NoWorkingConfig, Op, Race, Refine
 from primus_turbo.flydsl.autotune.engine import Entry

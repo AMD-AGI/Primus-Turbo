@@ -2,7 +2,7 @@
 
 Code shared across Primus-Turbo. Two kinds of things live here:
 
-- **Existing utilities** at the top level (`envs.py`, `logger.py`, `aiter_utils.py`, `flux.py`).
+- **Existing utilities** at the top level (`envs.py`, `logger.py`, `aiter_utils.py`).
   They are unchanged and are not kernel components.
 - **Kernel components**: reusable building blocks for [Kernel Cells](../kernels/README.md), each in
   a directory of its own with a `component.yaml`. Directories are created by the first component
@@ -56,7 +56,7 @@ rule or public operator.
 
 What never belongs here, however many kernels use it:
 
-- tile GEMM implementations, tile attention implementations;
+- tile GEMM implementations;
 - GEMM main loops;
 - software pipelines;
 - prefetching and double-buffering execution strategies;

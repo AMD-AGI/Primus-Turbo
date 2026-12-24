@@ -16,12 +16,12 @@ import torch
 from flydsl.compiler.jit_function import JitFunction
 from flydsl.compiler.kernel_function import CompilationContext
 
-from primus_turbo.flydsl.utils import launch_cache
-from primus_turbo.flydsl.utils.buffer_ops import (
+from primus_turbo.common.flydsl.buffer_ops.buffer_ops import (
     buffer_load,
     buffer_store,
     create_buffer_resource,
 )
+from primus_turbo.flydsl.utils import launch_cache
 
 _THREADS = 64
 

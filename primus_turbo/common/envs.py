@@ -27,7 +27,7 @@ drops the cached value. Tests that set variables call ``reset_cache()`` (the rep
 does so around every test), or ``disable_envs_cache()`` to read on every access.
 
 Build-time variables (``setup.py``, ``tools/``) are not declared here, nor are variables owned by
-other projects (FlyDSL, Triton, NVSHMEM, the launcher's ``RANK`` / ``WORLD_SIZE``): code reads or
+other projects (FlyDSL, Triton, the launcher's ``RANK`` / ``WORLD_SIZE``): code reads or
 writes those through ``os.environ`` directly. The C++ extension reads its variables with
 ``getenv``; they are declared below so Python can discover and inspect them, but C++ reads and
 caches them itself, so ``set_env()`` reaches C++ only before C++ first reads the variable.
@@ -169,7 +169,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bf16 ``main_grad``. Both replace ``out`` on every write: one write per optimizer step only.
     # On gfx1250 three fused wgrads into an fp32 ``main_grad`` follow it too, for the first write of
     # a step alone (``core.grad_ownership.first_write_due``), so several micro-batches per step
-    # still add up: the MXFP8 expert wgrad (``grouped_mlp_fp8``), the dense MXFP8 wgrad
+    # still add up: the MXFP8 expert wgrad (``grouped_gemm_fp8``), the dense MXFP8 wgrad
     # (``gemm_fp8``) and the BF16 ``grouped_gemm`` wgrad with its backend pinned
     # (``PRIMUS_TURBO_GROUPED_GEMM_BACKEND``).
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
@@ -178,7 +178,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The most micro-batches whose fused expert wgrads run as one GEMM over all their rows, so
     # that ``main_grad`` is read and written once for them instead of once per micro-batch (0 and
     # 1: off). On gfx1250 the BF16 ``grouped_gemm`` follows it where it derives the group offsets
-    # itself (``group_offs=None``), and so does the fused MXFP8 ``grouped_mlp_fp8``. It needs a
+    # itself (``group_offs=None``), and so does the MXFP8 ``grouped_gemm_fp8``. It needs a
     # consumer that gives ``core.grad_ownership.begin_step`` the step's micro-batch count and calls
     # ``flush_held`` before it reads a gradient buffer (Primus's gradient-buffer ownership patch);
     # without one nothing is merged. Every micro-batch that is held keeps its wgrad operands alive

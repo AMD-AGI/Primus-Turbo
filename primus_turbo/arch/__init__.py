@@ -12,10 +12,10 @@ and new code should use it rather than splitting the name again.
 
 **Manifests.** Architecture-specific code is not gathered in one place: a kernel stays with its
 operation. A FlyDSL kernel sits in a directory named after the architecture inside the
-operation's directory (``flydsl/gemm/gfx1250/``, ``flydsl/attention/gfx1250/mla/``); the
+operation's directory (``flydsl/quantization/gfx1250/``), a Kernel Cell in
+``kernels/<operator>/<arch>/``; the
 implementation-layer modules and the C++ sources carry the architecture as a tag in the file name
-(``attention_flydsl_gfx1250_mla_impl.py``, ``*_gfx950.cu``), or sit in such a directory as well
-(``csrc/kernels/attention/hipkittens/gfx1250/mla/``). What says "this is the gfx1250 code,
+(``*_gfx950.cu``). What says "this is the gfx1250 code,
 and this is what it provides" is the architecture's manifest, ``primus_turbo/arch/<arch>.py``: one
 data-only module that lists the kernel packages, the implementation-layer modules and the
 features built on them. It is

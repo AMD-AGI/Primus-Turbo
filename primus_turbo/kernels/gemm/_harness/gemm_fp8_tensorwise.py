@@ -67,8 +67,6 @@ def flops(shape):
 def quantize(x):
     """``(x_fp8, scale_inv)``: ``x`` scaled so that its largest magnitude is the largest finite E4M3 value and rounded
     to E4M3, and the float32 factor of shape ``(1,)`` with ``x ~ x_fp8 * scale_inv``."""
-    import torch
-
     scale_inv = _fp8.scale_of(x.abs().max()).reshape(1)
     return _fp8.to_fp8(x, scale_inv), scale_inv
 

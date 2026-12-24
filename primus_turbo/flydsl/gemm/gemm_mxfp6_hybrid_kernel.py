@@ -84,10 +84,12 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, rocdl
 from flydsl.expr.typing import T
 
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops
+from primus_turbo.common.flydsl.prims.prims import ceildiv, udiv, umod
+
 # The scale repack is the MXFP4 kernel's preshuffle with every layout parameter given here (256 tile, B interleave
 # off), so no MXFP4 default reaches it.
-# The stock module, not the selector: FLUX_* settings must not swap a Flux fork or the P3 backend under the MXFP6 paths.
-from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import (
+from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import (
     grouped_xcd_pid,
     preshuffle_mxfp4_scales_for_tile,
 )
@@ -117,13 +119,11 @@ from primus_turbo.flydsl.gemm.gemm_mxfp6_hybrid_common import (
     c1_g2s_src,
     c1_read_off,
 )
-from primus_turbo.flydsl.utils import buffer_ops
-from primus_turbo.flydsl.utils.gemm_helper_stock import (
+from primus_turbo.flydsl.utils.gemm_helper import (
     address_kernel,
     current_stream,
     ir_value,
 )
-from primus_turbo.flydsl.utils.prims import ceildiv, udiv, umod
 
 __all__ = [
     "gemm_mxfp6_aiter_launch",

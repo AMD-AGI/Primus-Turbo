@@ -20,9 +20,8 @@ transposed), the copy's last dim padded to a multiple of 128 (zero codes, byte-0
 128-wide step, pad bytes 0. Codes are row-major or, with the ``layout`` bit ``SHUF_ROW`` / ``SHUF_COL`` of the row /
 column copy, in 16x16 blocks ``[rows/16][cols/16][16][16]``, same shape (the GEMM's A and B operands). A dense row
 copy in blocks whose rows are not a multiple of 16 is allocated to whole blocks and returned as its first rows
-(the rows past them are not written: they feed only GEMM output rows past the real ones). Only
-``quant_mxfp8_rows`` writes raw scales ``[rows, cols/32]``: MegaMoE's wire format (row-major). Batched inputs put the
-batch dim first. One kernel family, one 128 x 128 bf16 tile per workgroup (8 waves):
+(the rows past them are not written: they feed only GEMM output rows past the real ones). Batched
+inputs put the batch dim first. One kernel family, one 128 x 128 bf16 tile per workgroup (8 waves):
 
 * the tile comes in by one TDM load into LDS rows padded by 16 bytes; rows and columns past the
   tensor (or past an expert's tokens) are zero-filled by the descriptor's bounds (the input's last row in a
@@ -38,9 +37,6 @@ batch dim first. One kernel family, one 128 x 128 bf16 tile per workgroup (8 wav
   it, so ``q_t == q.T``;
 * ``grouped`` (MoE): the row copy per expert zero-padded to 32 rows, the column copy to 128 tokens (pad
   rows / blocks: scale 127, Turbo's grouped contract); HIP's 8-tuple with both padded lens / offsets.
-* producers of the tile besides a plain load: fused GLU / dGLU (MoE), gather (permute), gather of E4M3 rows with
-  raw E8M0 scales (``P_FP8``, MegaMoE's dispatched rows: dequantized exactly, the row copy keeps their codes and
-  scales, the column copy re-quantizes).
 """
 
 from __future__ import annotations
@@ -60,23 +56,11 @@ from flydsl.expr.arith import _to_raw as _raw
 from flydsl.expr.typing import Constexpr, T
 from flydsl.expr.typing import Vector as Vec
 
-from primus_turbo.flydsl.utils.buffer_ops import (
+from primus_turbo.common.flydsl.buffer_ops.buffer_ops import (
     buffer_load,
     buffer_store,
     create_buffer_resource_from_addr,
 )
-from primus_turbo.flydsl.utils.gemm_epilogue_helper import (
-    _check_activation,
-    _check_clamp_limit,
-    _glu_act,
-    _glu_act_grad,
-    _glu_clamp,
-    _glu_kept,
-    _sigmoid_rcp,
-    _splat_f32,
-    _sub_f32,
-)
-from primus_turbo.flydsl.utils.prims import _row16_sum_f32
 
 I32, I64 = fx.Int32, fx.Int64
 BM = BK = 128  # tile rows x columns
@@ -85,10 +69,9 @@ CPITCH = BM + 32  # LDS bytes per staged column-copy row (2-way bank conflicts o
 NT = 256  # 8 waves
 # TDM group-1 word 0: 2-byte elements, LDS padding 4 dwords after every 64 (one tile row)
 TDM_W0 = (1 << 16) | (1 << 20) | (5 << 22) | (3 << 25)
-P_DENSE, P_GROUPED, P_GLU, P_DGLU, P_GATHER, P_FP8 = range(6)  # producers of the bf16 tile
+P_DENSE, P_GROUPED = range(2)
 O_ROWS, O_COLS = 1, 2  # outputs
 SHUF_ROW, SHUF_COL = 4, 8  # ``layout`` bits: the row / column copy's codes in 16x16 blocks
-_PACK = 1  # the kernel's layout bit of a row copy with packed scales (all but the wire rows)
 PAD_SCALE = 127
 
 
@@ -230,48 +213,6 @@ def _group_scan(arg_go, mc0, G, lane):
     return in0, nreal, rb32, per
 
 
-def _act8(g, u, prob, act, clamp, alpha=1.0, offset=0.0):
-    """GLU forward on 8 columns (f32), the gfx950 phase-2 math: clamp, silu as g / (1 + exp2(-g log2 e))
-    (gelu via its sigmoid form), times up, times the row's prob; the caller rounds to bf16. ``alpha`` (silu
-    only) scales the sigmoid's argument, g / (1 + exp2(-alpha g log2 e)), and ``offset`` is added to the
-    clamped up: 1 and 0 emit the instructions of the plain form."""
-    gc, uc, _, _ = _glu_clamp(g, u, clamp if clamp else None, lanes=8)
-    if const_expr(act == "silu"):
-        ex = Vec.from_elements(
-            [
-                fx.Float32(rocdl.exp2(T.f32, _raw(v * fx.Float32(-1.4426950408889634 * alpha))))
-                for v in [gc[i] for i in range(8)]
-            ],
-            fx.Float32,
-        )
-        gate = gc / (ex + fx.Float32(1.0))
-    else:
-        gate = _glu_act(gc, act, lanes=8)
-    if const_expr(offset != 0.0):
-        uc = uc + fx.Float32(offset)
-    return (gate * uc) * prob
-
-
-def _dact8(d, g, u, prob, act, clamp, alpha=1.0, offset=0.0):
-    """GLU backward on 8 columns, the gfx950 phase-2 math: (dgate, dup, sum of d * f(g) * up), with ``alpha`` and
-    ``offset`` as in ``_act8``: f(g) = g s, f'(g) = s (1 + alpha g - alpha g s) for s = sigmoid(alpha g), and
-    up + offset in up's place (its clamp mask is the clamp's own)."""
-    gc, uc, kept_g, kept_u = _glu_clamp(g, u, clamp if clamp else None, lanes=8)
-    if const_expr(act == "silu" and alpha != 1.0):
-        ag = gc * fx.Float32(alpha)
-        s = _sigmoid_rcp(ag, 8)
-        a, da = s * gc, s * _sub_f32(_splat_f32(fx.Float32(1.0), 8) + ag, s * ag, 8)
-    else:
-        a, da = _glu_act_grad(gc, act, lanes=8)
-    if const_expr(offset != 0.0):
-        uc = uc + fx.Float32(offset)
-    gp = fx.Float32(0.0)
-    for i in range_constexpr(8):
-        gp = gp + d[i] * a[i] * uc[i]
-    dp = d * prob
-    return _glu_kept(dp * uc * da, kept_g, lanes=8), _glu_kept(dp * a, kept_u, lanes=8), gp
-
-
 def _bf8(v):
     return v.to(fx.BFloat16).bitcast(I32)
 
@@ -279,7 +220,6 @@ def _bf8(v):
 @flyc.jit
 def _launch(
     arg_x: fx.Pointer,
-    arg_x2: fx.Pointer,
     arg_qr: fx.Pointer,
     arg_sr: fx.Pointer,
     arg_qc: fx.Pointer,
@@ -287,28 +227,18 @@ def _launch(
     arg_go: fx.Pointer,
     arg_lc: fx.Pointer,
     arg_oc: fx.Pointer,
-    arg_p: fx.Pointer,
-    arg_gp: fx.Pointer,
-    arg_dbg: fx.Pointer,
     arg_z: fx.Pointer,
     stream: fx.Stream,
     i32_m: fx.Int32,
     i32_mc: fx.Int32,
     i32_grid: fx.Int32,
     i32_batch: fx.Int32,
-    i32_t: fx.Int32,
     K: Constexpr[int],
     PROD: Constexpr[int],
     OUT: Constexpr[int],
     B2D: Constexpr[int],
     G: Constexpr[int],
-    ACT: Constexpr[str],
-    CLAMP: Constexpr[float],
-    DBG: Constexpr[int],
-    ZPROB: Constexpr[int],
     LAY: Constexpr[int],
-    ALPHA: Constexpr[float],
-    OFFSET: Constexpr[float],
 ):
     NKT = (K + BK - 1) // BK
     # A TDM load addresses whole BK-column tile rows (its inner extent bounds the data, not the addressing): in a
@@ -317,21 +247,17 @@ def _launch(
     # masked 16-byte loads instead (K % 8 == 0: whole 16-byte chunks). Inputs with K % 8 != 0 or K < 64 (a row
     # reads several rows ahead) get storage past their end from the entries instead (``_check``).
     TAIL = K % BK != 0 and K % 8 == 0
-    EXP = PROD != P_DENSE  # the MoE producers: expert-padded copies
-    HALVES = 2 if PROD == P_DGLU else 1  # dGLU quantizes dgate (columns [0, K)) and dup ([K, 2K))
-    KV = NKT * BK  # columns of a half in the row copy: K padded to 128 (zero codes, byte-0 scales)
-    OW = HALVES * KV  # row-copy width
-    KBO, RT = OW // 32, OW // BK  # 32-blocks / 128-column steps of a row
-    NTILE = {P_GLU: 2, P_DGLU: 3}.get(PROD, 1)
+    EXP = PROD == P_GROUPED  # expert-padded copies
+    OW = NKT * BK  # row-copy width: K padded to 128 (zero codes, byte-0 scales)
+    RT = OW // BK  # 128-column steps of a row
     TILE = BM * PITCH
-    O_SR = NTILE * TILE  # scale bytes: the row copy's [BM][4], then the column copy's [BK][4]
+    O_SR = TILE  # scale bytes: the row copy's [BM][4], then the column copy's [BK][4]
     O_SC, O_TAB = O_SR + BM * 4, O_SR + (BM + BK) * 4
-    PR, SR, SC = LAY & _PACK, LAY & SHUF_ROW, LAY & SHUF_COL
+    SR, SC = LAY & SHUF_ROW, LAY & SHUF_COL
 
     @flyc.kernel(name=f"mxfp8_quant_gfx1250_p{PROD}o{OUT}", known_block_size=[NT, 1, 1])
     def kern(
         arg_x: fx.Pointer,
-        arg_x2: fx.Pointer,
         arg_qr: fx.Pointer,
         arg_sr: fx.Pointer,
         arg_qc: fx.Pointer,
@@ -339,13 +265,9 @@ def _launch(
         arg_go: fx.Pointer,
         arg_lc: fx.Pointer,
         arg_oc: fx.Pointer,
-        arg_p: fx.Pointer,
-        arg_gp: fx.Pointer,
-        arg_dbg: fx.Pointer,
         arg_z: fx.Pointer,
         i32_m: fx.Int32,
         i32_mc: fx.Int32,
-        i32_t: fx.Int32,
     ):
         arena = fx.SharedAllocator(static=False)
         arena.allocate(O_TAB + 64)
@@ -381,103 +303,18 @@ def _launch(
             row0 = I64(bat) * I64(i32_m) + I64(in0)  # the tile's first input (= output) row
             cols = I32(K) - k0
             # ---- producer: the bf16 tile(s) into LDS, rows / columns past the data zero
-            if const_expr(PROD in (P_DENSE, P_GROUPED)):
-                if const_expr(TAIL):
-                    if (kt == I32(NKT - 1)) & (in0 + nreal == i32_m):  # see TAIL
-                        src = _addr(arg_x) + (row0 * I64(K) + I64(k0)) * I64(2)
-                        _masked_tile(base, src, K, nreal, cols, _addr(arg_z), t)
-                        rocdl.s_wait_asynccnt(0)
-                    elif wave == I32(0):
-                        _tdm_load(base, _addr(arg_x) + (row0 * I64(K) + I64(k0)) * I64(2), cols, nreal, K)
-                        rocdl.s_wait_tensorcnt(0)
+            if const_expr(TAIL):
+                if (kt == I32(NKT - 1)) & (in0 + nreal == i32_m):  # see TAIL
+                    src = _addr(arg_x) + (row0 * I64(K) + I64(k0)) * I64(2)
+                    _masked_tile(base, src, K, nreal, cols, _addr(arg_z), t)
+                    rocdl.s_wait_asynccnt(0)
                 elif wave == I32(0):
                     _tdm_load(base, _addr(arg_x) + (row0 * I64(K) + I64(k0)) * I64(2), cols, nreal, K)
                     rocdl.s_wait_tensorcnt(0)
-            elif const_expr(PROD in (P_GLU, P_DGLU)):  # gate / up halves of l1, then dact (K % 128 == 0)
-                l1 = _addr(arg_x2 if PROD == P_DGLU else arg_x) + (row0 * I64(2 * K) + I64(k0)) * I64(2)
-                if wave < I32(NTILE):
-                    src = [l1, l1 + I64(2 * K), _addr(arg_x) + (row0 * I64(K) + I64(k0)) * I64(2)]
-                    for w in range_constexpr(NTILE):
-                        if wave == I32(w):
-                            _tdm_load(base + I32(w * TILE), src[w], cols, nreal, K if w == 2 else 2 * K)
-                    rocdl.s_wait_tensorcnt(0)
-            elif const_expr(PROD == P_GATHER):
-                # row r is x[dest2src[in0 + r]]: one 16-byte async load per lane and chunk
-                ri = _rsrc(_addr(arg_x2), i32_m * I32(4))
-                rp = _rsrc(_addr(arg_p), i32_m * I32(4))
-                for i in range_constexpr(BM * BK // 8 // NT):
-                    q = t + I32(i * NT)
-                    r, c16 = q // I32(16), q % I32(16)
-                    src = I32(buffer_load(ri, in0 + r, vec_width=1, dtype=T.i32))
-                    ok = (r < nreal) & (src >= I32(0)) & (src < i32_t) & (k0 + c16 * I32(8) < I32(K))
-                    if const_expr(ZPROB):  # zero the rows whose prob is 0 (the permute's padding rule)
-                        ok = ok & (
-                            fx.Float32(buffer_load(rp, in0 + r, vec_width=1, dtype=T.f32)) != fx.Float32(0.0)
-                        )
-                    ga = ok.select(
-                        _addr(arg_x) + (I64(src) * I64(K) + I64(k0 + c16 * I32(8))) * I64(2), _addr(arg_z)
-                    )
-                    gp = _llvm.inttoptr(ir.Type.parse("!llvm.ptr<1>"), _raw(ga))
-                    _rocdl.global_load_async_to_lds_b128(
-                        gp, _lds_ptr(base + r * I32(PITCH) + c16 * I32(16)), 0
-                    )
-                rocdl.s_wait_asynccnt(0)
-            else:  # P_FP8: row r is the E4M3 row x[x2[in0 + r]] (16 codes per lane and chunk) times its E8M0 scales
-                # (p, raw [t, K / 32]), exact in bf16; an out-of-range row is zero. The rows phase takes the staged
-                # scales back, so the row copy keeps the source codes (a re-derived scale can differ by one step).
-                ri = _rsrc(_addr(arg_x2), i32_m * I32(4))
-                qs = _rsrc(_addr(arg_x), i32_t * I32(K))
-                ss = _rsrc(_addr(arg_p), i32_t * I32(K // 32))
-                for i in range_constexpr(BM * BK // 16 // NT):
-                    q = t + I32(i * NT)
-                    r, c16 = q // I32(8), q % I32(8)
-                    src = I32(buffer_load(ri, in0 + r, vec_width=1, dtype=T.i32))
-                    ok = (r < nreal) & (src >= I32(0)) & (src < i32_t)
-                    at = src * I32(K // 4) + kt * I32(BK // 4) + c16 * I32(4)
-                    codes = Vec(buffer_load(qs, at, vec_width=4, dtype=T.i32, mask=ok))
-                    sw = I32(buffer_load(ss, src * I32(K // BK) + kt, vec_width=1, dtype=T.i32, mask=ok))
-                    if c16 == I32(0):
-                        _lds_st(base + I32(O_SR) + r * I32(4), sw, 4)
-                    # 8 codes -> f32 at scale 2^0 (gfx1250's v_cvt_scale_pk8_f32_fp8, as aiter's MegaMoE combine), times
-                    # the block's exact power of two (byte 0: 2^-127 as a denormal, 0xFF: NaN, the reference's values)
-                    b = (sw >> ((c16 >> I32(1)) * I32(8))) & I32(0xFF)
-                    scale = (
-                        (b << I32(23)) | ((b == I32(0)) | (b == I32(0xFF))).select(I32(0x400000), I32(0))
-                    ).bitcast(fx.Float32)
-                    for h in range_constexpr(2):
-                        pk8 = Vec.from_elements([codes[2 * h], codes[2 * h + 1]], I32)
-                        v8 = Vec(rocdl.cvt_scale_pk8_f32_fp8(T.vec(8, T.f32), _raw(pk8), _raw(I32(127)), 0))
-                        _lds_st(base + r * I32(PITCH) + c16 * I32(32) + I32(16 * h), _bf8(v8 * scale), 16)
+            elif wave == I32(0):
+                _tdm_load(base, _addr(arg_x) + (row0 * I64(K) + I64(k0)) * I64(2), cols, nreal, K)
+                rocdl.s_wait_tensorcnt(0)
             gpu.barrier()
-            if const_expr(PROD in (P_GLU, P_DGLU)):  # elementwise GLU / dGLU, rounded to bf16 in place
-                rp = _rsrc(_addr(arg_p), i32_m * I32(4))
-                gpr = _rsrc(_addr(arg_gp) + I64(kt) * I64(i32_m) * I64(4), i32_m * I32(4))
-                if const_expr(DBG):  # the bf16 values, for the tests
-                    dbg = _rsrc(_addr(arg_dbg) + row0 * I64(OW * 2), nreal * I32(OW * 2))
-                for i in range_constexpr(BM * BK // 8 // NT):
-                    q = t + I32(i * NT)
-                    r, c8 = q // I32(16), (q % I32(16)) * I32(8)
-                    off = base + r * I32(PITCH) + c8 * I32(2)
-                    prob = fx.Float32(buffer_load(rp, in0 + r, vec_width=1, dtype=T.f32))
-                    gv, uv = [
-                        Vec(_lds_v4(off + I32(w * TILE))).bitcast(fx.BFloat16).to(fx.Float32)
-                        for w in range(2)
-                    ]
-                    if const_expr(PROD == P_GLU):
-                        res = [_bf8(_act8(gv, uv, prob, ACT, CLAMP, ALPHA, OFFSET))]
-                    else:
-                        dv = Vec(_lds_v4(off + I32(2 * TILE))).bitcast(fx.BFloat16).to(fx.Float32)
-                        dg, du, gsum = _dact8(dv, gv, uv, prob, ACT, CLAMP, ALPHA, OFFSET)
-                        res = [_bf8(dg), _bf8(du)]
-                        # lane 15 of each 16-lane row: the row's sum over the tile
-                        gsum = _row16_sum_f32(gsum)
-                        buffer_store(gsum, gpr, in0 + r, mask=(r < nreal) & (q % I32(16) == I32(15)))
-                    for w in range_constexpr(len(res)):
-                        _lds_st(off + I32(w * TILE), res[w], 16)
-                        if const_expr(DBG):
-                            at = (r * I32(OW) + I32(w * K) + k0 + c8) * I32(2)
-                            buffer_store(res[w], dbg, at, mask=r < nreal, offset_is_bytes=True)
-                gpu.barrier()
             if const_expr(B2D):  # 32 x 32 block maxima: 16 lanes per block, 2 rows each
                 bi, sub = t // I32(16), t % I32(16)
                 a0 = base + ((bi // I32(4)) * I32(32) + sub * I32(2)) * I32(PITCH) + (bi % I32(4)) * I32(64)
@@ -495,134 +332,119 @@ def _launch(
                 a = _amax(words)
                 return _max(a, _dpp(a, partner))
 
-            for hf in range_constexpr(HALVES):
-                tb = base + I32((hf if PROD == P_DGLU else 0) * TILE)  # the bf16 tile of this half
-                sb = base + I32((2 - 2 * hf if PROD == P_DGLU else 0) * TILE)  # a consumed tile: the stage
-                ocol = I32(hf * K)  # the half's first column of the row copy / row of the column copy
-                # ---- rows phase: lane = (row, 32-block kb, half h), 4 rows per wave and pass; codes
-                # straight to q_row (8 lanes = one 128-byte line), scale bytes to LDS. 16x16 codes: 16 rows x
-                # one kb per wave and pass, so each 16-lane half stores a whole 256-byte block. Expert row copies
-                # hold whole 32-row groups: rows past the tokens are zero codes, scale 127.
-                nrows = ((nreal + I32(31)) >> I32(5)) << I32(5) if EXP else nreal
-                rowbase = I64(rb32) if EXP else I64(bat) * I64(i32_m) + I64(in0)
-                if const_expr(OUT & O_ROWS):
-                    # (16x16 codes: a row of a partial last block lies past nrows * OW)
-                    nalloc = ((nrows + I32(15)) >> I32(4)) << I32(4) if const_expr(SR) else nrows
-                    qr = _rsrc(_addr(arg_qr) + rowbase * I64(OW), nalloc * I32(OW))
-                    h = lane % I32(2)
-                    for p in range_constexpr(BM // 32):
-                        if const_expr(SR):
-                            u = I32(p * 8) + wave
-                            r, kb = (u >> I32(2)) * I32(16) + lane // I32(2), u & I32(3)
-                        else:
-                            r, kb = I32(p * 32) + wave * I32(4) + lane // I32(8), (lane % I32(8)) // I32(2)
-                        col = k0 + kb * I32(32) + h * I32(16)
-                        a0 = tb + r * I32(PITCH) + (kb * I32(2) + h) * I32(32)
-                        words = [_lds_v4(a0), _lds_v4(a0 + I32(16))]
-                        if const_expr(PROD == P_FP8):  # the source row's scale, staged by the producer
-                            sw = _llvm.LoadOp(T.i32, _lds_ptr(base + I32(O_SR) + r * I32(4)), alignment=4)
-                            byte = (I32(sw.result) >> (kb * I32(8))) & I32(0xFF)
-                        else:
-                            byte = _e8m0(blk_amax(words, (r // I32(32)) * I32(4) + kb, 0xB1))
-                        if const_expr(EXP):  # pad rows: 127 over the real columns, 0 in the K padding
-                            byte = ((r >= nreal) & (k0 + kb * I32(32) < I32(K))).select(I32(PAD_SCALE), byte)
-                        codes = _cvt16(words, byte)
-                        ok = (r < nrows) & (col < I32(KV))
-                        if const_expr(SR):
-                            b16 = (r >> I32(4)) * I32(OW // 16) + ((ocol + col) >> I32(4))
-                            off = b16 * I32(256) + (r & I32(15)) * I32(16)
-                        else:
-                            off = r * I32(OW) + ocol + col
-                        buffer_store(codes, qr, off, mask=ok, offset_is_bytes=True)
-                        if h == I32(0):
-                            _lds_st(base + I32(O_SR) + r * I32(4) + kb, _i8(byte), 1)
-                # ---- cols phase: lane = (column of an 8-column chunk, 16 rows of a 64-row slab); codes and
-                # scale bytes staged in LDS. Groups 16 rows apart hit the same banks whatever the row pitch:
-                # odd groups read their second 8 rows first (2-way conflicts, the minimum).
-                if const_expr(OUT & O_COLS):
-                    g, j = lane // I32(8), lane % I32(8)
-                    odd = (g % I32(2)) == I32(1)
-                    first = odd.select(I32(8 * PITCH), I32(0))
-                    staged = []
-                    for cp in range_constexpr(BK // 64):
-                        c = (I32(cp * 8) + wave) * I32(8) + j
-                        for rp in range_constexpr(BM // 64):
-                            m = I32(rp * 64) + g * I32(16)  # the lane's first row in the tile
-                            a0 = tb + (m + j) * I32(PITCH) + (c - j) * I32(2)
-                            words = [_lds_tr16(a0 + first), _lds_tr16(a0 + I32(8 * PITCH) - first)]
-                            blk = I32(rp * 2) + g // I32(2)
-                            byte = _e8m0(blk_amax(words, blk * I32(4) + c // I32(32), 0x168))
-                            if const_expr(EXP):  # blocks of padding only
-                                byte = (blk * I32(32) >= nreal).select(I32(PAD_SCALE), byte)
-                            at = c * I32(CPITCH) + m
-                            staged.append((at, _cvt16(words, byte, odd), c * I32(4) + blk, byte))
-                    gpu.barrier()  # every wave is done with the tile: stage the column copy in a consumed one
-                    for qo, codes, so, byte in staged:
-                        _lds_st(sb + qo, codes, 16)
-                        if g % I32(2) == I32(0):
-                            _lds_st(base + I32(O_SC) + so, _i8(byte), 1)
-                gpu.barrier()
+            tb = sb = base  # the bf16 tile; once consumed, the column phase's stage
+            # ---- rows phase: lane = (row, 32-block kb, half h), 4 rows per wave and pass; codes
+            # straight to q_row (8 lanes = one 128-byte line), scale bytes to LDS. 16x16 codes: 16 rows x
+            # one kb per wave and pass, so each 16-lane half stores a whole 256-byte block. Expert row copies
+            # hold whole 32-row groups: rows past the tokens are zero codes, scale 127.
+            nrows = ((nreal + I32(31)) >> I32(5)) << I32(5) if EXP else nreal
+            rowbase = I64(rb32) if EXP else I64(bat) * I64(i32_m) + I64(in0)
+            if const_expr(OUT & O_ROWS):
+                # (16x16 codes: a row of a partial last block lies past nrows * OW)
+                nalloc = ((nrows + I32(15)) >> I32(4)) << I32(4) if const_expr(SR) else nrows
+                qr = _rsrc(_addr(arg_qr) + rowbase * I64(OW), nalloc * I32(OW))
+                h = lane % I32(2)
+                for p in range_constexpr(BM // 32):
+                    if const_expr(SR):
+                        u = I32(p * 8) + wave
+                        r, kb = (u >> I32(2)) * I32(16) + lane // I32(2), u & I32(3)
+                    else:
+                        r, kb = I32(p * 32) + wave * I32(4) + lane // I32(8), (lane % I32(8)) // I32(2)
+                    col = k0 + kb * I32(32) + h * I32(16)
+                    a0 = tb + r * I32(PITCH) + (kb * I32(2) + h) * I32(32)
+                    words = [_lds_v4(a0), _lds_v4(a0 + I32(16))]
+                    byte = _e8m0(blk_amax(words, (r // I32(32)) * I32(4) + kb, 0xB1))
+                    if const_expr(EXP):  # pad rows: 127 over the real columns, 0 in the K padding
+                        byte = ((r >= nreal) & (k0 + kb * I32(32) < I32(K))).select(I32(PAD_SCALE), byte)
+                    codes = _cvt16(words, byte)
+                    ok = (r < nrows) & (col < I32(OW))
+                    if const_expr(SR):
+                        b16 = (r >> I32(4)) * I32(OW // 16) + (col >> I32(4))
+                        off = b16 * I32(256) + (r & I32(15)) * I32(16)
+                    else:
+                        off = r * I32(OW) + col
+                    buffer_store(codes, qr, off, mask=ok, offset_is_bytes=True)
+                    if h == I32(0):
+                        _lds_st(base + I32(O_SR) + r * I32(4) + kb, _i8(byte), 1)
+            # ---- cols phase: lane = (column of an 8-column chunk, 16 rows of a 64-row slab); codes and
+            # scale bytes staged in LDS. Groups 16 rows apart hit the same banks whatever the row pitch:
+            # odd groups read their second 8 rows first (2-way conflicts, the minimum).
+            if const_expr(OUT & O_COLS):
+                g, j = lane // I32(8), lane % I32(8)
+                odd = (g % I32(2)) == I32(1)
+                first = odd.select(I32(8 * PITCH), I32(0))
+                staged = []
+                for cp in range_constexpr(BK // 64):
+                    c = (I32(cp * 8) + wave) * I32(8) + j
+                    for rp in range_constexpr(BM // 64):
+                        m = I32(rp * 64) + g * I32(16)  # the lane's first row in the tile
+                        a0 = tb + (m + j) * I32(PITCH) + (c - j) * I32(2)
+                        words = [_lds_tr16(a0 + first), _lds_tr16(a0 + I32(8 * PITCH) - first)]
+                        blk = I32(rp * 2) + g // I32(2)
+                        byte = _e8m0(blk_amax(words, blk * I32(4) + c // I32(32), 0x168))
+                        if const_expr(EXP):  # blocks of padding only
+                            byte = (blk * I32(32) >= nreal).select(I32(PAD_SCALE), byte)
+                        at = c * I32(CPITCH) + m
+                        staged.append((at, _cvt16(words, byte, odd), c * I32(4) + blk, byte))
+                gpu.barrier()  # every wave is done with the tile: stage the column copy in a consumed one
+                for qo, codes, so, byte in staged:
+                    _lds_st(sb + qo, codes, 16)
+                    if g % I32(2) == I32(0):
+                        _lds_st(base + I32(O_SC) + so, _i8(byte), 1)
+            gpu.barrier()
 
-                # ---- stores from LDS: the column copy (whole 128-token tiles) by 128-byte lines (16x16 blocks:
-                # 256 bytes), scales one row per lane (packed: a 32-row group's 128 bytes per 32 lanes)
-                ncol = I32(K) - k0
-                ncol = (ncol > I32(BK)).select(I32(BK), ncol)
-                mcb = (i32_mc + I32(31)) // I32(32)
-                cbase = I64(bat) * I64(HALVES * K) + I64(ocol) + I64(k0)  # the tile's first column-copy row
-                if const_expr(OUT & O_COLS):
-                    qc = _rsrc(_addr(arg_qc) + cbase * I64(i32_mc), ncol * i32_mc)
-                    for i in range_constexpr(BK * BM // 16 // NT):
-                        idx = t + I32(i * NT)
-                        if const_expr(SC):  # 16 lanes per 16x16 block: 256 contiguous bytes
-                            c, q16 = (
-                                (idx // I32(128)) * I32(16) + idx % I32(16),
-                                ((idx // I32(16)) % I32(8)) * I32(16),
-                            )
-                            b16 = (c >> I32(4)) * (i32_mc >> I32(4)) + ((mc0 + q16) >> I32(4))
-                            off = b16 * I32(256) + (c & I32(15)) * I32(16)
-                        else:
-                            c, q16 = idx // I32(8), (idx % I32(8)) * I32(16)
-                            off = c * i32_mc + mc0 + q16
-                        v = _lds_v4(sb + c * I32(CPITCH) + q16)
-                        buffer_store(v, qc, off, mask=c < ncol, offset_is_bytes=True)
-                # lanes 0..127: row rs of the row copy's scales; 128..255: of the column copy's
-                rs = t % I32(BM)
-                sbyte = I32(_llvm.LoadOp(T.i32, _lds_ptr(base + I32(O_SR) + t * I32(4)), alignment=4).result)
-                if t < I32(BM):
-                    if const_expr(OUT & O_ROWS):
-                        kbg = (ocol + k0) // I32(32)
-                        if const_expr(PR):
-                            # rows past the data in the last 32-row group: 0 (2d blocks would not be)
-                            gbase = (
-                                I64(rb32 >> I32(5))
-                                if EXP
-                                else I64(bat) * I64((i32_m + I32(31)) >> I32(5)) + I64(in0 >> I32(5))
-                            )
-                            n32 = ((nreal + I32(31)) >> I32(5)) << I32(5)
-                            sr = _rsrc(_addr(arg_sr) + gbase * I64(RT * 128), (n32 >> I32(5)) * I32(RT * 128))
-                            grp = (rs >> I32(5)) * I32(RT) + kbg // I32(4)
-                            off = grp * I32(128) + (rs & I32(31)) * I32(4)
-                            val = (rs < nrows).select(sbyte, I32(0))
-                            buffer_store(val, sr, off, mask=rs < n32, offset_is_bytes=True)
-                        else:  # raw: a row's 4 bytes of this k-tile
-                            sr = _rsrc(_addr(arg_sr) + rowbase * I64(KBO), nrows * I32(KBO))
-                            off = rs * I32(KBO) + kbg
-                            buffer_store(sbyte, sr, off, mask=rs < nrows, offset_is_bytes=True)
-                elif const_expr(OUT & O_COLS):
-                    # rows past the columns of x: 0 (as mxfp8_ref.pack_scales pads)
-                    ct = (mcb + I32(3)) >> I32(2)  # 128-token steps of the column copy
-                    gbase = I64(bat) * I64((HALVES * K + 31) // 32) + I64((ocol + k0) >> I32(5))
-                    c32 = ((ncol + I32(31)) >> I32(5)) << I32(5)
-                    sc = _rsrc(_addr(arg_sc) + gbase * I64(ct) * I64(128), (c32 >> I32(5)) * ct * I32(128))
-                    off = ((rs >> I32(5)) * ct + mt) * I32(128) + (rs & I32(31)) * I32(4)
-                    val = (rs < ncol).select(sbyte, I32(0))
-                    buffer_store(val, sc, off, mask=rs < c32, offset_is_bytes=True)
-                if const_expr(hf + 1 < HALVES):
-                    gpu.barrier()  # the scale bytes and the stage are rewritten by the next half
+            # ---- stores from LDS: the column copy (whole 128-token tiles) by 128-byte lines (16x16 blocks:
+            # 256 bytes), scales one row per lane (packed: a 32-row group's 128 bytes per 32 lanes)
+            ncol = I32(K) - k0
+            ncol = (ncol > I32(BK)).select(I32(BK), ncol)
+            mcb = (i32_mc + I32(31)) // I32(32)
+            cbase = I64(bat) * I64(K) + I64(k0)  # the tile's first column-copy row
+            if const_expr(OUT & O_COLS):
+                qc = _rsrc(_addr(arg_qc) + cbase * I64(i32_mc), ncol * i32_mc)
+                for i in range_constexpr(BK * BM // 16 // NT):
+                    idx = t + I32(i * NT)
+                    if const_expr(SC):  # 16 lanes per 16x16 block: 256 contiguous bytes
+                        c, q16 = (
+                            (idx // I32(128)) * I32(16) + idx % I32(16),
+                            ((idx // I32(16)) % I32(8)) * I32(16),
+                        )
+                        b16 = (c >> I32(4)) * (i32_mc >> I32(4)) + ((mc0 + q16) >> I32(4))
+                        off = b16 * I32(256) + (c & I32(15)) * I32(16)
+                    else:
+                        c, q16 = idx // I32(8), (idx % I32(8)) * I32(16)
+                        off = c * i32_mc + mc0 + q16
+                    v = _lds_v4(sb + c * I32(CPITCH) + q16)
+                    buffer_store(v, qc, off, mask=c < ncol, offset_is_bytes=True)
+            # lanes 0..127: row rs of the row copy's scales; 128..255: of the column copy's
+            rs = t % I32(BM)
+            sbyte = I32(_llvm.LoadOp(T.i32, _lds_ptr(base + I32(O_SR) + t * I32(4)), alignment=4).result)
+            if t < I32(BM):
+                if const_expr(OUT & O_ROWS):
+                    kbg = k0 // I32(32)
+                    # rows past the data in the last 32-row group: 0 (2d blocks would not be)
+                    gbase = (
+                        I64(rb32 >> I32(5))
+                        if EXP
+                        else I64(bat) * I64((i32_m + I32(31)) >> I32(5)) + I64(in0 >> I32(5))
+                    )
+                    n32 = ((nreal + I32(31)) >> I32(5)) << I32(5)
+                    sr = _rsrc(_addr(arg_sr) + gbase * I64(RT * 128), (n32 >> I32(5)) * I32(RT * 128))
+                    grp = (rs >> I32(5)) * I32(RT) + kbg // I32(4)
+                    off = grp * I32(128) + (rs & I32(31)) * I32(4)
+                    val = (rs < nrows).select(sbyte, I32(0))
+                    buffer_store(val, sr, off, mask=rs < n32, offset_is_bytes=True)
+            elif const_expr(OUT & O_COLS):
+                # rows past the columns of x: 0 (as mxfp8_ref.pack_scales pads)
+                ct = (mcb + I32(3)) >> I32(2)  # 128-token steps of the column copy
+                gbase = I64(bat) * I64((K + 31) // 32) + I64(k0 >> I32(5))
+                c32 = ((ncol + I32(31)) >> I32(5)) << I32(5)
+                sc = _rsrc(_addr(arg_sc) + gbase * I64(ct) * I64(128), (c32 >> I32(5)) * ct * I32(128))
+                off = ((rs >> I32(5)) * ct + mt) * I32(128) + (rs & I32(31)) * I32(4)
+                val = (rs < ncol).select(sbyte, I32(0))
+                buffer_store(val, sc, off, mask=rs < c32, offset_is_bytes=True)
 
     kern(
         arg_x,
-        arg_x2,
         arg_qr,
         arg_sr,
         arg_qc,
@@ -630,13 +452,9 @@ def _launch(
         arg_go,
         arg_lc,
         arg_oc,
-        arg_p,
-        arg_gp,
-        arg_dbg,
         arg_z,
         i32_m,
         i32_mc,
-        i32_t,
     ).launch(grid=(i32_grid, i32_batch, 1), block=(NT, 1, 1), stream=stream)
 
 
@@ -665,15 +483,6 @@ def _run(
     k,
     b2d=0,
     go=None,
-    x2=None,
-    p=None,
-    gp=None,
-    dbg=None,
-    t=0,
-    act="silu",
-    clamp=0.0,
-    alpha=1.0,
-    offset=0.0,
 ):
     """Launch one kernel of the family: ``mc`` / 128 token tiles x ceil(``k`` / 128). ``outs`` = (q_row, s_row,
     q_col, s_col, lens / offs of the column copy, of the row copy (int64 [2, G + 1]: lens, offsets)), any None. The
@@ -687,12 +496,11 @@ def _run(
         raise ValueError(
             f"mxfp8_quant_gfx1250: 128 x {mc} tokens overflow the column copy's 32-bit byte offsets"
         )
-    G, zprob = 0 if go is None else go.shape[0] - 1, int(prod == P_GATHER and p is not None)
-    glu = (float(alpha), float(offset))
-    tail = (k, prod, out, b2d, G, act, float(clamp or 0.0), int(dbg is not None), zprob, lay, *glu)
+    G = 0 if go is None else go.shape[0] - 1
+    tail = (k, prod, out, b2d, G, lay)
     dev = torch.cuda.current_device()
     # one device (the outputs are on x's), so the compiling call and the later ones launch on the same stream
-    for a in (x, x2, go, p, gp, dbg):
+    for a in (x, go):
         if a is not None and a.get_device() != dev:
             raise ValueError(
                 f"mxfp8_quant_gfx1250: every tensor must be on the current device cuda:{dev}, got one on {a.device}"
@@ -700,8 +508,8 @@ def _run(
     zero = _ZERO.get(dev)
     if zero is None:
         zero = _ZERO[dev] = torch.zeros(64, dtype=torch.uint8, device=x.device)
-    tensors = (x, x2, *outs[:4], go, *outs[4:], p, gp, dbg, zero)
-    scalars = (m, mc, grid, batch, t, *tail)
+    tensors = (x, *outs[:4], go, *outs[4:], zero)
+    scalars = (m, mc, grid, batch, *tail)
     fn = _COMPILED.get(tail)
     if fn is not None:
         xp = x.data_ptr()
@@ -781,19 +589,19 @@ def _carve(specs, device):
     return out
 
 
-def _spec(lead, rows, cols, shuf, raw=False):
+def _spec(lead, rows, cols, shuf):
     """``_carve``'s specs of a copy: E4M3 codes [*lead, rows, cols] (16x16 blocks when ``shuf``) and E8M0 scales,
-    packed [*lead, ceil(rows/32), cols/128, 32, 4] or (``raw``) [*lead, rows, cols/32]."""
+    packed [*lead, ceil(rows/32), cols/128, 32, 4]."""
     if shuf and rows % 16:
         raise ValueError(f"mxfp8_quant_gfx1250: codes in 16x16 blocks need rows % 16 == 0, got {rows}")
-    sshape = (rows, cols // 32) if raw else (-(-rows // 32), cols // BK, 32, 4)
+    sshape = (-(-rows // 32), cols // BK, 32, 4)
     lead = tuple(lead)
     return ((lead + (rows, cols), torch.float8_e4m3fn), (lead + sshape, _E8))
 
 
-def _bufs(lead, rows, cols, shuf, like, raw=False):
+def _bufs(lead, rows, cols, shuf, like):
     """A copy's codes and scales (``_spec``) in one allocation (``_carve``)."""
-    return _carve(_spec(lead, rows, cols, shuf, raw), like.device)
+    return _carve(_spec(lead, rows, cols, shuf), like.device)
 
 
 def _copies(rows, cols, layout):
@@ -804,7 +612,7 @@ def _copies(rows, cols, layout):
             f"{layout}, rows {rows}, cols {cols}"
         )
     out = (O_ROWS if rows else 0) | (O_COLS if cols else 0)
-    return out, _PACK | (layout & ((SHUF_ROW if rows else 0) | (SHUF_COL if cols else 0)))
+    return out, layout & ((SHUF_ROW if rows else 0) | (SHUF_COL if cols else 0))
 
 
 def _reuse(into, specs, m, x):
@@ -853,7 +661,7 @@ def _dense(x, out_dtype, blk_2d, out, lay, into=None):
     Mb = (
         -(-M // 16) * 16 if lay & SHUF_ROW and not b else M
     )  # (a 2-D row copy in blocks: whole 16-row blocks)
-    rspec = _spec(b, Mb, _ceil128(K), lay & SHUF_ROW, not lay & _PACK) if out & O_ROWS else None
+    rspec = _spec(b, Mb, _ceil128(K), lay & SHUF_ROW) if out & O_ROWS else None
     cspec = _spec(b, K, Mc, lay & SHUF_COL) if out & O_COLS else None
     if into is not None:
         qr, sr, qc, sc = _reuse(into, (rspec, cspec), M, x)
@@ -884,10 +692,10 @@ def _grouped(prod, x, group_lens, group_offs, k, M, layout, rows=True, cols=True
             f"{group_offs.dtype} {tuple(group_offs.shape)}, G = {G}, K = {k}"
         )
     out, lay = _copies(rows, cols, layout)
-    OW = (2 if prod == P_DGLU else 1) * _ceil128(k)  # dGLU (k % 128 == 0): dgate | dup
+    OW = _ceil128(k)
     Mr, Mp = -(-(M + 32 * G) // 32) * 32, -(-(M + BM * G) // BM) * BM  # bounds of the padded rows / tokens
     qr, sr = _bufs((), Mr, OW, lay & SHUF_ROW, x) if rows else (None, None)
-    qc, sc = _bufs((), OW if prod == P_DGLU else k, Mp, lay & SHUF_COL, x) if cols else (None, None)
+    qc, sc = _bufs((), k, Mp, lay & SHUF_COL, x) if cols else (None, None)
     lc, lr = _carve((((2, G + 1), torch.int64), ((2, G + 1), torch.int64)), x.device)
     _run(prod, out, lay, x, (qr, sr, qc, sc, lc, lr), M, Mp, k, go=group_offs.contiguous(), **kw)
     return qr, sr, qc, sc, lr[0, :G], lr[1], lc[0, :G], lc[1]
@@ -904,32 +712,3 @@ def grouped_quant_mxfp8(
     not written, nor are tokens past group_offs[G]. ``rows`` / ``cols`` False leave that copy out (None)."""
     x = _check(x, out_dtype, (2,))
     return _grouped(P_GROUPED, x, group_lens, group_offs, x.shape[1], x.shape[0], layout, rows, cols)
-
-
-def _glu_args(l1, M, I, probs, vals, width, activation, clamp_limit, alpha, glu_offset):
-    """The fused GLU / dGLU's inputs checked (what bounds the kernel's loads and stores) -> its ``_run`` keywords."""
-    if tuple(l1.shape) != (M, 2 * I) or I % BK:
-        raise ValueError(
-            f"mxfp8_quant_gfx1250: l1 must be [M, 2I] with I % 128 == 0, got {tuple(l1.shape)}, I = {I}"
-        )
-    if tuple(probs.shape) != (M,) or probs.dtype != torch.float32:
-        raise ValueError(
-            f"mxfp8_quant_gfx1250: probs must be fp32 [{M}], got {probs.dtype} {tuple(probs.shape)}"
-        )
-    v = vals
-    if v is not None and (tuple(v.shape) != (M, width) or v.dtype != torch.bfloat16 or not v.is_contiguous()):
-        raise ValueError(
-            f"mxfp8_quant_gfx1250: the bf16 output must be contiguous bf16 [{M}, {width}], got {v.dtype} "
-            f"{tuple(v.shape)}"
-        )
-    act, clamp = _check_activation(activation), _check_clamp_limit(clamp_limit)
-    alpha, glu_offset = float(alpha), float(glu_offset)
-    # a negative offset would make the zero padding rows -0 (0 * (0 + offset)): codes 0x80 where the layout has 0
-    if not (math.isfinite(alpha) and alpha > 0.0 and math.isfinite(glu_offset) and glu_offset >= 0.0):
-        raise ValueError(
-            f"mxfp8_quant_gfx1250: alpha must be positive and glu_offset non-negative (both finite), got "
-            f"{alpha}, {glu_offset}"
-        )
-    if alpha != 1.0 and act != "silu":
-        raise ValueError(f"mxfp8_quant_gfx1250: alpha scales the silu gate's sigmoid only, got {act!r}")
-    return dict(p=probs.contiguous(), dbg=vals, act=act, clamp=clamp, alpha=alpha, offset=glu_offset)

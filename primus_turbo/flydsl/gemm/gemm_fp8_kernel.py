@@ -57,13 +57,13 @@ from primus_turbo.flydsl.autotune.policies import (
     Reproducible,
     Synthetic,
 )
-from primus_turbo.flydsl.utils.prims import (
+from primus_turbo.common.flydsl.prims.prims import (
     ceildiv,
     floordiv_pow2,
     _lds_barrier,
     _readfirstlane_i32,
 )
-from primus_turbo.flydsl.utils import buffer_ops as _buffer_ops
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops as _buffer_ops
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir

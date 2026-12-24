@@ -324,7 +324,7 @@ def finish(lines: Sequence[str], constraints: str) -> List[str]:
 def _d(a, b):
     if isinstance(a, int):
         return a // b
-    from primus_turbo.flydsl.utils.prims import udiv
+    from primus_turbo.common.flydsl.prims.prims import udiv
 
     return udiv(a, b)
 
@@ -332,7 +332,7 @@ def _d(a, b):
 def _m(a, b):
     if isinstance(a, int):
         return a % b
-    from primus_turbo.flydsl.utils.prims import umod
+    from primus_turbo.common.flydsl.prims.prims import umod
 
     return umod(a, b)
 

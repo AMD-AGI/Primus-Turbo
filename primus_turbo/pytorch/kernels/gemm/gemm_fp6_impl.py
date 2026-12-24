@@ -102,9 +102,7 @@ import torch
 import primus_turbo.common.envs as envs
 from primus_turbo.common.aiter_utils import get_aiter
 from primus_turbo.common.logger import logger
-
-# The stock module, not the selector: FLUX_* settings must not swap a Flux fork or the P3 backend under the MXFP6 paths.
-from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import (
+from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import (
     gemm_mxfp4_prepacked_out,
     mxfp4_packed_scale_tile,
 )
@@ -142,7 +140,7 @@ from primus_turbo.pytorch.core.low_precision import (
 )
 from primus_turbo.pytorch.core.tilescale import ts_b_ilv
 from primus_turbo.pytorch.core.utils import is_gfx950_device
-from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_stock import (
+from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import (
     GEMMFP4FlyDSLBackend,
     GEMMFP4KernelDispatcher,
 )

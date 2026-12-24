@@ -26,7 +26,7 @@ from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from primus_turbo.flydsl.utils import buffer_ops
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops
 from primus_turbo.flydsl.utils.gemm_helper import (
     G2SLoader,
     _lane_tbl_count_le,
@@ -43,24 +43,12 @@ from primus_turbo.flydsl.utils.gemm_helper import (
 from primus_turbo.flydsl.autotune import Compile, Op, Reference, staged
 from primus_turbo.flydsl.autotune.engine import Entry
 from primus_turbo.flydsl.autotune.policies import NoArgs
-from primus_turbo.flydsl.utils.prims import (
+from primus_turbo.common.flydsl.prims.prims import (
     ceildiv,
     ceildiv_pow2,
     _lds_barrier,
     _readfirstlane_i32,
     _readlane_i32,
-)
-from primus_turbo.flydsl.utils.gemm_epilogue_helper import (
-    DGLU_BAND_ROWS,
-    DGLU_CO_BANDS,
-    GLU_CO_LDS_WORDS,
-    LDS_WORDS_PER_WAVE,
-    MXFP4DualQuantStore,
-    MXFP4DualQuantStoreDglu,
-    StoreCdSwiGLUQuadCShuffle,
-    StoreCdSwiGLUQuadQuant,
-    StoreCSwiGLU,
-    StoreCSwiGLUQuant,
 )
 
 from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import (
@@ -124,13 +112,13 @@ def _emit_launch_skew(bid):
     )
 
 
-# The grouped kernels' phase barrier (plain NT, GLU / dGLU and variable-K wgrad) drains every LDS read
+# The grouped kernels' phase barrier (NT and variable-K wgrad) drains every LDS read
 # (lgkmcnt(0)). A non-zero value leaves the phase's last refill reads in flight past the barrier. The
 # next phase's MFMAs read those registers a few MFMAs later with no wait, and its LDS-DMA rewrites the
 # bytes they read, so only latency orders them: the window ``_MXFP4_DENSE_ELGK`` closes in the dense GEMM.
 _GMXFP4_ELGK = 0
 
-# How the NT launches (plain and GLU) compile: under the schedule hints.
+# How the NT launches compile: under the schedule hints.
 _GMXFP4_COMPILE = Compile(hints=_GMXFP4_SCHED_HINTS)
 _COMPILE = Compile()
 
@@ -140,14 +128,11 @@ _PADZ_BN = 256  # and its output columns (so 512 B per row, 32 dwordx4 per threa
 
 
 def _build_grouped_mxfp4_ab_preshuffle(
-    K128: int, G: int, N: int, k128_rd: int = None, b_ilv: int = 0, glu_i: int = 0, pad_zero: bool = False
+    K128: int, G: int, N: int, k128_rd: int = None, b_ilv: int = 0, pad_zero: bool = False
 ):
     """Merged A-slab + B-per-expert scale preshuffle in ONE launch (one fewer in-stream launch
     per grouped GEMM). Blocks [0, a_grid) do the A slab (mode 0), the rest the B per-expert;
     the two paths are segment-selected with no per-thread divergence. Read is real-K masked.
-
-    ``glu_i`` (the gate width, with ``N == 2 * glu_i``) makes the B side emit the fused
-    forward's row order instead of the plain one -- see the permutation at the read.
 
     ``pad_zero`` adds a third segment that zeroes the GEMM output's uncovered padding rows,
     which the plain NT path would otherwise queue a dispatch of its own for; see ``_padz``."""
@@ -225,7 +210,7 @@ def _build_grouped_mxfp4_ab_preshuffle(
         _rows_q = [_a_rows(I32(2) * _wi_u + I32(q)) for q in range_constexpr(2 * _NWI)]
         _dwi = wi - _wi_u
         rd_base = b_expert * I32(N)  # B source row base
-        _bq = wi // I32(2)  # band pair a packed slot sits in (glu row remap below)
+        _bq = wi // I32(2)  # band pair a packed slot sits in
         in_grid = arith.select(is_b, (gid < I32(b_dwords_pe)) & (b_expert < I32(G)), gid < a_total) & (
             gid < total
         )
@@ -243,13 +228,6 @@ def _build_grouped_mxfp4_ab_preshuffle(
             for t in range_constexpr(nd):
                 b_row = grp_b * I32(64) + (r * I32(b_ilv) + I32(t) if b_ilv else I32(t * 16) + r)
                 b_ok = b_row < I32(N)
-                if const_expr(bool(glu_i)):
-                    # The packed row space alternates 128-row gate/up bands, so the R
-                    # pool -- a fixed 128 rows past L -- lands on the up band for any I.
-                    # r_region is that band's parity.
-                    b_row = b_row - (_bq + I32(r_region)) * I32(128)
-                    b_ok = b_row < I32(glu_i)
-                    b_row = b_row + I32(r_region * glu_i)
                 row = arith.select(is_b, rd_base + b_row, rd0 + I32(t * 16) + r)
                 valid = okc & arith.select(is_b, b_ok, row < rd_end)
                 v = Vec(
@@ -341,28 +319,10 @@ def _build_grouped_mxfp4_nt_kernel(
     k_real=None,
     xcd_span=16,
     cst_nt=False,
-    glu=False,
-    dglu=False,
-    glu_i=0,
-    glu_skip_act=False,
-    glu_quant_row=False,
-    glu_act_quant=False,
-    dglu_act_quant=False,
-    epi_row_sr=False,
-    epi_col_sr=False,
-    activation="silu",  # the GLU gate; see SUPPORTED_ACTIVATIONS
-    clamp_limit=None,  # clamp bound; see _glu_clamp
-    epi_scale_rounding_bias=1 << 21,
 ):
     """Grouped MXFP4 NT (out = a @ b^T), per-group A rows + per-expert B, whole-loop compute.
     K is the 256-rounded scale extent; ``k_real`` (<=K, 128-multiple) is the operands' true
-    contraction, its %256==128 tail run as a trailing block with zero-pad scale (no operand copy).
-
-    ``glu``/``dglu`` fuse the SwiGLU forward / gradient into the epilogue. ``glu`` re-points
-    the second B LDS pool at the weight's ``up`` band (row offset ``I``) so gate and up for
-    one output column land in the same lane; ``dglu`` keeps the plain tiling (its N axis is
-    already ``I``) and stages the accumulator through LDS so the ``l1``/``dl1`` traffic
-    vectorises. Both take ``N == glu_i``."""
+    contraction, its %256==128 tail run as a trailing block with zero-pad scale (no operand copy)."""
     BLOCK_M = BLOCK_N = BLOCK_K = _BLOCK
     _KR = K if k_real is None else k_real  # operand true contraction (128-multiple)
     assert K % 256 == 0 and _KR % 128 == 0
@@ -385,13 +345,9 @@ def _build_grouped_mxfp4_nt_kernel(
     NSB_H = N_LDS_STEPS_BH // 2
     _PRELL, _NSCBUF = 2, 2
     K128 = K // 128
-    assert not (glu and dglu)
-    assert not (glu or dglu) or N == glu_i, "fused GLU needs N == glu_i (the gate width)"
-    # Under glu the second B pool holds the ``up`` band rather than the tile's next
-    # 128 columns, so a tile block is 128 gate columns wide, not 256.
-    _NCB = LDS_BN_HALF if glu else BLOCK_N  # output columns one tile block advances by
-    _BROWS = 2 * glu_i if glu else N  # B rows per expert (gate||up under glu)
-    _RSHIFT = glu_i if glu else LDS_BN_HALF  # column distance from the L pool to the R pool
+    _NCB = BLOCK_N  # output columns one tile block advances by
+    _BROWS = N  # B rows per expert
+    _RSHIFT = LDS_BN_HALF  # column distance from the L pool to the R pool
     _SNCB, _SRSHIFT = BLOCK_N, LDS_BN_HALF  # the same two, in the packed-scale row space
     N_SCALE = ceildiv(_BROWS, 256) * 256
     NBK = ceildiv(N, _NCB)  # n_blocks
@@ -399,23 +355,12 @@ def _build_grouped_mxfp4_nt_kernel(
     _SPAN_NARROW = min(xcd_span, _GMXFP4_XCD_BAND_STEP)
     _WIDE_MB = num_xcds * xcd_span  # M-blocks a group needs to reach every XCD by itself
     _NV = N if (N % _NCB != 0) else None  # non-256 N: mask store cols >= N (no host N-pad)
-    # The R pool is the up band under glu, so a ragged last block cannot drop it; the fused
-    # epilogue masks the past-I columns of both pools instead.
-    _HALF_N = (not glu) and (N % BLOCK_N != 0) and (N % BLOCK_N <= LDS_BN_HALF)
+    _HALF_N = N % BLOCK_N != 0 and N % BLOCK_N <= LDS_BN_HALF
     # A gate width in whole 64-column bands turns the ragged edge into an empty band
     # SRD, which is what lets l1 go through the mainloop's store slot -- that store
     # has no mask to give, so short of this the edge is dropped via the address.
-    _GLU_BAND = glu and (glu_i % (16 * N_TILES_BH) == 0)
     _BILV_OK = LDS_ROW_STRIDE == 128 and N_TILES_BH == 4
-    _CSTORE = (
-        (not out_fp16)
-        and (not dglu)
-        and ((not glu) or _GLU_BAND or (_BILV_OK and glu_i % N_TILES_BH == 0))
-        and bool(_K128)
-        # The store rides a g2s-free tail phase, which is a peeled iteration: even
-        # KI_LOOP peels one, odd peels the odd tail, and neither exists below 4.
-        and KI_LOOP >= 4
-    )
+    _CSTORE = not out_fp16 and bool(_K128) and KI_LOOP >= 4
     _BILV = N_TILES_BH if (_CSTORE and _BILV_OK) else 0
     # A ragged last block narrower than ONE wave's column band leaves the second N-wave
     # with nothing but padding columns: half its MFMAs compute columns past N. Re-tile
@@ -423,33 +368,7 @@ def _build_grouped_mxfp4_nt_kernel(
     # 64 VALID columns -- so the boundary body issues half the MFMAs of the half-N one.
     _QUARTER_N = _HALF_N and _CSTORE and (N % BLOCK_N <= 16 * N_TILES_BH)
     _QN_ROWS = (N_TILES_A // 2) * 16  # M rows one wave owns under the 4x1 re-tile
-    _COL_SAFE = (N % _NCB == 0) if glu else (N % BLOCK_N == 0)
-    # dglu stages one 16-row quadrant band as f32 so the l1 read and dl1 write become
-    # 128-bit; the two waves of a wave_m group share it. The padding puts the four row
-    # groups a staging write spans on disjoint banks.
-    _DGLU_BAND_PAD = 4
-    # l1 and dl1 are streamed once and dwarf L2, so non-temporal leaves that room to
-    # the operands the tiles do re-read.
-    _DGLU_AUX = 2
-    _GLU_ACT_AUX = 2  # act is streamed once too
-    # Quantising act in the epilogue needs the l1 store out of the way (in-mainloop)
-    # and the wave tile to be the 128x64 the dual-quant geometry is built on.
-    assert not glu_act_quant or (glu and _CSTORE and N_TILES_A % 2 == 0 and N_TILES_BH == 4), (
-        "fused act quant needs glu with the in-mainloop l1 store and a 128x64 wave tile"
-    )
-    assert not (glu_act_quant and glu_skip_act), "fused act quant is what replaces the act store"
-    # Quantising grad_l1 in the dGLU epilogue needs the band to be two sub-tiles tall
-    # (the col-wise micro-block) and a wave_m group to span the 128 columns the
-    # col-wise staging is laid out for. A 32-multiple I keeps a row-wise micro-block
-    # from straddling the dg/du halves of grad_l1.
-    assert not dglu_act_quant or (dglu and N_TILES_A % 2 == 0 and N_TILES_BH == 4 and glu_i % 32 == 0), (
-        "fused grad_l1 quant needs dglu with an even sub-tile count and a 128x64 wave tile"
-    )
-    # Stochastic rounding is per-operand and belongs to whichever quant epilogue is on;
-    # the two are mutually exclusive, and neither non-quant path has anything to round.
-    assert not (epi_row_sr or epi_col_sr) or glu_act_quant or dglu_act_quant, (
-        "stochastic rounding needs one of the quantising epilogues"
-    )
+    _COL_SAFE = N % BLOCK_N == 0
 
     # parity-split LDS ring: skewed rows (odd 64-multiple stride) straddle two 128B lines
     _A_SLOT = (BLOCK_M // 2) * LDS_ROW_STRIDE  # skewed rows need 3 slots, aligned rows 2
@@ -461,57 +380,26 @@ def _build_grouped_mxfp4_nt_kernel(
     # which together bound how far the voffset may be pre-subtracted.
     _WMA = fp4_g2s_wm_win(_fp4_wm_min_rows_split(NSA_H, 0), 2 * K2, NSA_H, min_extra=-_SK)
     _WMB = fp4_g2s_wm_win(_fp4_wm_min_rows_split(NSB_H, _BILV), 2 * K2, NSB_H, min_extra=-_SK)
-    # The dglu quant epilogue's staging runs from the A pool through BL; on K with an
-    # even count of 128-blocks those pools lose a slot each and come up short. The
-    # shortfall is given to BL_o -- the last pool the band may cover -- rather than
-    # taken from BR by overrunning it. It costs nothing: the struct is already past
-    # half the 160 KB a CU has, so occupancy is 1 either way, and the mainloop never
-    # sees the tail because it addresses BL_o by slot and there are still _NOBUF.
-    _EPI_BYTES = 0
-    if dglu_act_quant:
-        _pools = (NABUF + _NOBUF) * _A_SLOT + (NBB + _NOBUF) * _B_SLOT
-        _need = (
-            2
-            * (
-                DGLU_BAND_ROWS * (2 * N_TILES_BH * 16 + _DGLU_BAND_PAD)
-                + MXFP4DualQuantStoreDglu.col_words_per_group()
-                + MXFP4DualQuantStoreDglu.co_words_per_group(DGLU_CO_BANDS)
-            )
-            * 4
-        )
-        _EPI_BYTES = max(0, ceildiv(_need - _pools, 16) * 16)
     _anns = {"A_e": fx.Array[fx.Float8E4M3FN, NABUF * _A_SLOT, 16]}
     _anns["A_o"] = fx.Array[fx.Float8E4M3FN, _NOBUF * _A_SLOT, 16]
     for _h in ("BL", "BR"):
         _anns[f"{_h}_e"] = fx.Array[fx.Float8E4M3FN, NBB * _B_SLOT, 16]
-        _tail = _EPI_BYTES if _h == "BL" else 0
-        _anns[f"{_h}_o"] = fx.Array[fx.Float8E4M3FN, _NOBUF * _B_SLOT + _tail, 16]
+        _anns[f"{_h}_o"] = fx.Array[fx.Float8E4M3FN, _NOBUF * _B_SLOT, 16]
     SS = fx.struct(type("SSFp4Grp", (), {"__annotations__": _anns}))
 
     def _body(
         A,
         B_T,
         C,
-        ACT,
-        PROBS,
-        GRAD_PROBS,
         A_scale,
         B_scale,
         GO,
         c_m,
         c_n,
         slab_rows,
-        gp_stride,
-        AQ_OUT=None,
-        AQ_SC=None,
-        AQ_TOUT=None,
-        AQ_TSC=None,
-        aq_col_rows=None,
-        SR_SEED=None,
     ):
         """A: [total_M, K/2] fp4 (flat int8); B_T: [G, N, K/2]; C: [total_M, N].
-        A_scale/B_scale are the packed slabs, GO the tight offs (int32 view of int64 [G+1]).
-        ACT/PROBS/GRAD_PROBS carry the fused GLU streams and are None on the plain path."""
+        A_scale/B_scale are the packed slabs, GO the tight offs (int32 view of int64 [G+1])."""
         F8 = fx.Float8E4M3FN.ir_type
         lds = fx.SharedAllocator().allocate(SS).peek()
         A_lds = [lds.A_e, lds.A_o]
@@ -599,8 +487,6 @@ def _build_grouped_mxfp4_nt_kernel(
         # already that block count, so the exclusive scan is the padded row base --
         # no host-side offset table needed.
         _pad0 = None
-        if const_expr(glu_act_quant or dglu_act_quant):
-            _pad0 = [(_nbs_end[c] - _nb[c]) * I32(BLOCK_M) for c in range_constexpr(len(_nb))]
         total_tiles = _readlane_i32(_tcs_end[-1], 63)
         bid = fx.block_idx.x
         _llvm.inline_asm(
@@ -675,8 +561,7 @@ def _build_grouped_mxfp4_nt_kernel(
         gl_a6 = [fx.Int32(o) for o in gl_a_e] + [fx.Int32(o) for o in gl_a_o]
         # Fold A/B bases into int64 SRDs: large-G/large-M exceeds the int32 voffset.
         a_base_e = arith.index_cast(T.index, m_row) * arith.index(K2) - arith.index_cast(T.index, a_sh)
-        # Under glu the weight is gate||up, so its row pitch is 2I while c_n stays the gate width.
-        _b_rows = arith.index(_BROWS) if glu else arith.index_cast(T.index, c_n)
+        _b_rows = arith.index_cast(T.index, c_n)
         b_base_e = (
             arith.index_cast(T.index, group_idx) * _b_rows + arith.index_cast(T.index, bn) * arith.index(_NCB)
         ) * arith.index(K2)
@@ -747,134 +632,9 @@ def _build_grouped_mxfp4_nt_kernel(
             base_col_l = I32(arith.select(_tail_blk, bn * I32(_NCB), base_col_l))
         base_col_r = base_col_l + I32(_RSHIFT)
         _out_ty = fx.Float16 if out_fp16 else fx.BFloat16
-        if glu:
-            _glu_kw = dict(
-                col_safe=_COL_SAFE,
-                ilv=_BILV,
-                band_drop=(not _COL_SAFE) and _GLU_BAND,
-                cst=_CSTORE,
-                act_aux=_GLU_ACT_AUX,
-                activation=activation,
-                clamp_limit=clamp_limit,
-            )
-            _glu_args = (
-                None,
-                None,
-                C,
-                # Under glu_act_quant nothing is written through the act stream, but
-                # the base still gets extracted; alias C rather than pass a null.
-                C if const_expr(glu_act_quant) else ACT,
-                PROBS,
-                m_end,
-                glu_i,
-                mfma.idx,
-                N_TILES_A,
-                N_TILES_BH,
-                _out_ty,
-            )
-            if const_expr(glu_act_quant):
-                # The A/B pools are dead by the epilogue; the staging borrows BL like
-                # dglu's does. 4 waves x 32 rows x 64 cols x 2B = 16 KB.
-                _q = MXFP4DualQuantStore(
-                    AQ_OUT,
-                    AQ_SC,
-                    AQ_TOUT,
-                    AQ_TSC,
-                    c_m,
-                    glu_i,
-                    ceildiv(glu_i, 128) * 128,  # the quantiser's row-wise pad
-                    aq_col_rows,
-                    # The pool is typed fp8 for the mainloop; the staging addresses it
-                    # as the i32-packed bf16 pairs the quantiser's LDS helpers expect.
-                    fx.recast_iter(fx.Int32, lds.BL_e.ptr),
-                    wave_id,
-                    lane_id,
-                    epi_scale_rounding_bias,
-                    row_sr=epi_row_sr,
-                    col_sr=epi_col_sr,
-                    sr_seed=SR_SEED,
-                    co_tile=True,  # the tile's col-wise blocks leave as 128 B runs per feature
-                    # The col-out tile staging takes the dead A pool.
-                    co_lds=fx.recast_iter(fx.Int32, lds.A_e.ptr),
-                )
-                assert 4 * LDS_WORDS_PER_WAVE * 4 <= (NBB + _NOBUF) * _B_SLOT
-                assert GLU_CO_LDS_WORDS * 4 <= NABUF * _A_SLOT
-                store_c = StoreCSwiGLUQuant(*_glu_args, quant_store=_q, **_glu_kw)
-                pad_row_base = _lane_tbl_get(_pad0, group_idx) + bm * I32(BLOCK_M) + I32(wave_m_off)
-            else:
-                store_c = StoreCSwiGLU(*_glu_args, skip_act=glu_skip_act, **_glu_kw)
-        elif dglu:
-            _dglu_args = (
-                # Under dglu_act_quant nothing goes through the dl1 stream -- that is
-                # what the quant replaces -- but the base still gets extracted, so
-                # alias l1 rather than pass a null.
-                ACT if const_expr(dglu_act_quant) else C,
-                ACT,
-                PROBS,
-                GRAD_PROBS,
-                bn,
-                gp_stride,
-                m_end,
-                glu_i,
-                mfma.idx,
-                N_TILES_A,
-                N_TILES_BH,
-                _out_ty,
-                lds.A_e,  # dead once the mainloop drains; see the class docstring
-                wave_id,
-            )
-            _dglu_pad = _DGLU_BAND_PAD
-            _dglu_kw = dict(
-                row_pad=_dglu_pad,
-                col_safe=_COL_SAFE,
-                store_aux=_DGLU_AUX,
-                activation=activation,
-                clamp_limit=clamp_limit,
-            )
-            if const_expr(dglu_act_quant):
-                _row_stride = 2 * N_TILES_BH * 16 + _dglu_pad
-                _q = MXFP4DualQuantStoreDglu(
-                    AQ_OUT,
-                    AQ_SC,
-                    AQ_TOUT,
-                    AQ_TSC,
-                    c_m,
-                    glu_i,
-                    ceildiv(2 * glu_i, 128) * 128,  # the quantiser's row-wise pad
-                    aq_col_rows,
-                    I32(fx.ptrtoint(lds.A_e.ptr)),
-                    I32(wave_m) * I32(DGLU_BAND_ROWS * _row_stride),
-                    _row_stride,
-                    lane_id,
-                    wave_n,
-                    epi_scale_rounding_bias,
-                    row_sr=epi_row_sr,
-                    col_sr=epi_col_sr,
-                    sr_seed=SR_SEED,
-                    # The transpose sits past both wave_m groups' dact bands.
-                    col_words=I32(2 * DGLU_BAND_ROWS * _row_stride)
-                    + I32(wave_m) * I32(MXFP4DualQuantStoreDglu.col_words_per_group()),
-                    # The col-out staging sits past both groups' transposes.
-                    co_words=I32(2 * DGLU_BAND_ROWS * _row_stride)
-                    + I32(2 * MXFP4DualQuantStoreDglu.col_words_per_group())
-                    + I32(wave_m) * I32(MXFP4DualQuantStoreDglu.co_words_per_group(DGLU_CO_BANDS)),
-                    co_bands=DGLU_CO_BANDS,
-                )
-                store_c = StoreCdSwiGLUQuadQuant(*_dglu_args, quant_store=_q, **_dglu_kw)
-                pad_row_base = _lane_tbl_get(_pad0, group_idx) + bm * I32(BLOCK_M) + I32(wave_m_off)
-            else:
-                store_c = StoreCdSwiGLUQuadCShuffle(*_dglu_args, **_dglu_kw)
-            # The band starts at the A pool and runs through BL and its declared tail
-            # (A_e/A_o/BL_e/BL_o are all dead once the mainloop drains). BR is not free
-            # whatever the drains say -- reaching into it corrupts the col-wise operand.
-            assert store_c.lds_bytes() <= (NABUF + _NOBUF) * _A_SLOT + (NBB + _NOBUF) * _B_SLOT + _EPI_BYTES
-        else:
-            store_c = StoreCPlain(C, m_end, c_n, mfma.idx, N_TILES_A, N_TILES_BH, _out_ty, ilv=_BILV)
+        store_c = StoreCPlain(C, m_end, c_n, mfma.idx, N_TILES_A, N_TILES_BH, _out_ty, ilv=_BILV)
         if const_expr(not _CSTORE):
             _cst = None
-        elif glu:
-            # The up band rides its own SRD rather than a gap: I*2 overflows the immediate.
-            _cst = store_c.fused_operands(base_row, base_col_l)
         else:
             _cst = store_c.fused_operands(base_row, base_col_l, base_col_r, n_valid=_NV)
         accL, accR = mfma.call_mxfp4_wholeloop(
@@ -913,166 +673,30 @@ def _build_grouped_mxfp4_nt_kernel(
             half_k=bool(_K128),
             split=(a_od6, bl_od6, br_od6, qu_a6, qu_b6),
             cst=_cst,
-            cst_gap=0 if glu else LDS_BN_HALF * 2,
+            cst_gap=LDS_BN_HALF * 2,
             cst_ilv=_BILV,
             cst_nt=cst_nt,
             b_base_even=b_even6,
             g2s_wm=(_WMA, _WMB),
             kstep_val=KSTEP,
         )
-        if glu and const_expr(glu_act_quant):
-            # The staging borrows the BL pool, so the mainloop's in-flight ds_reads
-            # and the next tile's g2s prefetch have to retire first -- see the dglu
-            # path below for why it takes two vmcnt drains rather than one.
-            _lds_barrier(vmcnt=0)
-            _lds_barrier(vmcnt=0)
-            store_c.store_pair_quant(accL, accR, base_row, base_col_l, pad_row_base, m_end)
-        elif glu:
-            # accL is gate, accR the up column it pairs with: the R pool read the up band.
-            store_c.store_pair(accL, accR, base_row, base_col_l)
-        elif dglu:
-            # The band borrows the operand pools, so the mainloop's in-flight
-            # ds_reads and g2s prefetch must retire before the first staging
-            # write. Both fences
-            # have to drain vmcnt, and both are needed: one leaves a g2s the
-            # scheduler placed after the first drain free to overwrite the band.
-            _lds_barrier(vmcnt=0)
-            _lds_barrier(vmcnt=0)
-            if const_expr(dglu_act_quant):
-                store_c.store_pair_quant(accL, accR, base_row, base_col_l, base_col_r, pad_row_base, m_end)
-            else:
-                store_c.store_pair(accL, accR, base_row, base_col_l, base_col_r)
-        elif const_expr(not _CSTORE):
+        if const_expr(not _CSTORE):
             store_c.store(accL, base_row, base_col_l, n_valid=_NV)
             store_c.store(accR, base_row, base_col_r, n_valid=_NV)
 
-    if dglu_act_quant:
-
-        @flyc.kernel(name="kernel_grouped_mxfp4_nt_dglu_quant", known_block_size=[256, 1, 1])
-        def kern(
-            A: fx.Tensor,
-            B_T: fx.Tensor,
-            # dl1 never reaches HBM here, so l1 stands in for the store stream too.
-            L1: fx.Tensor,  # l1 [total_M, 2I] in
-            PROBS: fx.Tensor,  # [total_M] fp32
-            GRAD_PROBS: fx.Tensor,  # fp32 partials
-            AQ_OUT: fx.Tensor,  # grad_l1 row-wise fp4 [total_M, 2I/8] i32
-            AQ_SC: fx.Tensor,  # grad_l1 row-wise E8M0 [total_M, 2I/32] i8
-            AQ_TOUT: fx.Tensor,  # grad_l1 col-wise fp4 [2I, pad_M/8] i32
-            AQ_TSC: fx.Tensor,  # grad_l1 col-wise E8M0 [2I, pad_M/32] i8
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            GO: fx.Tensor,
-            c_m: fx.Int32,
-            c_n: fx.Int32,
-            slab_rows: fx.Int32,
-            gp_stride: fx.Int32,
-            aq_col_rows: fx.Int32,  # the col-wise operand's 256-aligned row extent
-            sr_seed: fx.Int32,
-        ):
-            _body(
-                A,
-                B_T,
-                L1,
-                L1,
-                PROBS,
-                GRAD_PROBS,
-                A_scale,
-                B_scale,
-                GO,
-                c_m,
-                c_n,
-                slab_rows,
-                gp_stride,
-                AQ_OUT,
-                AQ_SC,
-                AQ_TOUT,
-                AQ_TSC,
-                aq_col_rows,
-                sr_seed,
-            )
-
-    elif glu_act_quant:
-
-        @flyc.kernel(name="kernel_grouped_mxfp4_nt_glu_quant", known_block_size=[256, 1, 1])
-        def kern(
-            A: fx.Tensor,
-            B_T: fx.Tensor,
-            C: fx.Tensor,  # l1 [total_M, 2I]
-            PROBS: fx.Tensor,  # [total_M] fp32
-            AQ_OUT: fx.Tensor,  # act row-wise fp4 [total_M, I/8] i32
-            AQ_SC: fx.Tensor,  # act row-wise E8M0 [total_M, I/32] i8
-            AQ_TOUT: fx.Tensor,  # act col-wise fp4 [I, pad_M/8] i32
-            AQ_TSC: fx.Tensor,  # act col-wise E8M0 [I, pad_M/32] i8
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            GO: fx.Tensor,
-            c_m: fx.Int32,
-            c_n: fx.Int32,
-            slab_rows: fx.Int32,
-            aq_col_rows: fx.Int32,  # the col-wise operand's 256-aligned row extent
-            sr_seed: fx.Int32,
-        ):
-            _body(
-                A,
-                B_T,
-                C,
-                None,
-                PROBS,
-                None,
-                A_scale,
-                B_scale,
-                GO,
-                c_m,
-                c_n,
-                slab_rows,
-                None,
-                AQ_OUT,
-                AQ_SC,
-                AQ_TOUT,
-                AQ_TSC,
-                aq_col_rows,
-                sr_seed,
-            )
-
-    elif glu or dglu:
-
-        @flyc.kernel(
-            name="kernel_grouped_mxfp4_nt_dglu" if dglu else "kernel_grouped_mxfp4_nt_glu",
-            known_block_size=[256, 1, 1],
-        )
-        def kern(
-            A: fx.Tensor,
-            B_T: fx.Tensor,
-            C: fx.Tensor,  # glu: l1 [total_M, 2I];  dglu: dl1 [total_M, 2I]
-            ACT: fx.Tensor,  # glu: act [total_M, I] out;  dglu: l1 [total_M, 2I] in
-            PROBS: fx.Tensor,  # [total_M] fp32
-            GRAD_PROBS: fx.Tensor,  # dglu only: fp32 partials, aliased to C under glu
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            GO: fx.Tensor,
-            c_m: fx.Int32,
-            c_n: fx.Int32,
-            slab_rows: fx.Int32,
-            gp_stride: fx.Int32,
-        ):
-            _body(A, B_T, C, ACT, PROBS, GRAD_PROBS, A_scale, B_scale, GO, c_m, c_n, slab_rows, gp_stride)
-
-    else:
-
-        @flyc.kernel(name="kernel_grouped_mxfp4_nt", known_block_size=[256, 1, 1])
-        def kern(
-            A: fx.Tensor,
-            B_T: fx.Tensor,
-            C: fx.Tensor,
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            GO: fx.Tensor,
-            c_m: fx.Int32,
-            c_n: fx.Int32,
-            slab_rows: fx.Int32,
-        ):
-            _body(A, B_T, C, None, None, None, A_scale, B_scale, GO, c_m, c_n, slab_rows, None)
+    @flyc.kernel(name="kernel_grouped_mxfp4_nt", known_block_size=[256, 1, 1])
+    def kern(
+        A: fx.Tensor,
+        B_T: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        GO: fx.Tensor,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        slab_rows: fx.Int32,
+    ):
+        _body(A, B_T, C, A_scale, B_scale, GO, c_m, c_n, slab_rows)
 
     _pt = {"llvm.passthrough": [["amdgpu-agpr-alloc", "256"]]}
     attrs = {"rocdl.flat_work_group_size": "256,256", "rocdl.waves_per_eu": OCC, **_pt}

@@ -5,15 +5,7 @@
 ###############################################################################
 
 """
-Multi-GPU parallel testing support.
-
-Usage:
-    # Single-process mode (runs all tests)
-    pytest tests/pytorch/
-
-    # Multi-process mode (need both commands for full coverage)
-    pytest tests/pytorch/ -n 8        # single-GPU tests in parallel
-    pytest tests/pytorch/ --dist-only # distributed tests (skipped by -n)
+Parallel testing: ``pytest tests/pytorch/ -n 8`` runs each xdist worker on a GPU of its own.
 """
 
 import importlib.util
@@ -30,13 +22,6 @@ if _worker_id is not None:
     _num_gpus = 8  # TODO: hardcode.
     _gpu_id = int(_worker_id.replace("gw", "")) % _num_gpus
     os.environ["HIP_VISIBLE_DEVICES"] = str(_gpu_id)
-
-# Flex attention's results do not depend on which tile configuration or execution path
-# runs, so its tests skip the timing sweeps: one config per kernel and the static path
-# choice. The flex kernels read this when imported, so it is set here, before any test
-# module imports them; export it as 1 to run the suite with autotuning. The tests of
-# path tuning itself switch it back on (see test_flex_attention.py).
-os.environ.setdefault("PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE", "0")
 
 
 _TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -81,7 +66,7 @@ def _gfx1250_enabled(item) -> bool:
     pytest_collection_modifyitems. A test opts in by its name or by what it says:
 
     - its file (or a directory above it) carries the architecture tag as a name segment, the way
-      the kernels do: ``test_mega_bf16_gfx1250_gemm.py``, ``.../gfx1250/test_x.py``. These are the
+      the kernels do: ``test_gemm_flydsl_gfx1250.py``, ``.../gfx1250/test_x.py``. These are the
       suites of the gfx1250-only kernels;
     - it carries ``pytest.mark.gfx1250`` (a suite, or one test, in a file every architecture
       shares: ``pytestmark = pytest.mark.gfx1250`` or ``@pytest.mark.gfx1250``).
@@ -128,12 +113,6 @@ def first_write(grad_ownership_log, monkeypatch):
 
 def pytest_addoption(parser):
     parser.addoption(
-        "--dist-only",
-        action="store_true",
-        default=False,
-        help="Only run multi-GPU distributed tests (MultiProcessTestCase)",
-    )
-    parser.addoption(
         "--deterministic-only",
         action="store_true",
         default=False,
@@ -149,7 +128,6 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     _check_the_tests_run_this_checkout()
-    config.addinivalue_line("markers", "multigpu: mark test as requiring multiple GPUs")
     config.addinivalue_line("markers", "deterministic: mark test as deterministic-only suite")
     config.addinivalue_line(
         "markers", "gfx1250: runs on gfx1250 (MI455X) too, where unmarked tests without the tag are skipped"
@@ -157,7 +135,7 @@ def pytest_configure(config):
 
 
 def pytest_collection_modifyitems(config, items):
-    """Skip distributed tests in parallel mode, skip single-GPU tests in --dist-only mode."""
+    """Skip what this architecture or mode does not run."""
     # TODO(ruibin): gfx1250 is not yet fully supported by the Primus-Turbo.
     is_gfx1250 = False
     try:
@@ -178,42 +156,15 @@ def pytest_collection_modifyitems(config, items):
         for item in items:
             if not _gfx1250_enabled(item):
                 item.add_marker(skip_gfx1250)
-        # Fall through: the enabled items still need the --dist-only / --deterministic
-        # filtering below.
+        # Fall through: the enabled items still need the --deterministic-only filtering below.
 
-    dist_only = config.getoption("--dist-only", False)
     deterministic_only = config.getoption("--deterministic-only", False)
 
-    if dist_only and deterministic_only:
-        raise pytest.UsageError("--dist-only and --deterministic-only cannot be enabled together")
-
     for item in items:
-        is_dist = _is_distributed_test(item)
         is_deterministic = item.get_closest_marker("deterministic") is not None
-        if _worker_id and is_dist:
-            item.add_marker(pytest.mark.skip(reason="Distributed test, run with --dist-only"))
-        elif dist_only and not is_dist:
-            item.add_marker(pytest.mark.skip(reason="Single-GPU test, run with -n 8"))
-        elif deterministic_only and not is_deterministic:
+        if deterministic_only and not is_deterministic:
             item.add_marker(
                 pytest.mark.skip(reason="Non-deterministic test, run without --deterministic-only")
             )
         elif is_deterministic and not deterministic_only:
             item.add_marker(pytest.mark.skip(reason="Deterministic test, run with --deterministic-only"))
-
-
-def _is_distributed_test(item):
-    """Check if test requires multiple GPUs."""
-    if item.get_closest_marker("multigpu"):
-        return True
-    if hasattr(item, "cls") and item.cls is not None:
-        return any(
-            cls.__name__
-            in [
-                "MultiProcessTestCase",
-                "MultiProcContinuousTest",
-                "JaxMultiProcessTestCase",
-            ]
-            for cls in item.cls.__mro__
-        )
-    return False

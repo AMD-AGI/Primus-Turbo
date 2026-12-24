@@ -106,7 +106,7 @@ def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu
 
 
 def mx_wgrad_accum_supported(grouped: bool, main_grad: torch.Tensor) -> bool:
-    """Whether the MXFP8 wgrad of ``gemm_fp8`` / (``grouped``) ``grouped_gemm_fp8`` and ``grouped_mlp_fp8`` adds
+    """Whether the MXFP8 wgrad of ``gemm_fp8`` / (``grouped``) ``grouped_gemm_fp8`` adds
     into this ``main_grad`` in its epilogue (``fuse_bgrad_accum_pattern`` / ``fuse_wgrad_accum_pattern``) on
     gfx1250, see ``mx1250_main_grad_ok``. A framework asks before it passes the pattern, and adds the returned
     wgrad itself where this is False. Answered for gfx1250 only: False on the other archs, where frameworks keep

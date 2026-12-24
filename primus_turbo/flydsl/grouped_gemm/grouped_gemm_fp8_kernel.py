@@ -36,16 +36,24 @@ from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops as _buffer_ops
+from primus_turbo.common.flydsl.prims.prims import (
+    _lds_barrier,
+    _readfirstlane_i32,
+    _readlane_i32,
+    _sload_i32,
+    _wave_count_le_i32,
+    ceildiv,
+    ceildiv_pow2,
+    udiv,
+    uindex,
+    umod,
+)
 from primus_turbo.flydsl.autotune import Compile, Op, Race, Refine
 from primus_turbo.flydsl.autotune import runtime as autotune_runtime
 from primus_turbo.flydsl.autotune.engine import Entry
 from primus_turbo.flydsl.autotune.policies import INF, RAISE, Bench, NoArgs, Point, Synthetic
 from primus_turbo.flydsl.autotune.race import Reference, staged
-from primus_turbo.flydsl.utils import buffer_ops as _buffer_ops
-from primus_turbo.flydsl.utils.gemm_epilogue_helper import (
-    StoreCdSwiGLUCShuffle,
-    StoreCSwiGLU,
-)
 from primus_turbo.flydsl.utils.gemm_helper import (
     G2SLoader,
     Mfma16x16x128,
@@ -80,18 +88,6 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     wave_lane_with_rank,
     xcd_remap_pid,
     xcd_remap_pid_u,
-)
-from primus_turbo.flydsl.utils.prims import (
-    _lds_barrier,
-    _readfirstlane_i32,
-    _readlane_i32,
-    _sload_i32,
-    _wave_count_le_i32,
-    ceildiv,
-    ceildiv_pow2,
-    udiv,
-    uindex,
-    umod,
 )
 
 # Baked NT super-block swizzle width (0=row-major); autotune sweeps group_m per shape.
@@ -220,11 +216,6 @@ def _compile_grouped_nn(
     nn_elgk: bool = True,  # graded B transpose-read drain inside the mfma; False = lgkmcnt(0) per stage
     nn_esplit: int = 4,  # epilogue store batches, see _NN_E_SCHED; 0 = one burst after the barrier
     beta_is_one: bool = False,  # epilogue accumulates (C += acc) instead of overwriting
-    dglu: bool = False,  # fuse the SwiGLU gradient: read l1, write dl1 [M,2I] and grad_probs partials
-    dglu_amax: bool = False,  # also reduce dl1's abs-max into AMAX_PARTIAL
-    glu_i: int = 0,  # activation width I (equals the GEMM's N)
-    activation: str = "silu",  # (with dglu) the GLU gate; see SUPPORTED_ACTIVATIONS
-    clamp_limit=None,  # (with dglu) clamp bound; see _glu_clamp
 ):
     """Persistent (CPU-sync-free) grouped NN dgrad: a fixed grid of WGs strides the tile
     space via scf.for. ``group_m``/``group_n`` select the L2-reuse swizzle (row-major
@@ -248,13 +239,7 @@ def _compile_grouped_nn(
     _rem_n = N % BLOCK_N if N > 0 else 0
     _bnd_ntb = (
         ceildiv(_rem_n, 64)  # 4 waves x 16 columns per tile
-        if (
-            nn_halfn
-            and not nn_halfn_noload
-            and not store_cshuffle
-            and not dglu
-            and 0 < _rem_n <= (N_TILES_B - 1) * 64
-        )
+        if (nn_halfn and not nn_halfn_noload and not store_cshuffle and 0 < _rem_n <= (N_TILES_B - 1) * 64)
         else N_TILES_B
     )
     _col_safe = N > 0 and (N % BLOCK_N == 0 or (nn_halfn and _rem_n == _bnd_ntb * 64))
@@ -262,7 +247,6 @@ def _compile_grouped_nn(
     _nn_rown = (
         _col_safe
         and not store_cshuffle
-        and not dglu
         and N_TILES_B % 2 == 0
         and not out_fp16
         and (K_ITERS <= _NN_ROWN_MAX_KI or (n_stride and N <= K and max(N, n_stride) <= _NP_NARROW_N))
@@ -288,24 +272,9 @@ def _compile_grouped_nn(
     # The split reorders the quadrants of the scalar epilogue; the LDS-staged CShuffle one
     # shares a single staging buffer across them and has to keep the emitted order.
     _esplit = 0 if store_cshuffle else nn_esplit
-    if dglu:
-        assert glu_i > 0 and not store_cshuffle and not beta_is_one
-        assert N == glu_i, f"dglu needs the GEMM's N to be I, got N={N} I={glu_i}"
-        # The half-N skip is fine for the pair store: the quadrant it drops is
-        # entirely past I on the boundary block, so it contributes nothing to
-        # grad_probs either, and the epilogue takes c_hi=None for it.
-        _col_safe = N > 0 and (N % BLOCK_N == 0 or (nn_halfn and _rem_n == _bnd_ntb * 64))
 
     _cshuf_ty = fx.Float16 if out_fp16 else fx.BFloat16
     _cshuf_n = 8 * 16 * (N_TILES_B * 16)
-    if dglu:
-        # The staging pool and the shear's two extra A slots don't both fit in 160 KB
-        # (1 WG/CU), so the shear goes. f32: it stages dact, a gradient input, so
-        # rounding to out_ty would double-round. One 16x256 region per wave_m group = 32 KB.
-        _kshear = False
-        _cshuf_lds = True
-        _cshuf_ty = fx.Float32
-        _cshuf_n *= 2
 
     @fx.struct
     class SharedStorage:
@@ -335,12 +304,7 @@ def _compile_grouped_nn(
         A_scale: fx.Tensor,
         B_scale: fx.Tensor,
         group_offs: fx.Tensor,  # int32 view of int64 [G+1]; _load_go reads low word at i32[2*idx]
-        L1: fx.Tensor,  # dglu only: saved fc1 pre-activation [M,2I]; C is passed twice otherwise
-        PROBS: fx.Tensor,  # dglu only: routing probs [M] fp32
-        GRAD_PROBS_PARTIAL: fx.Tensor,  # dglu only: [n_blocks*2, M] fp32 grad_probs partials
-        AMAX_PARTIAL: fx.Tensor,  # dglu_amax only: [AMAX_PARTIAL_SLOTS] fp32, zeroed
         c_n: fx.Int32,
-        grad_probs_stride: fx.Int32,
     ):
         _ = str(fx.thread_idx.x)  # materialize before S2RLoaderTr (dense NN note)
         F8_IR_t = fx.Float8E4M3FN.ir_type
@@ -512,34 +476,7 @@ def _compile_grouped_nn(
             b_s2r = S2RLoaderTr(
                 wave_n, N_TILES_B, 32, inline_asm=(agpr_inplace and acc_mode == "agpr"), wswz=_nnwz
             )
-            if const_expr(dglu):
-                store_c = StoreCdSwiGLUCShuffle(
-                    A_scale,
-                    B_scale,
-                    C,
-                    L1,
-                    PROBS,
-                    GRAD_PROBS_PARTIAL,
-                    # Every wave's rows are disjoint, so a partial slice only has
-                    # to be distinct per (column block, 16-lane half).
-                    block_n * fx.Int32(2),
-                    grad_probs_stride,
-                    m_end,
-                    glu_i,
-                    mfma.idx,
-                    N_TILES_A,
-                    N_TILES_B,
-                    _out_ty,
-                    lds.C_lds_shuffle,
-                    wave_id,
-                    col_safe=_col_safe,
-                    store_aux=cstore_aux,
-                    amax_partial=AMAX_PARTIAL if dglu_amax else None,
-                    amax_pid=pid,
-                    activation=activation,
-                    clamp_limit=clamp_limit,
-                )
-            elif const_expr(store_cshuffle):
+            if const_expr(store_cshuffle):
                 store_c = StoreCPerTensorCShuffle(
                     A_scale,
                     B_scale,
@@ -846,28 +783,18 @@ def _compile_grouped_nn(
                 # Epilogue store schedule: batching each quadrant behind a barrier keeps all
                 # waves inside one row/column band (contiguous columns) instead of one spread
                 # burst. Separator must be the barrier; a vmcnt throttle drains but never aligns.
-                if const_expr(dglu):
-                    # Column pairs, not quadrants: grad_probs folds c00 with c01.
-                    # The half body has no c01/c11 to fold; that quadrant is all
-                    # past I, so it contributes nothing and the epilogue skips it.
-                    _hi0 = c01 if const_expr(_full) else None
-                    _hi1 = c11 if const_expr(_full) else None
-                    _st.store_pair(c00, _hi0, base_row, _bcol, LDS_BLOCK_N)
-                    if const_expr(_mfull):
-                        _st.store_pair(c10, _hi1, base_row + LDS_BLOCK_M, _bcol, LDS_BLOCK_N)
-                else:
-                    _store_split(
-                        _st,
-                        (
-                            (c00, 0, 0),
-                            (c01 if _full else None, 0, LDS_BLOCK_N),
-                            (c10, LDS_BLOCK_M, 0),
-                            (c11 if _full else None, LDS_BLOCK_M, LDS_BLOCK_N),
-                        ),
-                        base_row,
-                        _bcol,
-                        _esplit,
-                    )
+                _store_split(
+                    _st,
+                    (
+                        (c00, 0, 0),
+                        (c01 if _full else None, 0, LDS_BLOCK_N),
+                        (c10, LDS_BLOCK_M, 0),
+                        (c11 if _full else None, LDS_BLOCK_M, LDS_BLOCK_N),
+                    ),
+                    base_row,
+                    _bcol,
+                    _esplit,
+                )
 
             # Wave-uniform runtime half-N predicate (block_n is uniform per tile).
             _nb_last = n_blocks - fx.Int32(1)
@@ -932,61 +859,9 @@ def _compile_grouped_nn(
             A_scale,
             B_scale,
             group_offs,
-            # C into the unused dglu slots so one kernel body serves both; the
-            # const_expr branches keep the emitted code identical here.
-            C,
-            C,
-            C,
-            C,
             c_n,
-            fx.Int32(0),
             value_attrs=attrs,
         ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
-
-    if const_expr(dglu):
-
-        @flyc.jit
-        def launch_grouped_nn_dglu_persistent(
-            A: fx.Tensor,
-            B: fx.Tensor,
-            DL1: fx.Tensor,
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            group_offs: fx.Tensor,
-            L1: fx.Tensor,
-            PROBS: fx.Tensor,
-            GRAD_PROBS_PARTIAL: fx.Tensor,
-            AMAX_PARTIAL: fx.Tensor,
-            m_total: int,
-            c_n: fx.Int32,
-            grad_probs_stride: fx.Int32,
-            stream: fx.Stream,
-        ):
-            n_blocks = ceildiv(c_n, BLOCK_N)
-            upper = (ceildiv(m_total, BLOCK_M) + G) * n_blocks
-            ncus = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-            _cap = ncus if cap_cu <= 0 else min(int(cap_cu), ncus)
-            grid_x = arith.select(upper < _cap, upper, fx.Int32(_cap)) if persistent else upper
-            attrs = make_value_attrs(
-                waves_per_eu, 128 if (agpr_inplace and acc_mode == "agpr") else 0, "512,512"
-            )
-            kernel_grouped_nn_persistent(
-                A,
-                B,
-                DL1,
-                A_scale,
-                B_scale,
-                group_offs,
-                L1,
-                PROBS,
-                GRAD_PROBS_PARTIAL,
-                AMAX_PARTIAL,
-                c_n,
-                grad_probs_stride,
-                value_attrs=attrs,
-            ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
-
-        return launch_grouped_nn_dglu_persistent
 
     return launch_grouped_nn_persistent
 
@@ -1018,12 +893,6 @@ def _compile_grouped_nt(
     N: int = 0,  # compile-time output width (0 = unknown); lets _col_safe drop the column OOB select
     n_stride: int = 0,  # >0: padded N pitch for B_T ([G, n_stride, KS]; real width via N/c_n)
     beta_is_one: bool = False,  # epilogue accumulates (C += acc) instead of overwriting
-    glu: bool = False,  # fused SwiGLU epilogue: B_T is [2I, K] gate||up; writes l1 [M,2I] + act [M,I]
-    glu_i: int = 0,  # gate half width I (required when glu; equals N)
-    glu_act_aux: int = 0,  # aux immediate for the act store alone (pure streaming output)
-    glu_amax: bool = False,  # also reduce act's abs-max into AMAX_PARTIAL
-    activation: str = "silu",  # (with glu) the GLU gate; see SUPPORTED_ACTIVATIONS
-    clamp_limit=None,  # (with glu) clamp bound; see _glu_clamp
 ):
     """Grouped NT forward (out = a @ b^T). persistent=True: a fixed grid of WGs strides the
     tile space via scf.for; persistent=False: one tile per WG + s_endpgm over-launch guard.
@@ -1048,34 +917,17 @@ def _compile_grouped_nt(
     b_lds_size = LDS_BLOCK_N * BLOCK_K
     KS = k_stride if k_stride else K  # addressing row stride (>= K); compute dim stays K
     assert KS >= K
-    # GLU retiles N: a tile owns _NBLK = LDS_BLOCK_N gate columns plus the same up columns,
-    # so its two B pools hold two 128-column bands of B_T, I rows apart. The tile count is
-    # unchanged (ceildiv(I, 128) == ceildiv(2I, 256)).
-    if glu:
-        assert glu_i > 0 and N == glu_i, f"glu needs N == glu_i (the gate width); got N={N} glu_i={glu_i}"
-        # The pairing lives in the dist2 body's quadrant registers, and the pair
-        # store is the scalar path's (CShuffle stages one fragment through LDS).
-        assert nt_dist2 and not store_cshuffle, "fused GLU epilogue rides the scalar dist2 store path"
-        assert not beta_is_one, "fused GLU epilogue overwrites; there is nothing to accumulate into"
-    _NBLK = LDS_BLOCK_N if glu else BLOCK_N
-    _bnd_ntb = (
-        N_TILES_B
-        if glu
-        else (1 if (nt_dist2 and N > 0 and 0 < N % BLOCK_N <= LDS_BLOCK_N // 2) else N_TILES_B)
-    )
+    _NBLK = BLOCK_N
+    _bnd_ntb = 1 if (nt_dist2 and N > 0 and 0 < N % BLOCK_N <= LDS_BLOCK_N // 2) else N_TILES_B
     # Known N leaves the scalar epilogue's per-element OOB select nothing to drop.
     _bnd_cols = _NT_WAVES_N * _bnd_ntb * 16
-    _col_safe = (
-        (N > 0 and N % _NBLK == 0)
-        if glu
-        else (N > 0 and (N % BLOCK_N == 0 or (nt_dist2 and N % BLOCK_N == _bnd_cols)))
-    )
+    _col_safe = N > 0 and (N % BLOCK_N == 0 or (nt_dist2 and N % BLOCK_N == _bnd_cols))
     _nb_c = ceildiv(N, _NBLK) if N > 0 else 0  # compile-time N-block count (0 = take it from c_n)
     # Group-offs table form (see _SGPR_GO_MAX_G): SGPR/s_buffer_load vs lane-resident gather.
     _sgo = G <= _SGPR_GO_MAX_G
     NS = n_stride if n_stride else N
     assert n_stride == 0 or NS >= N > 0, f"n_stride={n_stride} must be >= real N={N}"
-    _bn_rows = 2 * glu_i if glu else NS
+    _bn_rows = NS
     _b32 = N > 0 and G * _bn_rows * KS < 2**31
     _B_GRP = _bn_rows * KS if _b32 else 1
 
@@ -1092,8 +944,7 @@ def _compile_grouped_nt(
     _cstore_aux = 0 if cstore_aux is None else int(cstore_aux)
     # Paired-column epilogue: B_T's rows go through the pairing involution so a lane's two
     # n-fragments leave as one dword. Needs even N.
-    _nt_pairc = not glu and not store_cshuffle and N > 0 and N % 2 == 0 and N_TILES_B % 2 == 0
-    _glu_ilv = N_TILES_B if (glu and not store_cshuffle and N_TILES_B == 2 and glu_i % N_TILES_B == 0) else 0
+    _nt_pairc = not store_cshuffle and N > 0 and N % 2 == 0 and N_TILES_B % 2 == 0
 
     _ss_anns = {
         "A_lds_cur_0": fx.Array[fx.Float8E4M3FN, a_lds_size, 16],
@@ -1112,17 +963,12 @@ def _compile_grouped_nt(
     def kernel_grouped_nt_persistent(
         A: fx.Tensor,
         B_T: fx.Tensor,
-        C: fx.Tensor,  # glu: l1 [M, 2I]
-        ACT: fx.Tensor,  # glu: act [M, I]. Otherwise unused -- the launch aliases it to C.
-        PROBS: fx.Tensor,  # glu: routing probs [M] fp32. Otherwise unused, aliased to C.
-        AMAX_PARTIAL: fx.Tensor,  # glu_amax only: [AMAX_PARTIAL_SLOTS] fp32, zeroed
+        C: fx.Tensor,
         A_scale: fx.Tensor,
         B_scale: fx.Tensor,
         group_offs: fx.Tensor,  # int32 view of int64 [G+1]; _load_go reads low word at i32[2*idx]
-        c_n: fx.Int32,  # glu: the gate width I, not the 2I the GEMM writes
+        c_n: fx.Int32,
     ):
-        # ACT/PROBS are in both modes because the body must stay inside @flyc.kernel (it
-        # rewrites the AST); the plain GEMM never reads them.
         F8_IR_t = fx.Float8E4M3FN.ir_type
         _out_ty = fx.Float16 if out_fp16 else fx.BFloat16
         # Compile-time N turns the tile-swizzle divisors into magic multiplies.
@@ -1215,11 +1061,7 @@ def _compile_grouped_nt(
                 b_base = uindex(_b_off)
                 b_nrec = arith.index(G * _bn_rows * KS) - b_base
             else:
-                bn_i = (
-                    arith.index_cast(T.index, c_n * fx.Int32(2))
-                    if const_expr(glu)
-                    else (arith.index(NS) if const_expr(n_stride) else arith.index_cast(T.index, c_n))
-                )
+                bn_i = arith.index(NS) if const_expr(n_stride) else arith.index_cast(T.index, c_n)
                 b_base = (
                     arith.index_cast(T.index, group_b) * bn_i + arith.index_cast(T.index, block_n * _NBLK)
                 ) * arith.index(KS)
@@ -1227,10 +1069,7 @@ def _compile_grouped_nt(
             A0_gl_offset = 0
             A1_gl_offset = LDS_BLOCK_M * KS
             B0_gl_offset = 0
-            # Under glu the second B pool is the up band, I rows further in, so gate[m, j] and
-            # up[m, j] share a lane and fragment index (no shuffle). Past the last full band the
-            # SRD clamps the reads and the epilogue's column mask drops the results.
-            B1_gl_offset = (glu_i * KS) if glu else (LDS_BLOCK_N * KS)
+            B1_gl_offset = LDS_BLOCK_N * KS
 
             gA = make_fp8_buffer_tensor_rebased(A, F8_IR_t, a_base, a_nrec)
             gB = make_fp8_buffer_tensor_rebased(B_T, F8_IR_t, b_base, b_nrec)
@@ -1240,9 +1079,7 @@ def _compile_grouped_nt(
             gl_off_a = compute_global_swizzle(lane_id, wave_id, KS, N_LDS_ROUNDS, preshuffled=False)
             gl_off_b = compute_global_swizzle(lane_id, wave_id, KS, N_LDS_ROUNDS, preshuffled=False)
             gl_off_bp = (
-                compute_global_swizzle_pair(lane_id, wave_id, KS, N_LDS_ROUNDS)
-                if (_nt_pairc or _glu_ilv)
-                else gl_off_b
+                compute_global_swizzle_pair(lane_id, wave_id, KS, N_LDS_ROUNDS) if (_nt_pairc) else gl_off_b
             )
 
             # AGPR in-place accum (mode 2) when agpr_inplace -> off the VGPR file (spill-free).
@@ -1258,29 +1095,7 @@ def _compile_grouped_nt(
             b_g2s = G2SLoader(b_div, gl_off_bp, N_LDS_STEPS_B, F8_IR_t, wave_id)
             a_s2r = S2RLoader(wave_m, N_TILES_A)
             b_s2r = S2RLoader(wave_n, N_TILES_B)
-            if const_expr(glu):
-                store_c = StoreCSwiGLU(
-                    A_scale,
-                    B_scale,
-                    C,  # l1 [M, 2I]
-                    ACT,  # act [M, I]
-                    PROBS,
-                    m_end,
-                    glu_i,
-                    mfma.idx,
-                    N_TILES_A,
-                    N_TILES_B,
-                    _out_ty,
-                    col_safe=_col_safe,
-                    store_aux=_cstore_aux,
-                    act_aux=glu_act_aux,
-                    ilv=_glu_ilv,
-                    amax_partial=AMAX_PARTIAL if glu_amax else None,
-                    amax_pid=pid,
-                    activation=activation,
-                    clamp_limit=clamp_limit,
-                )
-            elif const_expr(store_cshuffle):
+            if const_expr(store_cshuffle):
                 store_c = StoreCPerTensorCShuffle(
                     A_scale,
                     B_scale,
@@ -1336,7 +1151,6 @@ def _compile_grouped_nt(
                 wave_n_offset = wave_n * (N_TILES_B * 16)
                 wave_m_offset = wave_m * (N_TILES_A * 16)
                 _base_row = m_row + wave_m_offset
-                # _NBLK == BLOCK_N unless glu, where a tile spans 128 gate columns.
                 _base_col = block_n * _NBLK + wave_n_offset
                 if const_expr(_bnd_ntb < N_TILES_B):
                     # Narrow twin of (mfma, b_s2r, b_g2s, store_c) for the boundary body: one B
@@ -1543,31 +1357,19 @@ def _compile_grouped_nt(
                         if const_expr(_full):
                             c11 = _mm.call(a1_frag, b1_frag, c11)
                     rocdl.s_setprio(0)
-                    if const_expr(glu):
-                        # The quadrants are (gate, up) pairs sharing rows rather than
-                        # four corners of one tile, so they leave in two pair stores.
-                        _st.store_pair(c00, c01, _base_row, _bcol)
-                        _st.store_pair(c10, c11, _base_row + LDS_BLOCK_M, _bcol)
-                    else:
-                        # Batched epilogue store, as in the NN dgrad body.
-                        _store_split(
-                            _st,
-                            (
-                                (c00, 0, 0),
-                                (c01 if _full else None, 0, LDS_BLOCK_N),
-                                (c10, LDS_BLOCK_M, 0),
-                                (c11 if _full and _mfull else None, LDS_BLOCK_M, LDS_BLOCK_N),
-                            ),
-                            _base_row,
-                            _bcol,
-                            _esplit,
-                        )
-
-                if const_expr(glu):
-                    # No half-N body under glu: the second pool is the up band, always live;
-                    # the epilogue masks the N tail.
-                    _body_d2(2)
-                    return
+                    # Batched epilogue store, as in the NN dgrad body.
+                    _store_split(
+                        _st,
+                        (
+                            (c00, 0, 0),
+                            (c01 if _full else None, 0, LDS_BLOCK_N),
+                            (c10, LDS_BLOCK_M, 0),
+                            (c11 if _full and _mfull else None, LDS_BLOCK_M, LDS_BLOCK_N),
+                        ),
+                        _base_row,
+                        _bcol,
+                        _esplit,
+                    )
 
                 # Wave-uniform half-N predicate: last N-block whose valid width fits the b0 LDS half.
                 _nb_last = n_blocks - fx.Int32(1)
@@ -1736,8 +1538,7 @@ def _compile_grouped_nt(
             _do_tile(tt, gb, ts, ms, me)
 
     def _grid_and_attrs(m_total, c_n):
-        """Tile count -> grid width, plus the launch value attrs. Under GLU ``c_n`` is the
-        gate width and a tile owns ``_NBLK`` gate columns."""
+        """Tile count -> grid width, plus the launch value attrs."""
         n_blocks = ceildiv(c_n, _NBLK)
         upper = (ceildiv(m_total, BLOCK_M) + G) * n_blocks
         ncus = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
@@ -1746,40 +1547,6 @@ def _compile_grouped_nt(
         grid_x = arith.select(upper < _cap, upper, fx.Int32(_cap)) if persistent else upper
         attrs = make_value_attrs(waves_per_eu, 128 if (agpr_inplace and acc_mode == "agpr") else 0, "512,512")
         return grid_x, attrs
-
-    if const_expr(glu):
-
-        @flyc.jit
-        def launch_grouped_nt_glu_persistent(
-            A: fx.Tensor,
-            B_T: fx.Tensor,
-            L1: fx.Tensor,
-            ACT: fx.Tensor,
-            PROBS: fx.Tensor,
-            AMAX_PARTIAL: fx.Tensor,
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            group_offs: fx.Tensor,
-            m_total: int,
-            c_n: fx.Int32,
-            stream: fx.Stream,
-        ):
-            grid_x, attrs = _grid_and_attrs(m_total, c_n)
-            kernel_grouped_nt_persistent(
-                A,
-                B_T,
-                L1,
-                ACT,
-                PROBS,
-                AMAX_PARTIAL,
-                A_scale,
-                B_scale,
-                group_offs,
-                c_n,
-                value_attrs=attrs,
-            ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
-
-        return launch_grouped_nt_glu_persistent
 
     @flyc.jit
     def launch_grouped_nt_persistent(
@@ -1798,9 +1565,6 @@ def _compile_grouped_nt(
             A,
             B_T,
             C,
-            C,  # ACT unused without glu
-            C,  # PROBS unused without glu
-            C,  # AMAX_PARTIAL unused without glu_amax
             A_scale,
             B_scale,
             group_offs,

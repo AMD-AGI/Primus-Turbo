@@ -80,12 +80,11 @@ from flydsl.expr.arith import _to_raw as _raw
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops
+from primus_turbo.common.flydsl.prims.prims import ceildiv
 from primus_turbo.common.logger import logger
 from primus_turbo.flydsl.autotune.policies import robust_time
-from primus_turbo.flydsl.utils import buffer_ops
-
-# The stock helper, not the selector: FLUX_* settings must not swap a Flux fork under this kernel.
-from primus_turbo.flydsl.utils.gemm_helper_stock import (
+from primus_turbo.flydsl.utils.gemm_helper import (
     G2SLoader,
     StoreCPerTensor,
     block_mn,
@@ -95,7 +94,6 @@ from primus_turbo.flydsl.utils.gemm_helper_stock import (
     make_value_attrs,
     xcd_remap_pid,
 )
-from primus_turbo.flydsl.utils.prims import ceildiv
 
 __all__ = [
     "gemm_mxfp6_native_flydsl_kernel",

@@ -24,7 +24,8 @@ from flydsl.expr.arith import ArithValue
 from flydsl.expr.typing import T as _T
 from flydsl.expr.typing import Vector as Vec
 
-from primus_turbo.flydsl.utils import buffer_ops as bo
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops as bo
+from primus_turbo.common.flydsl.prims.prims import _readfirstlane_i32
 from primus_turbo.flydsl.utils.gemm_helper import (
     _lane_tbl_count_le,
     _lane_tbl_get,
@@ -35,7 +36,6 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     make_row_band_resource_div,
     xcd_band_remap_pid,
 )
-from primus_turbo.flydsl.utils.prims import _readfirstlane_i32
 
 # Scale stores are byte-granular and rely on L2 merging the write masks into whole lines.
 _CM = 1  # glc

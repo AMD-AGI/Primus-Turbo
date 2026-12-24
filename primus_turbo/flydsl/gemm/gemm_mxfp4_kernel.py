@@ -16,20 +16,10 @@ A [M, K] fp4 (packed 2/byte), B [N, K] fp4, C = a @ b^T. One wave per SIMD lets 
 256-AGPR file hold the N-sliced accumulator; swizzle/depth/epilogue are autotuned."""
 
 import inspect
-import math
 
 import torch
 
 # isort: off
-from primus_turbo.flydsl.utils.gemm_epilogue_helper import (
-    DGLU_BAND_ROWS,
-    LDS_WORDS_PER_WAVE,
-    MXFP4DualQuantStore,
-    MXFP4DualQuantStoreDglu,
-    StoreCdSwiGLUQuadQuant,
-    StoreCSwiGLU,
-    StoreCSwiGLUQuant,
-)
 from primus_turbo.flydsl.utils.gemm_helper import (
     _MXFP4_PRESHUF_BLK,  # noqa: F401 -- re-exported to grouped_gemm_mxfp4_kernel
     _MXFP4_PRESHUF_FO,
@@ -46,13 +36,13 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     umin,
     xcd_remap_pid_u,
 )
-from primus_turbo.flydsl.autotune import Compile, Op, Race, Reference, Refine
+from primus_turbo.flydsl.autotune import Compile, Op, Race, Refine
 from primus_turbo.flydsl.autotune import runtime as autotune_runtime
 from primus_turbo.flydsl.autotune.engine import Entry
-from primus_turbo.flydsl.autotune.policies import NoArgs, Point, Synthetic
+from primus_turbo.flydsl.autotune.policies import Point, Synthetic
 from primus_turbo.flydsl.autotune.race import staged
-from primus_turbo.flydsl.utils.prims import _lds_barrier, ceildiv, ceildiv_pow2, udiv, umod
-from primus_turbo.flydsl.utils import buffer_ops
+from primus_turbo.common.flydsl.prims.prims import _lds_barrier, ceildiv, ceildiv_pow2, udiv, umod
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -1206,9 +1196,7 @@ class MfmaScaleFp4:
                 self.old.append(b)
                 q0 = sl * nq + ii * ntb
                 # Only when the caller has promised not to read the accumulators back.
-                # A GLU caller does -- the fused store writes l1, and the epilogue then
-                # builds the activation from the same registers -- so recycling them
-                # there hands it registers later packs have already overwritten.
+                # One that does would get registers later packs have already overwritten.
                 if acc_dead and q0 + ntb <= _NAV:
                     self.bk += [_ACCV + 4 * q0, _ACCV + 4 * q0 + 8]
                 return b, wm
@@ -2016,8 +2004,7 @@ class MfmaScaleFp4:
         # Every exit can leave ds_reads in flight: a phase barrier waits only to lgkmcnt(_ELGK), and the
         # last phase still prefetches the next k-block's operands into this block's temps. LLVM cannot see
         # them, so it takes the temps for dead outputs and hands their VGPRs to the next value it computes
-        # -- which a late LDS return then overwrites (AIMA-354: the dglu epilogue's row index, under
-        # concurrent HBM traffic). Retire them before the registers are given back.
+        # -- which a late LDS return then overwrites (AIMA-354, under concurrent HBM traffic). Retire them before the registers are given back.
         L.append("s_waitcnt lgkmcnt(0)")
         # ── register pinning (PIN + PINSC): scales LOW (PINBASE), then the traded
         # accumulator slice, then whatever frags did not move to AGPR ──
@@ -2222,24 +2209,10 @@ def _build_mxfp4_gemm_kernel(
     # (A, B) when independently padded allocations have different pitches.
     row_bytes: "int | tuple[int, int] | None" = None,
     mn: tuple = None,  # host-known (M, N): folds the tile decode's divides and the tile bounds
-    glu: bool = False,  # fused StoreCSwiGLU; N == glu_i, B is gate||up [2I, K]
-    glu_i: int = 0,
-    glu_act_quant: bool = False,  # StoreCSwiGLUQuant; requires _CSTORE
-    dglu: bool = False,  # fused StoreCdSwiGLU; N == glu_i, B is w2_col [I, K]
-    dglu_act_quant: bool = False,  # StoreCdSwiGLUQuadQuant; dglu, no _CSTORE
-    epi_row_sr: bool = False,
-    epi_col_sr: bool = False,
-    epi_activation: str = "silu",
-    epi_clamp_limit=None,
     persist: bool = False,  # let one WG walk several tiles (the caller divides the grid by _TPW)
     tpw_max: int = _MXFP4_TPW_MAX,  # most tiles one persistent WG may walk (see _mxfp4_tiles_per_wg)
     block_n: int = 256,  # N tile width; 192 trades tile area for a whole dispatch round
     block_m: int = 256,  # M tile height; the same trade on the other axis
-    # P0/B1b (ANALYZE r3): LoRA rank width folded into this GEMM's own epilogue. 0 = plain
-    # GEMM (default, no behaviour change). ACT/PROBS then carry rank_a [M, rank_seed] /
-    # rank_b [N, rank_seed] (bf16, row-major) instead of being glu-only slots -- see
-    # `_rank_prefetch`/`_rank_consume` below for the mechanism and why it forces _CSTORE off.
-    rank_seed: int = 0,
 ):
     BLOCK_M = block_m
     BLOCK_N = block_n
@@ -2253,7 +2226,7 @@ def _build_mxfp4_gemm_kernel(
     # height has to stay on the 64-row grid for the same reason.
     assert BLOCK_M % 64 == 0 and 128 <= BLOCK_M <= 256
     assert BLOCK_M == 256 or mn is not None, "a non-pow2 M tile needs the host-known tile decode"
-    n_pids = None  # set after _NCB (glu tiles 128 output columns, not 256)
+    n_pids = None  # set after _NCB
     _NTILE = 0  # tile count for the persistent loop; set with n_pids
     # Split-K stores partials into a scratch row band that the host then folds into C, so the
     # accumulate belongs to that fold, not to this store.
@@ -2261,13 +2234,7 @@ def _build_mxfp4_gemm_kernel(
     assert ksplit == 1 or k_real is None, "split-K cuts the 256-K blocks of an unpadded contraction"
     # const_expr() resolves compile-time branches from LOCALS/params, not reliably from
     # module globals -> alias the per-shape epilogue selection to locals before traced use.
-    # TACCW's own win is timed against an UNSEEDED probe (_autotune_mxfp4_config never sees
-    # rank_a/rank_b), so a cached winner can carry taccw=True into a rank-seeded build by
-    # accident. store_tacc_wide needs acc=C^T (the MMA operand swap right below) -- measured:
-    # feeding _rank_consume's plain (non-transposed) row/col addressing a transposed
-    # accumulator drops a shape's rank-term SNR from ~101 dB to ~18 dB. Force it off here too
-    # (not just at the call site) so a rank seed can never combine with it either way.
-    _l_taccw = taccw and not rank_seed  # autotune-selected per shape (epilogue variant axis)
+    _l_taccw = taccw  # autotune-selected per shape (epilogue variant axis)
     _l_tacc = _l_taccw  # TACCW needs the acc=C^T MMA operand swap
     swizzle = True
     assert BLOCK_K % 128 == 0 and K % BLOCK_K == 0
@@ -2275,18 +2242,10 @@ def _build_mxfp4_gemm_kernel(
     # Only the trip count and the per-split K-start bases change; the asm is untouched.
     assert K % (ksplit * BLOCK_K) == 0, f"K={K} is not ksplit={ksplit} whole 256-K slices"
     K_loop = K // ksplit
-    # A rank seed owns the whole accumulator for its one shot at the epilogue -- split-K's
-    # host fold and beta=1's read-back both add a second contribution the rank term can't
-    # see, so either would silently fold it in twice or not at all.
-    assert not (rank_seed and ksplit > 1), "a rank seed cannot be split-K reduced (adds once per split)"
-    assert not (rank_seed and beta_is_one), (
-        "a rank seed already owns the accumulate; beta=1 is for the caller's own C"
-    )
-    assert not (rank_seed and k_real is not None), "a rank seed is only validated on 256-aligned K"
 
-    NBB = const_expr(2)  # B/SC pool (unroll-2)
-    NABUF = const_expr(2)  # A pool (unroll-2)
-    OCC = const_expr(1)  # 1 wave/SIMD -> full 256-AGPR file for the accumulator
+    NBB = True  # B/SC pool (unroll-2)
+    NABUF = True  # A pool (unroll-2)
+    OCC = True  # 1 wave/SIMD -> full 256-AGPR file for the accumulator
 
     KI = K_loop // BLOCK_K  # loop trip count = per-split 256-K blocks (full K when ksplit=1)
     N_SUB = BLOCK_K // 128
@@ -2298,23 +2257,13 @@ def _build_mxfp4_gemm_kernel(
     _HALF_K = ceildiv(_KR, 128) == 2 * KI - 1
     # The peel is the only tail phase issuing no g2s, so it is where a store cannot be serialised against DMA.
     _CSTORE = (
-        (not out_fp16)
+        not out_fp16
         and not beta_is_one
         and not coop
         and not taccw
-        and (KI >= 4)
+        and KI >= 4
         and (KI % 2 == 0 or _HALF_K)
-        and ((not glu) or (glu_i % 64 == 0))  # in-loop l1 store needs I on a 64-col band
-        and (not dglu)  # dglu stages through LDS after the mainloop; no in-loop C store
-        # Without the interleave the in-loop store has no pair to pack, so it would take the
-        # accumulator's high half as-is: a truncated bf16. The epilogue rounds, so a tile
-        # narrower than the pack keeps its store there.
-        and (BLOCK_N // 64 == _MXFP4_PACK_ILV)
-        # The folded store's cst_nt path writes straight out of the asm block's own AGPRs
-        # with accL/accR dead (acc_dead=True) -- Python never sees real values to round and
-        # re-seed. A rank seed needs the real post-loop accumulators, so it routes through
-        # the plain StoreCPlain epilogue below instead (see `_rank_prefetch`/`_rank_consume`).
-        and not rank_seed
+        and BLOCK_N // 64 == _MXFP4_PACK_ILV
     )
     # The C store's cache policy follows its destination's lifetime: a final tile is
     # write-once and dead, so `nt` leaves the A/B band resident, while a split-K partial
@@ -2335,9 +2284,8 @@ def _build_mxfp4_gemm_kernel(
     N_TILES_A = BLOCK_M // 32  # 8: wave_m covers 128 M-rows
     _SCGA = (N_TILES_A // 2) * 16  # 64: rows one packed A scale group covers (48 at BM=192)
     LDS_BN_HALF = BLOCK_N // 2  # 128: slice width
-    # glu: output tile is 128 gate columns; the R B-pool is the matching up band at +I.
-    _NCB = LDS_BN_HALF if glu else BLOCK_N
-    _RSHIFT = glu_i if glu else LDS_BN_HALF
+    _NCB = BLOCK_N
+    _RSHIFT = LDS_BN_HALF
     if mn is not None:
         n_pids = (ceildiv(mn[0], BLOCK_M), ceildiv(mn[1], _NCB))
         _NTILE = n_pids[0] * n_pids[1]
@@ -2347,42 +2295,9 @@ def _build_mxfp4_gemm_kernel(
     # sits behind the mainloop's last g2s, and so does an epilogue that stages through no
     # LDS of its own. The tile count comes from n_pids, so this has to be decided after
     # the decode above is known.
-    _PERSIST = _CSTORE or not (glu or dglu or coop or beta_is_one or taccw)
-    # round-09: force _TPW=1 for EVERY rank_seed build (not shape-conditional). Mechanism:
-    # `_rank_prefetch` rebuilds `ra_rs`/`rb_rs` (fresh `create_buffer_resource(ACT/PROBS,
-    # max_size=True)`) on every persistent-loop tile; rounds 4/6/7 all localised a correctness
-    # residual on `proj` (naturally _TPW=4) to exactly this tile-boundary reuse, and NEVER on
-    # `qkv` (naturally _TPW=1, where this code path is simply never reached). Two independent
-    # repeated-launch diagnostics already pointed here before this round touched any code:
-    # round-06's H5 (`km._mxfp4_tiles_per_wg = lambda *_: 1` on round-05's LDS-staged variant)
-    # measured 0/400 bad vs ~1.1% at natural _TPW=4; round-08's own garbage-operand probe (on
-    # this exact champion mechanism, before its B2 work was reverted) found the unmasked
-    # rank-seeded kernel differs 3.10% between its TPW=4 and TPW=1 compiles, while a TPW=1-vs-
-    # TPW=1 comparison came back bit-exact (0/67,108,864). Forcing TPW=1 removes the hazard's
-    # only precondition (a second tile ever sharing a workgroup with the first) instead of
-    # fencing around it the way round-07's added `vmcnt(0)` did (measured there: 5.52% -> 4.48%,
-    # a partial drain, not a removal). This is a different, earlier-round finding than the
-    # `_rank_prefetch`/`_rank_consume` load-placement fix (round-04's own note a few lines below
-    # that "forcing _TPW=1 did not remove it" refers to: that was the *original* post-asm-load
-    # hazard, fixed by relocating the loads before `_fill`/`_compute`, not this tile-boundary one).
-    _TPW = (
-        1
-        if const_expr(rank_seed)
-        else _mxfp4_tiles_per_wg(n_pids, K, persist and _PERSIST and ksplit == 1, tpw_max)
-    )
+    _PERSIST = _CSTORE or not (coop or beta_is_one or taccw)
+    _TPW = _mxfp4_tiles_per_wg(n_pids, K, persist and _PERSIST and ksplit == 1, tpw_max)
     N_TILES_BH = LDS_BN_HALF // 32  # 4: wave_n covers 64 N-cols/slice
-    assert not glu or (glu_i > 0 and not beta_is_one and ksplit == 1 and not coop and not taccw)
-    assert not glu or (mn is not None and mn[1] == glu_i), "glu needs mn=(M, I)"
-    assert not (glu and dglu)
-    assert not dglu or (glu_i > 0 and not beta_is_one and ksplit == 1 and not coop and not taccw)
-    assert not dglu or (mn is not None and mn[1] == glu_i), "dglu needs mn=(M, I)"
-    assert not glu_act_quant or (glu and _CSTORE and N_TILES_A % 2 == 0 and N_TILES_BH == 4), (
-        "StoreCSwiGLUQuant needs in-loop l1 store, even n_tiles_a, n_tiles_b==4"
-    )
-    assert not dglu_act_quant or (dglu and N_TILES_A % 2 == 0 and N_TILES_BH == 4 and glu_i % 32 == 0), (
-        "StoreCdSwiGLUQuadQuant needs dglu, even n_tiles_a, n_tiles_b==4, I%32==0"
-    )
-    assert not (epi_row_sr or epi_col_sr) or glu_act_quant or dglu_act_quant
     # B's g2s permutes source columns so a lane's n-fragments land adjacent and pack into dwordx2.
     # beta=1 keeps the interleave of the build it shadows: its epilogue then reads C back one
     # vector per row, and the packed scale layout stays independent of beta.
@@ -2398,7 +2313,7 @@ def _build_mxfp4_gemm_kernel(
         )
         else 0
     )
-    _HALF_N = (not glu) and (not dglu) and (0 < n_tail <= LDS_BN_HALF)
+    _HALF_N = 0 < n_tail <= LDS_BN_HALF
 
     LDS_ROW_STRIDE = BPR
     a_lds_size = BLOCK_M * LDS_ROW_STRIDE  # 256 rows
@@ -2440,12 +2355,12 @@ def _build_mxfp4_gemm_kernel(
 
     _GGRP = tuple(_g2s_grp(*_s) for _s in _GSTREAM) if _GIMM else (1, 1)
 
-    _PRELL = const_expr(2)  # operand buffers prefilled (k=0..PRELL-1)
+    _PRELL = True  # operand buffers prefilled (k=0..PRELL-1)
     # Hand the k=1 A slot to the asm prologue: the tile's first s_waitcnt then covers a
     # third less LDS fill, and that burst is device-wide and sits ahead of the first MFMA.
     # The parity-split prologue owns its ring fill and keeps its schedule.
     _APRE = not _ROWSPLIT
-    _NSCBUF = const_expr(2)
+    _NSCBUF = True
     K128 = const_expr(K // 128)
     _SCBUF = 4 * 4 * (BLOCK_K // 128) * 64  # n_waves * groups * n_sub * 64 dwords
     _SCW = const_expr(4 * N_SUB * 64)  # dwords per wave-region per scale buffer
@@ -2475,16 +2390,6 @@ def _build_mxfp4_gemm_kernel(
         B_scale: fx.Tensor,
         c_m: fx.Int32,
         c_n: fx.Int32,
-        ACT: fx.Tensor,
-        PROBS: fx.Tensor,
-        GRAD_PROBS,
-        AQ_OUT,
-        AQ_SC,
-        AQ_TOUT,
-        AQ_TSC,
-        aq_col_rows,
-        sr_seed,
-        srb,
     ):
         F8_IR_t = fx.Float8E4M3FN.ir_type
         lds = fx.SharedAllocator().allocate(SharedStorageFp4_4w).peek()
@@ -2544,16 +2449,10 @@ def _build_mxfp4_gemm_kernel(
 
         def _bind(bm, bn):
             a_base_e = arith.index_cast(T.index, bm * fx.Int32(BLOCK_M)) * arith.index(K2A)
-            if const_expr(glu):
-                # B is gate||up [2I, K]. Rebase to this tile's 128 gate columns so
-                # BL is offset 0 and BR is a residual I rows (the matching up band).
-                b_base_e = arith.index_cast(T.index, bn * fx.Int32(_NCB)) * arith.index(K2B)
-                b_nrec = arith.index_cast(T.index, fx.Int32(2) * _cn) * arith.index(K2B) - b_base_e
-            else:
-                b_base_e = arith.index_cast(T.index, bn * fx.Int32(BLOCK_N)) * arith.index(K2B)
-                b_nrec = (
-                    arith.index_cast(T.index, _cn) - arith.index_cast(T.index, bn * fx.Int32(BLOCK_N))
-                ) * arith.index(K2B)
+            b_base_e = arith.index_cast(T.index, bn * fx.Int32(BLOCK_N)) * arith.index(K2B)
+            b_nrec = (
+                arith.index_cast(T.index, _cn) - arith.index_cast(T.index, bn * fx.Int32(BLOCK_N))
+            ) * arith.index(K2B)
             a_nrec = (
                 arith.index_cast(T.index, _cm) - arith.index_cast(T.index, bm * fx.Int32(BLOCK_M))
             ) * arith.index(K2A)
@@ -2587,132 +2486,20 @@ def _build_mxfp4_gemm_kernel(
         # bf16/fp16 output: only the f32->out_ty cast in the store differs. Both the narrow
         # scalar store (generic ``.to``) and the wide TACCW store serve either dtype.
         _out_ty = fx.Float16 if out_fp16 else fx.BFloat16
-        if const_expr(glu):
-            _col_safe = glu_i % _NCB == 0
-            _glu_kw = dict(
-                col_safe=_col_safe,
-                ilv=_BILV,
-                band_drop=(not _col_safe) and (glu_i % 64 == 0),
-                cst=_CSTORE,
-                act_aux=2,
-                activation=epi_activation,
-                clamp_limit=epi_clamp_limit,
-            )
-            _glu_args = (
-                None,
-                None,
-                C,
-                C if const_expr(glu_act_quant) else ACT,
-                PROBS,
-                _cm,
-                glu_i,
-                mfma.idx,
-                N_TILES_A,
-                N_TILES_BH,
-                _out_ty,
-            )
-            if const_expr(glu_act_quant):
-                _q = MXFP4DualQuantStore(
-                    AQ_OUT,
-                    AQ_SC,
-                    AQ_TOUT,
-                    AQ_TSC,
-                    _cm,
-                    glu_i,
-                    ceildiv(glu_i, 128) * 128,
-                    aq_col_rows,
-                    fx.recast_iter(fx.Int32, BL_buf[0].ptr),
-                    wave_id,
-                    lane_id,
-                    srb,
-                    row_sr=epi_row_sr,
-                    col_sr=epi_col_sr,
-                    sr_seed=sr_seed,
-                )
-                assert 4 * LDS_WORDS_PER_WAVE * 4 <= NBB * bh_lds_size
-                store_c = StoreCSwiGLUQuant(*_glu_args, quant_store=_q, **_glu_kw)
-            else:
-                store_c = StoreCSwiGLU(*_glu_args, **_glu_kw)
-        elif const_expr(dglu):
-            _ = ACT
-            _pid0 = fx.block_idx.x
-            _bm0, _bn0 = grouped_xcd_pid(
-                _pid0,
-                c_m,
-                c_n,
-                BLOCK_M,
-                _NCB,
-                group_m=group_m,
-                num_xcds=num_xcds,
-                group_n=group_n,
-                n_pids=n_pids,
-            )
-            _dglu_pad = 0 if dglu_act_quant else 4
-            _row_stride = 2 * N_TILES_BH * 16 + _dglu_pad
-            _dglu_args = (
-                C,
-                C,
-                PROBS,
-                GRAD_PROBS,
-                _bn0,
-                _cm,
-                _cm,
-                glu_i,
-                mfma.idx,
-                N_TILES_A,
-                N_TILES_BH,
-                _out_ty,
-                BL_buf[0],
-                wave_id,
-            )
-            _dglu_kw = dict(
-                row_pad=_dglu_pad,
-                col_safe=(glu_i % BLOCK_N == 0),
-                store_aux=2,
-                activation=epi_activation,
-                clamp_limit=epi_clamp_limit,
-            )
-            if const_expr(dglu_act_quant):
-                _q = MXFP4DualQuantStoreDglu(
-                    AQ_OUT,
-                    AQ_SC,
-                    AQ_TOUT,
-                    AQ_TSC,
-                    _cm,
-                    glu_i,
-                    ceildiv(2 * glu_i, 128) * 128,
-                    aq_col_rows,
-                    fx.Int32(fx.ptrtoint(BL_buf[0].ptr)),
-                    wave_m * fx.Int32(DGLU_BAND_ROWS * _row_stride),
-                    _row_stride,
-                    lane_id,
-                    wave_n,
-                    srb,
-                    row_sr=epi_row_sr,
-                    col_sr=epi_col_sr,
-                    sr_seed=sr_seed,
-                )
-                store_c = StoreCdSwiGLUQuadQuant(*_dglu_args, quant_store=_q, **_dglu_kw)
-            else:
-                raise AssertionError("dense dglu without act quant is not wired")
-            assert store_c.lds_bytes() <= NBB * bh_lds_size
-        else:
-            _ = ACT
-            _ = PROBS
-            store_c = StoreCPlain(
-                C,
-                # Split-K partials land in a [ksplit*M, N] workspace (row band split*M); the
-                # rows only bound the SRD, so they widen to the whole workspace.
-                _cm if const_expr(ksplit == 1) else _cm * fx.Int32(ksplit),
-                _cn,
-                mfma.idx,
-                N_TILES_A,
-                N_TILES_BH,
-                _out_ty,
-                ilv=_BILV,
-                beta_is_one=beta_is_one,
-                store_aux=_CST_AUX,
-            )
+        store_c = StoreCPlain(
+            C,
+            # Split-K partials land in a [ksplit*M, N] workspace (row band split*M); the
+            # rows only bound the SRD, so they widen to the whole workspace.
+            _cm if const_expr(ksplit == 1) else _cm * fx.Int32(ksplit),
+            _cn,
+            mfma.idx,
+            N_TILES_A,
+            N_TILES_BH,
+            _out_ty,
+            ilv=_BILV,
+            beta_is_one=beta_is_one,
+            store_aux=_CST_AUX,
+        )
 
         wave_m_off = wave_m * (N_TILES_A * 16)  # 0 or 128
         wave_n_off = wave_n * (N_TILES_BH * 16)  # 0 or 64
@@ -2860,11 +2647,9 @@ def _build_mxfp4_gemm_kernel(
             _bind(bm, bn)  # rebase the operand SRDs/loaders on this tile's A/B base (int64)
             a_off = fx.Int32(0)  # tile A row / B col bases folded into the SRDs; only br's
             bl_off = fx.Int32(0)  # LDS-half column shift survives as an int32-safe residual.
-            # glu: R pool is the up band at +I, not the next 128 output columns.
             br_off = fx.Int32(_RSHIFT * K2B)
             sa_b = fx.Int32(bm * BLOCK_M + wave_m_off)
-            # Packed-scale coordinates stay in the 256-wide layout; the glu
-            # preshuffle lays each up band where the R pool already looks.
+            # Packed-scale coordinates stay in the 256-wide layout.
             sbl_b = fx.Int32(bn * BLOCK_N + wave_n_off)
             sbr_b = fx.Int32(bn * BLOCK_N + LDS_BN_HALF + wave_n_off)
             return (bm, bn, a_off, bl_off, br_off, sa_b, sbl_b, sbr_b)
@@ -2935,12 +2720,8 @@ def _build_mxfp4_gemm_kernel(
                 _hn = rocdl.readfirstlane(T.i32, arith.select(o[1] == _last_n, fx.Int32(1), fx.Int32(0)))
             _cst = None
             if const_expr(_CSTORE):
-                if const_expr(glu):
-                    # Up band rides its own SRD (I*2 overflows the store immediate).
-                    _cst = store_c.fused_operands(*_cbase(o))
-                else:
-                    _nvc = _cn if const_expr(n_partial) else None
-                    _cst = store_c.fused_operands(*_cbase(o, _split), n_valid=_nvc)
+                _nvc = _cn if const_expr(n_partial) else None
+                _cst = store_c.fused_operands(*_cbase(o, _split), n_valid=_nvc)
             return mfma.call_mxfp4_wholeloop(
                 a_base6,
                 bl_base6,
@@ -2976,7 +2757,7 @@ def _build_mxfp4_gemm_kernel(
                 half_n=_hn,
                 sc_buf_stride=(_SCBUF * 4),
                 cst=_cst,
-                cst_gap=0 if glu else LDS_BN_HALF * 2,
+                cst_gap=LDS_BN_HALF * 2,
                 cst_ilv=_BILV if _CSTORE else 0,
                 cst_nt=True,  # cached C would evict A/B lines the next tiles read
                 split=(a_od6, bl_od6, br_od6, qu_a6, qu_b6) if const_expr(_ROWSPLIT) else None,
@@ -2986,12 +2767,11 @@ def _build_mxfp4_gemm_kernel(
                 g2s_grp=_GGRP,
                 kstep_val=_GKSV,
                 # Mirrors the store below: the accumulators are read back after the loop
-                # exactly when a GLU epilogue runs or there is no fused store.
-                acc_dead=bool(_CSTORE) and not glu,
+                # exactly when there is no fused store.
+                acc_dead=bool(_CSTORE),
                 # This builder's watermarks were set with the k=1 fill left in flight.
                 k1_watermark=True,
-                # The dense GEMM only: the fused GLU / dGLU builds (mlp_fp4) read another B pool and keep the full drain.
-                defer_b_drain=not (glu or dglu),
+                defer_b_drain=True,
             )
 
         def _cbase(o, _split=None):
@@ -2999,26 +2779,10 @@ def _build_mxfp4_gemm_kernel(
             base_row = bm * BLOCK_M + wave_m_off
             if const_expr(ksplit > 1):
                 base_row = base_row + _split * c_m  # this split's workspace row band
-            if const_expr(glu):
-                return (base_row, bn * fx.Int32(_NCB) + wave_n_off)
             return (base_row, bn * BLOCK_N + wave_n_off, bn * BLOCK_N + LDS_BN_HALF + wave_n_off)
 
         def _store(o, accL, accR, _split=None):
-            if const_expr(glu):
-                base_row, base_col_l = _cbase(o)
-                if const_expr(glu_act_quant):
-                    _lds_barrier(vmcnt=0)
-                    _lds_barrier(vmcnt=0)
-                    store_c.store_pair_quant(accL, accR, base_row, base_col_l, base_row, _cm)
-                    return
-                store_c.store_pair(accL, accR, base_row, base_col_l)
-                return
             base_row, base_col_l, base_col_r = _cbase(o, _split)
-            if const_expr(dglu):
-                _lds_barrier(vmcnt=0)
-                _lds_barrier(vmcnt=0)
-                store_c.store_pair_quant(accL, accR, base_row, base_col_l, base_col_r, base_row, _cm)
-                return
             _nv = _cn if const_expr(n_partial) else None
             if const_expr(_l_taccw):
                 store_c.store_tacc_wide(accL, base_row, base_col_l, n_valid=_nv)
@@ -3026,108 +2790,6 @@ def _build_mxfp4_gemm_kernel(
                 return
             store_c.store(accL, base_row, base_col_l, n_valid=_nv)
             store_c.store(accR, base_row, base_col_r, n_valid=_nv)
-
-        def _rank_prefetch(o, _split=None):
-            """P0/B1b (ANALYZE r3), round-04 structural diagnostic: load this tile's
-            rank_a/rank_b fragments BEFORE `_fill`/`_compute` run -- i.e. before the K-loop's
-            opaque inline-asm block -- instead of after it. round-04's repeated-same-kernel
-            probe measured intermittent corruption (same compiled kernel, same data, ~1-in-3
-            to ~1-in-2 launches) when these loads sat right after that asm block, and neither
-            a bare vmcnt(0), a memory-clobbered vmcnt(0), a full vmcnt(0)+lgkmcnt(0)+s_barrier
-            drain (x1 or x2), nor 8x s_nop 15 pipeline-settling pad removed it -- see
-            `_rank_consume` for the measured-ineffective mitigations kept as comments there.
-            Addressing reuses `_cbase`'s own base_row/base_col so it tracks the store exactly.
-            """
-            _R = const_expr(rank_seed)
-            assert _R == 16, "operand load below is hardcoded to 4 lane-groups x 4 R-values"
-            # Built fresh per tile, not hoisted above the persistent loop: round-04 measured that
-            # hoisting these so they stay live across multiple (_TPW) K-loop asm invocations turns
-            # the rare (~2%) residual hazard into a deterministic, 100%-reproducible one (proj,
-            # consistent ~2.09M/67.1M mismatches, 26.88 dB) -- the opaque asm block does not appear
-            # to leave registers safe to hold a value live across more than one of its invocations.
-            base_row, base_col_l, base_col_r = _cbase(o, _split)
-            ra_rs = buffer_ops.create_buffer_resource(ACT, max_size=True)
-            rb_rs = buffer_ops.create_buffer_resource(PROBS, max_size=True)
-            lm = umod(lane_id, 16)  # MFMA operand row-select (A: hs row; B: lora_b row)
-            lk = udiv(lane_id, 16) * fx.Int32(4)  # this lane's 4-wide slice of the R=16 axis
-
-            def _ld4(rs, row):
-                off = row * fx.Int32(_R) + lk
-                v = buffer_ops.buffer_load(rs, off, vec_width=4, dtype=fx.BFloat16.ir_type)
-                # v_mfma_*bf16_1k's A/B operands are declared i16x4 at the dialect binding
-                # (unlike the plain, non-"_1k" bf16 MFMA, which takes the bf16 vector as-is).
-                return _raw(Vec(v).bitcast(fx.Int16))
-
-            bf_l = [_ld4(rb_rs, base_col_l + fx.Int32(tj * 16) + lm) for tj in range_constexpr(N_TILES_BH)]
-            bf_r = [_ld4(rb_rs, base_col_r + fx.Int32(tj * 16) + lm) for tj in range_constexpr(N_TILES_BH)]
-            a_all = [_ld4(ra_rs, base_row + fx.Int32(ti * 16) + lm) for ti in range_constexpr(N_TILES_A)]
-            _lds_barrier(vmcnt=0)
-            return a_all, bf_l, bf_r
-
-        def _rank_consume(accL, accR, _pref):
-            """P0/B1b (ANALYZE r3): fold the prefetched LoRA rank-16 adapter product into
-            this GEMM's own accumulator, reproducing production's rounding order
-            bf16(bf16(base)+rank) bit-for-bit. r3's B1-as-built seeded the pre-loop fp32
-            accumulator instead, which computes bf16(base_fp32+rank) -- one rounding instead
-            of two, -2.74 dB SNR against the production reference. The fix rounds AFTER the
-            loop: narrow each 4-wide accumulator fragment to bf16 and back (the exact
-            narrowing `StoreCPlain` would apply at store time), then run ONE
-            v_mfma_f32_16x16x16bf16_1k per 16x16 sub-block with that rounded fragment as the
-            MFMA's own accumulate-into operand -- the add is the MFMA's, not a separate VALU
-            pass -- and let the store right after this apply production's second (and only
-            other) rounding, same as an unseeded call. Only reached when rank_seed forced
-            _CSTORE off above, so accL/accR are the real per-lane accumulators `StoreCPlain`
-            would otherwise consume directly, not the folded store's dead return
-            (acc_dead=True).
-
-            The sub-block MFMA *input* operand layout (row = lane % 16, four consecutive rank
-            columns at 4 * (lane // 16)) is the standard v_mfma_*bf16_1k operand map and is
-            unrelated to the *accumulator* layout `_store_rowaddr` uses -- the two are
-            independent by the ISA, not a copy-paste of the same formula.
-
-            Measured-ineffective mitigations tried in round-04 for the corruption this
-            replaced (all on the "loads right after the opaque K-loop asm" placement, same
-            compiled kernel + same data, failing on ~1-in-3 to ~1-in-2 repeated launches):
-            a bare `s_waitcnt vmcnt(0)` inline-asm; the same with a `~{memory}` clobber
-            (mega/fp8/prims.py's `_wait_mem` idiom); `_lds_barrier(vmcnt=0)` once and twice
-            back to back (the project's own trusted full vmcnt(0)+lgkmcnt(0)+s_barrier
-            drain -- `_store`'s dglu/glu_act_quant epilogues call it twice too); and 8x
-            `s_nop 15` pipeline-settling pad before touching any new SGPR/VGPR. Forcing
-            `_TPW` (persistent tiles-per-workgroup) to 1 also did not remove it, ruling out a
-            cross-tile-within-one-workgroup interaction. `_rank_prefetch` moving the loads to
-            before `_fill`/`_compute` is the next lever, isolating whether the corruption is
-            specific to this placement (immediately after the opaque asm) rather than any
-            property of the loads or the MFMA-consume sequence themselves."""
-            acc_ty = ir.VectorType.get([4], T.f32)
-            a_all, bf_l, bf_r = _pref
-            # Round-04: moving the loads before _fill/_compute cut the measured corruption rate
-            # from ~40-50% of launches to ~2-3% (same probe, same data, fresh compiles), but did
-            # not remove it -- the remainder has a different signature (the hs==0 idempotence
-            # check stays clean; only the real-data SNR occasionally drops), consistent with a
-            # hazard at this consume step itself (still positioned right after the opaque K-loop
-            # asm) rather than at the vmem loads. Drain here too before reading any pre-loaded
-            # value back, on the chance the hazard is any post-asm register read, not only a
-            # freshly-issued one.
-            _lds_barrier(vmcnt=0)
-            _lds_barrier(vmcnt=0)
-
-            def _half(acc, bf):
-                out = list(acc)
-                for ti in range_constexpr(N_TILES_A):
-                    a_i = a_all[ti]
-                    for tj in range_constexpr(N_TILES_BH):
-                        idx = mfma.idx(ti, tj)
-                        base_v = Vec(acc[idx])
-                        rounded = Vec.from_elements(
-                            [base_v[i].to(fx.BFloat16).to(fx.Float32) for i in range_constexpr(4)],
-                            fx.Float32,
-                        )
-                        out[idx] = Vec(
-                            rocdl.mfma_f32_16x16x16bf16_1k(acc_ty, [a_i, bf[tj], _raw(rounded), 0, 0, 0])
-                        )
-                return out
-
-            return _half(accL, bf_l), _half(accR, bf_r)
 
         if const_expr(ksplit > 1):
             # grid = tiles * ksplit, bid -> (tile, split): each WG computes one K/ksplit partial
@@ -3156,129 +2818,30 @@ def _build_mxfp4_gemm_kernel(
                     _lds_barrier()  # the next fill overwrites the ring the last tile just read
                     _pid0 = _pid0 + fx.Int32(_NTILE // _TPW)
                 o = _offs(_pid0)
-                if const_expr(rank_seed):
-                    _rank_pref = _rank_prefetch(o)
                 _fill(o)
                 accL, accR = _compute(o)
-                if const_expr(rank_seed):
-                    accL, accR = _rank_consume(accL, accR, _rank_pref)
-                if const_expr(glu) or const_expr(not _CSTORE):
+                if const_expr(not _CSTORE):
                     _store(o, accL, accR)
 
-    if glu_act_quant:
-
-        @flyc.kernel(name="kernel_gemm_4w_glu_quant", known_block_size=[256, 1, 1])
-        def kernel_gemm_4w(
-            A: fx.Tensor,
-            B_T: fx.Tensor,
-            C: fx.Tensor,
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            c_m: fx.Int32,
-            c_n: fx.Int32,
-            PROBS: fx.Tensor,
-            AQ_OUT: fx.Tensor,
-            AQ_SC: fx.Tensor,
-            AQ_TOUT: fx.Tensor,
-            AQ_TSC: fx.Tensor,
-            aq_col_rows: fx.Int32,
-            sr_seed: fx.Int32,
-            scale_rounding_bias: fx.Int32,
-        ):
-            _kernel_body(
-                A,
-                B_T,
-                C,
-                A_scale,
-                B_scale,
-                c_m,
-                c_n,
-                C,
-                PROBS,
-                None,
-                AQ_OUT,
-                AQ_SC,
-                AQ_TOUT,
-                AQ_TSC,
-                aq_col_rows,
-                sr_seed,
-                scale_rounding_bias,
-            )
-
-    elif dglu_act_quant:
-
-        @flyc.kernel(name="kernel_gemm_4w_dglu_quant", known_block_size=[256, 1, 1])
-        def kernel_gemm_4w(
-            A: fx.Tensor,
-            B_T: fx.Tensor,
-            C: fx.Tensor,
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            c_m: fx.Int32,
-            c_n: fx.Int32,
-            PROBS: fx.Tensor,
-            GRAD_PROBS: fx.Tensor,
-            AQ_OUT: fx.Tensor,
-            AQ_SC: fx.Tensor,
-            AQ_TOUT: fx.Tensor,
-            AQ_TSC: fx.Tensor,
-            aq_col_rows: fx.Int32,
-            sr_seed: fx.Int32,
-            scale_rounding_bias: fx.Int32,
-        ):
-            _kernel_body(
-                A,
-                B_T,
-                C,
-                A_scale,
-                B_scale,
-                c_m,
-                c_n,
-                C,
-                PROBS,
-                GRAD_PROBS,
-                AQ_OUT,
-                AQ_SC,
-                AQ_TOUT,
-                AQ_TSC,
-                aq_col_rows,
-                sr_seed,
-                scale_rounding_bias,
-            )
-
-    else:
-
-        @flyc.kernel(name="kernel_gemm_4w", known_block_size=[256, 1, 1])
-        def kernel_gemm_4w(
-            A: fx.Tensor,
-            B_T: fx.Tensor,
-            C: fx.Tensor,
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            c_m: fx.Int32,
-            c_n: fx.Int32,
-            ACT: fx.Tensor,
-            PROBS: fx.Tensor,
-        ):
-            _kernel_body(
-                A,
-                B_T,
-                C,
-                A_scale,
-                B_scale,
-                c_m,
-                c_n,
-                ACT,
-                PROBS,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+    @flyc.kernel(name="kernel_gemm_4w", known_block_size=[256, 1, 1])
+    def kernel_gemm_4w(
+        A: fx.Tensor,
+        B_T: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+    ):
+        _kernel_body(
+            A,
+            B_T,
+            C,
+            A_scale,
+            B_scale,
+            c_m,
+            c_n,
+        )
 
     # agpr-alloc=256 lets the backend place the 256-f32 accumulator in AGPR;
     # waves_per_eu=1 -> the full 512-VGPR file is one wave's (no spill).
@@ -3286,7 +2849,7 @@ def _build_mxfp4_gemm_kernel(
     gemm_value_attrs = {"rocdl.flat_work_group_size": "256,256", "rocdl.waves_per_eu": OCC, **_pt}
 
     # Return the BARE kernel (NOT a launch): the fused factory issues preshuffle + this GEMM from one host stub.
-    # BN is the output-column step (128 under glu, 256 otherwise) so the fused stub's grid matches n_pids.
+    # BN is the output-column step, so the fused stub's grid matches n_pids.
     return kernel_gemm_4w, BLOCK_M, _NCB, gemm_value_attrs, _BILV, _TPW
 
 
@@ -3358,7 +2921,7 @@ def _mxfp4_swizzle_candidates(M, N, K):
 # since the candidate *ordering* is stable well inside this band even while the absolute times
 # drift, so it is what the timing can actually resolve between two swizzles.
 _MXFP4_SWZ_MARGIN = 1.005
-# The dense GEMM's phase barrier drains every LDS read (lgkmcnt(0)); so does the dense GLU / dGLU entry's. A
+# The dense GEMM's phase barrier drains every LDS read (lgkmcnt(0)). A
 # non-zero value leaves the phase's last refill reads in flight past the barrier. The next phase's MFMAs read
 # those registers 9 to 15 MFMAs later with no wait, and the next phase's LDS-DMA rewrites the bytes they read,
 # so only latency orders them.
@@ -3446,7 +3009,7 @@ _MXFP4_BLOCK_N_ALT = 192
 _MXFP4_BN_ALT_CSTORE_KB = 3
 
 
-def _mxfp4_pick_block_n(M, N, K, glu=False, allow_narrow=True):
+def _mxfp4_pick_block_n(M, N, K, allow_narrow=True):
     """N tile width for this shape: 256 unless ``allow_narrow`` and the trade below pays.
 
     A narrower tile buys CU fill and sells arithmetic intensity, so it can only win where it
@@ -3458,7 +3021,7 @@ def _mxfp4_pick_block_n(M, N, K, glu=False, allow_narrow=True):
     put the packed scale group's boundary off the column grid the preshuffle writes.
     """
     bn = _MXFP4_BLOCK_N_ALT
-    if not allow_narrow or glu or N % bn or M % 256:
+    if not allow_narrow or N % bn or M % 256:
         return 256
     mt, ncu, kb = M // 256, _mxfp4_ncu(), K // 256
     r256 = ceildiv(mt * ceildiv(N, 256), ncu)
@@ -3468,7 +3031,11 @@ def _mxfp4_pick_block_n(M, N, K, glu=False, allow_narrow=True):
     return bn if talt < t256 else 256
 
 
-def _mxfp4_pick_block_m(M, N, K, glu=False):
+def _mxfp4_pick_block_m(
+    M,
+    N,
+    K,
+):
     """M tile height: always 256. The narrowing trade only pays on the N axis.
 
     A 192-high tile priced like `_mxfp4_pick_block_n` loses to N alone (eighteen-cell ablation:
@@ -3479,7 +3046,7 @@ def _mxfp4_pick_block_m(M, N, K, glu=False):
     Kept as a function rather than folded into its callers so the pair reads as one policy; a
     shape family where the M trade pays goes here.
     """
-    del M, N, K, glu
+    del M, N, K
     return 256
 
 
@@ -3527,19 +3094,9 @@ def _compile_mxfp4_fused(
     k_real=None,
     row_bytes=None,
     mn=None,
-    glu=False,
-    glu_i=0,
-    glu_act_quant=False,
-    dglu=False,
-    dglu_act_quant=False,
-    epi_row_sr=False,
-    epi_col_sr=False,
-    epi_activation="silu",
-    epi_clamp_limit=None,
     prepacked=False,  # caller supplies scales already in the packed layout: skip the repack
     block_n=256,  # N tile width (see _mxfp4_pick_block_n); sets B's packed scale group too
     block_m=256,  # M tile height (see _mxfp4_pick_block_m); sets A's packed scale group too
-    rank_seed=0,  # P0/B1b: LoRA rank width folded into the GEMM epilogue; 0 = plain GEMM
     tpw_max=_MXFP4_TPW_MAX,  # most tiles one persistent WG may walk (see _mxfp4_tiles_per_wg)
 ):
     """Fused @flyc.jit stub: ONE host dispatch enqueues the A scale
@@ -3568,27 +3125,16 @@ def _compile_mxfp4_fused(
         k_real=k_real,
         row_bytes=row_bytes,
         mn=mn,
-        glu=glu,
-        glu_i=glu_i,
-        glu_act_quant=glu_act_quant,
-        dglu=dglu,
-        dglu_act_quant=dglu_act_quant,
-        epi_row_sr=epi_row_sr,
-        epi_col_sr=epi_col_sr,
-        epi_activation=epi_activation,
-        epi_clamp_limit=epi_clamp_limit,
         persist=True,
         tpw_max=tpw_max,
         block_n=block_n,
         block_m=block_m,
-        rank_seed=rank_seed,
     )
     pre_ab = _build_mxfp4_preshuffle_kernel_ab(
         b_ilv=_bilv,
         byte_src=_sc_row != K128 * 4,
         src_unit=_su,
         k128=K128,
-        glu_i=glu_i if glu else 0,
         b_nt=block_n // 64,
         a_nt=block_m // 64,
     )
@@ -3606,9 +3152,7 @@ def _compile_mxfp4_fused(
     def _emit_gemm(A, B_T, C, A_scale, B_scale, c_m, c_n, stream):
         # NT GEMM over the packed scales; on one stream it is ordered after any preshuffle.
         grid_x = _gemm_grid(c_m, c_n)
-        # ACT/PROBS are required by the kernel's glu signature and unused here; alias C, as the
-        # plain launch does, so the packed stub needs no second kernel signature.
-        gemm_kern(A, B_T, C, A_scale, B_scale, c_m, c_n, C, C, value_attrs=gemm_value_attrs).launch(
+        gemm_kern(A, B_T, C, A_scale, B_scale, c_m, c_n, value_attrs=gemm_value_attrs).launch(
             grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream
         )
 
@@ -3636,8 +3180,8 @@ def _compile_mxfp4_fused(
         # The packed slab is one 256-dword cell per (B region, 256-K block), and a region is
         # two column groups of one N tile -- so its extent steps with the tile, not with 256.
         qm = ceildiv(c_m, fx.Int32(block_m)) * fx.Int32(256)
-        qn = ceildiv(c_n * fx.Int32(2 if glu else 1), fx.Int32(block_n)) * fx.Int32(256)
-        rd_b = c_n * fx.Int32(2 if glu else 1)
+        qn = ceildiv(c_n, fx.Int32(block_n)) * fx.Int32(256)
+        rd_b = c_n
         grid_a = ceildiv(qm * fx.Int32(K128), _PGRID)
         grid_b = ceildiv(qn * fx.Int32(K128), _PGRID)
         pre_ab(
@@ -3659,115 +3203,23 @@ def _compile_mxfp4_fused(
         )
         return _gemm_grid(c_m, c_n)
 
-    if glu_act_quant:
-
-        @flyc.jit
-        def launch_mxfp4_fused(
-            A: fx.Tensor,
-            B_T: fx.Tensor,
-            C: fx.Tensor,
-            A_raw: fx.Tensor,
-            B_raw: fx.Tensor,
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            c_m: fx.Int32,
-            c_n: fx.Int32,
-            PROBS: fx.Tensor,
-            AQ_OUT: fx.Tensor,
-            AQ_SC: fx.Tensor,
-            AQ_TOUT: fx.Tensor,
-            AQ_TSC: fx.Tensor,
-            aq_col_rows: fx.Int32,
-            sr_seed: fx.Int32,
-            scale_rounding_bias: fx.Int32,
-            stream: fx.Stream,
-        ):
-            grid_x = _preshuf(A_raw, A_scale, B_raw, B_scale, c_m, c_n, stream)
-            gemm_kern(
-                A,
-                B_T,
-                C,
-                A_scale,
-                B_scale,
-                c_m,
-                c_n,
-                PROBS,
-                AQ_OUT,
-                AQ_SC,
-                AQ_TOUT,
-                AQ_TSC,
-                aq_col_rows,
-                sr_seed,
-                scale_rounding_bias,
-                value_attrs=gemm_value_attrs,
-            ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
-
-    elif dglu_act_quant:
-
-        @flyc.jit
-        def launch_mxfp4_fused(
-            A: fx.Tensor,
-            B_T: fx.Tensor,
-            C: fx.Tensor,
-            A_raw: fx.Tensor,
-            B_raw: fx.Tensor,
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            c_m: fx.Int32,
-            c_n: fx.Int32,
-            PROBS: fx.Tensor,
-            GRAD_PROBS: fx.Tensor,
-            AQ_OUT: fx.Tensor,
-            AQ_SC: fx.Tensor,
-            AQ_TOUT: fx.Tensor,
-            AQ_TSC: fx.Tensor,
-            aq_col_rows: fx.Int32,
-            sr_seed: fx.Int32,
-            scale_rounding_bias: fx.Int32,
-            stream: fx.Stream,
-        ):
-            grid_x = _preshuf(A_raw, A_scale, B_raw, B_scale, c_m, c_n, stream)
-            gemm_kern(
-                A,
-                B_T,
-                C,
-                A_scale,
-                B_scale,
-                c_m,
-                c_n,
-                PROBS,
-                GRAD_PROBS,
-                AQ_OUT,
-                AQ_SC,
-                AQ_TOUT,
-                AQ_TSC,
-                aq_col_rows,
-                sr_seed,
-                scale_rounding_bias,
-                value_attrs=gemm_value_attrs,
-            ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
-
-    else:
-
-        @flyc.jit
-        def launch_mxfp4_fused(
-            A: fx.Tensor,
-            B_T: fx.Tensor,
-            C: fx.Tensor,
-            A_raw: fx.Tensor,
-            B_raw: fx.Tensor,
-            A_scale: fx.Tensor,
-            B_scale: fx.Tensor,
-            c_m: fx.Int32,
-            c_n: fx.Int32,
-            ACT: fx.Tensor,
-            PROBS: fx.Tensor,
-            stream: fx.Stream,
-        ):
-            grid_x = _preshuf(A_raw, A_scale, B_raw, B_scale, c_m, c_n, stream)
-            gemm_kern(A, B_T, C, A_scale, B_scale, c_m, c_n, ACT, PROBS, value_attrs=gemm_value_attrs).launch(
-                grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream
-            )
+    @flyc.jit
+    def launch_mxfp4_fused(
+        A: fx.Tensor,
+        B_T: fx.Tensor,
+        C: fx.Tensor,
+        A_raw: fx.Tensor,
+        B_raw: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        grid_x = _preshuf(A_raw, A_scale, B_raw, B_scale, c_m, c_n, stream)
+        gemm_kern(A, B_T, C, A_scale, B_scale, c_m, c_n, value_attrs=gemm_value_attrs).launch(
+            grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream
+        )
 
     return launch_mxfp4_fused
 
@@ -3912,7 +3364,7 @@ def _load_sc_dwords(rin, row_base, k4, n_sub, sc_row, ok, unit=1, tail_mask=Fals
 
 
 def _build_mxfp4_preshuffle_kernel_ab(
-    b_ilv=0, byte_src=False, src_unit=1, k128=None, glu_i=0, b_nt=4, a_nt=4, src_pitch=0, tail_mask=False
+    b_ilv=0, byte_src=False, src_unit=1, k128=None, b_nt=4, a_nt=4, src_pitch=0, tail_mask=False
 ):
     # Merged A+B scale preshuffle: ONE grid repacks BOTH operands so the fused stub issues a
     # single preshuffle launch instead of two -> one fewer launch + gap per GEMM (bigger win
@@ -3928,8 +3380,8 @@ def _build_mxfp4_preshuffle_kernel_ab(
     # B's column group narrows with the N tile (b_nt == BLOCK_N // 64) and A's row group with
     # the M tile (a_nt == BLOCK_M // 64); the packed dword index is unchanged, the fragments
     # past the group just have no source and stay zero.
-    assert 1 <= b_nt <= nd and (b_nt == nd or not (b_ilv or glu_i))
-    assert 1 <= a_nt <= nd and (a_nt == nd or not glu_i)
+    assert 1 <= b_nt <= nd and (b_nt == nd or not (b_ilv))
+    assert 1 <= a_nt <= nd
     # `src_pitch` (bytes, host constant; 0 = the row width `sc_row`): the stride between source rows
     # when a quantiser padded them past K/32. Only the byte path addresses a row by its stride.
     assert not src_pitch or byte_src
@@ -3981,7 +3433,7 @@ def _build_mxfp4_preshuffle_kernel_ab(
         wi = e2 // KH
         k128 = kh * NW  # the batch's K sub-blocks are adjacent source dwords
         base = ((wi * KK + kh * KU) * 64 + r) * nd
-        _bq = wi // 2  # packed 128-row band pair; glu remaps B reads below
+        _bq = wi // 2  # packed 128-row band pair
 
         dws = []
         for r_region in range_constexpr(n_rr):
@@ -4000,14 +3452,6 @@ def _build_mxfp4_preshuffle_kernel_ab(
                     a_row = grp_a * (16 * a_nt) + loc if t < a_nt else rd
                     row = arith.select(is_b, b_row, a_row)
                 b_ok = row < rd
-                if const_expr(bool(glu_i)):
-                    # Packed row space alternates 128-row gate/up bands so the R pool
-                    # (a fixed 128 rows past L) lands on up for any I. r_region is
-                    # that band's parity.
-                    b_row = row - (_bq + fx.Int32(r_region)) * fx.Int32(128)
-                    b_ok = b_row < fx.Int32(glu_i)
-                    b_row = b_row + fx.Int32(r_region * glu_i)
-                    row = arith.select(is_b, b_row, row)
                 _in = ok & arith.select(is_b, b_ok, row < rd)
                 if const_expr(byte_src):
                     dws.append(
@@ -4085,7 +3529,6 @@ def _mxfp4_fused_launch(
     tpw_max,
     accum=False,
     ksplit=1,
-    rank_seed=0,
 ):
     """The one-dispatch stub (scale preshuffle + GEMM) running ``cfg`` on one dense call; ``K`` is
     the padded loop extent, ``k_real`` the true K when it differs. ``accum`` accumulates into C.
@@ -4097,8 +3540,6 @@ def _mxfp4_fused_launch(
     gm, gn, xcd, wlv, elgk, taccw, coop = cfg
     if prepacked or ksplit > 1:
         taccw = coop = False
-    if rank_seed:
-        taccw = False
     return _get_mxfp4_fused_launch(
         K,
         gm,
@@ -4118,7 +3559,6 @@ def _mxfp4_fused_launch(
         k_real=k_real,
         row_bytes=row_bytes,
         prepacked=prepacked,
-        rank_seed=rank_seed,
         tpw_max=tpw_max,
     )
 
@@ -4174,12 +3614,12 @@ def _mxfp4_accum_entry(e, s, launch_of, out_fp16, prepacked):
     dtype = torch.float16 if out_fp16 else torch.bfloat16
 
     def run(a8, b8, c, *rest):
-        # The inverse of `_mxfp4_args`: the packed stub carries no raw scales and no ACT/PROBS.
+        # The inverse of `_mxfp4_args`: the packed stub carries no raw scales.
         if prepacked:
             a_raw = b_raw = None
             a_sp, b_sp, M, N, stream = rest
         else:
-            a_raw, b_raw, a_sp, b_sp, M, N, _act, _probs, stream = rest
+            a_raw, b_raw, a_sp, b_sp, M, N, stream = rest
         ws = _get_mxfp4_split_ws(s, M, N, dtype, c.device)
         ops = (a8, b8, a_raw, b_raw, a_sp, b_sp, M, N, stream)
         _GEMM_MXFP4.launch(gemm, _mxfp4_args(ops, ws, prepacked))
@@ -4191,13 +3631,12 @@ def _mxfp4_accum_entry(e, s, launch_of, out_fp16, prepacked):
 def _mxfp4_args(ops, c, prepacked):
     """The fused stub's arguments with ``c`` as C, from ``ops`` = (A, B, A_raw, B_raw, A_sp, B_sp,
     M, N, stream). C stays 2D (StoreCPlain re-bases per row band from C's base + c_n); a 1D M*N
-    view overflows the CABI for large M*N. ACT/PROBS are unused on the plain path: aliasing C keeps
-    the stub ABI the glu launch's. The packed stub has neither those nor the raw scales: it never
-    fuses a glu epilogue and has nothing to repack."""
+    view overflows the CABI for large M*N. The packed stub has no raw scales: it has
+    nothing to repack."""
     a8, b8, a_raw, b_raw, a_sp, b_sp, M, N, stream = ops
     if prepacked:
         return (a8, b8, c, a_sp, b_sp, M, N, stream)
-    return (a8, b8, c, a_raw, b_raw, a_sp, b_sp, M, N, c, c, stream)
+    return (a8, b8, c, a_raw, b_raw, a_sp, b_sp, M, N, stream)
 
 
 def _check_packed_scale_tile(a_sp, b_sp, M, N, K, block_m, block_n, packed_block_n, allow_narrow_n_tile):
@@ -4268,10 +3707,6 @@ def gemm_mxfp4_flydsl_kernel(
     scales_prepacked: bool = False,
     k: "int | None" = None,
     # P0/B1b (ANALYZE r3): fold a LoRA rank-R adapter product into this GEMM's own epilogue,
-    # out = bf16(bf16(a @ b^T) + rank_a @ rank_b^T) -- production's own rounding order, bit
-    # for bit. rank_a is [M, R] bf16, rank_b is [N, R] bf16 (same R on both; R must be 16).
-    rank_a: "torch.Tensor | None" = None,
-    rank_b: "torch.Tensor | None" = None,
     max_tiles_per_wg: int = _MXFP4_GEMM_TPW_DEFAULT,
     allow_narrow_n_tile: bool = True,
     packed_scale_block_n: "int | None" = None,
@@ -4341,26 +3776,6 @@ def gemm_mxfp4_flydsl_kernel(
     assert 1 <= tpw_max <= _MXFP4_TPW_MAX, (
         f"max_tiles_per_wg must be in [1, {_MXFP4_TPW_MAX}], got {max_tiles_per_wg}"
     )
-
-    # A packed-scale caller's fused stub has no ACT/PROBS slot at all (nothing to repack,
-    # nothing to fuse) -- fail loudly rather than silently drop the rank term.
-    assert not (scales_prepacked and rank_a is not None), "rank folding needs canonical (unpacked) scales"
-    _rank_seed = 0
-    if rank_a is not None:
-        assert beta == 0.0, "rank folding already owns the accumulate; beta=1.0 is for the caller's own C"
-        assert rank_b is not None, "rank_a was given without rank_b"
-        assert rank_a.dim() == 2 and rank_b.dim() == 2, "rank_a/rank_b must be 2D [rows, R]"
-        assert rank_a.shape[0] == M and rank_b.shape[0] == N, (
-            f"rank_a/rank_b rows must be M={M}/N={N}, got {rank_a.shape[0]}/{rank_b.shape[0]}"
-        )
-        assert rank_a.shape[1] == rank_b.shape[1], "rank_a/rank_b must share the same rank width"
-        assert rank_a.dtype == torch.bfloat16 and rank_b.dtype == torch.bfloat16, "rank_a/rank_b must be bf16"
-        assert rank_a.is_contiguous() and rank_b.is_contiguous(), (
-            "rank_a/rank_b are read as flat row-major [rows, R] buffers; a non-contiguous "
-            "view would address the wrong elements"
-        )
-        assert K % 256 == 0, f"rank folding needs a 256-aligned K, got {K}"
-        _rank_seed = rank_a.shape[1]
 
     Kw = (K + 255) // 256 * 256  # loop + packed-scale extent
     # Tile extents: functions of (M, N, K) and ``allow_narrow_n_tile``. The tile is not implied
@@ -4440,34 +3855,6 @@ def gemm_mxfp4_flydsl_kernel(
                 e, _mxfp4_accum_ksplit(M, N, Kw, _k_real, _bn, _bm), launch_of, out_fp16, scales_prepacked
             ),
         )
-    if _rank_seed:
-        # The seeded build reuses the plain pick: the race times an unseeded probe, so its TACCW
-        # win is dropped in `_mxfp4_fused_launch` (a rank seed needs the non-transposed acc).
-        entry = _GEMM_MXFP4.derived(
-            key,
-            ("rank", _rank_seed),
-            entry,
-            lambda e: Entry(
-                e.config,
-                _mxfp4_fused_launch(
-                    e.config,
-                    M,
-                    N,
-                    Kw,
-                    _k_real,
-                    _row_b,
-                    out_fp16,
-                    scales_prepacked,
-                    _bn,
-                    _bm,
-                    tpw_max,
-                    rank_seed=_rank_seed,
-                ),
-                tuned=e.tuned,
-            ),
-        )
-        _GEMM_MXFP4.launch(entry, (a8, b8, out, a_raw, b_raw, a_sp, b_sp, M, N, rank_a, rank_b, stream))
-        return out.t().contiguous() if trans_c else out
     _GEMM_MXFP4.launch(entry, _mxfp4_args(ops, out, scales_prepacked))
     if (
         scales_prepacked
@@ -4613,8 +4000,3 @@ def preshuffle_mxfp4_scales_for_tile(
         torch.cuda.current_stream(),
     )
     return a_sp, b_sp
-
-
-# One blocking per shape, the dense NT heuristic's; nothing is raced.
-_GEMM_MXFP4_GLU_QUANT = Op("gemm_mxfp4_glu_quant", compile=_ONCE)
-_GEMM_MXFP4_DGLU_QUANT = Op("gemm_mxfp4_dglu_quant", compile=_ONCE)

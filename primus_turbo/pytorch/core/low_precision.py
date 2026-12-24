@@ -248,7 +248,7 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
     ``set_gemm_backend()`` / ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still
     takes precedence, and a shape the backend cannot run falls back to another one as any
     default does (an error under ``PRIMUS_TURBO_STRICT_DISPATCH=1``). Only the dense FP8
-    GEMMs read it; ``grouped_gemm_fp8`` and ``grouped_mlp_fp8`` reject a config that sets it.
+    GEMMs read it; ``grouped_gemm_fp8`` rejects a config that sets it.
     With an MXFP4 backward (below) it covers the forward GEMM only; the backward GEMMs read
     ``fp4_backward.default_backend``.
 
@@ -262,8 +262,8 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
     scale rounding, preshuffle, ``default_backend``). ``None`` means ``Float4QuantConfig()``; it is accepted only together
     with an ``E2M1_X2`` backward format. ``format=Format.HYBRID`` (E5M2 gradients) is refused with
     an MXFP4 backward: the gradients are MXFP4, so the E5M2 part would be silently ignored.
-    The MXFP4 backward is read by the dense ``gemm_fp8`` only: ``grouped_gemm_fp8`` and
-    ``grouped_mlp_fp8`` raise ``ValueError`` for a config that sets any of the three fields, so a
+    The MXFP4 backward is read by the dense ``gemm_fp8`` only: ``grouped_gemm_fp8``
+    raises ``ValueError`` for a config that sets any of the three fields, so a
     config shared between dense and grouped layers cannot give MXFP4 gradients on one and MXFP8 on
     the other. The operands of the MXFP4 path are bfloat16 or float16 (as for ``gemm_fp4``), where
     the all-MXFP8 path also takes float32.
@@ -361,8 +361,8 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
     every GEMM it runs, forward and backward. It is a default, not a pin: a backend set with
     ``set_gemm_backend()`` / ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still takes
     precedence, and a shape the backend cannot run falls back to another one as any default
-    does. Only ``gemm_fp4`` reads it: ``grouped_gemm_fp4``, ``mlp_fp4`` and ``grouped_mlp_fp4``
-    choose their own backends and raise ``ValueError`` when it is set (as the grouped FP8 ops do
+    does. Only ``gemm_fp4`` reads it: ``grouped_gemm_fp4``
+    chooses its own backend and raises ``ValueError`` when it is set (as ``grouped_gemm_fp8`` does
     for ``Float8QuantConfig.default_backend``), so a shared config cannot silently ignore it.
     ``use_preshuffle=True`` accepts ``AITER`` (or ``None``) only: the preshuffled scales are
     AITER's layout, which hipBLASLt and FlyDSL always refuse.
@@ -382,7 +382,7 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
     # Launch the FlyDSL MXFP4 dense GEMMs for running alongside a collective (an FSDP / ZeRO
     # all-gather, a gradient reduce-scatter) rather than for an idle GPU: the 256-wide N tile on
     # every shape, never the 192-wide one that fills the last dispatch round of an idle GPU.
-    # Same bits either way; the other backends ignore it. 
+    # Same bits either way; the other backends ignore it.
     use_contention_aware_launch: bool = False
     default_backend: Optional[BackendType] = None
 

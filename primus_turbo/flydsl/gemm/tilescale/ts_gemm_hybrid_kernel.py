@@ -40,8 +40,9 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 
-# The stock module, not the selector: FLUX_* settings must not swap a Flux fork or the P3 backend under the MXFP6 paths.
-from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import grouped_xcd_pid
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops
+from primus_turbo.common.flydsl.prims.prims import udiv, umod
+from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import grouped_xcd_pid
 from primus_turbo.flydsl.gemm.gemm_mxfp6_hybrid_common import (
     A0_STAGE,
     A1_STAGE,
@@ -62,9 +63,7 @@ from primus_turbo.flydsl.gemm.gemm_mxfp6_hybrid_common import (
     c1_read_off,
 )
 from primus_turbo.flydsl.gemm.tilescale.ts_gemm_hybrid_asm import generic_ref_nb, ts_gemm_asm
-from primus_turbo.flydsl.utils import buffer_ops
-from primus_turbo.flydsl.utils.gemm_helper_stock import address_kernel, current_stream, ir_value
-from primus_turbo.flydsl.utils.prims import udiv, umod
+from primus_turbo.flydsl.utils.gemm_helper import address_kernel, current_stream, ir_value
 
 __all__ = ["generic_kernel_name", "ts_gemm_a6_generic"]
 

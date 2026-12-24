@@ -22,7 +22,7 @@ Offsets of :func:`buffer_load` / :func:`buffer_store` are in elements unless
 ``offset_is_bytes=True``; ``mask`` moves masked-off lanes to byte offset ``0x7FFFFFFF``.
 
 Example:
-    >>> from primus_turbo.flydsl.utils import buffer_ops
+    >>> from primus_turbo.common.flydsl.buffer_ops import buffer_ops
     >>> rsrc = buffer_ops.create_buffer_resource(A, max_size=False, num_records_bytes=nbytes)
     >>> data = buffer_ops.buffer_load(rsrc, row * 4096 + col, vec_width=4)
     >>> buffer_ops.buffer_store(data, rsrc, row * 4096 + col)

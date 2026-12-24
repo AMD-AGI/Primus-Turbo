@@ -9,8 +9,6 @@ import logging
 import subprocess
 from typing import Tuple
 
-
-
 logger = logging.getLogger(__name__)
 
 

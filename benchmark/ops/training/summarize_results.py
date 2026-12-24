@@ -20,16 +20,6 @@ NV_PLATFORM = "CUDA"
 
 # AMD Benchmark Ops
 AMD_BENCHMARK_OPS = {
-    "Attention": {
-        "PyTorch": "attention_torch_benchmark.csv",
-        "Turbo(Aiter/CK)": "attention_benchmark.csv",
-    },
-    "Attention-Deterministic": {
-        "Turbo(Aiter/CK)": "attention_deterministic_benchmark.csv",
-    },
-    "Attention-FP8": {
-        "Turbo(Triton)": "attention_fp8_benchmark.csv",
-    },
     "GEMM": {
         "PyTorch": "gemm_torch_benchmark.csv",
         "TE": "gemm_te_benchmark.csv",
@@ -85,9 +75,6 @@ AMD_BENCHMARK_OPS = {
 
 # NVIDIA Benchmark Ops
 NV_BENCHMARK_OPS = {
-    "Attention": {
-        "PyTorch": "attention_torch_benchmark.csv",
-    },
     "GEMM": {
         "PyTorch": "gemm_torch_benchmark.csv",
         "TE": "gemm_te_benchmark.csv",

@@ -11,7 +11,6 @@
 One GPU (gfx950). For each shape the Cell is checked against the reference, then timed in one
 interleaved run with the baselines:
 
-  production_zero        primus_turbo.pytorch.ops.zero_gemm.zero_gemm, the tile this Cell copies
   production_hipblaslt   the production hipBLASLt GEMM (the default backend of turbo.ops.gemm)
   torch_matmul           torch.matmul on the same operands
 
@@ -28,7 +27,6 @@ import primus_turbo.pytorch  # noqa: F401  loads the extension that provides hip
 from primus_turbo import kernels
 from primus_turbo.kernels import _records as records
 from primus_turbo.kernels.gemm._harness import gemm as harness
-from primus_turbo.pytorch.ops.zero_gemm import zero_gemm
 
 KERNEL = "gemm/gfx950/bf16_nt_hipkittens"
 CELL_DIR = Path(__file__).resolve().parents[1]
@@ -57,11 +55,7 @@ def baselines(layout):
     def torch_matmul(a, b, out):
         torch.matmul(a.t() if trans_a else a, b.t() if trans_b else b, out=out)
 
-    def production_zero(a, b, out):
-        zero_gemm(a, b, out=out)
-
     return {
-        "production_zero": production_zero,
         "production_hipblaslt": production_hipblaslt,
         "torch_matmul": torch_matmul,
     }

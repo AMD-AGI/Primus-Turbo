@@ -46,12 +46,13 @@ from flydsl.expr.primitive import ptrtoint as _ptrtoint
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import ArithValue
 
+from primus_turbo.common.flydsl.buffer_ops.buffer_ops import create_llvm_ptr, get_element_ptr
+from primus_turbo.common.flydsl.prims.prims import _i64
 from primus_turbo.flydsl.gemm.gemm_bf16_kernel import (
     _make_shared_storage,
     gemm_bf16_nn_tile,
     gemm_bf16_nt_tile,
 )
-from primus_turbo.flydsl.utils.buffer_ops import create_llvm_ptr, get_element_ptr
 from primus_turbo.flydsl.utils.gemm_helper import (
     BLOCK_K,
     G2SLoader,
@@ -72,7 +73,6 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     wave_rank_desc_stable,
     xcd_band_remap_pid,
 )
-from primus_turbo.flydsl.utils.prims import _i64
 
 
 def _load_i32(base, offset):

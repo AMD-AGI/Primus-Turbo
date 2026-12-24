@@ -32,9 +32,9 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as _raw
 
-from primus_turbo.flydsl.utils import buffer_ops
+from primus_turbo.common.flydsl.buffer_ops import buffer_ops
+from primus_turbo.common.flydsl.prims.prims import _DPP_QUAD_SWAP1, _DPP_QUAD_SWAP2, _res_of
 from primus_turbo.flydsl.utils.gemm_helper import mxfp4_packed_scale_byte, xcd_remap_pid
-from primus_turbo.flydsl.utils.prims import _DPP_QUAD_SWAP1, _DPP_QUAD_SWAP2, _res_of
 
 _OOB = 0x7FFFFFFF  # word offset past any SRD -> buffer_load returns 0 / buffer_store dropped
 
@@ -463,7 +463,6 @@ def _emit_dual_body(
     col_sr=False,
     sr_seed=None,
     sr_gbid=None,
-    rmsnorm_scale=False,
     RSTD=None,
     GAMMA=None,
     pack_row=None,
@@ -494,7 +493,7 @@ def _emit_dual_body(
     # scale keeps the K_pad width and therefore still carries the true contraction.
     dpad = cpad if (batched or not padded) else ncblk * _TC
     if row_fp8 is not None:
-        assert not (batched or row_rht or row_sr or pack_row is not None or rmsnorm_scale)
+        assert not (batched or row_rht or row_sr or pack_row is not None)
         dpad = cpad  # a plain contiguous fp8 plane: 4 elements per word
     # Block order = which output's partial stores L2 can combine. col_locality: row-tile-fastest
     # so blocks writing the same col-out rows run back-to-back and L2 merges the scattered
@@ -571,40 +570,6 @@ def _emit_dual_body(
             _qn = ((C + 255) >> 8) << 8
             cscrsrc = _srd(COL_SC, gcsc, 1, _qn * ((R >> 7) * 4))
 
-    rstd_rsrc = None
-    gamma_rsrc = None
-    _rmsnorm_scales_row = None
-    _rmsnorm_scales_col = None
-    if rmsnorm_scale:
-        # X is xpr; y = xpr * rstd * gamma is applied in-register before amax/RHT.
-        r0i = arith.index_cast(T.index, r0)
-        c0i = arith.index_cast(T.index, cblk * _TC)
-        rstd_rsrc = _srd(RSTD, r0i, 4, arith.index(_TR * 4))
-        gamma_rsrc = _srd(GAMMA, c0i, 4, arith.index(_TC * 4))
-
-        def _f32_from_i32bits(bits):
-            return Vec.from_elements([bits], fx.Int32).bitcast(fx.Float32)[0]
-
-        def _rmsnorm_scales_row(r_row, cmb):
-            rstd_v = _f32_from_i32bits(_lds_load1(lds.rbits.ptr, r_row))
-            scales = []
-            base = cmb * 32
-            for q in range_constexpr(8):
-                v4 = _lds_load_vec4(lds.gbits.ptr, base + q * 4)
-                for j in range_constexpr(4):
-                    scales.append(rstd_v * _f32_from_i32bits(v4[j]))
-            return scales
-
-        def _rmsnorm_scales_col(mmb, c_col):
-            gv = _f32_from_i32bits(_lds_load1(lds.gbits.ptr, c_col))
-            scales = []
-            row0 = mmb * 32
-            for q in range_constexpr(8):
-                v4 = _lds_load_vec4(lds.rbits.ptr, row0 + q * 4)
-                for j in range_constexpr(4):
-                    scales.append(_f32_from_i32bits(v4[j]) * gv)
-            return scales
-
     # ---- coalesced tile load -> LDS ----
     for chunk in range_constexpr(_NLOAD):
         tw = chunk * (BLK * 4) + tid * 4
@@ -617,15 +582,6 @@ def _emit_dual_body(
             goff = arith.select((c0w + wc) < (C >> 1), goff, fx.Int32(_OOB))
         vec = buffer_ops.buffer_load(rsrc, goff, vec_width=4, dtype=T.i32, cache_modifier=_LOAD_AUX)
         _lds_store_vec4(lds.buf.ptr, tw, vec)
-    if rmsnorm_scale:
-        # One cooperative fill of the 256-col gamma tile and 64-row rstd tile.
-        # Replaces 32 scalar global loads per microblock (same values reused
-        # across rows / cols of this tile).
-        gv = fx.Float32(buffer_ops.buffer_load(gamma_rsrc, _col0 + tid, vec_width=1, dtype=T.f32))
-        _lds_store1(lds.gbits.ptr, tid, Vec.from_elements([gv], fx.Float32).bitcast(fx.Int32)[0])
-        roff = arith.select(tid < _TR, _row0 + tid, fx.Int32(_OOB))
-        rv = fx.Float32(buffer_ops.buffer_load(rstd_rsrc, roff, vec_width=1, dtype=T.f32))
-        _lds_store1(lds.rbits.ptr, tid, Vec.from_elements([rv], fx.Float32).bitcast(fx.Int32)[0])
     # DS writes must retire before any thread reads the tile (a bare s_barrier
     # does NOT wait for LDS); fx.barrier() emits the waitcnt + barrier.
     fx.barrier()
@@ -761,7 +717,7 @@ def _emit_dual_body(
                     row_rht,
                     scale_rounding_bias,
                     seed=_row_seed(k),
-                    scales=_rmsnorm_scales_row(r_row, cmb) if rmsnorm_scale else None,
+                    scales=None,
                 )
             else:
                 vf = _microblock_vf(rbits, False)
@@ -1340,10 +1296,6 @@ def get_dual_cast(
     return ent
 
 
-_RMSNORM_DUAL_LAUNCH = {}
-_RMSNORM_DUAL_COMPILED = {}
-
-
 # ---- Batched-3D dual quant: [G,N,K] weight, all experts in ONE launch (G x the
 # blocks -> fills the GPU even for small per-expert N, where the 2D dense kernel is
 # occupancy-starved and drops to ~2.5 TB/s). Reuses _emit_dual_body per-tile with
@@ -1705,8 +1657,7 @@ _WQ_XCD = 8  # MI355X XCDs: consecutive tiles of a row block go to one XCD
 
 
 def _wq_quad_max_i32(v):
-    """Max an i32 across each DPP quad (gemm_epilogue_helper's _quad_max_i32 is not
-    importable here: that module imports this one)."""
+    """Max an i32 across each DPP quad."""
     raw0 = _raw(fx.Int32(0))
     for ctrl in (_DPP_QUAD_SWAP1, _DPP_QUAD_SWAP2):
         r = _raw(v)

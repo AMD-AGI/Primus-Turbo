@@ -16,11 +16,11 @@ For every architecture that has a manifest:
     ``primus_turbo/lib`` excepted), and every name and symbol ``FEATURES`` refers to;
   * every tracked path under ``primus_turbo/`` and ``csrc/`` whose name carries the architecture's
     tag is listed: the tag is a whole segment of a file or directory name, segments being
-    separated by ``_`` or ``.`` (``gemm/gfx1250/``, ``attention_flydsl_gfx1250_mha_impl.py``).
+    separated by ``_`` or ``.`` (``gemm/gfx1250/``, ``gemm_flydsl_gfx1250_impl.py``).
     The ``__init__.py`` of a directory named after the architecture goes with what the manifest
     lists under that directory;
   * the architecture is a directory of its own: no directory name carries the tag next to other
-    text (``hipkittens/gfx1250/mla/``, not ``hipkittens/gfx1250_mla/``), and under
+    text (``gemm/gfx1250/mxfp8/``, not ``gemm/gfx1250_mxfp8/``), and under
     ``primus_turbo/flydsl/`` no file name carries it either (``<op>/<arch>/...``). The names that
     still do are the manifest's ``LEGACY_TAGGED``, one entry per name, a list that only gets
     shorter: an entry that is not such a name (its code moved, or it names a directory above
@@ -218,7 +218,7 @@ def tagged_names(path: str, arch: str) -> list[str]:
 
 def glued_tag(path: str, arch: str) -> bool:
     """Whether a name of the path has the gfx ID in a segment that is not exactly ``<arch>``
-    (``x_kernelgfx1250.py``, ``GFX1250/``, ``gfx1250-mla/``)."""
+    (``x_kernelgfx1250.py``, ``GFX1250/``, ``gfx1250-mxfp8/``)."""
     return any(
         arch in segment.lower() and segment != arch
         for name in path.split("/")
@@ -278,7 +278,7 @@ def check() -> tuple[list[str], dict]:
             if glued_tag(path, arch):
                 errors.append(
                     f"{path}: '{arch}' must be a whole name segment (separated by '_', '.' or '/'), "
-                    f"as in gemm/{arch}/ or attention_flydsl_{arch}_mha_impl.py"
+                    f"as in gemm/{arch}/ or gemm_flydsl_{arch}_impl.py"
                 )
             for alias in sorted(aliases):
                 if any(alias in re.split(r"[_.]", part.lower()) for part in names):

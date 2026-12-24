@@ -19,7 +19,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  UCCL_WHEEL_DIR: /apps/tas/0_public/primus_turbo_ci/uccl-wheel-v2602
   # Required aiter release. Keep in sync with AITER_GIT_TAG in primus_turbo/common/aiter_utils.py.
   AITER_VERSION: v0.1.31.post1
 
@@ -46,19 +45,21 @@ jobs:
         with:
           extra_args: --all-files --show-diff-on-failure
 
-  install-dependencies:
+  unittest-pytorch-gfx942:
+    needs: code-lint
     # GPU runner job: for PRs, only run when a maintainer adds the 'ci:gpu'
     # label. Non-PR events (push to main, tags, manual dispatch) always run.
     if: >-
       github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'ci:gpu')
-    runs-on: turbo-torch-ut-v2602
+    runs-on: turbo-torch-ut-v2608 # launch in the container turbo_torch_github_runner_v2608 based on the image rocm/primus:v26.8
     env:
-        UCCL_COMMIT: 69a21407d261a8ff0f01f83bb0f5b35da059876d #  [rdma] Make CQ Ex flags configurable for NIC compatibility. (#689)
-        UCCL_PY_VER: 3.12
-        # Temporary files of this job go to a directory of its own on the container's local disk, removed at
-        # the end; nothing else empties /tmp in this long-lived container. RUNNER_TEMP is on the shared /apps.
-        TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+      PRIMUS_TURBO_WORKDIR: /apps/tas/0_public/primus_turbo_ci/actions-runner-torch
+      # Temporary files of this job go to a directory of its own on the container's local disk, removed at
+      # the end; nothing else empties /tmp in this long-lived container. RUNNER_TEMP is on the shared /apps.
+      TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+      # The inductor cache stays where it was (the default follows TMPDIR), so later jobs reuse it.
+      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor_root
     steps:
       # A cancelled job's runner does not kill the processes its steps started, and they keep files of the
       # workspace open; on the NFS workspace the next job's checkout then cannot delete those files.
@@ -112,81 +113,6 @@ jobs:
           exit 1
       - name: Create the job's temporary directory
         run: mkdir -p "${TMPDIR}"
-      - name: Print job info
-        run: |
-          echo "🎉 Begin Primus-Turbo Install Dependencies."
-          echo "🐧 Running on ${{ runner.os }}, branch: ${{ github.ref }}"
-
-      - name: Checkout UCCL
-        uses: actions/checkout@v4
-        with:
-          repository: uccl-project/uccl
-          ref: ${{ env.UCCL_COMMIT }}
-          fetch-depth: 0
-
-      - name: Build UCCL
-        run: |
-          # Build and install uccl-ep wheel based on Primus-Turbo CI container.
-          # Note(zhuang12): For official builds, use uccl/build.sh with docker/Dockerfile.rocm instead.
-
-          start_time=$(date +%s)
-          echo "✅ [build uccl] started at: $(date)"
-
-          # Install UCCL build dependencies
-          apt update && apt install -y rdma-core libibverbs-dev libnuma-dev libgoogle-glog-dev
-
-          # build ep
-          pushd ep
-          python3 setup.py build
-          popd
-          cp ep/build/**/*.so uccl/
-          python3 setup.py bdist_wheel
-
-          pushd ep/deep_ep_wrapper
-          python3 setup.py bdist_wheel
-          popd
-          cp ep/deep_ep_wrapper/dist/*.whl dist/
-
-          end_time=$(date +%s)
-          elapsed=$((end_time - start_time))
-          echo "✅ [build uccl] ended at: $(date)"
-          echo "⏱️ [build uccl] Total elapsed time: ${elapsed} seconds"
-
-      - name: Copy wheel to shared storage
-        run: |
-          # if exists, remove the existing wheels
-          if [ -d "${{ env.UCCL_WHEEL_DIR }}" ]; then
-            echo "UCCL_WHEEL_DIR dir exists. Deleting..."
-            rm -rf "${{ env.UCCL_WHEEL_DIR }}"
-          fi
-          mkdir -p ${{ env.UCCL_WHEEL_DIR }}
-          ls -al ${{ env.UCCL_WHEEL_DIR }}
-
-          cp -v dist/*.whl ${{ env.UCCL_WHEEL_DIR }}/
-          echo "📦 Wheel files copied to: ${{ env.UCCL_WHEEL_DIR }}"
-          ls -la ${{ env.UCCL_WHEEL_DIR }}
-      - name: Remove the job's temporary directory
-        if: always()
-        run: rm -rf "${TMPDIR}"
-
-  unittest-pytorch-gfx942:
-    needs: [code-lint, install-dependencies]
-    # GPU runner job: gated on the 'ci:gpu' label for PRs (see install-dependencies).
-    if: >-
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'ci:gpu')
-    runs-on: turbo-torch-ut-v2608 # launch in the container turbo_torch_github_runner_v2608 based on the image rocm/primus:v26.8
-    env:
-      PRIMUS_TURBO_WORKDIR: /apps/tas/0_public/primus_turbo_ci/actions-runner-torch
-      # Temporary files of this job go to a directory of its own on the container's local disk, removed at
-      # the end; nothing else empties /tmp in this long-lived container. RUNNER_TEMP is on the shared /apps.
-      TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-      # The inductor cache stays where it was (the default follows TMPDIR), so later jobs reuse it.
-      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor_root
-    steps:
-      - *stop-leftover-processes
-      - name: Create the job's temporary directory
-        run: mkdir -p "${TMPDIR}"
       - run: echo "🎉 Begin Primus-Turbo PyTorch Framework Unit Test."
       - name: Change owner
         run: |
@@ -220,15 +146,6 @@ jobs:
         run: |
           echo "=== rocminfo ==="
           rocminfo || true
-      - name: Install dependencies
-        run: |
-          # ===== Install UCCL wheel =====
-          echo "==> Installing UCCL from pre-built wheel..."
-          echo "Wheel directory: ${{ env.UCCL_WHEEL_DIR }}"
-          ls -la "${{ env.UCCL_WHEEL_DIR }}/"
-          pip3 install "${{ env.UCCL_WHEEL_DIR }}"/*.whl
-
-          echo "==> UCCL installation completed successfully!"
       - name: Install and build
         run: |
           echo "set UT_LOG_PATH as: ${{ env.UT_LOG_PATH }}"
@@ -247,7 +164,7 @@ jobs:
           GPU_ARCHS="gfx942;gfx950" PRIMUS_TURBO_FRAMEWORK="PYTORCH" pip3 install --no-build-isolation -e ".[pytorch]" -v
       - name: Prepare coverage environment
         run: |
-          # Enable coverage in test subprocesses (spawned by distributed tests)
+          # Enable coverage in test subprocesses (some tests start child processes)
           # and clear stale data files left over from retried/previous runs.
           echo "COVERAGE_PROCESS_START=$(pwd)/pyproject.toml" >> $GITHUB_ENV
           SITE_PACKAGES=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
@@ -275,14 +192,6 @@ jobs:
             timeout -k 60s 55m
             bash -lc
             "exec pytest -v tests/pytorch -n 8 --dist worksteal --deterministic-only --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
-        env:
-          XLA_PYTHON_CLIENT_PREALLOCATE: "false"
-      - name: Run distributed tests
-        uses: nick-fields/retry@v3
-        with:
-          timeout_minutes: 60
-          max_attempts: 2
-          command: pytest -v tests/pytorch --dist-only --timeout=600 --timeout-method=thread --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Combine and stage coverage data
@@ -464,7 +373,7 @@ jobs:
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
         run: |
-          # Enable coverage in test subprocesses (spawned by distributed tests).
+          # Enable coverage in test subprocesses (some tests start child processes).
           echo "COVERAGE_PROCESS_START=${PWD}/pyproject.toml" >> "$SAFE_ENV"
           SITE_PACKAGES=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
           echo "import coverage; coverage.process_startup()" > "${SITE_PACKAGES}/coverage_subprocess.pth"
@@ -493,17 +402,6 @@ jobs:
             'timeout -k 60s 55m pytest -v tests/pytorch -n 8 --dist worksteal --deterministic-only
             --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO
             --cov=primus_turbo --cov-branch --cov-append'
-      - name: Run distributed tests
-        uses: nick-fields/retry@v3
-        env:
-          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
-        with:
-          timeout_minutes: 60
-          max_attempts: 2
-          command: >
-            bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 55m pytest -v tests/pytorch --dist-only --timeout=600 --timeout-method=thread
-            --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
       - name: Combine and stage coverage data
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
         shell: bash .github/scripts/safe_job.sh {0}
@@ -533,7 +431,7 @@ jobs:
 
   unittest-jax-gfx942:
     needs: code-lint
-    # GPU runner job: gated on the 'ci:gpu' label for PRs (see install-dependencies).
+    # GPU runner job: gated on the 'ci:gpu' label for PRs (see unittest-pytorch-gfx942).
     if: >-
       github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'ci:gpu')
@@ -592,15 +490,14 @@ jobs:
           GPU_ARCHS="gfx942;gfx950" PRIMUS_TURBO_FRAMEWORK="JAX" pip3 install --no-build-isolation -e ".[jax]" -v
       - name: Prepare coverage environment
         run: |
-          # Enable coverage in test subprocesses (spawned by distributed tests)
+          # Enable coverage in test subprocesses (some tests start child processes)
           # and clear stale data files left over from retried/previous runs.
           echo "COVERAGE_PROCESS_START=$(pwd)/pyproject.toml" >> $GITHUB_ENV
           SITE_PACKAGES=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
           echo "import coverage; coverage.process_startup()" > "${SITE_PACKAGES}/coverage_subprocess.pth"
           rm -f .coverage .coverage.*
       # Per-test timeouts: --timeout-method=signal fails only the stuck test, so its result and coverage are
-      # kept and the finally block of run_multiprocess kills the spawned ranks; the thread method would end
-      # the whole pytest process. A test stuck in native code never returns to Python for the signal, so
+      # kept; the thread method would end the whole pytest process. A test stuck in native code never returns to Python for the signal, so
       # faulthandler dumps the stacks and exits the process later.
       - name: Run single-GPU tests (parallel)
         uses: nick-fields/retry@v3
@@ -608,27 +505,6 @@ jobs:
           timeout_minutes: 60
           max_attempts: 2
           command: pytest -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
-        env:
-          XLA_PYTHON_CLIENT_PREALLOCATE: "false"
-      # Keep in-process multi-GPU tests and distributed/per-process tests in
-      # separate pytest invocations. The JAX DeepEP in-process path keeps GPU
-      # runtime state inside the pytest process, while the MP tests spawn their
-      # own worker processes; collecting/running both together can pollute that
-      # state and make later parameterized cases hang.
-      - name: Run in-process multi-GPU tests
-        uses: nick-fields/retry@v3
-        with:
-          timeout_minutes: 30
-          max_attempts: 2
-          command: pytest -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
-        env:
-          XLA_PYTHON_CLIENT_PREALLOCATE: "false"
-      - name: Run distributed tests
-        uses: nick-fields/retry@v3
-        with:
-          timeout_minutes: 30
-          max_attempts: 2
-          command: pytest -v tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Combine and stage coverage data
@@ -724,7 +600,7 @@ jobs:
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
         run: |
-          # Enable coverage in test subprocesses (spawned by distributed tests).
+          # Enable coverage in test subprocesses (some tests start child processes).
           echo "COVERAGE_PROCESS_START=${PWD}/pyproject.toml" >> "$SAFE_ENV"
           SITE_PACKAGES=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
           echo "import coverage; coverage.process_startup()" > "${SITE_PACKAGES}/coverage_subprocess.pth"
@@ -741,32 +617,6 @@ jobs:
             'timeout -k 60s 55m pytest -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal
             -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO
             --cov=primus_turbo --cov-branch --cov-append'
-      # In-process multi-GPU tests and the per-process MP tests stay in separate pytest invocations;
-      # see unittest-jax-gfx942, also for the per-test timeouts.
-      - name: Run in-process multi-GPU tests
-        uses: nick-fields/retry@v3
-        env:
-          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
-        with:
-          timeout_minutes: 30
-          max_attempts: 2
-          command: >
-            bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 25m pytest -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py
-            --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true
-            --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
-      - name: Run distributed tests
-        uses: nick-fields/retry@v3
-        env:
-          SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
-        with:
-          timeout_minutes: 30
-          max_attempts: 2
-          command: >
-            bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 25m pytest -v tests/jax/lax/test_mp_dispatch_combine.py --timeout=600
-            --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true
-            --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
       - name: Combine and stage coverage data
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
         shell: bash .github/scripts/safe_job.sh {0}

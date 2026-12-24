@@ -25,11 +25,10 @@ owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
 description: >-
-  The Zero* GEMM tile of production (primus_turbo.pytorch.ops.zero_gemm, HipKittens' CDNA4 bf16
-  GEMM: 256 x 256 tiles, K steps of 64, eight waves) as a Cell: the tile, mainloop, schedule and
+  HipKittens' CDNA4 bf16 GEMM tile (256 x 256 tiles, K steps of 64, eight waves): the tile, mainloop, schedule and
   epilogue are copies in this Cell, compiled into a library of its own with a C entry. It needs
   the HipKittens headers of the 3rdparty/hipkittens submodule, so it builds from a source
-  checkout. The production path is unchanged.
+  checkout.
 provenance:
   kind: migrated
   upstream: Primus-Turbo

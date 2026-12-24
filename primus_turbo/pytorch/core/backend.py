@@ -21,13 +21,6 @@ import primus_turbo.common.envs as envs
 from primus_turbo.common.logger import logger
 from primus_turbo.triton.utils.origami import origami_clear_caches
 
-try:
-    HAVE_DEEP_EP = True
-    import deep_ep  # noqa: F401
-except ImportError:
-    HAVE_DEEP_EP = False
-
-
 __all__ = [
     "BackendChoice",
     "BackendEntry",
@@ -70,14 +63,10 @@ class BackendType(Enum):
     HIPBLASLT = auto()
     AITER = auto()
     TRITON = auto()
-    DEEP_EP = auto()
     TURBO = auto()
     FLYDSL = auto()
-    # HipKittens attention. gfx950-only at runtime: the kernels are built into the shared extension
-    # in all arch configurations but are guarded on __gfx950__ and must be capability-gated before
-    # launch (see is_gfx950()/hipkittens_attn_supported_impl).
+    # The tile of HipKittens' CDNA4 GEMM (a Kernel Cell, gfx950).
     HIPKITTENS = auto()
-    GLUON = auto()
     # Appended, not inserted: ``BackendType.value`` travels as an int through the custom ops' ``default_backend``
     # arguments, so the values of the members above must not change.
     # FlyDSL kernels whose hot loop is one generated inline-asm block (see flydsl/utils/asm_block.py), gfx950. Opt-in:
@@ -466,7 +455,7 @@ class DispatchSource(Enum):
 _dispatch_counts: Dict[Tuple[type, str, str, Optional[str]], int] = {}
 # (dispatcher, make_key(), backend, source, kernel) -> calls. Only under PRIMUS_TURBO_DISPATCH_REPORT.
 _dispatch_shapes: Dict[Tuple[type, Hashable, str, str, Optional[str]], int] = {}
-# Shape-varying ops (varlen attention, MoE) mint a key per batch; past this, keep counting
+# Shape-varying calls (grouped GEMMs) mint a key per batch; past this, keep counting
 # totals but stop adding shapes rather than grow without bound.
 _DISPATCH_SHAPES_CAPACITY = 10000
 _dispatch_atexit_registered = False
