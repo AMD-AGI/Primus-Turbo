@@ -28,9 +28,12 @@ from typing import Any, Dict, Hashable, List, Optional, Tuple, Type
 import torch
 
 import primus_turbo.common.envs as envs
+
+# Not ``from primus_turbo.kernels import``: the FlyDSL launch cache hashes what a kernel imports, and the package
+# reads every Cell by path.
+import primus_turbo.kernels._tune_store as tune_store
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager
 from primus_turbo.common.logger import logger
-from primus_turbo.kernels import _tune_store as tune_store
 
 __all__ = [
     "AutoKernelDispatcher",
