@@ -44,6 +44,7 @@ from primus_turbo.common.logger import logger
 from primus_turbo.pytorch.core.backend import AutoKernelDispatcher, KernelBackend
 
 __all__ = [
+    "arch_of",
     "cell_backend",
     "kernel_backend",
     "kernel_cells",
@@ -94,7 +95,8 @@ def kernel_cells() -> Union[None, bool, Tuple[str, ...]]:
 
 
 @functools.lru_cache(maxsize=None)
-def _arch(device_index: int) -> str:
+def arch_of(device_index: int) -> str:
+    """The architecture of a GPU, as the directories of the Cells name it."""
     from primus_turbo.arch import device_arch
 
     return device_arch(device_index)
@@ -214,7 +216,7 @@ def tune_key(a, b, inplace_add_to_out=False, out=None, **kwargs) -> tuple:
     alignment of the operands, and accumulation into ``out`` with its dtype and strides."""
     into = (out.dtype, tuple(out.stride())) if inplace_add_to_out and out is not None else None
     return (
-        _arch(a.device.index) if a.is_cuda else "",
+        arch_of(a.device.index) if a.is_cuda else "",
         tuple(a.stride()),
         tuple(b.stride()),
         _aligned(a),
@@ -237,7 +239,7 @@ def cell_backend(kernel_id: str) -> Type[KernelBackend]:
             request = _request(**kwargs)
             return (
                 request is not None
-                and _usable(_cell(kernel_id), _arch(request[0].device.index))
+                and _usable(_cell(kernel_id), arch_of(request[0].device.index))
                 and _supported(kernel_id, *request[2])
             )
 
@@ -273,7 +275,7 @@ def with_cells(existing: Optional[Type[KernelBackend]], backend: str) -> Type[Ke
         selection = kernel_cells()
         request = _request(**kwargs) if selection is not None else None
         if request is not None:
-            cells = _candidates(selection, backend, _arch(request[0].device.index), *request[2])
+            cells = _candidates(selection, backend, arch_of(request[0].device.index), *request[2])
             if cells:
                 return cell_backend(cells[0])
         return existing
@@ -316,7 +318,7 @@ def tune_candidates(backends, **kwargs) -> List[Type[KernelBackend]]:
             continue
         cells = ()
         if request is not None:
-            arch = _arch(request[0].device.index)
+            arch = arch_of(request[0].device.index)
             cells = _candidates(selection, entry.impl.technology, arch, *request[2])
         existing = entry.impl.existing_kernel
         if existing is not None and existing.can_handle(**kwargs):

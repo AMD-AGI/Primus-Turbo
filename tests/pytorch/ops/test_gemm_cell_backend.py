@@ -44,7 +44,7 @@ if _build.built(_HK) is None and not (_HK.root.parent / "3rdparty" / "hipkittens
     pytest.skip(
         "needs a build of the HipKittens Cell, or the 3rdparty/hipkittens submodule", allow_module_level=True
     )
-TRITON = "gemm/gfx950/bf16_nt_persistent_triton"
+TRITON = "gemm/gfx950/bf16_persistent_triton"
 BF16_GROUP = PrecisionType.BF16_FP16_FP32
 
 
@@ -160,17 +160,17 @@ def test_off_is_the_dispatch_as_it_was():
 
 
 def test_a_pinned_backend_runs_its_cell_and_its_own_kernel_for_the_rest():
-    cells(True, BackendType.TRITON)
+    cells((HIPBLASLT,), BackendType.HIPBLASLT)
     a, b = operands(300, 520, 100, "NT", torch.bfloat16)
     out = turbo.ops.gemm(a, b, False, True, torch.bfloat16)
     torch.testing.assert_close(out, a @ b.T, **get_tolerances(torch.bfloat16))
-    assert backends_used() == {"TRITON"} and kernels_run() == {TRITON: 1}
+    assert backends_used() == {"HIPBLASLT"} and kernels_run() == {HIPBLASLT: 1}
 
-    # NN is not a layout of the Triton Cell: the backend's existing kernel runs, as before
-    a, b = operands(300, 520, 100, "NN", torch.bfloat16)
-    out = turbo.ops.gemm(a, b, False, False, torch.bfloat16)
-    torch.testing.assert_close(out, a @ b, **get_tolerances(torch.bfloat16))
-    assert backends_used() == {"TRITON"} and kernels_run() == {TRITON: 1, "legacy/triton": 1}
+    # k beyond the Cell's range: the backend's existing kernel runs, as before
+    a, b = operands(64, 96, 20000, "NT", torch.bfloat16)
+    out = turbo.ops.gemm(a, b, False, True, torch.bfloat16)
+    torch.testing.assert_close(out, a @ b.T, **get_tolerances(torch.bfloat16))
+    assert backends_used() == {"HIPBLASLT"} and kernels_run() == {HIPBLASLT: 1, "legacy/hipblaslt": 1}
 
 
 def refuse(kernel_id, layout):
@@ -244,7 +244,7 @@ def names(candidates):
 
 def test_auto_tune_times_every_implementation_by_itself():
     """Cells on: the candidates are the existing kernels and each Cell that can run the call, not
-    one entry per backend, and none twice (the Triton backend runs the Triton Cell for NT). Cells
+    one entry per backend, and none twice (the Triton backend runs the Triton Cell). Cells
     off: the existing kernel of each backend, as before."""
     a, b = operands(512, 258, 256, "NT", torch.bfloat16)
     cells(True)
@@ -256,10 +256,10 @@ def test_auto_tune_times_every_implementation_by_itself():
     assert names(GEMMKernelDispatcher._tune_candidates(**kw(x, y))) == sorted(
         ["GEMMHipBLASLtBackend", HIPBLASLT, TRITON]
     )
-    # NN: only the hipBLASLt Cell has the layout
+    # NN: the hipBLASLt and the Triton Cell have the layout
     x, y = operands(512, 258, 256, "NN", torch.bfloat16)
     assert names(GEMMKernelDispatcher._tune_candidates(**kw(x, y, "NN"))) == sorted(
-        ["GEMMHipBLASLtBackend", "GEMMTritonBackend", HIPBLASLT]
+        ["GEMMHipBLASLtBackend", HIPBLASLT, TRITON]
     )
     cells(None)
     assert GEMMKernelDispatcher._tune_candidates(**kw(a, b)) == [GEMMHipBLASLtBackend, GEMMTritonBackend]
@@ -358,8 +358,9 @@ def test_a_kernel_id_pins_one_cell():
     assert backends_used() == {"TRITON"} and kernels_run() == {TRITON: 1}
 
     # the pin is that Cell and nothing else: a call it does not take is refused
+    GlobalBackendManager.set_gemm_backend(kernel=HIPKITTENS, precision=BF16_GROUP)
     x, y = operands(512, 258, 256, "NN", torch.bfloat16)
-    with pytest.raises(ValueError, match="bf16_nt_persistent_triton"):
+    with pytest.raises(ValueError, match="bf16_nt_hipkittens"):
         turbo.ops.gemm(x, y, False, False, torch.bfloat16)
     GlobalBackendManager.set_gemm_backend(kernel="gemm/gfx950/no_such_cell", precision=BF16_GROUP)
     with pytest.raises(Exception, match="no_such_cell"):
@@ -433,37 +434,39 @@ def test_the_transposed_output():
     torch.testing.assert_close(wrapped.execute(**kwargs), (a @ b.T).T, **get_tolerances(torch.bfloat16))
 
 
-# ---- the Triton GEMM after the migration of NT on gfx950 ----
+# ---- the Triton GEMM, which runs its Cell for every call ----
 
 
 @pytest.mark.parametrize("on", [None, True], ids=["Cells off", "Cells on"])
-def test_the_triton_backend_runs_the_cell_for_nt_whatever_the_switch(on):
-    """Forward and backward of a linear layer: NT is the Cell, NN and TN the kernel that stays."""
+def test_the_triton_backend_runs_its_cell_whatever_the_switch(on):
+    """Forward and backward of a linear layer: NT, NN and TN."""
     cells(on, BackendType.TRITON)
     forward_and_backward(*operands(300, 520, 100, "NT", torch.bfloat16), "NT", torch.bfloat16)
-    assert backends_used() == {"TRITON"} and kernels_run() == {TRITON: 1, "legacy/triton": 2}
+    assert backends_used() == {"TRITON"} and kernels_run() == {TRITON: 3}
 
 
 @pytest.mark.parametrize("m, n, k", [(300, 520, 100), (513, 1025, 3585), (4700, 4800, 96)])
-def test_the_compatible_entry_keeps_its_whole_contract(m, n, k):
-    """gemm_triton_kernel on NT: what the Cell's harness has no form for still works through it."""
-    from primus_turbo.triton.gemm.gemm_kernel import gemm_triton_kernel
-
+def test_the_triton_backend_keeps_its_whole_contract(m, n, k):
+    """What the Cell's harness has no form for still works through the backend."""
     a, b = operands(m, n, k, "NT", torch.bfloat16)
     ref = a.double() @ b.double().T
     close = dict(rtol=1e-2, atol=float(ref.abs().max()) / 128)
+    bf16, fp32 = torch.bfloat16, torch.float32
 
-    def check(got, want=ref):
-        torch.testing.assert_close(got.double(), want, **close)
+    def check(want, *args, **kwargs):
+        torch.testing.assert_close(GEMMTritonBackend.execute(*args, **kwargs).double(), want, **close)
 
-    check(gemm_triton_kernel(a, b))
-    check(gemm_triton_kernel(a, b, out_dtype=torch.float32))
-    check(gemm_triton_kernel(a, b, trans_c=True), ref.T)
-    check(gemm_triton_kernel(a, b.T, trans_b=False))  # NN on NT storage: K contiguous in both
-    out = torch.ones((m, n), dtype=torch.float32, device="cuda")
-    assert gemm_triton_kernel(a, b, out_dtype=torch.bfloat16, beta=1.0, out=out) is out
-    check(out, ref + 1)
-    check(gemm_triton_kernel(a[:1].expand(m, k), b), (a[:1].double() @ b.double().T).expand(m, n))
+    check(ref, a, False, b, True, bf16, False)
+    check(ref, a, False, b, True, fp32, False)
+    check(ref.T, a, False, b, True, bf16, True)
+    check(ref, a, False, b.T, False, bf16, False)  # NN on NT storage: K contiguous in both
+    check(ref, a.T.contiguous(), True, b, True, bf16, False)  # both transposed
+    check((a[:1].double() @ b.double().T).expand(m, n), a[:1].expand(m, k), False, b, True, bf16, False)
+    for trans_c, shape in ((False, (m, n)), (True, (n, m))):
+        out = torch.ones(shape, dtype=fp32, device="cuda")
+        want = 1 + (ref.T if trans_c else ref)
+        check(want, a, False, b, True, bf16, trans_c, inplace_add_to_out=True, out=out)
+        torch.testing.assert_close(out.double(), want, **close)
 
 
 def test_non_contiguous_operands_through_the_operator():
@@ -480,8 +483,7 @@ def test_non_contiguous_operands_through_the_operator():
         torch.testing.assert_close(out, want, **get_tolerances(torch.bfloat16))
         out.backward(torch.ones_like(out))
         torch.testing.assert_close(x.grad, b.sum(0).expand(m, k), rtol=5e-2, atol=5e-2)
-    # 3 forwards, and 2 input gradients whose operands are stored as NT is (K contiguous in both)
-    assert kernels_run()[TRITON] == 5
+    assert kernels_run() == {TRITON: 9}  # 3 forwards and their 6 gradients
 
 
 @pytest.mark.parametrize(

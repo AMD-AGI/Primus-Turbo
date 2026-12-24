@@ -1,0 +1,58 @@
+operator: gemm
+harness: gemm_fp8_blockwise
+arch: gfx1250
+backend: triton
+precision: fp8_e4m3
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN, TN]
+shapes:
+  - {m: [1, 16384], n: [1, 16384], k: [1, 16384]}
+contract: >-
+  gemm_fp8_nt, gemm_fp8_nn and gemm_fp8_tn(a, a_scale_inv, b, b_scale_inv, out) -> None, the
+  kernel signature of gemm/_harness/gemm_fp8_blockwise.py: 2-D torch tensors on one GPU, a and b
+  float8_e4m3fn, a_scale_inv and b_scale_inv float32, one scale per block of 128 along k (and of a
+  weight, the b of NT and NN, along n), in the shapes of the harness's SCALES, out [m, n] bfloat16
+  and preallocated; the scaled product of the layout, accumulated in fp32, every element of out
+  overwritten. The rows of a and b are contiguous, with any step between rows; out is any view
+  with positive strides that overlaps neither operand. Enqueued on torch's current stream, but the
+  first call of a shape (m, n, k) in a process compiles the search space of triton.autotune and
+  times it, which takes minutes. Raises ValueError, writing nothing, for other dtypes, other
+  ranks, scales of another size or dtype, shapes that do not agree, operands on different devices
+  or not on a GPU, rows that are not contiguous, and m, n or k outside [1, 16384], the range the
+  tests cover. Written and validated for gfx1250; on another architecture it is outside its claim.
+  A further entry, gemm_fp8_into, is the same product with what the harness has no form for:
+  trans_a and trans_b flags, E5M2 or mixed operands, and an out of bfloat16 or float16. It takes
+  m, n and k up to 16777216.
+entry:
+  nt: src/entry.py:gemm_fp8_nt
+  nn: src/entry.py:gemm_fp8_nn
+  tn: src/entry.py:gemm_fp8_tn
+  into: src/entry.py:gemm_fp8_into
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The Triton FP8 GEMM with one scale per block of 128 of BackendType.TRITON on gfx1250, with its
+  autotune search space per layout and compiler knobs. In production: the TRITON backend of
+  turbo.ops.gemm_fp8 (primus_turbo/pytorch/kernels/gemm/gemm_fp8_impl.py) runs this Cell for every
+  BLOCKWISE call on gfx1250. Imports nothing from the rest of primus_turbo. Needs triton. Its
+  configuration is the one tuned on gfx942, which gfx1250 has always run; it was not tuned for
+  gfx1250.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 28154a2a
+  upstream_paths:
+    - primus_turbo/triton/gemm/gemm_fp8_kernel.py
+    - primus_turbo/triton/utils/triton_knobs_helper.py
+  changes: >-
+    device kernel fixed for edge tiles: where M or N is not a whole number of tiles, indices that
+    wrap around are no longer declared contiguous; the original could read past its operands;
+    shapes of whole tiles give the same bits as before; the launcher reduced to the gfx1250
+    configuration and a given out (trans_c is the caller's); operand checks moved to entry.py and
+    raise ValueError instead of asserting; triton_knobs_helper.py copied as src/knobs.py with
+    is_gfx950 taken from src/arch.py
+  license: MIT
+  acknowledgement: >-
+    upstream header: persistent kernels adapted from tritonBLAS (https://github.com/ROCm/tritonBLAS)

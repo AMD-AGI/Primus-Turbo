@@ -11,7 +11,7 @@
 One GPU (gfx950). For each shape and precision the Cell is checked against the reference, then
 timed in one interleaved run with the baselines:
 
-  triton_persistent   the Cell gemm/gfx950/bf16_nt_persistent_triton (the production Triton GEMM)
+  triton_persistent   the Cell gemm/gfx950/bf16_persistent_triton (the production Triton GEMM)
   hipblaslt           the production hipBLASLt GEMM (the default backend of turbo.ops.gemm)
   torch_matmul        torch.matmul(a, b.T, out=out)
 
@@ -28,7 +28,7 @@ import primus_turbo.pytorch  # noqa: F401  loads the extension that provides hip
 from primus_turbo.kernels import _records as records
 from primus_turbo.kernels.gemm._harness import gemm as harness
 from primus_turbo.kernels.gemm.gfx950.bf16_nt_one_group_flydsl.src.entry import gemm_nt
-from primus_turbo.kernels.gemm.gfx950.bf16_nt_persistent_triton.src.entry import gemm_nt as triton_persistent
+from primus_turbo.kernels.gemm.gfx950.bf16_persistent_triton.src.entry import gemm_nt as triton_persistent
 
 KERNEL = "gemm/gfx950/bf16_nt_one_group_flydsl"
 CELL_DIR = Path(__file__).resolve().parents[1]

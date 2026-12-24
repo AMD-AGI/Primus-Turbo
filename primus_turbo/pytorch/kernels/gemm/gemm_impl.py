@@ -4,6 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import functools
+import importlib
+
 import torch
 
 _torch_custom_op_wrapper = torch.library.custom_op
@@ -20,13 +23,13 @@ from primus_turbo.pytorch.core.backend import (
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.gemm.gemm_cell import (
+    arch_of,
     kernel_backend,
     kernel_cells,
     tune_candidates,
     tune_key,
     with_cells,
 )
-from primus_turbo.triton.gemm.gemm_kernel import NT_CELL, gemm_triton_kernel, runs_cell
 
 _COMMON_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _HIPBLASLT_SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
@@ -79,10 +82,20 @@ class GEMMHipBLASLtBackend(KernelBackend):
         )
 
 
+@functools.lru_cache(maxsize=None)
+def _triton_cell(arch: str):
+    # Imported at the first call, by module path: a manifest is not needed to run a Cell (nor PyYAML).
+    return importlib.import_module(
+        f"primus_turbo.kernels.gemm.{arch}.bf16_persistent_triton.src.entry"
+    ).gemm_into
+
+
 class GEMMTritonBackend(KernelBackend):
+    """Persistent Triton GEMM for bf16 / fp16, every layout: the Kernel Cell of the architecture."""
+
     @staticmethod
-    def kernel_id(a: torch.Tensor, trans_a: bool, b: torch.Tensor, trans_b: bool, **kwargs) -> str:
-        return NT_CELL if runs_cell(a, trans_a, b, trans_b) else "legacy/triton"
+    def kernel_id(a: torch.Tensor, **kwargs) -> str:
+        return f"gemm/{arch_of(a.device.index)}/bf16_persistent_triton"
 
     @staticmethod
     def can_handle(
@@ -111,8 +124,13 @@ class GEMMTritonBackend(KernelBackend):
         out: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        beta = 1.0 if inplace_add_to_out else 0.0
-        return gemm_triton_kernel(a, b, trans_a, trans_b, out_dtype, trans_c, beta=beta, out=out)
+        if trans_c:  # C^T = op(B)^T @ op(A)^T: the kernel writes a plain row-major output
+            a, b, trans_a, trans_b = b, a, not trans_b, not trans_a
+        if out is None:
+            m, n = a.shape[1 if trans_a else 0], b.shape[0 if trans_b else 1]
+            out = torch.empty((m, n), device=a.device, dtype=out_dtype)
+        _triton_cell(arch_of(a.device.index))(a, b, out, trans_a, trans_b, 1.0 if inplace_add_to_out else 0.0)
+        return out
 
 
 class GEMMFlyDSLBackend(KernelBackend):

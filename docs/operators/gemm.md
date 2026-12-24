@@ -180,7 +180,6 @@ NT BF16 / FP16 on gfx950. It changes `gemm` only, and not its fused gradient acc
 - **CK, FP8 with a scale per tensor or row, gfx950: wrong results on some shapes.** Pin it only when
   `N` is a multiple of 8 and, with `trans_a=True`, `M` a multiple of 4. The backward has other
   shapes (`K` takes the place of `N` or `M`), so for training this holds for `M`, `N` and `K`.
-- **TRITON, FP8, gfx950:** `K = 1` aborts the GPU queue.
 
 ## Kernels you can pin
 

@@ -312,16 +312,17 @@ def _arch_errors(manifest):
 
 
 def _layout_errors(manifest):
-    """``layout`` is one name, or a list of names with one entry named after each (lowercase)."""
+    """``layout`` is one name, or a list of names with an entry named after each (lowercase). Further
+    entries are for what the harness has no form for, as in a Cell of one layout."""
     layout, entry = manifest["layout"], manifest.get("entry")
     if isinstance(layout, str):
         return [] if _LAYOUT.fullmatch(layout) else ["layout must be a short name (for example NT)"]
     ok = _strings(layout) and len(layout) > 1 and len(set(layout)) == len(layout)
     if not ok or not all(_LAYOUT.fullmatch(name) for name in layout):
         return ["layout must be a short name (for example NT) or a list of distinct ones"]
-    if not isinstance(entry, dict) or sorted(entry) != sorted(name.lower() for name in layout):
+    if not isinstance(entry, dict) or not {name.lower() for name in layout} <= set(entry):
         return [
-            "a Cell of several layouts has one entry named after each layout, in lowercase "
+            "a Cell of several layouts has an entry named after each layout, in lowercase "
             f"({sorted(name.lower() for name in layout)})"
         ]
     return []

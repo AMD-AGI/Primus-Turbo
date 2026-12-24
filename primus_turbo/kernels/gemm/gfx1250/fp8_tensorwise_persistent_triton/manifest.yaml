@@ -1,0 +1,63 @@
+operator: gemm
+harness: gemm_fp8_tensorwise
+arch: gfx1250
+backend: triton
+precision: fp8_e4m3
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN, TN]
+shapes:
+  - {m: [1, 16777216], n: [1, 16777216], k: [1, 262144]}
+contract: >-
+  gemm_fp8_nt, gemm_fp8_nn and gemm_fp8_tn(a, a_scale_inv, b, b_scale_inv, out) -> None, the
+  kernel signature of gemm/_harness/gemm_fp8_tensorwise.py: 2-D torch tensors on one GPU, a and b
+  float8_e4m3fn, a_scale_inv and b_scale_inv float32 with one element, out [m, n] bfloat16 and
+  preallocated; the scaled product of the layout, accumulated in fp32, every element of out
+  overwritten. a and b may be views with any strides (an expanded operand is copied first); out is
+  any view with positive strides that overlaps neither operand. Enqueued on torch's current
+  stream, not synchronized. The first call for a new launch configuration compiles with Triton. ,
+  m or n outside [1, 16777216], and k outside [1, 262144]. Larger k is refused because the error
+  grows with the square root of k on gfx1250 (relative rms 2.4e-4 at k = 8192, 2.7e-3 at 1048576)
+  and misses the elementwise bfloat16 bound from 1048576 for some of these Cells. Written and
+  validated for gfx1250; on another architecture it is outside its claim. A further entry,
+  gemm_fp8_into, is the same product with what the harness has no form for: trans_a and trans_b
+  flags (both may be set), E5M2 or mixed operands, an out of bfloat16, float16 or float32, and
+  with beta=1 accumulation into out. A float32 out is not accurate to float32: the FP8 matrix
+  instructions round their products (relative rms error 2.4e-4 at k = 8192). It takes k up to
+  16777216.
+entry:
+  nt: src/entry.py:gemm_fp8_nt
+  nn: src/entry.py:gemm_fp8_nn
+  tn: src/entry.py:gemm_fp8_tn
+  into: src/entry.py:gemm_fp8_into
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The persistent Triton FP8 GEMM with per-tensor scales of BackendType.TRITON on gfx1250, with its
+  launch configuration, origami tile selection and compiler knobs. In production: the TRITON
+  backend of turbo.ops.gemm_fp8 (primus_turbo/pytorch/kernels/gemm/gemm_fp8_impl.py) runs this
+  Cell for every TENSORWISE call on gfx1250. Imports nothing from the rest of primus_turbo. Needs
+  triton; uses origami when it is installed. Its configuration is the one tuned on gfx942, which
+  gfx1250 has always run; it was not tuned for gfx1250.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 28154a2a
+  upstream_paths:
+    - primus_turbo/triton/gemm/gemm_fp8_kernel.py
+    - primus_turbo/triton/gemm/gemm_kernel.py
+    - primus_turbo/triton/utils/origami.py
+    - primus_turbo/triton/utils/triton_knobs_helper.py
+  changes: >-
+    device kernel fixed for edge tiles: where M or N is not a whole number of tiles, indices that
+    wrap around are no longer declared contiguous nor written; the original wrote wrong values to
+    the first rows and columns of such shapes, or read past its operands, and faulted at k = 1;
+    shapes of whole tiles give the same bits as before; the launcher reduced to the gfx1250
+    configuration and a given out (trans_c is the caller's); operand checks moved to entry.py and
+    raise ValueError instead of asserting; origami.py copied as src/origami_select.py and
+    triton_knobs_helper.py as src/knobs.py with is_gfx950 taken from src/arch.py and the package
+    logger replaced by warnings
+  license: MIT
+  acknowledgement: >-
+    upstream header: persistent kernels adapted from tritonBLAS (https://github.com/ROCm/tritonBLAS)

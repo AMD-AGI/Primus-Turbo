@@ -4,6 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import functools
+import importlib
 from typing import Tuple
 
 import torch
@@ -37,11 +39,7 @@ from primus_turbo.pytorch.core.utils import (
     is_gfx950,
     is_gfx1250,
 )
-from primus_turbo.triton.gemm.gemm_fp8_kernel import (
-    gemm_fp8_blockwise_triton_kernel,
-    gemm_fp8_rowwise_triton_kernel,
-    gemm_fp8_tensorwise_triton_kernel,
-)
+from primus_turbo.pytorch.kernels.gemm.gemm_cell import arch_of
 
 
 def get_gemm_logical_shape(
@@ -250,8 +248,22 @@ class GEMMFP8CKBackend(KernelBackend):
         )
 
 
+_TRITON_CELLS = {
+    ScalingGranularity.TENSORWISE: "fp8_tensorwise_persistent_triton",
+    ScalingGranularity.ROWWISE: "fp8_rowwise_persistent_triton",
+    ScalingGranularity.BLOCKWISE: "fp8_blockwise_autotune_triton",
+}
+
+
+@functools.lru_cache(maxsize=None)
+def _triton_cell(granularity: ScalingGranularity, arch: str):
+    # Imported at the first call, by module path: a manifest is not needed to run a Cell (nor PyYAML).
+    cell = f"primus_turbo.kernels.gemm.{arch}.{_TRITON_CELLS[granularity]}"
+    return importlib.import_module(f"{cell}.src.entry").gemm_fp8_into
+
+
 class GEMMFP8TritonBackend(KernelBackend):
-    """Triton persistent-kernel backend for FP8 GEMM.
+    """Triton persistent-kernel backend for FP8 GEMM: one Kernel Cell per granularity and architecture.
 
     Supports:
       - TENSORWISE: per-tensor scaling (all layouts), including HYBRID format
@@ -267,6 +279,10 @@ class GEMMFP8TritonBackend(KernelBackend):
     }
 
     SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
+
+    @staticmethod
+    def kernel_id(a: torch.Tensor, granularity: ScalingGranularity, **kwargs) -> str:
+        return f"gemm/{arch_of(a.device.index)}/{_TRITON_CELLS[granularity]}"
 
     @staticmethod
     def can_handle(
@@ -306,49 +322,25 @@ class GEMMFP8TritonBackend(KernelBackend):
         out: torch.Tensor | None = None,
         **kwargs,
     ):
-        beta = 1.0 if inplace_add_to_out else 0.0
-
+        kernel = _triton_cell(granularity, arch_of(a.device.index))
         if granularity == ScalingGranularity.TENSORWISE:
-            return gemm_fp8_tensorwise_triton_kernel(
-                a,
-                a_scale_inv,
-                b,
-                b_scale_inv,
-                trans_a=trans_a,
-                trans_b=trans_b,
-                out_dtype=out_dtype,
-                trans_c=trans_c,
-                beta=beta,
-                out=out,
-            )
+            if trans_c:  # C^T = op(B)^T @ op(A)^T: the kernel writes, and reads back, a row-major output
+                a, a_scale_inv, b, b_scale_inv = b, b_scale_inv, a, a_scale_inv
+                trans_a, trans_b = not trans_b, not trans_a
+            if out is None:
+                out = torch.empty(
+                    get_gemm_logical_shape(a, b, trans_a, trans_b)[:2], dtype=out_dtype, device=a.device
+                )
+            kernel(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b, 1.0 if inplace_add_to_out else 0.0)
+            return out
 
         assert not inplace_add_to_out, (
             f"Fused accumulation into `out` is only implemented for TENSORWISE, got {granularity}"
         )
-        if granularity == ScalingGranularity.ROWWISE:
-            return gemm_fp8_rowwise_triton_kernel(
-                a,
-                a_scale_inv,
-                b,
-                b_scale_inv,
-                trans_a=trans_a,
-                trans_b=trans_b,
-                out_dtype=out_dtype,
-                trans_c=trans_c,
-            )
-        elif granularity == ScalingGranularity.BLOCKWISE:
-            return gemm_fp8_blockwise_triton_kernel(
-                a,
-                a_scale_inv,
-                b,
-                b_scale_inv,
-                trans_a=trans_a,
-                trans_b=trans_b,
-                out_dtype=out_dtype,
-                trans_c=trans_c,
-            )
-        else:
-            raise ValueError(f"Unsupported granularity for FP8 Triton: {granularity}")
+        m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
+        out = torch.empty((n, m) if trans_c else (m, n), dtype=out_dtype, device=a.device)
+        kernel(a, a_scale_inv, b, b_scale_inv, out.T if trans_c else out, trans_a, trans_b)
+        return out
 
 
 class GEMMFP8TurboBackend(KernelBackend):
