@@ -146,8 +146,8 @@ def refusal(n: int, k: int, avg_m: int, g: int) -> str | None:
     return None
 
 
-def pick_config(n: int, k: int, avg_m: int, g: int) -> Config:
-    """The configuration for ``g`` experts of ``avg_m`` rows on average."""
+def select(n: int, k: int, avg_m: int, g: int) -> tuple:
+    """``(Config, where it is from)`` for ``g`` experts of ``avg_m`` rows on average."""
     near = _nearest(avg_m, _DSV3_ROWS) if (n, k) in _DSV3_SHAPES else ()
     if near:
         avg_m = near[0]
@@ -159,14 +159,28 @@ def pick_config(n: int, k: int, avg_m: int, g: int) -> Config:
             # One expert of (7168, 2048) needs it to be right: without it the compiled epilogue stages the first 16 rows
             # of every 128 wrong, whatever the other knobs (2 to 64 experts are right).
             hp_epi = int((n, k) == (4096, 7168) or g == 1)
-            return cfg._replace(**{**_DSV3_PERSIST, "vec_dec": int(g <= 32)}, hp_epi=hp_epi)
-        return cfg._replace(lds_cosched=1, epi_chunk=4 if (n, k) == (7168, 2048) else 1)
+            cfg = cfg._replace(**{**_DSV3_PERSIST, "vec_dec": int(g <= 32)}, hp_epi=hp_epi)
+        else:
+            cfg = cfg._replace(lds_cosched=1, epi_chunk=4 if (n, k) == (7168, 2048) else 1)
+        return cfg, f"_DSV3[{(n, k)}] at {avg_m} rows"
     rows = TUNED.get((n, k), {})
     for row in _nearest(avg_m, rows):
         # (vec_dec decodes up to 32 experts; and a set is measured on the tile of its row)
         if not (rows[row].get("vec_dec") and g > 32) and tile == _tile(n, k, row, 0):
-            return cfg._replace(**rows[row])
-    return cfg
+            return cfg._replace(**rows[row]), f"TUNED[{(n, k)}][{row}]"
+    return cfg, "rule"
+
+
+def pick_config(n: int, k: int, avg_m: int, g: int) -> Config:
+    """The configuration for ``g`` experts of ``avg_m`` rows on average."""
+    return select(n, k, avg_m, g)[0]
+
+
+def explain(shape: dict, precision: str) -> dict:
+    """For ``python -m primus_turbo.kernels explain``: the configuration a call of ``shape`` runs, and where it is from."""
+    avg_m = max(1, shape["m"] // shape["g"])
+    config, source = select(shape["n"], shape["k"], avg_m, shape["g"])
+    return {"rows per expert": avg_m, "source": source, "config": config._asdict()}
 
 
 def m_tile_count(m: int, tile_m: int, g: int, mc_m: int) -> int:

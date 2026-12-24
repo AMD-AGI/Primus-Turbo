@@ -14,7 +14,10 @@ from primus_turbo.pytorch.core.backend import (
     GlobalBackendManager,
     PrecisionType,
 )
-from primus_turbo.pytorch.core.utils import get_device_compute_capability
+from primus_turbo.pytorch.core.utils import (
+    get_device_compute_capability,
+    is_gfx1250,
+)
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
     grouped_gemm_variable_k_impl,
 )
@@ -311,6 +314,8 @@ def test_grouped_gemm_variable_k_beta1_skips_empty_groups(out_dtype, work_steal)
 @pytest.mark.parametrize("backend", [BackendType.CK])
 @pytest.mark.parametrize("num_zero", [1, 2])
 def test_grouped_gemm_with_zero_length_groups(B, M, N_K, dtype, trans_b, backend, num_zero):
+    if is_gfx1250():
+        pytest.skip("CK is not built for gfx1250")
     GlobalBackendManager.set_grouped_gemm_backend(backend)
 
     device = "cuda"
@@ -650,6 +655,8 @@ def test_grouped_gemm_padded_tail_zeroed(dtype, trans_b, backend):
     caching-allocator garbage."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
+    if backend == BackendType.CK and is_gfx1250():
+        pytest.skip("CK is not built for gfx1250")
 
     torch.manual_seed(42)
     device = "cuda:0"

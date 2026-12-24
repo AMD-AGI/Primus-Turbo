@@ -45,8 +45,17 @@ KINDS, REQUIRED = RECORD_KINDS, RECORD_KEYS
 _ARCH_OF_CAPABILITY = {(9, 4): "gfx942", (9, 5): "gfx950", (12, 5): "gfx1250"}
 
 
+def _generated(path):
+    """Whether hipify wrote ``path`` beside its source (``x_hip.h`` from ``x.h``, ``x.hip`` from ``x.cu``), as a build of
+    a source tree does."""
+    if path.suffix == ".hip":
+        return path.with_suffix(".cu").is_file()
+    return path.stem.endswith("_hip") and path.with_name(path.name.replace("_hip.", ".")).is_file()
+
+
 def _files(directory):
-    return sorted(p for p in Path(directory).rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    files = (p for p in Path(directory).rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    return sorted(p for p in files if not _generated(p))
 
 
 def _components(cell_dir, root):

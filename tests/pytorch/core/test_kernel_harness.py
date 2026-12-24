@@ -16,6 +16,7 @@ from primus_turbo.kernels.gemm._harness import gemm as harness
 from primus_turbo.kernels.gemm._harness import gemm_fp8_tensorwise as fp8
 from primus_turbo.kernels.gemm._harness import gemm_mxfp8 as mx
 from primus_turbo.kernels.gemm._harness import gemm_mxfp8_blocked as blocked
+from primus_turbo.kernels.gemm._harness._fp8 import e4m3
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -185,10 +186,10 @@ def test_fp8_operands_are_quantized_per_tensor(layout):
     a, sa, b, sb = fp8.inputs(SHAPE, layout)
     assert tuple(a.shape) == tuple(SHAPE[f] for f in fp8.LAYOUTS[layout]["a"])
     assert tuple(b.shape) == tuple(SHAPE[f] for f in fp8.LAYOUTS[layout]["b"])
-    assert a.dtype == b.dtype == torch.float8_e4m3fn
+    assert a.dtype == b.dtype == e4m3(a.device)
     for s in (sa, sb):
         assert s.dtype == torch.float32 and tuple(s.shape) == (1,) and float(s) > 0
-    assert float(a.float().abs().max()) == fp8.FP8_MAX  # the whole range of E4M3 is used
+    assert float(a.float().abs().max()) == torch.finfo(a.dtype).max  # the whole range of E4M3 is used
     again = fp8.inputs(SHAPE, layout)
     assert all(torch.equal(x, y) for x, y in zip((a, sa, b, sb), again))
     assert tuple(fp8.reference(a, sa, b, sb, layout).shape) == (SHAPE["m"], SHAPE["n"])

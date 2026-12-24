@@ -22,6 +22,7 @@ contract: >-
   ValueError, writing nothing, for anything else, and RuntimeError on a GPU that is not gfx1250.
 entry: src/entry.py:grouped_gemm_nt
 supports: src/supports.py:supports
+explain: src/config.py:explain
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]

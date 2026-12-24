@@ -216,15 +216,30 @@ _TABLE: dict = {
 _MAX_EXPERTS = dict.fromkeys([(6144, 6144), (6144, 3072), (3072, 6144)], 32)
 
 
+def _entry(N: int, K: int, bf16_out: bool, M: int, G: int) -> tuple | None:
+    """``(row bound, config)`` of ``_TABLE`` for the call, or None."""
+    if not G or not bf16_out or G > _MAX_EXPERTS.get((N, K), G):
+        return None
+    return next((e for e in _TABLE.get((N, K), ()) if M // G <= e[0]), None)
+
+
 def pick_config(N: int, K: int, bf16_out: bool = True, M: int = 0, G: int = 0) -> MXGemmConfig:
     """``b [G, N, K]``, ``M`` = m_out (0 = unknown). A shape in ``_TABLE`` takes its entry when the call writes bf16, as
     the entries were measured (the row bounds are host values: no sync); else, or where the rows are past the key's last
     bound or ``G`` is above its ``_MAX_EXPERTS``, the rule: from K = 2048 the deep kpair-1 pipeline in clusters of
     2 m x 4 n tiles (B multicast inside an expert), else persistent kpair 2."""
-    if G and bf16_out:
-        cfg = next((c for bound, c in _TABLE.get((N, K), ()) if M // G <= bound), None)
-        if cfg is not None and G <= _MAX_EXPERTS.get((N, K), G):
-            return cfg
+    entry = _entry(N, K, bf16_out, M, G)
+    if entry:
+        return entry[1]
     if (N, K) in _C22:
         return C(256, 256, 4, 1, 2, 2)
     return C(256, 256, 4, 1, 2, 4) if K >= 2048 else C(256, 256, 2, 2, 1, 4, persist=True)
+
+
+def explain(shape: dict, precision: str) -> dict:
+    """For ``python -m primus_turbo.kernels explain``: the configuration a call of ``shape`` runs into a bf16 out, and where it is from.
+    The entry may still shrink it for operands it cannot read past the end of."""
+    g, m, n, k = (shape[f] for f in "gmnk")
+    entry = _entry(n, k, True, m, g)
+    source = f"_TABLE[{(n, k)}], up to {entry[0]} rows" if entry else "rule"
+    return {"rows per expert": m // g, "source": source, "config": pick_config(n, k, True, m, g)._asdict()}

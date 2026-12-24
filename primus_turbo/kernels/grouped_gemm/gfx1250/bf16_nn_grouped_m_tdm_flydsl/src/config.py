@@ -166,8 +166,8 @@ def refusal(n: int, k: int, avg_m: int, g: int) -> str | None:
     return None
 
 
-def pick_config(n: int, k: int, avg_m: int, g: int) -> Config:
-    """The configuration for ``g`` experts of ``avg_m`` rows on average."""
+def select(n: int, k: int, avg_m: int, g: int) -> tuple:
+    """``(Config, where it is from)`` for ``g`` experts of ``avg_m`` rows on average."""
     own = tile = _tile(n, k, avg_m, g)
     near = _nearest(avg_m, _DSV3_ROWS) if (n, k) in _DSV3_SHAPES else ()
     if near:
@@ -176,15 +176,27 @@ def pick_config(n: int, k: int, avg_m: int, g: int) -> Config:
     rows = TUNED.get((n, k), {})
     if near and rows:
         if tile[0] < 256:
-            return cfg._replace(**_DSV3_FEW[n, k])
+            return cfg._replace(**_DSV3_FEW[n, k]), f"_DSV3_FEW[{(n, k)}]"
         cfg = cfg._replace(**rows[near[0]])
         if own != tile:  # (few experts between two rows: no tile seam)
             cfg = cfg._replace(nt_seam=False, nt_c1=0, nt_half=0, tdm_assign=int(n == 7168))
-        return cfg
+        return cfg, f"TUNED[{(n, k)}][{near[0]}]" + (" without the tile seam" if own != tile else "")
     for row in _nearest(avg_m, rows):
         if tile == _tile(n, k, row, 0):  # (a set is measured on the tile of its row)
-            return cfg._replace(**rows[row])
-    return cfg
+            return cfg._replace(**rows[row]), f"TUNED[{(n, k)}][{row}]"
+    return cfg, "rule"
+
+
+def pick_config(n: int, k: int, avg_m: int, g: int) -> Config:
+    """The configuration for ``g`` experts of ``avg_m`` rows on average."""
+    return select(n, k, avg_m, g)[0]
+
+
+def explain(shape: dict, precision: str) -> dict:
+    """For ``python -m primus_turbo.kernels explain``: the configuration a call of ``shape`` runs, and where it is from."""
+    avg_m = max(1, shape["m"] // shape["g"])
+    config, source = select(shape["n"], shape["k"], avg_m, shape["g"])
+    return {"rows per expert": avg_m, "source": source, "config": config._asdict()}
 
 
 def m_tile_count(m: int, tile_m: int, g: int, mc_m: int) -> int:

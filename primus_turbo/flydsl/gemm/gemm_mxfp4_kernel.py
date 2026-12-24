@@ -16,6 +16,7 @@ A [M, K] fp4 (packed 2/byte), B [N, K] fp4, C = a @ b^T. One wave per SIMD lets 
 256-AGPR file hold the N-sliced accumulator; swizzle/depth/epilogue are autotuned."""
 
 import inspect
+import math
 
 import torch
 
@@ -2243,9 +2244,9 @@ def _build_mxfp4_gemm_kernel(
     assert K % (ksplit * BLOCK_K) == 0, f"K={K} is not ksplit={ksplit} whole 256-K slices"
     K_loop = K // ksplit
 
-    NBB = True  # B/SC pool (unroll-2)
-    NABUF = True  # A pool (unroll-2)
-    OCC = True  # 1 wave/SIMD -> full 256-AGPR file for the accumulator
+    NBB = const_expr(2)  # B/SC pool (unroll-2)
+    NABUF = const_expr(2)  # A pool (unroll-2)
+    OCC = const_expr(1)  # 1 wave/SIMD -> full 256-AGPR file for the accumulator
 
     KI = K_loop // BLOCK_K  # loop trip count = per-split 256-K blocks (full K when ksplit=1)
     N_SUB = BLOCK_K // 128
@@ -2355,12 +2356,12 @@ def _build_mxfp4_gemm_kernel(
 
     _GGRP = tuple(_g2s_grp(*_s) for _s in _GSTREAM) if _GIMM else (1, 1)
 
-    _PRELL = True  # operand buffers prefilled (k=0..PRELL-1)
+    _PRELL = const_expr(2)  # operand buffers prefilled (k=0..PRELL-1)
     # Hand the k=1 A slot to the asm prologue: the tile's first s_waitcnt then covers a
     # third less LDS fill, and that burst is device-wide and sits ahead of the first MFMA.
     # The parity-split prologue owns its ring fill and keeps its schedule.
     _APRE = not _ROWSPLIT
-    _NSCBUF = True
+    _NSCBUF = const_expr(2)
     K128 = const_expr(K // 128)
     _SCBUF = 4 * 4 * (BLOCK_K // 128) * 64  # n_waves * groups * n_sub * 64 dwords
     _SCW = const_expr(4 * N_SUB * 64)  # dwords per wave-region per scale buffer
@@ -3875,6 +3876,36 @@ _MXFP4_PRESHUF_LAUNCH_CACHE: dict = {}
 _MXFP4_PRESHUF_COMPILED: dict = {}
 
 
+def _mxfp4_canonical_scale_rows(a_scale, b_scale, K):
+    """``(width, a_pitch, b_pitch)`` in bytes of the canonical E8M0 scale rows a contraction
+    of ``K`` reads: ``width = K/32`` columns are read, rows are ``pitch = stride(0)`` apart.
+
+    Turbo's MXFP4 quantisers pad the scale columns: the HIP quant to ``ceil(K/128)*4``, the
+    FlyDSL dual quant likewise, so at ``K % 128 != 0`` a row holds more than ``K/32`` scales
+    (``K = 202048``: 6316 for 6314). The pad scales are zero and so is the fp4 data under them,
+    but only the first ``K/32`` columns belong to the contraction; the rest are skipped. Any
+    column count from ``K/32`` up to the GEMM's 256-padded extent ``ceil(K/256)*8`` is
+    accepted, which covers every padding the quantisers emit.
+    """
+    assert K % 64 == 0, f"K must be a multiple of 64, got {K}"
+    width = K // 32
+    max_cols = (K + 255) // 256 * 8
+    for name, s in (("a", a_scale), ("b", b_scale)):
+        assert s.dim() == 2 and s.element_size() == 1, (
+            f"{name}_scale must be 2D E8M0, got {s.dtype} {tuple(s.shape)}"
+        )
+        assert width <= s.shape[1] <= max_cols, (
+            f"scale K mismatch: {name}_scale has {s.shape[1]} columns, expected K/32 = {width} "
+            f"(up to {max_cols} with the quantiser's padding) for K={K}; "
+            f"a {tuple(a_scale.shape)}, b {tuple(b_scale.shape)}"
+        )
+        assert s.shape[0] <= 1 or s.stride(1) == 1, (
+            f"{name}_scale rows must be contiguous, got strides {s.stride()}"
+        )
+    pitch = [s.stride(0) if s.shape[0] > 1 else s.shape[1] for s in (a_scale, b_scale)]
+    return width, pitch[0], pitch[1]
+
+
 def _get_mxfp4_preshuffle_launch(
     *, b_ilv, sc_row, src_unit, k128, block_n=256, block_m=256, src_pitch=0, tail_mask=False
 ):
@@ -3953,6 +3984,99 @@ def mxfp4_packed_scale_tile(
         block_n,
         mxfp4_packed_scale_ilv(Kw, out_fp16=out_fp16, accum=accum, k_real=k_real, block_n=block_n),
     )
+
+
+def preshuffle_mxfp4_scales(
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    M: int,
+    N: int,
+    K: int,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+    accum: bool = False,
+    allow_narrow_n_tile: bool = True,
+) -> "tuple[torch.Tensor, torch.Tensor]":
+    """Repack canonical E8M0 scales into the layout ``scales_prepacked=True`` reads back.
+
+    For a caller that already holds canonical scales -- from the C++ quant, from a checkpoint,
+    from anything that is not this file's quant kernel -- and wants to stop paying the repack
+    on every launch. Worth a bit over 1% of the GEMM on the Llama training shapes.
+
+    There are three supported ways to get the GEMM its scales, and none of them replaces
+    another:
+
+      * canonical throughout -- hand the GEMM ``[dim, K/32]`` and let it repack per launch.
+        The default, and the only option when the shape is not known at quantisation time.
+      * this function -- canonical scales in hand, packed once, reused across launches.
+      * ``mxfp4_quant_kernel``'s ``pack_row`` -- the quant writes the packed layout directly,
+        so nothing repacks at all. Needs the GEMM shape at quantisation time.
+
+        a_sp, b_sp = preshuffle_mxfp4_scales(a_scale, b_scale, M, N, K)
+        c = gemm_mxfp4_flydsl_kernel(a, a_sp, b, b_sp, scales_prepacked=True, k=K)
+
+    ``M``/``N``/``K`` are the GEMM's logical extents -- the packed layout is tiled, so it is
+    only meaningful against the shape it was packed for. A packed scale tensor is flat and no
+    longer carries the contraction, hence the explicit ``k`` at the call. Pass the
+    ``allow_narrow_n_tile`` the GEMM call will get: it can change the N tile, which sets the
+    layout.
+
+    The scales may carry more than ``K/32`` columns, as the quantisers emit them when
+    ``K % 128 != 0`` (see `_mxfp4_canonical_scale_rows`): the first ``K/32`` are packed and the
+    rest are not read, so a quantiser's scales go in as they are, with the true ``K``.
+    """
+    sc_row, a_pitch, b_pitch = _mxfp4_canonical_scale_rows(a_scale, b_scale, K)
+    if a_pitch != b_pitch:
+        # One launch reads both operands at one row stride: give both their bare K/32 rows.
+        a_scale = a_scale[:, :sc_row].contiguous()
+        b_scale = b_scale[:, :sc_row].contiguous()
+        a_pitch = sc_row
+    src_pitch = 0 if a_pitch == sc_row else a_pitch
+    Kw = (K + 255) // 256 * 256
+    k_real = None if K == Kw else K
+    out_fp16 = out_dtype == torch.float16
+    # The GEMM picks its tile from the shape and ``allow_narrow_n_tile``, and the tile decides
+    # both the interleave and how many rows/columns one packed group covers -- so the same pick,
+    # with the same option, drives the pack here.
+    block_n = _mxfp4_pick_block_n(M, N, Kw, allow_narrow=allow_narrow_n_tile)
+    block_m = _mxfp4_pick_block_m(M, N, Kw)
+    ilv = mxfp4_packed_scale_ilv(Kw, out_fp16=out_fp16, accum=accum, k_real=k_real, block_n=block_n)
+    k128 = Kw // 128
+    # A load must neither cross the row's K/32 end nor straddle two rows. A padded row whose
+    # pitch is a whole number of dwords (the quantisers' ceil(K/128)*4) takes dword loads and
+    # clears the pad bytes of its last dword (`_load_sc_dwords`'s tail_mask): same bytes, a
+    # quarter / half of the load instructions of the width-limited 1- / 2-byte path.
+    tail_mask = bool(src_pitch) and a_pitch % 4 == 0 and sc_row % 4 != 0
+    src_unit = 4 if tail_mask else _mxfp4_sc_unit(math.gcd(sc_row, a_pitch))
+    launch = _get_mxfp4_preshuffle_launch(
+        b_ilv=ilv,
+        sc_row=sc_row,
+        src_unit=src_unit,
+        k128=k128,
+        block_n=block_n,
+        block_m=block_m,
+        src_pitch=src_pitch,
+        tail_mask=tail_mask,
+    )
+    a_sp = torch.empty(ceildiv(M, block_m) * 256 * k128, dtype=torch.int32, device=a_scale.device)
+    b_sp = torch.empty(ceildiv(N, block_n) * 256 * k128, dtype=torch.int32, device=b_scale.device)
+    # This kernel repacks a few MB of scale bytes, so calling the launch directly makes the call
+    # all dispatch -- its host time swamps the work, and the GEMM it feeds. Go through the
+    # compiled object (see ``run_compiled``). The launch derives its grid and its qm/qn from
+    # c_m/c_n, so those two are baked into the artifact and join the launch cache's own key.
+    run_compiled(
+        _MXFP4_PRESHUF_COMPILED,
+        (ilv, sc_row, k128, block_n, block_m, M, N, src_unit, src_pitch, tail_mask),
+        launch,
+        a_scale.view(torch.int8),
+        a_sp,
+        b_scale.view(torch.int8),
+        b_sp,
+        M,
+        N,
+        torch.cuda.current_stream(),
+    )
+    return a_sp, b_sp
 
 
 def preshuffle_mxfp4_scales_for_tile(

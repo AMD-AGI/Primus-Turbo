@@ -608,9 +608,10 @@ emit_col_group(const uint16_t (*s_tile)[TILE_N], const int gi, const int32_t til
 template <typename DType, bool DO_ROW, bool DO_COL, int TILE_N, bool ROW_FP4 = false,
           bool COL_FP4 = false>
 __global__ __launch_bounds__(THREADS_PER_BLOCK) void quantize_mxfp6_kernel(
-    const DType *__restrict__ input, uint8_t *__restrict__ row_packed, uint8_t *__restrict__ row_scale,
-    uint8_t *__restrict__ col_packed, uint8_t *__restrict__ col_scale,
-    const int32_t M, const int32_t N, const PackTarget row_target, const PackTarget col_target) {
+    const DType *__restrict__ input, uint8_t *__restrict__ row_packed,
+    uint8_t *__restrict__ row_scale, uint8_t *__restrict__ col_packed,
+    uint8_t *__restrict__ col_scale, const int32_t M, const int32_t N, const PackTarget row_target,
+    const PackTarget col_target) {
     static_assert(TILE_N == 64 || TILE_N == 128, "the direct-to-LDS staging assumes these widths");
 #if defined(__gfx950__)
     __shared__ alignas(16) uint16_t s_tile[TILE_M][TILE_N];
@@ -753,9 +754,8 @@ void launch(const DType *input, uint8_t *row_packed, uint8_t *row_scale, uint8_t
     // weigh on the kernels that do not run it. A direction that is not packed takes the MXFP6 one.
     const auto run = [&](auto row_fp4, auto col_fp4) {
         quantize_mxfp6_kernel<DType, DO_ROW, DO_COL, TILE_N, decltype(row_fp4)::value,
-                              decltype(col_fp4)::value>
-            <<<g.grid, THREADS_PER_BLOCK, 0, stream>>>(input, row_packed, row_scale, col_packed,
-                                                       col_scale, M, N, row_target, col_target);
+                              decltype(col_fp4)::value><<<g.grid, THREADS_PER_BLOCK, 0, stream>>>(
+            input, row_packed, row_scale, col_packed, col_scale, M, N, row_target, col_target);
     };
     const bool row_fp4 = DO_ROW && row_target.fp4;
     const bool col_fp4 = DO_COL && col_target.fp4;
@@ -801,16 +801,16 @@ void quantize_mxfp6_impl(const DType *input, uint8_t *row_packed, uint8_t *row_s
     // the operand outgrows the 256 MiB MALL, 3-14% at any size under an all-gather).
     switch (direction) {
     case MXFP6Direction::Row:
-        launch<DType, true, false, 128>(input, row_packed, row_scale, col_packed,
-                                        col_scale, M, N, stream, row_layout, col_layout);
+        launch<DType, true, false, 128>(input, row_packed, row_scale, col_packed, col_scale, M, N,
+                                        stream, row_layout, col_layout);
         break;
     case MXFP6Direction::Col:
-        launch<DType, false, true, 128>(input, row_packed, row_scale, col_packed,
-                                        col_scale, M, N, stream, row_layout, col_layout);
+        launch<DType, false, true, 128>(input, row_packed, row_scale, col_packed, col_scale, M, N,
+                                        stream, row_layout, col_layout);
         break;
     case MXFP6Direction::Dual:
-        launch<DType, true, true, 128>(input, row_packed, row_scale, col_packed,
-                                       col_scale, M, N, stream, row_layout, col_layout);
+        launch<DType, true, true, 128>(input, row_packed, row_scale, col_packed, col_scale, M, N,
+                                       stream, row_layout, col_layout);
         break;
     }
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());

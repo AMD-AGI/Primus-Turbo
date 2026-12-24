@@ -1677,3 +1677,53 @@ def test_supports_is_an_optional_reference_to_a_function_of_the_cell(tmp_path):
     path = make_cell(tmp_path, supports="src/entry.py:gemm_nt")
     assert kernels.load(path, tmp_path).manifest["supports"] == "src/entry.py:gemm_nt"  # load validates
     assert "supports" not in kernels.load(make_cell(tmp_path, "gemm/gfx950/other"), tmp_path).manifest
+
+
+# ---- explain: which configuration a shape runs ----
+
+TUNED_CELL = "grouped_gemm/gfx1250/bf16_nt_grouped_m_tdm_flydsl"
+
+
+def test_explain_names_the_row_a_shape_runs_and_where_the_choice_changes(capsys):
+    assert main(["explain", TUNED_CELL, "g=32", "n=6144", "k=6144", "m=16384"]) == 0
+    out = capsys.readouterr().out
+    assert "source: TUNED[(6144, 6144)][512]" in out and "mc_m=2" in out
+    # the ends of the reach of the row of 512 rows per expert: 129 and 724
+    assert main(["explain", TUNED_CELL, "g=32", "n=6144", "k=6144", "m=4096:23232"]) == 0
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("m=")]
+    assert [line.split("  ")[0] for line in lines] == ["m=4096..4127", "m=4128..23199", "m=23200..23232"]
+    assert "[512]" in lines[1] and "[1024]" in lines[2]
+    # a row is for the experts it was measured at: 33 of them run the rule
+    assert main(["explain", TUNED_CELL, "g=33", "n=6144", "k=6144", "m=16896"]) == 0
+    assert "source: rule" in capsys.readouterr().out
+
+
+def test_explain_refuses_what_it_cannot_answer(capsys):
+    assert main(["explain", TUNED_CELL, "g=32", "n=6144"]) == 2  # fields missing
+    assert "g=... k=... m=... n=..." in capsys.readouterr().err
+    assert main(["explain", TUNED_CELL, "g=1:2", "n=6144", "k=6144", "m=1:2"]) == 2
+    assert main(["explain", TUNED_CELL, "g=32", "n=6144", "k=6144", "m=x"]) == 2
+    assert main(["explain", "gemm/gfx950/general_hipblaslt", "m=1", "n=1", "k=1"]) == 1
+    assert "declares no explain" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("cell", [c for c in kernels.discover()[0] if "explain" in c.manifest], ids=str)
+def test_explain_reports_the_configuration_the_cell_picks(cell):
+    explain = _build.explain(cell)
+    fields = sorted({f for item in cell.shapes for f in item})
+    for value in (1024, 4096, 6144):
+        shape = {f: 8 if f == "g" else value for f in fields}
+        said = explain(shape, cell.precisions[0])
+        assert said["source"] and isinstance(said["config"], dict) and said["config"]
+
+
+def test_what_hipify_writes_beside_a_source_is_not_part_of_the_cell(tmp_path):
+    from primus_turbo.kernels import _records as records
+
+    path = make_cell(tmp_path, files={"src/launch.h": "// h\n", "src/gemm.cu": "// cu\n"})
+    before = records.source_hash(path)
+    (path / "src/launch_hip.h").write_text("// generated\n")
+    (path / "src/gemm.hip").write_text("// generated\n")
+    assert records.source_hash(path) == before
+    (path / "src/other_hip.h").write_text("// written by hand: there is no other.h\n")
+    assert records.source_hash(path) != before

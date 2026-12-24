@@ -63,6 +63,7 @@ OPTIONAL = (
     "common_deps",
     "legacy_deps",
     "supports",
+    "explain",
     "harness",
     "description",
     "status",
@@ -277,8 +278,9 @@ def validate(manifest, path, root=PACKAGE_ROOT):
     harness = manifest.get("harness")
     if "harness" in manifest and not (isinstance(harness, str) and harness.isidentifier()):
         errors.append(f"harness {harness!r} must be the name of a harness module ({HARNESS}/<harness>.py)")
-    if "supports" in manifest and _python_ref_error(manifest["supports"], path):
-        errors.append("supports " + _python_ref_error(manifest["supports"], path))
+    for key in ("supports", "explain"):
+        if key in manifest and _python_ref_error(manifest[key], path):
+            errors.append(f"{key} " + _python_ref_error(manifest[key], path))
     for key in ("tests", "benchmarks"):
         errors += _files_errors(key, manifest[key], path)
     errors += _owner_errors(manifest["owner"]) + _deps_errors(manifest) + _legacy_errors(manifest)

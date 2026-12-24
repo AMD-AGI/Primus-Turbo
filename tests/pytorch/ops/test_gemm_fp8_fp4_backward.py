@@ -334,8 +334,8 @@ def test_fp4_backends_refuse_outputs_of_2p31_elements():
     """hipBLASLt and AITER refuse an FP4 GEMM whose output has 2**31 elements or more (FlyDSL does not), in the
     stock implementation and in the one the selector loaded. Importing the other packaged implementation would
     register ``primus_turbo::gemm_fp4_impl`` again and switch the process to it, so it is not imported here."""
-    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as selector
     from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as selector
 
     impls = {gemm_fp4_impl, selector._implementation}
 

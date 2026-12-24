@@ -621,6 +621,20 @@ def quantize_mxfp8_dual_flydsl_impl(
     return _quantize_mxfp8_dual_flydsl_eager(x, out_dtype, row_use_2d_block, col_use_2d_block)
 
 
+@quantize_mxfp8_dual_flydsl_impl.register_fake
+def _quantize_mxfp8_dual_flydsl_fake(x, out_dtype, row_use_2d_block, col_use_2d_block):
+    _check_mxfp8_dual_flydsl_operands(x, out_dtype)
+    *lead, m, k = x.shape
+    mp, kp = (m + 127) // 128 * 128, (k + 127) // 128 * 128
+    e8m0 = torch.float8_e8m0fnu
+    return (
+        x.new_empty((*lead, m, kp), dtype=out_dtype),
+        x.new_empty((*lead, m, kp // MXFP8_BLOCK_SIZE), dtype=e8m0),
+        x.new_empty((*lead, k, mp), dtype=out_dtype),
+        x.new_empty((*lead, k, mp // MXFP8_BLOCK_SIZE), dtype=e8m0),
+    )
+
+
 def _quantize_mxfp8_dual_flydsl_eager(x, out_dtype, row_2d, col_2d):
     x = x.contiguous()
     if x.ndim == 3:
@@ -1108,6 +1122,22 @@ def quantize_mxfp4_dual_flydsl_impl(
             f"{[tuple(t.shape) for t in (row, row_scale, col, col_scale)]}, row stride {row.stride()}"
         )
     return row.as_strided((R, DP // 2), (DP // 2, 1)), row_scale, col, col_scale
+
+
+@quantize_mxfp4_dual_flydsl_impl.register_fake
+def _quantize_mxfp4_dual_flydsl_fake(
+    x, out_dtype, row_use_rht, col_use_rht, row_use_2d_block, col_use_2d_block, scale_rounding_mode
+):
+    _check_mxfp4_dual_flydsl_operands(x, out_dtype)
+    R, C = x.shape
+    CP, RP, DP = _mxfp4_dual_extents(R, C)
+    e8m0 = torch.float8_e8m0fnu
+    return (
+        x.new_empty((R, DP // 2), dtype=out_dtype),
+        x.new_empty((R, CP // 32), dtype=e8m0),
+        x.new_empty((C, RP // 2), dtype=out_dtype),
+        x.new_empty((C, RP // 32), dtype=e8m0),
+    )
 
 
 def quantize_mxfp4_impl(
