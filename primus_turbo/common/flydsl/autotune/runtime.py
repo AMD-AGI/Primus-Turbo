@@ -26,7 +26,7 @@ from typing import Any, Callable, List, Optional
 
 import torch
 
-import primus_turbo.common.envs as envs
+from primus_turbo.common.backend import GlobalBackendManager
 from primus_turbo.common.logger import logger
 
 __all__ = [
@@ -45,7 +45,6 @@ __all__ = [
 ]
 
 _forced: Optional[bool] = None
-_switch: Optional[Callable[[], bool]] = None
 
 _records: List[dict] = []
 _records_lock = threading.Lock()
@@ -53,24 +52,9 @@ _tuners: "weakref.WeakSet" = weakref.WeakSet()
 _clear_hooks: List[Callable[[], None]] = []
 
 
-def _env_switch() -> bool:
-    return envs.PRIMUS_TURBO_AUTO_TUNE
-
-
 def enabled() -> bool:
     """Whether kernel-level autotune runs. Cheap enough for a per-launch check."""
-    if _forced is not None:
-        return _forced
-    global _switch
-    if _switch is None:
-        try:
-            # Lazy: pytorch.core imports the flydsl kernels, not the other way round.
-            from primus_turbo.pytorch.core.backend import GlobalBackendManager
-
-            _switch = GlobalBackendManager.auto_tune_enabled
-        except ImportError:
-            _switch = _env_switch
-    return _switch()
+    return GlobalBackendManager.auto_tune_enabled() if _forced is None else _forced
 
 
 def force(value: Optional[bool]) -> None:
