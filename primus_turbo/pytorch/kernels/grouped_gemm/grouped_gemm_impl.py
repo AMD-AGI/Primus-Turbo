@@ -425,6 +425,21 @@ def _gfx1250_grouped_gemm_shapes_ok(a: torch.Tensor, b: torch.Tensor, trans_b: b
     return grouped_gemm_bf16_nn_supported(b.shape[2], b.shape[1], avg_m, G)
 
 
+def _gfx950_grouped_gemm_shapes_ok(a: torch.Tensor, b: torch.Tensor, trans_b: bool) -> bool:
+    """Whether the gfx950 Cell of the direction takes this shape: K in whole steps of 64, at least two, and,
+    for NN, an even N."""
+    if trans_b:
+        from primus_turbo.kernels.grouped_gemm.gfx950.bf16_nt_grouped_m_flydsl.src import (
+            supports,
+        )
+    else:
+        from primus_turbo.kernels.grouped_gemm.gfx950.bf16_nn_grouped_m_flydsl.src import (
+            supports,
+        )
+    k = a.shape[1]
+    return k >= 128 and supports.fits(b.shape[1] if trans_b else b.shape[2], k)
+
+
 class GroupedGEMMFlyDSLBackend(KernelBackend):
     """FlyDSL bf16 grouped GEMM backend (gfx950 and gfx1250).
 
@@ -435,10 +450,19 @@ class GroupedGEMMFlyDSLBackend(KernelBackend):
     Tiles are cut per expert rather than on a global row-block grid, so neither the token
     count nor the per-expert run lengths have to land on the tile boundary.
 
-    Two separate kernel modules back this: ``grouped_gemm_bf16_kernel`` (gfx950, MFMA /
-    wave64 / SRD) and ``grouped_gemm_bf16_kernel_gfx1250`` (gfx1250, WMMA / wave32 / TDM).
-    They share the entry-point names and the operand contract and nothing below that.
+    Separate kernels back this: on gfx950 the two Kernel Cells of ``GFX950_CELLS`` (MFMA /
+    wave64 / SRD), on gfx1250 ``grouped_gemm_bf16_kernel_gfx1250`` (WMMA / wave32 / TDM).
     """
+
+    GFX950_CELLS = {  # by trans_b
+        True: "grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl",
+        False: "grouped_gemm/gfx950/bf16_nn_grouped_m_flydsl",
+    }
+
+    @staticmethod
+    def kernel_id(trans_b: bool, **kwargs) -> str | None:
+        """The Kernel Cell on gfx950; the gfx1250 kernels are not Cells."""
+        return GroupedGEMMFlyDSLBackend.GFX950_CELLS[trans_b] if is_gfx950() else None
 
     @staticmethod
     def can_handle(
@@ -470,6 +494,8 @@ class GroupedGEMMFlyDSLBackend(KernelBackend):
             # and let the registry's default fall through to Triton instead.
             supported &= _cap_cu(num_cu, a.device) == 0
             supported &= _gfx1250_grouped_gemm_shapes_ok(a, b, trans_b)
+        if supported and gfx950:
+            supported &= _gfx950_grouped_gemm_shapes_ok(a, b, trans_b)
         return supported
 
     @staticmethod
@@ -496,13 +522,19 @@ class GroupedGEMMFlyDSLBackend(KernelBackend):
             # ds_load_tr16_b128, so no b_nt and no transposed weight copy.
             return kernel(a, b, group_offs, out_dtype=a.dtype)
 
-        from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel import (
-            grouped_gemm_bf16_nn_flydsl_kernel,
-            grouped_gemm_bf16_nt_flydsl_kernel,
-        )
+        if trans_b:
+            from primus_turbo.kernels.grouped_gemm.gfx950.bf16_nt_grouped_m_flydsl.src.entry import (
+                grouped_gemm_nt_into as kernel,
+            )
+        else:
+            from primus_turbo.kernels.grouped_gemm.gfx950.bf16_nn_grouped_m_flydsl.src.entry import (
+                grouped_gemm_nn_into as kernel,
+            )
 
-        kernel = grouped_gemm_bf16_nt_flydsl_kernel if trans_b else grouped_gemm_bf16_nn_flydsl_kernel
-        return kernel(a, b, group_offs, out_dtype=a.dtype, cap_cu=_cap_cu(num_cu, a.device))
+        out = torch.empty((a.shape[0], b.shape[1] if trans_b else b.shape[2]), dtype=a.dtype, device=a.device)
+        offs = group_offs.to(torch.int64).contiguous()
+        kernel(a.contiguous(), b.contiguous(), offs, out, cap_cu=_cap_cu(num_cu, a.device))
+        return out
 
 
 _GROUPED_GEMM_BACKENDS = {
@@ -587,6 +619,13 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
     MAX_G = 64
     MAX_G_GFX1250 = 224
 
+    GFX950_CELL = "grouped_gemm/gfx950/bf16_tn_variable_k_flydsl"
+
+    @staticmethod
+    def kernel_id(**kwargs) -> str | None:
+        """The Kernel Cell on gfx950; the gfx1250 kernel is not a Cell."""
+        return GroupedGEMMVariableKFlyDSLBackend.GFX950_CELL if is_gfx950() else None
+
     @staticmethod
     def can_handle(
         a: torch.Tensor,
@@ -643,6 +682,12 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
                     lhs.shape[1], rhs.shape[1], avg_m, out.dtype
                 )
                 supported &= tuple(out.shape) == (group_lens.numel(), lhs.shape[1], rhs.shape[1])
+        if supported and gfx950:
+            from primus_turbo.kernels.grouped_gemm.gfx950.bf16_tn_variable_k_flydsl.src.supports import (
+                fits,
+            )
+
+            supported &= fits(a.shape[1], b.shape[1], a.shape[0])  # an odd width cannot run
         return supported
 
     @staticmethod
@@ -696,22 +741,25 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
                 out_dtype=a.dtype,
             )
 
-        from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel import (
-            grouped_gemm_bf16_variable_k_flydsl_kernel,
+        from primus_turbo.kernels.grouped_gemm.gfx950.bf16_tn_variable_k_flydsl.src.entry import (
+            grouped_gemm_tn_into,
         )
 
         # trans_c is native here -- the store writes the transposed tile -- so unlike the CK
         # and Triton backends there is no operand swap. group_lens goes in as the per-group
         # valid contraction length, which is what lets group_offs carry padding.
-        return grouped_gemm_bf16_variable_k_flydsl_kernel(
-            a,
-            b,
-            group_offs,
-            masked_k=group_lens,
-            out_dtype=a.dtype,
+        g, m, n = group_lens.numel(), a.shape[1], b.shape[1]
+        out = torch.empty((g, n, m) if trans_c else (g, m, n), dtype=a.dtype, device=a.device)
+        grouped_gemm_tn_into(
+            a.contiguous(),
+            b.contiguous(),
+            group_offs.to(torch.int64).contiguous(),
+            group_lens.to(torch.int64).contiguous(),
+            out,
             trans_c=trans_c,
             cap_cu=_cap_cu(num_cu, a.device),
         )
+        return out
 
 
 _GROUPED_GEMM_VARIABLE_K_BACKENDS = {
