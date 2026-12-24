@@ -4,9 +4,10 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
+#include "ck_grouped_gemm.h"
 #include "../extensions.h"
 #include "arch.h"
-#include "ck_grouped_gemm.h"
+#include "group_offsets.h"
 
 namespace primus_turbo::jax {
 
