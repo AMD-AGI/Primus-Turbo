@@ -48,6 +48,8 @@ def run_tasks(tasks, release: bool = True) -> list:
     raws = []
     for task in tasks:
         dws = task.compute()
+        # the immediate path's dW has no autograd history; neither may a deferred one, whatever grad mode it ran in
+        assert not any(d.requires_grad for d in dws), f"{task.label!r}: the deferred dW requires grad"
         raws.append(tuple(d.clone() for d in dws))
         for p, dw in zip(task.params, dws):
             # The engine casts every gradient to the accumulator's dtype (FSDP2's grad_dtype, else the

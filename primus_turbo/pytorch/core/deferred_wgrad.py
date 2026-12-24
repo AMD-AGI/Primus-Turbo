@@ -81,7 +81,8 @@ class WgradTask:
         """The weight gradient of every parameter, one tensor each. Callable on any thread.
 
         Raises if the task was released, or if an operand was written in place since the backward. When the
-        current stream is not the one the backward ran on, it waits for that stream first.
+        current stream is not the one the backward ran on, it waits for that stream first. The gradients come
+        back without autograd history (``fn`` runs with grad mode off), as the immediate path's do.
         """
         with self._lock:
             operands, fn = self._operands, self._fn
@@ -104,7 +105,11 @@ class WgradTask:
                 for t in operands:
                     if t.is_cuda:
                         t.record_stream(current)
-        out = fn(*operands)
+        # The immediate path computes dW inside backward, where grad mode is off. A task can run in the caller's grad
+        # mode, with the saved activation still requiring grad: a dW op that is a custom op without an autograd formula
+        # would then attach a node to its result, and ``p.grad = dW`` or ``main_grad.add_(dW)`` would keep it.
+        with torch.no_grad():
+            out = fn(*operands)
         out = (out,) if isinstance(out, torch.Tensor) else tuple(out)
         if len(out) != len(self.params):
             raise RuntimeError(

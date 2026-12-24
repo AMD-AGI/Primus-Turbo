@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from primus_turbo.pytorch.core.backend import GlobalBackendManager
+from primus_turbo.pytorch.core.deferred_wgrad import WgradTask
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     Format,
@@ -369,6 +370,24 @@ def test_inplace_write_to_user_activation_raises():
         a.mul_(2)
     with pytest.raises(RuntimeError, match="modified in place"):
         sink.tasks[0].compute()
+
+
+def test_compute_returns_a_gradient_without_autograd_history():
+    """Host test. A task runs in the caller's grad mode, and the activation it holds can still require grad: ``fn`` must run
+    with grad mode off, so the dW has no ``grad_fn`` (the immediate path's has none either)."""
+    a = torch.randn(8, 4, requires_grad=True)
+    g = torch.randn(8, 3)
+    modes = []
+
+    def dw_fn(a_, g_):
+        modes.append(torch.is_grad_enabled())
+        return g_.t() @ a_  # a differentiable op, as a bf16 dW that is not a custom op
+
+    task = WgradTask((torch.nn.Parameter(torch.zeros(3, 4)),), dw_fn, (a, g), "dw")
+    assert torch.is_grad_enabled()
+    (dw,) = task.compute()
+    assert modes == [False]
+    assert not dw.requires_grad and dw.grad_fn is None
 
 
 def test_compute_twice_raises():
