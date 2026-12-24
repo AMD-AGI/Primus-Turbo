@@ -284,7 +284,12 @@ def _layout_class():
 def a6w4_copy_out_route() -> str:
     """Which way the installed torch lets a copy-out function in (module docstring): ``"set_all_gather_layout"``, ``"all_gather_output_fn"``
     or ``"none"``. The slot's route is judged from the function that reads it, so the answer is the same before and after a model is
-    sharded; :func:`install_a6w4_copy_out` checks each param group's slot when it installs."""
+    sharded; :func:`install_a6w4_copy_out` checks each param group's slot when it installs.
+
+    ``"set_all_gather_layout"`` is taken exactly when ``FSDPModule`` has that method, and ``reset_fsdp2_gather_layout``
+    (``primus_turbo.pytorch.dist.fsdp2``, which a recipe calls when it changes the gathered payloads, as the FP8 switch
+    does) refuses a torch that has it with ``FSDP2GatherLayoutError``: on such a torch a recipe that calls the reset
+    cannot use this route until the reset knows that method's layout state."""
     try:
         from torch.distributed.fsdp import FSDPModule
         from torch.distributed.fsdp._fully_shard import _fsdp_collectives
