@@ -544,6 +544,14 @@ class GroupedGEMMFP8FlyDSLBackend(KernelBackend):
     SUPPORTED_GRANULARITIES = {ScalingGranularity.TENSORWISE, ScalingGranularity.MX_BLOCKWISE}
     SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
 
+    MX950_CELL = "grouped_gemm/gfx950/mxfp8_nt_grouped_m_flydsl"
+
+    @staticmethod
+    def kernel_id(granularity: ScalingGranularity, **kwargs) -> str | None:
+        """The Kernel Cell of the MXFP8 GEMM on gfx950; the others are not Cells."""
+        mx950 = granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx950()
+        return GroupedGEMMFP8FlyDSLBackend.MX950_CELL if mx950 else None
+
     @staticmethod
     def can_handle(
         a: torch.Tensor,
@@ -836,6 +844,14 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
 
     SUPPORTED_GRANULARITIES = {ScalingGranularity.TENSORWISE, ScalingGranularity.MX_BLOCKWISE}
     SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
+
+    MX950_CELL = "grouped_gemm/gfx950/mxfp8_nt_variable_k_flydsl"
+
+    @staticmethod
+    def kernel_id(granularity: ScalingGranularity, **kwargs) -> str | None:
+        """The Kernel Cell of the MXFP8 GEMM on gfx950; the others are not Cells."""
+        mx950 = granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx950()
+        return GroupedGEMMFP8VariableKFlyDSLBackend.MX950_CELL if mx950 else None
 
     @staticmethod
     def can_handle(
