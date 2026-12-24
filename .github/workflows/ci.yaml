@@ -259,7 +259,8 @@ jobs:
           # and clear stale data files left over from retried/previous runs.
           echo "COVERAGE_PROCESS_START=$(pwd)/pyproject.toml" >> $GITHUB_ENV
           SITE_PACKAGES=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
-          echo "import coverage; coverage.process_startup()" > "${SITE_PACKAGES}/coverage_subprocess.pth"
+          cp tools/ci/coverage_subprocess.py "${SITE_PACKAGES}/"
+          echo "import coverage_subprocess" > "${SITE_PACKAGES}/coverage_subprocess.pth"
           rm -f .coverage .coverage.*
       - name: Run single-GPU tests (parallel)
         uses: nick-fields/retry@v3
@@ -496,7 +497,8 @@ jobs:
           # Enable coverage in test subprocesses (spawned by distributed tests).
           echo "COVERAGE_PROCESS_START=${PWD}/pyproject.toml" >> "$SAFE_ENV"
           SITE_PACKAGES=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
-          echo "import coverage; coverage.process_startup()" > "${SITE_PACKAGES}/coverage_subprocess.pth"
+          cp tools/ci/coverage_subprocess.py "${SITE_PACKAGES}/"
+          echo "import coverage_subprocess" > "${SITE_PACKAGES}/coverage_subprocess.pth"
       # timeout ends the command on the workload before the retry gives up on the step.
       - name: Run single-GPU tests (parallel)
         uses: nick-fields/retry@v3
