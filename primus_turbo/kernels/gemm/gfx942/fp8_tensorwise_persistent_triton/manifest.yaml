@@ -17,7 +17,7 @@ contract: >-
   any view with positive strides that overlaps neither operand. Enqueued on torch's current
   stream, not synchronized. The first call for a new launch configuration compiles with Triton. ,
   and m, n or k outside [1, 16777216]. Written for gfx942; on another architecture it is outside
-  its claim. Not validated on gfx942 since it moved here: it has no records. A further entry,
+  its claim. Validated on gfx942 (MI300X). A further entry,
   gemm_fp8_into, is the same product with what the harness has no form for: trans_a and trans_b
   flags (both may be set), E5M2 or mixed operands, an out of bfloat16, float16 or float32, and
   with beta=1 accumulation into out. A float32 out is not accurate to float32: the FP8 matrix

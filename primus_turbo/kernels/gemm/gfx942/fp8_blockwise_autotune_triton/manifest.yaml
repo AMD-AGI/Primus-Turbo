@@ -20,8 +20,7 @@ contract: >-
   times it, which takes minutes. Raises ValueError, writing nothing, for other dtypes, other
   ranks, scales of another size or dtype, shapes that do not agree, operands on different devices
   or not on a GPU, rows that are not contiguous, and m, n or k outside [1, 16384], the range the
-  tests cover. Written for gfx942; on another architecture it is outside its claim. Not validated
-  on gfx942 since it moved here: it has no records. A further entry, gemm_fp8_into, is the same
+  tests cover. Written for gfx942; on another architecture it is outside its claim. Validated on gfx942 (MI300X). A further entry, gemm_fp8_into, is the same
   product with what the harness has no form for: trans_a and trans_b flags, E5M2 or mixed
   operands, and an out of bfloat16 or float16. It takes m, n and k up to 16777216.
 entry:

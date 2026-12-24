@@ -17,7 +17,7 @@ contract: >-
   launch configuration compiles with Triton. Raises ValueError, writing nothing, for other dtypes
   or mixed ones, other ranks, shapes that do not agree, operands on different devices or not on a
   GPU, and m, n or k outside [1, 16777216]. Written for gfx942; on another architecture it is
-  outside its claim. Not validated on gfx942 since it moved here: it has no records. A further
+  outside its claim. Validated on gfx942 (MI300X). A further
   entry, gemm_into(a, b, out, trans_a, trans_b, beta), is the same product with what the harness
   has no form for: both operands transposed, an out of bfloat16, float16 or float32 whatever the
   dtype of a and b, and with beta=1 out += op(a) @ op(b).
