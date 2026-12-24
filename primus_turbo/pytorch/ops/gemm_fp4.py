@@ -8,6 +8,8 @@ from typing import Optional, Tuple, Union
 
 import torch
 
+from primus_turbo.kernels.gemm import dispatch_fp4
+from primus_turbo.kernels.gemm.dispatch import get_gemm_logical_shape
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
     Float4QuantConfig,
@@ -22,10 +24,6 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     check_quantized_tensor,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import (
-    gemm_fp4_accum_impl,
-    gemm_fp4_impl,
-)
 from primus_turbo.pytorch.ops.quantization import quantize_fp4_with_trans
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
@@ -35,6 +33,120 @@ __all__ = ["gemm_fp4", "GEMM_FP4_KEPT_OPS"]
 # ``namespace::name`` form. A policy that keeps this op's output recomputes only the quantize kernels, not the GEMM.
 # The forward GEMM runs through the op eagerly and under torch.compile.
 GEMM_FP4_KEPT_OPS = ("primus_turbo::gemm_fp4_impl",)
+
+
+# The products as operators of the "primus_turbo" library: torch.compile traces a call as one node, by the
+# shape its fake function returns, and the choice of a kernel is made when the node runs. ``default_backend``: the
+# ``BackendType`` value of the backend the user's config wants tried first, None for the operator's own default.
+
+
+def _preferred(default_backend: Optional[int]) -> Optional[BackendType]:
+    return None if default_backend is None else BackendType(default_backend)
+
+
+def _config_backend(config) -> Optional[int]:
+    """The backend the config wants tried first, as the custom ops take it."""
+    return None if config.default_backend is None else config.default_backend.value
+
+
+@torch.library.custom_op("primus_turbo::gemm_fp4_impl", mutates_args=(), device_types="cuda")
+def gemm_fp4_impl(
+    a: torch.Tensor,
+    a_scale_inv: torch.Tensor,
+    trans_a: bool,
+    b: torch.Tensor,
+    b_scale_inv: torch.Tensor,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    trans_c: bool,
+    granularity: int,
+    default_backend: Optional[int],
+    preshuffled: bool = False,
+) -> torch.Tensor:
+    """``op(a) @ op(b)``, transposed when ``trans_c``."""
+    return dispatch_fp4.gemm_fp4(
+        a,
+        a_scale_inv,
+        trans_a,
+        b,
+        b_scale_inv,
+        trans_b,
+        out_dtype,
+        trans_c,
+        ScalingGranularity(granularity),
+        _preferred(default_backend),
+        preshuffled,
+    )
+
+
+@gemm_fp4_impl.register_fake
+def gemm_fp4_impl_meta(
+    a: torch.Tensor,
+    a_scale_inv: torch.Tensor,
+    trans_a: bool,
+    b: torch.Tensor,
+    b_scale_inv: torch.Tensor,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    trans_c: bool,
+    granularity: int,
+    default_backend: Optional[int],
+    preshuffled: bool = False,
+) -> torch.Tensor:
+    m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
+    return torch.empty((n, m) if trans_c else (m, n), dtype=out_dtype, device=a.device)
+
+
+@torch.library.custom_op("primus_turbo::gemm_fp4_accum_impl", mutates_args={"out"}, device_types="cuda")
+def gemm_fp4_accum_impl(
+    a: torch.Tensor,
+    a_scale_inv: torch.Tensor,
+    trans_a: bool,
+    b: torch.Tensor,
+    b_scale_inv: torch.Tensor,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    trans_c: bool,
+    granularity: int,
+    out: torch.Tensor,
+    default_backend: Optional[int],
+    preshuffled: bool = False,
+) -> None:
+    """``out += op(a) @ op(b)``, transposed when ``trans_c``."""
+    dispatch_fp4.gemm_fp4_add(
+        a,
+        a_scale_inv,
+        trans_a,
+        b,
+        b_scale_inv,
+        trans_b,
+        out_dtype,
+        trans_c,
+        ScalingGranularity(granularity),
+        out,
+        _preferred(default_backend),
+        preshuffled,
+    )
+
+
+@gemm_fp4_accum_impl.register_fake
+def gemm_fp4_accum_impl_meta(
+    a: torch.Tensor,
+    a_scale_inv: torch.Tensor,
+    trans_a: bool,
+    b: torch.Tensor,
+    b_scale_inv: torch.Tensor,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    trans_c: bool,
+    granularity: int,
+    out: torch.Tensor,
+    default_backend: Optional[int],
+    preshuffled: bool = False,
+) -> None:
+    m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
+    shape = (n, m) if trans_c else (m, n)
+    assert tuple(out.shape) == shape, f"out shape {tuple(out.shape)} must equal {shape}"
 
 
 def _fp4_recipes(preshuffle: bool, gradient_sr: bool) -> dict:
@@ -66,13 +178,6 @@ def _fp4_recipes(preshuffle: bool, gradient_sr: bool) -> dict:
 _FP4_RECIPES = {(p, sr): _fp4_recipes(p, sr) for p in (False, True) for sr in (False, True)}
 
 
-def _fp4_gemm_backend(config: Float4QuantConfig) -> int:
-    """The ``BackendType`` value ``gemm_fp4``'s GEMMs try first: ``config.default_backend``, else AITER
-    for preshuffled operands and HIPBLASLT otherwise."""
-    builtin = BackendType.AITER if config.use_preshuffle else BackendType.HIPBLASLT
-    return (config.default_backend or builtin).value
-
-
 def _bgrad_gemm_fp4_impl_wrapper(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
@@ -83,7 +188,7 @@ def _bgrad_gemm_fp4_impl_wrapper(
     out_dtype: torch.dtype,
     trans_c: bool,
     granularity: int,
-    default_backend: int,
+    default_backend: Optional[int],
     preshuffled: bool = False,
     inplace_add_to_out: bool = False,
     out: Optional[torch.Tensor] = None,
@@ -140,7 +245,7 @@ def _fp4_mx_backward(
     grad_out = grad_out.view(grad_out.shape[0], -1).contiguous()
 
     preshuffle = config.use_preshuffle
-    default_backend = _fp4_gemm_backend(config)
+    default_backend = _config_backend(config)
     recipes = _FP4_RECIPES[(preshuffle, bool(config.use_gradient_sr))]
 
     g_row, g_row_scale, g_col, g_col_scale = quantize_fp4_with_trans(
@@ -296,7 +401,7 @@ class FP4GemmMXFunction(torch.autograd.Function):
             out_dtype,
             False,
             granularity=config.granularity.value,
-            default_backend=_fp4_gemm_backend(config),
+            default_backend=_config_backend(config),
             preshuffled=preshuffle,
         )
 

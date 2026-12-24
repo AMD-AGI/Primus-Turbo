@@ -39,7 +39,7 @@ from primus_turbo.pytorch.core.utils import (
     is_gfx1250,
 )
 from primus_turbo.pytorch.ops import GEMM_FP8_KEPT_OPS, gemm_fp8
-from primus_turbo.pytorch.ops.gemm_fp8 import _deter_use_nt_layout_gemm_in_bwd
+from primus_turbo.pytorch.ops.gemm_fp8 import _nt_gradients
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     ACCUM_DENSE_SHAPE,
     DET_DTYPES,
@@ -802,7 +802,7 @@ def test_gemm_fp8_tensorwise_compile(monkeypatch, m, n, k, layout, nt_bwd, forma
     ``nt_bwd`` picks the backward layout independently of the arch: transposed operands saved in
     forward for NT GEMMs (gfx950's choice for an NT forward) or the operands themselves (gfx942's).
     """
-    monkeypatch.setattr(_gemm_fp8_module, "_deter_use_nt_layout_gemm_in_bwd", lambda trans_a, trans_b: nt_bwd)
+    monkeypatch.setattr(_gemm_fp8_module, "_nt_gradients", lambda trans_a, trans_b: nt_bwd)
     torch._dynamo.reset()
     dtype = torch.bfloat16
     trans_a, trans_b = layout[0] == "T", layout[1] == "T"
@@ -1148,11 +1148,7 @@ _DET_SHAPES = [(255, 1024, 576), (1032, 4096, 1024), (2056, 2048, 2048)]
 @pytest.mark.parametrize("backend", [BackendType.CK, BackendType.HIPBLASLT, BackendType.TRITON])
 @pytest.mark.deterministic
 def test_det_gemm_fp8_tensorwise(request, det_seed, m, n, k, layout, format, dtype, backend):
-    if (
-        backend == BackendType.CK
-        and m % 32 != 0
-        and _deter_use_nt_layout_gemm_in_bwd(False, layout[1] == "T")
-    ):
+    if backend == BackendType.CK and m % 32 != 0 and _nt_gradients(False, layout[1] == "T"):
         pytest.skip("CK backend requires m to be a multiple of 32 for the NT-layout wgrad")
     GlobalBackendManager.set_gemm_backend(backend)
     config = Float8QuantConfig(granularity=ScalingGranularity.TENSORWISE, format=format)

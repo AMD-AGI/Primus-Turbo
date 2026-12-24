@@ -22,6 +22,7 @@ elsewhere):
 import pytest
 import torch
 
+from primus_turbo.kernels.gemm import dispatch_fp4
 from primus_turbo.pytorch.core import low_precision
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
@@ -128,25 +129,29 @@ def test_fp4_layout_runs_on_the_mxfp4_gemm(monkeypatch):
     the result into ``out``. Host logic on CPU tensors, with gfx950 pretended."""
     seen = []
 
-    def gemm_fp4(a, a_scale, trans_a, b, b_scale, trans_b, out_dtype, trans_c, granularity, default_backend):
-        seen.append(
-            (a, a_scale, trans_a, b, b_scale, trans_b, out_dtype, trans_c, granularity, default_backend)
-        )
+    def gemm_fp4(a, a_scale, trans_a, b, b_scale, trans_b, out_dtype, trans_c, granularity):
+        seen.append((a, a_scale, trans_a, b, b_scale, trans_b, out_dtype, trans_c, granularity))
         return torch.full((a.shape[0], b.shape[0]), 2.0, dtype=out_dtype)
 
-    monkeypatch.setattr(fp6_impl, "gemm_fp4_impl", gemm_fp4)
+    monkeypatch.setattr(fp6_impl, "gemm_fp4", gemm_fp4)
     monkeypatch.setattr(fp6_impl, "is_gfx950_device", lambda device: True)
     m, n, k = 512, 768, 3072
     a, a_s = (torch.zeros(x, dtype=torch.uint8) for x in mxfp6_pack_sizes(m, k, "fp4"))
     b, b_s = (torch.zeros(x, dtype=torch.uint8) for x in mxfp6_pack_sizes(n, k, "fp4"))
     bias = torch.arange(n, dtype=torch.bfloat16)
     got = fp6_impl._gemm_fp6(a, a_s, b, b_s, m, n, k, torch.bfloat16, _GRAN, bias, "fp4")
-    ((qa, sa, ta, qb, sb, tb, out_dtype, tc, gran, backend),) = seen
+    ((qa, sa, ta, qb, sb, tb, out_dtype, tc, gran),) = seen
     assert qa.shape == (m, k // 2) and qa.dtype == torch.float4_e2m1fn_x2
     assert qb.shape == (n, k // 2) and qb.dtype == torch.float4_e2m1fn_x2
     assert sa.shape == (m, k // 32) and sb.shape == (n, k // 32) and sa.dtype == torch.float8_e8m0fnu
-    assert (ta, tb, tc, out_dtype, gran) == (False, True, False, torch.bfloat16, _GRAN)
-    assert backend == BackendType.HIPBLASLT.value
+    assert (ta, tb, tc, out_dtype, gran) == (
+        False,
+        True,
+        False,
+        torch.bfloat16,
+        ScalingGranularity.MX_BLOCKWISE,
+    )
+    assert dispatch_fp4._default(preshuffled=False, preferred=None).backend is BackendType.HIPBLASLT
     assert torch.equal(got, (2.0 + bias).expand(m, n))
     out = torch.full((m, n), float("nan"), dtype=torch.bfloat16)
     fp6_impl._gemm_fp6_out(a, a_s, b, b_s, out, m, n, k, _GRAN, bias, False, "fp4")

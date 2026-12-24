@@ -39,7 +39,7 @@ pass a bias unconditionally and never branch on the aiter version.
 ``layout="fp4"`` is the same GEMM in MXFP4 (A4W4): operands an MXFP6 packer wrote as MXFP4 directions
 (``"fp4"``: codes ``[rows, K/2]`` and raw E8M0 scales ``[rows, K/32]``, see ``quantization_fp6_impl``) -- for
 example a backward GEMM whose forward ran MXFP6, with its operands taken from the same dual packs. M, N and K
-multiples of 256 (``mxfp6_fp4_gemm_supported``). It runs on Turbo's MXFP4 GEMM (``gemm_fp4_impl``, HIPBLASLT
+multiples of 256 (``mxfp6_fp4_gemm_supported``). It runs on Turbo's MXFP4 GEMM (``dispatch_fp4.gemm_fp4``, HIPBLASLT
 by default; the MXFP4 backend setting and autotune apply as for any MXFP4 GEMM). It has no bias epilogue, so a
 bias is added in a second pass.
 """
@@ -53,6 +53,7 @@ import torch
 from primus_turbo.common.aiter_utils import get_aiter
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
+from primus_turbo.kernels.gemm.dispatch_fp4 import gemm_fp4
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_K_TILE_SIZE,
     MXFP6_TILE_SIZE,
@@ -62,7 +63,6 @@ from primus_turbo.pytorch.core.low_precision import (
     float4_e2m1fn_x2,
 )
 from primus_turbo.pytorch.core.utils import is_gfx950_device
-from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import gemm_fp4_impl
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     MXFP6_LAYOUTS,
     mxfp6_pack_layout,
@@ -408,18 +408,14 @@ def _dispatch(a, a_scale, b, b_scale, m, n, k, bias, out, layout) -> torch.Tenso
 
 _MX_VALUE = ScalingGranularity.MX_BLOCKWISE.value
 
-# The MXFP4 GEMM backend ``layout="fp4"`` tries first (a ``BackendType`` value, as ``gemm_fp4_impl`` takes
-# it): the one ``gemm_fp4`` defaults to for raw E8M0 scales.
-_FP4_DEFAULT_BACKEND = BackendType.HIPBLASLT.value
-
 
 def _fp4_gemm(a, a_scale, b, b_scale, m: int, n: int, k: int, bias: Optional[torch.Tensor]) -> torch.Tensor:
     """``A @ B^T (+ bias)`` on MXFP4 operands (``layout="fp4"``), into a new bf16 ``[M, N]`` tensor.
 
-    Turbo's MXFP4 GEMM (``gemm_fp4_impl``) on the codes, as ``[rows, K/2]`` E2M1 pairs, and their raw E8M0
+    Turbo's MXFP4 GEMM (``dispatch_fp4.gemm_fp4``) on the codes, as ``[rows, K/2]`` E2M1 pairs, and their raw E8M0
     scales, ``[rows, K/32]``; the MXFP4 backend setting and autotune apply as for any MXFP4 GEMM. No A4W4 bias
     epilogue: a bias is added in a second pass, rounding twice."""
-    out = gemm_fp4_impl(
+    out = gemm_fp4(
         a.view(m, k // 2).view(float4_e2m1fn_x2),
         a_scale.view(m, k // 32).view(torch.float8_e8m0fnu),
         False,
@@ -428,8 +424,7 @@ def _fp4_gemm(a, a_scale, b, b_scale, m: int, n: int, k: int, bias: Optional[tor
         True,
         torch.bfloat16,
         False,
-        _MX_VALUE,
-        _FP4_DEFAULT_BACKEND,
+        ScalingGranularity.MX_BLOCKWISE,
     )
     if bias is not None:
         out.add_(bias)

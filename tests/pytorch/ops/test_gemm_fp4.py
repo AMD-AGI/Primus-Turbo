@@ -711,7 +711,7 @@ def test_gemm_fp4_impl_aiter_preshuffle_parity(m, n, k):
     ``shuffle_scale`` / ``shuffle_weight`` ops.
     """
     from primus_turbo.pytorch.core.low_precision import check_mxfp4_support
-    from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import gemm_fp4_impl
+    from primus_turbo.pytorch.ops.gemm_fp4 import gemm_fp4_impl
 
     mxfp4_supported, reason = check_mxfp4_support()
     if not mxfp4_supported:

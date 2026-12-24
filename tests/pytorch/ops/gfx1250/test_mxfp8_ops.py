@@ -17,9 +17,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+import primus_turbo.kernels.gemm.dispatch_fp8 as gemm_dispatch
+import primus_turbo.kernels.grouped_gemm.dispatch_fp8 as grouped_dispatch
 import primus_turbo.pytorch.core.quantized_tensor as qt_mod
-import primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl as gemm_impl
-import primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp8_impl as grouped_impl
 import primus_turbo.pytorch.ops.utils as ops_utils
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
@@ -353,7 +353,7 @@ def arch(monkeypatch):
     """Fake the arch the op layer sees (its modules' ``is_gfx*``; MXFP8 itself reported as supported)."""
 
     def fake(name):
-        for mod in (ops_utils, qt_mod, gemm_impl, grouped_impl, *_OPS):
+        for mod in (ops_utils, qt_mod, gemm_dispatch, grouped_dispatch, *_OPS):
             for query in ("is_gfx942", "is_gfx950", "is_gfx1250"):
                 if hasattr(mod, query):
                     monkeypatch.setattr(mod, query, lambda query=query: query == f"is_{name}")
@@ -509,21 +509,21 @@ def test_gfx1250_backends_take_mx(arch):
         variable_k = dict(a=a, b=b, a_scales=sa, b_scales=sb, group_lens=offs[1:] * 4, group_offs=offs * 4)
         variable_k.update(trans_a=False, trans_b=False, trans_c=False, num_cu=None)
         tables = (
-            (gemm_impl.GEMMFP8KernelDispatcher, dense),
-            (grouped_impl.GroupedGEMMFP8KernelDispatcher, grouped),
-            (grouped_impl.GroupedGEMMFP8VariableKKernelDispatcher, variable_k),
+            (gemm_dispatch.GEMMFP8KernelDispatcher, dense),
+            (grouped_dispatch.GroupedGEMMFP8KernelDispatcher, grouped),
+            (grouped_dispatch.GroupedGEMMFP8VariableKKernelDispatcher, variable_k),
         )
         for (dispatcher, kwargs), takes in zip(tables, want):
             kwargs.update(out_dtype=BF16, granularity=mx)
             got = {t.name for t, e in dispatcher._backends.items() if e.impl.can_handle(**kwargs)}
             assert got == takes, (packed, dispatcher.__name__, got)
-            if dispatcher is not gemm_impl.GEMMFP8KernelDispatcher:
+            if dispatcher is not gemm_dispatch.GEMMFP8KernelDispatcher:
                 same = {n: kwargs[n].to(torch.float8_e4m3fn) for n in ("a", "b")}  # the layouts in one dtype
                 keys.setdefault(dispatcher.__name__, []).append(dispatcher.make_key(**{**kwargs, **same}))
     # the grouped tune caches keep the layouts apart (a cached choice runs without can_handle): the keys of equal
     # shapes and dtypes differ by the scales' rank alone
     for name, (raw, layout) in keys.items():
-        assert raw != layout and raw[:-1] == layout[:-1], (name, raw, layout)
+        assert len(raw) == len(layout) and sum(r != q for r, q in zip(raw, layout)) == 1, (name, raw, layout)
 
 
 def test_direct_path_bumps_version(arch, monkeypatch):
@@ -536,9 +536,9 @@ def test_direct_path_bumps_version(arch, monkeypatch):
     operands = _mx_operands(torch.float8_e4m3fn, packed=True)
     buffer = torch.zeros(64 * 32)
     main_grad = buffer.view(64, 32)
-    assert gemm_impl.mx1250_gemm_direct(*operands, BF16) is outs[0] and buffer._version == 0
+    assert gemm_fp8_mod.mx1250_gemm_direct(*operands, BF16) is outs[0] and buffer._version == 0
     assert (tuple(outs[0].shape), outs[0].dtype) == ((64, 32), BF16)
-    assert gemm_impl.mx1250_gemm_direct(*operands, BF16, main_grad) is main_grad
+    assert gemm_fp8_mod.mx1250_gemm_direct(*operands, BF16, main_grad) is main_grad
     assert (main_grad._version, buffer._version) == (1, 1)
 
 

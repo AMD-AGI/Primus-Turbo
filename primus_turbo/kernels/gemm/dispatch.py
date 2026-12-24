@@ -39,6 +39,19 @@ _COMMON_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _HIPBLASLT_SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
+def get_gemm_logical_shape(
+    a: torch.Tensor, b: torch.Tensor, trans_a: bool, trans_b: bool
+) -> tuple[int, int, int]:
+    """``(M, N, K)`` of ``op(a) @ op(b)``."""
+    assert a.ndim == 2 and b.ndim == 2, (
+        f"Expected both a and b to be 2D tensors, but got a.ndim={a.ndim}, b.ndim={b.ndim}"
+    )
+    m, ka = (a.shape[1], a.shape[0]) if trans_a else (a.shape[0], a.shape[1])
+    n, kb = (b.shape[0], b.shape[1]) if trans_b else (b.shape[1], b.shape[0])
+    assert ka == kb, f"GEMM K mismatch: a has K={ka}, b has K={kb}"
+    return m, n, ka
+
+
 class GEMMHipBLASLtBackend(KernelBackend):
     @staticmethod
     def kernel_id(**kwargs) -> str:

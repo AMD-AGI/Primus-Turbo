@@ -11,6 +11,7 @@ import dataclasses
 import pytest
 import torch
 
+from primus_turbo.kernels.gemm import dispatch_fp4
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -19,7 +20,7 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.core.low_precision import Float4QuantConfig
-from primus_turbo.pytorch.ops.gemm_fp4 import _fp4_gemm_backend, gemm_fp4
+from primus_turbo.pytorch.ops.gemm_fp4 import _config_backend, _preferred, gemm_fp4
 from tests.pytorch.ops.determinism_helper import require_mxfp4
 
 _SHAPE = (512, 1024, 1024)  # M, N, K
@@ -86,7 +87,11 @@ def test_fx_repr_hash_and_equality():
     ],
 )
 def test_backend_resolution(kwargs, expected):
-    assert _fp4_gemm_backend(Float4QuantConfig(**kwargs)) == expected.value
+    """The config's backend, else the operator's default for the operands' layout."""
+    config = Float4QuantConfig(**kwargs)
+    preferred = _preferred(_config_backend(config))
+    assert preferred == kwargs.get("default_backend")
+    assert dispatch_fp4._default(config.use_preshuffle, preferred).backend == expected
 
 
 # ---------------------------------------------------------------------------

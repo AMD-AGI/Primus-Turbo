@@ -8,13 +8,16 @@ from typing import Optional, Union
 
 import torch
 
+from primus_turbo.kernels.grouped_gemm import dispatch_fp8
 from primus_turbo.kernels.grouped_gemm.dispatch import group_offs_from_lens
-from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     ScalingGranularity,
     ScalingRecipe,
     check_mxfp8_support,
+    float8_e4m3,
+    float8_e5m2,
 )
 from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensor,
@@ -22,12 +25,6 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     check_quantized_tensor,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp8_impl import (
-    default_grouped_fp8_backend,
-    grouped_gemm_fp8_impl,
-    grouped_gemm_fp8_variable_k_accum_impl,
-    grouped_gemm_fp8_variable_k_impl,
-)
 from primus_turbo.pytorch.ops.quantization import (
     grouped_quantize_fp8_with_trans,
     quantize_fp8_with_trans,
@@ -46,6 +43,215 @@ __all__ = [
 ]
 
 
+_torch_custom_op_wrapper = torch.library.custom_op
+_FP8_DTYPES = (float8_e4m3, float8_e5m2)
+_OUT_DTYPES = (torch.float16, torch.bfloat16)
+
+
+# The products as operators of the "primus_turbo" library: torch.compile traces a call as one node, by the
+# shape its fake function returns, and the choice of a kernel is made when the node runs.
+
+
+@_torch_custom_op_wrapper("primus_turbo::grouped_gemm_fp8_impl", mutates_args=(), device_types="cuda")
+def grouped_gemm_fp8_impl(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scales: torch.Tensor,
+    b_scales: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
+    trans_a: bool,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    granularity: int,
+    num_cu: int | None,
+    group_offs_out: torch.Tensor | None = None,
+    b_k_blocked: bool = False,
+) -> torch.Tensor:
+    """``out[rows of g] = a[rows of g] @ op(b[g])``: the forward, and the gradient of ``a``."""
+    return dispatch_fp8.grouped_gemm_fp8(
+        a,
+        b,
+        a_scales,
+        b_scales,
+        group_lens,
+        group_offs,
+        trans_a,
+        trans_b,
+        out_dtype,
+        ScalingGranularity(granularity),
+        num_cu,
+        group_offs_out,
+        b_k_blocked,
+    )
+
+
+@grouped_gemm_fp8_impl.register_fake
+def grouped_gemm_fp8_impl_meta(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scales: torch.Tensor,
+    b_scales: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
+    trans_a: bool,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    granularity: int,
+    num_cu: int | None,
+    group_offs_out: torch.Tensor | None = None,
+    b_k_blocked: bool = False,
+) -> torch.Tensor:
+    assert a.dim() == 2, f"a must be 2D, got {a.shape}"
+    assert b.dim() == 3, f"b must be 3D, got {b.shape}"
+    assert a.dtype in _FP8_DTYPES, f"a must be fp8, got {a.dtype}"
+    assert b.dtype in _FP8_DTYPES, f"b must be fp8, got {b.dtype}"
+    assert out_dtype in _OUT_DTYPES, f"out_dtype must be float16 or bfloat16, got {out_dtype}"
+    assert trans_a == False, "Only trans_a=False is supported."
+
+    m = a.shape[1] if trans_a else a.shape[0]
+    n = b.shape[-2] if trans_b else b.shape[-1]
+    return torch.empty((m, n), device=a.device, dtype=out_dtype)
+
+
+@_torch_custom_op_wrapper(
+    "primus_turbo::grouped_gemm_fp8_variable_k_impl", mutates_args=(), device_types="cuda"
+)
+def grouped_gemm_fp8_variable_k_impl(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scales: torch.Tensor,
+    b_scales: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
+    trans_a: bool,
+    trans_b: bool,
+    trans_c: bool,
+    out_dtype: torch.dtype,
+    granularity: int,
+    num_cu: int | None,
+) -> torch.Tensor:
+    """One product per group, over its own contraction length: the gradient of the weights."""
+    return dispatch_fp8.grouped_gemm_fp8_variable_k(
+        a,
+        b,
+        a_scales,
+        b_scales,
+        group_lens,
+        group_offs,
+        trans_a,
+        trans_b,
+        trans_c,
+        out_dtype,
+        ScalingGranularity(granularity),
+        num_cu,
+    )
+
+
+@grouped_gemm_fp8_variable_k_impl.register_fake
+def grouped_gemm_fp8_variable_k_impl_meta(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scales: torch.Tensor,
+    b_scales: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
+    trans_a: bool,
+    trans_b: bool,
+    trans_c: bool,
+    out_dtype: torch.dtype,
+    granularity: int,
+    num_cu: int | None,
+) -> torch.Tensor:
+    assert a.dim() == 2, f"a must be 2D, got {a.shape}"
+    assert b.dim() == 2, f"b must be 2D, got {b.shape}"
+    assert a.dtype in _FP8_DTYPES, f"a must be fp8, got {a.dtype}"
+    assert b.dtype in _FP8_DTYPES, f"b must be fp8, got {b.dtype}"
+    assert out_dtype in _OUT_DTYPES, f"out_dtype must be float16 or bfloat16, got {out_dtype}"
+
+    bs = group_lens.shape[0]
+    if ScalingGranularity(granularity) == ScalingGranularity.MX_BLOCKWISE:
+        # MX wgrad: C[g] (OUT_M, OUT_N) = lhs[:,g] @ rhs[:,g]^T, lhs/rhs swapped by
+        # trans_c (matches the eager path). Output (G, OUT_M, OUT_N).
+        lhs, rhs = (b, a) if trans_c else (a, b)
+        return torch.empty((bs, lhs.shape[0], rhs.shape[0]), device=a.device, dtype=out_dtype)
+
+    assert trans_a and not trans_b, "Only trans_a=True and trans_b=False are supported."
+    m = a.shape[1] if trans_a else a.shape[0]
+    n = b.shape[-2] if trans_b else b.shape[-1]
+    if trans_c:
+        m, n = n, m
+    return torch.empty((bs, m, n), device=a.device, dtype=out_dtype)
+
+
+@_torch_custom_op_wrapper(
+    "primus_turbo::grouped_gemm_fp8_variable_k_accum_impl", mutates_args={"out"}, device_types="cuda"
+)
+def grouped_gemm_fp8_variable_k_accum_impl(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scales: torch.Tensor,
+    b_scales: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
+    trans_a: bool,
+    trans_b: bool,
+    trans_c: bool,
+    out_dtype: torch.dtype,
+    granularity: int,
+    num_cu: int | None,
+    out: torch.Tensor,
+    allow_overwrite: bool = False,
+) -> None:
+    """``grouped_gemm_fp8_variable_k_impl`` added to ``out``.
+
+    ``allow_overwrite``: the caller is the only writer of ``out`` in a step, so the step's first write may replace
+    what ``out`` holds (see ``grouped_gemm_variable_k_accum_impl``, the bf16 op). ``grouped_gemm_fp8`` does not ask
+    for it."""
+    may_store = grad_ownership.first_write_stores(out, allow_overwrite)
+    stored = dispatch_fp8.grouped_gemm_fp8_variable_k_into(
+        a,
+        b,
+        a_scales,
+        b_scales,
+        group_lens,
+        group_offs,
+        trans_a,
+        trans_b,
+        trans_c,
+        out_dtype,
+        ScalingGranularity(granularity),
+        out,
+        num_cu,
+        may_store=may_store,
+    )
+    if stored:
+        grad_ownership.record_overwrite(out, first_write=True)
+
+
+@grouped_gemm_fp8_variable_k_accum_impl.register_fake
+def grouped_gemm_fp8_variable_k_accum_impl_meta(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scales: torch.Tensor,
+    b_scales: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
+    trans_a: bool,
+    trans_b: bool,
+    trans_c: bool,
+    out_dtype: torch.dtype,
+    granularity: int,
+    num_cu: int | None,
+    out: torch.Tensor,
+    allow_overwrite: bool = False,
+) -> None:
+    assert a.dim() == 2, f"a must be 2D, got {a.shape}"
+    assert b.dim() == 2, f"b must be 2D, got {b.shape}"
+    assert out.dim() == 3, f"out must be 3D, got {out.shape}"
+    return None
+
+
 def _grouped_gemm_fp8_variable_k_impl_wrapper(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -59,7 +265,6 @@ def _grouped_gemm_fp8_variable_k_impl_wrapper(
     out_dtype: torch.dtype,
     granularity: int,
     num_cu: Optional[int],
-    default_backend: int,
     inplace_add_to_out: bool = False,
     out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
@@ -75,7 +280,6 @@ def _grouped_gemm_fp8_variable_k_impl_wrapper(
         out_dtype=out_dtype,
         granularity=granularity,
         num_cu=num_cu,
-        default_backend=default_backend,
     )
 
     if not inplace_add_to_out:
@@ -151,7 +355,6 @@ class FP8GroupedGemmRowFunc(torch.autograd.Function):
             out_dtype=out_dtype,
             granularity=config.granularity.value,
             num_cu=num_cu,
-            default_backend=default_grouped_fp8_backend(),
         )
 
         # Col-wise trans cache for backward. If the caller pre-quantized this
@@ -225,7 +428,6 @@ class FP8GroupedGemmRowFunc(torch.autograd.Function):
             out_dtype=ctx.out_dtype,
             granularity=ctx.config.granularity.value,
             num_cu=ctx.num_cu,
-            default_backend=default_grouped_fp8_backend(),
         )
 
         # grad_out col-wise (axis=-2) for grad_b
@@ -251,7 +453,6 @@ class FP8GroupedGemmRowFunc(torch.autograd.Function):
             out_dtype=ctx.out_dtype,
             granularity=ctx.config.granularity.value,
             num_cu=ctx.num_cu,
-            default_backend=default_grouped_fp8_backend(),
         )
 
         return (
@@ -339,7 +540,6 @@ class FP8GroupedGemmTensorFunc(torch.autograd.Function):
             out_dtype=out_dtype,
             granularity=config.granularity.value,
             num_cu=num_cu,
-            default_backend=default_grouped_fp8_backend(),
         )
 
         ctx.save_for_backward(
@@ -391,7 +591,6 @@ class FP8GroupedGemmTensorFunc(torch.autograd.Function):
             out_dtype=ctx.out_dtype,
             granularity=ctx.config.granularity.value,
             num_cu=ctx.num_cu,
-            default_backend=default_grouped_fp8_backend(),
         )
 
         grad_b = _grouped_gemm_fp8_variable_k_impl_wrapper(
@@ -407,7 +606,6 @@ class FP8GroupedGemmTensorFunc(torch.autograd.Function):
             out_dtype=ctx.out_dtype,
             granularity=ctx.config.granularity.value,
             num_cu=ctx.num_cu,
-            default_backend=default_grouped_fp8_backend(ctx.fuse_bgrad_accum),
             inplace_add_to_out=ctx.fuse_bgrad_accum,
             out=ctx.main_grad,
         )
@@ -428,7 +626,7 @@ class FP8GroupedGemmTensorFunc(torch.autograd.Function):
 
 
 class FP8GroupedGemmMXFunc(torch.autograd.Function):
-    """MXFP8 grouped GEMM autograd (MX_BLOCKWISE), on the FlyDSL Kernel Cells.
+    """MXFP8 grouped GEMM autograd (MX_BLOCKWISE).
 
     A / grad_out use grouped dual-quant (padded
     per-group M, dense E8M0 scale); B uses per-group dual-quant.  fwd / dgrad
@@ -570,7 +768,6 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             out_dtype=out_dtype,
             granularity=ScalingGranularity.MX_BLOCKWISE.value,
             num_cu=num_cu,
-            default_backend=BackendType.FLYDSL.value,
             group_offs_out=group_offs,
             b_k_blocked=b_row_k_blocked,
         )
@@ -635,15 +832,12 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             out_dtype=ctx.out_dtype,
             granularity=ScalingGranularity.MX_BLOCKWISE.value,
             num_cu=ctx.num_cu,
-            default_backend=BackendType.FLYDSL.value,
             group_offs_out=group_offs,
             b_k_blocked=ctx.b_col_k_blocked,
         )
         grad_a = grad_a[: ctx.total_m]
 
         # wgrad: grad_b[g] = grad_out_col[g] @ a_col[g]^T  (variable-K over colwise-128 M_g)
-        # FlyDSL on both paths: its beta=1 epilogue accumulates into a bf16/fp16/fp32
-        # main_grad (fp32 is what Megatron allocates by default).
         grad_b = _grouped_gemm_fp8_variable_k_impl_wrapper(
             grad_out_t_fp8,
             a_fp8_col,
@@ -657,7 +851,6 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             out_dtype=ctx.out_dtype,
             granularity=ScalingGranularity.MX_BLOCKWISE.value,
             num_cu=ctx.num_cu,
-            default_backend=BackendType.FLYDSL.value,
             inplace_add_to_out=ctx.fuse_bgrad_accum,
             out=ctx.main_grad,
         )

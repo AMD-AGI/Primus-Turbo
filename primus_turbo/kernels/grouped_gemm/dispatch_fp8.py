@@ -4,28 +4,42 @@
 # See LICENSE for license information.
 ###############################################################################
 
+"""The grouped GEMM for FP8 operands (tensorwise, rowwise and MXFP8 scales), one GEMM per expert of a mixture of
+experts: which kernel runs a call. The operands come quantized, as codes and inverse scales.
+
+- :func:`grouped_gemm_fp8`: ``out[rows of g] = a[rows of g] @ op(b[g])``, the forward and the gradient of ``a``;
+- :func:`grouped_gemm_fp8_variable_k`: one product per group over its own contraction length, the gradient of
+  the weights;
+- :func:`grouped_gemm_fp8_variable_k_into`: the same, added to ``out``, or stored where the caller allows it.
+
+``kernels/grouped_gemm/dispatch.py`` is the bf16 counterpart. One expert is not special here: its rows run through
+the same kernels.
+"""
+
 import torch
 
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
-from primus_turbo.common.device import device_arch
+from primus_turbo.common.device import arch_of, build_ck, is_gfx950, is_gfx1250
+from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, float8_e5m2
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
+from primus_turbo.kernels.gemm.dispatch_fp8 import mx1250_only_flydsl, mx1250_operands_ok, mx1250_out_ok
 from primus_turbo.kernels.grouped_gemm.dispatch import HIPBLASLT_WAITS, GroupedDispatcher, library_default
-from primus_turbo.pytorch.core import grad_ownership
-from primus_turbo.pytorch.core.low_precision import (
-    ScalingGranularity,
-    float8_e4m3,
-    float8_e5m2,
-)
-from primus_turbo.pytorch.core.utils import (
-    build_ck,
-    is_gfx950,
-    is_gfx1250,
-)
-from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import (
-    mx1250_operands_ok,
-    mx1250_out_ok,
-)
+
+__all__ = [
+    "adds_mx_into",
+    "grouped_gemm_fp8",
+    "grouped_gemm_fp8_variable_k",
+    "grouped_gemm_fp8_variable_k_into",
+]
+
+
+def _default(a: torch.Tensor, granularity: ScalingGranularity, accumulate: bool = False) -> BackendChoice:
+    """The default backend: the FlyDSL Cells for MXFP8, which no other backend runs, and a library elsewhere."""
+    if granularity == ScalingGranularity.MX_BLOCKWISE:
+        return BackendChoice(backend=BackendType.FLYDSL)
+    return BackendChoice(backend=library_default(arch_of(a.device.index), accumulate))
+
 
 _COMMON_SUPPORTED_DTYPES = (
     (float8_e4m3, float8_e4m3, torch.float16),
@@ -539,6 +553,7 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
         num_cu: int | None,
         inplace_add_to_out: bool = False,
         out: torch.Tensor | None = None,
+        may_store: bool = False,
         **kwargs,
     ):
         # trans_c swaps which operand is lhs (output transpose)
@@ -560,7 +575,7 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
                 return out
             # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's slice
             # becomes zero) without reading it back; the later ones accumulate.
-            store = kwargs.get("may_store", False) and out.dtype == torch.float32
+            store = may_store and out.dtype == torch.float32
             grouped_gemm_variable_k_into(*operands, out, accumulate=not store)
             return store
 
@@ -608,6 +623,8 @@ class GroupedGEMMFP8VariableKKernelDispatcher(GroupedDispatcher):
         out_dtype,
         granularity,
         num_cu,
+        inplace_add_to_out=False,
+        out=None,
         **kwargs,
     ):
         bs = group_lens.shape[0]
@@ -620,16 +637,20 @@ class GroupedGEMMFP8VariableKKernelDispatcher(GroupedDispatcher):
         return (*key, _scale_layout(a_scales, b_scales))
 
 
-def default_grouped_fp8_backend(accumulate: bool = False) -> int:
-    """The default backend of the tensorwise and rowwise grouped FP8 GEMMs, as a ``BackendType`` value."""
-    return library_default(device_arch(), accumulate).value
+# ---- the calls ----
 
 
-_torch_custom_op_wrapper = torch.library.custom_op
+def _pinned() -> BackendChoice | None:
+    return GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
 
 
-@_torch_custom_op_wrapper("primus_turbo::grouped_gemm_fp8_impl", mutates_args=(), device_types="cuda")
-def grouped_gemm_fp8_impl(
+def adds_mx_into(out: torch.Tensor) -> bool:
+    """``kernels/gemm/dispatch_fp8.adds_mx_into`` of the grouped GEMM: the same outs, with this operator's
+    settings."""
+    return mx1250_only_flydsl(_pinned()) and mx1250_out_ok(out.shape, None, True, out)
+
+
+def grouped_gemm_fp8(
     a: torch.Tensor,
     b: torch.Tensor,
     a_scales: torch.Tensor,
@@ -639,17 +660,19 @@ def grouped_gemm_fp8_impl(
     trans_a: bool,
     trans_b: bool,
     out_dtype: torch.dtype,
-    granularity: int,
-    num_cu: int | None,
-    default_backend: int,
+    granularity: ScalingGranularity,
+    num_cu: int | None = None,
     group_offs_out: torch.Tensor | None = None,
     b_k_blocked: bool = False,
 ) -> torch.Tensor:
-    default_backend_choice = BackendChoice(backend=BackendType(default_backend))
-    user_backend_choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
-    granularity_enum = ScalingGranularity(granularity)
+    """``out[rows of g] = a[rows of g] @ op(b[g])``: ``a`` ``[M, K]``, ``b`` ``[G, N, K]`` when ``trans_b``, else
+    ``[G, K, N]``; ``out`` ``[M, N]``, zero in the rows past the last group.
 
-    kwargs = dict(
+    ``group_offs_out``: where each group starts in ``out``, when ``a`` is padded per group and ``out`` is not (MXFP8).
+    ``b_k_blocked``: ``b``'s codes are stored in blocks along K, a layout of gfx950's MXFP8 Cell."""
+    out = GroupedGEMMFP8KernelDispatcher.dispatch(
+        _default(a, granularity),
+        _pinned(),
         a=a,
         b=b,
         a_scales=a_scales,
@@ -659,24 +682,17 @@ def grouped_gemm_fp8_impl(
         trans_a=trans_a,
         trans_b=trans_b,
         out_dtype=out_dtype,
-        granularity=granularity_enum,
+        granularity=granularity,
         num_cu=num_cu,
         group_offs_out=group_offs_out,
         b_k_blocked=b_k_blocked,
     )
-
-    out = GroupedGEMMFP8KernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
-    # Over-allocated output: zero the unwritten tail past the tight write bound
-    # (group_offs_out for MX; group_offs otherwise) so the caller's [:total_m]
-    # slice never exposes uninitialized rows.
-    out = grouped_gemm_output_tail_kernel(out, group_offs_out if group_offs_out is not None else group_offs)
-    return out
+    # Over-allocated output: zero the unwritten tail past the tight write bound (group_offs_out for MX, group_offs
+    # otherwise), so the caller's [:total_m] slice never exposes uninitialized rows.
+    return grouped_gemm_output_tail_kernel(out, group_offs_out if group_offs_out is not None else group_offs)
 
 
-@_torch_custom_op_wrapper(
-    "primus_turbo::grouped_gemm_fp8_variable_k_impl", mutates_args=(), device_types="cuda"
-)
-def grouped_gemm_fp8_variable_k_impl(
+def grouped_gemm_fp8_variable_k(
     a: torch.Tensor,
     b: torch.Tensor,
     a_scales: torch.Tensor,
@@ -687,15 +703,15 @@ def grouped_gemm_fp8_variable_k_impl(
     trans_b: bool,
     trans_c: bool,
     out_dtype: torch.dtype,
-    granularity: int,
-    num_cu: int | None,
-    default_backend: int,
+    granularity: ScalingGranularity,
+    num_cu: int | None = None,
 ) -> torch.Tensor:
-    default_backend_choice = BackendChoice(backend=BackendType(default_backend))
-    user_backend_choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
-    granularity_enum = ScalingGranularity(granularity)
-
-    kwargs = dict(
+    """``out[g] = op(a of g) @ op(b of g)``, each transposed when ``trans_c``: ``a`` and ``b`` hold the units each group
+    contracts over, as rows (``trans_a``, not ``trans_b``: ``a.T @ b``) or, for MXFP8, as columns (neither:
+    ``a @ b.T``)."""
+    return GroupedGEMMFP8VariableKKernelDispatcher.dispatch(
+        _default(a, granularity),
+        _pinned(),
         a=a,
         b=b,
         a_scales=a_scales,
@@ -706,19 +722,12 @@ def grouped_gemm_fp8_variable_k_impl(
         trans_b=trans_b,
         trans_c=trans_c,
         out_dtype=out_dtype,
-        granularity=granularity_enum,
+        granularity=granularity,
         num_cu=num_cu,
     )
 
-    return GroupedGEMMFP8VariableKKernelDispatcher.dispatch(
-        default_backend_choice, user_backend_choice, **kwargs
-    )
 
-
-@_torch_custom_op_wrapper(
-    "primus_turbo::grouped_gemm_fp8_variable_k_accum_impl", mutates_args={"out"}, device_types="cuda"
-)
-def grouped_gemm_fp8_variable_k_accum_impl(
+def grouped_gemm_fp8_variable_k_into(
     a: torch.Tensor,
     b: torch.Tensor,
     a_scales: torch.Tensor,
@@ -729,28 +738,20 @@ def grouped_gemm_fp8_variable_k_accum_impl(
     trans_b: bool,
     trans_c: bool,
     out_dtype: torch.dtype,
-    granularity: int,
-    num_cu: int | None,
-    default_backend: int,
+    granularity: ScalingGranularity,
     out: torch.Tensor,
-    allow_overwrite: bool = False,
-) -> None:
-    """Variable-K grouped FP8 GEMM that accumulates into ``out`` instead of returning.
+    num_cu: int | None = None,
+    may_store: bool = False,
+) -> bool:
+    """:func:`grouped_gemm_fp8_variable_k` added to ``out``, in one kernel.
 
-    Computes ``out += A^T @ B`` per group, folding the accumulation into the GEMM
-    epilogue (beta=1).
-
-    When the expert-wgrad caller opts in (``allow_overwrite``) and
-    ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, gfx1250's MXFP8 kernel replaces an fp32
-    ``out`` (beta=0) on the first write of a step and accumulates on the later ones; that
-    write is recorded for Primus's selective gradient-buffer clear (``core.grad_ownership``).
-    The other backends keep beta=1, and none of them takes the operand layout of that kernel.
-    """
-    default_backend_choice = BackendChoice(backend=BackendType(default_backend))
-    user_backend_choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
-    granularity_enum = ScalingGranularity(granularity)
-
-    kwargs = dict(
+    ``may_store``: ``out`` holds nothing the caller needs, so a kernel may store the product instead, which saves
+    reading ``out``. Returns whether it did: ``True`` says that every element of ``out`` was replaced, ``False``
+    that the product was added to what was there. Only gfx1250's MXFP8 Cell stores, and no other backend takes the
+    layout of its operands, so every write of one ``out`` runs there."""
+    return GroupedGEMMFP8VariableKKernelDispatcher.dispatch(
+        _default(a, granularity, accumulate=True),
+        _pinned(),
         a=a,
         b=b,
         a_scales=a_scales,
@@ -761,112 +762,9 @@ def grouped_gemm_fp8_variable_k_accum_impl(
         trans_b=trans_b,
         trans_c=trans_c,
         out_dtype=out_dtype,
-        granularity=granularity_enum,
+        granularity=granularity,
         num_cu=num_cu,
         inplace_add_to_out=True,
         out=out,
-        may_store=grad_ownership.first_write_stores(out, allow_overwrite),
+        may_store=may_store,
     )
-
-    # Auto-tune times the candidates on a scratch buffer (GroupedDispatcher._tuning_inputs).
-    stored = GroupedGEMMFP8VariableKKernelDispatcher.dispatch(
-        default_backend_choice, user_backend_choice, **kwargs
-    )
-    if stored:
-        grad_ownership.record_overwrite(out, first_write=True)
-
-
-@grouped_gemm_fp8_variable_k_accum_impl.register_fake
-def grouped_gemm_fp8_variable_k_accum_impl_meta(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    a_scales: torch.Tensor,
-    b_scales: torch.Tensor,
-    group_lens: torch.Tensor,
-    group_offs: torch.Tensor,
-    trans_a: bool,
-    trans_b: bool,
-    trans_c: bool,
-    out_dtype: torch.dtype,
-    granularity: int,
-    num_cu: int | None,
-    default_backend: int,
-    out: torch.Tensor,
-    allow_overwrite: bool = False,
-) -> None:
-    assert a.dim() == 2, f"a must be 2D, got {a.shape}"
-    assert b.dim() == 2, f"b must be 2D, got {b.shape}"
-    assert out.dim() == 3, f"out must be 3D, got {out.shape}"
-    return None
-
-
-@grouped_gemm_fp8_impl.register_fake
-def grouped_gemm_fp8_impl_meta(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    a_scales: torch.Tensor,
-    b_scales: torch.Tensor,
-    group_lens: torch.Tensor,
-    group_offs: torch.Tensor,
-    trans_a: bool,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    granularity: int,
-    num_cu: int | None,
-    default_backend: int,
-    group_offs_out: torch.Tensor | None = None,
-    b_k_blocked: bool = False,
-) -> torch.Tensor:
-    assert a.dim() == 2, f"a must be 2D, got {a.shape}"
-    assert b.dim() == 3, f"b must be 3D, got {b.shape}"
-    assert a.dtype in [float8_e4m3, float8_e5m2], f"a must be fp8, got {a.dtype}"
-    assert b.dtype in [float8_e4m3, float8_e5m2], f"b must be fp8, got {b.dtype}"
-    assert out_dtype in [
-        torch.float16,
-        torch.bfloat16,
-    ], f"out_dtype must be float16 or bfloat16, got {out_dtype}"
-    assert trans_a == False, "Only trans_a=False is supported."
-
-    m = a.shape[1] if trans_a else a.shape[0]
-    n = b.shape[-2] if trans_b else b.shape[-1]
-    return torch.empty((m, n), device=a.device, dtype=out_dtype)
-
-
-@grouped_gemm_fp8_variable_k_impl.register_fake
-def grouped_gemm_fp8_variable_k_impl_meta(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    a_scales: torch.Tensor,
-    b_scales: torch.Tensor,
-    group_lens: torch.Tensor,
-    group_offs: torch.Tensor,
-    trans_a: bool,
-    trans_b: bool,
-    trans_c: bool,
-    out_dtype: torch.dtype,
-    granularity: int,
-    num_cu: int | None,
-    default_backend: int,
-) -> torch.Tensor:
-    assert a.dim() == 2, f"a must be 2D, got {a.shape}"
-    assert b.dim() == 2, f"b must be 2D, got {b.shape}"
-    assert a.dtype in [float8_e4m3, float8_e5m2], f"a must be fp8, got {a.dtype}"
-    assert b.dtype in [float8_e4m3, float8_e5m2], f"b must be fp8, got {b.dtype}"
-    assert out_dtype in [
-        torch.float16,
-        torch.bfloat16,
-    ], f"out_dtype must be float16 or bfloat16, got {out_dtype}"
-
-    bs = group_lens.shape[0]
-    if ScalingGranularity(granularity) == ScalingGranularity.MX_BLOCKWISE:
-        # MX wgrad: C[g] (OUT_M, OUT_N) = lhs[:,g] @ rhs[:,g]^T, lhs/rhs swapped by
-        # trans_c (matches the eager path). Output (G, OUT_M, OUT_N).
-        lhs, rhs = (b, a) if trans_c else (a, b)
-        return torch.empty((bs, lhs.shape[0], rhs.shape[0]), device=a.device, dtype=out_dtype)
-
-    assert trans_a and not trans_b, "Only trans_a=True and trans_b=False are supported."
-    m = a.shape[1] if trans_a else a.shape[0]
-    n = b.shape[-2] if trans_b else b.shape[-1]
-    if trans_c:
-        m, n = n, m
-    return torch.empty((bs, m, n), device=a.device, dtype=out_dtype)

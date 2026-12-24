@@ -4,33 +4,32 @@
 # See LICENSE for license information.
 ###############################################################################
 
-from typing import Tuple
+"""The dense GEMM for MXFP4 operands: which kernel runs a call.
+
+:func:`gemm_fp4` returns the product and :func:`gemm_fp4_add` adds it to a tensor. The operands come quantized, as
+packed codes and E8M0 inverse scales, raw or already in AITER's layout (``preshuffled``). The caller may name a
+backend to try first (``preferred``, a user's ``Float4QuantConfig.default_backend``).
+"""
 
 import torch
 
 from primus_turbo.common.aiter_utils import get_aiter
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
-from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
-from primus_turbo.pytorch.core.low_precision import ScalingGranularity, float4_e2m1fn_x2
-from primus_turbo.pytorch.core.utils import is_gfx942, is_gfx950
+from primus_turbo.common.device import is_gfx942, is_gfx950
+from primus_turbo.common.low_precision import ScalingGranularity, float4_e2m1fn_x2
+from primus_turbo.kernels._dispatch import (
+    AutoKernelDispatcher,
+    BackendEntry,
+    KernelBackend,
+    TuneCache,
+)
+from primus_turbo.kernels.gemm.dispatch import get_gemm_logical_shape
+
+__all__ = ["FP4_GEMM_MAX_OUT_BYTES", "fp4_gemm_out_fits", "gemm_fp4", "gemm_fp4_add"]
 
 
 def ceil_div(a, b):
     return (a + b - 1) // b
-
-
-def get_gemm_logical_shape(
-    a: torch.Tensor, b: torch.Tensor, trans_a: bool, trans_b: bool
-) -> Tuple[int, int, int]:
-    assert a.ndim == 2 and b.ndim == 2, (
-        f"Expected both a and b to be 2D tensors, but got a.ndim={a.ndim}, b.ndim={b.ndim}"
-    )
-    M = a.shape[1] if trans_a else a.shape[0]
-    Ka = a.shape[0] if trans_a else a.shape[1]
-    Kb = b.shape[1] if trans_b else b.shape[0]
-    N = b.shape[0] if trans_b else b.shape[1]
-    assert Ka == Kb, f"GEMM K mismatch: a has K={Ka}, b has K={Kb}"
-    return M, N, Ka
 
 
 _COMMON_SUPPORTED_DTYPES = (
@@ -298,15 +297,13 @@ class GEMMFP4KernelDispatcher(AutoKernelDispatcher):
         granularity,
         preshuffled=False,
         inplace_add_to_out=False,
+        out=None,
         **kwargs,
     ):
         m, n, k = get_gemm_logical_shape(a, b, trans_a, trans_b)
         # An fp4 row is K/2 bytes, so whether it starts on a 128-byte line is the caller's
         # allocation to decide, and the backends do not pay for the misaligned case equally.
         # Same logical shape, two allocations, two answers -- so the stride is part of the key.
-        # Not every backend carries the beta=1 epilogue, so a choice tuned for the
-        # plain GEMM must not be reused for the accumulating one (a cache hit skips
-        # can_handle and would call a backend that ignores `out`).
         return (
             m,
             n,
@@ -325,11 +322,13 @@ class GEMMFP4KernelDispatcher(AutoKernelDispatcher):
         )
 
 
-_FP4_BACKEND_FOR_SHAPE: dict = {}
+def _default(preshuffled: bool, preferred: BackendType | None) -> BackendChoice:
+    """The default backend: the caller's ``preferred`` one, else AITER for operands in its layout, which hipBLASLt
+    refuses, and hipBLASLt for raw ones."""
+    return BackendChoice(backend=preferred or (BackendType.AITER if preshuffled else BackendType.HIPBLASLT))
 
 
-@torch.library.custom_op("primus_turbo::gemm_fp4_impl", mutates_args=(), device_types="cuda")
-def gemm_fp4_impl(
+def gemm_fp4(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
     trans_a: bool,
@@ -338,15 +337,14 @@ def gemm_fp4_impl(
     trans_b: bool,
     out_dtype: torch.dtype,
     trans_c: bool,
-    granularity: int,
-    default_backend: int,
+    granularity: ScalingGranularity,
+    preferred: BackendType | None = None,
     preshuffled: bool = False,
 ) -> torch.Tensor:
-    default_backend_choice = BackendChoice(backend=BackendType(default_backend))
-    user_backend_choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
-    granularity_enum = ScalingGranularity(granularity)
-
-    kwargs = dict(
+    """``op(a) @ op(b)`` in ``out_dtype``, transposed when ``trans_c``."""
+    return GEMMFP4KernelDispatcher.dispatch(
+        _default(preshuffled, preferred),
+        GlobalBackendManager.get_gemm_backend(PrecisionType.FP4),
         a=a,
         b=b,
         a_scale_inv=a_scale_inv,
@@ -355,15 +353,12 @@ def gemm_fp4_impl(
         trans_a=trans_a,
         trans_b=trans_b,
         trans_c=trans_c,
-        granularity=granularity_enum,
+        granularity=granularity,
         preshuffled=preshuffled,
     )
 
-    return GEMMFP4KernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
 
-
-@gemm_fp4_impl.register_fake
-def gemm_fp4_impl_meta(
+def gemm_fp4_add(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
     trans_a: bool,
@@ -372,41 +367,16 @@ def gemm_fp4_impl_meta(
     trans_b: bool,
     out_dtype: torch.dtype,
     trans_c: bool,
-    granularity: int,
-    default_backend: int,
-    preshuffled: bool = False,
-) -> torch.Tensor:
-    m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
-    if trans_c:
-        m, n = n, m
-    return torch.empty(m, n, dtype=out_dtype, device=a.device)
-
-
-@torch.library.custom_op("primus_turbo::gemm_fp4_accum_impl", mutates_args={"out"}, device_types="cuda")
-def gemm_fp4_accum_impl(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool,
-    granularity: int,
+    granularity: ScalingGranularity,
     out: torch.Tensor,
-    default_backend: int,
+    preferred: BackendType | None = None,
     preshuffled: bool = False,
 ) -> None:
-    """Dense FP4 GEMM that accumulates into ``out`` instead of returning.
-
-    Computes ``out += op(A) @ op(B)``, folding the accumulation into the GEMM
-    epilogue (beta=1)
-    """
-    default_backend_choice = BackendChoice(backend=BackendType(default_backend))
-    user_backend_choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
-    granularity_enum = ScalingGranularity(granularity)
-
-    kwargs = dict(
+    """``out += op(a) @ op(b)`` (transposed when ``trans_c``) in one kernel, its epilogue at beta=1: hipBLASLt's.
+    Another backend does not take the call: pinned, it raises, and auto-tune leaves it out."""
+    GEMMFP4KernelDispatcher.dispatch(
+        _default(preshuffled, preferred),
+        GlobalBackendManager.get_gemm_backend(PrecisionType.FP4),
         a=a,
         b=b,
         a_scale_inv=a_scale_inv,
@@ -415,40 +385,8 @@ def gemm_fp4_accum_impl(
         trans_a=trans_a,
         trans_b=trans_b,
         trans_c=trans_c,
-        granularity=granularity_enum,
+        granularity=granularity,
         preshuffled=preshuffled,
         inplace_add_to_out=True,
         out=out,
     )
-
-    # The tuner benchmarks a backend by launching it repeatedly, so letting it tune on
-    # the caller's buffer would accumulate the wgrad once per warmup and timing
-    # iteration. Prime the cache on a scratch buffer first: the tune key ignores `out`,
-    # so the dispatch below hits that cache and runs exactly once on the real buffer.
-    # Zeroed, not empty -- beta=1 reads the buffer back and NaNs would skew the timings.
-    if GlobalBackendManager.auto_tune_enabled() and not GEMMFP4KernelDispatcher._is_graph_capturing():
-        GEMMFP4KernelDispatcher.tune(**{**kwargs, "out": torch.zeros_like(out)})
-
-    GEMMFP4KernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
-
-
-@gemm_fp4_accum_impl.register_fake
-def gemm_fp4_accum_impl_meta(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool,
-    granularity: int,
-    out: torch.Tensor,
-    default_backend: int,
-    preshuffled: bool = False,
-) -> None:
-    m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
-    if trans_c:
-        m, n = n, m
-    assert tuple(out.shape) == (m, n), f"out shape {tuple(out.shape)} must equal {(m, n)}"
-    return None

@@ -19,6 +19,7 @@ import torch
 import torch._dynamo.testing
 
 import primus_turbo.common.envs as _envs
+from primus_turbo.kernels.gemm.dispatch_fp4 import GEMMFP4KernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -53,7 +54,6 @@ from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fi
 )
 
 _gemm_fp8_module = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
-_gemm_fp4_impl_module = importlib.import_module("primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl")
 _low_precision_module = importlib.import_module("primus_turbo.pytorch.core.low_precision")
 
 _SHAPES = [(512, 768, 1024), (256, 1536, 512), (1024, 512, 2048)]  # M, N, K: non-square on purpose
@@ -322,7 +322,7 @@ def test_size_check_reads_the_layout_first():
 
 def test_fp4_backends_refuse_outputs_of_2p31_elements():
     """hipBLASLt and AITER refuse an FP4 GEMM whose output has 2**31 elements or more."""
-    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as impl
+    from primus_turbo.kernels.gemm import dispatch_fp4 as impl
 
     def ops(m, n, k=8192):
         a = torch.empty((m, k // 2), dtype=torch.float4_e2m1fn_x2, device="meta")
@@ -975,7 +975,7 @@ def test_strict_dispatch_holds_for_the_backward_under_compile(dispatch_state, mo
     of running them on another library (under CUDA graphs as well, before anything is recorded); without it
     they fall back and the dispatch report records it."""
     _require_traced()
-    aiter = _gemm_fp4_impl_module.GEMMFP4KernelDispatcher._backends[BackendType.AITER].impl
+    aiter = GEMMFP4KernelDispatcher._backends[BackendType.AITER].impl
     monkeypatch.setattr(aiter, "can_handle", staticmethod(lambda **kwargs: False))
     config = _mx8_fp4_bwd(Float4QuantConfig(default_backend=BackendType.AITER))
     x0, w0, dy = _inputs(512, 768, 1024, seed=53)

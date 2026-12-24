@@ -10,6 +10,8 @@ from typing import Optional
 
 import torch
 
+from primus_turbo.kernels.gemm import dispatch_fp8
+from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.pytorch.core.low_precision import (
     Format,
@@ -34,17 +36,10 @@ def _mx1250_choice(grouped: bool):
 
 
 def mx1250_main_grad_ok(grouped: bool, main_grad) -> bool:
-    """Whether gfx1250's MXFP8 wgrad adds into ``main_grad`` in its epilogue: a tensor its FlyDSL kernels take
-    (``mx1250_out_ok``: bf16 / fp32, contiguous, 16-byte aligned), with FlyDSL the backend that runs (no other
-    pinned) and no per-op auto-tune request, whose tuner would time the accumulating GEMM on ``main_grad`` itself.
-    """
-    from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import mx1250_out_ok
-
-    choice = _mx1250_choice(grouped)
-    ok = choice is None or (choice.backend in (None, BackendType.FLYDSL) and not choice.auto_tune)
-    return (
-        ok and isinstance(main_grad, torch.Tensor) and mx1250_out_ok(main_grad.shape, None, True, main_grad)
-    )
+    """Whether gfx1250's MXFP8 wgrad adds into ``main_grad`` in its epilogue: the (grouped) GEMM's answer
+    (``adds_mx_into``)."""
+    dispatch = dispatch_grouped_fp8 if grouped else dispatch_fp8
+    return isinstance(main_grad, torch.Tensor) and dispatch.adds_mx_into(main_grad)
 
 
 def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu_width=None):
