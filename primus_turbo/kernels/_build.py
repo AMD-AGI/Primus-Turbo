@@ -114,8 +114,10 @@ def _third_party_paths(cell):
     return sorted({m for text in steps(cell) + scripts for m in _THIRD_PARTY.findall(text)})
 
 
-@functools.lru_cache(maxsize=None)
 def _tree_hash(directory):
+    """sha256 of the names and contents of the files under a directory, or of the one file it names."""
+    if Path(directory).is_file():
+        return hashlib.sha256(Path(directory).read_bytes()).hexdigest()
     digest = hashlib.sha256()
     for path in sorted(p for p in Path(directory).rglob("*") if p.is_file()):
         digest.update(path.relative_to(directory).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
@@ -123,12 +125,14 @@ def _tree_hash(directory):
 
 
 def third_party(cell):
-    """``{path: sha256}`` of the third-party sources a Cell is built from, by content, so that an
+    """``{path: sha256}`` of the third-party directories and files a Cell is built from, by content, so that an
     edited or updated submodule counts; None for one that is not here (an installed package, a
-    submodule that is not checked out)."""
+    submodule that is not checked out). Every call reads the files: a process that lives long (a coding
+    agent) edits them between two builds."""
     root = cell.root.parent / "3rdparty"
-    present = {p: (root / p).is_dir() and any((root / p).iterdir()) for p in _third_party_paths(cell)}
-    return {p: _tree_hash(root / p) if here else None for p, here in present.items()}
+    paths = {p: root / p for p in _third_party_paths(cell)}
+    present = {p: d.is_file() or (d.is_dir() and any(d.iterdir())) for p, d in paths.items()}
+    return {p: _tree_hash(d) if present[p] else None for p, d in paths.items()}
 
 
 def _harness(cell):
@@ -158,10 +162,35 @@ def external(cell):
     }
 
 
+class _Inputs:
+    """What one build or one look for a build of a Cell starts from, each part read once, when it is
+    first asked for. The key, the search in the cache and the metadata of a build are of the same
+    reading. Make a new one for every build and every query, never keep one."""
+
+    def __init__(self, cell):
+        self.cell = cell
+
+    @functools.cached_property
+    def source(self):
+        return source_hash(self.cell)
+
+    @functools.cached_property
+    def external(self):
+        return external(self.cell)
+
+    @property
+    def third_party(self):
+        return self.external["third_party"]
+
+    @functools.cached_property
+    def key(self):
+        text = "\0".join((self.source, toolchain(), json.dumps(self.external, sort_keys=True)))
+        return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 def build_key(cell):
     """The name of a Cell's build: a hash of its source, the toolchain and ``external``."""
-    text = "\0".join((source_hash(cell), toolchain(), json.dumps(external(cell), sort_keys=True)))
-    return hashlib.sha256(text.encode()).hexdigest()[:16]
+    return _Inputs(cell).key
 
 
 def cache_dir():
@@ -172,12 +201,15 @@ def _complete(directory):
     return (Path(directory) / INFO).is_file()
 
 
-def _shipped(cell):
+def _shipped(inputs):
     """A build shipped inside the package (``<cell>/_built/*``) of the Cell's current source. The
     compiler is not asked: the machine that runs an installed package need not have the one that
     built it, or any. Third-party sources count where they are (a checkout), not where they are not."""
-    source, sources = source_hash(cell), {p: h for p, h in third_party(cell).items() if h is not None}
-    for info in sorted((cell.path / PREBUILT).glob(f"*/{INFO}")):
+    infos = sorted((inputs.cell.path / PREBUILT).glob(f"*/{INFO}"))
+    if not infos:
+        return None
+    source, sources = inputs.source, {p: h for p, h in inputs.third_party.items() if h is not None}
+    for info in infos:
         try:
             found = json.loads(info.read_text(encoding="utf-8"))
             used = found.get("external", {}).get("third_party", {})
@@ -191,20 +223,25 @@ def _shipped(cell):
 def built(cell):
     """The directory holding the current build of a Cell, or None: one shipped with the package
     first, then the cache (keyed by source and compiler)."""
-    shipped = _shipped(cell)
+    return _built(_Inputs(cell))
+
+
+def _built(inputs):
+    shipped = _shipped(inputs)
     if shipped is not None:
         return shipped
-    directory = cache_dir().joinpath(*cell.kernel_id.split("/")) / build_key(cell)
+    directory = cache_dir().joinpath(*inputs.cell.kernel_id.split("/")) / inputs.key
     return directory if _complete(directory) else None
 
 
 def available(cell):
     """Whether a Cell can be loaded here without being told more: it has no native code, or a
     current build of it, or a compiler and its third-party sources to build it with."""
-    if not steps(cell) or built(cell) is not None:
+    inputs = _Inputs(cell)
+    if not steps(cell) or _built(inputs) is not None:
         return True
     compiler = hipcc()
-    return bool(compiler) and os.path.isfile(compiler) and None not in third_party(cell).values()
+    return bool(compiler) and os.path.isfile(compiler) and None not in inputs.third_party.values()
 
 
 def environment(cell, out):
@@ -237,9 +274,12 @@ def build(cell, force=False, into=None):
     commands = steps(cell)
     if not commands:
         raise BuildError(f"{cell.kernel_id}: no build step in its manifest")
-    if not force and into is None and built(cell) is not None:
-        return built(cell)
-    key = build_key(cell)
+    inputs = _Inputs(cell)
+    if not force and into is None:
+        found = _built(inputs)
+        if found is not None:
+            return found
+    key = inputs.key
     parent = Path(into) if into is not None else cache_dir().joinpath(*cell.kernel_id.split("/"))
     final = parent / key
     if not force and _complete(final):
@@ -265,9 +305,10 @@ def build(cell, force=False, into=None):
                     raise BuildError(f"{cell.kernel_id}: build failed (exit {run.returncode}):\n{tail}")
         info = {
             "kernel": cell.kernel_id,
-            "source": source_hash(cell),
+            "key": key,
+            "source": inputs.source,
             "toolchain": toolchain(),
-            "external": external(cell),
+            "external": inputs.external,
             "commands": commands,
             "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
@@ -288,7 +329,7 @@ def build(cell, force=False, into=None):
 
 def library(cell, file):
     """The built library ``file`` of a Cell, loaded once per process (building it if needed)."""
-    out = built(cell) or build(cell)
+    out = build(cell)  # the current build where there is one
     path = (out / file).resolve()
     if not path.is_relative_to(out.resolve()) or not path.is_file():
         raise BuildError(f"{cell.kernel_id}: {file} is not a file of its build output {out}")

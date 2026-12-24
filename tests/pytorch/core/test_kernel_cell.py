@@ -1494,10 +1494,7 @@ def test_the_build_command_builds_cells_and_reports_failures(tmp_path, cache, ca
 
 
 def test_a_native_entry_is_built_and_loaded(tmp_path, cache):
-    compiler = next((c for c in ("cc", "gcc", "clang") if _build.shutil.which(c)), None)
-    if compiler is None:
-        pytest.skip("needs a C compiler")
-    cell = _native_cell(tmp_path, f'{compiler} -shared -fPIC src/k.c -o "$OUT/libk.so"')
+    cell = _native_cell(tmp_path, f'{_compiler()} -shared -fPIC src/k.c -o "$OUT/libk.so"')
     library = _build.library(cell, "libk.so")
     assert library.answer() == 42 and _build.library(cell, "libk.so") is library
     with pytest.raises(BuildError, match="not a file of its build output"):
@@ -1554,7 +1551,6 @@ def test_the_build_key_covers_what_comes_from_outside_the_cell(tmp_path, cache, 
     keys = {_build.build_key(cell)}
 
     def changed():
-        _build._tree_hash.cache_clear()  # content is read once per process
         key = _build.build_key(cell)
         assert key not in keys
         keys.add(key)
@@ -1576,6 +1572,86 @@ def test_the_build_key_covers_what_comes_from_outside_the_cell(tmp_path, cache, 
     monkeypatch.setenv("HIPCC", sys.executable)  # some compiler, but nothing to compile
     assert not kernels.available(cell)
     assert kernels.available(kernels.load(make_cell(root, "gemm/gfx950/python_only"), root))
+
+
+def _compiler():
+    """A C compiler of the host: the libraries of these tests are no kernels."""
+    compiler = next((c for c in ("cc", "gcc", "clang") if _build.shutil.which(c)), None)
+    if compiler is None:
+        pytest.skip("needs a C compiler")
+    return compiler
+
+
+def _cell_with_header(tmp_path, build, monkeypatch):
+    """A Cell whose build uses 3rdparty/lib/include, and that directory's header."""
+    monkeypatch.setattr(_build, "toolchain", lambda: "a compiler")
+    header = tmp_path / "3rdparty" / "lib" / "include" / "k.h"
+    header.parent.mkdir(parents=True)
+    header.write_text("#define K 1\n")
+    files = {"src/k.c": '#include "k.h"\nint answer(void) { return K; }\n'}
+    changes = {"abi": "c", "entry": "libk.so:answer", "build": build}
+    path = make_cell(tmp_path / "primus_turbo", "gemm/gfx950/outside", files=files, **changes)
+    return kernels.load(path, tmp_path / "primus_turbo"), header
+
+
+def test_an_edited_third_party_header_is_another_build_in_the_same_process(tmp_path, cache, monkeypatch):
+    """What a long-lived process sees: no restart, no force and no cache cleared by hand."""
+    runs = tmp_path / "runs"
+    command = f'{_compiler()} -shared -fPIC -I"$THIRD_PARTY/lib/include" src/k.c -o "$OUT/libk.so"'
+    cell, header = _cell_with_header(tmp_path, [command, f"echo run >> {runs}"], monkeypatch)
+    first, key = _build.build(cell), _build.build_key(cell)
+    assert _build.library(cell, "libk.so").answer() == 1
+    assert _build.build_key(cell) == key and _build.build(cell) == first == _build.built(cell)
+    assert runs.read_text().count("run") == 1  # nothing changed: the cached build
+
+    stat = header.stat()
+    header.write_text("#define K 2\n")
+    os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # the content counts, not size or time
+    assert _build.build_key(cell) != key and _build.built(cell) is None
+    assert _build.library(cell, "libk.so").answer() == 2  # an ordinary build, on demand
+    second = _build.build(cell)
+    assert second != first and _build.built(cell) == second and runs.read_text().count("run") == 2
+
+    header.write_text("#define K 1\n")  # the old content again is the old build
+    assert _build.build_key(cell) == key and _build.build(cell) == first
+    assert _build.library(cell, "libk.so").answer() == 1 and runs.read_text().count("run") == 2
+    (header.parent / "more.h").write_text("")  # a file that appears, and one that goes
+    more = _build.build_key(cell)
+    (header.parent / "more.h").rename(header.parent / "other.h")
+    assert len({key, more, _build.build_key(cell)}) == 3
+
+
+def test_a_third_party_file_that_a_build_names_counts_like_a_directory(tmp_path, cache, monkeypatch):
+    cell, header = _cell_with_header(
+        tmp_path, 'cp "$THIRD_PARTY/lib/include/k.h" "$OUT/libk.so"', monkeypatch
+    )
+    first = _build.build(cell)
+    assert set(_build.third_party(cell)) == {"lib/include/k.h"} and kernels.available(cell)
+    header.write_text("#define K 2\n")
+    assert (_build.build(cell) / "libk.so").read_text() == "#define K 2\n" != (first / "libk.so").read_text()
+    header.unlink()
+    assert _build.third_party(cell) == {"lib/include/k.h": None}
+
+
+def test_a_build_reads_the_third_party_sources_once(tmp_path, cache, monkeypatch):
+    """The key, the search and the metadata are of one reading, also when the sources change meanwhile."""
+    edit = 'cd "$THIRD_PARTY/lib/include"; echo "#define K 2" > k.h; touch "$OUT/libk.so"'
+    cell, header = _cell_with_header(tmp_path, edit, monkeypatch)
+    before, key = _build.third_party(cell), _build.build_key(cell)
+    read, tree_hash = [], _build._tree_hash
+    monkeypatch.setattr(_build, "_tree_hash", lambda d: (read.append(d), tree_hash(d))[1])
+    for force in (False, True):
+        header.write_text("#define K 1\n")
+        read.clear()
+        out = _build.build(cell, force=force)
+        assert read == [header.parent]
+        info = json.loads((out / _build.INFO).read_text())
+        assert info["key"] == key and info["external"]["third_party"] == before
+        assert _build.built(cell) is None  # the header is another one by now
+    for query in (_build.built, _build.available, _build.build_key):
+        read.clear()
+        query(cell)
+        assert read == [header.parent], query
 
 
 def test_evidence_is_the_validation_of_the_current_source_and_harness(tmp_path, capsys):
