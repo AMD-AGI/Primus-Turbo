@@ -5,9 +5,12 @@
 ###############################################################################
 
 """
-Parallel testing: ``pytest tests/pytorch/ -n 8`` runs each xdist worker on a GPU of its own.
+Parallel testing: ``pytest tests/pytorch/ -n 8`` runs each xdist worker on a GPU of its own. With
+``HIP_VISIBLE_DEVICES=2,3 pytest tests/pytorch/ -n 2`` the workers share out those GPUs and touch no other, so
+several test runs can go on at the same time.
 """
 
+import glob
 import importlib.util
 import os
 import re
@@ -16,12 +19,31 @@ import pytest
 
 import primus_turbo.common.envs as envs
 
+
+def _visible_gpus() -> list:
+    """The GPUs this run may use, as HIP_VISIBLE_DEVICES names them. Asks the driver and not the HIP runtime, which
+    reads that variable once, when it starts."""
+    given = os.environ.get("HIP_VISIBLE_DEVICES")
+    if given is not None:
+        return [gpu.strip() for gpu in given.split(",") if gpu.strip()]
+    given = os.environ.get("ROCR_VISIBLE_DEVICES")
+    if given is not None:  # HIP counts from 0 within these
+        return [str(i) for i, gpu in enumerate(g for g in given.split(",") if g.strip())]
+    count = 0
+    for path in glob.glob("/sys/class/kfd/kfd/topology/nodes/*/gpu_id"):
+        try:
+            with open(path) as f:
+                count += int(f.read() or 0) != 0  # 0: a CPU
+        except OSError:  # a GPU this container may not use
+            pass
+    return [str(i) for i in range(count)]
+
+
 # Assign each xdist worker to a separate GPU
 _worker_id = os.environ.get("PYTEST_XDIST_WORKER")
-if _worker_id is not None:
-    _num_gpus = 8  # TODO: hardcode.
-    _gpu_id = int(_worker_id.replace("gw", "")) % _num_gpus
-    os.environ["HIP_VISIBLE_DEVICES"] = str(_gpu_id)
+if _worker_id is not None and _visible_gpus():
+    _gpus = _visible_gpus()
+    os.environ["HIP_VISIBLE_DEVICES"] = _gpus[int(_worker_id.replace("gw", "")) % len(_gpus)]
 
 
 _TESTS_DIR = os.path.dirname(os.path.realpath(__file__))

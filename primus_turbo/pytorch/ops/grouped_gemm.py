@@ -252,7 +252,8 @@ def grouped_gemm(
         group_offs (torch.Tensor | None): Exclusive prefix-sum of group_lens, shape [G+1].
                                           If None, it will be computed internally.
         trans_b (bool): If True, treat each b[g] as transposed.
-        num_cu (int | None): Limit the number of CUs to use. None = default.
+        num_cu (int | None): A hint to the kernel to use at most this many CUs; one without such a limit
+            ignores it. None = default.
             Must be None when ``schedule="work_steal"`` -- the work-stealing
             kernel was designed and tested for full-device launches, and the
             heuristic / per-XCD slot layout assume the persistent grid spans

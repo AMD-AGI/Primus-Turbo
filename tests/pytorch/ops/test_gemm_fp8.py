@@ -1138,6 +1138,37 @@ def test_det_gemm_fp8_mx(request, det_seed, m, n, k, fmt, dtype, backend):
     )
 
 
+@pytest.mark.parametrize("granularity", [ScalingGranularity.TENSORWISE, ScalingGranularity.ROWWISE])
+def test_ck_refuses_the_shapes_it_computes_wrong(dispatch_state, granularity):
+    """CK writes wrong values for an N that is no multiple of 8 and, for TN, an M that is none of 4: a pinned CK raises,
+    and auto-tune does not choose it."""
+    if not build_ck() or is_gfx1250():
+        pytest.skip("CK runs neither here nor in this build")
+    from primus_turbo.pytorch.ops.gemm.fp8 import GEMMFP8CKBackend
+
+    def takes(m, n, k, trans_a):
+        a = torch.empty((k, m) if trans_a else (m, k), dtype=torch.float8_e4m3fn, device="cuda")
+        b = torch.empty((k, n), dtype=torch.float8_e4m3fn, device="cuda")
+        return GEMMFP8CKBackend.can_handle(
+            a, None, trans_a, b, None, False, torch.bfloat16, False, granularity
+        )
+
+    assert takes(510, 512, 512, False) and takes(508, 512, 512, True)
+    assert not takes(512, 508, 512, False) and not takes(512, 508, 512, True)
+    assert not takes(510, 512, 512, True)
+
+    config = Float8QuantConfig(granularity=granularity)
+    a = torch.randn(512, 512, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(508, 512, dtype=torch.bfloat16, device="cuda")
+    GlobalBackendManager.set_auto_tune(True)
+    out = gemm_fp8(a, b, trans_b=True, config=config)
+    assert compute_snr(a.double() @ b.double().T, out.double()) > 28
+    GlobalBackendManager.reset()
+    GlobalBackendManager.set_gemm_backend(BackendType.CK, PrecisionType.FP8)
+    with pytest.raises(ValueError):
+        gemm_fp8(a, b, trans_b=True, config=config)
+
+
 _DET_SHAPES = [(255, 1024, 576), (1032, 4096, 1024), (2056, 2048, 2048)]
 
 

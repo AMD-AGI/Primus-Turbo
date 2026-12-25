@@ -344,6 +344,12 @@ class GEMMFP8CKBackend(KernelBackend):
         k = lhs.shape[0] if trans_lhs else lhs.shape[1]
         n = rhs.shape[0] if trans_rhs else rhs.shape[1]
 
+        # Measured on gfx950: outside these limits the kernel writes wrong or no values for part of
+        # the output, and other ones from run to run. They are the limits of the fp8_*_ck Cells.
+        supported &= n % 8 == 0
+        if trans_lhs:
+            supported &= lhs.shape[1] % 4 == 0
+
         # NT / NN layout (transA == False): the contraction dim k must be a
         # multiple of 32.
         if not trans_lhs:

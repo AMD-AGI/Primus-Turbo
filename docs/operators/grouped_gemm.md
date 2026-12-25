@@ -45,7 +45,8 @@ c = turbo.ops.grouped_gemm(a, b, group_lens, trans_b=True)   # [128, 256]
 ```
 
 `schedule="work_steal"` (CK on gfx950) lets idle workgroups take tiles of busy groups, for skewed routing; it
-needs `num_cu=None`. `num_cu` caps the compute units a launch uses.
+needs `num_cu=None`. `num_cu` is a hint to the kernel: how many compute units a launch
+uses is the kernel's own business, and one that has no such limit ignores it.
 
 ### FP8
 

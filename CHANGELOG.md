@@ -82,6 +82,11 @@ The entries after this section are of `main`; the operators of the branch are in
   of every dense GEMM. Without a setting `gemm_fp8` runs what it ran. With auto-tune on, its first call on a
   machine compiles the native FP8 Cells, the two CK ones for several minutes each;
   `python -m primus_turbo.kernels build` does it ahead.
+- Fixed: the CK backend of `gemm_fp8` takes only shapes it computes right: N a multiple of 8 and, with a transposed
+  A, M a multiple of 4. For others it returned wrong values, about 20 to 27 dB instead of 28.5, which changed from run
+  to run, and auto-tune could choose it. Another backend runs them now; with CK pinned they raise.
+- Tests: `HIP_VISIBLE_DEVICES=2,3 pytest tests/pytorch -n 2` uses those GPUs only. The workers took GPUs 0 to 7
+  whatever was visible, so two test runs landed on the same ones.
 - A Cell's correctness records count per claim: one whose NN calls are not on record still competes for NT. A
   harness can define forms of a call (`TAKES`), which a Cell lists in `takes` and is checked and recorded in one by one.
 - The bf16 variable-K Cells have one entry, `run(a, b, group_offs, group_lens, out, *, write, trans_c, cap_cu)`; the

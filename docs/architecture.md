@@ -37,7 +37,7 @@ Every source file has one owner, and it is changed in its owner's directory:
 | a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
 | source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
 | registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
-| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `kernels/<operator>/dispatch*.py` |
+| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `pytorch/ops/gemm/dispatch.py` for the dense GEMM, `kernels/<operator>/dispatch*.py` for the others |
 | the public API, autograd, what a gradient is written to | the front end: `pytorch/ops`, `pytorch/modules`, `jax/lax` |
 
 There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,
@@ -213,7 +213,7 @@ Skills for coding agents walk through each kind of change:
 |---|---|---|
 | tooling and contracts, no GPU | `tests/pytorch/core/test_kernel_cell.py` and `test_capabilities.py` | `pytest --noconftest tests/pytorch/core/test_kernel_cell.py tests/pytorch/core/test_capabilities.py` |
 | one Cell against its harness | the Cell's `tests/` | `python -m primus_turbo.kernels test KERNEL_ID` |
-| public operators: forward, gradients, accumulation, dispatch | `tests/pytorch/ops`, `tests/pytorch/modules`, `tests/jax` | `pytest tests/pytorch -n 8` |
+| public operators: forward, gradients, accumulation, dispatch | `tests/pytorch/ops`, `tests/pytorch/modules`, `tests/jax` | `pytest tests/pytorch -n 8`; `HIP_VISIBLE_DEVICES=2,3 pytest tests/pytorch -n 2` on some GPUs only |
 
 A Cell's test skips itself on a GPU of another architecture. In `tests/`, a test runs on gfx1250
 only when it opts in: it is under a `gfx1250/` directory or carries `pytest.mark.gfx1250`.
