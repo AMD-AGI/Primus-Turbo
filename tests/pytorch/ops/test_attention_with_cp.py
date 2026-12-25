@@ -6,9 +6,12 @@
 
 import itertools
 from typing import List
+from unittest import mock
 
 import torch
 import torch.distributed as dist
+from torch._dynamo.backends.common import aot_autograd
+from torch._functorch.aot_autograd import make_boxed_func
 from torch.distributed.device_mesh import init_device_mesh
 from torch.testing._internal import common_distributed
 from torch.testing._internal.common_distributed import (
@@ -16,8 +19,15 @@ from torch.testing._internal.common_distributed import (
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    checkpoint,
+    create_selective_checkpoint_contexts,
+)
 
 import primus_turbo.pytorch as pt
+from primus_turbo.pytorch.ops.attention import flash_attn_usp_interface as usp_interface
 from tests.pytorch.ref.attention_ref import (
     AttnConfig,
     attention_vanilla_forward_pytorch_ref_impl,
@@ -33,6 +43,25 @@ test_cases = [
     AttnConfig(seqlen_q=1024, seqlen_kv=1024, num_head_q=32, num_head_kv=32, head_dim_qk=192, head_dim_v=128),
     AttnConfig(seqlen_q=4096, seqlen_kv=4096, num_head_q=40, num_head_kv=40, head_dim_qk=192, head_dim_v=128),
 ]
+
+
+class _AllToAllCounter(TorchDispatchMode):
+    """Counts the all-to-alls that reach the dispatcher: functional and in-place calls."""
+
+    def __init__(self):
+        super().__init__()
+        self.functional = 0
+        self.in_place = 0
+
+    def snapshot(self):
+        return self.functional, self.in_place
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops._c10d_functional.all_to_all_single.default:
+            self.functional += 1
+        elif func is torch.ops.c10d.alltoall_base_.default:
+            self.in_place += 1
+        return func(*args, **(kwargs or {}))
 
 
 def shard_cp_input(input_tensors: List[torch.Tensor], cp_group, seq_dim=1) -> List[torch.Tensor]:
@@ -220,3 +249,136 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
         assert query_grad_snr > 15, "query_grad_snr too low"
         assert key_grad_snr > 15, "key_grad_snr too low"
         assert value_grad_snr > 15, "value_grad_snr too low"
+
+    def _usp_variants(self, ulysses_group, ring_group):
+        """BF16, FP8 and variable-length USP calls on one shape, with the deterministic backward."""
+        s_local, h, d = 512, 2 * self.world_size, 128
+        total = s_local * self.world_size
+        cu_seqlens_q = torch.tensor([0, total // 2, total], device=self.device, dtype=torch.int32)
+        # A separate tensor for k: torch.compile cannot trace one tensor passed as two autograd.Function inputs.
+        cu_seqlens_k = cu_seqlens_q.clone()
+        common = dict(
+            dropout_p=0.0,
+            softmax_scale=d ** (-0.5),
+            causal=False,
+            window_size=(-1, -1),
+            bias=None,
+            alibi_slopes=None,
+            deterministic=True,
+            return_lse=False,
+            return_attn_probs=False,
+            ulysses_group=ulysses_group,
+            ring_group=ring_group,
+        )
+        return {
+            "bf16": ((1, s_local, h, d), lambda q, k, v: pt.ops.flash_attn_usp_func(q, k, v, **common)),
+            "fp8": ((1, s_local, h, d), lambda q, k, v: pt.ops.flash_attn_fp8_usp_func(q, k, v, **common)),
+            "varlen": (
+                (s_local, h, d),
+                lambda q, k, v: pt.ops.flash_attn_varlen_usp_func(
+                    q, k, v, cu_seqlens_q, cu_seqlens_k, total // 2, total // 2, **common
+                ),
+            ),
+        }
+
+    @skip_if_lt_x_gpu(2)
+    def test_selective_checkpoint_keeps_the_forward_all_to_alls(self):
+        """Under a selective checkpoint policy that saves the functional all-to-all, the forward
+        exchanges are functional and the backward reuses them: two all-to-alls in the forward and the
+        two in-place ones of the backward, none for the recompute. Calls outside a selective checkpoint
+        keep the in-place exchange. Covers the BF16, FP8 and variable-length USP paths; with the
+        deterministic backward the results are bitwise equal."""
+        self._init_process()
+        mesh = init_device_mesh("cuda", (1, self.world_size), mesh_dim_names=("ring", "ulysses"))
+        saved = {torch.ops._c10d_functional.all_to_all_single.default}
+
+        def policy(ctx, func, *args, **kwargs):
+            return CheckpointPolicy.MUST_SAVE if func in saved else CheckpointPolicy.PREFER_RECOMPUTE
+
+        variants = self._usp_variants(mesh["ulysses"].get_group(), mesh["ring"].get_group())
+        for name, (shape, attn) in variants.items():
+            q, k, v = (torch.randn(shape, device=self.device, dtype=torch.bfloat16) for _ in range(3))
+            grad = torch.randn(shape, device=self.device, dtype=torch.bfloat16)
+
+            plain = [t.clone().requires_grad_() for t in (q, k, v)]
+            with _AllToAllCounter() as counter:
+                o_plain = attn(*plain)
+                plain_forward = counter.snapshot()
+                o_plain.backward(grad)
+                torch.cuda.synchronize()
+                plain_total = counter.snapshot()
+            assert plain_forward == (0, 2), (
+                f"{name}: plain forward ran (functional, in place) {plain_forward}"
+            )
+            assert plain_total == (0, 4), f"{name}: plain call ran (functional, in place) {plain_total}"
+
+            inputs = [t.clone().requires_grad_() for t in (q, k, v)]
+            with _AllToAllCounter() as counter:
+                o = checkpoint(
+                    attn,
+                    *inputs,
+                    use_reentrant=False,
+                    context_fn=lambda: create_selective_checkpoint_contexts(policy),
+                )
+                forward = counter.snapshot()
+                o.backward(grad)
+                torch.cuda.synchronize()
+                total = counter.snapshot()
+            assert forward == (2, 0), f"{name}: forward ran (functional, in place) {forward}"
+            assert total == (2, 2), f"{name}: forward and backward ran (functional, in place) {total}"
+
+            assert torch.equal(o_plain, o), f"{name}: checkpointed output differs"
+            for t, ref, got in zip("qkv", plain, inputs):
+                assert torch.equal(ref.grad, got.grad), f"{name}: checkpointed d{t} differs"
+        dist.destroy_process_group()
+
+    @skip_if_lt_x_gpu(2)
+    def test_compiled_matches_the_in_place_exchange(self):
+        """Under torch.compile the forward exchanges are traced into the functional all-to-all, the op a
+        selective checkpoint policy can save. The traced graphs equal those of the in-place exchange
+        the USP functions used before, and the compiled calls give the eager results bitwise."""
+        self._init_process()
+        mesh = init_device_mesh("cuda", (1, self.world_size), mesh_dim_names=("ring", "ulysses"))
+
+        def in_place_exchange(input, group):
+            out = torch.empty_like(input)
+            dist.all_to_all_single(out, input, group=group)
+            return out
+
+        def compile_and_run(attn, inputs, grad):
+            graphs = []
+
+            def record(gm, _):
+                graphs.append([node.target for node in gm.graph.nodes if node.op == "call_function"])
+                return make_boxed_func(gm.forward)
+
+            torch._dynamo.reset()
+            backend = aot_autograd(fw_compiler=record, bw_compiler=record)
+            o = torch.compile(attn, backend=backend, fullgraph=True)(*inputs)
+            o.backward(grad)
+            return o, graphs
+
+        variants = self._usp_variants(mesh["ulysses"].get_group(), mesh["ring"].get_group())
+        for name, (shape, attn) in variants.items():
+            q, k, v = (torch.randn(shape, device=self.device, dtype=torch.bfloat16) for _ in range(3))
+            grad = torch.randn(shape, device=self.device, dtype=torch.bfloat16)
+            eager = [t.clone().requires_grad_() for t in (q, k, v)]
+            o_eager = attn(*eager)
+            o_eager.backward(grad)
+
+            compiled = [t.clone().requires_grad_() for t in (q, k, v)]
+            o, graphs = compile_and_run(attn, compiled, grad)
+            before = [t.clone().requires_grad_() for t in (q, k, v)]
+            with mock.patch.object(usp_interface, "_all_to_all_forward", in_place_exchange):
+                o_before, graphs_before = compile_and_run(attn, before, grad)
+
+            assert len(graphs) == 2, f"{name}: expected one forward and one backward graph, got {len(graphs)}"
+            exchanges = graphs[0].count(torch.ops._c10d_functional.all_to_all_single.default)
+            assert exchanges == 2, f"{name}: compiled forward has {exchanges} functional all-to-alls"
+            assert graphs == graphs_before, f"{name}: compiled graphs differ from the in-place exchange's"
+            for label, got in (("compiled", (o, compiled)), ("in-place compiled", (o_before, before))):
+                assert torch.equal(o_eager, got[0]), f"{name}: {label} output differs from eager"
+                for t, ref, x in zip("qkv", eager, got[1]):
+                    assert torch.equal(ref.grad, x.grad), f"{name}: {label} d{t} differs from eager"
+        torch._dynamo.reset()
+        dist.destroy_process_group()
