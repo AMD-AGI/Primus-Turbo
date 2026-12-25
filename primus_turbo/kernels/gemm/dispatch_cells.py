@@ -14,8 +14,8 @@ about what may run:
   With auto-tune on, every one of them is timed by itself and the fastest is cached; otherwise the
   default backend runs, and another backend only when the default one does not take the call.
 - **Backend pin** (``PRIMUS_TURBO_GEMM_BACKEND="BF16:TRITON"``): an implementation of that backend,
-  its Cells (as named, or the narrowest declared shapes first) before its existing kernel. A call
-  none of them takes raises.
+  its Cells (as named, or the narrowest declared shapes first) before its existing kernel. With
+  auto-tune on they are all timed, and nothing of another backend is. A call none of them takes raises.
 - **Kernel pin** (``"BF16:<kernel id>"`` or ``set_gemm_backend(kernel=...)``): that Cell. A call it
   does not take raises, accumulation into ``out`` included. Needs no switch.
 
@@ -56,6 +56,7 @@ __all__ = [
     "tune_candidates",
     "tune_key",
     "tune_selection",
+    "why_no_cell",
     "with_cells",
 ]
 
@@ -134,20 +135,25 @@ def _usable(cell, arch: str) -> bool:
     )
 
 
-def _automatic(cell) -> bool:
-    """Whether a Cell may be a candidate without being named: its correctness is on record for the
-    source it has now, and it can be loaded here."""
+def _only_by_name(cell) -> Optional[str]:
+    """Why a Cell is a candidate only when it is named, or None for one that is without: its correctness
+    is on record for the source it has now, and it can be loaded here."""
     from primus_turbo import kernels
     from primus_turbo.kernels import _records as records
 
     if not records.validated(cell):
-        reason = "no passing correctness record for its current source"
-    elif not kernels.available(cell):
-        reason = "its native code is not built and cannot be built here"
-    else:
-        return True
-    logger.warning(f"Kernel Cell {cell.kernel_id} is not a candidate: {reason}.", once=True)
-    return False
+        return "no passing correctness record for its current source"
+    if not kernels.available(cell):
+        return "its native code is not built and cannot be built here"
+    return None
+
+
+def _automatic(cell) -> bool:
+    """Whether a Cell may be a candidate without being named."""
+    reason = _only_by_name(cell)
+    if reason is not None:
+        logger.warning(f"Kernel Cell {cell.kernel_id} is not a candidate: {reason}.", once=True)
+    return reason is None
 
 
 @functools.lru_cache(maxsize=None)
@@ -445,6 +451,34 @@ def refusal(kernel_id: str, **kwargs) -> Optional[str]:
             f"(the conditions are in its manifest's contract)"
         )
     return None
+
+
+def why_no_cell(backend: str, **kwargs) -> str:
+    """Why no Cell of the technology ``backend`` competes for this call when auto-tune times that backend
+    alone: one sentence for the switch, or one reason for each of its Cells."""
+    from primus_turbo import kernels
+
+    selection = tune_selection()
+    if selection is None:
+        return (
+            "Its Kernel Cells are turned off (PRIMUS_TURBO_KERNEL_CELLS=0 or set_kernel_cells(False)), and no other "
+            "kernel of it takes the call."
+        )
+    if selection is True:
+        cells = [cell for cell in kernels.discover(operator="gemm")[0] if cell.harness == "gemm"]
+    else:
+        cells = [_cell(kernel_id) for kernel_id in selection]
+    cells = [cell for cell in cells if cell.backend == backend]
+    if not cells:
+        named = "" if selection is True else f" among those named ({', '.join(selection)})"
+        return f"It has no Kernel Cell for this operator{named}."
+    reasons = []
+    for cell in cells:
+        reason = refusal(cell.kernel_id, **kwargs)
+        if reason is None and selection is True:
+            reason = _only_by_name(cell)
+        reasons.append(f"{cell.kernel_id}: {reason}")
+    return f"None of its Kernel Cells takes the call: {'; '.join(reasons)}."
 
 
 def kernel_backend(kernel_id: str, **kwargs) -> Type[KernelBackend]:

@@ -29,6 +29,7 @@ from primus_turbo.kernels.gemm.dispatch_cells import (
     signature,
     tune_candidates,
     tune_key,
+    why_no_cell,
     with_cells,
 )
 
@@ -205,12 +206,12 @@ class GEMMFlyDSLBackend(KernelBackend):
 
 
 _GEMM_BACKENDS = {
-    # Each backend offers the Kernel Cells of its technology before its own kernel (see dispatch_cells.py). Cells are off
-    # unless PRIMUS_TURBO_KERNEL_CELLS turns them on; while off, a wrapped backend is the class it wraps.
+    # Each backend offers the Kernel Cells of its technology before its own kernel (see dispatch_cells.py). Outside
+    # auto-tune, Cells are off unless PRIMUS_TURBO_KERNEL_CELLS turns them on; a wrapped backend is then the class it wraps.
     BackendType.HIPBLASLT: BackendEntry(with_cells(GEMMHipBLASLtBackend, "hipblaslt")),
     BackendType.TRITON: BackendEntry(with_cells(GEMMTritonBackend, "triton")),
     BackendType.FLYDSL: BackendEntry(with_cells(GEMMFlyDSLBackend, "flydsl")),
-    # Cells only, so it handles nothing while Cells are off. Last: the fallback order above is unchanged.
+    # Cells only: with neither auto-tune nor the switch it handles nothing. Last: the fallback order above is unchanged.
     BackendType.HIPKITTENS: BackendEntry(with_cells(None, "hipkittens")),
 }
 
@@ -262,6 +263,10 @@ class GEMMKernelDispatcher(AutoKernelDispatcher):
     @classmethod
     def _pinned_candidates(cls, backend, **kwargs):
         return tune_candidates({backend: cls._backends[backend]}, pinned=True, **kwargs)
+
+    @classmethod
+    def _why_none(cls, backend, **kwargs):
+        return why_no_cell(cls._backends[backend].impl.technology, **kwargs)
 
     # The tuning file (tune_store).
     @classmethod

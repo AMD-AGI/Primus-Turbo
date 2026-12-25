@@ -20,6 +20,7 @@ import pytest
 import torch
 
 from primus_turbo.kernels import _tune_store as tune_store
+from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -110,7 +111,8 @@ def test_a_candidate_that_fails_is_out_and_nothing_false_is_written():
     assert next(iter(records().values()))["failed"] == {Broken.kernel_id(): "no kernel for this shape"}
     new_process()
     FakeDispatcher.candidates = [Broken]
-    assert tune(2) == (None, None, 2)
+    winner, why = FakeDispatcher._tune({"x": 2})
+    assert winner is None and why == "Broken: RuntimeError: no kernel for this shape"
     assert len(records()) == 1  # no winner was invented for x = 2
 
 
@@ -360,6 +362,105 @@ def test_a_dispatcher_with_a_tune_of_its_own_is_not_asked_during_a_capture(captu
     capture()
     assert FakeDispatcher.dispatch(DEFAULT, x=1) == LT.kernel_id()
     assert len(asked) == 1
+
+
+# ---- a pinned backend that takes a call only through a Cell auto-tune finds ----
+
+CELL = fakes.impl("gemm/fake/bf16_hipkittens", BackendType.HIPKITTENS, takes=lambda x: x <= 1024)
+KITTENS = BackendChoice(backend=BackendType.HIPKITTENS)
+
+
+@pytest.fixture
+def cell_only(monkeypatch):
+    """HIPKITTENS without a kernel of its own (``can_handle`` is False, as while Cells are not turned on), and its Cell,
+    the slowest candidate of all. Returns what runs, by kernel ID, timings included."""
+
+    class Existing(KernelBackend):
+        technology = BackendType.HIPKITTENS
+
+        @staticmethod
+        def can_handle(**kwargs):
+            return False
+
+        @staticmethod
+        def execute(**kwargs):
+            raise AssertionError("it takes no call")
+
+    ran = []
+    for backend in (LT, WIDE, NARROW, CELL):
+        execute = backend.execute
+        monkeypatch.setattr(
+            backend,
+            "execute",
+            staticmethod(lambda _b=backend, _run=execute, **kw: (ran.append(_b.kernel_id()), _run(**kw))[1]),
+        )
+    monkeypatch.setattr(
+        FakeDispatcher,
+        "_backends",
+        {**FakeDispatcher._backends, BackendType.HIPKITTENS: BackendEntry(Existing)},
+    )
+    FakeDispatcher.candidates = [LT, WIDE, NARROW, CELL]
+    fakes.TIMES[CELL.kernel_id()] = 9.0
+    reset_dispatch_report()
+    return ran
+
+
+def test_auto_tune_finds_the_cell_of_a_pinned_backend_that_has_nothing_else(cell_only, capture):
+    GlobalBackendManager.set_auto_tune(True)
+    for how in ("fresh", "memory", "disk"):
+        if how == "disk":
+            new_process()
+        reset_dispatch_report()
+        assert FakeDispatcher.dispatch(DEFAULT, KITTENS, x=1) == CELL.kernel_id()
+        assert reported() == [("user", CELL.kernel_id(), {how: 1})]
+    (record,) = records().values()
+    assert set(record["candidates"]) == {CELL.kernel_id()} and record["signature"]["backend"] == "HIPKITTENS"
+    capture()
+    assert FakeDispatcher.dispatch(DEFAULT, KITTENS, x=1) == CELL.kernel_id()
+    assert reported() == [("user", CELL.kernel_id(), {"memory": 1})]
+    assert set(cell_only) == {CELL.kernel_id()}  # nothing of another backend, not even to time it
+
+
+def test_a_pinned_backend_without_a_candidate_is_an_error_that_says_why(cell_only, monkeypatch):
+    GlobalBackendManager.set_auto_tune(True)
+    monkeypatch.setattr(
+        FakeDispatcher,
+        "_why_none",
+        classmethod(lambda cls, backend, x, **kw: f"x={x} is outside its shapes."),
+    )
+    with pytest.raises(ValueError) as error:
+        FakeDispatcher.dispatch(DEFAULT, KITTENS, x=2048)
+    said = str(error.value)
+    assert "User specified backend HIPKITTENS cannot handle the given inputs" in said
+    assert "x=2048 is outside its shapes." in said
+    assert cell_only == [] and reported() == [] and not file_of().exists()
+
+
+def test_a_pinned_backend_with_auto_tune_off_takes_what_it_took(cell_only):
+    with pytest.raises(ValueError, match="HIPKITTENS cannot handle the given inputs"):
+        FakeDispatcher.dispatch(DEFAULT, KITTENS, x=1)
+    assert cell_only == [] and reported() == [] and not file_of().exists()
+
+
+def test_a_pinned_backend_whose_candidates_all_fail_says_how(cell_only, monkeypatch):
+    def broken(**kwargs):
+        raise MemoryError("no room")
+
+    monkeypatch.setattr(CELL, "execute", staticmethod(broken))
+    GlobalBackendManager.set_auto_tune(True)
+    with pytest.raises(RuntimeError, match=r"HIPKITTENS has .* chose none: Fake\[.*\]: MemoryError: no room"):
+        FakeDispatcher.dispatch(DEFAULT, KITTENS, x=1)
+    assert cell_only == [] and reported() == [] and not file_of().exists()
+
+
+def test_a_captured_call_only_a_cell_takes_has_to_be_tuned_before(cell_only, capture):
+    GlobalBackendManager.set_auto_tune(True)
+    capture()
+    with pytest.raises(RuntimeError, match="HIPKITTENS has .* Run the call once before the capture"):
+        FakeDispatcher.dispatch(DEFAULT, KITTENS, x=1)
+    with pytest.raises(ValueError, match="HIPKITTENS cannot handle the given inputs"):
+        FakeDispatcher.dispatch(DEFAULT, KITTENS, x=2048)
+    assert cell_only == [] and reported() == []
 
 
 # ---- several processes ----

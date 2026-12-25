@@ -60,6 +60,9 @@ The entries after this section are of `main`; the operators of the branch are in
   found; it ran the default backend, whatever the warm-up had chosen. This holds for every GEMM with
   auto-tune. Nothing is timed, read from the tuning file or written to it during a capture; a call that was not
   run before the capture is not tuned.
+- Auto-tune with a backend pinned: `gemm` asks that backend's Kernel Cells whether they take the call, without
+  `PRIMUS_TURBO_KERNEL_CELLS`. HIPKITTENS and, on gfx950, FLYDSL raised `cannot handle the given inputs` although
+  their Cell takes it. The error for a call that none takes now says why, Cell by Cell.
 - Native Cells: `python -m primus_turbo.kernels build --force` publishes a new directory beside the
   build before, which stays valid for a process that has its path, and is the current build from then
   on, also where the package ships one. A failed or interrupted build changes nothing. An edited

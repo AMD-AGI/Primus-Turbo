@@ -154,7 +154,8 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
 ```
 
 - **A pin is strict.** A call the pinned backend or kernel does not take raises; nothing else runs
-  in its place.
+  in its place. With auto-tune on, a pinned backend of `gemm` takes every call that one of its
+  [kernels](#kernels-you-can-pin) or its own kernel takes, and the error gives the reason for each.
 - **A pin also covers the backward**, which has other layouts: with `trans_b=True` the forward is NT,
   the gradient of `a` NN and that of `b` TN. A kernel for NT only, such as
   `gemm/gfx950/bf16_nt_hipkittens`, can therefore be pinned for a forward but not for a training
@@ -175,7 +176,7 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
 
 | Operator | Backends |
 |---|---|
-| `gemm` | HIPBLASLT, TRITON (no FP32), FLYDSL (gfx1250, NT), HIPKITTENS (gfx950, NT; pinned, or with `PRIMUS_TURBO_KERNEL_CELLS`) |
+| `gemm` | HIPBLASLT, TRITON (no FP32), FLYDSL (NT; on gfx950 with auto-tune or `PRIMUS_TURBO_KERNEL_CELLS`), HIPKITTENS (gfx950, NT; likewise, or pinned by its kernel ID) |
 | `gemm_fp8` | HIPBLASLT (`TENSORWISE`; MXFP8 on gfx950), CK (not MXFP8, not gfx1250), TRITON (not MXFP8), TURBO (MXFP8, gfx950), FLYDSL (MXFP8, gfx1250) |
 | `gemm_fp6` | AITER |
 | `gemm_fp4` | HIPBLASLT, AITER |
@@ -208,7 +209,7 @@ same Primus-Turbo commit, GPU model and libraries finds it without timing anythi
 |---|---|---|
 | a pinned kernel (`kernel=` or `BF16:<kernel id>`) | the pin: nothing is read, timed or written | `source: user` |
 | a pinned backend, auto-tune off | the backend's own choice | `source: user` |
-| a pinned backend, auto-tune on | the implementations of that backend alone, timed under a key of their own | `source: user`, `tune` |
+| a pinned backend, auto-tune on | the implementations of that backend alone, timed under a key of their own; an error when none takes the call | `source: user`, `tune` |
 | auto-tune, signature seen in this process | memory | `tune: {"memory": n}` |
 | auto-tune, signature in the file | the file; nothing is timed | `tune: {"disk": n}` |
 | auto-tune, signature new | timed now, then written to the file | `tune: {"fresh": n}` |

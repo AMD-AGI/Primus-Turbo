@@ -448,9 +448,9 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
     def _tune(
         cls, kwargs: dict, restrict: Optional[BackendType] = None
     ) -> Tuple[Optional[Type[KernelBackend]], Optional[str]]:
-        """``(winner, how)``, ``how`` being ``"memory"``, ``"disk"`` or ``"fresh"``; ``(None, None)``
-        when no candidate ran. ``restrict``: the backend the user pinned, whose implementations alone
-        compete, under a key of their own."""
+        """``(winner, how)``, ``how`` being ``"memory"``, ``"disk"`` or ``"fresh"``; ``(None, why)``
+        when no candidate ran, ``why`` saying what became of each. ``restrict``: the backend the user pinned, whose
+        implementations alone compete, under a key of their own."""
         key = cls._tune_key(kwargs, restrict)
         cached = cls._cache.get(key)
         if cached is not None:
@@ -591,14 +591,11 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         winner, times, failures, cands = cls._race(kwargs, restrict)
         if winner is None:
             why = (
-                "; ".join(f"{impl.__name__}: {e}" for impl, e in failures.items())
+                "; ".join(f"{impl.__name__}: {type(e).__name__}: {e}" for impl, e in failures.items())
                 or "no candidate takes the call"
             )
-            logger.warning(
-                f"Auto-tune of {cls.__name__} chose nothing for {key!r} ({why}); the call goes on without it.",
-                once=True,
-            )
-            return None, None
+            logger.warning(f"Auto-tune of {cls.__name__} chose nothing for {key!r}: {why}.", once=True)
+            return None, why
         cls._cache.put(key, winner)
         if path is not None:
             cls._save(path, record_key, kwargs, restrict, winner, times, failures, cands)
@@ -726,9 +723,9 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
             if cls._is_graph_capturing():
                 winner, how = cls._tuned_before(tune_args, restrict)
                 if winner is None:
+                    how = "the call was not tuned before this CUDA graph capture, and nothing is timed during one"
                     logger.warning(
-                        f"Auto-tune: {cls.__name__} met a call during a CUDA graph capture that was not tuned before "
-                        "it, and runs it as without auto-tune. Run the call once before the capture.",
+                        f"Auto-tune chose nothing for a call of {cls.__name__}: {how}. Run it once before the capture.",
                         once=True,
                     )
                 return winner, how
@@ -745,16 +742,16 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
                     f"Available backends: {[b.name for b in cls._backends.keys()]}"
                 )
             entry = cls._backends[user_backend_enum]
-            if not entry.impl.can_handle(**kwargs):
-                raise ValueError(
-                    f"User specified backend {user_backend_enum.name} cannot handle the given inputs: {_format_kwargs(kwargs)}. "
-                    f"Please check input constraints or choose a different backend."
-                )
-            impl, how = entry.impl.select(**kwargs), None
-            # With auto-tune on, the implementations of the pinned backend compete, and only they.
-            if cls._tune_pinned and auto_tune:
-                winner, how = tuned(user_backend_enum)
-                impl = winner if winner is not None else impl
+            impl = how = None
+            # With auto-tune on, the implementations of the pinned backend compete, and only they. They may take calls
+            # that the backend's own choice does not: a Cell competes without being turned on.
+            tunes = cls._tune_pinned and auto_tune
+            if tunes:
+                impl, how = tuned(user_backend_enum)
+            if impl is None:
+                if not entry.impl.can_handle(**kwargs):
+                    raise cls._pin_error(user_backend_enum, kwargs, tunes, how)
+                impl, how = entry.impl.select(**kwargs), None
             _record_dispatch(cls, user_backend_enum, DispatchSource.USER, kwargs, impl, how)
             return impl.execute(**kwargs)
 
@@ -785,6 +782,30 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         raise ValueError(
             f"No compatible backend found for {cls.__name__} with inputs: {_format_kwargs(kwargs)}"
         )
+
+    @classmethod
+    def _pin_error(cls, backend: BackendType, kwargs: dict, tunes: bool, why: Optional[str]) -> Exception:
+        """What to raise for a call the pinned ``backend`` cannot run. ``tunes``: its implementations were to compete,
+        and auto-tune says ``why`` it chose none. When one of them takes the call, its inputs are not the reason."""
+        call = _format_kwargs(kwargs)
+        if tunes and cls._candidates_for(kwargs, backend):
+            hint = " Run the call once before the capture." if cls._is_graph_capturing() else ""
+            return RuntimeError(
+                f"User specified backend {backend.name} has an implementation for the given inputs, but auto-tune, "
+                f"which has to choose it, chose none: {why}.{hint} Inputs: {call}"
+            )
+        reasons = cls._why_none(backend, **kwargs) if tunes else ""
+        return ValueError(
+            f"User specified backend {backend.name} cannot handle the given inputs: {call}. "
+            + (f"{reasons} " if reasons else "")
+            + "Please check input constraints or choose a different backend."
+        )
+
+    @classmethod
+    def _why_none(cls, backend: BackendType, **kwargs) -> str:
+        """Why none of the implementations of a pinned ``backend`` that compete in auto-tune takes a call, for the
+        error message. A dispatcher that knows overrides this."""
+        return ""
 
     @classmethod
     def _kernel_backend(cls, kernel: str, **kwargs) -> Type[KernelBackend]:
