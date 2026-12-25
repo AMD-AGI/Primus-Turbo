@@ -179,13 +179,18 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
         self._run(1024, 4096, 4096, 16, 8, overlap=overlap)
 
     @skip_if_lt_x_gpu(2)
+    def test_many_local_experts(self):
+        # 64 local experts: the fused dispatch + post-norm backward + dgrad launch (fewer take the separate steps)
+        self._run(1024, 4096, 4096, 64, 8)
+
+    @skip_if_lt_x_gpu(2)
     def test_skewed(self):
-        # rank 0's pool is past the fused backward's limit: every rank takes the separate backward with it
+        # rank 0's experts take most routes
         self._run(1024, 4096, 4096, 8, 8, skew=True)
 
     @skip_if_lt_x_gpu(2)
     def test_skewed_then_separate(self):
-        # several skewed calls, then the separate-steps setting: ranks that took different backward paths once left
+        # several skewed calls, then the separate-steps setting: once ranks took different backward paths, which left
         # the Mega state inconsistent, and the next launches deadlocked
         self._run(1024, 4096, 4096, 8, 8, skew=True, calls=4)
         self._run(1024, 4096, 4096, 8, 8, skew=True, calls=2, overlap=False)

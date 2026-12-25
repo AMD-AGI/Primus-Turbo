@@ -285,10 +285,12 @@ def _post_norm_backward_rows(
     return dl2, grad_gate, d_norm_weight
 
 
-# up to this many pool rows per balanced share the post norm's dgrad runs fused with the dispatch: there the
-# norm in the dgrad tiles is cheap and the dispatch hides behind the dgrad; on a skewed pool the norm's work
-# piles up on the tiles of the hot experts, where the Triton pass is faster
-_POST_NORM_FUSED_DGRAD_MAX_ROWS_RATIO = 1.2
+# The fused post-norm backward pays the norm's backward in its dgrad tiles; it beats the separate steps only with
+# many local experts (balanced routing: -0.05 ms at 64 experts per GPU, +0.18 / +0.26 / +0.21 ms at 32 / 16 / 8).
+# A rule on the local expert count alone gives every rank the same path without exchanging anything: ranks taking
+# different paths left the Mega state inconsistent and a later launch deadlocked, and agreeing on a data-dependent
+# choice cost a device sync per backward.
+_POST_NORM_FUSED_DGRAD_MIN_LOCAL_EXPERTS = 64
 
 
 def stage2_post_norm_backward(
@@ -305,30 +307,23 @@ def stage2_post_norm_backward(
     need_norm_weight_grad: bool = True,
     dw2_out: Optional[torch.Tensor] = None,
     overlap: bool = True,
-    group=None,
 ):
-    """dy dispatch + post-norm backward + L2 dgrad + activation backward + dW2. With ``overlap``, on a balanced pool
-    the dispatch, the norm's backward (in the dgrad tiles) and the dgrad are one launch, so the dispatch hides
-    behind the dgrad as in the standard stage2; on a skewed pool (many more rows than an even split gives), or
-    without ``overlap``, the dispatch, the norm's backward in Triton and the dgrad run one after another. Every
-    rank of ``group`` takes the same path (fused only if every rank's pool qualifies): ranks mixing the two paths
-    left the Mega state inconsistent and a later launch deadlocked.
+    """dy dispatch + post-norm backward + L2 dgrad + activation backward + dW2. With ``overlap`` and at least
+    ``_POST_NORM_FUSED_DGRAD_MIN_LOCAL_EXPERTS`` local experts, the dispatch, the norm's backward (in the dgrad tiles)
+    and the dgrad are one launch, so the dispatch hides behind the dgrad as in the standard stage2; otherwise the
+    dispatch, the norm's backward in Triton and the dgrad run one after another. The choice depends on the expert
+    count alone, so every rank takes the same path with no exchange.
 
     Returns ``(grad_l1, grad_gate, dW2, d_norm_weight)``: ``grad_gate`` (f32 per pool row) is the routing-weight
     gradient stage1's backward combines into ``grad_topk_weights``. With ``dw2_out`` (bf16, w2's shape) dW2 is
     added into it and returned as None."""
     dy = grad_y.contiguous().to(torch.bfloat16)
     prefix, counts = handle.num_tokens_per_expert_prefix, handle.num_tokens_per_expert
-    # an even split gives each rank its tokens x topk routes plus up to a block of padding per expert
-    balanced_rows = dy.shape[0] * int(get_symm_buffer_for_mega_moe().num_topk) + w2.shape[0] * BLOCK_M
-    fused = overlap and dispatch_post_norm_dgrad_fits(w2.shape[2], dy.device)
-    if fused:
-        fits = l2.shape[0] <= _POST_NORM_FUSED_DGRAD_MAX_ROWS_RATIO * balanced_rows
-        if group is not None and torch.distributed.get_world_size(group) > 1:
-            flag = torch.tensor([int(fits)], dtype=torch.int32, device=dy.device)
-            torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=group)
-            fits = bool(flag.item())
-        fused = fits
+    fused = (
+        overlap
+        and w2.shape[0] >= _POST_NORM_FUSED_DGRAD_MIN_LOCAL_EXPERTS
+        and dispatch_post_norm_dgrad_fits(w2.shape[2], dy.device)
+    )
     if fused:
         grad_act, dl2, grad_gate, d_norm_weight = dispatch_post_norm_dgrad_gfx1250(
             dy, handle, l2, rstd, dispatch_weights, norm_weight, w2, need_norm_weight_grad

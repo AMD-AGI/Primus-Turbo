@@ -450,7 +450,6 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
                 ctx.activation = activation
                 ctx.handle = handle
                 ctx.overlap = overlap
-                ctx.group = group
                 ctx.w2_main_grad = _wgrad_accum_target(
                     w2, fuse_wgrad_accum_pattern, ctx.needs_input_grad[3], allow_fp32=wgrad_accum_fp32
                 )
@@ -484,7 +483,6 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
                 need_norm_weight_grad=ctx.needs_input_grad[4],
                 dw2_out=ctx.w2_main_grad,
                 overlap=ctx.overlap,
-                group=ctx.group,
             )
             # grads for (l1_out, dispatch_weights, topk_idx, w2, norm_weight, eps, group, activation,
             # fuse_wgrad_accum_pattern, wgrad_accum_fp32, overlap, *handle)
