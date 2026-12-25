@@ -5,7 +5,8 @@
 ###############################################################################
 
 """``primus_turbo/pytorch/ops/gemm/defaults``: what runs a dense GEMM on each architecture when nobody asks for anything
-else. Every name in it is a Cell that is there, of its architecture, its technology and its contract. Host-only."""
+else. Every name in it is a Cell that is there, of its architecture (or generic and listing it), its technology and its
+contract. Host-only."""
 
 import pkgutil
 
@@ -22,7 +23,7 @@ TECHNOLOGY = {"triton": BackendType.TRITON, "flydsl": BackendType.FLYDSL}
 
 
 def test_there_is_a_file_for_every_architecture_with_cells():
-    archs = {cell.arch for cell in kernels.discover(operator="gemm")[0]}
+    archs = {arch for cell in kernels.discover(operator="gemm")[0] for arch in cell.archs}
     assert archs <= set(ARCHS) and ARCHS == ["gfx1250", "gfx942", "gfx950"]
 
 
@@ -36,9 +37,10 @@ def test_every_name_is_a_cell_of_its_architecture_technology_and_contract(arch):
     )
     assert {"gemm", *fp8.CONTRACT.values()} <= set(here.backend)
     for (technology, contract), default in here.cells.items():
-        cell = kernels.by_id(f"gemm/{arch}/{default.name}")
-        assert (cell.arch, cell.backend, cell.harness, cell.status) == (arch, technology, contract, "active")
-        assert defaults.cell(arch, technology, contract) == (cell.kernel_id, default.any_shape)
+        kernel_id, any_shape = defaults.cell(arch, technology, contract)
+        cell = kernels.by_id(kernel_id)
+        assert (cell.backend, cell.harness, cell.status) == (technology, contract, "active") and arch in cell.archs
+        assert any_shape == default.any_shape
     for contract, name in here.compiled.items():
         assert kernels.by_id(f"gemm/{arch}/{name}").harness == contract
     for contract, backend in here.backend.items():

@@ -122,6 +122,11 @@ The entries after this section are of `main`; the operators of the branch are in
   backend. Without auto-tune a call is checked against the contracts once per kind (the dispatcher's `make_key`): later
   calls of that kind run what the first was given, a refusal of the Cell has the call checked again, and
   `GlobalBackendManager.reset()` and `set_kernel_cells()` forget what was kept. The time per call is that of before.
+- One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
+  the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
+  `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8
+  formats and their search space; each architecture searches the configs it searched before. A pin names the new kernel
+  ID; a record of the tuning file whose candidates name an old one is tuned again.
 - Fixed: the CK backend of `gemm_fp8` took two kinds of call it gets wrong. TT, and NN with a transposed output, which
   it runs as TT: it raised at run time, and now another backend runs them. With block scales, TN for an n that is no
   multiple of 128: it returned wrong values (8 to 18 dB) on gfx942 and gfx950, and auto-tune could choose it for a weight

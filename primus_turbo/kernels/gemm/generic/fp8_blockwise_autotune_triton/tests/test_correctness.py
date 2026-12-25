@@ -4,11 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Correctness of gemm/gfx1250/fp8_blockwise_autotune_triton against the harness (fp64 reference).
+"""Correctness of gemm/generic/fp8_blockwise_autotune_triton against the harness (fp64 reference).
 
-    pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx1250/fp8_blockwise_autotune_triton
+    pytest --import-mode=importlib primus_turbo/kernels/gemm/generic/fp8_blockwise_autotune_triton
 
-Needs one gfx1250 GPU, torch and triton; skipped with the reason otherwise.
+Needs one GPU of an architecture the Cell lists (gfx942, gfx950, gfx1250), torch and triton; skipped with the reason
+otherwise.
 """
 
 import functools
@@ -20,16 +21,19 @@ pytest.importorskip("triton")
 
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
-if tuple(torch.cuda.get_device_capability()) != (12, 5):
-    pytest.skip("this Cell is written for gfx1250", allow_module_level=True)
 
+from primus_turbo.kernels.gemm._harness import _fp8  # noqa: E402
 from primus_turbo.kernels.gemm._harness import gemm_fp8_blockwise as harness  # noqa: E402
-from primus_turbo.kernels.gemm.gfx1250.fp8_blockwise_autotune_triton.src.entry import run  # noqa: E402
+from primus_turbo.kernels.gemm.generic.fp8_blockwise_autotune_triton.src.entry import run  # noqa: E402
+from primus_turbo.kernels.gemm.generic.fp8_blockwise_autotune_triton.src.gemm_kernel import arch  # noqa: E402
+
+if arch(torch.cuda.current_device()) not in ("gfx942", "gfx950", "gfx1250"):
+    pytest.skip("this Cell is written for gfx942, gfx950 and gfx1250", allow_module_level=True)
 
 LAYOUTS = ("NT", "NN", "TN")
 PRECISIONS = ("fp8_e4m3", "fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
 FORMS = [{"out": out, "trans_c": trans_c} for out in ("bf16", "fp16") for trans_c in (False, True)]
-E4M3 = torch.float8_e4m3fn
+E4M3 = _fp8.dtype("e4m3", torch.cuda.current_device())
 LO, HI = 1, 16384  # the claimed range of m, n and k
 
 # Few: the first call of a shape compiles and times the whole search space.

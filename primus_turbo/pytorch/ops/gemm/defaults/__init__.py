@@ -22,8 +22,9 @@ __all__ = ["DefaultCell", "Defaults", "cell", "library", "of"]
 
 
 class DefaultCell(NamedTuple):
-    """The Cell a backend runs for a contract when Cells are not asked for. ``any_shape``: also for shapes above the
-    ranges its manifest claims, which are what its tests cover; its entry then refuses what it cannot compute."""
+    """The Cell a backend runs for a contract when Cells are not asked for: ``name``, of a Cell of the architecture, or
+    ``generic/<name>``. ``any_shape``: also for shapes above the ranges its manifest claims, which are what its tests
+    cover; its entry then refuses what it cannot compute."""
 
     name: str
     any_shape: bool = False
@@ -65,12 +66,12 @@ LIBRARIES: Dict[str, FrozenSet[str]] = {
 
 
 def triton_cells(any_shape: FrozenSet[str] = frozenset()) -> Dict[Tuple[str, str], DefaultCell]:
-    """What TRITON runs: the same four Cells on every architecture, each its own copy."""
+    """What TRITON runs: the same four Cells on every architecture, each its own copy but the generic one."""
     names = {
         "gemm": "bf16_persistent_triton",
         "gemm_fp8_tensorwise": "fp8_tensorwise_persistent_triton",
         "gemm_fp8_rowwise": "fp8_rowwise_persistent_triton",
-        "gemm_fp8_blockwise": "fp8_blockwise_autotune_triton",
+        "gemm_fp8_blockwise": "generic/fp8_blockwise_autotune_triton",
     }
     return {
         ("triton", contract): DefaultCell(name, contract in any_shape) for contract, name in names.items()
@@ -94,7 +95,9 @@ def of(arch: str) -> Defaults:
 def cell(arch: str, technology: str, contract: str) -> Optional[Tuple[str, bool]]:
     """``(kernel ID, any_shape)`` of the Cell that the backend of a technology runs for a contract, or None."""
     found = of(arch).cells.get((technology, contract))
-    return None if found is None else (f"gemm/{arch}/{found.name}", found.any_shape)
+    if found is None:
+        return None
+    return f"gemm/{found.name}" if "/" in found.name else f"gemm/{arch}/{found.name}", found.any_shape
 
 
 def library(arch: str, technology: str, contract: str) -> bool:

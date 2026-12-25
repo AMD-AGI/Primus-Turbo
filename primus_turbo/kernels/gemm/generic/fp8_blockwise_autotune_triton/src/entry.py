@@ -8,9 +8,10 @@
 
 import torch
 
-from .gemm_kernel import launch
+from .gemm_kernel import arch, launch
 
-DTYPES = (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz)  # the matrix instructions of gfx942 read fnuz
+DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+FNUZ_DTYPES = (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz)  # the matrix instructions of gfx942 read fnuz
 OUT_DTYPES = (torch.bfloat16, torch.float16)
 MAX_DIM = 16777216  # of m, n and k; the manifest claims up to 16384, the range the tests cover
 BLOCK = 128  # the scale block along k, and along n of a weight
@@ -54,8 +55,9 @@ def _check(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b):
     device = a.device
     if device.type != "cuda" or b.device != device or out.device != device:
         raise ValueError(f"a, b and out must be on one GPU, not on {device}, {b.device} and {out.device}")
-    if a.dtype not in DTYPES or b.dtype not in DTYPES:
-        raise ValueError(f"a and b must be FP8 ({DTYPES}), not {a.dtype} and {b.dtype}")
+    fp8 = FNUZ_DTYPES if arch(device.index) == "gfx942" else DTYPES
+    if a.dtype not in fp8 or b.dtype not in fp8:
+        raise ValueError(f"a and b must be FP8 ({fp8}) on {arch(device.index)}, not {a.dtype} and {b.dtype}")
     if out.dtype not in OUT_DTYPES:
         raise ValueError(f"out must be one of {OUT_DTYPES}, not {out.dtype}")
     k, m = a.shape if trans_a else a.shape[::-1]

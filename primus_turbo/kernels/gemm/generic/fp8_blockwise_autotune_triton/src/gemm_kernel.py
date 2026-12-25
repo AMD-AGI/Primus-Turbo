@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Triton FP8 GEMM with one scale per block of 128, NT / NN / TN, tuned per shape, for gfx950.
+"""Triton FP8 GEMM with one scale per block of 128, NT / NN / TN, tuned per shape, for gfx942, gfx950 and gfx1250.
 
 Migrated from ``primus_turbo/triton/gemm/gemm_fp8_kernel.py`` (see ``provenance`` in the manifest); the compiler
 knob helper it uses is in the component triton/gemm_host. The device
@@ -14,6 +14,7 @@ shape (M, N, K), so that call takes minutes.
 
 from __future__ import annotations
 
+import functools
 import itertools
 
 import torch
@@ -22,11 +23,21 @@ import triton.language as tl
 
 from primus_turbo.common.triton.gemm_host.knobs import scoped_amd_triton_knobs
 
+# The architectures whose search space was widened where it was tuned: BLOCK_N 64 beside 128, and num_stages 3 where
+# the layout allows it. The others search the space tuned on gfx942.
+WIDE = frozenset({"gfx950"})
+
+
+@functools.lru_cache(maxsize=None)
+def arch(device: int) -> str:
+    """The gfx ID of a GPU, without its target features."""
+    return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Blockwise autotune configs
-# Fixed: BLOCK_N=128, BLOCK_K=128, wpe=2, mfma=16
-# Variable: BLOCK_M, kpack, GROUP_M, CHUNK, num_stages
+# Fixed: BLOCK_K=128, wpe=2, mfma=16
+# Variable: BLOCK_M, BLOCK_N (wide only), kpack, GROUP_M, CHUNK, num_stages
 #
 # ``allow_num_stages_3`` is a per-autotune-wrapper switch. The TN/wgrad
 # specialisation of the unified kernel uses dual strided-K loads
@@ -39,13 +50,15 @@ from primus_turbo.common.triton.gemm_host.knobs import scoped_amd_triton_knobs
 # need different code-gen guards than the other two layouts).
 # ═══════════════════════════════════════════════════════════════════════════════
 def _get_blockwise_autotune_configs(
+    wide: bool,
     allow_num_stages_3: bool = True,
     extra_matrix_instr_nonkdim: list | None = None,
 ):
     """Generate blockwise FP8 GEMM autotune configs.
 
     Args:
-        allow_num_stages_3: whether to include `num_stages=3` candidates.
+        wide: the search space of the architectures in ``WIDE``.
+        allow_num_stages_3: whether to include `num_stages=3` candidates (wide only).
             Set False for the dual strided-K wgrad kernel which hits a
             Triton 3.7.0 LLVM-backend assertion at ns=3.
         extra_matrix_instr_nonkdim: extra `matrix_instr_nonkdim` values to
@@ -58,8 +71,8 @@ def _get_blockwise_autotune_configs(
             ``None`` keeps the original search space.
     """
     configs = []
-    num_stage_values = [1, 2, 3] if allow_num_stages_3 else [1, 2]
-    block_n_values = [64, 128]
+    num_stage_values = [1, 2, 3] if wide and allow_num_stages_3 else [1, 2]
+    block_n_values = [64, 128] if wide else [128]
     for block_m, block_n, kp, gm, chunk, ns in itertools.product(
         [128, 256],
         block_n_values,
@@ -138,13 +151,14 @@ def _get_blockwise_autotune_configs(
 #     epilogue is already vectorised.
 #
 # Three `triton.autotune` wrappers below specialise the kernel along the
-# dimensions that historically required separate search spaces:
-#   * NT  : 96 configs, key=("M","N","K","EVEN_K"), keeps `num_stages=3`.
-#   * NN  : 144 configs (96 + matrix_instr_nonkdim=16 stack on BM=256),
+# dimensions that historically required separate search spaces (configs in the
+# wide space, then in the other):
+#   * NT  : 96 / 32 configs, key=("M","N","K","EVEN_K"), keeps `num_stages=3`.
+#   * NN  : 144 / 48 configs (+ matrix_instr_nonkdim=16 stack on BM=256),
 #           key=("M","N","K","EVEN_K"), keeps `num_stages=3` (the nonkdim=16
 #           candidate is what avoids the 16-AGPR overflow on
 #           BM=256/nw=8/ns=3 documented in §3.3).
-#   * TN  : 64 configs (no `num_stages=3` — dual strided-K + ns=3 hits the
+#   * TN  : 64 / 32 configs (no `num_stages=3` — dual strided-K + ns=3 hits the
 #           Triton 3.7 AMD-backend assertion mentioned above),
 #           key=("M","N","K").
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -300,24 +314,26 @@ def _blockwise_fp8_unified_kernel(
             tl.store(c_ptrs, acc.to(C_ptr.type.element_ty), mask)
 
 
-# Layout-specialised autotune wrappers around the shared jit body. Each wrapper
-# owns an independent `Autotuner` instance with its own config search space and
-# best-config cache; the underlying jit kernel is shared, so binaries are still
-# emitted per (autotune key + constexpr) tuple.
-_blockwise_fp8_nt_kernel = triton.autotune(
-    configs=_get_blockwise_autotune_configs(),
-    key=["M", "N", "K", "EVEN_K"],
-)(_blockwise_fp8_unified_kernel)
-
-_blockwise_fp8_nn_kernel = triton.autotune(
-    configs=_get_blockwise_autotune_configs(extra_matrix_instr_nonkdim=[16]),
-    key=["M", "N", "K", "EVEN_K"],
-)(_blockwise_fp8_unified_kernel)
-
-_blockwise_fp8_tn_kernel = triton.autotune(
-    configs=_get_blockwise_autotune_configs(allow_num_stages_3=False),
-    key=["M", "N", "K"],
-)(_blockwise_fp8_unified_kernel)
+@functools.lru_cache(maxsize=None)
+def _autotuned(wide: bool):
+    """``(NT, NN, TN)``: the layout-specialised autotune wrappers around the shared jit body, of one search space.
+    Each wrapper owns an independent `Autotuner` instance with its own config search space and best-config cache;
+    the underlying jit kernel is shared, so binaries are still emitted per (autotune key + constexpr) tuple. Made at
+    the first call of a search space: an Autotuner reads Triton's settings when it is made."""
+    return (
+        triton.autotune(
+            configs=_get_blockwise_autotune_configs(wide),
+            key=["M", "N", "K", "EVEN_K"],
+        )(_blockwise_fp8_unified_kernel),
+        triton.autotune(
+            configs=_get_blockwise_autotune_configs(wide, extra_matrix_instr_nonkdim=[16]),
+            key=["M", "N", "K", "EVEN_K"],
+        )(_blockwise_fp8_unified_kernel),
+        triton.autotune(
+            configs=_get_blockwise_autotune_configs(wide, allow_num_stages_3=False),
+            key=["M", "N", "K"],
+        )(_blockwise_fp8_unified_kernel),
+    )
 
 
 def launch(
@@ -332,6 +348,7 @@ def launch(
     """``out[M, N]``: the sum over blocks of K of ``op(a) @ op(b)`` times their scales. The caller has checked the
     operands (``entry.py``)."""
     is_tn = trans_a and not trans_b
+    nt_kernel, nn_kernel, tn_kernel = _autotuned(arch(a.device.index) in WIDE)
 
     # ── Operand views: always [M, K] @ [K, N] inside the kernel.
     A_view = a.T if trans_a else a
@@ -354,7 +371,7 @@ def launch(
         # NT
         A_scales_arg = a_scale_inv.T.contiguous()  # [K//128, M]
         B_scales_arg = b_scale_inv  # [N//128, K//128]
-        autotune_kernel = _blockwise_fp8_nt_kernel
+        autotune_kernel = nt_kernel
         SCALE_2D_B, EVEN_K, TRANS_C_STORE = True, (K % 128) == 0, False
     elif not trans_a and not trans_b:
         # NN — kernel expects [N_output_blocks, K_inner_blocks] for B_scales,
@@ -362,13 +379,13 @@ def launch(
         # weight; the .T.contiguous() rebuilds the indexing the kernel reads.
         A_scales_arg = a_scale_inv.T.contiguous()
         B_scales_arg = b_scale_inv.T.contiguous()
-        autotune_kernel = _blockwise_fp8_nn_kernel
+        autotune_kernel = nn_kernel
         SCALE_2D_B, EVEN_K, TRANS_C_STORE = True, (K % 128) == 0, False
     else:
         # TN
         A_scales_arg = a_scale_inv
         B_scales_arg = b_scale_inv
-        autotune_kernel = _blockwise_fp8_tn_kernel
+        autotune_kernel = tn_kernel
         SCALE_2D_B, EVEN_K, TRANS_C_STORE = False, False, True
 
     # Scale strides:
