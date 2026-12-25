@@ -165,7 +165,8 @@ def _format_kwargs(kwargs: Dict[str, Any]) -> str:
             return f"{type(v).__name__}.{v.name}"
         return repr(v)
 
-    return ", ".join(f"{k}={_format_value(v)}" for k, v in kwargs.items())
+    # (a name with an underscore is the dispatch's own, not an argument of the call)
+    return ", ".join(f"{k}={_format_value(v)}" for k, v in kwargs.items() if not k.startswith("_"))
 
 
 def _on_fallback(
@@ -390,8 +391,9 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
     def clear_all_caches(cls) -> None:
         """Clear caches for all dispatcher subclasses."""
         for subclass in cls._subclasses:
-            if subclass._cache is not None:
-                subclass._cache.clear()
+            for cache in (subclass._cache, getattr(subclass, "_chosen", None)):
+                if cache is not None:
+                    cache.clear()
 
     @classmethod
     def make_key(cls, **kwargs) -> Hashable:

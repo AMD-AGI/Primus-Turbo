@@ -29,7 +29,6 @@ from primus_turbo.pytorch.ops.gemm.bf16 import (
     CELLS,
     GEMMHipBLASLtBackend,
     GEMMKernelDispatcher,
-    GEMMTritonBackend,
 )
 from tests.pytorch.test_utils import get_tolerances
 
@@ -138,23 +137,29 @@ def test_the_default_backend_runs_its_cell(m, n, k, layout, dtype):
 
 @pytest.mark.parametrize("off", [None, False], ids=["unset", "turned off"])
 def test_off_is_the_dispatch_as_it_was(off):
-    """The default: no Cell runs, a wrapped backend handles what the class it wraps handles, and the
-    backend made of Cells handles nothing, so it is no default or fallback."""
+    """The default: no Cell runs but the ones a backend runs by default (``ops/gemm/defaults``), a wrapped backend
+    handles what the class it wraps handles, and the backend made of Cells alone handles nothing, so it is no default or
+    fallback."""
     cells(off)
     a, b = operands(512, 258, 136, "NT", torch.bfloat16)
     forward_and_backward(a, b, "NT", torch.bfloat16)
     assert backends_used() == {"HIPBLASLT"} and kernels_run() == {"legacy/hipblaslt": 3}
-    for backend, existing in (
-        (BackendType.HIPBLASLT, GEMMHipBLASLtBackend),
-        (BackendType.TRITON, GEMMTritonBackend),
+    wrapped = _GEMM_BACKENDS[BackendType.HIPBLASLT].impl
+    assert issubclass(wrapped, GEMMHipBLASLtBackend)
+    triton = _GEMM_BACKENDS[BackendType.TRITON].impl
+    for layout, dtype in (
+        ("NT", torch.bfloat16),
+        ("NN", torch.float16),
+        ("TN", torch.float32),
+        ("TT", torch.bfloat16),
     ):
-        wrapped = _GEMM_BACKENDS[backend].impl
-        assert issubclass(wrapped, existing)
-        for layout, dtype in (("NT", torch.bfloat16), ("NN", torch.float16), ("TN", torch.float32)):
-            x, y = operands(64, 48, 32, layout, dtype)
-            assert wrapped.can_handle(**kw(x, y, layout, dtype)) == existing.can_handle(
-                **kw(x, y, layout, dtype)
-            )
+        x, y = operands(64, 48, 32, layout, dtype)
+        assert wrapped.can_handle(**kw(x, y, layout, dtype)) == GEMMHipBLASLtBackend.can_handle(
+            **kw(x, y, layout, dtype)
+        )
+        # the Triton backend is its Cell: bf16 and fp16, every layout
+        want = None if dtype == torch.float32 else CELLS.cell_backend(TRITON)
+        assert triton.select(**kw(x, y, layout, dtype)) is want
     assert not _GEMM_BACKENDS[BackendType.HIPKITTENS].impl.can_handle(**kw(a, b))
     GlobalBackendManager.set_gemm_backend(BackendType.HIPKITTENS, BF16_GROUP)
     with pytest.raises(ValueError, match="cannot handle"):
@@ -269,11 +274,14 @@ def test_auto_tune_times_every_implementation_by_itself():
         ["GEMMHipBLASLtBackend", FLYDSL, HIPBLASLT, HIPKITTENS, TRITON]
     )
     cells(False)
-    assert GEMMKernelDispatcher._tune_candidates(**kw(a, b)) == [GEMMHipBLASLtBackend, GEMMTritonBackend]
-    # a Cell that is not a candidate does not remove the backend that runs it
+    assert GEMMKernelDispatcher._tune_candidates(**kw(a, b)) == [
+        GEMMHipBLASLtBackend,
+        CELLS.cell_backend(TRITON),
+    ]
+    # a Cell that is not a candidate does not remove the backend that runs it, nor the Cell another one runs by default
     cells((HIPBLASLT,))
     assert names(GEMMKernelDispatcher._tune_candidates(**kw(a, b))) == sorted(
-        ["GEMMHipBLASLtBackend", "GEMMTritonBackend", HIPBLASLT]
+        ["GEMMHipBLASLtBackend", HIPBLASLT, TRITON]
     )
 
 
@@ -303,7 +311,7 @@ def test_auto_tune_never_times_another_kernel_in_place_of_a_cell(monkeypatch):
         return refuse(kernel_id, layout) if kernel_id == HIPKITTENS else entry(kernel_id, layout)
 
     monkeypatch.setattr(dispatch_cells, "_entry", broken)
-    for backend in (GEMMHipBLASLtBackend, GEMMTritonBackend):
+    for backend in (GEMMHipBLASLtBackend,):  # the other backends run Cells, through the broken entry
         monkeypatch.setattr(backend, "execute", staticmethod(lambda **kwargs: pytest.fail("ran for a Cell")))
     cells((HIPKITTENS,))
     a, b = operands(512, 258, 256, "NT", torch.bfloat16)
@@ -373,13 +381,19 @@ def test_a_kernel_id_pins_one_cell():
     with pytest.raises(Exception, match="no_such_cell"):
         turbo.ops.gemm(a, b, False, True, torch.bfloat16)
 
-    # accumulation into out is not a call Cells take: refused like any other, never run elsewhere
+    # accumulation into out is a form of the Triton Cell's contract, which the pinned Cell runs; a Cell without that
+    # form refuses it like any other call, and nothing runs elsewhere
     GlobalBackendManager.set_gemm_backend(kernel=TRITON, precision=BF16_GROUP)
     GlobalBackendManager.set_auto_tune(True)  # not even timed for it
+    out = torch.ones((512, 258), dtype=torch.float32, device="cuda")
+    gemm_accum_impl(a, False, b, True, torch.bfloat16, False, out)
+    torch.testing.assert_close(out, 1 + (a @ b.T).float(), **get_tolerances(torch.bfloat16))
+    assert kernels_run() == {TRITON: 2}
+    GlobalBackendManager.set_gemm_backend(kernel=HIPKITTENS, precision=BF16_GROUP)
     out = torch.zeros((512, 258), dtype=torch.bfloat16, device="cuda")
     with pytest.raises(ValueError, match="does not accumulate"):
         gemm_accum_impl(a, False, b, True, torch.bfloat16, False, out)
-    assert not out.any() and kernels_run() == {TRITON: 1}
+    assert not out.any() and kernels_run() == {TRITON: 2}
 
 
 def test_cells_need_current_correctness_evidence_unless_named(monkeypatch):
@@ -463,8 +477,11 @@ def test_the_triton_backend_keeps_its_whole_contract(m, n, k):
     close = dict(rtol=1e-2, atol=float(ref.abs().max()) / 128)
     bf16, fp32 = torch.bfloat16, torch.float32
 
+    triton = _GEMM_BACKENDS[BackendType.TRITON].impl
+    names = ("a", "trans_a", "b", "trans_b", "out_dtype", "trans_c")
+
     def check(want, *args, **kwargs):
-        torch.testing.assert_close(GEMMTritonBackend.execute(*args, **kwargs).double(), want, **close)
+        torch.testing.assert_close(triton.execute(**dict(zip(names, args)), **kwargs).double(), want, **close)
 
     check(ref, a, False, b, True, bf16, False)
     check(ref, a, False, b, True, fp32, False)

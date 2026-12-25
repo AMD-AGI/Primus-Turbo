@@ -42,7 +42,7 @@ import torch
 
 from primus_turbo.common.aiter_gemm import a6w6_in_range, aiter_gemm_a6w6
 from primus_turbo.common.backend import BackendType
-from primus_turbo.common.device import is_gfx950_device
+from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import (
     MXFP6_K_TILE_SIZE,
     MXFP6_TILE_SIZE,
@@ -51,6 +51,7 @@ from primus_turbo.common.low_precision import (
 )
 from primus_turbo.common.mxfp6 import MXFP6_LAYOUTS, mxfp6_pack_layout, mxfp6_pack_sizes
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
+from primus_turbo.pytorch.ops.gemm import defaults
 
 __all__ = ["GEMMFP6KernelDispatcher", "check", "fp4_operands", "mxfp6_fp4_gemm_supported"]
 
@@ -180,7 +181,12 @@ def _check_shape_support(out_dtype: torch.dtype, granularity: ScalingGranularity
         )
 
 
-_GFX950_BY_INDEX: Dict[int, bool] = {}  # CUDA device index -> is_gfx950_device
+_RUNS_BY_INDEX: Dict[int, bool] = {}  # CUDA device index -> _runs_on
+
+
+def _runs_on(device: torch.device) -> bool:
+    """Whether AITER, which has the only MXFP6 GEMM, computes it on this device."""
+    return device.type == "cuda" and defaults.library(arch_of(device.index), "aiter", "gemm_mxfp6")
 
 
 @functools.lru_cache(maxsize=4096)
@@ -201,7 +207,7 @@ def _blob_bytes(m: int, n: int, k: int, layout: str) -> Optional[tuple]:
 
 def _args_ok(a, a_scale, b, b_scale, m, n, k, granularity, bias, layout, out) -> bool:
     """Whether a call satisfies the contract (``_validate_blobs``, ``_check_shape_support``, ``_check_bias``,
-    ``_check_out``, gfx950, ``_check_fp4``): the common case -- every buffer on one CUDA device --
+    ``_check_out``, the GPU, ``_check_fp4``): the common case -- every buffer on one CUDA device --
     tested with integer compares and the shape arithmetic cached. False sends the call through those checks, which
     raise the specific error (or pass a case this test leaves out, such as CPU tensors in off-GPU tests)."""
     if granularity is not ScalingGranularity.MX_BLOCKWISE or type(layout) is not str or not a.is_cuda:
@@ -245,10 +251,10 @@ def _args_ok(a, a_scale, b, b_scale, m, n, k, granularity, bias, layout, out) ->
         return False
     if _pack_tags_mismatch(a, a_scale, b, b_scale, layout) is not None:
         return False
-    gfx950 = _GFX950_BY_INDEX.get(dev)
-    if gfx950 is None:
-        gfx950 = _GFX950_BY_INDEX[dev] = is_gfx950_device(a.device)
-    return gfx950
+    runs = _RUNS_BY_INDEX.get(dev)
+    if runs is None:
+        runs = _RUNS_BY_INDEX[dev] = _runs_on(a.device)
+    return runs
 
 
 def check(a, a_scale, b, b_scale, m, n, k, out_dtype, granularity, bias, layout, out=None) -> None:
@@ -262,7 +268,7 @@ def check(a, a_scale, b, b_scale, m, n, k, out_dtype, granularity, bias, layout,
     _check_bias(bias, n, a.device)
     if out is not None:
         _check_out(out, m, n, a.device)
-    if not is_gfx950_device(a.device):
+    if not _runs_on(a.device):
         raise RuntimeError(f"MXFP6 GEMM requires gfx950, got {a.device}.")
     if layout == "fp4":
         _check_fp4(m, n, k)

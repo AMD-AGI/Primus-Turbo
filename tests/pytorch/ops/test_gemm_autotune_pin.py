@@ -67,7 +67,7 @@ def ran(monkeypatch):
         return lambda *args, **kwargs: (ids.append(kernel_id), run(*args, **kwargs))[1]
 
     monkeypatch.setattr(dispatch_cells, "_entry", counted_entry)
-    for backend in (dispatch.GEMMHipBLASLtBackend, dispatch.GEMMTritonBackend, dispatch.GEMMFlyDSLBackend):
+    for backend in (dispatch.GEMMHipBLASLtBackend,):  # the other backends run Cells: counted by their entries
         execute = backend.execute
         monkeypatch.setattr(
             backend,

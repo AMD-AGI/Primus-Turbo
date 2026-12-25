@@ -10,7 +10,8 @@ built, and how it is used. The rest explains the Cell, its tests and its benchma
 primus_turbo/
   pytorch/                          the PyTorch front end
     ops/  modules/                  public operators and layers (turbo.ops.gemm ...), autograd
-    ops/gemm/dispatch.py            which kernel runs a dense GEMM: default, pins, auto-tune, fallback
+    ops/gemm/dispatch.py            which kernel runs a dense GEMM: pins, auto-tune, fallback
+    ops/gemm/defaults/<arch>.py     what runs a dense GEMM when nobody asks: data, one file per architecture
     core/                           the backend settings, quantization configs, gradient ownership
     bindings/                       C++: registers the torch operators, converts their tensors
   jax/                              the JAX front end
@@ -37,7 +38,7 @@ Every source file has one owner, and it is changed in its owner's directory:
 | a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
 | source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
 | registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
-| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `pytorch/ops/gemm/dispatch.py` for the dense GEMM, `kernels/<operator>/dispatch*.py` for the others |
+| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `pytorch/ops/gemm/dispatch.py` for the dense GEMM, with its defaults in `pytorch/ops/gemm/defaults/<arch>.py`; `kernels/<operator>/dispatch*.py` for the others |
 | the public API, autograd, what a gradient is written to | the front end: `pytorch/ops`, `pytorch/modules`, `jax/lax` |
 
 There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,

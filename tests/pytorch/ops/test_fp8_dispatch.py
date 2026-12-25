@@ -10,6 +10,7 @@
 import pytest
 import torch
 
+from primus_turbo.common.device import is_gfx1250
 from primus_turbo.kernels.grouped_gemm import dispatch as dispatch_grouped
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
 from primus_turbo.pytorch.core.backend import (
@@ -24,7 +25,7 @@ from primus_turbo.pytorch.core.low_precision import (
     float8_e4m3,
 )
 from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8
-from primus_turbo.pytorch.ops.gemm import dispatch, fp4, fp8
+from primus_turbo.pytorch.ops.gemm import dispatch, fp4, fp6, fp8
 
 BF16 = torch.bfloat16
 TENSORWISE, ROWWISE = ScalingGranularity.TENSORWISE, ScalingGranularity.ROWWISE
@@ -36,7 +37,7 @@ def arch(monkeypatch):
     """Sets the architecture the dispatch sees, with the CK kernels built."""
 
     def fake(name):
-        for module in (dispatch, fp8, fp4, dispatch_grouped, dispatch_grouped_fp8):
+        for module in (dispatch, fp8, fp4, fp6, dispatch_grouped, dispatch_grouped_fp8):
             for known in ("gfx942", "gfx950", "gfx1250"):
                 if hasattr(module, f"is_{known}"):
                     monkeypatch.setattr(module, f"is_{known}", lambda known=known: known == name)
@@ -50,17 +51,18 @@ def arch(monkeypatch):
 @pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])
 def test_the_default_backends(arch, name):
     """The dense GEMM's default follows the scales, and a config may name another one; gfx1250's MXFP8 GEMMs have one
-    kernel. The grouped GEMM's is CK where it runs and accumulates nothing."""
+    kernel (``ops/gemm/defaults``). The grouped GEMM's is CK where it runs and accumulates nothing."""
     arch(name)
-    dense = {g: dispatch._fp8_default(g, None).name for g in ScalingGranularity}
+    a = torch.zeros(1)
+    dense = {g: dispatch._default(fp8.CONTRACT[g], a).name for g in ScalingGranularity}
     mx = "FLYDSL" if name == "gfx1250" else "HIPBLASLT"
     assert dense == {TENSORWISE: "HIPBLASLT", ROWWISE: "TRITON", BLOCKWISE: "TRITON", MX: mx}
-    assert dispatch._fp8_default(TENSORWISE, BackendType.CK) is BackendType.CK
-    turbo = dispatch._fp8_default(MX, BackendType.TURBO)
+    assert dispatch._default("gemm", a) is BackendType.HIPBLASLT
+    assert dispatch._default(fp8.CONTRACT[TENSORWISE], a, BackendType.CK) is BackendType.CK
+    turbo = dispatch._default(fp8.CONTRACT[MX], a, BackendType.TURBO)
     assert turbo is (BackendType.FLYDSL if name == "gfx1250" else BackendType.TURBO)
     assert fp8.prefers_nt() is (name != "gfx942")
 
-    a = torch.zeros(1)
     grouped = lambda *args: dispatch_grouped_fp8._default(a, *args).backend.name  # noqa: E731
     library = "HIPBLASLT" if name == "gfx1250" else "CK"
     assert [grouped(TENSORWISE), grouped(ROWWISE), grouped(TENSORWISE, True)] == [library] * 2 + ["HIPBLASLT"]
@@ -94,7 +96,7 @@ def test_a_choice_for_a_returning_call_does_not_serve_an_accumulating_one():
 def test_auto_tune_keeps_a_fused_gradient(monkeypatch, grouped):
     """A returned weight gradient, then a fused one of the same shape, with auto-tune on and CK the winner of the first:
     CK does not accumulate, and the second must reach ``main_grad`` all the same, once."""
-    if not fp8.build_ck() or fp8.is_gfx1250():
+    if not fp8.build_ck() or is_gfx1250():
         pytest.skip("CK runs neither here nor in this build")
     dispatcher = (
         dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher

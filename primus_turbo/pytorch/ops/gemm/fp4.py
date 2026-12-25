@@ -14,7 +14,7 @@ import torch
 
 from primus_turbo.common.aiter_gemm import aiter_gemm_a4w4
 from primus_turbo.common.backend import BackendType
-from primus_turbo.common.device import is_gfx942, is_gfx950
+from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity, float4_e2m1fn_x2
 from primus_turbo.kernels._dispatch import (
     AutoKernelDispatcher,
@@ -23,6 +23,7 @@ from primus_turbo.kernels._dispatch import (
     TuneCache,
     written_buffer_key,
 )
+from primus_turbo.pytorch.ops.gemm import defaults
 from primus_turbo.pytorch.ops.gemm.request import get_gemm_logical_shape
 
 __all__ = ["FP4_GEMM_MAX_OUT_BYTES", "GEMMFP4KernelDispatcher", "fp4_gemm_out_fits"]
@@ -98,7 +99,7 @@ class GEMMFP4HipBLASLtBackend(KernelBackend):
                 torch.bfloat16,
                 torch.float16,
             )
-        supported &= not is_gfx942()
+        supported &= defaults.library(arch_of(a.device.index), "hipblaslt", "gemm_mxfp4")
         written_dtype = out.dtype if inplace_add_to_out and out is not None else out_dtype
         supported &= fp4_gemm_out_fits(a, b, written_dtype)
         # check ScalingGranularity
@@ -205,7 +206,7 @@ class GEMMFP4AITERBackend(KernelBackend):
         # TODO: this backend has no beta=1 accumulate epilogue yet.
         supported &= not inplace_add_to_out
         # TODO(ruibin): add gfx1250 support for aiter backend.
-        supported &= is_gfx950()
+        supported &= defaults.library(arch_of(a.device.index), "aiter", "gemm_mxfp4")
         supported &= fp4_gemm_out_fits(a, b, out_dtype)
         # check ScalingGranularity
         supported &= granularity in GEMMFP4AITERBackend.SUPPORTED_GRANULARITIES

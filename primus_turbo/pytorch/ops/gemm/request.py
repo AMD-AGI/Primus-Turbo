@@ -4,21 +4,38 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The words the dense GEMMs of every precision share for a call ``op(a) @ op(b)``: its shape, its layout, and what a
-tuned winner is remembered by."""
+"""The words the dense GEMMs of every precision share for a call ``op(a) @ op(b)``: its shape, its layout, its Cells'
+common part, and what a tuned winner is remembered by."""
+
+from typing import Optional, Tuple
 
 import torch
 
 from primus_turbo.common.device import arch_of
-from primus_turbo.kernels._dispatch_cells import aligned
+from primus_turbo.kernels._dispatch_cells import Call, Cells, aligned
+from primus_turbo.pytorch.ops.gemm import defaults
 
-__all__ = ["LAYOUT", "TRANSPOSED", "get_gemm_logical_shape", "tune_key"]
+__all__ = ["LAYOUT", "GEMMCells", "get_gemm_logical_shape", "tune_key"]
 
-# (trans_a, trans_b) -> the layout as the harnesses of the Kernel Cells name it, for the calls the dispatchers offer
-# the Cells. TT is left out: no Cell is offered such a call, the backends run it themselves
-LAYOUT = {(False, True): "NT", (False, False): "NN", (True, False): "TN"}
-# every pair, as the backends call a Cell's entry with it: ``run(..., layout=TRANSPOSED[trans_a, trans_b])``
-TRANSPOSED = {**LAYOUT, (True, True): "TT"}
+# (trans_a, trans_b) -> the layout as the harnesses of the Kernel Cells name it
+LAYOUT = {(False, True): "NT", (False, False): "NN", (True, False): "TN", (True, True): "TT"}
+
+
+class GEMMCells(Cells):
+    """The Cells of the dense GEMM, whatever the precision: which one a backend runs by default is in ``defaults/``."""
+
+    operator = "gemm"
+
+    def default_cell(self, technology: str, call: Call) -> Optional[Tuple[str, bool]]:
+        return defaults.cell(call.arch, technology, self.harness_of(call))
+
+    def why_no_form(self, field: str, value) -> str:
+        if field == "write":
+            return (
+                "it does not accumulate into an existing output (the fused weight gradient, "
+                "fuse_bgrad_accum_pattern); turn the fusion off, or pin a backend"
+            )
+        return super().why_no_form(field, value)
 
 
 def get_gemm_logical_shape(

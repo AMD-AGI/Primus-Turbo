@@ -1,0 +1,57 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""``primus_turbo/pytorch/ops/gemm/defaults``: what runs a dense GEMM on each architecture when nobody asks for anything
+else. Every name in it is a Cell that is there, of its architecture, its technology and its contract. Host-only."""
+
+import pkgutil
+
+import pytest
+
+from primus_turbo import kernels
+from primus_turbo.common.backend import BackendType
+from primus_turbo.pytorch.ops.gemm import defaults, fp8
+
+ARCHS = sorted(m.name for m in pkgutil.iter_modules(defaults.__path__))
+CONTRACTS = {"gemm", *fp8.CONTRACT.values(), "gemm_mxfp4", "gemm_mxfp6"}
+# the backends of a technology: what a default Cell's technology must be for its backend to run it
+TECHNOLOGY = {"triton": BackendType.TRITON, "flydsl": BackendType.FLYDSL}
+
+
+def test_there_is_a_file_for_every_architecture_with_cells():
+    archs = {cell.arch for cell in kernels.discover(operator="gemm")[0]}
+    assert archs <= set(ARCHS) and ARCHS == ["gfx1250", "gfx942", "gfx950"]
+
+
+@pytest.mark.parametrize("arch", ARCHS)
+def test_every_name_is_a_cell_of_its_architecture_technology_and_contract(arch):
+    here = defaults.of(arch)
+    assert (
+        set(here.backend) <= CONTRACTS
+        and set(here.libraries) <= CONTRACTS
+        and here.single <= set(here.backend)
+    )
+    assert {"gemm", *fp8.CONTRACT.values()} <= set(here.backend)
+    for (technology, contract), default in here.cells.items():
+        cell = kernels.by_id(f"gemm/{arch}/{default.name}")
+        assert (cell.arch, cell.backend, cell.harness, cell.status) == (arch, technology, contract, "active")
+        assert defaults.cell(arch, technology, contract) == (cell.kernel_id, default.any_shape)
+    for contract, name in here.compiled.items():
+        assert kernels.by_id(f"gemm/{arch}/{name}").harness == contract
+    for contract, backend in here.backend.items():
+        # a default backend of a Cell's technology has a default Cell to run, or the contract has none of its kernels
+        technology = next((t for t, b in TECHNOLOGY.items() if b is backend), None)
+        if technology is not None:
+            assert (technology, contract) in here.cells, (arch, contract, backend)
+
+
+def test_an_architecture_without_a_file_has_the_common_backends_and_no_cell():
+    other = defaults.of("gfx000")
+    assert other.backend == defaults.BACKEND and not other.cells and not other.single and not other.compiled
+    assert defaults.cell("gfx000", "triton", "gemm") is None
+    assert defaults.library("gfx000", "hipblaslt", "gemm") and not defaults.library(
+        "gfx000", "ck", "gemm_mxfp8"
+    )

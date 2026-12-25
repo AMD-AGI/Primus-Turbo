@@ -6,7 +6,8 @@ kernel, see [`kernels/gemm`](../../../kernels/gemm/README.md); to use the operat
 
 | File | Holds |
 |---|---|
-| [`dispatch.py`](dispatch.py) | **start here**: one function per kind of call, the defaults, and `_run`, the one way to a kernel |
+| [`dispatch.py`](dispatch.py) | **start here**: one function per kind of call, and `_run`, the one way to a kernel |
+| [`defaults/`](defaults/__init__.py) | what runs when nobody asks for anything else, one file per architecture: the only place of the dispatch that names an architecture or a Cell |
 | [`autograd.py`](autograd.py) | the bf16 / fp16 / fp32 operator: custom ops, their fakes, the gradients |
 | [`request.py`](request.py) | what a call is, in the terms every precision shares: layout, shape, tuning key |
 | [`bf16.py`](bf16.py), [`fp8.py`](fp8.py), [`fp6.py`](fp6.py), [`fp4.py`](fp4.py) | per precision: what a call must satisfy, the backends and what each takes, the dispatcher |
@@ -77,11 +78,16 @@ The pinned Kernel Cell gemm/gfx950/bf16_nt_hipkittens cannot handle this call: i
 
 What this package adds to those rules is small:
 
-- **The defaults** are at the top of `dispatch.py`. bf16, fp16 and fp32 run hipBLASLt. FP8 follows the scales: hipBLASLt for
-  one per tensor and for MXFP8, Triton per row and per block. MXFP6 runs AITER; MXFP4 hipBLASLt, or AITER for operands
-  already in its layout. gfx1250 has one MXFP8 kernel, a FlyDSL Cell.
-- **How a call reads in the words of a harness** is `CELLS` in `bf16.py` and `fp8.py`: architecture, layout, precision, shape.
-  Cells are found from that alone, by their manifests, so a new one changes no file here. MXFP6 and MXFP4 have no harness
+- **The defaults** are in `defaults/<arch>.py`, data only: per contract the backend that runs it, the Cell that a backend
+  without a kernel of its own runs (TRITON its four Triton Cells, FLYDSL on gfx1250 its two), which libraries compute
+  a contract right there, and the contracts with one kernel. bf16, fp16 and fp32 run hipBLASLt. FP8 follows the scales:
+  hipBLASLt for one per tensor and for MXFP8, Triton per row and per block. MXFP6 runs AITER; MXFP4 hipBLASLt, or AITER
+  for operands already in its layout. gfx1250 has one MXFP8 kernel, a FlyDSL Cell. A new architecture without a file
+  has the common backends and no default Cell.
+- **How a call reads in the words of a harness** is `CELLS` in `bf16.py` and `fp8.py`: architecture, layout, precision, shape,
+  and the form (adding into `out`, the dtype of `out`, a transposed `out`, the operand format). Which Cell takes it is
+  their manifests' answer alone, for a default Cell as for any other, so a new one changes no file here. The words are
+  worked out once per call (`_dispatch_cells.Worded`). MXFP6 and MXFP4 have no harness
   and therefore no Cells.
 - **What a call must satisfy, whoever runs it**, is checked before the choice (`fp6.check`). **What one backend cannot
   do** is its `can_handle`, and its `why_not` for the message. What one Cell cannot do is in that Cell.
@@ -89,6 +95,15 @@ What this package adds to those rules is small:
 How candidates are found, timed and remembered is the same for all operators and written once, in
 [`kernels/_dispatch_cells.py`](../../../kernels/_dispatch_cells.py) and [`_tune_store.py`](../../../kernels/_tune_store.py); what
 a user sees of it is in [`docs/operators/gemm.md`](../../../../docs/operators/gemm.md#auto-tune-of-gemm).
+
+**Without auto-tune a call is checked once per kind.** `_run` keeps the `Choice` of the first call of a kind, and what
+its Cell was given, in the dispatcher's `_chosen`, keyed by the default, the user's pin,
+`PRIMUS_TURBO_STRICT_DISPATCH`, the Cell switch and the dispatcher's `make_key`, which holds everything that decides
+which implementation can run a call. Later calls of that
+kind run it without asking a `can_handle` or a manifest again. A Cell that refuses such a call (`CellRefused`, raised
+before it writes anything) has the entry dropped and the call checked in full. `GlobalBackendManager.reset()` and
+`set_kernel_cells()` empty `_chosen`, and so does a process that has kept 4096 kinds; auto-tune keeps its winners
+itself and does not use it.
 
 **Adding into an output** (`gemm_add`, and its FP8 and FP4 counterparts) is a request of its own: `out` and
 `inplace_add_to_out` are part of it and of the tuning key. Candidates are timed on a scratch buffer, and the one that is

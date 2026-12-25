@@ -25,7 +25,6 @@ from primus_turbo.pytorch.core.backend import (
     dispatch_report,
     reset_dispatch_report,
 )
-from primus_turbo.pytorch.ops.gemm import bf16
 from primus_turbo.pytorch.ops.gemm.bf16 import GEMMKernelDispatcher
 
 if not torch.cuda.is_available():
@@ -67,7 +66,7 @@ def ran(monkeypatch):
 
         return call
 
-    entry, triton_cell = dispatch_cells._entry, bf16._triton_cell
+    entry = dispatch_cells._entry
     library = torch.ops.primus_turbo_cpp_extension
     profile = GEMMKernelDispatcher.profile
 
@@ -83,9 +82,6 @@ def ran(monkeypatch):
         return watched(kernel_id, entry(kernel_id, layout))
 
     monkeypatch.setattr(dispatch_cells, "_entry", watched_entry)
-    monkeypatch.setattr(
-        bf16, "_triton_cell", lambda arch: watched(f"gemm/{arch}/bf16_persistent_triton", triton_cell(arch))
-    )
     monkeypatch.setattr(library, "hipblaslt_gemm", watched("legacy/hipblaslt", library.hipblaslt_gemm))
     monkeypatch.setattr(GEMMKernelDispatcher, "profile", classmethod(timed_profile))
     return entered

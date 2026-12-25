@@ -58,7 +58,7 @@ class _Stubs:
 @pytest.fixture
 def stubs(monkeypatch):
     st = _Stubs()
-    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(fp6, "_runs_on", lambda device: True)
     monkeypatch.setattr(
         aiter_gemm,
         "get_aiter",

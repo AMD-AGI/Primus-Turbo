@@ -1170,6 +1170,31 @@ def test_ck_refuses_the_shapes_it_computes_wrong(dispatch_state, granularity):
         gemm_fp8(a, b, trans_b=True, config=config)
 
 
+def test_ck_refuses_tt_and_a_blockwise_n_off_its_blocks():
+    """Measured on gfx942 and gfx950: CK has no TT (it raises), and its blockwise TN is wrong, 8 to 18 dB, for an n that
+    is no multiple of 128."""
+    if not build_ck() or is_gfx1250():
+        pytest.skip("CK runs neither here nor in this build")
+    from primus_turbo.pytorch.ops.gemm.fp8 import GEMMFP8CKBackend
+
+    def takes(m, n, k, trans_a, trans_b, granularity):
+        a = torch.empty((k, m) if trans_a else (m, k), dtype=float8_e4m3, device="cuda")
+        b = torch.empty((n, k) if trans_b else (k, n), dtype=float8_e4m3, device="cuda")
+        return GEMMFP8CKBackend.can_handle(
+            a, None, trans_a, b, None, trans_b, torch.bfloat16, False, granularity
+        )
+
+    for granularity in (
+        ScalingGranularity.TENSORWISE,
+        ScalingGranularity.ROWWISE,
+        ScalingGranularity.BLOCKWISE,
+    ):
+        assert takes(512, 512, 512, True, False, granularity)
+        assert not takes(512, 512, 512, True, True, granularity)
+    assert takes(1000, 768, 1152, True, False, ScalingGranularity.BLOCKWISE)
+    assert not takes(1024, 784, 1152, True, False, ScalingGranularity.BLOCKWISE)
+
+
 _DET_SHAPES = [(255, 1024, 576), (1032, 4096, 1024), (2056, 2048, 2048)]
 
 

@@ -70,4 +70,4 @@ A Cell is timed for a call, by itself, when
 
 The fastest candidate runs. If yours does not, pin it (`PRIMUS_TURBO_GEMM_BACKEND=BF16:<kernel ID>`, or `FP8:`): it runs
 without a record, or the error says why it cannot take the call. Making it the default is a change of
-[`pytorch/ops/gemm/dispatch.py`](../../pytorch/ops/gemm/dispatch.py), in a PR of its own.
+[`pytorch/ops/gemm/defaults/<arch>.py`](../../pytorch/ops/gemm/defaults/__init__.py), in a PR of its own.

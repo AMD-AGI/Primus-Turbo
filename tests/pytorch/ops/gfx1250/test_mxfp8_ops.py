@@ -10,8 +10,6 @@ the fp32 emulation of the recipe; host-only, on a faked arch: what gfx1250 refus
 
 import importlib
 import itertools
-import sys
-import types
 
 import pytest
 import torch
@@ -20,6 +18,7 @@ import torch.nn.functional as F
 import primus_turbo.kernels.grouped_gemm.dispatch_fp8 as grouped_dispatch
 import primus_turbo.pytorch.core.quantized_tensor as qt_mod
 import primus_turbo.pytorch.ops.utils as ops_utils
+from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -358,6 +357,8 @@ def arch(monkeypatch):
             for query in ("is_gfx942", "is_gfx950", "is_gfx1250"):
                 if hasattr(mod, query):
                     monkeypatch.setattr(mod, query, lambda query=query: query == f"is_{name}")
+            if hasattr(mod, "arch_of"):  # the dense GEMM asks the architecture of the operands' GPU
+                monkeypatch.setattr(mod, "arch_of", lambda index=None: name)
             if hasattr(mod, "check_mxfp8_support"):
                 monkeypatch.setattr(mod, "check_mxfp8_support", lambda: (True, ""))
 
@@ -370,8 +371,8 @@ def _pin(monkeypatch, backend, grouped=False, auto_tune=False):
     monkeypatch.setattr(GlobalBackendManager, getter, classmethod(lambda cls, precision: choice))
 
 
-def _empty(*shape, dtype=BF16):
-    return torch.empty(*shape, dtype=dtype)
+def _empty(*shape, dtype=BF16, device="cpu"):
+    return torch.empty(*shape, dtype=dtype, device=device)
 
 
 def _qt(shape, recipe, axis=-1):
@@ -479,14 +480,15 @@ def test_wgrad_accum_supported(arch, monkeypatch, name, grouped, choice, main_gr
 
 
 def _mx_operands(dtype, packed, k=384, groups=()):
-    """Host-side MX GEMM operands (a [64, k], its scales, b [*groups, 32, k], its scales): the scales packed
-    (gfx1250's layout) or raw."""
+    """MX GEMM operands (a [64, k], its scales, b [*groups, 32, k], its scales), on the GPU when there is one: the
+    dense GEMM asks the architecture of the operands' GPU. The scales packed (gfx1250's layout) or raw."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
 
     def scale(*lead, rows):
         tail = (-(-rows // 32), -(-k // 128), 32, 4) if packed else (rows, k // 32)
-        return torch.empty(*lead, *tail, dtype=torch.uint8)
+        return torch.empty(*lead, *tail, dtype=torch.uint8, device=device)
 
-    a, b = _empty(64, k, dtype=dtype), _empty(*groups, 32, k, dtype=dtype)
+    a, b = _empty(64, k, dtype=dtype, device=device), _empty(*groups, 32, k, dtype=dtype, device=device)
     return a, scale(rows=64), b, scale(*groups, rows=32)
 
 
@@ -531,9 +533,13 @@ def test_direct_path_bumps_version(arch, monkeypatch):
     """The direct kernel call's write into ``out`` is one mutation to autograd, as the custom op's is."""
     arch("gfx1250")
     outs = []
-    kernel = types.SimpleNamespace(run=lambda a, sa, b, sb, out, **form: outs.append(out))
-    cell = "primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry"
-    monkeypatch.setitem(sys.modules, cell, kernel)
+    entries = []
+
+    def entry(kernel_id, layout):
+        entries.append(kernel_id)
+        return lambda a, sa, b, sb, out, **form: outs.append(out)
+
+    monkeypatch.setattr(dispatch_cells, "cell_entry", entry)
     operands = _mx_operands(torch.float8_e4m3fn, packed=True)
     buffer = torch.zeros(64 * 32)
     main_grad = buffer.view(64, 32)
@@ -541,6 +547,7 @@ def test_direct_path_bumps_version(arch, monkeypatch):
     assert (tuple(outs[0].shape), outs[0].dtype) == ((64, 32), BF16)
     assert gemm_fp8_mod.mx1250_gemm_direct(*operands, BF16, main_grad) is main_grad
     assert (main_grad._version, buffer._version) == (1, 1)
+    assert set(entries) == {"gemm/gfx1250/mxfp8_nt_tdm_flydsl"}  # the Cell that defaults/gfx1250.py names
 
 
 class _Recorder:

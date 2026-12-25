@@ -15,14 +15,16 @@
             dispatcher.choose(...)            -> Choice            which implementation, and why
             dispatcher.run(choice, request)                        records it, then executes it
 
-:func:`_run` is the one way from a call to a kernel, for every precision. ``choose`` applies five rules, in this order
+:func:`_run` is the one way from a call to a kernel, for every precision. Without auto-tune, a call is checked against
+the contracts of the Cells once per kind (the dispatcher's ``make_key``): later calls of that kind run what the first
+was given, and only a refusal of the Cell has the call checked again. ``choose`` applies five rules, in this order
 (``AutoKernelDispatcher.choose`` in ``primus_turbo/kernels/_dispatch.py``):
 
 1. the kernel the user pinned (``set_gemm_backend(kernel=...)``, ``PRIMUS_TURBO_GEMM_BACKEND="BF16:<kernel id>"``):
    that one, or an error that says why it cannot run the call;
 2. the backend the user pinned: an implementation of it, or an error;
 3. auto-tune, when it is on: the fastest of the implementations that take the call, measured once and then remembered;
-4. the default, which is this file's to say;
+4. the default, which ``defaults/<arch>.py`` says for each architecture;
 5. any backend that takes the call, with a warning.
 
 The ``Choice`` has the implementation (``impl``), its ``backend``, its ``kernel`` ID, the rule that chose it
@@ -38,12 +40,14 @@ from typing import Any, Dict, Optional, Tuple, Type
 
 import torch
 
+import primus_turbo.common.envs as envs
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
-from primus_turbo.common.device import is_gfx1250
+from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity
 from primus_turbo.common.mxfp8 import mx1250_only_flydsl, mx1250_out_ok
+from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher, Choice, DispatchSource, _record_dispatch
-from primus_turbo.pytorch.ops.gemm import fp6, fp8
+from primus_turbo.pytorch.ops.gemm import defaults, fp6, fp8
 from primus_turbo.pytorch.ops.gemm.bf16 import GEMMKernelDispatcher
 from primus_turbo.pytorch.ops.gemm.fp4 import GEMMFP4KernelDispatcher
 from primus_turbo.pytorch.ops.gemm.fp6 import GEMMFP6KernelDispatcher
@@ -72,31 +76,58 @@ def _run(
     """Choose the implementation of a call and execute it. ``precision``: whose pin applies, as the user set it
     (``set_gemm_backend``, else ``PRIMUS_TURBO_GEMM_BACKEND``)."""
     pinned = GlobalBackendManager.get_gemm_backend(precision)
+    cells = getattr(dispatcher, "_cells", None)
+    if cells is None:
+        return dispatcher.run(dispatcher.choose(BackendChoice(backend=default), pinned, request), request)
+    key = _kind(dispatcher, default, pinned, request)
+    known = None if key is None else dispatcher._chosen.get(key)
+    if known is not None:  # a call of this kind was checked: run what it was given
+        choice, call = known
+        if call is not None:
+            request["_worded"] = dispatch_cells.Worded.known(choice.kernel, call)
+        try:
+            return dispatcher.run(choice, request)
+        except dispatch_cells.CellRefused:  # it differs in what the key does not hold: checked below
+            del dispatcher._chosen[key]
+    # what the call is in the words of the Cells' harness, once for all the steps that ask
+    words = request["_worded"] = dispatch_cells.Worded(cells, request)
     choice = dispatcher.choose(BackendChoice(backend=default), pinned, request)
-    return dispatcher.run(choice, request)
+    out = dispatcher.run(choice, request)
+    if key is not None:
+        if len(dispatcher._chosen) >= _KINDS:
+            dispatcher._chosen.clear()
+        dispatcher._chosen[key] = (choice, words.memo.get(choice.kernel))
+    return out
 
 
-# ---- what runs when nobody asks for anything else ----
+_KINDS = 4096  # kinds of call whose choice a dispatcher keeps; a process with more starts again
 
-_DEFAULT = BackendType.HIPBLASLT
+
+def _kind(dispatcher, default: BackendType, pinned: Optional[BackendChoice], request) -> Optional[tuple]:
+    """What a call's choice is kept by, without auto-tune (which keeps its winners itself): the dispatcher's
+    ``make_key``, which holds what decides which implementation can run a call, and what the user set (a pin, the
+    Cells switched on, ``PRIMUS_TURBO_STRICT_DISPATCH``, which makes a fallback an error)."""
+    if GlobalBackendManager.auto_tune_enabled() or torch.compiler.is_compiling():
+        return None
+    if pinned is not None and pinned.auto_tune:
+        return None
+    user = None if pinned is None else (pinned.backend, pinned.kernel)
+    strict = envs.PRIMUS_TURBO_STRICT_DISPATCH
+    return default, user, strict, dispatch_cells.kernel_cells(), dispatcher.make_key(**request)
+
+
+# ---- what runs when nobody asks for anything else: defaults/<arch>.py, and here what no architecture changes ----
+
 _FP6_DEFAULT = BackendType.AITER
 
-_FP8_DEFAULT = {
-    ScalingGranularity.TENSORWISE: BackendType.HIPBLASLT,
-    ScalingGranularity.ROWWISE: BackendType.TRITON,
-    ScalingGranularity.BLOCKWISE: BackendType.TRITON,
-    # The Turbo HIP Cell is faster on most shapes but does not repeat bit for bit, so it runs only where it is asked
-    # for.
-    ScalingGranularity.MX_BLOCKWISE: BackendType.HIPBLASLT,
-}
 
-
-def _fp8_default(granularity: ScalingGranularity, preferred: Optional[BackendType]) -> BackendType:
-    """The caller's ``preferred`` backend (``Float8QuantConfig.default_backend``), else the granularity's. gfx1250 has one
-    MXFP8 kernel, its FlyDSL Cell (hipBLASLt's MX GEMM is not correct there), so nothing else is tried first."""
-    if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-        return BackendType.FLYDSL
-    return preferred or _FP8_DEFAULT[granularity]
+def _default(contract: str, a: torch.Tensor, preferred: Optional[BackendType] = None) -> BackendType:
+    """The caller's ``preferred`` backend (``Float8QuantConfig.default_backend``), else the default of the contract on the
+    GPU of ``a``. Where a contract has one kernel (``Defaults.single``) nothing else is tried first."""
+    here = defaults.of(arch_of(a.get_device()))
+    if preferred is not None and contract not in here.single:
+        return preferred
+    return here.backend[contract]
 
 
 def _fp4_default(preshuffled: bool, preferred: Optional[BackendType]) -> BackendType:
@@ -118,7 +149,7 @@ def gemm(
 ) -> torch.Tensor:
     """``op(a) @ op(b)`` in ``out_dtype``, transposed when ``trans_c``."""
     request = dict(a=a, trans_a=trans_a, b=b, trans_b=trans_b, out_dtype=out_dtype, trans_c=trans_c)
-    return _run(GEMMKernelDispatcher, _DEFAULT, PrecisionType.BF16_FP16_FP32, request)
+    return _run(GEMMKernelDispatcher, _default("gemm", a), PrecisionType.BF16_FP16_FP32, request)
 
 
 def gemm_add(
@@ -136,7 +167,7 @@ def gemm_add(
     out. Auto-tune times the candidates on a scratch buffer, so ``out`` is written once, by the winner."""
     request = dict(a=a, trans_a=trans_a, b=b, trans_b=trans_b, out_dtype=out_dtype, trans_c=trans_c)
     request.update(inplace_add_to_out=True, out=out)
-    _run(GEMMKernelDispatcher, _DEFAULT, PrecisionType.BF16_FP16_FP32, request)
+    _run(GEMMKernelDispatcher, _default("gemm", a), PrecisionType.BF16_FP16_FP32, request)
 
 
 # ---- FP8 and MXFP8 ----
@@ -159,7 +190,8 @@ def gemm_fp8(
         a=a, a_scale_inv=a_scale_inv, trans_a=trans_a, b=b, b_scale_inv=b_scale_inv, trans_b=trans_b
     )
     request.update(out_dtype=out_dtype, trans_c=trans_c, granularity=granularity)
-    return _run(GEMMFP8KernelDispatcher, _fp8_default(granularity, preferred), PrecisionType.FP8, request)
+    default = _default(fp8.contract_of(granularity), a, preferred)
+    return _run(GEMMFP8KernelDispatcher, default, PrecisionType.FP8, request)
 
 
 def gemm_fp8_add(
@@ -184,7 +216,8 @@ def gemm_fp8_add(
     )
     request.update(out_dtype=out_dtype, trans_c=trans_c, granularity=granularity)
     request.update(inplace_add_to_out=True, out=out)
-    _run(GEMMFP8KernelDispatcher, _fp8_default(granularity, preferred), PrecisionType.FP8, request)
+    default = _default(fp8.contract_of(granularity), a, preferred)
+    _run(GEMMFP8KernelDispatcher, default, PrecisionType.FP8, request)
 
 
 def adds_mx_into(out: torch.Tensor) -> bool:
@@ -204,13 +237,15 @@ def gemm_mxfp8_direct(
     out: Optional[torch.Tensor] = None,
     may_store: bool = False,
 ) -> Optional[Tuple[torch.Tensor, bool]]:
-    """gfx1250's MXFP8 GEMM (NT) without the steps of :func:`_run`, where they could only end at its default: with
-    nothing pinned, no auto-tune, and operands its Cell takes; ``None`` otherwise, and on another architecture. The
-    call is recorded as the dispatcher's.
+    """The MXFP8 GEMM (NT, operands in ``block16``) without the steps of :func:`_run`, where they could only end at the
+    default: on an architecture where one Cell is all there is for it (``Defaults.single``), with nothing pinned, no
+    auto-tune, and operands that Cell takes; ``None`` otherwise. The call is recorded as the dispatcher's.
 
     Returns the result, a new tensor or ``out`` with the product added, and whether ``out`` was replaced instead,
     which ``may_store`` allows."""
-    if not is_gfx1250():
+    arch = arch_of(a.device.index)
+    here = defaults.of(arch)
+    if "gemm_mxfp8" not in here.single:
         return None
     pinned = GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)
     if pinned is not None and (pinned.backend is not None or pinned.auto_tune or pinned.kernel is not None):
@@ -218,16 +253,19 @@ def gemm_mxfp8_direct(
     if GlobalBackendManager.auto_tune_enabled():
         return None
     accumulate = out is not None
-    if not fp8.mx1250_takes(a, a_scale_inv, b, b_scale_inv, out_dtype, accumulate, out):
+    if not fp8.block16_takes(a, a_scale_inv, b, b_scale_inv, out_dtype, accumulate, out):
         return None
-    choice = Choice(
-        fp8.GEMMFP8FlyDSLBackend, BackendType.FLYDSL._name_, DispatchSource.DEFAULT, fp8.MX1250_CELL
+    backend = here.backend["gemm_mxfp8"]
+    kernel_id, _ = defaults.cell(
+        arch, GEMMFP8KernelDispatcher._backends[backend].impl.technology, "gemm_mxfp8"
     )
+    entry = dispatch_cells.cell_entry(kernel_id, "NT")
+    choice = Choice(fp8.CELLS.cell_backend(kernel_id), backend._name_, DispatchSource.DEFAULT, kernel_id)
     request = dict(a=a, b=b, trans_a=False, trans_b=True, trans_c=False, out_dtype=out_dtype)
     request.update(granularity=ScalingGranularity.MX_BLOCKWISE)
     _record_dispatch(GEMMFP8KernelDispatcher, choice, request)
     stored = accumulate and may_store
-    return fp8.mx1250_run(a, a_scale_inv, b, b_scale_inv, out_dtype, out, store=stored), stored
+    return fp8.block16_run(entry, a, a_scale_inv, b, b_scale_inv, out_dtype, out, store=stored), stored
 
 
 # ---- MXFP6 ----

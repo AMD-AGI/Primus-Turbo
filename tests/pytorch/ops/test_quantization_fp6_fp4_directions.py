@@ -137,7 +137,7 @@ def test_fp4_layout_runs_on_the_mxfp4_gemm(monkeypatch):
         return torch.full((a.shape[0], b.shape[0]), 2.0, dtype=out_dtype)
 
     monkeypatch.setattr(dispatch, "gemm_fp4", gemm_fp4)
-    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(fp6, "_runs_on", lambda device: True)
     m, n, k = 512, 768, 3072
     a, a_s = (torch.zeros(x, dtype=torch.uint8) for x in mxfp6_pack_sizes(m, k, "fp4"))
     b, b_s = (torch.zeros(x, dtype=torch.uint8) for x in mxfp6_pack_sizes(n, k, "fp4"))

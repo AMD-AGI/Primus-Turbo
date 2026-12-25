@@ -8,8 +8,6 @@
 dispatcher that has them. ``dispatch.py`` chooses among them. A new Cell needs no change here
 (``primus_turbo/kernels/gemm/README.md``)."""
 
-import functools
-import importlib
 from typing import Tuple
 
 import torch
@@ -18,10 +16,10 @@ from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
 from primus_turbo.kernels import _tune_store as tune_store
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
-from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, Cells, aligned, dtype_name
+from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, aligned, dtype_name
 from primus_turbo.pytorch.ops.gemm.request import (
     LAYOUT,
-    TRANSPOSED,
+    GEMMCells,
     get_gemm_logical_shape,
     tune_key,
 )
@@ -38,53 +36,94 @@ def _exchanged(a, trans_a, b, trans_b, trans_c):
     return (b, a, not trans_b, not trans_a) if trans_c else (a, b, trans_a, trans_b)
 
 
-class _GEMMCells(Cells):
-    operator = harness = "gemm"
+def _forms():
+    """``{(dtype of the operands, dtype written, whether it is added): (precision, form)}``: what the harness has words
+    for. ``out`` is ``same``, ``fp32``, or the ``other16`` of bf16 and fp16."""
+    found = {}
+    for operand, precision in _PRECISION.items():
+        for written, name in _PRECISION.items():
+            out = "same" if written == operand else "fp32" if name == "fp32" else "other16"
+            if operand == torch.float32 and out != "same":
+                continue  # fp32 operands have no other output
+            for add in (False, True):
+                form = (("write", "add"),) if add else ()
+                found[operand, written, add] = precision, form + ((("out", out),) if out != "same" else ())
+    return found
+
+
+_FORMS = _forms()
+_new = tuple.__new__
+
+
+class _GEMMCells(GEMMCells):
+    harness = "gemm"
 
     def calls(
-        self, a, trans_a, b, trans_b, out_dtype, trans_c, inplace_add_to_out=False, **kwargs
+        self, a, trans_a, b, trans_b, out_dtype, trans_c, inplace_add_to_out=False, out=None, **kwargs
     ) -> Tuple[Call, ...]:
-        """None for a call the harness has no words for: accumulation into ``out``, operands off the GPU, an empty or
-        inconsistent shape, a dtype or a transposition no layout names."""
-        if inplace_add_to_out or a.ndim != 2 or b.ndim != 2 or not a.is_cuda:
+        """None for a call the harness has no words for: operands off the GPU, an empty or inconsistent shape, dtypes
+        that no precision and form name."""
+        # Every call of the GEMM passes here: written for the time of the host (one read of each tensor attribute).
+        device = a.get_device()
+        if device < 0 or a.ndim != 2 or b.ndim != 2 or b.get_device() != device or a.dtype != b.dtype:
             return ()
-        if a.dtype not in _PRECISION or b.dtype != a.dtype or out_dtype != a.dtype:
+        kind = _FORMS.get((a.dtype, out.dtype if inplace_add_to_out else out_dtype, inplace_add_to_out))
+        if kind is None:
             return ()
-        a, b, trans_a, trans_b = _exchanged(a, trans_a, b, trans_b, trans_c)
-        layout = LAYOUT.get((trans_a, trans_b))
-        if layout is None:
+        if trans_c:  # the same product with a plain output: (A B)^T = B^T A^T
+            a, b, trans_a, trans_b = b, a, not trans_b, not trans_a
+        a_shape, b_shape = a.shape, b.shape
+        m, k = (a_shape[1], a_shape[0]) if trans_a else (a_shape[0], a_shape[1])
+        n, b_k = (b_shape[0], b_shape[1]) if trans_b else (b_shape[1], b_shape[0])
+        if b_k != k or m < 1 or n < 1 or k < 1:
             return ()
-        m, k = (a.shape[1], a.shape[0]) if trans_a else (a.shape[0], a.shape[1])
-        n, b_k = (b.shape[0], b.shape[1]) if trans_b else (b.shape[1], b.shape[0])
-        if b_k != k or min(m, n, k) < 1:
-            return ()
-        shape = (("m", m), ("n", n), ("k", k))
         contiguous = a.is_contiguous() and b.is_contiguous()
-        return (Call(arch_of(a.device.index), layout, _PRECISION[a.dtype], shape, contiguous),)
-
-    def why_no_call(self, cell, a, b, out_dtype, inplace_add_to_out=False, **kwargs) -> str:
         if inplace_add_to_out:
-            return (
-                "it does not accumulate into an existing output (the fused weight gradient, "
-                "fuse_bgrad_accum_pattern); turn the fusion off, or pin a backend"
-            )
+            if out.shape != (m, n):
+                return ()
+            contiguous = contiguous and out.is_contiguous()
+        shape = (("m", m), ("n", n), ("k", k))
+        # (tuple.__new__: a Call without the Python __new__ of a NamedTuple)
+        return (
+            _new(
+                Call,
+                (arch_of(device), LAYOUT[trans_a, trans_b], kind[0], shape, contiguous, kind[1], (), None),
+            ),
+        )
+
+    def why_no_call(self, cell, a, b, out_dtype, inplace_add_to_out=False, out=None, **kwargs) -> str:
         if a.ndim != 2 or b.ndim != 2:
             return f"the operands are not 2-D ({a.ndim}-D and {b.ndim}-D)"
         if not a.is_cuda or not b.is_cuda or a.device != b.device:
             return "the operands are not on one GPU"
         if a.dtype not in _PRECISION or b.dtype != a.dtype:
             return f"it takes {cell.precisions}, the operands are {dtype_name(a.dtype)} and {dtype_name(b.dtype)}"
-        if out_dtype != a.dtype:
-            return f"it writes the operands' precision ({dtype_name(a.dtype)}), not {dtype_name(out_dtype)}"
-        return (
-            "the transpositions name no GEMM layout (NT, NN, TN), or the shapes of the operands do not agree"
-        )
+        written = out.dtype if inplace_add_to_out else out_dtype
+        if (a.dtype, written, inplace_add_to_out) not in _FORMS:
+            return f"it does not write {dtype_name(written)} from {dtype_name(a.dtype)} operands"
+        return "the shapes of the operands and of the output do not agree"
 
-    def run(self, entry, call, a, trans_a, b, trans_b, trans_c, **kwargs):
+    def run(
+        self,
+        entry,
+        call,
+        a,
+        trans_a,
+        b,
+        trans_b,
+        out_dtype,
+        trans_c,
+        inplace_add_to_out=False,
+        out=None,
+        **kwargs,
+    ):
         a, b, _, _ = _exchanged(a, trans_a, b, trans_b, trans_c)
-        shape = dict(call.shape)
-        out = torch.empty((shape["m"], shape["n"]), dtype=a.dtype, device=a.device)
-        entry(a, b, out, **dict(call.form))
+        if inplace_add_to_out:
+            entry(a, b, out, write="add")
+            return out
+        (_, m), (_, n), _ = call.shape
+        out = torch.empty((m, n), dtype=out_dtype, device=a.device)
+        entry(a, b, out)
         return out
 
 
@@ -144,116 +183,13 @@ class GEMMHipBLASLtBackend(KernelBackend):
         )
 
 
-@functools.lru_cache(maxsize=None)
-def _triton_cell(arch: str):
-    # Imported at the first call, by module path: a manifest is not needed to run a Cell (nor PyYAML).
-    return importlib.import_module(f"primus_turbo.kernels.gemm.{arch}.bf16_persistent_triton.src.entry").run
-
-
-class GEMMTritonBackend(KernelBackend):
-    """Persistent Triton GEMM for bf16 / fp16, every layout: the Kernel Cell of the architecture."""
-
-    @staticmethod
-    def kernel_id(a: torch.Tensor, **kwargs) -> str:
-        return f"gemm/{arch_of(a.device.index)}/bf16_persistent_triton"
-
-    @staticmethod
-    def can_handle(
-        a: torch.Tensor,
-        trans_a: bool,
-        b: torch.Tensor,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        trans_c: bool,
-        **kwargs,
-    ) -> bool:
-        supported = True
-        supported &= a.ndim == 2 and b.ndim == 2
-        supported &= a.dtype in _COMMON_SUPPORTED_DTYPES and b.dtype in _COMMON_SUPPORTED_DTYPES
-        return supported
-
-    @staticmethod
-    def execute(
-        a: torch.Tensor,
-        trans_a: bool,
-        b: torch.Tensor,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        trans_c: bool,
-        inplace_add_to_out: bool = False,
-        out: torch.Tensor | None = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        if trans_c:  # C^T = op(B)^T @ op(A)^T: the kernel writes a plain row-major output
-            a, b, trans_a, trans_b = b, a, not trans_b, not trans_a
-        if out is None:
-            m, n = a.shape[1 if trans_a else 0], b.shape[0 if trans_b else 1]
-            out = torch.empty((m, n), device=a.device, dtype=out_dtype)
-        write = "add" if inplace_add_to_out else "overwrite"
-        _triton_cell(arch_of(a.device.index))(a, b, out, layout=TRANSPOSED[trans_a, trans_b], write=write)
-        return out
-
-
-class GEMMFlyDSLBackend(KernelBackend):
-    """FlyDSL bf16 dense GEMM on gfx1250, the Kernel Cell ``KERNEL``: NT only (``a`` ``[M, K]``,
-    ``b`` ``[N, K]``, the forward of a linear layer), bf16 out, no beta=1 accumulate.
-
-    The backward's NN (dgrad) and TN (wgrad) are declined, so pinning this backend for a whole
-    training step fails there; auto-tune picks it per shape where it is the fastest.
-    """
-
-    KERNEL = "gemm/gfx1250/bf16_nt_tdm_flydsl"
-
-    @staticmethod
-    def kernel_id(**kwargs) -> str:
-        return GEMMFlyDSLBackend.KERNEL
-
-    @staticmethod
-    def can_handle(
-        a: torch.Tensor,
-        trans_a: bool,
-        b: torch.Tensor,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        trans_c: bool,
-        inplace_add_to_out: bool = False,
-        out: torch.Tensor | None = None,
-        **kwargs,
-    ) -> bool:
-        supported = a.is_cuda and arch_of(a.device.index) == "gfx1250"
-        supported &= not trans_a and trans_b and not trans_c
-        supported &= not inplace_add_to_out and out_dtype == torch.bfloat16
-        if not supported:
-            return False
-        from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import takes
-
-        return takes(a, b)
-
-    @staticmethod
-    def execute(
-        a: torch.Tensor,
-        trans_a: bool,
-        b: torch.Tensor,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        trans_c: bool,
-        inplace_add_to_out: bool = False,
-        out: torch.Tensor | None = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import run
-
-        res = torch.empty((a.shape[0], b.shape[0]), dtype=a.dtype, device=a.device)
-        run(a, b, res)
-        return res
-
-
 _GEMM_BACKENDS = {
     # Each backend offers the Kernel Cells of its technology before its own kernel (see kernels/_dispatch_cells.py). Outside
-    # auto-tune, Cells are off unless PRIMUS_TURBO_KERNEL_CELLS turns them on; a wrapped backend is then the class it wraps.
+    # auto-tune, Cells are off unless PRIMUS_TURBO_KERNEL_CELLS turns them on; a backend then runs the class it wraps, or
+    # without one the Cell that defaults/<arch>.py names for it.
     BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt", GEMMHipBLASLtBackend)),
-    BackendType.TRITON: BackendEntry(CELLS.backend("triton", GEMMTritonBackend)),
-    BackendType.FLYDSL: BackendEntry(CELLS.backend("flydsl", GEMMFlyDSLBackend)),
+    BackendType.TRITON: BackendEntry(CELLS.backend("triton")),
+    BackendType.FLYDSL: BackendEntry(CELLS.backend("flydsl")),
     # Cells only: with neither auto-tune nor the switch it handles nothing. Last: the fallback order above is unchanged.
     BackendType.HIPKITTENS: BackendEntry(CELLS.backend("hipkittens")),
 }
@@ -310,6 +246,7 @@ class GEMMKernelDispatcher(CellDispatcher):
     _cells = CELLS
     _backends = _GEMM_BACKENDS
     _cache = TuneCache(1024)
+    _chosen: dict = {}  # dispatch.py: the choice of each kind of call without auto-tune
     _store = tune_store.TuneStore("gemm")
 
     @classmethod

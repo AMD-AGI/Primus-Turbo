@@ -509,7 +509,7 @@ def test_gemm_fp6_out_body_off_gpu(monkeypatch, with_bias_epilogue, record):
 
     fake = _FakeAiter(with_bias_epilogue)
     monkeypatch.setattr(aiter_gemm, "get_aiter", lambda: fake)
-    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(fp6, "_runs_on", lambda device: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     recorded = []
     monkeypatch.setattr(grad_ownership, "record_overwrite", recorded.append)
@@ -533,7 +533,7 @@ def test_gemm_fp6_out_body_off_gpu(monkeypatch, with_bias_epilogue, record):
 
 
 def test_gemm_fp6_out_rejects_bad_buffers(monkeypatch):
-    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(fp6, "_runs_on", lambda device: True)
     m, n, k = 256, 512, 256
     blobs = (
         torch.empty(mxfp6_pack_sizes(m, k)[0], dtype=torch.uint8),
@@ -621,7 +621,7 @@ def _stub_backends(monkeypatch):
             out.zero_()
 
     monkeypatch.setattr(aiter_gemm, "get_aiter", lambda: _Aiter)
-    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(fp6, "_runs_on", lambda device: True)
     aiter_gemm.aiter_has_a6w6_bias_epilogue.cache_clear()
     monkeypatch.setattr(fp6.GEMMFP6KernelDispatcher, "_cache", TuneCache(16))
     return calls
@@ -649,7 +649,7 @@ def test_the_contract_and_what_aiter_takes(monkeypatch):
     out = torch.empty(256 * 256 + 4, dtype=torch.bfloat16)[4:].view(256, 256)  # 8-byte offset
     _in_contract(256, 256, 256, out=out)
     assert not aiter.can_handle(m=256, n=256, k=256, layout="fp4")
-    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: False)
+    monkeypatch.setattr(fp6, "_runs_on", lambda device: False)
     with pytest.raises(RuntimeError, match="requires gfx950"):
         _in_contract(256, 256, 256)
 
@@ -659,8 +659,8 @@ def test_the_contract_and_what_aiter_takes(monkeypatch):
 def test_args_ok_accepts_only_what_the_checks_accept(layout, monkeypatch):
     """``_args_ok`` (the op bodies' shortcut past the checks that raise) holds only where those checks pass.
     Host logic: any GPU, with gfx950 pretended."""
-    monkeypatch.setattr(fp6, "_GFX950_BY_INDEX", {})
-    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(fp6, "_RUNS_BY_INDEX", {})
+    monkeypatch.setattr(fp6, "_runs_on", lambda device: True)
     m, n, k = 512, 768, 1024
     blobs = tuple(
         torch.zeros(x, dtype=torch.uint8, device="cuda")

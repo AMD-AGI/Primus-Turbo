@@ -24,7 +24,7 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.ops.gemm.bf16 import GEMMFlyDSLBackend
+from primus_turbo.pytorch.ops.gemm.bf16 import _GEMM_BACKENDS
 from tests.pytorch.test_utils import get_tolerances
 
 pytestmark = pytest.mark.skipif(
@@ -142,7 +142,7 @@ def test_autotune_training_step():
 
 def _can_handle(a, b, trans_a=False, trans_b=True, out_dtype=BF16, trans_c=False, **kwargs):
     kwargs.update(a=a, trans_a=trans_a, b=b, trans_b=trans_b, out_dtype=out_dtype, trans_c=trans_c)
-    return GEMMFlyDSLBackend.can_handle(**kwargs)
+    return _GEMM_BACKENDS[BackendType.FLYDSL].impl.can_handle(**kwargs)
 
 
 def test_can_handle():

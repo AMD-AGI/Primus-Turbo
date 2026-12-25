@@ -1,0 +1,102 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""What runs a dense GEMM on each architecture when nobody asks for anything else: one small file per architecture,
+data only. This is the one place of the dispatch that names an architecture or a Kernel Cell.
+
+A Cell becomes a candidate of auto-tune, and can be pinned, by its directory alone. It becomes what a backend runs by
+default only by a line here, in a PR of its own. The fields are those of :class:`Defaults`; their keys are contracts:
+the names of the harnesses in ``kernels/gemm/_harness``, and ``gemm_mxfp4`` and ``gemm_mxfp6``, which have none.
+"""
+
+import functools
+import importlib
+from typing import Dict, FrozenSet, Mapping, NamedTuple, Optional, Tuple
+
+from primus_turbo.common.backend import BackendType
+
+__all__ = ["DefaultCell", "Defaults", "cell", "library", "of"]
+
+
+class DefaultCell(NamedTuple):
+    """The Cell a backend runs for a contract when Cells are not asked for. ``any_shape``: also for shapes above the
+    ranges its manifest claims, which are what its tests cover; its entry then refuses what it cannot compute."""
+
+    name: str
+    any_shape: bool = False
+
+
+class Defaults(NamedTuple):
+    # contract -> the backend that runs it when nothing is pinned and auto-tune is off
+    backend: Mapping[str, BackendType]
+    # (technology, contract) -> what the backend of that technology runs
+    cells: Mapping[Tuple[str, str], DefaultCell] = {}
+    # contract -> the technologies that compute it right here with a kernel outside Cells
+    libraries: Mapping[str, FrozenSet[str]] = {}
+    # contract -> the Cell whose source is also compiled into the package, as TURBO's kernel
+    compiled: Mapping[str, str] = {}
+    # contracts with one kernel here: a config's ``default_backend`` does not replace the default, and a call with
+    # nothing pinned goes to the Cell without the dispatcher's steps
+    single: FrozenSet[str] = frozenset()
+    # whether the gradients of an NT product are better computed as NT products of transposed operands
+    gradients_as_nt: bool = True
+
+
+# The same on every architecture unless its file says otherwise.
+BACKEND: Dict[str, BackendType] = {
+    "gemm": BackendType.HIPBLASLT,
+    "gemm_fp8_tensorwise": BackendType.HIPBLASLT,
+    "gemm_fp8_rowwise": BackendType.TRITON,
+    "gemm_fp8_blockwise": BackendType.TRITON,
+    # The Turbo HIP Cell of gfx950 is faster on most shapes but does not repeat bit for bit, so it runs only where it
+    # is asked for.
+    "gemm_mxfp8": BackendType.HIPBLASLT,
+}
+_FP8 = frozenset({"hipblaslt", "ck"})
+LIBRARIES: Dict[str, FrozenSet[str]] = {
+    "gemm": frozenset({"hipblaslt"}),
+    "gemm_fp8_tensorwise": _FP8,
+    "gemm_fp8_rowwise": frozenset({"ck"}),
+    "gemm_fp8_blockwise": frozenset({"ck"}),
+}
+
+
+def triton_cells(any_shape: FrozenSet[str] = frozenset()) -> Dict[Tuple[str, str], DefaultCell]:
+    """What TRITON runs: the same four Cells on every architecture, each its own copy."""
+    names = {
+        "gemm": "bf16_persistent_triton",
+        "gemm_fp8_tensorwise": "fp8_tensorwise_persistent_triton",
+        "gemm_fp8_rowwise": "fp8_rowwise_persistent_triton",
+        "gemm_fp8_blockwise": "fp8_blockwise_autotune_triton",
+    }
+    return {
+        ("triton", contract): DefaultCell(name, contract in any_shape) for contract, name in names.items()
+    }
+
+
+@functools.lru_cache(maxsize=None)
+def of(arch: str) -> Defaults:
+    """The defaults of an architecture (``primus_turbo.common.device.arch_of``); without a file of its own it has the
+    common backends and no Cells."""
+    try:
+        return importlib.import_module(f"{__name__}.{arch}").DEFAULTS
+    except ModuleNotFoundError as e:
+        if e.name != f"{__name__}.{arch}":
+            raise
+        library = frozenset({"hipblaslt"})
+        return Defaults(BACKEND, libraries={**LIBRARIES, "gemm_mxfp8": library, "gemm_mxfp4": library})
+
+
+@functools.lru_cache(maxsize=None)
+def cell(arch: str, technology: str, contract: str) -> Optional[Tuple[str, bool]]:
+    """``(kernel ID, any_shape)`` of the Cell that the backend of a technology runs for a contract, or None."""
+    found = of(arch).cells.get((technology, contract))
+    return None if found is None else (f"gemm/{arch}/{found.name}", found.any_shape)
+
+
+def library(arch: str, technology: str, contract: str) -> bool:
+    """Whether a technology computes a contract right on an architecture with a kernel outside Cells."""
+    return technology in of(arch).libraries.get(contract, ())

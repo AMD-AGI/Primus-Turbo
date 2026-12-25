@@ -111,6 +111,21 @@ The entries after this section are of `main`; the operators of the branch are in
   claim).
 - Auto-tune: a native Cell whose build fails is not built again in that process, and one warning says why. The TURBO
   backend of MXFP8 `gemm_fp8` on gfx950 then runs the kernel compiled into the package, as without auto-tune.
+- The dense GEMM's dispatch names no architecture and no Cell: what runs when nobody asks for anything else is in
+  `primus_turbo/pytorch/ops/gemm/defaults/<arch>.py`, data only, one file per architecture. Making a Cell the default is a
+  line there. The TRITON and FLYDSL backends of `gemm` and `gemm_fp8` are their Cells: what they take is what the
+  Cells' manifests say. They now also take what those Cells always computed and the backends refused: adding into
+  `out` and an fp32 or other 16-bit `out` (bf16 TRITON), and an fp32 `out` of the per-tensor FP8 GEMM; on gfx1250 the MXFP8
+  GEMM also writes fp32 and a transposed `out` (not verified there). A call they cannot run, such as TT with block
+  scales, is refused when the backend is chosen, not when it runs. `GEMMTritonBackend`, `GEMMFlyDSLBackend`,
+  `GEMMFP8TritonBackend` and `GEMMFP8FlyDSLBackend` are gone; `_BACKENDS[BackendType.TRITON]` of each dispatcher is the
+  backend. Without auto-tune a call is checked against the contracts once per kind (the dispatcher's `make_key`): later
+  calls of that kind run what the first was given, a refusal of the Cell has the call checked again, and
+  `GlobalBackendManager.reset()` and `set_kernel_cells()` forget what was kept. The time per call is that of before.
+- Fixed: the CK backend of `gemm_fp8` took two kinds of call it gets wrong. TT, and NN with a transposed output, which
+  it runs as TT: it raised at run time, and now another backend runs them. With block scales, TN for an n that is no
+  multiple of 128: it returned wrong values (8 to 18 dB) on gfx942 and gfx950, and auto-tune could choose it for a weight
+  gradient.
 - `grouped_gemm`, bf16 weight gradient: the FLYDSL backend of gfx950 no longer takes a call whose transposed
   output has 4 GiB or more, which its 32-bit offsets do not reach. The first write of a step into `main_grad`
   (`grad_ownership.begin_step`) stores instead of adding only where the kernel cannot change between two writes: with
