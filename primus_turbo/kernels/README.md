@@ -60,8 +60,9 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    from, never for another Cell; after a change of code, record again. Comments, docstrings and the
    manifest's description, owner and status are not code.
 7. **One harness per contract, for all teams.** The Cells of one signature call the same harness,
-   so nobody defines alone what correct means or how time is measured. It holds the signature and
-   its native binding, layouts, precisions, the compatibility check, reference, bounds and timing. Where
+   so nobody defines alone what correct means or how time is measured. It holds the signature,
+   layouts, precisions, reference, bounds and timing; a native Cell binds its C functions to that
+   signature in its own `src/bind.py`. Whether a Cell takes a call is `kernels.accepts`. Where
    one product can be asked for in several forms (add to `out`, an fp32 or a transposed `out`), it
    lists them in `TAKES`: a Cell runs them through one entry, names the ones it has in `takes`, and is
    checked and recorded in each. A harness that states its `OPERANDS` names that entry: `run`, the

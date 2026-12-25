@@ -115,8 +115,8 @@ def _run(cell, record, layouts, precisions, command, load) -> int:
                 shape = dict(zip(harness.FIELDS, dims))
                 what = f"{layout} {precision} {'x'.join(map(str, dims))}"
                 extra = {"layout": layout, "precision": precision, **tag}
-                if getattr(module, "SKIP_UNSUPPORTED", False) and not harness.supported(
-                    cell, harness.request(shape, layout, precision, **form)
+                if getattr(module, "SKIP_UNSUPPORTED", False) and not _build.accepts(
+                    cell, _build.request(cell, shape, layout, precision, **form)
                 ):
                     continue
                 verdict = harness.check(entry, shape, layout, precision, **form)
@@ -174,15 +174,13 @@ def required_shapes(cell, module, harness):
     return required
 
 
-def why_unsupported(cell, harness, shape, layout, precision, form):
+def why_unsupported(cell, shape, layout, precision, form):
     """Why a Cell does not take a shape in a form, or None when it does."""
     try:
-        request = harness.request(shape, layout, precision, **form)
+        request = _build.request(cell, shape, layout, precision, **form)
     except ValueError as e:  # not a call of the contract in this form
         return str(e)
-    return (
-        None if harness.supported(cell, request) else "outside its shapes or refused by its supports function"
-    )
+    return None if _build.accepts(cell, request) else "outside its shapes or refused by its supports function"
 
 
 def _check_required(cell, module, harness, entry, layout, precision, validated) -> bool:
@@ -195,7 +193,7 @@ def _check_required(cell, module, harness, entry, layout, precision, validated) 
             continue
         for dims in shapes:
             shape = dict(zip(harness.FIELDS, dims))
-            why = why_unsupported(cell, harness, shape, layout, precision, form)
+            why = why_unsupported(cell, shape, layout, precision, form)
             if why is not None:
                 from primus_turbo.kernels import _records as records
 

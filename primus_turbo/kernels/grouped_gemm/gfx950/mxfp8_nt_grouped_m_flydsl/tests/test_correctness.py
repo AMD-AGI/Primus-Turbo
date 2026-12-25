@@ -216,13 +216,14 @@ def test_refuses_what_32_bit_offsets_do_not_reach():
 def test_supports_agrees_with_the_kernel():
     cell = kernels.by_id("grouped_gemm/gfx950/mxfp8_nt_grouped_m_flydsl")
     for shape in ((3, 256, 48, 512), (1, 1, 1, 256), (3, 256, 48, 128)):
-        request = harness.request(_shape(*shape))
+        request = kernels.request(cell, _shape(*shape))
         operands = harness.inputs(_shape(*shape))
         try:
             grouped_gemm_nt(*operands, torch.empty(shape[1:3], dtype=BF16, device="cuda"))
             taken = True
         except ValueError:
             taken = False
-        assert taken == harness.supported(cell, request), request
-    assert not harness.supported(cell, harness.request(_shape(3, 256, 48, 512), contiguous=False))
-    assert not harness.supported(cell, harness.request(_shape(1, 4194304, 48, 32768)))  # scales above 2 GiB
+        assert taken == kernels.accepts(cell, request), request
+    assert not kernels.accepts(cell, kernels.request(cell, _shape(3, 256, 48, 512), contiguous=False))
+    big = _shape(1, 4194304, 48, 32768)  # scales above 2 GiB
+    assert not kernels.accepts(cell, kernels.request(cell, big))

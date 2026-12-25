@@ -11,6 +11,8 @@
 Needs one gfx950 GPU, torch and flydsl; skipped with the reason otherwise.
 """
 
+import functools
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -129,7 +131,7 @@ def test_supports_agrees_with_the_kernel():
     from primus_turbo import kernels
 
     cell = kernels.by_id("gemm/gfx950/bf16_nt_one_group_flydsl")
-    request = harness.request
+    request = functools.partial(kernels.request, cell)
     harness.check_supports(
         cell,
         run,
@@ -141,5 +143,5 @@ def test_supports_agrees_with_the_kernel():
             request({"m": 300, "n": 520, "k": 128}, contiguous=False),
         ],
     )
-    assert not harness.supported(cell, request({"m": 300, "n": 520, "k": 128}, layout="NN"))
-    assert not harness.supported(cell, request({"m": 300, "n": 520, "k": 128}, precision="fp32"))
+    assert not kernels.accepts(cell, request({"m": 300, "n": 520, "k": 128}, layout="NN"))
+    assert not kernels.accepts(cell, request({"m": 300, "n": 520, "k": 128}, precision="fp32"))

@@ -205,7 +205,7 @@ def _run_shape(args, load=None) -> int:
     harness = importlib.import_module(_cell.harness_module(cell.operator, cell.harness))
     pairs = _form(cell, harness, args.form)
     form = {"form": dict(pairs)} if pairs else {}
-    why = _bench.why_unsupported(cell, harness, shape, layout, precision, form)
+    why = _bench.why_unsupported(cell, shape, layout, precision, form)
     if why is not None:
         raise _cell.CellError(f"{cell.kernel_id} does not take {shape} {layout} {precision}: {why}")
     entry = _build.entry(cell, layout)

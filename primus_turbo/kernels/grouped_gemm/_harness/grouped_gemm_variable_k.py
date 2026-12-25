@@ -154,21 +154,3 @@ def bench(fns, shape, layout="TN", precision="bf16", split="ragged", form=None, 
     form = form_of(form)
     calls = {name: functools.partial(fn, **arguments(form)) for name, fn in fns.items()}
     return _groups.bench(calls, operands, *_out(shape, precision, form), PROTOCOL)
-
-
-def request(shape, layout="TN", precision="bf16", contiguous=True, form=None):
-    """One call without its data, as a Cell's ``supports`` function receives it."""
-    _check(shape, layout, precision)
-    return {
-        "layout": layout,
-        "precision": precision,
-        **shape,
-        "contiguous": bool(contiguous),
-        **form_of(form),
-    }
-
-
-def supported(cell, request):
-    """``_groups.supported``, for a Cell that also takes the form of the request."""
-    takes = all(request[f] in cell.takes.get(f, values[:1]) for f, values in TAKES.items())
-    return takes and _groups.supported(cell, request, FIELDS)

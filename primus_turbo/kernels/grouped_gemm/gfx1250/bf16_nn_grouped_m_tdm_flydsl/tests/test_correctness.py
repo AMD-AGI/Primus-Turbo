@@ -236,12 +236,12 @@ def test_supports_agrees_with_the_kernel():
         except ValueError:
             taken = False
         torch.cuda.synchronize()
-        assert taken == harness.supported(cell, harness.request(dict(g=g, m=m, n=n, k=k), LAYOUT)), (
+        assert taken == kernels.accepts(cell, kernels.request(cell, dict(g=g, m=m, n=n, k=k), LAYOUT)), (
             g,
             m,
             n,
             k,
         )
     assert MAX_DIM == cell.shapes[0]["m"][1] == cell.shapes[0]["k"][1]
-    request = harness.request(dict(g=3, m=900, n=520, k=1280), LAYOUT, contiguous=False)
-    assert not harness.supported(cell, request)
+    request = kernels.request(cell, dict(g=3, m=900, n=520, k=1280), LAYOUT, contiguous=False)
+    assert not kernels.accepts(cell, request)

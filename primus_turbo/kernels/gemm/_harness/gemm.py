@@ -75,26 +75,14 @@ def out_precision(precision, form=None):
     return "fp16" if precision == "bf16" else "bf16"
 
 
-def request(shape, layout="NT", precision="bf16", contiguous=True, form=None):
-    """One GEMM call without its data, as a Cell's ``supports`` function receives it: the layout,
-    the precision, the shape fields, whether both operands are contiguous, and the fields of its form."""
-    _dims(shape, layout)
-    _dtype(precision)
-    out_precision(precision, form)
-    form = _dense.form_of(form, TAKES)
-    return {"layout": layout, "precision": precision, **shape, "contiguous": bool(contiguous), **form}
-
-
-def supported(cell, request):
-    return _dense.supported(cell, request, FIELDS, TAKES)
-
-
 def check_supports(cell, entry, requests):
-    """A Cell's answers against what its kernel does: for each request, ``supported`` must be
-    true exactly when the entry takes a call of that request, and false exactly when it refuses
+    """A Cell's answers against what its kernel does: for each request (``kernels.request``), ``kernels.accepts``
+    must be true exactly when the entry takes a call of that request, and false exactly when it refuses
     it (``ValueError``). ``entry`` is the callable, or one per layout. Raises ``AssertionError``
     naming the requests where the two disagree."""
     import torch
+
+    from primus_turbo import kernels
 
     wrong = []
     for item in requests:
@@ -103,7 +91,7 @@ def check_supports(cell, entry, requests):
         try:
             a, b = inputs(shape, item["layout"], item["precision"])
         except ValueError:  # a precision or layout the operator does not have
-            assert not supported(cell, item), f"{cell.kernel_id} supports {item}"
+            assert not kernels.accepts(cell, item), f"{cell.kernel_id} supports {item}"
             continue
         if not item["contiguous"]:  # the same values behind a stride of 2
             wide = torch.zeros((a.shape[0], 2 * a.shape[1]), dtype=a.dtype, device=a.device)
@@ -118,7 +106,7 @@ def check_supports(cell, entry, requests):
         except ValueError:
             taken = False
         torch.cuda.synchronize()
-        if taken != supported(cell, item):
+        if taken != kernels.accepts(cell, item):
             wrong.append(f"{item}: the kernel {'takes' if taken else 'refuses'} it")
     assert not wrong, f"{cell.kernel_id}: supports disagrees with the kernel on " + "; ".join(wrong)
 
@@ -169,59 +157,3 @@ def bench(fns, shape, layout="NT", precision="bf16", form=None, seed=7, device=N
     """Time the kernels ``{name: fn}`` on the same operands, in one form, in one interleaved run (``_dense.bench``)."""
     operands = inputs(shape, layout, precision, seed, device)
     return _dense.bench(fns, operands, shape, out_precision(precision, form), form, TAKES, PROTOCOL)
-
-
-# A native GEMM entry (``abi: c``) of a Cell has this C signature; one function per layout:
-#
-#   int32_t f(const void *a, const void *b, void *out, int64_t m, int64_t n, int64_t k,
-#             int32_t precision, void *stream, char *error, int64_t error_size);
-#
-# a, b and out are dense row-major device buffers with the dimensions LAYOUTS gives for the layout
-# of that entry and out [m, n]; precision is an index into PRECISIONS; stream is the hipStream_t to
-# enqueue on, on the calling thread's current device. It returns 0 after enqueueing the work, or a
-# nonzero status after writing nothing, with a message in error (NUL-terminated, at most
-# error_size bytes): 1 for an invalid argument, 2 for a request outside the Cell's contract (both
-# become ValueError, as a Python entry raises), any other value for a failure at run time
-# (RuntimeError).
-NATIVE_SIGNATURE = (
-    "int32_t f(const void *a, const void *b, void *out, int64_t m, int64_t n, int64_t k, "
-    "int32_t precision, void *stream, char *error, int64_t error_size)"
-)
-
-
-def bind_native(function, cell, name="entry"):
-    """``fn(a, b, out)``, the GEMM kernel signature in its default form, for the C function of a Cell's native entry.
-
-    The binding does what a C function cannot ask a framework: it takes the layout from the entry
-    name (or the Cell's only layout), checks that the operands are dense 2-D tensors of one of the
-    Cell's precisions on one GPU with agreeing shapes (``ValueError``, nothing written), and passes
-    their addresses and torch's current stream. A nonzero status becomes ``ValueError`` (the
-    request is outside the contract, nothing was written) or ``RuntimeError`` (a failure)."""
-    import ctypes
-
-    import torch
-
-    layout = _dense.native_layout(cell, name, LAYOUTS)
-    codes = {_dtype(p): PRECISIONS.index(p) for p in cell.precisions}
-    function.restype = ctypes.c_int32
-    function.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 3 + [ctypes.c_int32, ctypes.c_void_p]
-    function.argtypes += [ctypes.c_char_p, ctypes.c_int64]
-    label = f"{cell.kernel_id} ({layout})"
-    dims_of = _dense.native_dims(label, LAYOUTS[layout]["a"], LAYOUTS[layout]["b"])
-    call = _dense.native_call(label, function)
-
-    def fn(a, b, out):
-        tensors = (a, b, out)
-        if not all(isinstance(t, torch.Tensor) and t.dim() == 2 for t in tensors):
-            raise ValueError(f"{label}: a, b and out are 2-D torch tensors")
-        if not a.is_cuda or a.device != b.device or a.device != out.device:
-            raise ValueError(f"{label}: a, b and out are on one GPU")
-        if a.dtype not in codes or b.dtype != a.dtype or out.dtype != a.dtype:
-            raise ValueError(f"{label}: a, b and out have one dtype of {cell.precisions}")
-        if not all(t.is_contiguous() for t in tensors):
-            raise ValueError(f"{label}: a, b and out are contiguous")
-        m, n, k = dims_of(a, b, out)
-        call(a.device, a.data_ptr(), b.data_ptr(), out.data_ptr(), m, n, k, codes[a.dtype])
-
-    fn.__name__ = f"gemm_{layout.lower()}"
-    return fn

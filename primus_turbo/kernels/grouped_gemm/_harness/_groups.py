@@ -282,19 +282,6 @@ def bench(fns, operands, dims, precision, protocol):
     return stats
 
 
-def supported(cell, request, fields):
-    """Whether ``cell`` is a candidate for ``request``: it declares the layout and the precision, its
-    ``shapes`` cover the shape, and its ``supports`` function, if it has one, agrees."""
-    from primus_turbo import kernels
-
-    if request["layout"] not in cell.layouts or request["precision"] not in cell.precisions:
-        return False
-    if not cell.covers({field: request[field] for field in fields}):
-        return False
-    supports = kernels.supports(cell)
-    return supports is None or bool(supports(request))
-
-
 # ---- MXFP8 operands: E4M3 or E5M2 values with one E8M0 scale per row and 32 consecutive elements ----
 
 MX_BLOCK = 32

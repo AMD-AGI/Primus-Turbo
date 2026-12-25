@@ -188,9 +188,9 @@ def test_a_kernel_is_called_with_the_fields_of_its_form_that_are_not_the_default
         seen == [(torch.float32, {})] * 2 + [(torch.bfloat16, {"write": "add"})] * 2
     )  # out: the tensor says it
     with pytest.raises(ValueError):
-        harness.request(SHAPE, "NT", "fp32", form={"out": "other16"})
+        harness.out_precision("fp32", {"out": "other16"})
     with pytest.raises(ValueError):
-        harness.request(SHAPE, "NT", "bf16", form={"write": "accumulate"})
+        harness.out_precision("bf16", {"write": "accumulate"})
 
 
 def test_bench_times_the_kernels_in_one_interleaved_run():

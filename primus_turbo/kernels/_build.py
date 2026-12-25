@@ -20,11 +20,13 @@ previous build is the current one. Which build is current is decided in one plac
 
 ``entry(cell, layout)`` returns a Cell's entry as a callable with the calling convention of its harness,
 ``fn(*operands, out, **form)``: a Python entry is imported, a native entry is built if needed, loaded with ctypes
-and bound by the harness (``kernels/<operator>/_harness/<harness>.py: bind_native``). Tests, benchmark and dispatch
-all call a Cell through it.
+and bound by the Cell's own ``src/bind.py`` (``bind(function, name)``), which knows the C signature of its code.
+Tests, benchmark and dispatch all call a Cell through it.
 
-Nothing here chooses a Cell, checks a request against it, or is called by a public operator unless
-that operator was asked to use a Cell. Importing this module imports no framework.
+``request(cell, shape, ...)`` words a call as a Cell's ``supports`` function receives it, and ``accepts(cell,
+request)`` says whether the Cell takes it. They read the manifest, the words of the contract (the literals of the
+harness, never its code) and the Cell's ``supports`` function. Nothing here chooses a Cell. Importing this module
+imports no framework.
 """
 
 import contextlib
@@ -54,6 +56,7 @@ CURRENT = ".current"  # <key>.current names the forced build that is the current
 TEMPORARY = ".tmp."  # <key>.tmp.<random>/: a build that is not complete, or was interrupted
 INFO = "build.json"
 LOG = "build.log"
+BIND = "src/bind.py:bind"  # of a Cell with native entries: makes a C function the callable of its calling convention
 _ROCM_FALLBACK = "/opt/rocm"
 _TOOLCHAIN = {}
 _LIBRARIES = {}
@@ -147,17 +150,9 @@ def third_party(cell):
     return {p: _tree_hash(d) if present[p] else None for p, d in paths.items()}
 
 
-def _harness(cell):
-    """The module of the harness a Cell implements, from this package, or None when there is none."""
-    if not _cell.harness_path(_cell.PACKAGE_ROOT, cell.operator, cell.harness).is_file():
-        return None
-    return importlib.import_module(_cell.harness_module(cell.operator, cell.harness))
-
-
 def external(cell):
     """What a build depends on besides the Cell's source and the compiler: the ROCm and hipBLASLt
-    versions it links to, third-party sources, the C signature its harness calls it with, and the
-    flags hipcc takes from the environment."""
+    versions it links to, third-party sources, and the flags hipcc takes from the environment."""
     home, found = rocm_home(), {}
     for name, file in (("rocm", ".info/version"), ("hipblaslt", "include/hipblaslt/hipblaslt-version.h")):
         path = Path(home or "") / file
@@ -165,11 +160,9 @@ def external(cell):
         if text and name == "hipblaslt":
             text = " ".join(_VERSION_DEFINE.findall(text))
         found[name] = text and text.strip()
-    harness = _harness(cell)
     return {
         **found,
         "third_party": third_party(cell),
-        "signature": getattr(harness, "NATIVE_SIGNATURE", None),
         "flags": {name: os.environ.get(name) for name in _FLAGS},  # envs: allow (the toolchain's variables)
     }
 
@@ -438,9 +431,10 @@ def entry(cell, layout=None):
     Cell calls: its tests, its benchmark and the operators.
 
     ``cell`` is a ``Cell`` or a kernel ID of this package. A Python Cell has one entry, ``run``; the layout is bound
-    to it where the Cell has several. A native one (``abi: c``) has a symbol per layout, bound by the operator's
-    harness, which defines the C signature; the framework that owns the GPU runtime must already be imported.
-    ``layout`` may be left out for a Cell of one; for an operator without layouts it names one of several entries."""
+    to it where the Cell has several. A native one (``abi: c``) has a symbol per layout, which ``bind(function, name)``
+    of the Cell's ``src/bind.py`` makes that callable, ``name`` being the entry's name in the manifest; the framework
+    that owns the GPU runtime must already be imported. ``layout`` may be left out for a Cell of one; for an operator
+    without layouts it names one of several entries."""
     if isinstance(cell, str):
         cell = _cell.by_id(cell)
     entries, layouts = cell.entries, {name.lower(): name for name in cell.layouts}
@@ -464,19 +458,77 @@ def entry(cell, layout=None):
         raise BuildError(
             f"{cell.kernel_id}: entry {name} has abi {abi}, which its framework loads, not this tool"
         )
-    harness = _harness(cell)
-    if not hasattr(harness, "bind_native"):
-        raise BuildError(f"{cell.kernel_id}: the harness {cell.harness} defines no C signature (bind_native)")
+    file_of_bind, bind_symbol = BIND.split(":")
+    if not (cell.path / file_of_bind).is_file():
+        raise BuildError(f"{cell.kernel_id}: a native entry is bound by {BIND} of its Cell, which has none")
+    if cell.root.resolve() != _cell.PACKAGE_ROOT.resolve():
+        raise BuildError(f"{cell.kernel_id}: {BIND} is imported from this package only")
+    module = ".".join((cell.module, *Path(file_of_bind).with_suffix("").parts))
+    bind = getattr(importlib.import_module(module), bind_symbol)
     function = getattr(library(cell, file), symbol, None)
     if function is None:
         raise BuildError(f"{cell.kernel_id}: {file} exports no symbol {symbol}")
-    return harness.bind_native(function, cell, name)
+    return bind(function, name)
 
 
 def supports(cell):
     """The Cell's ``supports`` function (see the contract), or None when it declares none: then
     every request its ``shapes`` cover is one to try."""
     return _declared(cell, "supports")
+
+
+@functools.lru_cache(maxsize=None)
+def _words(root, operator, harness):
+    """The literals of a Cell's harness (``_cell.harness_constants``), read once per process: ``{}`` without one."""
+    constants, error = _cell.harness_constants(root, operator, harness)
+    if error:
+        raise _cell.CellError(error)
+    return constants or {}
+
+
+def request(cell, shape, layout=None, precision=None, contiguous=True, form=None):
+    """One call without its data, as a Cell's ``supports`` function receives it: the layout, the precision, the shape
+    fields, whether the operands are contiguous, and every field of the harness's ``TAKES``, the default for those
+    ``form`` leaves out. ``layout`` and ``precision`` default to the Cell's first. ``ValueError`` for a call that the
+    words of the contract do not describe; what else a harness requires of its inputs, its ``check`` says."""
+    if isinstance(cell, str):
+        cell = _cell.by_id(cell)
+    words = _words(cell.root, cell.operator, cell.harness)
+    layout = (cell.layouts or [None])[0] if layout is None else layout
+    precision = cell.precisions[0] if precision is None else precision
+    fields = words.get("FIELDS") or list(cell.manifest["shapes"][0])
+    if sorted(shape) != sorted(fields) or not all(isinstance(shape[f], int) and shape[f] > 0 for f in fields):
+        raise ValueError(f"a shape gives a positive integer for each of {list(fields)}, not {shape!r}")
+    if layout not in words.get("LAYOUTS", [layout]):
+        raise ValueError(f"layout must be one of {words['LAYOUTS']}, not {layout!r}")
+    if precision not in words.get("PRECISIONS", [precision]):
+        raise ValueError(f"precision must be one of {words['PRECISIONS']}, not {precision!r}")
+    takes, form = words.get("TAKES") or {}, dict(form or {})
+    for field, value in form.items():
+        if field not in takes or value not in takes[field]:
+            raise ValueError(f"no form {field}={value!r}; the forms are {takes}")
+    defaults = {field: values[0] for field, values in takes.items()}
+    call = {"layout": layout, "precision": precision, **shape, "contiguous": bool(contiguous)}
+    return {**call, **defaults, **form}
+
+
+def accepts(cell, request):
+    """Whether a Cell takes a call (``request``): its manifest declares the layout, the precision and the form, its
+    ``shapes`` cover the shape, and its ``supports`` function, if it has one, agrees. Imports that function only: no
+    framework and no GPU."""
+    if isinstance(cell, str):
+        cell = _cell.by_id(cell)
+    words = _words(cell.root, cell.operator, cell.harness)
+    if request["layout"] not in cell.layouts or request["precision"] not in cell.precisions:
+        return False
+    takes = words.get("TAKES") or {}
+    if not all(request[f] in cell.takes.get(f, values[:1]) for f, values in takes.items()):
+        return False
+    fields = words.get("FIELDS") or list(cell.manifest["shapes"][0])
+    if not cell.covers({field: request[field] for field in fields}):
+        return False
+    fn = supports(cell)
+    return fn is None or bool(fn(request))
 
 
 def explain(cell):

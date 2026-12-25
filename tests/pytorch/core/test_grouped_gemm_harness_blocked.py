@@ -187,13 +187,11 @@ def test_requests_the_harness_does_not_define():
     for harness, shape in ((mx, SHAPE), (mxvk, VK_SHAPE)):
         for wrong in ({**shape, "k": 1248}, {**shape, "n": 90}):
             with pytest.raises(ValueError):
-                harness.request(wrong)
-            with pytest.raises(ValueError):
                 harness.inputs(wrong)
         with pytest.raises(ValueError):
-            harness.request(shape, "TN")
+            harness.inputs(shape, "TN")
         with pytest.raises(ValueError):
-            harness.request(shape, precision="mxfp8_e5m2")
+            harness.inputs(shape, precision="mxfp8_e5m2")
 
 
 def test_bench_times_every_kernel():

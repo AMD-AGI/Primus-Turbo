@@ -4,8 +4,8 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// MXFP8 GEMM (NT) on the Turbo 256x256x128 4-wave MFMA kernel, with the C signature of
-// gemm/_harness/gemm_mxfp8.py (NATIVE_SIGNATURE). The device kernels are in
+// MXFP8 GEMM (NT) on the Turbo 256x256x128 4-wave MFMA kernel, with the C signature that
+// src/bind.py binds to the entry of gemm/_harness/gemm_mxfp8.py. The device kernels are in
 // turbo_gemm_mxfp8_kernel.h and their launch is launch.h, which production's extension compiles
 // too.
 //

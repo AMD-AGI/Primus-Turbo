@@ -88,8 +88,8 @@ def test_refuses_what_is_outside_the_contract():
 def test_supports_agrees_with_the_kernel():
     for layout in LAYOUTS:
         for m, n, k in ((256, 48, 64), (255, 47, 33), (1, 1, 1)):
-            request = harness.request({"m": m, "n": n, "k": k}, layout)
-            assert harness.supported(CELL, request), request
+            request = kernels.request(CELL, {"m": m, "n": n, "k": k}, layout)
+            assert kernels.accepts(CELL, request), request
             ENTRY[layout](*_operands(layout, m, n, k))
             torch.cuda.synchronize()
-    assert not harness.supported(CELL, harness.request({"m": 256, "n": 48, "k": 64}, contiguous=False))
+    assert not kernels.accepts(CELL, kernels.request(CELL, {"m": 256, "n": 48, "k": 64}, contiguous=False))

@@ -4,12 +4,11 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// MXFP8 GEMM through hipBLASLt, with the C signature of gemm/_harness/gemm_mxfp8.py
-// (NATIVE_SIGNATURE). FP8 operands (E4M3 or E5M2 each) with E8M0 scales per row and block of
-// 32 along k, a bf16 or fp16 output, NT; the scales are applied by hipBLASLt.
-// The matmul itself, and the handle and workspace it runs with, are the component
-// hip/hipblaslt_matmul, whose matmul() production's hipBLASLt backend calls too. Host code only:
-// hipBLASLt owns the device kernels.
+// MXFP8 GEMM through hipBLASLt, with the C signature that src/bind.py binds to the entry of
+// gemm/_harness/gemm_mxfp8.py. FP8 operands (E4M3 or E5M2 each) with E8M0 scales per row and block
+// of 32 along k, a bf16 or fp16 output, NT; the scales are applied by hipBLASLt. The matmul itself,
+// and the handle and workspace it runs with, are the component hip/hipblaslt_matmul, whose matmul()
+// production's hipBLASLt backend calls too. Host code only: hipBLASLt owns the device kernels.
 
 #include <cstdint>
 

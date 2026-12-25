@@ -14,6 +14,7 @@ otherwise.
 """
 
 import ctypes
+import functools
 
 import pytest
 
@@ -142,7 +143,7 @@ def test_the_library_reports_a_status_and_a_message():
 
 
 def test_supports_agrees_with_the_kernel():
-    request = harness.request
+    request = functools.partial(kernels.request, CELL)
     harness.check_supports(
         CELL,
         gemm_nt,
@@ -155,5 +156,5 @@ def test_supports_agrees_with_the_kernel():
             request({"m": 256, "n": 48, "k": 32}, contiguous=False),
         ],
     )
-    assert not harness.supported(CELL, request({"m": 256, "n": 48, "k": 32}, precision="fp16"))
-    assert not harness.supported(CELL, request({"m": 256, "n": 48, "k": 32}, layout="NN"))
+    assert not kernels.accepts(CELL, request({"m": 256, "n": 48, "k": 32}, precision="fp16"))
+    assert not kernels.accepts(CELL, request({"m": 256, "n": 48, "k": 32}, layout="NN"))

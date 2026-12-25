@@ -144,13 +144,3 @@ def bench(
     operands = inputs(shape, layout, precision, split, 0, seed, device)
     dims = (shape["g"], shape["m"], shape["n"])
     return _groups.bench(fns, operands, dims, out_precision, PROTOCOL)
-
-
-def request(shape, layout="NT", precision="mxfp8_e4m3", contiguous=True):
-    """One call without its data, as a Cell's ``supports`` function receives it."""
-    _check(shape, layout, precision)
-    return {"layout": layout, "precision": precision, **shape, "contiguous": bool(contiguous)}
-
-
-def supported(cell, request):
-    return _groups.supported(cell, request, FIELDS)

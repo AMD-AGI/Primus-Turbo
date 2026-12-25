@@ -97,7 +97,7 @@ seen["no evidence"] = call(128)
 cell, verdicts = kernels.by_id(NEW), []
 for dims in ((128, 256, 512), *harness.REQUIRED):  # what `bench --record` does with the shapes the harness requires
     shape = dict(zip(harness.FIELDS, dims))
-    if harness.supported(cell, harness.request(shape)):
+    if kernels.accepts(cell, kernels.request(cell, shape)):
         verdict = harness.check(kernels.entry(cell), shape, device=None if ON_GPU else "cpu")
         verdicts.append(verdict["status"])
     else:

@@ -155,6 +155,11 @@ The entries after this section are of `main`; the operators of the branch are in
   of 384 or more; other such calls raise.
 - The AITER backend of `gemm_fp4` takes bf16 outputs only, which is what AITER writes; other outputs
   run on hipBLASLt, and with `use_preshuffle`, which only AITER takes, raise.
+- A harness only judges and times Cells; the operators no longer ask it anything. Whether a Cell takes a call is
+  `primus_turbo.kernels.accepts(cell, request)`, with the request from `primus_turbo.kernels.request(cell, shape, ...)`;
+  the harness functions `request` and `supported` are gone. A native Cell binds its C functions to the entry itself,
+  in its own `src/bind.py` (`bind(function, name)`); `bind_native` and `NATIVE_SIGNATURE` of the harnesses are gone.
+  Every Cell's records are of its previous code and are made again.
 
 ### New features
 

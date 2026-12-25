@@ -117,19 +117,6 @@ def reference(a, a_scale_inv, b, b_scale_inv, layout="NT"):
     return _gemm.reference(a, b, layout)
 
 
-def request(shape, layout="NT", precision="fp8_e4m3", contiguous=True, form=None):
-    """One call without its data, as a Cell's ``supports`` function receives it: the layout, the
-    precision, the shape fields, whether both operands are contiguous, and the fields of its form."""
-    _fp8.formats(precision, PRECISIONS)
-    _dense.dims_of(shape, layout, LAYOUTS, FIELDS)
-    form = _dense.form_of(form, TAKES)
-    return {"layout": layout, "precision": precision, **shape, "contiguous": bool(contiguous), **form}
-
-
-def supported(cell, request):
-    return _dense.supported(cell, request, FIELDS, TAKES)
-
-
 def flops(shape):
     return _gemm.flops(shape)
 

@@ -199,21 +199,21 @@ def test_refuses_what_is_outside_the_contract():
 def test_supports_agrees_with_the_kernel():
     cell = kernels.by_id("grouped_gemm/gfx950/bf16_tn_variable_k_flydsl")
     for shape in ((3, 256, 48, 512), (1, 2, 2, 1), (3, 255, 48, 512), (3, 256, 47, 512)):
-        request = harness.request(dict(zip("gmnk", shape)))
+        request = kernels.request(cell, dict(zip("gmnk", shape)))
         try:
             run(*inputs(shape), torch.empty(shape[:3], dtype=BF16, device="cuda"))
             taken = True
         except ValueError:
             taken = False
-        assert taken == harness.supported(cell, request), request
+        assert taken == kernels.accepts(cell, request), request
     with pytest.raises(ValueError):
         run(*inputs((3, 256, 48, 512)), torch.empty((3, 256, 48), dtype=BF16, device="cuda"), write="add")
     huge = dict(zip("gmnk", (64, 8192, 8192, 1000)))  # an out of 8 GiB
-    assert harness.supported(cell, harness.request(huge))
-    assert not harness.supported(cell, harness.request(huge, form={"trans_c": True}))
+    assert kernels.accepts(cell, kernels.request(cell, huge))
+    assert not kernels.accepts(cell, kernels.request(cell, huge, form={"trans_c": True}))
     good = dict(zip("gmnk", (3, 256, 48, 512)))
     for form in ({"write": "add"}, {"out": "fp32"}):
-        assert not harness.supported(cell, harness.request(good, form=form))
-    assert not harness.supported(cell, harness.request(good, contiguous=False))
+        assert not kernels.accepts(cell, kernels.request(cell, good, form=form))
+    assert not kernels.accepts(cell, kernels.request(cell, good, contiguous=False))
     big = dict(zip("gmnk", (1, 65536, 48, 1048576)))
-    assert not harness.supported(cell, harness.request(big))
+    assert not kernels.accepts(cell, kernels.request(cell, big))

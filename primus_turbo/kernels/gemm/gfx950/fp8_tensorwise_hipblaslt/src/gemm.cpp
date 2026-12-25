@@ -4,12 +4,11 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// FP8 GEMM with one scale per tensor through hipBLASLt, with the C signature of
-// gemm/_harness/gemm_fp8_tensorwise.py (NATIVE_SIGNATURE): one exported function per operand
-// layout. FP8 E4M3 operands, a bfloat16 output, the two scales applied by hipBLASLt.
-// The matmul itself, and the handle and workspace it runs with, are the component
-// hip/hipblaslt_matmul, whose matmul() production's hipBLASLt backend calls too. Host code only:
-// hipBLASLt owns the device kernels.
+// FP8 GEMM with one scale per tensor through hipBLASLt, with the C signature that src/bind.py binds
+// to the entry of gemm/_harness/gemm_fp8_tensorwise.py: one exported function per operand layout.
+// FP8 E4M3 operands, a bfloat16 output, the two scales applied by hipBLASLt. The matmul itself, and
+// the handle and workspace it runs with, are the component hip/hipblaslt_matmul, whose matmul()
+// production's hipBLASLt backend calls too. Host code only: hipBLASLt owns the device kernels.
 
 #include <cstdint>
 

@@ -203,6 +203,7 @@ def test_supports_agrees_with_the_kernel():
     for shape in ((3, 256, 48, 512), (1, 1, 1, 128)):
         operands = harness.inputs(_shape(*shape))
         grouped_gemm_nt(*operands, torch.empty(shape[:3], dtype=BF16, device="cuda"))
-        assert harness.supported(cell, harness.request(_shape(*shape)))
-    assert not harness.supported(cell, harness.request(_shape(3, 256, 48, 512), contiguous=False))
-    assert not harness.supported(cell, harness.request(_shape(1, 65536, 48, 1048576)))  # scales above 2 GiB
+        assert kernels.accepts(cell, kernels.request(cell, _shape(*shape)))
+    assert not kernels.accepts(cell, kernels.request(cell, _shape(3, 256, 48, 512), contiguous=False))
+    big = _shape(1, 65536, 48, 1048576)  # scales above 2 GiB
+    assert not kernels.accepts(cell, kernels.request(cell, big))

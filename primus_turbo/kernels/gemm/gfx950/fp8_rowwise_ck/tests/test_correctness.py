@@ -121,12 +121,12 @@ def test_supports_agrees_with_the_kernel():
         ("TN", 256, 47, 64, True),
     ]
     for layout, m, n, k, contiguous in cases:
-        request = harness.request({"m": m, "n": n, "k": k}, layout, contiguous=contiguous)
+        request = kernels.request(CELL, {"m": m, "n": n, "k": k}, layout, contiguous=contiguous)
         try:
             ENTRY[layout](*_operands(layout, m, n, k))
             taken = True
         except ValueError:
             taken = False
         torch.cuda.synchronize()
-        assert taken == harness.supported(CELL, request), request
-    assert not harness.supported(CELL, harness.request({"m": 256, "n": 48, "k": 64}, contiguous=False))
+        assert taken == kernels.accepts(CELL, request), request
+    assert not kernels.accepts(CELL, kernels.request(CELL, {"m": 256, "n": 48, "k": 64}, contiguous=False))

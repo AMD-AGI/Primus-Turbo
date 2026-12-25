@@ -270,19 +270,13 @@ def _supported(kernel_id: str, call: Call) -> bool:
     """Whether a Cell takes a call of its harness: what its manifest says, then its ``supports`` function."""
     if not _of_kind(kernel_id, call):  # nor one that its harness has no words for
         return False
-    harness = _harness_of(kernel_id)
-    form = {"form": dict(call.form)} if call.form else {}
-    request = harness.request(dict(call.shape), call.layout, call.precision, call.contiguous, **form)
-    return harness.supported(_cell(kernel_id), request)
-
-
-def _harness_of(kernel_id: str):
-    import importlib
-
-    from primus_turbo.kernels import _cell as cells
+    from primus_turbo import kernels
 
     cell = _cell(kernel_id)
-    return importlib.import_module(cells.harness_module(cell.operator, cell.harness))
+    request = kernels.request(
+        cell, dict(call.shape), call.layout, call.precision, call.contiguous, dict(call.form)
+    )
+    return kernels.accepts(cell, request)
 
 
 @functools.lru_cache(maxsize=None)

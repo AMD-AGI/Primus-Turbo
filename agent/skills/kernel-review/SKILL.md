@@ -71,7 +71,9 @@ an independent review.
    own files, declared components and external libraries; algorithm is local, only primitives are
    shared; the diff stays within what this kind of PR may change; nothing was edited in another
    Cell, a legacy kernel, a frontend, a runtime or the build as a side effect; public APIs,
-   autograd and default backends are unchanged.
+   autograd and default backends are unchanged. Production code (dispatch, `kernels/_build.py`, the
+   frontends) never imports or calls a harness, only reads its literals as data; whether a Cell takes
+   a call is `kernels.accepts`, and a native Cell binds its C functions in its own `src/bind.py`.
 6. **Does selection stay honest?** `supports` agrees with what the kernel refuses; a pinned kernel
    or backend raises instead of running something else; a candidate is timed as itself; the report
    names the kernel that ran; with Cells off, only a migrated kernel changes what runs.

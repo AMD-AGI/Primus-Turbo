@@ -160,6 +160,8 @@ def test_the_library_refuses_what_is_outside_the_contract():
 def test_supports_agrees_with_the_kernel():
     cell = kernels.by_id(KERNEL)
     shape = {"m": 300, "n": 520, "k": 100}
-    requests = [harness.request(shape, layout, precision) for layout in LAYOUTS for precision in PRECISIONS]
-    requests += [harness.request(shape, layout, contiguous=False) for layout in LAYOUTS]
+    requests = [
+        kernels.request(cell, shape, layout, precision) for layout in LAYOUTS for precision in PRECISIONS
+    ]
+    requests += [kernels.request(cell, shape, layout, contiguous=False) for layout in LAYOUTS]
     harness.check_supports(cell, ENTRY, requests)

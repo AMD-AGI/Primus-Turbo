@@ -139,13 +139,3 @@ def bench(fns, shape, layout="NT", precision="mxfp8_e4m3", split="ragged", seed=
     """Time the kernels ``{name: fn}`` on the same operands in one interleaved run."""
     operands = inputs(shape, layout, precision, split, seed, device)
     return _groups.bench(fns, operands, (shape["m"], shape["n"]), "bf16", PROTOCOL)
-
-
-def request(shape, layout="NT", precision="mxfp8_e4m3", contiguous=True):
-    """One call without its data, as a Cell's ``supports`` function receives it."""
-    _check(shape, layout, precision)
-    return {"layout": layout, "precision": precision, **shape, "contiguous": bool(contiguous)}
-
-
-def supported(cell, request):
-    return _groups.supported(cell, request, FIELDS)

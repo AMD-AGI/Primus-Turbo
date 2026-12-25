@@ -33,7 +33,6 @@ from tabulate import tabulate
 
 import primus_turbo.pytorch  # noqa: F401
 from primus_turbo import kernels
-from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm_variable_k as harness
 
 CELL = kernels.by_id("grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl")
 ADDS = {"write": "add", "out": "fp32"}
@@ -99,7 +98,7 @@ def main(args):
     rows = []
     for name, out_dim, in_dim in weights:
         shape = {"g": args.num_experts, "m": out_dim, "n": in_dim, "k": int(offs[-1])}
-        if not harness.supported(CELL, harness.request(shape, form=ADDS)):
+        if not kernels.accepts(CELL, kernels.request(CELL, shape, form=ADDS)):
             print(f"[skip] {name}: [{out_dim}, {in_dim}] is not whole output tiles")
             continue
         rows.append(bench_weight(name, out_dim, in_dim, lens, offs, args))

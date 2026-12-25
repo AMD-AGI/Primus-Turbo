@@ -92,6 +92,8 @@ Each step is a question to answer before moving on.
      `common/operand_format`; do not copy its shapes or packing into the Cell.
    - Declare a kernel that needs no framework object `frameworks: [independent]`, so that PyTorch
      and JAX can both bind it. Autograd, operators and XLA registration stay in the frontends.
+   - A native entry (`abi: c`) is bound by the Cell's own `src/bind.py`: `bind(function, name)` returns the
+     entry for the C function of entry `name`. Start from a native Cell of the same harness.
    - A native `build` writes to `$OUT` and links with `-fvisibility=hidden -Wl,-Bsymbolic`. Without
      `-Bsymbolic` a kernel copied from production may silently run the production copy, because
      both libraries export the same device symbols. The other build variables are in the

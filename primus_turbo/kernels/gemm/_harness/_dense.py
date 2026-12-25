@@ -5,7 +5,7 @@
 ###############################################################################
 
 """What the dense GEMM harnesses share: the forms of a call, the guarded output, the check of a kernel against a
-reference, the timing, and the call of a native entry. Not a harness itself: the contracts are the modules beside it.
+reference, and the timing. Not a harness itself: the contracts are the modules beside it.
 
 Every entry is called as ``fn(*operands, out, **form)``. ``form`` holds the fields of the harness's ``TAKES`` in which a
 call differs from the default form, so a kernel, or a baseline, that has only the default one takes no keywords. ``out``
@@ -243,78 +243,3 @@ def dims_of(shape, layout, layouts, fields):
     if sorted(shape) != sorted(fields) or not all(isinstance(shape[f], int) and shape[f] > 0 for f in fields):
         raise ValueError(f"a GEMM shape gives a positive integer for each of {list(fields)}, not {shape!r}")
     return [[shape[f] for f in layouts[layout][operand]] for operand in ("a", "b")]
-
-
-def supported(cell, request, fields, takes):
-    """Whether ``cell`` is a candidate for ``request``: it declares the layout, the precision and the form, its ``shapes``
-    cover the shape, and its ``supports`` function, if it has one, agrees. Reads the manifest and that function only:
-    no framework and no GPU."""
-    from primus_turbo import kernels
-
-    if request["layout"] not in cell.layouts or request["precision"] not in cell.precisions:
-        return False
-    if not all(request[f] in cell.takes.get(f, values[:1]) for f, values in takes.items()):
-        return False
-    if not cell.covers({field: request[field] for field in fields}):
-        return False
-    supports = kernels.supports(cell)
-    return supports is None or bool(supports(request))
-
-
-# ---- native entries ----
-
-STATUS_BAD_ARGUMENT, STATUS_OUT_OF_CONTRACT = 1, 2
-ERROR_SIZE = 512
-
-
-def native_layout(cell, name, layouts):
-    """The layout of a native entry: the one it is named after, or the Cell's only one."""
-    named = {layout.lower(): layout for layout in cell.layouts}
-    layout = named.get(name) if len(named) > 1 else next(iter(named.values()), None)
-    if layout not in layouts:
-        raise ValueError(f"{cell.kernel_id}: entry {name} names no layout of {list(layouts)}")
-    return layout
-
-
-def native_dims(label, fields_a, fields_b):
-    """``dims(a, b, out) -> (m, n, k)`` for operands whose dimensions are ``fields_a`` and ``fields_b``; ValueError when the
-    shapes do not agree. What does not change from call to call is worked out here, once: a small GEMM takes 10 us."""
-    a_m, a_k = fields_a.index("m"), fields_a.index("k")
-    b_n, b_k = fields_b.index("n"), fields_b.index("k")
-
-    def dims(a, b, out):
-        of_a, of_b = a.shape, b.shape
-        m, n, k = of_a[a_m], of_b[b_n], of_a[a_k]
-        if of_b[b_k] != k:
-            raise ValueError(f"{label}: the shapes of a {tuple(of_a)} and b {tuple(of_b)} do not agree")
-        if out.shape != (m, n) or min(m, n, k) < 1:
-            raise ValueError(f"{label}: out is [m, n] = [{m}, {n}], not {tuple(out.shape)}")
-        return m, n, k
-
-    return dims
-
-
-def native_call(label, function):
-    """``call(device, *arguments)``: the C function with these arguments, torch's current stream on the device and an error
-    buffer, on the GPU of the operands. Status 1 (an argument is wrong) and 2 (outside the contract) become
-    ``ValueError``: nothing was written. Any other but 0 is a failure at run time (``RuntimeError``)."""
-    import ctypes
-
-    import torch
-
-    current_device, current_stream = torch.cuda.current_device, torch.cuda.current_stream
-    error_buffer = ctypes.create_string_buffer
-
-    def call(device, *arguments):
-        error = error_buffer(ERROR_SIZE)
-        if current_device() == device.index:
-            status = function(*arguments, current_stream(device).cuda_stream, error, ERROR_SIZE)
-        else:  # the C function works on the calling thread's current device
-            with torch.cuda.device(device):
-                status = function(*arguments, current_stream(device).cuda_stream, error, ERROR_SIZE)
-        if status:
-            refused = status in (STATUS_BAD_ARGUMENT, STATUS_OUT_OF_CONTRACT)
-            message = f"{label}: status {status}: {error.value.decode(errors='replace')}"
-            raise ValueError(message) if refused else RuntimeError(message)
-
-    return call

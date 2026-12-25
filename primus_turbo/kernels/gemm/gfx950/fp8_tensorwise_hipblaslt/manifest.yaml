@@ -9,15 +9,14 @@ layout: [NT, NN, TN]
 shapes:
   - {m: [1, 16384], n: [1, 16384], k: [1, 16384]}
 contract: >-
-  gemm_nt, gemm_nn and gemm_tn, C functions with the native signature of
-  gemm/_harness/gemm_fp8_tensorwise.py: a and b are dense row-major FP8 E4M3 device buffers
+  gemm_nt, gemm_nn and gemm_tn, C functions with the C signature of src/bind.py, for the
+  entry of gemm/_harness/gemm_fp8_tensorwise.py: a and b are dense row-major FP8 E4M3 device buffers
   ([m, k] and [n, k]; [m, k] and [k, n]; [k, m] and [k, n]), a_scale_inv and b_scale_inv each one
   fp32 on the device, out a preallocated bfloat16 [m, n] that overlaps no input; out = the
   product of the dequantized operands, accumulated in fp32 by hipBLASLt, every element
   overwritten. m, n and k are at most 16384. The work is enqueued on the given stream of the
   calling thread's current device and not synchronized. A nonzero status, with nothing written,
-  for a null buffer (1), a shape outside the above (2), or a hipBLASLt failure (3). Bound for
-  PyTorch by the harness, which refuses tensors that are not contiguous, not 2-D, of other
+  for a null buffer (1), a shape outside the above (2), or a hipBLASLt failure (3). Bound for PyTorch by src/bind.py, which refuses tensors that are not contiguous, not 2-D, of other
   dtypes, on different devices, or of shapes that do not agree. State for the life of the
   process: one hipBLASLt handle per device and one 64 MiB workspace per (device, stream). The
   process must already have loaded the ROCm runtime (importing torch does). Validated on gfx950

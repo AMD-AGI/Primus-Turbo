@@ -185,14 +185,14 @@ def test_refuses_what_is_outside_the_contract():
 def test_supports_agrees_with_the_kernel():
     cell = kernels.by_id("grouped_gemm/gfx950/bf16_nn_grouped_m_flydsl")
     for shape in ((3, 256, 48, 256), (1, 1, 2, 128), (3, 256, 48, 160), (3, 256, 47, 128)):
-        request = harness.request(dict(zip("gmnk", shape)), "NN")
+        request = kernels.request(cell, dict(zip("gmnk", shape)), "NN")
         try:
             grouped_gemm_nn(*inputs(shape), torch.empty(shape[1:3], dtype=BF16, device="cuda"))
             taken = True
         except ValueError:
             taken = False
-        assert taken == harness.supported(cell, request), request
+        assert taken == kernels.accepts(cell, request), request
     good = dict(zip("gmnk", (3, 256, 48, 256)))
-    assert not harness.supported(cell, harness.request(good, "NN", contiguous=False))
+    assert not kernels.accepts(cell, kernels.request(cell, good, "NN", contiguous=False))
     big = dict(zip("gmnk", (1, 256, 65536, 32768)))  # a b of 4 GiB
-    assert not harness.supported(cell, harness.request(big, "NN"))
+    assert not kernels.accepts(cell, kernels.request(cell, big, "NN"))

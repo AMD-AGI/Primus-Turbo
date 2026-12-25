@@ -5,10 +5,10 @@
  **************************************************************************************************/
 
 // The host side of this Cell: the C entries of the FP8 E4M3 GEMM with per-tensor scales on the
-// Composable Kernel (ck_tile) quantized GEMM, with the native signature of
-// gemm/_harness/gemm_fp8_tensorwise.py. The kernel, its tile configurations, the choice among them
-// and the launch are the component hip/ck_gemm, which production's CK backend compiles too; this
-// file adds the C entries, the argument checks and a status instead of an exception.
+// Composable Kernel (ck_tile) quantized GEMM, with the C signature that src/bind.py binds to the
+// entry of gemm/_harness/gemm_fp8_tensorwise.py. The kernel, its tile configurations, the choice
+// among them and the launch are the component hip/ck_gemm, which production's CK backend compiles
+// too; this file adds the C entries, the argument checks and a status instead of an exception.
 #include <cstdint>
 #include <cstdio>
 #include <exception>

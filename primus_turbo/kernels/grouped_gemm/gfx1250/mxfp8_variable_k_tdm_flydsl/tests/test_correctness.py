@@ -211,12 +211,12 @@ def test_supports_agrees_with_the_kernel():
         (MAX_G + 1, 5, 16, 1280),
         (1, 3, MAX_N + 16, 128),
     ):
-        request = harness.request(dict(g=g, m=m, n=n, k=k))
+        request = kernels.request(cell, dict(g=g, m=m, n=n, k=k))
         try:
             grouped_gemm_variable_k(*_operands(g, m, n, k))
             taken = True
         except ValueError:
             taken = False
         torch.cuda.synchronize()
-        assert taken == harness.supported(cell, request), request
-    assert not harness.supported(cell, harness.request(dict(g=3, m=300, n=48, k=1280), contiguous=False))
+        assert taken == kernels.accepts(cell, request), request
+    assert not kernels.accepts(cell, kernels.request(cell, dict(g=3, m=300, n=48, k=1280), contiguous=False))

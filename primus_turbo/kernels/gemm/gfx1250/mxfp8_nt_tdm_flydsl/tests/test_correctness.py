@@ -203,14 +203,17 @@ def test_refuses_what_is_outside_the_contract():
 def test_supports_agrees_with_the_kernel():
     cell = kernels.by_id("gemm/gfx1250/mxfp8_nt_tdm_flydsl")
     for m, n, k in ((256, 48, 512), (1, 16, 128), (300, 16, 1152)):
-        request = harness.request({"m": m, "n": n, "k": k}, form=BLOCK16)
+        request = kernels.request(cell, {"m": m, "n": n, "k": k}, form=BLOCK16)
         try:
             run(*_operands(m, n, k), **BLOCK16)
             taken = True
         except ValueError:
             taken = False
         torch.cuda.synchronize()
-        assert taken == harness.supported(cell, request), request
+        assert taken == kernels.accepts(cell, request), request
     shape = {"m": 256, "n": 48, "k": 512}
-    assert not harness.supported(cell, harness.request(shape, contiguous=False, form=BLOCK16))
-    assert not harness.supported(cell, harness.request(shape))  # row-major operands: not the format it reads
+    assert not kernels.accepts(cell, kernels.request(cell, shape, contiguous=False, form=BLOCK16))
+    # row-major operands: not the format it reads
+    assert not kernels.accepts(cell, kernels.request(cell, shape))
+    for n, k in ((56, 512), (48, 1056)):  # n or k off the blocks: refused before the kernel's own check
+        assert not kernels.accepts(cell, kernels.request(cell, {"m": 512, "n": n, "k": k}, form=BLOCK16))

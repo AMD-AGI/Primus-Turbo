@@ -30,8 +30,8 @@ the entry, operands, forms, reference, tolerances, the shapes every Cell is chec
 `turbo.ops` all call: the harness's `OPERANDS` by position, then by keyword `layout` if the Cell has several, and each
 field of `TAKES` it takes more than the default of (`run(a, b, out, *, layout, write="overwrite")`). The dtype of
 `out` says the `out` field. The manifest lists the forms the Cell takes in `takes`, and the operand format it reads in
-`operand_format`; `check` holds the signature of `run` to them. A native Cell has a C symbol per layout, bound by the
-harness in the default form.
+`operand_format`; `check` holds the signature of `run` to them. A native Cell has a C symbol per layout, which its own
+`src/bind.py` binds to the entry in the default form.
 
 **Operand formats** are defined once, in [`common/operand_format`](../../common/operand_format/mx.py): `block16`, the
 order gfx1250's MXFP8 GEMMs read and its quantizers write, with the shape of its scales, its alignment, the storage after

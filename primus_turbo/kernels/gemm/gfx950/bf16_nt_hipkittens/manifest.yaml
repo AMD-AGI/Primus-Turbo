@@ -8,14 +8,14 @@ layout: NT
 shapes:
   - {m: [256, 16384], n: [2, 16384], k: [8, 16384]}
 contract: >-
-  gemm_nt, a C function with the native GEMM signature of gemm/_harness/gemm.py: a [m, k],
+  gemm_nt, a C function with the C signature of src/bind.py, for the
+  entry of gemm/_harness/gemm.py: a [m, k],
   b [n, k] and out [m, n] are dense row-major bf16 device buffers, out preallocated and
   overlapping neither operand; out = a @ b.T, accumulated in fp32, every element of out
   overwritten. m is a multiple of 256, n is even, k is a multiple of 8, all at most 16384. The
   work is enqueued on the given stream of the calling thread's current device and not
   synchronized. A nonzero status, with nothing written, for a null buffer or a precision other
-  than bf16 (1), a shape outside the above (2), or a failed launch (3). Bound for PyTorch by the
-  harness, which refuses tensors that are not contiguous, not 2-D, not bf16, on different
+  than bf16 (1), a shape outside the above (2), or a failed launch (3). Bound for PyTorch by src/bind.py, which refuses tensors that are not contiguous, not 2-D, not bf16, on different
   devices, or of shapes that do not agree. No state. Written for gfx950 (CDNA4) and validated
   there only.
 entry: libgemm_hipkittens.so:gemm_nt

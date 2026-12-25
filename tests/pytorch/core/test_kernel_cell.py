@@ -714,11 +714,6 @@ def f(model):
     ]
 
 
-def test_an_operator_without_a_harness_builds_and_has_no_c_signature(tmp_path):
-    cell = kernels.load(make_cell(tmp_path, "moe/gfx950/x", shapes=[{"tokens": 1}]), tmp_path)
-    assert _build._harness(cell) is None
-
-
 # ---- frameworks, entry ABI and Cells of several kernels ----
 
 
@@ -1728,6 +1723,8 @@ def test_a_native_entry_is_built_and_loaded(tmp_path, cache):
         _build.library(cell, "missing.so")
     with pytest.raises(BuildError, match="no layout 'other'"):
         _build.entry(cell, "other")
+    with pytest.raises(BuildError, match="src/bind.py"):  # the Cell binds its own C function
+        _build.entry(cell)
 
 
 def test_importing_the_tools_imports_no_framework():
@@ -1774,7 +1771,6 @@ def test_the_build_key_covers_what_comes_from_outside_the_cell(tmp_path, cache, 
     first = _build.build(cell)
     outside = json.loads((first / _build.INFO).read_text())["external"]
     assert outside["rocm"] == "10.1.0" and set(outside["third_party"]) == {"lib/include"}
-    assert "int32_t f(" in outside["signature"]  # the C signature of the gemm harness
     keys = {_build.build_key(cell)}
 
     def changed():
@@ -2249,13 +2245,16 @@ def test_evidence_includes_every_shape_the_harness_requires(tmp_path):
     assert _records.evidence(cell) == {("NT", "bf16"): "partial"}
 
 
-def test_the_benchmark_checks_and_records_every_form(tmp_path, capsys):
+def test_the_benchmark_checks_and_records_every_form(tmp_path, capsys, monkeypatch):
     """On the shapes the harness requires: ``REQUIRED`` in the first form, ``REQUIRED_FORMS`` and the ``FORM_SHAPES`` of
     the Cell's bench.py in the others; a shape the Cell does not take is recorded as that."""
     required = "REQUIRED = ((4, 4, 4),)\nREQUIRED_FORMS = ((8, 8, 8),)\n"
     _write(tmp_path, "kernels/gemm/_harness/gemm.py", FORMS + required)
     path = make_cell(tmp_path, takes={"write": ["overwrite", "add"], "trans_c": True})
     cell, asked = kernels.load(path, tmp_path), []
+    monkeypatch.setattr(
+        _build, "accepts", lambda cell, request: request["m"] > 1 or request["write"] != "add"
+    )
 
     def check(entry, shape, layout, precision, form=None):
         asked.append((shape["m"], form or {}))
@@ -2266,8 +2265,6 @@ def test_the_benchmark_checks_and_records_every_form(tmp_path, capsys):
         FIELDS=("m", "n", "k"),
         REQUIRED=((4, 4, 4),),
         REQUIRED_FORMS=((8, 8, 8),),
-        request=lambda shape, layout, precision, form=None: {**shape, **(form or {})},
-        supported=lambda cell, request: request["m"] > 1 or "write" not in request,
         check=check,
     )
     bench = SimpleNamespace(SHAPES=[(16, 16, 16)], FORM_SHAPES=[(1, 1, 1)])

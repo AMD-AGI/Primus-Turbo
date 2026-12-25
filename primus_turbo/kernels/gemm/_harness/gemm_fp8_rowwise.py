@@ -81,19 +81,6 @@ def reference(a, a_scale_inv, b, b_scale_inv, layout="NT"):
     return _gemm.reference(a, b, layout) * a_scale_inv.double()[:, None] * b_scale_inv.double()[None, :]
 
 
-def request(shape, layout="NT", precision="fp8_e4m3", contiguous=True, form=None):
-    """One call without its data, as a Cell's ``supports`` function receives it: the layout, the
-    precision, the shape fields, whether both operands are contiguous, and the fields of its form."""
-    _fp8.formats(precision, PRECISIONS)
-    _dense.dims_of(shape, layout, LAYOUTS, FIELDS)
-    form = _dense.form_of(form, TAKES)
-    return {"layout": layout, "precision": precision, **shape, "contiguous": bool(contiguous), **form}
-
-
-def supported(cell, request):
-    return _dense.supported(cell, request, FIELDS, TAKES)
-
-
 def flops(shape):
     return _gemm.flops(shape)
 
@@ -116,11 +103,3 @@ def bench(fns, shape, layout="NT", precision="fp8_e4m3", form=None, seed=7, devi
     """Time the kernels ``{name: fn}`` on the same operands, in one form, in one interleaved run (``_dense.bench``)."""
     operands, out = inputs(shape, layout, precision, seed, device), _dense.form_of(form, TAKES)["out"]
     return _dense.bench(fns, operands, shape, out, form, TAKES, PROTOCOL)
-
-
-NATIVE_SIGNATURE = _fp8.NATIVE_SIGNATURE
-
-
-def bind_native(function, cell, name="entry"):
-    """``fn(a, a_scale_inv, b, b_scale_inv, out)`` for the C function of a Cell's native entry (``_fp8.bind_native``)."""
-    return _fp8.bind_native(function, cell, name, LAYOUTS, per_row=True)

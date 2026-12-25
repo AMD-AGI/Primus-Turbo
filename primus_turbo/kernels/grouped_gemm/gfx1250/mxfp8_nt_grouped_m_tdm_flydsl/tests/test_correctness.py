@@ -222,15 +222,15 @@ def test_supports_agrees_with_the_kernel():
         (MAX_G + 1, 600, 32, 128),
         (1, 3, MAX_N + 32, 128),
     ):
-        request = harness.request(dict(g=g, m=m, n=n, k=k))
+        request = kernels.request(cell, dict(g=g, m=m, n=n, k=k))
         try:
             grouped_gemm_nt(*_operands(g, m, n, k))
             taken = True
         except ValueError:
             taken = False
         torch.cuda.synchronize()
-        assert taken == harness.supported(cell, request), request
-    assert not harness.supported(cell, harness.request(dict(g=3, m=600, n=64, k=512), contiguous=False))
+        assert taken == kernels.accepts(cell, request), request
+    assert not kernels.accepts(cell, kernels.request(cell, dict(g=3, m=600, n=64, k=512), contiguous=False))
 
 
 def test_static_choice():
