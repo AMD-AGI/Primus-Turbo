@@ -42,7 +42,7 @@ fill_s_tile_from_routing_map(int *s_tile, const bool *routing_map, int tile_offs
     const int64_t routing_base = static_cast<int64_t>(tile_offset) * E;
     for (int i = thread_id; i < kNumItemsPerTile * E; i += kNumThreads) {
         const int gtoken = tile_offset + i / E;
-        s_tile[i] =
+        s_tile[(i / E) * (E + 1) + i % E] =
             (gtoken < num_dispatched_tokens) ? static_cast<int>(routing_map[routing_base + i]) : 0;
     }
 }
@@ -53,7 +53,7 @@ fill_s_tile_from_topk_idx(int *s_tile, const topk_idx_t *topk_idx, int num_topk,
                           int E, int kNumItemsPerTile, int num_dispatched_tokens) {
     const int thread_id = static_cast<int>(threadIdx.x);
 
-    for (int i = thread_id; i < kNumItemsPerTile * E; i += kNumThreads)
+    for (int i = thread_id; i < kNumItemsPerTile * (E + 1); i += kNumThreads)
         s_tile[i] = 0;
     __syncthreads();
 
@@ -64,7 +64,7 @@ fill_s_tile_from_topk_idx(int *s_tile, const topk_idx_t *topk_idx, int num_topk,
             continue;
         const int e = topk_idx[static_cast<int64_t>(gtoken) * num_topk + k];
         if (e >= 0 && e < E)
-            s_tile[t * E + e] = 1;
+            s_tile[t * (E + 1) + e] = 1;
     }
 }
 
@@ -114,9 +114,11 @@ __launch_bounds__(kNumThreads, 1) __global__
 
     uint64_t *tile_state = layout.tile_state;
 
-    int *temp_storage  = get_temp_storage<int>(dyn_shmem, layout.vsmem);
+    int *temp_storage = get_temp_storage<int>(dyn_shmem, layout.vsmem);
+    // s_tile [kNumItemsPerTile][E + 1]: a token's row per expert, padded by one so the waves'
+    // accesses to one expert column (consecutive tokens) fall in consecutive LDS banks.
     int *s_tile        = temp_storage;
-    int *s_acc         = s_tile + kNumItemsPerTile * E;
+    int *s_acc         = s_tile + kNumItemsPerTile * (E + 1);
     int *s_excl_prefix = s_acc + E;
     int *s_tpe_prefix  = s_excl_prefix + E;
     int *s_num_padded  = s_tpe_prefix + E;
@@ -156,7 +158,7 @@ __launch_bounds__(kNumThreads, 1) __global__
             const int t = thread_id, gtoken = tile_offset + t;
             if (gtoken < N) {
                 for (int e = 0; e < E; ++e) {
-                    if (s_tile[t * E + e]) {
+                    if (s_tile[t * (E + 1) + e]) {
                         local_real = 1;
                         break;
                     }
@@ -178,9 +180,9 @@ __launch_bounds__(kNumThreads, 1) __global__
             const int      n_waves = kNumThreads / warpSize;
             const uint64_t below   = (uint64_t{1} << lane) - 1;
             for (int e = 0; e < E; ++e) {
-                const int      local      = s_tile[thread_id * E + e];
-                const uint64_t mask       = __ballot(local == 1);
-                s_tile[thread_id * E + e] = (local == 1) ? __popcll(mask & below) + 1 : 0;
+                const int      local            = s_tile[thread_id * (E + 1) + e];
+                const uint64_t mask             = __ballot(local == 1);
+                s_tile[thread_id * (E + 1) + e] = (local == 1) ? __popcll(mask & below) + 1 : 0;
                 if (lane == 0)
                     s_wave[wave * E + e] = __popcll(mask);
             }
@@ -196,9 +198,9 @@ __launch_bounds__(kNumThreads, 1) __global__
             }
             __syncthreads();
             for (int e = 0; e < E; ++e) {
-                const int slot = s_tile[thread_id * E + e];
+                const int slot = s_tile[thread_id * (E + 1) + e];
                 if (slot != 0)
-                    s_tile[thread_id * E + e] = slot + s_wave[wave * E + e];
+                    s_tile[thread_id * (E + 1) + e] = slot + s_wave[wave * E + e];
             }
             __syncthreads();
         }
@@ -208,7 +210,8 @@ __launch_bounds__(kNumThreads, 1) __global__
                 const int gtoken = tile_offset + i / E;
                 const int e      = i % E;
                 if (gtoken < N)
-                    row_id_map[static_cast<int64_t>(gtoken) * row_stride + e] = s_tile[i];
+                    row_id_map[static_cast<int64_t>(gtoken) * row_stride + e] =
+                        s_tile[(i / E) * (E + 1) + e];
             }
             __syncthreads();
         }
@@ -294,7 +297,7 @@ __launch_bounds__(kNumThreads, 1) __global__
             const int gtoken = tile_offset + t;
             if (gtoken >= N)
                 continue;
-            compact_row(gtoken, [&](int e) { return s_tile[t * E + e]; });
+            compact_row(gtoken, [&](int e) { return s_tile[t * (E + 1) + e]; });
         }
     } else {
         for (int tile_idx = tile_begin; tile_idx < tile_end; ++tile_idx) {
@@ -417,10 +420,12 @@ void permute_preprocessing_impl(const expert_map_t *expert_map, int num_topk,
 
     const int num_token_tiles = (max_num_dispatched_tokens + kNumThreads - 1) / kNumThreads;
 
-    // (T + 4 + T / 32) * E ints: s_tile (T*E) + s_acc + s_excl_prefix + s_tpe_prefix + s_num_padded
-    // + s_wave (one row per wave of at least 32 lanes).
+    // T * (E + 1) + (4 + T / 32) * E ints: s_tile (T rows of E + 1) + s_acc + s_excl_prefix +
+    // s_tpe_prefix + s_num_padded + s_wave (one row per wave of at least 32 lanes).
     const size_t required_temp_storage_bytes =
-        static_cast<size_t>(num_local_experts) * (kNumThreads + 4 + kNumThreads / 32) * sizeof(int);
+        (static_cast<size_t>(kNumThreads) * (num_local_experts + 1) +
+         static_cast<size_t>(num_local_experts) * (4 + kNumThreads / 32)) *
+        sizeof(int);
     // Spill to vsmem when LDS is too small.
     const bool   use_vsmem = required_temp_storage_bytes > static_cast<size_t>(max_shmem_per_block);
     const size_t kernel_lds_bytes       = use_vsmem ? 0 : required_temp_storage_bytes;
