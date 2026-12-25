@@ -120,7 +120,10 @@ def _wgrad(a, b, handle, out, gathered):
 def _pool_wgrad(out, held):
     """The wgrad of the held micro-batches ``(a, b, prefix, counts)`` (pool order) as one GEMM over all their routed
     rows, into the fp32 ``out``: stored by a step's first write under the gradient-buffer ownership, else added."""
-    a, b, offs, lens = held[0] if len(held) == 1 else merge_padded_rows(held, BLOCK_M)
+    if len(held) == 1:
+        a, b, offs, lens = held[0]
+    else:
+        a, b, lens, offs = merge_padded_rows(held, BLOCK_M)
     overwrite = grad_ownership.first_write_stores(out, allow_overwrite=True)
     grouped_gemm_bf16_variable_k(a, b, offs, masked_k=lens, out=out, accumulate=2 if overwrite else 1)
     if overwrite:
