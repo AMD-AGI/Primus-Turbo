@@ -662,7 +662,8 @@ def test_fp4_gemms_use_the_contention_aware_n_tile(monkeypatch):
     """The ``layout="fp4"`` GEMMs launch without the 192-wide N tile (``allow_narrow_n_tile=False``, the launch
     ``Float4QuantConfig.use_contention_aware_launch`` asks for): the plan's tile check, the dispatch and the replay
     all carry it. On 256 CUs 3072 x 3072 x 8192 is a shape the default launch tiles 192 wide, so without the
-    option this backward GEMM would fall back to MXFP6; with it FlyDSL reads the packers' 256 x 256 slabs."""
+    option this backward GEMM would raise in the plan (no backend reads the slabs there); with it FlyDSL reads
+    the packers' 256 x 256 slabs."""
     from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel_stock as G
 
     monkeypatch.setattr(G, "_MXFP4_NCU", [256])
@@ -679,49 +680,102 @@ def test_fp4_gemms_use_the_contention_aware_n_tile(monkeypatch):
     assert impl._fp4_kwargs(a, a, a, a, out, m, n, k)["allow_narrow_n_tile"] is False
 
 
-def test_linear_plan_falls_back_to_fp6_where_flydsl_tiles_narrower(fp4_tile, monkeypatch):
-    """An MXFP4 backward GEMM whose shape the FlyDSL MXFP4 GEMM would tile 256 x 192 (no backend reads the packers'
-    256 x 256 MXFP4 slabs there) is planned in MXFP6 -- the plan ``E2M3`` gives that GEMM -- with a warning, not
-    planned in MXFP4 to raise in backward. Only the affected GEMM falls back."""
-    warned = []
-    monkeypatch.setattr(impl.logger, "warning", lambda msg, *a, **kw: warned.append(msg))
-    f4 = Format.E2M1_X2
-    both = Float6QuantConfig(dgrad_format=f4, wgrad_format=f4, default_backend=HYBRID)
-    fp4_tile(lambda m, n, k: (256, 192, 0))
-    assert impl.mxfp6_linear_plan(8192, 3072, 4096, config=both) == impl.mxfp6_linear_plan(
-        8192, 3072, 4096, config=Float6QuantConfig(default_backend=HYBRID)
-    )
-    assert len(warned) == 2 and all("runs in MXFP6 instead of MXFP4" in w for w in warned)
-    # dgrad is the 8192 x 4096 x 3072 GEMM, wgrad the 3072 x 4096 x 8192 one: narrow only the dgrad
-    warned.clear()
-    fp4_tile(lambda m, n, k: (256, 192, 0) if m == 8192 else (256, 256, TS.ts_b_ilv(k)))
-    fwd, dgrad, wgrad, packs = impl.mxfp6_linear_plan(8192, 3072, 4096, config=both)
-    assert (fwd, dgrad, wgrad) == ("tilescale", "tilescale", "fp4")
-    assert (packs["b_n"], packs["g_n"], packs["g_m"], packs["a_m"]) == ("ts_b", "ts_a", "fp4_a", "fp4_b")
-    assert len(warned) == 1 and "8192x4096x3072" in warned[0]
-    # a shape the MXFP4 GEMM cannot take at all still raises (unchanged)
-    with pytest.raises(ValueError, match="no MXFP4 GEMM"):
-        impl.mxfp6_linear_plan(8192, 3072, 3200, config=both)
-
-
-def test_strict_dispatch_forbids_the_mxfp6_fallback_of_an_mxfp4_backward(fp4_tile, monkeypatch):
-    """The plan's MXFP6 fallback changes a backward GEMM's precision: like every other fallback it raises under
-    ``PRIMUS_TURBO_STRICT_DISPATCH=1`` (and warns without it, see the test above)."""
+def test_linear_plan_raises_where_flydsl_tiles_an_mxfp4_backward_narrower(fp4_tile, monkeypatch):
+    """An MXFP4 backward GEMM whose shape the FlyDSL MXFP4 GEMM would tile 256 x 192 (no backend reads the
+    packers' 256 x 256 MXFP4 slabs there) raises in the plan, whatever ``PRIMUS_TURBO_STRICT_DISPATCH`` says:
+    running it in MXFP6 would change its precision, which is not a backend fallback. The message names the
+    GEMM, the 256 x 256 layout and the two ways out. ``E2M3`` for that GEMM plans as ever, and nothing
+    warns."""
     import primus_turbo.common.envs as envs
 
-    f4 = Format.E2M1_X2
+    warned = []
+    monkeypatch.setattr(backend_module.logger, "warning", lambda msg, *a, **kw: warned.append(msg))
+    f4, f6 = Format.E2M1_X2, Format.E2M3
     both = Float6QuantConfig(dgrad_format=f4, wgrad_format=f4, default_backend=HYBRID)
     fp4_tile(lambda m, n, k: (256, 192, 0))
+    # dgrad is the 8192 x 4096 x 3072 GEMM, wgrad the 3072 x 4096 x 8192 one: the dgrad raises first
+    with pytest.raises(ValueError) as exc:
+        impl.mxfp6_linear_plan(8192, 3072, 4096, config=both)
+    msg = str(exc.value)
+    assert "dgrad GEMM 8192x4096x3072" in msg and "dgrad_format" in msg and "E2M1_X2" in msg
+    assert "256 x 256 tilescale layout" in msg and "E2M3" in msg
+    # both tiles: the one FlyDSL reads here and the one the packers wrote (they can differ in b_ilv alone)
+    assert "(256, 192, 0)" in msg and f"(256, 256, {TS.ts_b_ilv(3072)})" in msg
+    # only the wgrad narrow: it raises and names the wgrad
+    fp4_tile(lambda m, n, k: (256, 192, 0) if m == 3072 else (256, 256, TS.ts_b_ilv(k)))
+    with pytest.raises(ValueError, match=r"wgrad GEMM 3072x4096x8192 .*wgrad_format"):
+        impl.mxfp6_linear_plan(8192, 3072, 4096, config=both)
+    # E2M3 is unchanged: no MXFP4 GEMM, no tile read, the plan every other config gets, no warning
+    fp4_tile(lambda m, n, k: (256, 192, 0))
+    want = impl.mxfp6_linear_plan(8192, 3072, 4096, config=Float6QuantConfig(default_backend=HYBRID))
+    for cfg in (
+        Float6QuantConfig(dgrad_format=f6, wgrad_format=f6, default_backend=HYBRID),
+        Float6QuantConfig(default_backend=HYBRID),
+    ):
+        assert impl.mxfp6_linear_plan(8192, 3072, 4096, config=cfg) == want
+    assert want[1:3] == ("tilescale", "tilescale")
+    # only the affected GEMM is MXFP4: the other one stays E2M3 and plans, the narrow one raises
+    only_dgrad = Float6QuantConfig(dgrad_format=f4, default_backend=HYBRID)
+    with pytest.raises(ValueError, match="dgrad GEMM"):
+        impl.mxfp6_linear_plan(8192, 3072, 4096, config=only_dgrad)
+    only_wgrad = Float6QuantConfig(wgrad_format=f4, default_backend=HYBRID)
+    # only the dgrad GEMM (m == 8192) tiles narrow
+    fp4_tile(lambda m, n, k: (256, 192, 0) if m == 8192 else (256, 256, TS.ts_b_ilv(k)))
+    assert impl.mxfp6_linear_plan(8192, 3072, 4096, config=only_wgrad)[1:3] == ("tilescale", "fp4")
+    # the same under STRICT_DISPATCH: the same error, not a different one
     monkeypatch.setenv("PRIMUS_TURBO_STRICT_DISPATCH", "1")
     envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
     try:
-        with pytest.raises(RuntimeError, match="STRICT_DISPATCH"):
+        with pytest.raises(ValueError, match="E2M3"):
             impl.mxfp6_linear_plan(8192, 3072, 4096, config=both)
-        fp4_tile()  # 256 x 256 everywhere: the MXFP4 GEMMs are served, nothing falls back
+        fp4_tile()  # 256 x 256 everywhere: the MXFP4 GEMMs are served, nothing raises
         assert impl.mxfp6_linear_plan(8192, 3072, 4096, config=both)[1:3] == ("fp4", "fp4")
     finally:
         monkeypatch.delenv("PRIMUS_TURBO_STRICT_DISPATCH")
         envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
+    assert warned == []
+    # a shape the MXFP4 GEMM cannot take at all still raises its own error (unchanged)
+    with pytest.raises(ValueError, match="no MXFP4 GEMM"):
+        impl.mxfp6_linear_plan(8192, 3072, 3200, config=both)
+
+
+def test_a_refused_plan_leaves_the_weight_unflagged_for_main_grad(fp4_tile, monkeypatch):
+    """``gemm_fp6`` plans before it flags the weight for the fused ``main_grad`` path (``grad_added_to_main_grad``), as
+    ``mlp_fp6`` does: a plan that raises (here an MXFP4 backward GEMM no backend can read) leaves ``b`` as it was, for
+    a caller that catches the error and carries on."""
+    op = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp6")
+    monkeypatch.setattr(op, "check_mxfp6_support", lambda device: (True, ""))
+    f4 = Format.E2M1_X2
+    cfg = Float6QuantConfig(dgrad_format=f4, wgrad_format=f4)
+    a = torch.empty(512, 1024, dtype=torch.bfloat16)
+    b = torch.empty(768, 1024, dtype=torch.bfloat16)
+    b.main_grad = torch.empty_like(b)
+    b.grad_added_to_main_grad = False
+    fp4_tile(lambda m, n, k: (256, 192, 0))
+    with pytest.raises(ValueError, match="E2M3"):
+        op.FP6GemmMXFunction.forward(None, a, b, False, True, torch.bfloat16, cfg, "megatron")
+    assert b.grad_added_to_main_grad is False
+
+
+def test_mlp_fp6_raises_before_claiming_main_grad(fp4_tile, monkeypatch):
+    """``mlp_fp6`` plans both linears before it claims the weights' ``main_grad`` (``grad_added_to_main_grad``): an
+    MXFP4 backward GEMM no backend can read raises in the plan, names the GEMM, and leaves ``w1`` and ``w2`` as
+    they were."""
+    op = importlib.import_module("primus_turbo.pytorch.ops.mlp_fp6")
+    monkeypatch.setattr(op, "check_mxfp6_support", lambda device: (True, ""))
+    f4 = Format.E2M1_X2
+    cfg = Float6QuantConfig(dgrad_format=f4, wgrad_format=f4)
+    x = torch.empty(512, 1024, dtype=torch.bfloat16)
+    w1 = torch.empty(768, 1024, dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.empty(1024, 768, dtype=torch.bfloat16, requires_grad=True)
+    for w in (w1, w2):
+        w.main_grad = torch.empty_like(w)
+        w.grad_added_to_main_grad = False
+    fp4_tile(lambda m, n, k: (256, 192, 0))
+    # fc1 is the 512 x 768 x 1024 linear: its dgrad is the 512 x 1024 x 768 GEMM
+    with pytest.raises(ValueError, match=r"(?s)dgrad GEMM 512x1024x768 .*dgrad_format.*E2M3"):
+        op.mlp_fp6(x, w1, None, w2, config=cfg, fuse_bgrad_accum_pattern="megatron")
+    assert w1.grad_added_to_main_grad is False and w2.grad_added_to_main_grad is False
 
 
 def test_fp4_replay_is_recorded_in_the_dispatch_report(monkeypatch):
@@ -753,8 +807,8 @@ def test_fp4_replay_is_recorded_in_the_dispatch_report(monkeypatch):
 @pytest.mark.parametrize("backend", [BackendType.HIPBLASLT, BackendType.AITER])
 def test_explicit_fp4_backend_that_cannot_read_the_packs_raises(fp4_tile, monkeypatch, backend, via_env):
     """An MXFP4 GEMM backend set explicitly (env or code) to one that cannot read the packers' MXFP4 directions makes
-    an E2M1_X2 backward raise when it is planned, naming the setting; no silent fallback to MXFP6. The T37 fallback
-    (no setting, a shape FlyDSL tiles narrower) is unchanged, and so is FLYDSL set explicitly."""
+    an E2M1_X2 backward raise when it is planned, naming the setting; no silent fallback to MXFP6. A shape FlyDSL tiles
+    narrower (no setting) raises too, with its own message (the test above); FLYDSL set explicitly is unchanged."""
     import primus_turbo.common.envs as envs
 
     f4 = Format.E2M1_X2
@@ -767,10 +821,9 @@ def test_explicit_fp4_backend_that_cannot_read_the_packs_raises(fp4_tile, monkey
     try:
         with pytest.raises(ValueError, match=f"MXFP4 GEMM backend is set to {backend.name}.*FLYDSL"):
             impl.mxfp6_linear_plan(8192, 3072, 3072, config=cfg)
-        fp4_tile(
-            lambda m, n, k: (256, 192, 0)
-        )  # where T37 would fall back, the explicit setting still raises
-        with pytest.raises(ValueError, match="FLYDSL"):
+        # on a shape the tile check would refuse as well, the backend setting is what is reported (it is checked first)
+        fp4_tile(lambda m, n, k: (256, 192, 0))
+        with pytest.raises(ValueError, match=f"MXFP4 GEMM backend is set to {backend.name}.*FLYDSL"):
             impl.mxfp6_linear_plan(8192, 3072, 3072, config=cfg)
         # an MXFP6 backward does not read the MXFP4 setting
         assert (
