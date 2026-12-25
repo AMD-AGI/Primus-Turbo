@@ -1147,8 +1147,9 @@ def test_ck_refuses_the_shapes_it_computes_wrong(dispatch_state, granularity):
     from primus_turbo.pytorch.ops.gemm.fp8 import GEMMFP8CKBackend
 
     def takes(m, n, k, trans_a):
-        a = torch.empty((k, m) if trans_a else (m, k), dtype=torch.float8_e4m3fn, device="cuda")
-        b = torch.empty((k, n), dtype=torch.float8_e4m3fn, device="cuda")
+        # the FP8 format of the GPU: fnuz on gfx942, OCP from gfx950 on
+        a = torch.empty((k, m) if trans_a else (m, k), dtype=float8_e4m3, device="cuda")
+        b = torch.empty((k, n), dtype=float8_e4m3, device="cuda")
         return GEMMFP8CKBackend.can_handle(
             a, None, trans_a, b, None, False, torch.bfloat16, False, granularity
         )
