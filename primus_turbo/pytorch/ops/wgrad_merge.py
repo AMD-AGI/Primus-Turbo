@@ -27,7 +27,7 @@ import torch
 
 import primus_turbo.common.envs as envs
 
-__all__ = ["merge_group", "merge_grouped_rows", "merge_mx_columns"]
+__all__ = ["merge_group", "merge_grouped_rows", "merge_mx_columns", "merge_padded_rows"]
 
 # gfx1250's MX GEMMs may read one K step past an operand whose K ends in a half step (see
 # ``_tail_safe`` in flydsl/gemm/gfx1250/gemm_mxfp8_kernel.py); its quantizers allocate the same.
@@ -149,6 +149,58 @@ def merge_grouped_rows(
         out = _merge_units([s[which] for s in sets], plan, 1, first.shape[1] * first.element_size())
         merged.append(out.view(first.dtype).view(sum(sizes), first.shape[1]))
     return merged[0], merged[1], plan.lens, plan.offs
+
+
+def merge_padded_rows(
+    sets: Sequence[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]], pad: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``[(a [M_i, K], grad_out [M_i, N], group_offs [G + 1], group_lens [G]), ...]`` in a padded pool layout
+    (expert g's rows from ``group_offs[g]``, then fewer than ``pad`` rows outside its contraction up to
+    ``group_offs[g + 1]``, and ``M_i = group_offs[G]``) -> ``(a, grad_out, group_lens, group_offs)`` of all the
+    micro-batches' contracted rows, each expert's next to each other, without the padding."""
+    sizes = tuple(s[0].shape[0] for s in sets)
+    total = sum(sizes)
+
+    def build():
+        starts = torch.stack([s[2][:-1] for s in sets])
+        counts = torch.stack([s[3] for s in sets])
+        k, groups = counts.shape
+        lens = counts.sum(0)
+        offs = lens.new_zeros(groups + 1)
+        offs[1:] = lens.cumsum(0)
+        ends = starts + counts
+        # the units alternate between an expert's rows and the padding behind them (2G - 1 bounds); a padding
+        # row goes to a scratch run of `pad` rows behind the merged ones
+        bounds = torch.cat(
+            [torch.stack([ends[:, :-1], starts[:, 1:]], dim=2).reshape(k, -1), ends[:, -1:]], dim=1
+        )
+        shifts = lens.new_empty(k, 2 * groups)
+        shifts[:, 0::2] = offs[:-1] + (counts.cumsum(0) - counts) - starts
+        shifts[:, 1::2] = total - ends
+        return lens, offs, bounds.contiguous(), shifts.contiguous()
+
+    lens, offs, bounds, shifts = _shared_plan([s[2] for s in sets] + [s[3] for s in sets], sizes, build)
+    merged = []
+    for which in (0, 1):
+        first = sets[0][which]
+        unit = first.shape[1] * first.element_size()
+        out = torch.empty((total + pad) * unit, dtype=torch.uint8, device=first.device)
+        target = out.view(1, total + pad, unit)
+        words = [_words(s[which], (1, size)) for s, size in zip(sets, sizes)]
+        if unit % 8 == 0 and all(w is not None for w in words):
+            from primus_turbo.triton.grouped_gemm.grouped_gemm_wgrad_merge_kernel import (
+                merge_units,
+            )
+
+            for i, source in enumerate(words):
+                merge_units(target.view(torch.int64), source, bounds[i], shifts[i])
+        else:
+            for i, (s, size) in enumerate(zip(sets, sizes)):
+                row = torch.arange(size, device=first.device)
+                dest = row + shifts[i][torch.searchsorted(bounds[i], row, right=True)]
+                target.index_copy_(1, dest, s[which].contiguous().view(torch.uint8).view(1, size, unit))
+        merged.append(out.view(first.dtype).view(total + pad, first.shape[1])[:total])
+    return merged[0], merged[1], lens, offs
 
 
 def merge_mx_columns(

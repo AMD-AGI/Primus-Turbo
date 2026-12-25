@@ -11,7 +11,11 @@
 import pytest
 import torch
 
-from primus_turbo.pytorch.ops.wgrad_merge import merge_grouped_rows, merge_mx_columns
+from primus_turbo.pytorch.ops.wgrad_merge import (
+    merge_grouped_rows,
+    merge_mx_columns,
+    merge_padded_rows,
+)
 from tests.pytorch.ref.mxfp8_ref import pack_scales, preshuffle_b16, unpreshuffle_b16
 
 pytestmark = pytest.mark.gfx1250  # on gfx1250 too: that is where the merged wgrad runs
@@ -55,6 +59,30 @@ def test_merge_grouped_rows(device):
         assert torch.equal(grad_out.t(), _expert_major(by_column, 1, starts, lens))
     group_lens[1][0] += 0  # an in-place write: the plan of these tensors is no longer trusted
     assert merge_grouped_rows(sets)[3].tolist() == [0, 4, 8, 19, 24]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_merge_padded_rows(device):
+    """Two micro-batches in a padded pool layout (each expert's rows padded to 4, empty experts included, rows past
+    an expert's count outside the contraction): each expert's contracted rows next to each other, in micro-batch
+    order, the padding left out. Rows of 12 bytes take the fallback on the device too."""
+    counts = ([3, 0, 5, 2], [1, 4, 0, 4])
+    padded = [[(c + 3) // 4 * 4 for c in n] for n in counts]
+    starts = [[sum(p[:e]) for e in range(4)] for p in padded]
+    for seed, widths in ((0, (8, 12)), (1, (6, 4))):
+        g = torch.Generator().manual_seed(seed)
+        sets = [
+            tuple(torch.randn(sum(p), w, generator=g).bfloat16().to(device) for w in widths)
+            + (torch.tensor([*st, sum(p)], device=device), torch.tensor(n, device=device))
+            for n, p, st in zip(counts, padded, starts)
+        ]
+        a, grad_out, merged_lens, merged_offs = merge_padded_rows(sets, 4)
+        assert merged_lens.tolist() == [4, 4, 5, 6] and merged_offs.tolist() == [0, 4, 8, 13, 19]
+        by_column = [(s[0].t(), s[1].t()) for s in sets]  # (the helper cuts the last axis)
+        # as many rows as the micro-batches have (no length is read back); the GEMM reads the first offs[-1]
+        assert a.shape[0] == grad_out.shape[0] == 28
+        assert torch.equal(a[:19].t(), _expert_major(by_column, 0, starts, counts))
+        assert torch.equal(grad_out[:19].t(), _expert_major(by_column, 1, starts, counts))
 
 
 @pytest.mark.parametrize("device", DEVICES)
