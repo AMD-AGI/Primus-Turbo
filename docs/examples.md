@@ -339,10 +339,13 @@ FP8 (including **MXFP8**) quantization is configured through `Float8QuantConfig`
   - The backend `gemm_fp8` tries first for its forward and backward GEMMs (with an MXFP4 backward, the forward GEMM only: see `fp4_backward`), e.g. `BackendType.FLYDSL` from `primus_turbo.pytorch.core.backend`. `None` keeps each GEMM's own default.
   - A backend set with `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND`, or chosen by auto-tune, still takes precedence, and a shape the backend cannot run falls back to another backend.
   - Dense GEMMs only: `grouped_gemm_fp8` and `grouped_mlp_fp8` reject a config that sets it.
+- **strategy** (optional, default `ScalingStrategy.DYNAMIC`)
+  - `ScalingStrategy.DELAYED` casts with the scales an earlier call left instead of measuring each operand first. `TENSORWISE` granularity with FP32 scales only, and only together with an MXFP4 backward (`dgrad_format` below): `gemm_fp8(..., scaling_state=state)` then takes a `DelayedScalingStateOnUse` (`primus_turbo.pytorch.core.delayed_scale_inv`) that each call reads and updates. Dense GEMMs only.
+  - The state is not checkpointed, a recomputed forward casts with the scale the first forward wrote, and `state.reset()` belongs after loading weights: see the class docstring.
 - **dgrad_format**, **wgrad_format** (optional, default `None`)
-  - `None` keeps the backward in the forward's format. `Format.E2M1_X2` runs the backward GEMMs of `gemm_fp8` in MXFP4 with the forward unchanged; both fields must be equal, it needs gfx950, and `format=HYBRID` is refused. The MXFP4 recipe follows the forward granularity: `MX_BLOCKWISE` (an MXFP8 forward) uses `gemm_fp4`'s backward, and other granularities have none yet. Only the dense `gemm_fp8` reads them: `grouped_gemm_fp8` and `grouped_mlp_fp8` reject a config that sets them. Inputs are bfloat16 / float16; any M of at least 1 (padded inside the op), and N a multiple of 32 when a gradient is needed.
+  - `None` keeps the backward in the forward's format. `Format.E2M1_X2` runs the backward GEMMs of `gemm_fp8` in MXFP4 with the forward unchanged; both fields must be equal, it needs gfx950, and `format=HYBRID` is refused. The MXFP4 recipe follows the forward granularity: `MX_BLOCKWISE` (an MXFP8 forward) uses `gemm_fp4`'s backward; `TENSORWISE` (needs `format=Format.E4M3` and FP32 scales) runs the two backward GEMMs on the 16-point Hadamard, the backward of the A6W4 recipe of `gemm_fp6`; other granularities have none yet. Only the dense `gemm_fp8` reads them: `grouped_gemm_fp8` and `grouped_mlp_fp8` reject a config that sets them. Inputs are bfloat16 / float16 (with `TENSORWISE`: bfloat16 `[M, K]` by `[N, K]` with `trans_b=True`, N and K multiples of 256); any M of at least 1 (padded inside the op), and, with `MX_BLOCKWISE`, N a multiple of 32 when a gradient is needed.
 - **fp4_backward** (optional, default `None`)
-  - The `Float4QuantConfig` of the MXFP4 backward (gradient SR, scale rounding, preshuffle, `default_backend`, which is the backend of the backward GEMMs); `None` means `Float4QuantConfig()`. Only with an `E2M1_X2` backward format. See [MXFP4 training](./features/mxfp4.md#mxfp8-forward-with-an-mxfp4-backward).
+  - The `Float4QuantConfig` of the MXFP4 backward (gradient SR, scale rounding, preshuffle, `default_backend`, which is the backend of the backward GEMMs); `None` means `Float4QuantConfig()`. Only with an `E2M1_X2` backward format. With `TENSORWISE` it must be `None` or `Float4QuantConfig()`: the recipe has no knobs. See [MXFP4 training](./features/mxfp4.md#mxfp8-forward-with-an-mxfp4-backward).
 
 FP4 (i.e. **MXFP4**) quantization is configured through `Float4QuantConfig`:
 
@@ -413,6 +416,47 @@ c = turbo.ops.gemm_fp8(a, b, trans_a=False, trans_b=True, out_dtype=dtype, confi
 ```
 
 For `MX_BLOCKWISE` (MXFP8), see [3.4 MXFP8 GEMM](#34-mxfp8-gemm).
+
+#### FP8 forward, MXFP4 backward, with an FSDP2 pre-quantized gather
+
+With `dgrad_format` and `wgrad_format` set to `Format.E2M1_X2` (see [3.1](#31-quantization-config)) `gemm_fp8` takes a weight that FSDP2 gathered as packs: every rank packs its own shard (the FP8 rows and the MXFP4 column slabs), the packs are all-gathered instead of the bf16 weight (about 1.53 bytes per element against 2), and `FP8H16PrequantizedWeight` stands for the gathered weight. It needs a torch whose FSDP2 has `AllGatherInput(dim=1)` records (the example imports it from `torch.distributed.fsdp.experimental`; see `docs/supported_ops.md`). The weight's FP8 scale is the *current* global amax of the bf16 weight: refresh it after every optimizer step, before the next forward, outside any pre-all-gather hook (it is a collective).
+
+```python
+import torch
+from torch.distributed.fsdp.experimental import AllGatherInput
+from primus_turbo.pytorch.dist import reset_fsdp2_gather_layout  # when a weight's payloads change in training
+from primus_turbo.pytorch.ops.fp8_prequant import (
+    FP8H16PrequantizedWeight,
+    FP8H16ShardPacker,
+    fp8_weight_amax,
+)
+
+
+class FP8ShardWeight(torch.Tensor):  # the framework's wrapper of one fp32 master shard (the usual dispatch plumbing is left out)
+    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
+        n, k = outer_size
+        packer = FP8H16ShardPacker(n, k, mesh.size(), self._tensor.dtype, self._tensor.device)  # keep it between steps
+        # module.amax is amax[i:i + 1] of the last fp8_weight_amax: a call without it raises
+        fp8, col_q, col_s, scale_inv = packer(self._tensor, module.amax)
+        return [fp8, AllGatherInput(col_q, dim=1), AllGatherInput(col_s, dim=1)], (n, k, mesh.size(), scale_inv)
+
+    def fsdp_post_all_gather(self, outputs, metadata, param_dtype, *, out=None):
+        n, k, world, scale_inv = metadata
+        if out is not None:  # FSDP2 re-fills the buffers of the first gather: the planes are in place, the scale is new
+            out.refill(scale_inv)
+            return None
+        weight = FP8H16PrequantizedWeight.gather(*outputs, scale_inv, n, k, world, param_dtype)
+        return weight, tuple(weight.owned_buffers)
+
+
+# after every optimizer step, on every rank at the same point, before the next forward:
+amax = fp8_weight_amax([m.weight.to_local()._tensor for m in fp8_linears], shard_group)
+for i, m in enumerate(fp8_linears):
+    m.amax = amax[i : i + 1]
+# forward: turbo.ops.gemm_fp8(x, m.weight, trans_b=True, config=cfg, scaling_state=m.state)
+```
+
+The payloads are uint8: install a one-pass copy-out with `install_a6w4_copy_out` (see `docs/supported_ops.md`). `fp8_h16_shard_unsupported(n, k, world)` says whether a weight can be gathered this way. The weight gradient is a dense bf16 `[N, K]`.
 
 ### 3.3 FP8 GroupedGEMM
 

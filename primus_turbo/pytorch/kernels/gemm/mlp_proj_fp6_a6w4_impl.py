@@ -30,7 +30,7 @@ kernel call): a producer (fc1, its activation pending: the consumer joins it wit
 make its packs) and a consumer over the two legs ``[o | activation]`` (one joined operand, one accumulation, one weight).
 The forward GEMMs are ``gemm_a6w4_kernel_tuned.gemm_a6w4`` and the packers those of ``mxfp4_h16_quant_kernel`` and
 ``a6w4_quant``, called with every option an argument: no environment variable selects a kernel on this path. The backward
-GEMMs are the ones ``gemm_fp6`` runs under the same recipe (``gemm_fp6_a6w4_impl._mxfp4_gemm``). Like those, the kernel
+GEMMs are the ones ``gemm_fp6`` runs under the same recipe (``gemm_mxfp4_h16_bwd_impl._mxfp4_gemm``). Like those, the kernel
 modules are imported by name when an op first runs, so importing this module loads no FlyDSL kernel. This module keeps what
 belongs to the op: the operand checks, the order the operands are packed in (both weights, then x), the two custom ops with
 their fakes, and the flat tuple of tensors the forward returns for the backward.

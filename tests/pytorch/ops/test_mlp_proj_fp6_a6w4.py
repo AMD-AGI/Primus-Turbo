@@ -36,7 +36,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import primus_turbo.pytorch.core.backend as backend_module
-import primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl as t3_impl
+import primus_turbo.pytorch.kernels.gemm.gemm_mxfp4_h16_bwd_impl as h16_bwd
 import primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_a6w4_impl as impl
 from primus_turbo.pytorch.core.low_precision import Float6QuantConfig, Format
 from primus_turbo.pytorch.core.utils import is_gfx950_device
@@ -326,7 +326,7 @@ class _Spy:
                 ),
             ),
         )
-        monkeypatch.setattr(t3_impl, "_mxfp4_gemm", rec("gemm_fp4", fp4_gemm))
+        monkeypatch.setattr(h16_bwd, "_mxfp4_gemm", rec("gemm_fp4", fp4_gemm))
 
     def named(self, name):
         return [c for c in self.calls if c[0] == name]
