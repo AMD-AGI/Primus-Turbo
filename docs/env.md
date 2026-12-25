@@ -92,3 +92,4 @@ Read by `setup.py` and `tools/` when the extension is built, not at run time.
 | `PRIMUS_TURBO_BUILD_CK` | on | Build the CK (ck_tile) GEMM backend. `0`, `false`, `off` or empty disable it. Always off on gfx1250. |
 | `MAX_JOBS` | ninja's worker count; 64 jobs per HIP compile | Number of ninja workers, and of parallel jobs within each HIP compile (`-parallel-jobs`). |
 | `CXX` | `hipcc` under the ROCm home | Compiler for the extension; also the default for `CMAKE_CXX_COMPILER` and `CMAKE_HIP_COMPILER`. |
+| `PRIMUS_TURBO_PREBUILT_DIR` | unset | Directory of extensions built earlier from the same sources, toolchain and flags, laid out as the build writes them; an extension found there is copied in instead of built. Nothing checks that they match. Set by the CI build cache (`.github/scripts/build_cache.sh`). |

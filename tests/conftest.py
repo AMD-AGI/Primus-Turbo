@@ -148,10 +148,21 @@ def pytest_addoption(parser):
         default=False,
         help="Only run deterministic tests (marked with @pytest.mark.deterministic)",
     )
+    parser.addoption(
+        "--store-triton-picks",
+        action="store_true",
+        default=False,
+        help="Store the autotune picks of the Triton kernels in Triton's cache and reuse stored ones",
+    )
 
 
 def pytest_configure(config):
     _check_the_tests_run_this_checkout()
+    if config.getoption("--store-triton-picks"):
+        # The blockwise FP8 Cells race up to 144 configs for about 0.1 s each, per shape and process. Triton keys a
+        # stored pick by the kernel's source, the configs, the shape and its own build. An Autotuner reads the switch
+        # when its module is imported, hence here; it fails for a kernel whose configs hold tuples (Gluon's).
+        os.environ["TRITON_CACHE_AUTOTUNING"] = "1"
     config.addinivalue_line("markers", "deterministic: mark test as deterministic-only suite")
     config.addinivalue_line(
         "markers", "gfx1250: runs on gfx1250 (MI455X) too, where unmarked tests without the tag are skipped"
