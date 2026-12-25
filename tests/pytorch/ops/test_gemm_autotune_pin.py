@@ -7,6 +7,7 @@
 """A pinned backend with auto-tune on, through the public GEMM: the Kernel Cells of that backend decide whether it takes a
 call, without ``PRIMUS_TURBO_KERNEL_CELLS``. On gfx950 two backends take a bf16 GEMM through a Cell only."""
 
+import gc
 import json
 import os
 from pathlib import Path
@@ -50,6 +51,7 @@ def clean(monkeypatch):
     dispatch_cells.set_kernel_cells(None)
     GlobalBackendManager.reset()
     reset_dispatch_report()
+    gc.collect()  # a graph that is garbage ends the process when it is collected while another one is captured
 
 
 @pytest.fixture
@@ -125,6 +127,7 @@ def test_auto_tune_runs_the_cell_of_the_pinned_backend(ran, backend, kernel):
     (record,) = records()
     assert set(record["candidates"]) == {kernel} and record["signature"]["backend"] == backend.name
 
+    gc.collect()
     graph = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     reset_dispatch_report()
@@ -144,6 +147,7 @@ def test_auto_tune_runs_the_cell_of_the_pinned_backend(ran, backend, kernel):
 def test_a_captured_call_that_was_not_tuned_raises(ran, backend, kernel):
     pin(backend)
     a, b = operands()
+    gc.collect()
     graph = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):

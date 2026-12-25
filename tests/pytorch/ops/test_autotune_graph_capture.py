@@ -8,6 +8,8 @@
 replays it on new inputs. The timer is the test's, so that a kernel which is not the default wins. What a capture may
 not touch (the tuning file, the timer) is tested without a GPU in ``tests/pytorch/core/test_autotune_store.py``."""
 
+import gc
+
 import pytest
 import torch
 
@@ -41,6 +43,7 @@ def clean(monkeypatch):
     dispatch_cells.set_kernel_cells(None)
     GlobalBackendManager.reset()
     reset_dispatch_report()
+    gc.collect()  # a graph that is garbage ends the process when it is collected while another one is captured
 
 
 def name(impl, kwargs):
@@ -83,6 +86,7 @@ def operands(seed, m=512, n=1024, k=256):
 
 def captured(call, a, b):
     """``replay(x, y)``: the graph of ``call(a, b)``, run on other values."""
+    gc.collect()
     graph = torch.cuda.CUDAGraph()
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
