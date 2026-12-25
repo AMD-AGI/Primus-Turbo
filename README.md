@@ -14,42 +14,15 @@ one per call.
 > operators are on [`main`](https://github.com/AMD-AGI/Primus-Turbo/tree/main), not here. What
 > follows describes the code of this branch.
 
-```text
-  PyTorch                               JAX                                 frameworks
-     └──────────────┬────────────────────┘
-          Training Operators                                                public API, autograd
-          first instances: GEMM · Grouped GEMM
-                    │
-          Backend dispatch                                                  pin > auto-tune > default
-        ┌───────────┴─────────────┐
-   Kernel Cells              Library backends
-   HIP · FlyDSL · Triton     hipBLASLt · CK · AITER
-        └───────────┬─────────────┘
-          MI300X (gfx942) · MI355X (gfx950) · MI455X (gfx1250)
-```
+<p align="center">
+  <img src="docs/images/Primus-Turbo-Architecture.svg" width="820" alt="Primus-Turbo architecture: PyTorch and JAX frontends, training operators, backend dispatch, kernel backends and supported GPUs"/>
+</p>
 
-## Kernel Cell architecture
-
-A kernel of Primus-Turbo's own is a **Kernel Cell**: one directory,
-`primus_turbo/kernels/<operator>/<arch>/<cell>/`, that holds its source, manifest, tests, benchmark
-and recorded results. The build, the dispatch and the tools find it through its manifest. Dense GEMM
-and grouped GEMM are the first two operator families on it.
-
-One call, from the framework to the kernel and its evidence:
-
-```python
-y = turbo.ops.grouped_gemm(a, w, group_lens, trans_b=True)   # bf16, MI355X, no setting
-```
-
-| Step | What happens |
-|---|---|
-| Framework | [`pytorch/ops/grouped_gemm.py`](primus_turbo/pytorch/ops/grouped_gemm.py): the public operator and its backward |
-| Dispatch | [`kernels/grouped_gemm/dispatch.py`](primus_turbo/kernels/grouped_gemm/dispatch.py): the default backend on MI355X is FLYDSL; CK or hipBLASLt takes a shape it does not |
-| Cell | [`bf16_nt_grouped_m_flydsl`](primus_turbo/kernels/grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl/manifest.yaml): `src/entry.py` checks the operands and launches the kernel |
-| Correctness | `python -m primus_turbo.kernels test grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`: the same entry against the reference every grouped GEMM is judged by |
-| Performance | `python -m primus_turbo.kernels bench grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`: the same entry, timed beside CK and hipBLASLt |
-
-[Architecture](docs/architecture.md) has the layout, the build and the reasons.
+Each operator registers several kernel backends — Primus-Turbo's own kernels (HIP C++, FlyDSL,
+Triton) or libraries such as hipBLASLt, CK, and AITER — and picks one per call: the backend pinned
+in code or via environment variables, the fastest one under AutoTune, or the default, falling back
+when a backend cannot handle the input. See [Architecture](docs/architecture.md) for implementation
+details.
 
 ## Quick start
 
@@ -92,12 +65,12 @@ Both families have forward and backward in PyTorch; grouped GEMM also has JAX bi
 ## Work on a kernel
 
 ```bash
-python -m primus_turbo.kernels list                       # the Cells, from their manifests
-python -m primus_turbo.kernels new grouped_gemm/gfx950/<cell> --harness grouped_gemm --backend flydsl --owner <team>
+python -m primus_turbo.kernels list                       # list registered kernels
+python -m primus_turbo.kernels new grouped_gemm/gfx950/<kernel> --harness grouped_gemm --backend flydsl --owner <team>
 python -m primus_turbo.kernels check                      # manifests, layout, dependencies: no GPU
 python -m primus_turbo.kernels test  <kernel id>          # its tests, against the reference of its harness
 python -m primus_turbo.kernels bench <kernel id> --record # its benchmark, beside its baselines
-python -m primus_turbo.kernels evidence                   # which Cells have passing records for their source
+python -m primus_turbo.kernels evidence                   # which kernels have passing records for their source
 ```
 
 One shape, without writing a script:
@@ -108,7 +81,7 @@ python -m primus_turbo.kernels explain grouped_gemm/gfx1250/bf16_nt_grouped_m_td
 python -m primus_turbo.kernels run     grouped_gemm/gfx1250/bf16_nt_grouped_m_tdm_flydsl g=32 n=6144 k=6144 m=16384 --bench
 ```
 
-The rules a Cell keeps: [`primus_turbo/kernels/README.md`](primus_turbo/kernels/README.md). The GEMMs of whole models
+Kernel development conventions: [`primus_turbo/kernels/README.md`](primus_turbo/kernels/README.md). The GEMMs of whole models
 through the public operators: [`benchmark/`](benchmark/README.md).
 
 ## Layout
@@ -116,11 +89,11 @@ through the public operators: [`benchmark/`](benchmark/README.md).
 ```text
 primus_turbo/
   pytorch/   jax/      # public operators, autograd, backend dispatch, framework bindings (C++)
-  kernels/             # Kernel Cells: <operator>/<arch>/<cell>/, and each operator's harness
+  kernels/             # kernels: <operator>/<arch>/<kernel>/, and each operator's harness
   common/              # components several kernels are built from, and package utilities
   capabilities.py      # what an installed Primus-Turbo has, for other repositories to ask
-tools/  setup.py       # build: compiles what the manifests of Cells and components list
-tests/                 # public operators and tooling; a Cell's own tests are in the Cell
+tools/  setup.py       # build: compiles kernels and common components
+tests/                 # public operators and tooling; per-kernel tests live alongside each kernel
 benchmark/             # model shapes through the public operators
 docs/                  # usage, architecture, install, environment variables
 agent/                 # skills for coding agents: develop, review, optimize a kernel
@@ -131,7 +104,7 @@ agent/                 # skills for coding agents: develop, review, optimize a k
 - [Install and build](docs/install.md) · [Environment variables](docs/env.md)
 - [Dense GEMM](docs/operators/gemm.md) · [Grouped GEMM](docs/operators/grouped_gemm.md) ·
   [MXFP4](docs/features/mxfp4.md) · [Supported operators](docs/supported_ops.md)
-- [Architecture](docs/architecture.md) · [Kernel Cell rules](primus_turbo/kernels/README.md) ·
+- [Architecture](docs/architecture.md) · [Kernel development](primus_turbo/kernels/README.md) ·
   [Components](primus_turbo/common/README.md)
 - [Contributing](CONTRIBUTING.md) · [History](docs/history.md) · [Acknowledgements](docs/acknowledgements.md)
 
