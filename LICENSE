@@ -138,6 +138,16 @@ Primus-Turbo uses or references the following third-party projects:
    - Note: vendored as a submodule under 3rdparty/; redistributed in the source
      package together with its LICENSE.txt file.
 
+14. rocm-libraries (hipBLASLt)
+   - License: MIT License
+   - Repository: https://github.com/ROCm/rocm-libraries.git
+   - Note: two headers are copied unmodified from commit 3bd4845e648,
+     projects/hipblaslt/tensilelite/client/include/, and keep their SPDX MIT
+     headers; they create the copy-engine (SDMA) queues that the optional
+     hipBLASLt GEMM_A2A backend passes to hipBLASLt:
+       csrc/hipblaslt_a2a/third_party/SdmaQueue.hpp
+       csrc/hipblaslt_a2a/third_party/FusedA2ATopology.hpp
+
 Please comply with the respective licenses of these third-party projects when
 using or distributing Primus. The Apache-2.0 text referenced above is in
 LICENSE-APACHE; the 3-clause BSD text is reproduced below.

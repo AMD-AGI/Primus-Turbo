@@ -162,6 +162,7 @@ Read by `setup.py` and `tools/` when the extension is built, not at run time.
 | `GPU_ARCHS` | the GPU of the build machine | Target architectures, `;`-separated, e.g. `gfx942;gfx950`. `native` means the build machine's GPU. Supported: `gfx942`, `gfx950`, `gfx1250`. |
 | `PRIMUS_TURBO_BUILD_CK` | on | Build the CK (ck_tile) GEMM backend. `0`, `false`, `off` or empty disable it. Always off on gfx1250. |
 | `PRIMUS_TURBO_BUILD_HK_MLA` | on | On a gfx1250 build, build the HipKittens MLA backward code objects. `0`, `false`, `off` or empty skip them, and the MLA backward stays on FlyDSL. |
+| `PRIMUS_TURBO_HIPBLASLT_A2A_PREFIX` | unset | Install prefix of a hipBLASLt with the experimental GEMM_A2A API (revision 3) whose library is renamed `lib/libhipblaslt-a2a.so`. Set: also build `primus_turbo.pytorch._hipblaslt_a2a`, the HIPBLASLT backend of the fused Ulysses projections. Unset: the build is unchanged. |
 | `PRIMUS_TURBO_HK_CXX` | `amdclang++` from `PATH`, `ROCM_PATH`, `ROCM_HOME` or `/opt/rocm` | Compiler for the HipKittens gfx1250 MLA code objects. |
 | `MAX_JOBS` | ninja's worker count; 64 jobs per HIP compile | Number of ninja workers, and of parallel jobs within each HIP compile (`-parallel-jobs`). |
 | `CXX` | `hipcc` under the ROCm home | Compiler for the extension; also the default for `CMAKE_CXX_COMPILER` and `CMAKE_HIP_COMPILER`. |

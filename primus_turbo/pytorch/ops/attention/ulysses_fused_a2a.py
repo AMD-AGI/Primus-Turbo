@@ -11,6 +11,10 @@ with the local heads over the full sequence; ``ulysses_a2a_o_gemm`` replaces
 ``pack -> all-to-all -> unpack -> linear_proj + residual``. Attention between them is the plain
 ``flash_attn_func``. Sequence order matches ``flash_attn_usp_func``: rank r holds the r-th contiguous
 chunk of the sequence. The kernels are ``fused_collective_gemm``'s GemmA2A and A2AGemm.
+
+``backend=BackendType.HIPBLASLT`` runs the four projections on hipBLASLt's experimental GEMM_A2A
+instead (bf16, GQA, 2 to 8 ranks; see ``_ulysses_hipblaslt``). It needs the optional extension built
+with ``PRIMUS_TURBO_HIPBLASLT_A2A_PREFIX``; asking for it without the extension raises.
 """
 
 from dataclasses import asdict, dataclass
@@ -32,6 +36,8 @@ from primus_turbo.flydsl.fused_collective_gemm.launch_config import launch_overr
 from primus_turbo.flydsl.fused_collective_gemm.workspace import (
     get_collective_gemm_workspace,
 )
+from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.ops.attention import _ulysses_hipblaslt as _hblt
 
 __all__ = ["ulysses_qkv_gemm_a2a", "ulysses_a2a_o_gemm", "GemmA2ATuning", "A2AGemmTuning"]
 
@@ -118,6 +124,30 @@ def _qkv_rank_block(hq, hkv, d, n, weight_layout):
     if weight_layout == "interleaved":
         return hkv // n, hq // hkv, 1, 1
     return 1, hq // n, hkv // n, hkv // n
+
+
+def _resolve_backend(backend):
+    """``None`` is FLYDSL; HIPBLASLT loads its extension here, so a build without it raises at once."""
+    if backend is None or backend is BackendType.FLYDSL:
+        return BackendType.FLYDSL
+    if backend is BackendType.HIPBLASLT:
+        _hblt.load_extension()
+        return backend
+    raise ValueError(f"backend must be BackendType.FLYDSL or BackendType.HIPBLASLT, got {backend}")
+
+
+def _check_o_wgrad(o_wgrad):
+    if o_wgrad not in _hblt.O_WGRAD_MODES:
+        raise ValueError(f"o_wgrad must be one of {_hblt.O_WGRAD_MODES}, got {o_wgrad!r}")
+
+
+def _dw_from_rank_major(dw_rank_major, hq, hkv, d, n, concat):
+    """dW_qkv in the weight's own row order from its rank-major rows."""
+    if not concat:
+        return dw_rank_major
+    dw = torch.empty_like(dw_rank_major)
+    dw.index_copy_(0, _rank_major_concat_rows(hq, hkv, d, n, dw_rank_major.device), dw_rank_major)
+    return dw
 
 
 def _check(group, hq, hkv, d, qkv_format, weight_layout):
@@ -229,21 +259,64 @@ def _qkv_backward(ctx, dq, dk, dv):
 
 class UlyssesQKVGemmA2AFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, w_qkv, hq, hkv, d, group, qkv_format, weight_layout, fwd_tuning, bwd_tuning):
-        q, k, v = _qkv_gemm_a2a_forward(x, w_qkv, hq, hkv, d, group, qkv_format, weight_layout, fwd_tuning)
-        ctx.save_for_backward(x, w_qkv)
-        ctx.hq, ctx.hkv, ctx.d, ctx.group = hq, hkv, d, group
-        ctx.qkv_format, ctx.weight_layout, ctx.bwd_tuning = qkv_format, weight_layout, bwd_tuning
+    def forward(ctx, x, w_qkv, hq, hkv, d, group, qkv_format, weight_layout, fwd_tuning, bwd_tuning, backend):
         if qkv_format == "sbhd":
             ctx.s_local, ctx.b = x.shape[0], x.shape[1]
         else:
             ctx.b, ctx.s_local = x.shape[0], x.shape[1]
+        if backend is BackendType.HIPBLASLT:
+            q, k, v = _qkv_forward_hipblaslt(
+                x, w_qkv, hq, hkv, d, group, qkv_format, weight_layout, any(ctx.needs_input_grad[:2])
+            )
+        else:
+            q, k, v = _qkv_gemm_a2a_forward(
+                x, w_qkv, hq, hkv, d, group, qkv_format, weight_layout, fwd_tuning
+            )
+        ctx.save_for_backward(x, w_qkv)
+        ctx.hq, ctx.hkv, ctx.d, ctx.group = hq, hkv, d, group
+        ctx.qkv_format, ctx.weight_layout, ctx.bwd_tuning = qkv_format, weight_layout, bwd_tuning
+        ctx.backend = backend
         return q, k, v
 
     @staticmethod
     def backward(ctx, dq, dk, dv):
-        dx, dw = _qkv_backward(ctx, dq, dk, dv)
-        return dx, dw, None, None, None, None, None, None, None, None
+        if ctx.backend is BackendType.HIPBLASLT:
+            dx, dw = _qkv_backward_hipblaslt(ctx, dq, dk, dv)
+        else:
+            dx, dw = _qkv_backward(ctx, dq, dk, dv)
+        return dx, dw, None, None, None, None, None, None, None, None, None
+
+
+def _qkv_forward_hipblaslt(x, w_qkv, hq, hkv, d, group, qkv_format, weight_layout, backward):
+    n = group.size()
+    if qkv_format == "sbhd":
+        s_local, b, hidden = x.shape
+    else:
+        b, s_local, hidden = x.shape
+    a = x.reshape(s_local * b, hidden).contiguous()
+    w = w_qkv if weight_layout == "interleaved" else _rank_major_weight(w_qkv, hq, hkv, d, n)
+    w = w.contiguous()
+    assert w.shape[0] == (hq + 2 * hkv) * d and w.shape[1] == hidden
+    block = _qkv_rank_block(hq, hkv, d, n, weight_layout)
+    return _hblt.qkv_forward(a, w, block, d, group, qkv_format, s_local, b, backward)
+
+
+def _qkv_backward_hipblaslt(ctx, dq, dk, dv):
+    """A2AGemm with keep: dx from the GEMM, ``dw = dqkv^T @ x`` from the kept (rank-major) dqkv."""
+    x, w_qkv = ctx.saved_tensors
+    hq, hkv, d, group, weight_layout = ctx.hq, ctx.hkv, ctx.d, ctx.group, ctx.weight_layout
+    n = group.size()
+    s_local, b = ctx.s_local, ctx.b
+    M, hidden = s_local * b, w_qkv.shape[1]
+    concat = weight_layout != "interleaved"
+    w = _rank_major_weight(w_qkv, hq, hkv, d, n) if concat else w_qkv.contiguous()
+    need_dx, need_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+    block = _qkv_rank_block(hq, hkv, d, n, weight_layout)
+    dx, dqkv = _hblt.qkv_backward(dq, dk, dv, w, block, d, group, ctx.qkv_format, s_local, b, need_dw)
+    dw = None
+    if need_dw:
+        dw = _dw_from_rank_major(dqkv.t() @ x.reshape(M, hidden), hq, hkv, d, n, concat)
+    return (dx.view_as(x) if need_dx else None), dw
 
 
 def ulysses_qkv_gemm_a2a(
@@ -257,6 +330,7 @@ def ulysses_qkv_gemm_a2a(
     weight_layout: str = "interleaved",
     fwd_tuning: Optional[GemmA2ATuning] = None,
     bwd_tuning: Optional[A2AGemmTuning] = None,
+    backend: Optional[BackendType] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """QKV projection fused with the Ulysses all-to-all.
 
@@ -264,12 +338,15 @@ def ulysses_qkv_gemm_a2a(
         x: this rank's tokens, ``[s/n, b, hidden]`` (sbhd) or ``[b, s/n, hidden]`` (bshd).
         w_qkv: ``[(hq + 2 * hkv) * d, hidden]``; ``interleaved`` is Megatron's ``[ng, hq/ng + 2, d]``
             row order, ``concat`` is ``[q; k; v]``.
-        fwd_tuning: launch knobs of the forward GemmA2A.
-        bwd_tuning: launch knobs of the backward A2AGemm (dgrad + in-kernel wgrad).
+        fwd_tuning: launch knobs of the forward GemmA2A (FLYDSL only).
+        bwd_tuning: launch knobs of the backward A2AGemm (dgrad + in-kernel wgrad; FLYDSL only).
+        backend: ``None`` / ``BackendType.FLYDSL`` (default) or ``BackendType.HIPBLASLT`` (forward and
+            backward both; dW is a separate GEMM after the backward A2AGemm).
 
     Returns:
         q, k, v: local heads over the full sequence, ``[s, b, h/n, d]`` (sbhd) or ``[b, s, h/n, d]``.
     """
+    backend = _resolve_backend(backend)
     _check(group, num_q_heads, num_kv_heads, head_dim, qkv_format, weight_layout)
     return UlyssesQKVGemmA2AFunction.apply(
         x,
@@ -282,6 +359,7 @@ def ulysses_qkv_gemm_a2a(
         weight_layout,
         fwd_tuning,
         bwd_tuning,
+        backend,
     )
 
 
@@ -375,13 +453,18 @@ def _o_gemm_backward(
 
 class UlyssesA2AOGemmFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, o, w_o, residual, group, qkv_format, fwd_tuning, bwd_tuning):
-        y, o_gathered = _o_gemm_forward(
-            o, w_o, residual, group, qkv_format, save_o=w_o.requires_grad, tuning=fwd_tuning
-        )
+    def forward(ctx, o, w_o, residual, group, qkv_format, fwd_tuning, bwd_tuning, backend, o_wgrad):
+        if backend is BackendType.HIPBLASLT:
+            y, o_gathered = _o_forward_hipblaslt(
+                o, w_o, residual, group, qkv_format, w_o.requires_grad, ctx.needs_input_grad[0]
+            )
+        else:
+            y, o_gathered = _o_gemm_forward(
+                o, w_o, residual, group, qkv_format, save_o=w_o.requires_grad, tuning=fwd_tuning
+            )
         ctx.save_for_backward(w_o, o_gathered)
         ctx.group, ctx.qkv_format, ctx.has_residual = group, qkv_format, residual is not None
-        ctx.bwd_tuning = bwd_tuning
+        ctx.bwd_tuning, ctx.backend, ctx.o_wgrad = bwd_tuning, backend, o_wgrad
         ctx.o_shape = o.shape
         return y
 
@@ -395,6 +478,22 @@ class UlyssesA2AOGemmFunction(torch.autograd.Function):
             b, s_local, N = dy.shape
         heads, d = ctx.o_shape[2], ctx.o_shape[3]
         dy2d = dy.reshape(s_local * b, N).contiguous()
+        if ctx.backend is BackendType.HIPBLASLT:
+            do, dw = _hblt.o_backward(
+                dy2d,
+                w_o.contiguous(),
+                o_gathered,
+                ctx.group,
+                heads,
+                d,
+                s_local,
+                b,
+                qkv_format,
+                *ctx.needs_input_grad[:2],
+                ctx.o_wgrad,
+            )
+            d_residual = dy if ctx.has_residual and ctx.needs_input_grad[2] else None
+            return do, dw, d_residual, None, None, None, None, None, None
         do, dw = _o_gemm_backward(
             dy2d,
             w_o,
@@ -409,7 +508,25 @@ class UlyssesA2AOGemmFunction(torch.autograd.Function):
             tuning=ctx.bwd_tuning,
         )
         d_residual = dy if ctx.has_residual and ctx.needs_input_grad[2] else None
-        return do, dw, d_residual, None, None, None, None
+        return do, dw, d_residual, None, None, None, None, None, None
+
+
+def _o_forward_hipblaslt(o, w_o, residual, group, qkv_format, save_o, need_do):
+    n = group.size()
+    if qkv_format == "sbhd":
+        seq, b, heads, d = o.shape
+    else:
+        b, seq, heads, d = o.shape
+    s_local = seq // n
+    M, K_r = s_local * b, heads * d
+    N, K = w_o.shape
+    assert K == n * K_r, f"w_o has {K} input features, expected {n} * {K_r}"
+    y_shape = (s_local, b, N) if qkv_format == "sbhd" else (b, s_local, N)
+    if residual is not None:
+        assert tuple(residual.shape) == y_shape, f"residual {tuple(residual.shape)} != {y_shape}"
+        residual = residual.reshape(M, N).contiguous()
+    y, o_gathered = _hblt.o_forward(o, w_o.contiguous(), residual, group, qkv_format, save_o, need_do)
+    return y.view(y_shape), o_gathered
 
 
 def ulysses_a2a_o_gemm(
@@ -420,6 +537,8 @@ def ulysses_a2a_o_gemm(
     qkv_format: str = "sbhd",
     fwd_tuning: Optional[A2AGemmTuning] = None,
     bwd_tuning: Optional[GemmA2ATuning] = None,
+    backend: Optional[BackendType] = None,
+    o_wgrad: str = "concurrent",
 ) -> torch.Tensor:
     """Output projection fused with the reverse Ulysses all-to-all, plus ``residual``.
 
@@ -428,18 +547,28 @@ def ulysses_a2a_o_gemm(
             ``[s, b, h/n, d]`` (sbhd) or ``[b, s, h/n, d]`` (bshd).
         w_o: ``[hidden, h * d]``.
         residual: ``[s/n, b, hidden]`` (sbhd) / ``[b, s/n, hidden]`` (bshd), or ``None``.
-        fwd_tuning: launch knobs of the forward A2AGemm.
-        bwd_tuning: launch knobs of the backward GemmA2A (dgrad + in-kernel wgrad).
+        fwd_tuning: launch knobs of the forward A2AGemm (FLYDSL only).
+        bwd_tuning: launch knobs of the backward GemmA2A (dgrad + in-kernel wgrad; FLYDSL only).
+        backend: ``None`` / ``BackendType.FLYDSL`` (default) or ``BackendType.HIPBLASLT`` (forward and
+            backward both; bf16, 2 to 8 ranks).
+        o_wgrad: HIPBLASLT only (FLYDSL computes dW_o inside its backward kernel and ignores it),
+            where ``dW_o = dY^T @ o_gathered`` runs in the backward: ``"concurrent"`` on a side
+            stream while the dO GemmA2A runs, or ``"serial"`` after it.
+            With ``qkv_format="sbhd"`` the returned dO is a view of a receive buffer that the
+            next-but-one backward of this op on the group overwrites (it is consumed right away by
+            the attention backward).
 
     Returns:
-        y = o_gathered @ w_o^T + residual, shaped like ``residual``. The K accumulation order is
-        fixed, so the result is bitwise reproducible.
+        y = o_gathered @ w_o^T + residual, shaped like ``residual``. With FLYDSL the K accumulation
+        order is fixed, so the result is bitwise reproducible.
     """
     assert qkv_format in _QKV_FORMATS, f"qkv_format must be one of {_QKV_FORMATS}"
     n = group.size()
     assert o_local_heads.shape[-1] in (64, 128), f"head_dim {o_local_heads.shape[-1]} is not supported"
     seq_dim = 0 if qkv_format == "sbhd" else 1
     assert o_local_heads.shape[seq_dim] % n == 0, "sequence length must divide by the group size"
+    _check_o_wgrad(o_wgrad)
+    backend = _resolve_backend(backend)
     return UlyssesA2AOGemmFunction.apply(
-        o_local_heads, w_o, residual, group, qkv_format, fwd_tuning, bwd_tuning
+        o_local_heads, w_o, residual, group, qkv_format, fwd_tuning, bwd_tuning, backend, o_wgrad
     )

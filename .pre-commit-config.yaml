@@ -13,7 +13,7 @@ repos:
         args: [--fix]
         language: system
         files: \.(py|cpp|cc|cxx|c|h|hpp|cu|cuh|hip)$
-        exclude: ^3rdparty/
+        exclude: ^(3rdparty/|csrc/hipblaslt_a2a/third_party/)
       - id: check-env-reads
         name: Read environment variables through primus_turbo.common.envs
         entry: python tools/check_env_reads.py
@@ -78,3 +78,4 @@ repos:
       - id: clang-format
         args: [--style=file]
         files: \.(cpp|c|cc|cu|h|hpp|cuh)$
+        exclude: ^csrc/hipblaslt_a2a/third_party/
