@@ -29,6 +29,20 @@ Operators (``primus_turbo::adaln_ln_bwd_bsh``, ``primus_turbo::ln2_gate_bwd_bsh`
 so torch.compile traces through them. The forward expressions are left to the caller (plain torch ops that Inductor keeps
 fused with their neighbours); ``AdaLNModulate`` (optionally aliasing its input) / ``LNGatedResidual`` are thin autograd functions
 whose backward calls these operators.
+
+Row-chunked variants (``adaln_modulate_bsh_rows_alias``, ``adaln_modulate_bsh_rows_split``; operator
+``primus_turbo::adaln_ln_bwd_bsh_rows``): the same forward and operand contract as ``adaln_modulate_bsh_alias``, with a
+backward of another shape, for the Flux blocks' [B, S, H] streams. A program owns ``rows`` consecutive rows of one batch
+element and computes dx, dscale and dshift together, the per-chunk column sums being reduced in a fixed order by a second
+tiny kernel, where the slice backward above takes one row per step and ``NS = 64`` slices of S per batch element. The partial
+buffers are an eighth of a bf16 activation at 32 rows per chunk (S = 256) instead of one activation's worth, and the rows of a
+chunk are pipelined. What the slice backward does not have: ``adaln_modulate_bsh_rows_split`` returns the modulated stream
+twice, for a stream with two consumers (the single block's attention and MLP projections), and the backward adds their two
+gradients in registers; ``res_rows=T`` returns the residual alias as the two views ``x[:, :T]`` and ``x[:, T:]`` (a stream
+that is the concatenation of two, as the single block's text and image tokens), whose two gradients come to the backward as
+they are, so a caller whose two residual streams are consumed separately never joins them into one [B, S, H] tensor.
+Numerics: fp32 math, one bf16 rounding at the dx store; dscale / dshift differ from the slice backward at the level of fp32
+summation order.
 """
 
 import torch
@@ -41,8 +55,19 @@ from primus_turbo.pytorch.kernels.normalization.adaln_ln_modulate_bwd_bsh_impl i
     adaln_check_mod,
     adaln_check_ns,
 )
+from primus_turbo.pytorch.kernels.normalization.adaln_ln_modulate_bwd_bsh_rows_impl import (
+    ROWS_CHOICES,
+    adaln_rows_check,
+    default_rows,
+)
 
-__all__ = ["adaln_modulate_bsh", "adaln_modulate_bsh_alias", "ln_gated_residual_bsh"]
+__all__ = [
+    "adaln_modulate_bsh",
+    "adaln_modulate_bsh_alias",
+    "adaln_modulate_bsh_rows_alias",
+    "adaln_modulate_bsh_rows_split",
+    "ln_gated_residual_bsh",
+]
 
 
 class AdaLNModulate(torch.autograd.Function):
@@ -178,3 +203,112 @@ def ln_gated_residual_bsh(h1, attn, gate, gamma, beta, eps=1e-6, ns=None):
     """
     ns = NS_LN2 if ns is None else ns
     return LNGatedResidual.apply(h1, attn, _as_b1h(gate, h1), gamma, beta, eps, ns)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# row-chunked variants
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def _check_res_rows(x, res_rows, alias):
+    if res_rows is None:
+        return
+    if (
+        isinstance(res_rows, bool)
+        or not isinstance(res_rows, int)
+        or not alias
+        or not 0 < res_rows < x.shape[1]
+    ):
+        raise ValueError(
+            f"AdaLNModulateRows: res_rows must be None or an int with 0 < res_rows < S (S = {x.shape[1]}) and is for the "
+            f"residual alias (adaln_modulate_bsh_rows_alias / _split), got {res_rows!r}"
+        )
+
+
+def _chunk_rows(x, rows):
+    """``rows``, or the shape-aware default (an ``x`` that is not [B, S, H] is left to the operand checks)."""
+    if rows is not None:
+        return rows
+    return default_rows(x.shape[0], x.shape[1], x.device) if x.dim() == 3 else ROWS_CHOICES[-1]
+
+
+class AdaLNModulateRows(torch.autograd.Function):
+    """y = (LN(x.float()) * scale_p1 + shift).to(x.dtype); the backward is the row-chunked operator.
+
+    ``scale_p1`` is (1 + scale), computed by the caller. With ``split=True`` the function returns ``y`` and a second
+    alias ``y.view_as(y)`` (one per consumer of the modulated stream): autograd then hands the two consumers' gradients
+    to the backward separately and the kernel sums them in registers, where a single ``y`` would make the caller's
+    graph sum them in a kernel of its own. With ``alias=True`` the function also returns ``x`` itself as the last output,
+    whose gradient the backward adds to dx in registers; with ``res_rows=T`` (0 < T < S) that output is two: the views
+    ``x[:, :T]`` and ``x[:, T:]``, each with its own gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, x, scale_p1, shift, eps, rows, alias, split, res_rows):
+        adaln_rows_check(x, scale_p1, shift, rows, "AdaLNModulateRows")
+        _check_res_rows(x, res_rows, alias)
+        adaln_check_cuda(x, "AdaLNModulateRows")
+        H = x.shape[2]
+        out, mean, rstd = torch.native_layer_norm(x.float(), (H,), None, None, eps)
+        y = (out * scale_p1 + shift).to(x.dtype)
+        ctx.save_for_backward(x, mean, rstd, scale_p1)
+        ctx.rows = rows
+        ctx.alias = alias
+        ctx.split = split
+        ctx.res_rows = res_rows
+        outs = [y]
+        if split:
+            outs.append(y.view_as(y))
+        if alias and res_rows:
+            outs += [x[:, :res_rows], x[:, res_rows:]]
+        elif alias:
+            outs.append(x.view_as(x))
+        return tuple(outs) if len(outs) > 1 else y
+
+    @staticmethod
+    def backward(ctx, *grads):
+        x, mean, rstd, scale_p1 = ctx.saved_tensors
+        gy = grads[0]
+        gy2 = grads[1] if ctx.split else None
+        if ctx.alias and ctx.res_rows:
+            r, r2 = grads[-2], grads[-1]
+        else:
+            r, r2 = (grads[-1] if ctx.alias else None), None
+        dx, dscale, dshift = torch.ops.primus_turbo.adaln_ln_bwd_bsh_rows(
+            gy, x, r, mean, rstd, scale_p1, ctx.rows, gy2, r2
+        )
+        return dx, dscale, dshift, None, None, None, None, None
+
+
+def adaln_modulate_bsh_rows_alias(x, scale_p1, shift, eps=1e-6, rows=None, res_rows=None):
+    """``adaln_modulate_bsh_alias`` with the row-chunked backward: ``(y, x_alias)``, ``y = (LayerNorm(x.float()) * scale_p1
+    + shift).to(x.dtype)`` and ``x`` itself for the residual path, whose gradient is added to dx inside the backward kernel.
+    With ``res_rows=T`` the result is ``(y, x[:, :T], x[:, T:])``: use each part for its own residual path (a stream that is
+    two concatenated streams); the backward takes their two gradients as they come, where one alias makes the caller's graph
+    join them into one [B, S, H] tensor first. The aliases are views of ``x`` (and ``y_b`` of ``y``): do not modify them in
+    place, autograd refuses a view of a custom Function's output modified in place and ``x`` is saved for the backward.
+
+    Args:
+        x: ``[B, S, H]`` contiguous BF16 CUDA tensor, ``H <= 8192``.
+        scale_p1: ``(1 + scale)``, FP32 ``[B, 1, H]`` or ``[B, H]`` on x's device; its gradient has the same shape.
+        shift: FP32 ``[B, 1, H]`` or ``[B, H]`` on x's device; its gradient has the same shape.
+        eps: LayerNorm epsilon.
+        rows: rows per program in the backward, a positive even int (None: ``default_rows(B, S, x.device)``, the largest
+            chunk that still gives one program per compute unit of x's device).
+        res_rows: ``None`` or ``0 < T < S``, see above.
+    """
+    return AdaLNModulateRows.apply(
+        x, _as_b1h(scale_p1, x), _as_b1h(shift, x), eps, _chunk_rows(x, rows), True, False, res_rows
+    )
+
+
+def adaln_modulate_bsh_rows_split(x, scale_p1, shift, eps=1e-6, rows=None, res_rows=None):
+    """``adaln_modulate_bsh_rows_alias`` for a modulated stream with two consumers: ``(y_a, y_b, x_alias)`` with ``y_b`` an
+    alias of ``y_a`` (same values and storage). Feed one consumer with each: the backward sums their two gradients in
+    registers (``dy = dy_a + dy_b``) instead of the caller's graph summing them in a separate pass over [B, S, H]. With
+    ``res_rows=T`` the residual alias is two views, ``(y_a, y_b, x[:, :T], x[:, T:])``. Arguments as in
+    ``adaln_modulate_bsh_rows_alias``.
+    """
+    return AdaLNModulateRows.apply(
+        x, _as_b1h(scale_p1, x), _as_b1h(shift, x), eps, _chunk_rows(x, rows), True, True, res_rows
+    )
