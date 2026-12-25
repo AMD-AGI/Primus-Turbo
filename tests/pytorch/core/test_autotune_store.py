@@ -20,7 +20,7 @@ import pytest
 import torch
 
 from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend
+from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -461,6 +461,101 @@ def test_a_captured_call_only_a_cell_takes_has_to_be_tuned_before(cell_only, cap
     with pytest.raises(ValueError, match="HIPKITTENS cannot handle the given inputs"):
         FakeDispatcher.dispatch(DEFAULT, KITTENS, x=2048)
     assert cell_only == [] and reported() == []
+
+
+# ---- the operands are on another GPU than the current one ----
+
+
+@pytest.fixture
+def two_gpus(monkeypatch):
+    """Two GPUs that are only a number: GPU 0 is current and the operands are on GPU 1. Returns ``(current, seen)``:
+    the current GPU, and ``(what, the GPU that was current)`` of everything the dispatcher does with a device."""
+    current, seen = [0], []
+
+    class Device:
+        def __init__(self, index):
+            self.index = index
+
+        def __enter__(self):
+            self.before, current[0] = current[0], self.index
+
+        def __exit__(self, *error):
+            current[0] = self.before
+
+    def noting(what, function):
+        def noted(*args, **kwargs):
+            seen.append((what, current[0]))
+            return function(*args, **kwargs)
+
+        return noted
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(torch.cuda, "device", Device)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", noting("synchronize", lambda: None))
+    monkeypatch.setattr(FakeDispatcher, "_input_device", classmethod(lambda cls, kwargs: 1))
+    monkeypatch.setattr(FakeDispatcher, "_device_index", AutoKernelDispatcher.__dict__["_device_index"])
+    for name in ("_tuning_inputs", "profile"):
+        real = getattr(FakeDispatcher, name).__func__
+        monkeypatch.setattr(FakeDispatcher, name, classmethod(noting(name, real)))
+    for impl in (LT, WIDE, NARROW):
+        monkeypatch.setattr(impl, "execute", staticmethod(noting("execute", impl.execute)))
+    profile = tune_store.device_profile
+    monkeypatch.setattr(
+        tune_store,
+        "device_profile",
+        lambda index: (seen.append(("device_profile", index)), profile(index))[1],
+    )
+    return current, seen
+
+
+def test_a_call_is_tuned_and_run_on_the_gpu_of_its_operands(two_gpus):
+    current, seen = two_gpus
+    GlobalBackendManager.set_auto_tune(True)
+    assert FakeDispatcher.dispatch(DEFAULT, x=1) == NARROW.kernel_id()
+    whats = {"synchronize", "_tuning_inputs", "profile", "execute", "device_profile"}
+    assert {what for what, _ in seen} == whats and {gpu for _, gpu in seen} == {1}
+    assert current == [0]
+    seen.clear()
+    assert FakeDispatcher.tune(x=2) is NARROW  # the public tune() as well
+    assert {gpu for _, gpu in seen} == {1} and current == [0]
+
+
+@pytest.mark.parametrize("mode", ["default", "pinned backend", "pinned kernel", "fallback"])
+def test_every_way_to_choose_runs_on_the_gpu_of_the_operands(two_gpus, monkeypatch, mode):
+    current, seen = two_gpus
+    default, user, kernel = DEFAULT, None, LT.kernel_id()
+    if mode == "pinned backend":
+        user, kernel = TRITON, WIDE.kernel_id()
+    elif mode == "pinned kernel":
+        monkeypatch.setattr(FakeDispatcher, "_kernel_backend", classmethod(lambda cls, kernel, **kw: NARROW))
+        user = BackendChoice(kernel=NARROW.kernel_id())
+        kernel = NARROW.kernel_id()
+    elif mode == "fallback":
+        default = BackendChoice(BackendType.CK)  # not registered: the first backend that takes the call runs
+    assert FakeDispatcher.dispatch(default, user, x=1) == kernel
+    assert seen == [("execute", 1)] and current == [0]
+
+
+def test_the_callers_gpu_is_current_again_after_an_error(two_gpus, monkeypatch):
+    current, seen = two_gpus
+
+    def broken(**kwargs):
+        seen.append(("broken", current[0]))
+        raise MemoryError("no room")
+
+    monkeypatch.setattr(LT, "execute", staticmethod(broken))
+    with pytest.raises(MemoryError):
+        FakeDispatcher.dispatch(DEFAULT, x=1)
+    assert seen == [("broken", 1)] and current == [0]
+
+
+def test_a_capture_on_the_callers_gpu_is_not_disturbed_by_a_call_on_another(two_gpus, monkeypatch):
+    current, seen = two_gpus
+    GlobalBackendManager.set_auto_tune(True)
+    monkeypatch.setattr(FakeDispatcher, "_is_graph_capturing", staticmethod(lambda: current[0] == 0))
+    assert FakeDispatcher.dispatch(DEFAULT, x=1) == LT.kernel_id()
+    assert seen == [("execute", 1)]
 
 
 # ---- several processes ----

@@ -170,6 +170,9 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
   tuning file. A call that was not tuned runs as without auto-tune. That needs the earlier call too:
   the first use of a kernel in a process compiles or loads it, which a capture cannot do (hipBLASLt
   ends the process). `torch.cuda.make_graphed_callables` has warm-up iterations that do this.
+- **The GPU.** A kernel is tuned and run on the GPU of its operands, and the current GPU is unchanged
+  afterwards. For the quantized and the grouped operators set the current GPU to that of the operands
+  (`torch.cuda.set_device`): their quantizers and helper kernels run on the current one.
 - `PRIMUS_TURBO_DISPATCH_REPORT=<file>` writes the choice for every shape at exit;
   `PRIMUS_TURBO_STRICT_DISPATCH=1` makes a fallback from the default backend an error. All variables:
   [environment](../env.md).

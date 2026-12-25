@@ -11,6 +11,7 @@ operator and the rules of its own are in ``primus_turbo/kernels/<operator>/dispa
 This module imports torch; ``primus_turbo.kernels`` does not import it."""
 
 import atexit
+import contextlib
 import functools
 import hashlib
 import inspect
@@ -437,7 +438,9 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
     def tune(cls, **kwargs) -> Optional[Type[KernelBackend]]:
         """The fastest compatible backend for these arguments: from this process's cache, from the
         tuning file when the dispatcher keeps one (``_store``), or timed now and kept in both."""
-        return cls._tune(kwargs)[0]
+        device = cls._input_device(kwargs)
+        with contextlib.nullcontext() if device is None else torch.cuda.device(device):
+            return cls._tune(kwargs)[0]
 
     @classmethod
     def _tune_key(cls, kwargs: dict, restrict: Optional[BackendType]) -> Hashable:
@@ -482,11 +485,17 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         raise NotImplementedError(f"{cls.__name__} keeps a tuning file but does not define _signature")
 
     @classmethod
-    def _device_index(cls, kwargs: dict) -> int:
+    def _input_device(cls, kwargs: dict) -> Optional[int]:
+        """The GPU of a call: the one its first GPU operand is on, or None for a call without one."""
         for value in kwargs.values():
             if isinstance(value, torch.Tensor) and value.is_cuda:
-                return value.device.index
-        return torch.cuda.current_device()
+                return value.get_device()
+        return None
+
+    @classmethod
+    def _device_index(cls, kwargs: dict) -> int:
+        device = cls._input_device(kwargs)
+        return torch.cuda.current_device() if device is None else device
 
     @classmethod
     def _impl_id(cls, impl: Type[KernelBackend], kwargs: dict) -> Optional[str]:
@@ -700,6 +709,30 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         tuning_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Any:
+        """Choose the implementation of a call and run it, on the GPU of its operands: that GPU is the current one
+        meanwhile, and the caller's is again afterwards. Kernels launch on the current GPU's stream and allocate there,
+        and the timer records its events and synchronizes there; with another GPU current they read the operands
+        remotely, or fault."""
+        device = cls._input_device(kwargs)
+        if device is None or device == torch.cuda.current_device():
+            return cls._dispatch(default_backend_choice, user_backend_choice, tuning_kwargs, kwargs)
+        # A graph captured on the caller's GPU does not capture a call that runs on another one, but nothing may
+        # synchronize while it is captured.
+        capturing = cls._is_graph_capturing()
+        with torch.cuda.device(device):
+            return cls._dispatch(
+                default_backend_choice, user_backend_choice, tuning_kwargs, kwargs, capturing
+            )
+
+    @classmethod
+    def _dispatch(
+        cls,
+        default_backend_choice: BackendChoice,
+        user_backend_choice: Optional[BackendChoice],
+        tuning_kwargs: Optional[Dict[str, Any]],
+        kwargs: Dict[str, Any],
+        capturing: bool = False,
+    ) -> Any:
         # 0. User specified kernel: one Kernel Cell, for a dispatcher that has Cells. Nothing is tuned for it.
         if user_backend_choice is not None and user_backend_choice.kernel is not None:
             kernel_impl = cls._kernel_backend(user_backend_choice.kernel, **kwargs)
@@ -720,14 +753,14 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
             tune_args = tuning_kwargs if tuning_kwargs is not None else kwargs
             # A timing synchronizes, which a CUDA graph cannot capture: a captured call runs what the calls before the
             # capture found, or goes on as without auto-tune.
-            if cls._is_graph_capturing():
+            if capturing or cls._is_graph_capturing():
                 winner, how = cls._tuned_before(tune_args, restrict)
                 if winner is None:
-                    how = "the call was not tuned before this CUDA graph capture, and nothing is timed during one"
-                    logger.warning(
-                        f"Auto-tune chose nothing for a call of {cls.__name__}: {how}. Run it once before the capture.",
-                        once=True,
+                    how = (
+                        "the call was not tuned before this CUDA graph capture, and nothing is timed during one. "
+                        "Run the call once before the capture"
                     )
+                    logger.warning(f"Auto-tune chose nothing for a call of {cls.__name__}: {how}.", once=True)
                 return winner, how
             if restrict is None and cls._overrides_tune():
                 return cls.tune(**tune_args), None
@@ -789,10 +822,9 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         and auto-tune says ``why`` it chose none. When one of them takes the call, its inputs are not the reason."""
         call = _format_kwargs(kwargs)
         if tunes and cls._candidates_for(kwargs, backend):
-            hint = " Run the call once before the capture." if cls._is_graph_capturing() else ""
             return RuntimeError(
                 f"User specified backend {backend.name} has an implementation for the given inputs, but auto-tune, "
-                f"which has to choose it, chose none: {why}.{hint} Inputs: {call}"
+                f"which has to choose it, chose none: {why}. Inputs: {call}"
             )
         reasons = cls._why_none(backend, **kwargs) if tunes else ""
         return ValueError(

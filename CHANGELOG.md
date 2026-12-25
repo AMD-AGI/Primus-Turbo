@@ -63,6 +63,9 @@ The entries after this section are of `main`; the operators of the branch are in
 - Auto-tune with a backend pinned: `gemm` asks that backend's Kernel Cells whether they take the call, without
   `PRIMUS_TURBO_KERNEL_CELLS`. HIPKITTENS and, on gfx950, FLYDSL raised `cannot handle the given inputs` although
   their Cell takes it. The error for a call that none takes now says why, Cell by Cell.
+- Fixed: a GEMM whose operands are not on the current GPU is tuned, timed and run on theirs. Kernels launched on
+  the current one, which was a GPU memory fault, or a slow run on remote memory after a copy between the two GPUs.
+  The quantized and the grouped operators still need the current GPU to be that of the operands.
 - Native Cells: `python -m primus_turbo.kernels build --force` publishes a new directory beside the
   build before, which stays valid for a process that has its path, and is the current build from then
   on, also where the package ships one. A failed or interrupted build changes nothing. An edited
