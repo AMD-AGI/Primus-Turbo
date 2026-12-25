@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+from functools import partial
 from typing import Optional, Tuple, Union
 
 import torch
@@ -11,6 +12,7 @@ import torch
 from primus_turbo.pytorch.core.backend import (
     BackendType,
 )
+from primus_turbo.pytorch.core.deferred_wgrad import WgradDefer, prepare_wgrad_sink
 from primus_turbo.pytorch.core.delayed_scale_inv import DelayedScalingStateOnUse
 from primus_turbo.pytorch.core.low_precision import (
     Float4QuantConfig,
@@ -146,6 +148,58 @@ def _transpose_tensorwise(qdata: torch.Tensor) -> torch.Tensor:
     return torch.ops.primus_turbo_cpp_extension.transpose_2d(qdata.contiguous(), 0, 1)
 
 
+def _tensorwise_wgrad(
+    a_fp8,
+    a_scale_inv,
+    g_fp8,
+    g_scale_inv,
+    *,
+    nt_layout,
+    trans_a,
+    trans_b,
+    out_dtype,
+    default_backend,
+    fuse_bgrad_accum=False,
+    main_grad=None,
+):
+    """The wgrad GEMM of ``FP8GemmTensorFunction``, shared by the immediate backward and a deferred task."""
+    granularity = ScalingGranularity.TENSORWISE.value
+    if nt_layout:
+        return _bgrad_gemm_fp8_impl_wrapper(
+            a_fp8,
+            a_scale_inv,
+            False,
+            _transpose_tensorwise(g_fp8),
+            g_scale_inv,
+            True,
+            out_dtype,
+            trans_b,
+            granularity=granularity,
+            default_backend=default_backend,
+            inplace_add_to_out=fuse_bgrad_accum,
+            out=main_grad,
+        )
+    return _bgrad_gemm_fp8_impl_wrapper(
+        a_fp8,
+        a_scale_inv,
+        not trans_a,
+        g_fp8,
+        g_scale_inv,
+        False,
+        out_dtype,
+        trans_b,
+        granularity=granularity,
+        default_backend=default_backend,
+        inplace_add_to_out=fuse_bgrad_accum,
+        out=main_grad,
+    )
+
+
+def _push_wgrad(ctx, fn, operands, what):
+    """Backward of a deferred call: hand the wgrad computation to the sink as a task."""
+    ctx.defer.push(fn, tuple(operands), f"{what} " + " ".join(str(tuple(t.shape)) for t in operands))
+
+
 class FP8GemmTensorFunction(torch.autograd.Function):
     """Tensorwise FP8 GEMM.
 
@@ -166,7 +220,9 @@ class FP8GemmTensorFunction(torch.autograd.Function):
         out_dtype: torch.dtype,
         config: Float8QuantConfig,
         fuse_bgrad_accum_pattern: Union[None, str] = None,
+        defer: Optional[WgradDefer] = None,
     ):
+        ctx.defer = defer
         use_nt_layout_gemm_in_bwd = _deter_use_nt_layout_gemm_in_bwd(trans_a, trans_b)
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
         fwd_dtype = _get_fp8_dtype(config.format, True)
@@ -234,20 +290,6 @@ class FP8GemmTensorFunction(torch.autograd.Function):
                 granularity=granularity,
                 default_backend=ctx.default_backend,
             )
-            b_grad = _bgrad_gemm_fp8_impl_wrapper(
-                a_fp8,
-                a_scale_inv,
-                False,
-                _transpose_tensorwise(g_fp8),
-                g_scale_inv,
-                True,
-                ctx.out_dtype,
-                ctx.trans_b,
-                granularity=granularity,
-                default_backend=ctx.default_backend,
-                inplace_add_to_out=ctx.fuse_bgrad_accum,
-                out=ctx.main_grad,
-            )
         else:
             a_grad = gemm_fp8_impl(
                 g_fp8,
@@ -261,19 +303,26 @@ class FP8GemmTensorFunction(torch.autograd.Function):
                 granularity=granularity,
                 default_backend=ctx.default_backend,
             )
-            b_grad = _bgrad_gemm_fp8_impl_wrapper(
+
+        wgrad = partial(
+            _tensorwise_wgrad,
+            nt_layout=ctx.use_nt_layout_gemm_in_bwd,
+            trans_a=ctx.trans_a,
+            trans_b=ctx.trans_b,
+            out_dtype=ctx.out_dtype,
+            default_backend=ctx.default_backend,
+        )
+        if ctx.defer is not None:
+            _push_wgrad(ctx, wgrad, (a_fp8, a_scale_inv, g_fp8, g_scale_inv), "gemm_fp8 tensorwise")
+            b_grad = None
+        else:
+            b_grad = wgrad(
                 a_fp8,
                 a_scale_inv,
-                not ctx.trans_a,
                 g_fp8,
                 g_scale_inv,
-                False,
-                ctx.out_dtype,
-                ctx.trans_b,
-                granularity=granularity,
-                default_backend=ctx.default_backend,
-                inplace_add_to_out=ctx.fuse_bgrad_accum,
-                out=ctx.main_grad,
+                fuse_bgrad_accum=ctx.fuse_bgrad_accum,
+                main_grad=ctx.main_grad,
             )
 
         return (
@@ -286,7 +335,31 @@ class FP8GemmTensorFunction(torch.autograd.Function):
             None,  # out_dtype
             None,  # config
             None,  # fuse_bgrad_accum_pattern
+            None,  # defer
         )
+
+
+def _row_wgrad(a_fp8_t, a_t_scale_inv, grad_out, *, trans_a, trans_b, out_dtype, config):
+    """The wgrad of ``FP8GemmRowFunction``: grad_out is quantized along axis -2 here (deterministic, no RNG),
+    then the TN GEMM. Shared by the immediate backward and a deferred task."""
+    grad_out_dtype = _get_fp8_dtype(config.format, False)
+    quantized_grad_out_t = QuantizedTensor.quantize(
+        grad_out, grad_out_dtype, config.granularity, axis=-2, block_size=config.block_size
+    )
+
+    # TN
+    return gemm_fp8_impl(
+        a_fp8_t,
+        a_t_scale_inv,
+        not trans_a,
+        quantized_grad_out_t.qdata,
+        quantized_grad_out_t.scale_inv,
+        False,
+        out_dtype,
+        trans_b,
+        granularity=config.granularity.value,
+        default_backend=_stage_backend(config, BackendType.TRITON),
+    )
 
 
 class FP8GemmRowFunction(torch.autograd.Function):
@@ -301,7 +374,9 @@ class FP8GemmRowFunction(torch.autograd.Function):
         trans_b: bool,
         out_dtype: torch.dtype,
         config: Float8QuantConfig,
+        defer: Optional[WgradDefer] = None,
     ):
+        ctx.defer = defer
         assert trans_a == False, "trans_a has to be False"
 
         if isinstance(a, QuantizedTensor):
@@ -410,23 +485,18 @@ class FP8GemmRowFunction(torch.autograd.Function):
             default_backend=_stage_backend(ctx.config, BackendType.TRITON),
         )
 
-        quantized_grad_out_t = QuantizedTensor.quantize(
-            grad_out, grad_out_dtype, ctx.config.granularity, axis=-2, block_size=ctx.config.block_size
+        wgrad = partial(
+            _row_wgrad,
+            trans_a=ctx.trans_a,
+            trans_b=ctx.trans_b,
+            out_dtype=ctx.out_dtype,
+            config=ctx.config,
         )
-
-        # TN
-        b_grad = gemm_fp8_impl(
-            a_fp8_t,
-            a_t_scale_inv,
-            not ctx.trans_a,
-            quantized_grad_out_t.qdata,
-            quantized_grad_out_t.scale_inv,
-            False,
-            ctx.out_dtype,
-            ctx.trans_b,
-            granularity=ctx.config.granularity.value,
-            default_backend=_stage_backend(ctx.config, BackendType.TRITON),
-        )
+        if ctx.defer is not None:
+            _push_wgrad(ctx, wgrad, (a_fp8_t, a_t_scale_inv, grad_out), "gemm_fp8 rowwise")
+            b_grad = None
+        else:
+            b_grad = wgrad(a_fp8_t, a_t_scale_inv, grad_out)
 
         return (
             a_grad,  # a
@@ -437,7 +507,24 @@ class FP8GemmRowFunction(torch.autograd.Function):
             None,  # trans_b
             None,  # out_dtype
             None,  # config
+            None,  # defer
         )
+
+
+def _block_wgrad(a_col, a_col_scale, g_col, g_col_scale, *, trans_a, trans_b, out_dtype, config):
+    """The wgrad GEMM of ``FP8GemmBlockFunction``, shared by the immediate backward and a deferred task."""
+    return gemm_fp8_impl(
+        a_col,
+        a_col_scale,
+        not trans_a,
+        g_col,
+        g_col_scale,
+        False,
+        out_dtype,
+        trans_b,
+        granularity=config.granularity.value,
+        default_backend=_stage_backend(config, BackendType.TRITON),
+    )
 
 
 class FP8GemmBlockFunction(torch.autograd.Function):
@@ -452,7 +539,9 @@ class FP8GemmBlockFunction(torch.autograd.Function):
         trans_b: bool,
         out_dtype: torch.dtype,
         config: Float8QuantConfig,
+        defer: Optional[WgradDefer] = None,
     ):
+        ctx.defer = defer
         assert trans_a == False, "trans_a has to be False"
         a_dtype = _get_fp8_dtype(config.format, True)
         b_dtype = _get_fp8_dtype(config.format, True)
@@ -542,18 +631,18 @@ class FP8GemmBlockFunction(torch.autograd.Function):
             default_backend=_stage_backend(ctx.config, BackendType.TRITON),
         )
 
-        grad_b = gemm_fp8_impl(
-            a_col,
-            a_col_scale,
-            not ctx.trans_a,
-            g_col,
-            g_col_scale,
-            False,
-            ctx.out_dtype,
-            ctx.trans_b,
-            granularity=ctx.config.granularity.value,
-            default_backend=_stage_backend(ctx.config, BackendType.TRITON),
+        wgrad = partial(
+            _block_wgrad,
+            trans_a=ctx.trans_a,
+            trans_b=ctx.trans_b,
+            out_dtype=ctx.out_dtype,
+            config=ctx.config,
         )
+        if ctx.defer is not None:
+            _push_wgrad(ctx, wgrad, (a_col, a_col_scale, g_col, g_col_scale), "gemm_fp8 blockwise")
+            grad_b = None
+        else:
+            grad_b = wgrad(a_col, a_col_scale, g_col, g_col_scale)
 
         return (
             grad_a,  # a
@@ -564,6 +653,7 @@ class FP8GemmBlockFunction(torch.autograd.Function):
             None,  # trans_b
             None,  # out_dtype
             None,  # config
+            None,  # defer
         )
 
 
@@ -807,6 +897,36 @@ def _mx_forward_fp4_backward(
     return out if m_pad == m else out[:m].clone()
 
 
+def _mx_wgrad(
+    g_col,
+    g_col_scale,
+    a_col,
+    a_col_scale,
+    *,
+    out_dtype,
+    config,
+    fuse_bgrad_accum=False,
+    main_grad=None,
+):
+    """The MXFP8 wgrad GEMM of ``FP8GemmMXFunction``, shared by the immediate backward and a deferred task."""
+    return (_mx1250_gemm if is_gfx1250() else _bgrad_gemm_fp8_impl_wrapper)(
+        g_col,
+        g_col_scale,
+        False,
+        a_col,
+        a_col_scale,
+        True,
+        out_dtype,
+        False,
+        granularity=config.granularity.value,
+        default_backend=_stage_backend(
+            config, BackendType.HIPBLASLT if fuse_bgrad_accum else BackendType.FLYDSL
+        ),
+        inplace_add_to_out=fuse_bgrad_accum,
+        out=main_grad,
+    )
+
+
 class FP8GemmMXFunction(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -820,9 +940,11 @@ class FP8GemmMXFunction(torch.autograd.Function):
         out_dtype: torch.dtype,
         config: Float8QuantConfig,
         fuse_bgrad_accum_pattern: Union[None, str] = None,
+        defer: Optional[WgradDefer] = None,
     ):
         supported_mxfp8_backend, reason = check_mxfp8_support()
         assert supported_mxfp8_backend, reason
+        ctx.defer = defer
 
         assert trans_a == False and trans_b == True, "trans_a has to be False and trans_b has to be True"
 
@@ -935,10 +1057,11 @@ class FP8GemmMXFunction(torch.autograd.Function):
                 need_b=ctx.needs_input_grad[1],
                 fuse_bgrad_accum=ctx.fuse_bgrad_accum,
                 main_grad=ctx.main_grad,
+                defer=ctx.defer,
             )
             if grad_a is not None and ctx.tokens_padded != ctx.tokens:
                 grad_a = grad_a[: ctx.tokens]
-            return grad_a, grad_b, None, None, None, None, None, None, None
+            return grad_a, grad_b, None, None, None, None, None, None, None, None
 
         grad_out_dtype = _get_fp8_dtype(ctx.config.format, False)
         # reshape (not view): the dual-cast quant kernel asserts a contiguous input;
@@ -974,22 +1097,19 @@ class FP8GemmMXFunction(torch.autograd.Function):
             default_backend=_stage_backend(ctx.config, BackendType.FLYDSL),
         )
 
-        grad_b = (_mx1250_gemm if mx1250 else _bgrad_gemm_fp8_impl_wrapper)(
-            g_col,
-            g_col_scale,
-            False,
-            a_col,
-            a_col_scale,
-            True,
-            ctx.out_dtype,
-            False,
-            granularity=ctx.config.granularity.value,
-            default_backend=_stage_backend(
-                ctx.config, BackendType.HIPBLASLT if ctx.fuse_bgrad_accum else BackendType.FLYDSL
-            ),
-            inplace_add_to_out=ctx.fuse_bgrad_accum,
-            out=ctx.main_grad,
-        )
+        wgrad = partial(_mx_wgrad, out_dtype=ctx.out_dtype, config=ctx.config)
+        if ctx.defer is not None:
+            _push_wgrad(ctx, wgrad, (g_col, g_col_scale, a_col, a_col_scale), "gemm_fp8 mxfp8")
+            grad_b = None
+        else:
+            grad_b = wgrad(
+                g_col,
+                g_col_scale,
+                a_col,
+                a_col_scale,
+                fuse_bgrad_accum=ctx.fuse_bgrad_accum,
+                main_grad=ctx.main_grad,
+            )
 
         return (
             grad_a,  # a
@@ -1001,6 +1121,7 @@ class FP8GemmMXFunction(torch.autograd.Function):
             None,  # out_dtype
             None,  # config
             None,  # fuse_bgrad_accum_pattern
+            None,  # defer
         )
 
 
@@ -1209,6 +1330,8 @@ def gemm_fp8(
     config: Union[Float8QuantConfig, None] = None,
     fuse_bgrad_accum_pattern: Union[None, str] = None,
     scaling_state: Optional[DelayedScalingStateOnUse] = None,
+    *,
+    wgrad_sink=None,
 ) -> torch.Tensor:
     """General matrix multiplication (GEMM) with FP8 quantization, supporting autograd.
 
@@ -1232,6 +1355,17 @@ def gemm_fp8(
             ``ScalingStrategy.DELAYED`` config (whose backward is MXFP4) and rejected otherwise,
             made for the config's format. Each call casts ``a`` and ``b`` with the scales it holds
             (measured on the spot until it has some) and stores the next ones in it.
+        wgrad_sink: Defers the weight gradient (keyword-only, every granularity and the MXFP4 backward). An
+            object with ``push(task)``: backward quantizes the output gradient (ROWWISE: along its last axis
+            only) and runs the dX GEMM as usual but, instead of the dW GEMM, pushes a
+            :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask` and returns no gradient for ``b``; the
+            task's ``compute()`` runs the same dW call later, with the same operands, and the caller hands the
+            result to ``b``. With ROWWISE the task also holds the bf16 output gradient until ``compute()`` or
+            ``release()``, because the quantization along the other axis happens inside the task (the other
+            granularities hold already-quantized copies, a smaller footprint). ``b`` must be a leaf ``Parameter``
+            (``ValueError`` otherwise, also for a ``QuantizedTensor`` / ``QuantizedTensorPair`` weight and with
+            ``fuse_bgrad_accum_pattern``). The call runs outside ``torch.compile`` (a graph break). Defaults
+            to None: the ordinary autograd path, unchanged.
 
     Returns:
         torch.Tensor: Output matrix with shape (M, N)
@@ -1325,6 +1459,7 @@ def gemm_fp8(
 
     plain = (
         fuse_bgrad_accum_pattern is None
+        and wgrad_sink is None
         and not isinstance(a, (QuantizedTensor, QuantizedTensorPair))
         and not isinstance(b, (QuantizedTensor, QuantizedTensorPair))
     )
@@ -1333,7 +1468,7 @@ def gemm_fp8(
         assert b.ndim == 2, "Only 2D tensors are supported"
         if out_dtype is None:
             out_dtype = torch.promote_types(a.dtype, b.dtype)
-        return FP8GemmTensorFunction.apply(a, b, None, None, trans_a, trans_b, out_dtype, config, None)
+        return FP8GemmTensorFunction.apply(a, b, None, None, trans_a, trans_b, out_dtype, config, None, None)
     if (
         plain
         and config.granularity == ScalingGranularity.MX_BLOCKWISE
@@ -1351,9 +1486,9 @@ def gemm_fp8(
         if out_dtype is None:
             out_dtype = torch.promote_types(a.dtype, b.dtype)
         _check_fp4_backward_call(a, b, trans_a, trans_b, config, out_dtype)
-        return FP8GemmMXFunction.apply(a, b, None, None, trans_a, trans_b, out_dtype, config, None)
+        return FP8GemmMXFunction.apply(a, b, None, None, trans_a, trans_b, out_dtype, config, None, None)
 
-    return _gemm_fp8_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
+    return _gemm_fp8_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern, wgrad_sink)
 
 
 @torch._dynamo.disable(
@@ -1372,7 +1507,16 @@ def _gemm_fp8_untraced(
     out_dtype: Union[torch.dtype, None],
     config: Float8QuantConfig,
     fuse_bgrad_accum_pattern: Union[None, str],
+    wgrad_sink=None,
 ) -> torch.Tensor:
+    # With a sink: validate first (before anything is quantized or flagged) and apply to a detached weight.
+    b, defer = prepare_wgrad_sink(
+        wgrad_sink,
+        b,
+        op="gemm_fp8",
+        fuse_bgrad_accum_pattern=fuse_bgrad_accum_pattern,
+        quantized_weight=isinstance(b, (QuantizedTensor, QuantizedTensorPair)),
+    )
     if isinstance(a, QuantizedTensorPair):
         a_data, a_data_t = a.data, a.data_t
     else:
@@ -1391,14 +1535,32 @@ def _gemm_fp8_untraced(
 
     if config.granularity == ScalingGranularity.TENSORWISE:
         return FP8GemmTensorFunction.apply(
-            a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern
+            a_data,
+            b_data,
+            a_data_t,
+            b_data_t,
+            trans_a,
+            trans_b,
+            out_dtype,
+            config,
+            fuse_bgrad_accum_pattern,
+            defer,
         )
     elif config.granularity == ScalingGranularity.MX_BLOCKWISE:
         _check_fp4_backward_call(
             a_data, b_data, trans_a, trans_b, config, out_dtype, fuse_bgrad_accum_pattern
         )
         return FP8GemmMXFunction.apply(
-            a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern
+            a_data,
+            b_data,
+            a_data_t,
+            b_data_t,
+            trans_a,
+            trans_b,
+            out_dtype,
+            config,
+            fuse_bgrad_accum_pattern,
+            defer,
         )
 
     # The remaining granularities silently ignore the flag rather than fusing, which
@@ -1408,11 +1570,11 @@ def _gemm_fp8_untraced(
     )
     if config.granularity == ScalingGranularity.ROWWISE:
         return FP8GemmRowFunction.apply(
-            a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config
+            a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config, defer
         )
     elif config.granularity == ScalingGranularity.BLOCKWISE:
         return FP8GemmBlockFunction.apply(
-            a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config
+            a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config, defer
         )
     else:
         raise ValueError(f"Unsupported FP8 ScalingGranularity: {config.granularity}")

@@ -11,6 +11,10 @@ import torch
 
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.deferred_wgrad import (
+    WgradDefer,
+    prepare_wgrad_sink,
+)
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
@@ -85,6 +89,32 @@ def _bgrad_grouped_gemm_impl_wrapper(
     return _get_dummy_wgrad(out.shape, b.dtype)
 
 
+def _single_expert_wgrad(
+    a: torch.Tensor,
+    grad_out: torch.Tensor,
+    *,
+    b_dtype: torch.dtype,
+    trans_b: bool,
+    b_size: torch.Size,
+) -> torch.Tensor:
+    """The wgrad of a one-expert call (a dense hipBLASLt GEMM). The immediate backward and a deferred
+    ``WgradTask`` both call this, with the same operands."""
+    return gemm_impl(
+        a,
+        True,
+        grad_out,
+        False,
+        b_dtype,
+        trans_b,
+        default_backend=BackendType.HIPBLASLT.value,
+    ).view(b_size)
+
+
+def _zero_wgrad(like_b: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """``torch.zeros_like(b)`` from a meta stand-in of ``b`` (so a deferred task holds no weight tensor)."""
+    return torch.zeros_like(like_b, device=device)
+
+
 class GroupedGemmFunc(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -98,6 +128,7 @@ class GroupedGemmFunc(torch.autograd.Function):
         schedule: str = "static",
         fuse_bgrad_accum_pattern: Union[None, str] = None,
         tight_offs: bool = False,  # group_offs is the prefix sum of group_lens (grouped_gemm made it)
+        defer: Optional[WgradDefer] = None,
     ):
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
         if len(group_lens) == 1:
@@ -131,6 +162,7 @@ class GroupedGemmFunc(torch.autograd.Function):
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
         ctx.tight_offs = tight_offs
+        ctx.defer = defer  # set: dW is handed to defer.sink as a task, not computed in backward
         return out
 
     @staticmethod
@@ -139,11 +171,18 @@ class GroupedGemmFunc(torch.autograd.Function):
             grad_out = grad_out.contiguous()
 
         a, b, group_lens, group_offs = ctx.saved_tensors
+        if ctx.defer is not None:
+            ctx.defer.check_alias(b)
         if len(group_lens) == 1 and a.size(0) == 0:
             # No token routed to the expert: no input gradient, and a zero weight gradient.
             grad_a = torch.zeros_like(a)
             if ctx.fuse_bgrad_accum:
                 grad_b = _get_dummy_wgrad(b.shape, b.dtype)
+            elif ctx.defer is not None:
+                ctx.defer.push(
+                    partial(_zero_wgrad, b.to(device="meta"), b.device), (), "grouped_gemm (no tokens) dW"
+                )
+                grad_b = None
             else:
                 grad_b = torch.zeros_like(b)
         elif len(group_lens) == 1:
@@ -173,15 +212,16 @@ class GroupedGemmFunc(torch.autograd.Function):
                 )
                 grad_b = _get_dummy_wgrad(b.shape, b.dtype)
             else:
-                grad_b = gemm_impl(
-                    a,
-                    True,
-                    grad_out,
-                    False,
-                    b.dtype,
-                    ctx.trans_b,
-                    default_backend=BackendType.HIPBLASLT.value,
-                ).view(b.size())
+                wgrad = partial(_single_expert_wgrad, b_dtype=b.dtype, trans_b=ctx.trans_b, b_size=b.size())
+                if ctx.defer is not None:
+                    ctx.defer.push(
+                        wgrad,
+                        (a, grad_out),
+                        f"grouped_gemm a{tuple(a.shape)} grad_out{tuple(grad_out.shape)}",
+                    )
+                    grad_b = None
+                else:
+                    grad_b = wgrad(a, grad_out)
         else:
             grad_a = grouped_gemm_impl(
                 grad_out,
@@ -203,7 +243,14 @@ class GroupedGemmFunc(torch.autograd.Function):
                 schedule=ctx.schedule,
             )
             merge = merge_group() if ctx.fuse_bgrad_accum and ctx.tight_offs and is_gfx1250() else 1
-            if merge > 1:
+            if ctx.defer is not None:
+                ctx.defer.push(
+                    partial(_bgrad_grouped_gemm_impl_wrapper, **wgrad),
+                    (a, grad_out, group_lens, group_offs),
+                    f"grouped_gemm a{tuple(a.shape)} grad_out{tuple(grad_out.shape)} experts={len(group_lens)}",
+                )
+                grad_b = None
+            elif merge > 1:
                 # Held (detached: no graph kept) until the step's last micro-batch or ``merge`` of them, then
                 # one GEMM over all their rows reads and writes main_grad once.
                 held = grad_ownership.merge_writes(
@@ -225,7 +272,7 @@ class GroupedGemmFunc(torch.autograd.Function):
                     inplace_add_to_out=ctx.fuse_bgrad_accum,
                     out=ctx.main_grad,
                 )
-        return grad_a, grad_b, None, None, None, None, None, None, None
+        return grad_a, grad_b, None, None, None, None, None, None, None, None
 
 
 class GroupedGemmSegmentsFunc(torch.autograd.Function):
@@ -318,6 +365,8 @@ def grouped_gemm(
     num_cu: int | None = None,
     schedule: str = "static",
     fuse_bgrad_accum_pattern: Union[None, str] = None,
+    *,
+    wgrad_sink=None,
 ) -> torch.Tensor:
     """
     Grouped GEMM.
@@ -355,6 +404,15 @@ def grouped_gemm(
             carry ``main_grad`` / ``grad_added_to_main_grad``. Defaults to None
             (no fusion). With segments, every segment must carry its own
             ``main_grad``, and all of them must share one dtype.
+        wgrad_sink: Defers the weight gradient (keyword-only). An object with ``push(task)``: backward then
+            computes dX as usual but, instead of dW, pushes one
+            :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask` for the whole stacked ``b`` and returns
+            no gradient for it; the task's ``compute()`` runs the same wgrad GEMM later and the caller hands the
+            result to ``b``. ``b`` must be a leaf ``Parameter``; not combinable with
+            ``fuse_bgrad_accum_pattern``; ``a`` must not live in a buffer that is rewritten before
+            the task runs (the contract on ``WgradTask``). The call runs outside ``torch.compile``
+            (a graph break). Not combinable with weight segments (``b`` as a sequence of more than one tensor): that raises
+            ``ValueError``. Defaults to None: the ordinary autograd path, unchanged.
 
     Returns:
         torch.Tensor: Output of shape [sum(group_lens), N], same dtype/device as `a`.
@@ -385,6 +443,11 @@ def grouped_gemm(
         if len(b) == 1:
             b = b[0]
         else:
+            if wgrad_sink is not None:
+                raise ValueError(
+                    "grouped_gemm: wgrad_sink does not take weight segments (b as a sequence of more than one tensor); "
+                    "pass the stacked weight as one tensor, or leave wgrad_sink unset"
+                )
             num_groups = sum(s.shape[0] for s in b)
             assert group_lens.numel() == num_groups, (
                 f"group_lens has {group_lens.numel()} groups, the weight segments {num_groups}"
@@ -400,6 +463,19 @@ def grouped_gemm(
                 *b,
             )
 
+    if wgrad_sink is not None:
+        return _grouped_gemm_deferred(
+            a,
+            b,
+            group_lens,
+            group_offs,
+            trans_b,
+            num_cu,
+            schedule,
+            fuse_bgrad_accum_pattern,
+            wgrad_sink,
+            tight_offs,
+        )
     return GroupedGemmFunc.apply(
         a,
         b,
@@ -410,4 +486,20 @@ def grouped_gemm(
         schedule,
         fuse_bgrad_accum_pattern,
         tight_offs,
+        None,
+    )
+
+
+@torch._dynamo.disable(
+    recursive=True,
+    reason="a deferred weight gradient pushes a task from the backward, which a traced backward cannot do.",
+)
+def _grouped_gemm_deferred(
+    a, b, group_lens, group_offs, trans_b, num_cu, schedule, fuse_bgrad_accum_pattern, wgrad_sink, tight_offs
+) -> torch.Tensor:
+    b_in, defer = prepare_wgrad_sink(
+        wgrad_sink, b, op="grouped_gemm", fuse_bgrad_accum_pattern=fuse_bgrad_accum_pattern
+    )
+    return GroupedGemmFunc.apply(
+        a, b_in, group_lens, group_offs, trans_b, num_cu, schedule, None, tight_offs, defer
     )
