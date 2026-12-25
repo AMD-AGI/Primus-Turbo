@@ -48,6 +48,7 @@ on any CPU.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -410,6 +411,7 @@ def nops(n: int) -> list:
     return out
 
 
+@functools.lru_cache(maxsize=1 << 16)  # _walk_back asks for a few thousand lines, millions of times
 def _ws(line: str) -> int:
     mn, ops = _split(line)
     if mn is None:

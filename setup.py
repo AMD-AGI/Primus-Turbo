@@ -373,6 +373,10 @@ def get_common_flags():
     nvcc_flags += offload_arch_list
     # -fgpu-rdc defers device codegen to the link, so the link needs the archs too.
     extra_link_args += offload_arch_list
+    # The device link generates each arch's code in turn unless told to run them side by side; the
+    # output is the same either way. Each arch stays one LTO partition (see --lto-partitions=1).
+    if len(offload_arch_list) > 1 and check_hip_compiler_flag(f"--offload-jobs={len(offload_arch_list)}"):
+        extra_link_args.append(f"--offload-jobs={len(offload_arch_list)}")
 
     # Composable-Kernel (ck_tile) GEMM backend: define the guard macro only when built.
     if ck_backend_enabled():

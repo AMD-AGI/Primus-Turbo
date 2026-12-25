@@ -33,7 +33,8 @@ from primus_turbo.pytorch.kernels.attention.attention_impl import (
 )
 from primus_turbo.pytorch.ops import flash_attn_func
 from primus_turbo.pytorch.ops.attention import flash_attn_interface
-from tests.pytorch.test_utils import compute_snr, pinned_backend_takes
+from tests.pytorch.ops.attention_helper import pinned_backend_takes
+from tests.pytorch.test_utils import compute_snr
 
 _KERNELS = "primus_turbo.flydsl.attention.gfx1250.mla"
 # Taken when pytest imports this module, before any test runs.
