@@ -54,7 +54,7 @@ from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fi
 )
 
 _gemm_fp8_module = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
-_low_precision_module = importlib.import_module("primus_turbo.pytorch.core.low_precision")
+_low_precision_module = importlib.import_module("primus_turbo.common.low_precision")
 
 _SHAPES = [(512, 768, 1024), (256, 1536, 512), (1024, 512, 2048)]  # M, N, K: non-square on purpose
 _SR_SEED = 20261212
