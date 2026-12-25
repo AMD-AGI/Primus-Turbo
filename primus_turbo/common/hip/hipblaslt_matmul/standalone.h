@@ -9,7 +9,8 @@
 //
 // State, for the life of the process: one hipBLASLt handle per device, and one workspace of
 // WORKSPACE_BYTES per (device, stream). Calls on one stream run in order, so they can share a
-// workspace; calls on different streams never do.
+// workspace; calls on different streams never do. Graphs captured on one stream share its workspace
+// too: replay them one after another.
 #pragma once
 
 #include <cstdint>
@@ -43,6 +44,18 @@ struct Error {
     }
 };
 
+// Device memory that is never freed, so a captured graph may use it. The first call on a stream can be a
+// captured one (PyTorch captures on a stream of its own), and the default capture mode refuses hipMalloc.
+inline hipError_t allocate(void **memory, int64_t bytes) {
+    hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
+    if (const hipError_t status = hipThreadExchangeStreamCaptureMode(&mode); status != hipSuccess) {
+        return status;
+    }
+    const hipError_t allocated = hipMalloc(memory, static_cast<size_t>(bytes));
+    const hipError_t restored  = hipThreadExchangeStreamCaptureMode(&mode);
+    return allocated != hipSuccess ? allocated : restored;
+}
+
 // The handle of the current device and the workspace of (device, stream), created on first use.
 inline bool state(hipStream_t stream, hipblasLtHandle_t *handle, void **workspace) {
     static std::mutex                                    mutex;
@@ -65,7 +78,7 @@ inline bool state(hipStream_t stream, hipblasLtHandle_t *handle, void **workspac
     auto w = workspaces.find({device, stream});
     if (w == workspaces.end()) {
         void *memory = nullptr;
-        if (hipMalloc(&memory, WORKSPACE_BYTES) != hipSuccess) {
+        if (allocate(&memory, WORKSPACE_BYTES) != hipSuccess) {
             return false;
         }
         w = workspaces.emplace(std::make_pair(device, stream), memory).first;
