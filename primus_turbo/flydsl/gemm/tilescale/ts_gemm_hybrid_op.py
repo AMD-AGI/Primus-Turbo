@@ -94,16 +94,17 @@ def gemm_mxfp6_tilescale_candidates(m: int, n: int, k: int, ts_kcls: Optional[in
     return cands + ((KBLK,) if kblk_takes(m, n, k) else ())
 
 
-def _run_ts(a, a_scale, b, b_scale, out, k, bias, ts_kcls) -> None:
-    ts_gemm_a6_generic(a, a_scale, b, b_scale, out, k, kcls=ts_kcls, bias=bias)
+def _run_ts(a, a_scale, b, b_scale, out, k, bias, ts_kcls, b_c1=None) -> None:
+    ts_gemm_a6_generic(a, a_scale, b, b_scale, out, k, kcls=ts_kcls, bias=bias, b_c1=b_c1)
 
 
-def _run_kblk(a, a_scale, b, b_scale, out, k, bias, ts_kcls) -> None:
+def _run_kblk(a, a_scale, b, b_scale, out, k, bias, ts_kcls, b_c1=None) -> None:
     m, n = out.shape
     # A tilescale FP6 buffer is its C0 plane [R/16, K/128, 16, 64] followed by its C1 plane [R/32, K/128, 32, 32];
     # rows m0..m1 (256-row tiles) are one byte range of each, and of the int32 scale slab and of C.
     pa, pb, psa, psb, po = a.data_ptr(), b.data_ptr(), a_scale.data_ptr(), b_scale.data_ptr(), out.data_ptr()
     pbias = None if bias is None else bias.data_ptr()
+    pb1 = pb + n * k // 2 if b_c1 is None else b_c1.data_ptr()
     dev = out.device
     rows = min(m, _chunk_rows(n))
     for m0 in range(0, m, rows):
@@ -113,7 +114,7 @@ def _run_kblk(a, a_scale, b, b_scale, out, k, bias, ts_kcls) -> None:
             pa + m * k // 2 + m0 * k // 4,
             psa + m0 * k // 128 * 4,
             pb,
-            pb + n * k // 2,
+            pb1,
             psb,
             po + m0 * n * 2,
             m1 - m0,
@@ -182,9 +183,11 @@ def gemm_mxfp6_tilescale_flydsl_kernel(
     *,
     ts_kcls: Optional[int],
     bias: Optional[torch.Tensor] = None,
+    b_c1: Optional[torch.Tensor] = None,
 ) -> None:
     """``out[M, N] = A @ B^T (+ bias)`` on tilescale FP6 operands (``a`` packed as role A, ``b`` as role B, scales
-    at interleave 0), M and N from ``out`` (bf16, contiguous), stored with beta = 0.
+    at interleave 0), M and N from ``out`` (bf16, contiguous), stored with beta = 0. ``b_c1``: B's C1 plane as its own
+    buffer, ``b`` then being its C0 plane only (a weight whose planes were all-gathered apart, ``gemm_fp6_planes_impl``).
 
     ``ts_kcls``: the K class of the tilescale kernel that serves this GEMM (``gemm_tilescale_utils``), or None
     where none does; ``kblk`` then runs it. The caller has checked the operands (sizes, alignment, device)."""
@@ -192,7 +195,7 @@ def gemm_mxfp6_tilescale_flydsl_kernel(
     cands = gemm_mxfp6_tilescale_candidates(m, n, k, ts_kcls)
     if not cands:
         raise ValueError(f"no FlyDSL MXFP6 kernel reads tilescale operands for M={m} N={n} K={k}")
-    args = (a, a_scale, b, b_scale, out, k, bias, ts_kcls)
+    args = (a, a_scale, b, b_scale, out, k, bias, ts_kcls, b_c1)
     if len(cands) == 1:
         _RUN[cands[0]](*args)
         return

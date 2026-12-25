@@ -6,10 +6,11 @@
 
 """Helpers shared across the GEMM / grouped-GEMM op implementations."""
 
-from typing import Optional
+from typing import Optional, Union
 
 import torch
 
+from primus_turbo.common import envs
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -162,26 +163,67 @@ def _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern: Optional[str]):
     return True, b.main_grad
 
 
+def _default_wgrad_overwrite() -> Optional[bool]:
+    """The ``overwrite`` of a MXFP6 weight gradient that goes to ``main_grad`` when the caller did not say: ``None`` (store
+    with beta = 0 whenever the buffer allows it) with ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, ``False`` (add) otherwise."""
+    return None if envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT else False
+
+
 _dummy_wgrads = {}
 
 
-def _get_dummy_wgrad(shape: list, dtype: torch.dtype, zero=False) -> torch.Tensor:
+def _get_dummy_wgrad(
+    shape: list, dtype: torch.dtype, zero=False, device: Union[str, torch.device] = "cuda"
+) -> torch.Tensor:
     """Returns a dummy tensor of given shape.
 
     Supports arbitrary rank (2D for plain Linear weights, 3D for stacked
     grouped-linear weights ``(num_gemms, out_features, in_features)``, etc.).
-    Tensors are cached by ``(shape, dtype)`` so each distinct weight layout
-    only allocates one persistent buffer that gets reused across steps.
+    Tensors are cached by ``(shape, dtype, device)`` so each distinct weight layout
+    only allocates one persistent buffer that gets reused across steps. ``device`` is
+    where the buffer lives: the current GPU (looked up at every call) unless a caller passes its weight's device.
+
+    Inside a ``torch.compile`` trace (an ``autograd.Function`` backward that Dynamo traces) the cache is neither
+    read nor written. The first call for a layout would store into a module-level dict, which Dynamo refuses in
+    a higher-order operator ("HOP: Unsafe side effect"). A cached tensor that the compiled backward returns is
+    the cache's own object, which autograd's gradient accumulation then clones (a copy of the weight's size)
+    instead of taking it. A fresh tensor is an allocation only (an uninitialised output of the compiled graph)
+    and is taken as it is; the callers return it as the placeholder of a gradient that went elsewhere.
     """
+    if torch.compiler.is_compiling():
+        if zero:
+            return torch.zeros(shape, dtype=dtype, device=device)
+        return torch.empty(shape, dtype=dtype, device=device, requires_grad=False)
     global _dummy_wgrads
-    key = (tuple(shape), dtype)
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:  # "cuda" is the current GPU: the key names it
+        device = torch.device("cuda", torch.cuda.current_device())
+    key = (tuple(shape), dtype, device)
     if key not in _dummy_wgrads:
         _dummy_wgrads[key] = torch.empty(
             shape,
             dtype=dtype,
-            device="cuda",
+            device=device,
             requires_grad=False,
         )
     if zero:
         _dummy_wgrads[key].fill_(0)
     return _dummy_wgrads[key].detach()
+
+
+def _main_grad_placeholder(param: torch.Tensor) -> torch.Tensor:
+    """What autograd gets for a parameter whose gradient went to ``main_grad``: never read (Megatron's hook drops it
+    unread), so on a GPU the cached dummy the other fused-wgrad ops return (one per shape, dtype and device), not a
+    new tensor the size of the weight on every backward."""
+    if not param.is_cuda:  # not empty_like: a pre-quantized weight has no bf16 copy to take the layout of
+        return torch.empty(param.shape, dtype=param.dtype, device=param.device)
+    return _get_dummy_wgrad(param.shape, param.dtype, device=param.device)
+
+
+def _release_main_grad_claims(claimed) -> None:
+    """Undo the ``grad_added_to_main_grad`` marks a call made (``claimed``: the parameters it marked, not the ones the
+    caller had marked before it). An op that marks its parameters before the call that can still raise (a refused
+    buffer, a kernel's own operand check) calls this on the way out, so that a caller that catches the error and falls
+    back to another path does not lose the gradients: the framework's hook skips a marked parameter."""
+    for param in claimed:
+        param.grad_added_to_main_grad = False
