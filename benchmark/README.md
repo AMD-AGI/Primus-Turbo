@@ -55,3 +55,17 @@ Times the six GEMM stages of one forward + backward step, then the whole step th
 python benchmark/ops/training/bench_mega_moe_gfx1250.py --num-processes 4
 python benchmark/ops/training/bench_mega_moe_gfx1250.py --num-processes 4 --num-experts 128 --skew 1 -o out.csv
 ```
+
+## Grouped GEMM
+
+### FP8 tensorwise forward tiles on gfx942
+
+Checks the gfx942 forward tiles of the Triton FP8 tensorwise grouped GEMM
+(`primus_turbo/triton/grouped_gemm/grouped_gemm_fp8_heuristic_gfx942.py`) on one MI300X/MI325X at the
+GPT-OSS-20B expert shapes: the forward kernel's time with the default tile, the table's tile and a few
+others (interleaved rounds), bitwise equality of the outputs, and forward/backward bitwise equality
+through `grouped_gemm_fp8`. Writes a JSON to `--out`.
+
+```bash
+python benchmark/ops/training/bench_grouped_gemm_fp8_tiles_gfx942.py --out grouped_gemm_fp8_tiles_gfx942.json
+```
