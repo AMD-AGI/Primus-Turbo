@@ -18,7 +18,9 @@ expert output is ``p * RMSNorm(round((act @ w2^T) * (1 + w)))`` (Muse Spark's la
 ride the activation there, as :func:`stage2_forward` takes it, because the norm would cancel it. Its stage2 is the
 unweighted activation, the L2 grouped GEMM over the pool, the norm with the routing weight per pool row and the
 combine alone; the norm's backward gives the routing-weight gradient stage1 combines. With an fp32 ``main_grad``,
-dW1 / dW2 accumulate through the generic gfx1250 variable-K (:func:`stage1_backward_fp32_accum`).
+dW1 / dW2 accumulate through the generic gfx1250 variable-K (:func:`stage1_backward_fp32_accum`), merged across
+micro-batches and stored by a step's first write under Primus-Turbo's gradient-buffer ownership, as the grouped GEMM
+experts' wgrad is.
 """
 
 from typing import Optional
@@ -61,6 +63,7 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
     BLOCK_M,
     get_symm_buffer_for_mega_moe,
 )
+from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_bias_impl import (
     fc1_bias_backward,
     fc2_bias_backward,
@@ -68,6 +71,7 @@ from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_bias_impl import (
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
     GroupedGEMMVariableKFlyDSLBackend,
 )
+from primus_turbo.pytorch.ops.wgrad_merge import merge_group, merge_padded_rows
 from primus_turbo.triton.moe.mega_post_expert_norm_kernel import (
     mega_post_norm_bwd_kernel,
 )
@@ -111,6 +115,33 @@ def _wgrad(a, b, handle, out, gathered):
     )
     index = {f"{gathered}_index": handle.pool_row_to_recv_token}
     return _variable_k(a, b, prefix, masked_k=counts, out=out, accumulate=int(out is not None), **index)
+
+
+def _pool_wgrad(out, held):
+    """The wgrad of the held micro-batches ``(a, b, prefix, counts)`` (pool order) as one GEMM over all their routed
+    rows, into the fp32 ``out``: stored by a step's first write under the gradient-buffer ownership, else added."""
+    if len(held) == 1:
+        a, b, offs, lens = held[0]
+    else:
+        a, b, lens, offs = merge_padded_rows(held, BLOCK_M)
+    overwrite = grad_ownership.first_write_stores(out, allow_overwrite=True)
+    grouped_gemm_bf16_variable_k(a, b, offs, masked_k=lens, out=out, accumulate=2 if overwrite else 1)
+    if overwrite:
+        grad_ownership.record_overwrite(out, first_write=True)
+
+
+def _fp32_wgrad(a, b, handle, out):
+    """``out[e] += a_pool[e].T @ b_pool[e]`` over expert e's routed rows, ``out`` an fp32 weight ``main_grad``, as the
+    grouped GEMM experts' fused wgrad writes it: several micro-batches' writes run as one GEMM
+    (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``), which reads and writes ``out`` once for all of them."""
+    write = (a, b, handle.num_tokens_per_expert_prefix, handle.num_tokens_per_expert)
+    merge = merge_group()
+    held = [write]
+    if merge > 1:
+        held = grad_ownership.merge_writes(out, (a.detach(), b.detach(), *write[2:]), _pool_wgrad, merge)
+        if held is None:
+            return
+    _pool_wgrad(out, held)
 
 
 def stage1_forward(x, w1, group, topk_idx, topk_weights):
@@ -344,7 +375,7 @@ def stage2_post_norm_backward(
     )
     # dW2[e] = dl2[e].T @ act[e] -> [E, hidden, inter], over expert e's routed rows only
     if dw2_out is not None and dw2_out.dtype == torch.float32:
-        grouped_gemm_bf16_variable_k(dl2, act, prefix, masked_k=counts, out=dw2_out, accumulate=1)
+        _fp32_wgrad(dl2, act, handle, dw2_out)
         return grad_l1, grad_gate, None, d_norm_weight
     dW2 = _variable_k(dl2, act, prefix, masked_k=counts, out=dw2_out, accumulate=int(dw2_out is not None))
     return grad_l1, grad_gate, None if dw2_out is not None else dW2.to(w2.dtype), d_norm_weight
@@ -367,12 +398,5 @@ def stage1_backward_fp32_accum(grad_l1, saved_x, w1, handle, topk_idx, grad_gate
     idx = handle.pool_row_to_recv_token[:rows].clamp_max(x_recv.shape[0] - 1).long()
     x_pool = x_recv.index_select(0, idx)
     # dW1[e] = grad_l1[e].T @ x_pool[e] -> [E, 2 * inter, hidden]
-    grouped_gemm_bf16_variable_k(
-        grad_l1,
-        x_pool,
-        handle.num_tokens_per_expert_prefix,
-        masked_k=handle.num_tokens_per_expert,
-        out=dw1_out,
-        accumulate=1,
-    )
+    _fp32_wgrad(grad_l1, x_pool, handle, dw1_out)
     return dx, grad_topk_weights
