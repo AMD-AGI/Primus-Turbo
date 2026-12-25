@@ -177,7 +177,8 @@ class ScalingStrategy(Enum):
     """
 
     DYNAMIC = auto()
-    # DELAYED_SCALING = auto() # TODO: undetermined
+    # Scales kept from earlier steps; see primus_turbo.pytorch.core.delayed_scaling.
+    DELAYED = auto()
 
 
 class _ScalingRecipeFields(NamedTuple):
@@ -267,6 +268,12 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
     config shared between dense and grouped layers cannot give MXFP4 gradients on one and MXFP8 on
     the other. The operands of the MXFP4 path are bfloat16 or float16 (as for ``gemm_fp4``), where
     the all-MXFP8 path also takes float32.
+
+    ``strategy=ScalingStrategy.DELAYED`` (TENSORWISE with FP32 scales only): casts with scales
+    kept from earlier steps instead of measuring each operand first. The scales live in a
+    ``DelayedScalingState`` passed to ``gemm_fp8`` (or held by ``Float8Linear``), and a
+    ``DelayedScaling`` recipe updates them once per optimizer step. Dense GEMMs only, like
+    ``default_backend``.
     """
 
     format: Format = Format.E4M3
@@ -312,6 +319,10 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
                 )
         elif self.fp4_backward is not None:
             raise ValueError("fp4_backward is only read when dgrad_format and wgrad_format are E2M1_X2")
+        if self.strategy == ScalingStrategy.DELAYED:
+            assert (
+                self.granularity == ScalingGranularity.TENSORWISE and self.scale_dtype == ScaleDtype.FP32
+            ), "ScalingStrategy.DELAYED needs TENSORWISE granularity with FP32 scales"
 
         if self.granularity == ScalingGranularity.BLOCKWISE:
             assert self.block_size is not None, "block_size must be set when granularity is BLOCKWISE"
@@ -400,6 +411,8 @@ class Float4QuantConfig(metaclass=_OpaqueMeta):
             f"block_size should be {mx_support_block_size} when granularity is MX_BLOCKWISE"
         )
         assert self.format == Format.E2M1_X2, "Format must be E2M1_X2 for Float4QuantConfig"
+        if self.strategy != ScalingStrategy.DYNAMIC:
+            raise ValueError(f"Float4QuantConfig only supports DYNAMIC scaling, got {self.strategy}")
         assert self.scale_rounding_mode in (0, 1, 2), "scale_rounding_mode must be 0, 1, or 2"
         if self.default_backend is not None and not isinstance(self.default_backend, BackendType):
             raise ValueError(f"default_backend must be a BackendType or None, got {self.default_backend!r}")
