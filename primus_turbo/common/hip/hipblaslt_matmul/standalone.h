@@ -44,8 +44,9 @@ struct Error {
     }
 };
 
-// Device memory that is never freed, so a captured graph may use it. The first call on a stream can be a
-// captured one (PyTorch captures on a stream of its own), and the default capture mode refuses hipMalloc.
+// Device memory that is never freed, so a captured graph may use it. The first call on a stream can
+// be a captured one (PyTorch captures on a stream of its own), and the default capture mode refuses
+// hipMalloc.
 inline hipError_t allocate(void **memory, int64_t bytes) {
     hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
     if (const hipError_t status = hipThreadExchangeStreamCaptureMode(&mode); status != hipSuccess) {
