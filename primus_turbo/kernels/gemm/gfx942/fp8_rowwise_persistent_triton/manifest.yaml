@@ -2,39 +2,39 @@ operator: gemm
 harness: gemm_fp8_rowwise
 arch: gfx942
 backend: triton
-precision: fp8_e4m3
+precision: [fp8_e4m3, fp8_e5m2, fp8_e5m2xe4m3, fp8_e4m3xe5m2]
 frameworks: [pytorch]
 abi: python
-layout: [NT, NN, TN]
+layout: [NT, NN, TN, TT]
 shapes:
   - {m: [1, 16777216], n: [1, 16777216], k: [1, 16777216]}
 contract: >-
-  gemm_fp8_nt, gemm_fp8_nn and gemm_fp8_tn(a, a_scale_inv, b, b_scale_inv, out) -> None, the
-  kernel signature of gemm/_harness/gemm_fp8_rowwise.py: 2-D torch tensors on one GPU, a and b
-  float8_e4m3fnuz, a_scale_inv float32 with m elements and b_scale_inv with n, contiguous, in any
-  shape such as [m] or [m, 1], out [m, n] bfloat16 and preallocated; the scaled product of the
-  layout, accumulated in fp32, every element of out overwritten. a and b may be views with any
-  strides (an expanded operand is copied first); out is any view with positive strides that
-  overlaps neither operand. Enqueued on torch's current stream, not synchronized. The first call
-  for a new launch configuration compiles with Triton. Outside
-  the claim: operands that are not on one GPU, and m, n or k outside [1, 16777216].
-  Written for gfx942; on another architecture it is outside its claim. Validated on
-  gfx942 (MI300X). A further entry, gemm_fp8_into, is the same product with
-  what the harness has no form for: trans_a and trans_b flags (both may be set), E5M2 or mixed
-  operands, and an out of bfloat16 or float16.
-entry:
-  nt: src/entry.py:gemm_fp8_nt
-  nn: src/entry.py:gemm_fp8_nn
-  tn: src/entry.py:gemm_fp8_tn
-  into: src/entry.py:gemm_fp8_into
+  run(a, a_scale_inv, b, b_scale_inv, out, *, layout) -> None, the entry of
+  gemm/_harness/gemm_fp8_rowwise.py: 2-D torch tensors on one GPU, a and b float8_e4m3fnuz or
+  float8_e5m2fnuz, one of each too, a_scale_inv float32 with m elements and b_scale_inv with n,
+  contiguous, in any shape such as [m] or [m, 1], out [m, n] preallocated and bfloat16 or float16;
+  out = a_scale_inv[:, None] * b_scale_inv * op(a) @ op(b), op a transposition where the layout (NT,
+  NN, TN or TT) has a T, accumulated in fp32, every element of out overwritten. a and b may be views
+  with any strides (an expanded operand is copied first); out is any view with positive strides that
+  overlaps neither operand. Enqueued on torch's current stream, not synchronized. The first call for
+  a new launch configuration compiles with Triton. Raises ValueError, writing nothing, for another
+  layout, operands that are not FP8, an out of another dtype, scales of another size or dtype or not
+  contiguous, other ranks, shapes that do not agree, operands that are not on one GPU, and m, n or k
+  outside [1, 16777216]. Written for gfx942; on another architecture it is outside its claim.
+  Validated on gfx942 (MI300X).
+entry: src/entry.py:run
+takes:
+  out: [bf16, fp16]
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
+common_deps:
+  - triton/gemm_host   # origami's tile ranking and the scoped AMD compiler knobs
 description: >-
   The persistent Triton FP8 GEMM with one scale per row of BackendType.TRITON on gfx942, with its
-  launch configuration, origami tile selection and compiler knobs. In production: the TRITON
-  backend of turbo.ops.gemm_fp8 (primus_turbo/pytorch/ops/gemm/fp8.py) runs this
-  Cell for every ROWWISE call on gfx942. Imports nothing from the rest of primus_turbo. Needs
+  launch configuration, origami tile selection and compiler knobs. In production: the TRITON backend
+  of turbo.ops.gemm_fp8 (primus_turbo/pytorch/ops/gemm/fp8.py) runs this Cell for every ROWWISE call
+  on gfx942. Imports from the rest of primus_turbo only the component triton/gemm_host. Needs
   triton; uses origami when it is installed.
 provenance:
   kind: migrated
@@ -51,9 +51,8 @@ provenance:
     the first rows and columns of such shapes, or read past its operands, and faulted at k = 1;
     shapes of whole tiles give the same bits as before; the launcher reduced to the gfx942
     configuration and a given out (trans_c is the caller's); operand checks moved to entry.py and
-    raise ValueError instead of asserting; origami.py copied as src/origami_select.py and
-    triton_knobs_helper.py as src/knobs.py with is_gfx950 taken from src/arch.py and the package
-    logger replaced by warnings
+    raise ValueError instead of asserting; origami.py and triton_knobs_helper.py are the component
+    triton/gemm_host
   license: MIT
   acknowledgement: >-
     upstream header: persistent kernels adapted from tritonBLAS (https://github.com/ROCm/tritonBLAS)

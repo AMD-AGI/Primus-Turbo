@@ -20,7 +20,8 @@ import torch
 import primus_turbo.pytorch  # noqa: F401  loads the extension that provides the baselines
 from primus_turbo.kernels import _bench
 
-PRECISIONS = ("fp8_e4m3",)
+PRECISIONS = ("fp8_e4m3",)  # timed; the others are checked on the shapes the harness requires
+CHECK_ONLY_PRECISIONS = ("fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
 SHAPES = [  # (m, n, k)
     (2048, 4096, 4096),  # Llama-3 8B at 2048 tokens: attention projections
     (2048, 14336, 4096),  # MLP up
@@ -31,11 +32,13 @@ SHAPES = [  # (m, n, k)
     (256, 256, 256),  # small: launch overhead dominates
     (1000, 3000, 500),  # no dimension a multiple of a tile
 ]
-_TRANS = {"NT": (False, True), "NN": (False, False), "TN": (True, False)}
+_TRANS = {"NT": (False, True), "NN": (False, False), "TN": (True, False), "TT": (True, True)}
 
 
 def baselines(layout, shape):
     if shape["k"] % 32:  # the baseline takes no such k
+        return {}
+    if layout == "TT":  # no production FP8 GEMM takes it: the Cell is timed alone
         return {}
     trans_a, trans_b = _TRANS[layout]
     ops = torch.ops.primus_turbo_cpp_extension

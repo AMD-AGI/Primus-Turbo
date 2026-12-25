@@ -19,7 +19,12 @@ from primus_turbo.common.device import arch_of
 from primus_turbo.kernels import _tune_store as tune_store
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
 from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, Cells, aligned, dtype_name
-from primus_turbo.pytorch.ops.gemm.request import LAYOUT, get_gemm_logical_shape, tune_key
+from primus_turbo.pytorch.ops.gemm.request import (
+    LAYOUT,
+    TRANSPOSED,
+    get_gemm_logical_shape,
+    tune_key,
+)
 
 __all__ = ["CELLS", "GEMMKernelDispatcher"]
 
@@ -79,7 +84,7 @@ class _GEMMCells(Cells):
         a, b, _, _ = _exchanged(a, trans_a, b, trans_b, trans_c)
         shape = dict(call.shape)
         out = torch.empty((shape["m"], shape["n"]), dtype=a.dtype, device=a.device)
-        entry(a, b, out)
+        entry(a, b, out, **dict(call.form))
         return out
 
 
@@ -142,9 +147,7 @@ class GEMMHipBLASLtBackend(KernelBackend):
 @functools.lru_cache(maxsize=None)
 def _triton_cell(arch: str):
     # Imported at the first call, by module path: a manifest is not needed to run a Cell (nor PyYAML).
-    return importlib.import_module(
-        f"primus_turbo.kernels.gemm.{arch}.bf16_persistent_triton.src.entry"
-    ).gemm_into
+    return importlib.import_module(f"primus_turbo.kernels.gemm.{arch}.bf16_persistent_triton.src.entry").run
 
 
 class GEMMTritonBackend(KernelBackend):
@@ -186,7 +189,8 @@ class GEMMTritonBackend(KernelBackend):
         if out is None:
             m, n = a.shape[1 if trans_a else 0], b.shape[0 if trans_b else 1]
             out = torch.empty((m, n), device=a.device, dtype=out_dtype)
-        _triton_cell(arch_of(a.device.index))(a, b, out, trans_a, trans_b, 1.0 if inplace_add_to_out else 0.0)
+        write = "add" if inplace_add_to_out else "overwrite"
+        _triton_cell(arch_of(a.device.index))(a, b, out, layout=TRANSPOSED[trans_a, trans_b], write=write)
         return out
 
 
@@ -237,10 +241,10 @@ class GEMMFlyDSLBackend(KernelBackend):
         out: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import gemm_nt
+        from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import run
 
         res = torch.empty((a.shape[0], b.shape[0]), dtype=a.dtype, device=a.device)
-        gemm_nt(a, b, res)
+        run(a, b, res)
         return res
 
 

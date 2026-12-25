@@ -23,6 +23,8 @@ contract: >-
   4 * (m + n) * k / 32 bytes of the largest call; growing it synchronizes the stream. Validated
   on gfx950 only.
 entry: libgemm_mxfp8_hip.so:gemm_nt
+takes:
+  out: [bf16, fp16]
 build: >-
   "$HIPCC" $ARCH_FLAGS -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -Wl,-Bsymbolic
   -DPRIMUS_TURBO_GFX950 -I"$COMMON/hip/device" -I"$COMMON/hip/dtype" -I"$COMMON/hip/base"

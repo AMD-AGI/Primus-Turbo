@@ -22,7 +22,7 @@ if tuple(torch.cuda.get_device_capability()) != (12, 5):
     pytest.skip("this Cell is written and validated for gfx1250", allow_module_level=True)
 
 from primus_turbo.kernels.gemm._harness import gemm as harness  # noqa: E402
-from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import gemm_nt, takes  # noqa: E402
+from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import run, takes  # noqa: E402
 
 M_HI, N_HI, K_HI = 1 << 24, (1 << 22) - 8, 1 << 24  # the top of the claimed range
 SHAPES = [
@@ -51,7 +51,7 @@ SHAPES = [
 
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
 def test_matches_the_reference(shape):
-    result = harness.check(gemm_nt, dict(zip("mnk", shape)))
+    result = harness.check(run, dict(zip("mnk", shape)))
     assert result["status"] == "pass", result
 
 
@@ -62,7 +62,7 @@ def test_an_output_inside_a_larger_buffer():
         a, b = harness.inputs({"m": m, "n": 520, "k": 128}, seed=3)
         buffer = torch.full((m + 2, 520), float("nan"), dtype=a.dtype, device=a.device)
         out = buffer[1:-1]
-        gemm_nt(a, b, out)
+        run(a, b, out)
         torch.cuda.synchronize()
         checks, metrics = harness.compare(out, harness.reference(a, b))
         assert all(checks.values()), (checks, metrics)
@@ -72,7 +72,7 @@ def test_an_output_inside_a_larger_buffer():
 def test_operands_that_are_not_aligned_are_copied():
     a, b = harness.inputs({"m": 300, "n": 520, "k": 192}, seed=4)
     want = torch.empty((300, 520), dtype=a.dtype, device=a.device)
-    gemm_nt(a, b, want)
+    run(a, b, want)
 
     def shifted(t):
         return torch.cat([t.new_zeros(1), t.reshape(-1)])[1:].view(t.shape)
@@ -80,7 +80,7 @@ def test_operands_that_are_not_aligned_are_copied():
     for x, y in ((shifted(a), b), (a, shifted(b)), (shifted(a), shifted(b))):
         assert not takes(x, y)
         got = torch.zeros_like(want)
-        gemm_nt(x, y, got)
+        run(x, y, got)
         assert torch.equal(got, want)
 
 
@@ -89,7 +89,7 @@ def test_runs_on_the_gpu_of_the_operands():
         pytest.skip("needs two visible GPUs")
     assert torch.cuda.current_device() == 0
     for device in ("cuda:0", "cuda:1"):
-        assert harness.check(gemm_nt, {"m": 300, "n": 520, "k": 128}, device=device)["status"] == "pass"
+        assert harness.check(run, {"m": 300, "n": 520, "k": 128}, device=device)["status"] == "pass"
     assert torch.cuda.current_device() == 0
 
 
@@ -125,7 +125,7 @@ def test_refuses_what_is_outside_the_contract():
     }
     for what, operands in refused.items():
         with pytest.raises(ValueError):
-            gemm_nt(*operands)
+            run(*operands)
             pytest.fail(f"accepted {what}")
         torch.cuda.synchronize()
         assert (operands[2] == 7.0).all(), f"wrote to the output of {what}"
@@ -138,7 +138,7 @@ def test_supports_agrees_with_the_kernel():
     request = harness.request
     harness.check_supports(
         cell,
-        gemm_nt,
+        run,
         [
             request({"m": 300, "n": 520, "k": 128}),
             request({"m": 1, "n": 8, "k": 192}),

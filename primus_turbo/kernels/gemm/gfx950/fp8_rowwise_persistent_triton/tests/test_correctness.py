@@ -11,6 +11,8 @@
 Needs one gfx950 GPU, torch and triton; skipped with the reason otherwise.
 """
 
+import functools
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -21,18 +23,13 @@ if not torch.cuda.is_available():
 if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("this Cell is written for gfx950", allow_module_level=True)
 
-from primus_turbo.kernels.gemm._harness import gemm as _gemm  # noqa: E402
 from primus_turbo.kernels.gemm._harness import gemm_fp8_rowwise as harness  # noqa: E402
-from primus_turbo.kernels.gemm.gfx950.fp8_rowwise_persistent_triton.src.entry import (  # noqa: E402
-    gemm_fp8_into,
-    gemm_fp8_nn,
-    gemm_fp8_nt,
-    gemm_fp8_tn,
-)
+from primus_turbo.kernels.gemm.gfx950.fp8_rowwise_persistent_triton.src.entry import run  # noqa: E402
 
-ENTRY = {"NT": gemm_fp8_nt, "NN": gemm_fp8_nn, "TN": gemm_fp8_tn}
-LAYOUTS = tuple(ENTRY)
-E4M3, E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
+LAYOUTS = ("NT", "NN", "TN", "TT")
+PRECISIONS = ("fp8_e4m3", "fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
+FORMS = [{"out": "bf16"}, {"out": "fp16"}]
+E4M3 = torch.float8_e4m3fn
 LO, HI, BIG = 1, 16777216, 16384  # the claimed range, and a large size that fits in every dimension
 HI_K = HI  # the largest k
 
@@ -66,11 +63,35 @@ def _name(shape):
     return "x".join(map(str, shape))
 
 
+def _entry(layout):
+    return functools.partial(run, layout=layout)
+
+
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("shape", SHAPES, ids=_name)
 def test_matches_the_reference(shape, layout):
     m, n, k = shape
-    result = harness.check(ENTRY[layout], {"m": m, "n": n, "k": k}, layout)
+    result = harness.check(_entry(layout), {"m": m, "n": n, "k": k}, layout)
+    assert result["status"] == "pass", result
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("precision", PRECISIONS[1:])
+@pytest.mark.parametrize("shape", [(300, 520, 200), (255, 257, 127), (512, 1024, 256)], ids=_name)
+def test_precisions(shape, precision, layout):
+    """E5M2 operands, and one of each format."""
+    m, n, k = shape
+    result = harness.check(_entry(layout), {"m": m, "n": n, "k": k}, layout, precision)
+    assert result["status"] == "pass", result
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("form", FORMS, ids=lambda f: f["out"])
+@pytest.mark.parametrize("shape", [(300, 520, 200), (513, 1025, 384)], ids=_name)
+def test_forms(shape, form, layout):
+    """Every form the Cell takes: out in bfloat16 or float16."""
+    m, n, k = shape
+    result = harness.check(_entry(layout), {"m": m, "n": n, "k": k}, layout, form=form)
     assert result["status"] == "pass", result
 
 
@@ -81,34 +102,34 @@ def test_operands_that_are_views(shape, layout):
     m, n, k = shape
     a, sa, b, sb = harness.inputs({"m": m, "n": n, "k": k}, layout, seed=3)
 
-    def run(a, b, out=None):
+    def check(a, b, out=None):
         out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=a.device) if out is None else out
-        ENTRY[layout](a, sa, b, sb, out)
+        run(a, sa, b, sb, out, layout=layout)
         torch.cuda.synchronize()
         checks, metrics = harness.compare(out, harness.reference(a, sa, b, sb, layout))
         assert all(checks.values()), (checks, metrics)
 
     wide_a = torch.zeros((2 * a.shape[0], 3 * a.shape[1]), dtype=a.dtype, device=a.device)
     wide_a[::2, ::3] = a
-    run(wide_a[::2, ::3], b)  # a with steps in both dimensions
-    run(a, b.t().contiguous().t())  # each operand stored transposed
-    run(a.t().contiguous().t(), b)
+    check(wide_a[::2, ::3], b)  # a with steps in both dimensions
+    check(a, b.t().contiguous().t())  # each operand stored transposed
+    check(a.t().contiguous().t(), b)
     shifted = torch.zeros(a.numel() + 1, dtype=a.dtype, device=a.device)
     shifted[1:] = a.reshape(-1)
-    run(shifted[1:].view_as(a), b)  # a base pointer that is not aligned
-    run(a[:1].expand_as(a), b)  # an expanded a
-    run(a, b[:, :1].expand_as(b))  # an expanded b
-    run(a, b, torch.full((n, m), float("nan"), dtype=torch.bfloat16, device=a.device).t())
+    check(shifted[1:].view_as(a), b)  # a base pointer that is not aligned
+    check(a[:1].expand_as(a), b)  # an expanded a
+    check(a, b[:, :1].expand_as(b))  # an expanded b
+    check(a, b, torch.full((n, m), float("nan"), dtype=torch.bfloat16, device=a.device).t())
     wide_out = torch.full((m, 2 * n), float("nan"), dtype=torch.bfloat16, device=a.device)
-    run(a, b, wide_out[:, ::2])  # a strided output
+    check(a, b, wide_out[:, ::2])  # a strided output
     assert torch.isnan(wide_out[:, 1::2]).all()  # and nothing written between its elements
 
 
 def test_scales_in_the_shape_the_quantizers_return():
     a, sa, b, sb = harness.inputs({"m": 300, "n": 520, "k": 200}, "NT", seed=4)
     want, out = (torch.empty((300, 520), dtype=torch.bfloat16, device=a.device) for _ in range(2))
-    gemm_fp8_nt(a, sa, b, sb, want)
-    gemm_fp8_nt(a, sa.reshape(300, 1), b, sb.reshape(520, 1), out)
+    run(a, sa, b, sb, want, layout="NT")
+    run(a, sa.reshape(300, 1), b, sb.reshape(520, 1), out, layout="NT")
     assert torch.equal(out, want)
 
 
@@ -117,30 +138,10 @@ def test_scales_are_applied():
     a, sa, b, sb = harness.inputs({"m": 300, "n": 520, "k": 200}, "NT", seed=5)
     for fa, fb in ((1.0, 1.0), (0.25, 8.0), (1e-3, 1.0), (37.0, 1 / 3)):
         out = torch.full((300, 520), float("nan"), dtype=torch.bfloat16, device=a.device)
-        gemm_fp8_nt(a, sa * fa, b, sb * fb, out)
+        run(a, sa * fa, b, sb * fb, out, layout="NT")
         torch.cuda.synchronize()
         checks, metrics = harness.compare(out, harness.reference(a, sa * fa, b, sb * fb, "NT"))
         assert all(checks.values()), (checks, metrics)
-
-
-@pytest.mark.parametrize("trans", [(False, True), (False, False), (True, False), (True, True)])
-@pytest.mark.parametrize("out_precision", ["bf16", "fp16"])
-@pytest.mark.parametrize("dtypes", [(E4M3, E4M3), (E5M2, E5M2), (E4M3, E5M2), (E5M2, E4M3)])
-def test_gemm_fp8_into(dtypes, out_precision, trans):
-    """The formats, output dtypes and transpositions the harness has no form for."""
-    m, n, k = (300, 520, 200)
-    trans_a, trans_b = trans
-    a, sa, b, sb = harness.inputs({"m": m, "n": n, "k": k}, "NT", seed=7)
-    a, b = (x.float().to(d) for x, d in zip((a, b), dtypes))  # inside the range of both formats
-    ref = harness.reference(a, sa, b, sb, "NT")
-    a = a.t().contiguous() if trans_a else a
-    b = b if trans_b else b.t().contiguous()
-    dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[out_precision]
-    out = torch.full((m, n), float("nan"), dtype=dtype, device=a.device)
-    gemm_fp8_into(a, sa, b, sb, out, trans_a, trans_b)
-    torch.cuda.synchronize()
-    checks, metrics = _gemm.compare(out, ref, out_precision)
-    assert all(checks.values()), (checks, metrics)
 
 
 def _operands(device="cuda"):
@@ -157,8 +158,9 @@ def test_refuses_what_is_outside_the_contract():
     cpu = _operands(device="cpu")
     refused = {
         "an operand that is not FP8": (a.to(torch.bfloat16), sa, b, sb, out),
-        "an E5M2 operand": (a.float().to(E5M2), sa, b, sb, out),
-        "an output that is not bfloat16": (a, sa, b, sb, out.to(torch.float16)),
+        "an fp64 output": (a, sa, b, sb, out.double()),
+        "an fp32 output": (a, sa, b, sb, out.float()),
+        "a scale that is not contiguous": (a, torch.ones((64, 2), device=a.device)[:, 0], b, sb, out),
         "a scale that is not float32": (a, sa.double(), b, sb, out),
         "a scale of another shape": (a, torch.cat([sa, sa]), b, sb, out),
         "a scale that is not a tensor": (a, 1.0, b, sb, out),
@@ -174,18 +176,15 @@ def test_refuses_what_is_outside_the_contract():
     }
     for what, operands in refused.items():
         with pytest.raises(ValueError):
-            gemm_fp8_nt(*operands)
+            run(*operands, layout="NT")
             pytest.fail(f"accepted {what}")
         torch.cuda.synchronize()
         assert (operands[4].float() == 7.0).all(), f"wrote to the output of {what}"
-    bad = {
-        "a bf16 operand": (a.to(torch.bfloat16), sa, b, sb, out),
-        "an fp64 output": (a, sa, b, sb, out.double()),
-        "flags that do not fit the shapes": (a, sa, b, sb, out, True, False),
-        "an fp32 output": (a, sa, b, sb, out.float()),
-    }
-    for what, args in bad.items():
+    for what, form in {
+        "another layout": {"layout": "TX"},
+        "flags that do not fit the shapes": {"layout": "TN"},
+    }.items():
         with pytest.raises(ValueError):
-            gemm_fp8_into(*args)
+            run(a, sa, b, sb, out, **form)
             pytest.fail(f"accepted {what}")
     assert (out == 7.0).all()

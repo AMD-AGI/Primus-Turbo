@@ -60,20 +60,36 @@ def _build_command(args) -> int:
     return 1 if failed else 0
 
 
+def _claims_text(states, verbose):
+    """The claims of a Cell and their states; of one with many, how many there are and the ones that lack."""
+    text = [f"{' '.join(filter(None, claim))}={state}" for claim, state in states.items()]
+    if verbose or len(text) <= 12:
+        return "  ".join(text)
+    lacking = [t for t, state in zip(text, states.values()) if state != "pass"]
+    counts = {state: list(states.values()).count(state) for state in dict.fromkeys(states.values())}
+    head = f"{len(text)} claims: " + ", ".join(f"{n} {state}" for state, n in counts.items())
+    return "  ".join([head, *lacking[:4], *(["..."] if len(lacking) > 4 else [])])
+
+
 def _evidence_command(args) -> int:
     from primus_turbo.kernels import _records as records
 
     cells = [_cell.by_id(k, args.root) for k in args.kernel_id] or _cell.discover(args.root)[0]
     lacking = 0
     for cell in cells:
-        try:
-            states = records.evidence(cell)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-            states = {("results.jsonl", type(e).__name__): "unreadable"}
-        ok = set(states.values()) == {"pass"}
-        lacking += not ok and cell.status == "active"
-        text = "  ".join(f"{' '.join(filter(None, claim))}={state}" for claim, state in states.items())
-        print(f"{'ok     ' if ok else 'LACKING'} {cell.kernel_id}  {text}")
+        complete = True
+        for arch in cell.archs:  # a generic Cell owes evidence on each of its architectures
+            try:
+                states = records.evidence(cell, arch)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                states = {("results.jsonl", type(e).__name__): "unreadable"}
+            ok = set(states.values()) == {"pass"}
+            complete &= ok
+            where = f" on {arch}" if cell.arch == _cell.GENERIC else ""
+            print(
+                f"{'ok     ' if ok else 'LACKING'} {cell.kernel_id}{where}  {_claims_text(states, args.verbose)}"
+            )
+        lacking += not complete and cell.status == "active"
     print(
         f"{len(cells) - lacking} of {len(cells)} Cell(s) with correctness evidence for their current source"
     )
@@ -106,6 +122,20 @@ def _pick(name, given, claimed):
     if given is not None and given not in claimed:
         raise _cell.CellError(f"--{name} is one of {', '.join(claimed)}")
     return given or (claimed[0] if claimed else None)
+
+
+def _form(cell, harness, given):
+    """The form that ``--form FIELD=VALUE ...`` names, a flag by its name alone, as ``(field, value)`` pairs; by default
+    the first the Cell takes, which its benchmark times."""
+    if not given:
+        return _bench.first_form(cell, harness)
+    known = getattr(harness, "TAKES", None)
+    of_name = {_cell.form_name(_cell.not_default(form, known)): form for form in _cell.forms(cell)}
+    wanted = {item: None for item in given}
+    for name, form in of_name.items():
+        if dict.fromkeys(name.split()) == wanted:
+            return _cell.not_default(form, known)
+    raise _cell.CellError(f"--form is one of: {'; '.join(name or '(none)' for name in of_name)}")
 
 
 def _config_text(explained, since=None):
@@ -170,29 +200,33 @@ def _run_shape(args, load=None) -> int:
     environment = records.environment(libraries=("flydsl", "triton"))
     if args.bench:
         environment["gpu_busy_percent"] = load
-    if cell.arch not in (environment["arch"], _cell.GENERIC):
-        raise _cell.CellError(f"{cell.kernel_id} runs on {cell.arch}; this GPU is {environment['arch']}")
+    if environment["arch"] not in cell.archs:
+        raise _cell.CellError(f"{cell.kernel_id} runs on {cell.archs}; this GPU is {environment['arch']}")
     harness = importlib.import_module(_cell.harness_module(cell.operator, cell.harness))
-    if not harness.supported(cell, harness.request(shape, layout, precision)):
-        raise _cell.CellError(f"{cell.kernel_id} does not take {shape} {layout} {precision}")
-    entry = _build.entry(cell, layout.lower() if len(cell.entries) > 1 else None)
+    pairs = _form(cell, harness, args.form)
+    form = {"form": dict(pairs)} if pairs else {}
+    why = _bench.why_unsupported(cell, harness, shape, layout, precision, form)
+    if why is not None:
+        raise _cell.CellError(f"{cell.kernel_id} does not take {shape} {layout} {precision}: {why}")
+    entry = _build.entry(cell, layout)
     explain = _build.explain(cell)
     explained = explain(shape, precision) if explain else None
     print(f"{cell.kernel_id}  {layout} {precision}  source {records.source_hash(cell.path, cell.root)[:12]}")
     if explained:
         print(_config_text(explained))
-    verdict = harness.check(entry, shape, layout, precision)
+    verdict = harness.check(entry, shape, layout, precision, **form)
     print(f"check: {verdict['status']}  {json.dumps(verdict['metrics'], default=str)}")
     if verdict["status"] != "pass":
         print(json.dumps(verdict, default=str), file=sys.stderr)
         return 1
     extra = {"layout": layout, "precision": precision, "explained": explained}
+    extra.update({"form": _cell.form_name(pairs)} if pairs else {})
     command = f"python -m primus_turbo.kernels {' '.join(args.argv)}"
     if args.record:
         records.append(cell.path, "validate", cell.kernel_id, shape, verdict, environment, command, **extra)
     if args.bench:
         baselines = _bench.baselines_of(_bench._module(cell), layout, shape)
-        stats = harness.bench({"cell": entry, **baselines}, shape, layout, precision)
+        stats = harness.bench({"cell": entry, **baselines}, shape, layout, precision, **form)
         for name, s in stats.items():
             print(f"bench: {name:20s} {s['median_ns'] / 1e3:10.1f} us")
         if args.record:
@@ -235,6 +269,7 @@ def main(argv=None) -> int:
     listing.add_argument("--json", action="store_true")
     showing = commands.add_parser("evidence", help="correctness records against the current source")
     showing.add_argument("kernel_id", nargs="*")
+    showing.add_argument("-v", "--verbose", action="store_true", help="every claim, however many")
     building = commands.add_parser("build", help="compile the native code of Cells")
     building.add_argument("kernel_id", nargs="*")
     building.add_argument(
@@ -252,6 +287,12 @@ def main(argv=None) -> int:
             one.add_argument("--accumulate", action="store_true", help="a call that adds to out")
         else:
             one.add_argument("--layout", help="default: the first the Cell claims")
+            one.add_argument(
+                "--form",
+                nargs="+",
+                metavar="FIELD=VALUE",
+                help="as evidence names it, e.g. write=add trans_c",
+            )
             one.add_argument("--bench", action="store_true", help="time it beside the baselines")
             _bench.add_gpu_arguments(one)
             one.add_argument("--record", action="store_true", help="append to the Cell's results.jsonl")

@@ -23,7 +23,7 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
 
 from primus_turbo.kernels.gemm._harness import gemm as harness  # noqa: E402
 from primus_turbo.kernels.gemm.gfx950.bf16_nt_one_group_flydsl.src.entry import (  # noqa: E402
-    gemm_nt,
+    run,
 )
 
 LAYOUT = "NT"
@@ -57,7 +57,7 @@ def _dtype(precision):
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
 def test_matches_the_reference(shape, precision):
     m, n, k = shape
-    result = harness.check(gemm_nt, {"m": m, "n": n, "k": k}, LAYOUT, precision)
+    result = harness.check(run, {"m": m, "n": n, "k": k}, LAYOUT, precision)
     assert result["status"] == "pass", result
 
 
@@ -68,7 +68,7 @@ def test_an_output_inside_a_larger_buffer(precision="bf16"):
         a, b = harness.inputs({"m": m, "n": 520, "k": 128}, LAYOUT, precision, seed=3)
         buffer = torch.full((m + 2, 520), float("nan"), dtype=a.dtype, device=a.device)
         out = buffer[1:-1]
-        gemm_nt(a, b, out)
+        run(a, b, out)
         torch.cuda.synchronize()
         checks, metrics = harness.compare(out, harness.reference(a, b, LAYOUT), precision)
         assert all(checks.values()), (checks, metrics)
@@ -119,7 +119,7 @@ def test_refuses_what_is_outside_the_contract():
     }
     for what, operands in refused.items():
         with pytest.raises(ValueError):
-            gemm_nt(*operands)
+            run(*operands)
             pytest.fail(f"accepted {what}")
         torch.cuda.synchronize()
         assert (operands[2] == 7.0).all(), f"wrote to the output of {what}"
@@ -132,7 +132,7 @@ def test_supports_agrees_with_the_kernel():
     request = harness.request
     harness.check_supports(
         cell,
-        gemm_nt,
+        run,
         [
             request({"m": 300, "n": 520, "k": 128}),
             request({"m": 1, "n": 7, "k": 192}, precision="fp16"),

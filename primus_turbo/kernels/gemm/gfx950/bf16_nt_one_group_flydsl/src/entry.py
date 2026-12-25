@@ -59,7 +59,7 @@ def _m_tiles(m, upper, device):
     return _cached(_tile_tables, (m, device), make)
 
 
-def gemm_nt(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+def run(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
     """``out[m, n] = a[m, k] @ b[n, k].T`` on torch's current stream. See ``contract`` in the manifest.
 
     Raises ValueError for operands outside the contract; nothing is written then."""

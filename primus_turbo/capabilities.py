@@ -48,7 +48,9 @@ class _Kernel(NamedTuple):
     backend: str
     precision: str
     layout: str
-    form: Tuple[Tuple[str, str], ...] = ()  # of a call, beside the default one (``takes`` in its manifest)
+    form: Tuple[
+        Tuple[str, str], ...
+    ] = ()  # of a call, beside the default one (``takes``, ``operand_format``)
 
 
 class _Functions(NamedTuple):
@@ -64,15 +66,18 @@ class _Feature(NamedTuple):
     needs: tuple
 
 
+# the order in which gfx1250's MXFP8 GEMM reads its operands (common/operand_format/mx.py)
+_BLOCK16 = (("operand_format", "block16"),)
+
 _FEATURES = {
     # turbo.ops.gemm, backend FLYDSL
     "gemm.flydsl.bf16": _Feature(("gfx1250",), (_Kernel("gemm", "gemm", "flydsl", "bf16", "NT"),)),
     # turbo.ops.gemm_fp8 and grouped_gemm_fp8 in MXFP8: the GEMMs of the forward and of both gradients, on
-    # operands in the blocked order, and the quantizers that write that order
+    # operands in 16x16 blocks, and the quantizers that write that order
     "gemm.flydsl.mxfp8": _Feature(
         ("gfx1250",),
         (
-            _Kernel("gemm", "gemm_mxfp8_blocked", "flydsl", "mxfp8_e4m3", "NT"),
+            _Kernel("gemm", "gemm_mxfp8", "flydsl", "mxfp8_e4m3", "NT", _BLOCK16),
             _Kernel("grouped_gemm", "grouped_gemm_mxfp8_blocked", "flydsl", "mxfp8_e4m3", "NT"),
             _Kernel("grouped_gemm", "grouped_gemm_mxfp8_blocked_variable_k", "flydsl", "mxfp8_e4m3", "NT"),
             _Functions(
@@ -121,7 +126,7 @@ def _implements(cell, need: _Kernel) -> bool:
         return False
     if not all(value in cell.takes.get(field, ()) for field, value in need.form):
         return False
-    if any(_cell.entry_parameters(cell, name) is None for name in cell.entries):
+    if any(_cell.entry_signature(cell, name) is None for name in cell.entries):
         return False
     return _components_present(cell.common_deps, cell.root)
 
@@ -141,7 +146,7 @@ def _available(feature: str, arch: str) -> Dict[str, bool]:
             return any(_implements(cell, need) for cell in cells)
         file = root / _cell.COMMON / need.component / arch / need.module
         return _components_present([need.component], root) and all(
-            _cell.function_parameters(file, name) is not None for name in need.names
+            _cell.function_signature(file, name) is not None for name in need.names
         )
 
     return {name: all(present(need) for need in _FEATURES[name].needs) for name in offered}

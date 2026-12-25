@@ -12,7 +12,7 @@
 """Persistent Triton GEMM for bf16 and fp16, every layout, with the launch configuration for gfx950.
 
 Migrated from ``primus_turbo/triton/gemm/gemm_kernel.py`` (see ``provenance`` in the manifest); the tile selection
-and compiler knob helpers it uses are copies in this Cell. The device
+and compiler knob helpers it uses are the component triton/gemm_host. The device
 kernel is unchanged; ``launch`` is the gfx950 branch of the launcher that was there.
 """
 
@@ -22,8 +22,8 @@ import torch
 import triton
 import triton.language as tl
 
-from .knobs import scoped_amd_knobs
-from .origami_select import (
+from primus_turbo.common.triton.gemm_host.knobs import scoped_amd_knobs
+from primus_turbo.common.triton.gemm_host.origami_select import (
     origama_compute_sk_grid,
     origama_hardware_info,
     origama_select_params,

@@ -21,6 +21,7 @@ other MXFP8 GEMM runs on gfx1250:
 import torch
 
 import primus_turbo.pytorch  # noqa: F401  loads the extension that provides hipblaslt_gemm
+from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels import _bench
 
 PRECISIONS = ("mxfp8_e4m3",)  # the Cell's, not every precision of the harness
@@ -43,22 +44,17 @@ SHAPES = [  # (m, n, k)
 _bf16 = {}  # the operands of the last call: (their address, a and b in bfloat16)
 
 
-def _unblock(x, scale):
-    """The bfloat16 values of an operand in blocks with its packed scales."""
-    rows, k = x.shape
-    full = -(-rows // 16) * 16
-    storage = torch.empty(0, dtype=torch.uint8, device=x.device).set_(x.untyped_storage())[: full * k]
-    codes = storage.view(full // 16, k // 16, 16, 16).transpose(1, 2).reshape(full, k)[:rows]
-    bits = scale.view(torch.uint8).transpose(1, 2).reshape(-1, k // 32)[:rows]
-    factor = torch.exp2(bits.float() - 127).repeat_interleave(32, dim=1)
-    return (codes.contiguous().view(torch.float8_e4m3fn).float() * factor).to(torch.bfloat16)
+def _dequantized(x, scale):
+    """The bfloat16 values of an operand in block16 (``common/operand_format/mx.py``)."""
+    bits = mx.unpack_scales(scale, x.shape[0]).view(torch.uint8)
+    factor = torch.exp2(bits.float() - 127).repeat_interleave(mx.MX_BLOCK, dim=1)
+    return (mx.unpack_codes(x).float() * factor).to(torch.bfloat16)
 
 
-def hipblaslt_bf16(a, a_scale, b, b_scale, out):
+def hipblaslt_bf16(a, a_scale, b, b_scale, out, *, operand_format):
     if _bf16.get("of") != (a.data_ptr(), a.shape, b.data_ptr(), b.shape):
-        _bf16.update(
-            of=(a.data_ptr(), a.shape, b.data_ptr(), b.shape), ab=(_unblock(a, a_scale), _unblock(b, b_scale))
-        )
+        ab = (_dequantized(a, a_scale), _dequantized(b, b_scale))
+        _bf16.update(of=(a.data_ptr(), a.shape, b.data_ptr(), b.shape), ab=ab)
     x, y = _bf16["ab"]
     torch.ops.primus_turbo_cpp_extension.hipblaslt_gemm(x, y, out.dtype, False, True, False, 0.0, out)
 

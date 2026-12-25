@@ -387,7 +387,7 @@ def test_cells_need_current_correctness_evidence_unless_named(monkeypatch):
 
     real = records.validated
     monkeypatch.setattr(
-        records, "validated", lambda cell, claim=None: cell.kernel_id != HIPBLASLT and real(cell, claim)
+        records, "validated", lambda cell, *claim: cell.kernel_id != HIPBLASLT and real(cell, *claim)
     )
     a, b = operands(512, 258, 256, "NT", torch.bfloat16)
     cells(True)

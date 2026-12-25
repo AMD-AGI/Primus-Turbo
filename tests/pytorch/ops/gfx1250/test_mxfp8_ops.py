@@ -531,7 +531,7 @@ def test_direct_path_bumps_version(arch, monkeypatch):
     """The direct kernel call's write into ``out`` is one mutation to autograd, as the custom op's is."""
     arch("gfx1250")
     outs = []
-    kernel = types.SimpleNamespace(gemm_nt_into=lambda a, sa, b, sb, out, accumulate: outs.append(out))
+    kernel = types.SimpleNamespace(run=lambda a, sa, b, sb, out, **form: outs.append(out))
     cell = "primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry"
     monkeypatch.setitem(sys.modules, cell, kernel)
     operands = _mx_operands(torch.float8_e4m3fn, packed=True)

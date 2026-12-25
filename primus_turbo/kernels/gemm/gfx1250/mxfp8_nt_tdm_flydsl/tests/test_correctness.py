@@ -22,16 +22,13 @@ if tuple(torch.cuda.get_device_capability()) != (12, 5):
     pytest.skip("this Cell is written and validated for gfx1250", allow_module_level=True)
 
 from primus_turbo import kernels  # noqa: E402
-from primus_turbo.kernels.gemm._harness import gemm as bf16_harness  # noqa: E402
-from primus_turbo.kernels.gemm._harness import gemm_mxfp8 as plain  # noqa: E402
-from primus_turbo.kernels.gemm._harness import gemm_mxfp8_blocked as harness  # noqa: E402
+from primus_turbo.common.operand_format import mx  # noqa: E402
+from primus_turbo.kernels.gemm._harness import gemm_mxfp8 as harness  # noqa: E402
 from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.config import MXGemmConfig as C  # noqa: E402
-from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import (  # noqa: E402
-    gemm_nt,
-    gemm_nt_into,
-)
+from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import launch, run  # noqa: E402
 
 BF16, F32 = torch.bfloat16, torch.float32
+BLOCK16 = {"operand_format": mx.BLOCK16}  # the form of every call of this Cell
 M_HI, N_HI, K_HI = 1 << 24, (1 << 21) - 16, 1 << 24  # the top of the claimed range
 SHAPES = [
     # the ends of the claimed range, one dimension at a time
@@ -67,28 +64,41 @@ CONFIGS = {
     "deep": C(256, 256, 4, 1, 2, 4),
     "narrow": C(128, 128, 4, 2, 2, 2),
 }
+FORMS = [{"write": write, "out": out} for write in ("overwrite", "add") for out in ("bf16", "fp32")]
 
 
-@pytest.mark.parametrize("slack", [harness.SLACK, 0])
-@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
-def test_matches_the_reference(shape, slack):
-    if not slack and shape[2] % 256 == 0:
-        pytest.skip("the storage after the operands matters for a half last K step only")
-    result = harness.check(gemm_nt, dict(zip("mnk", shape)), slack=slack)
+def _name(shape):
+    return "x".join(map(str, shape))
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=_name)
+def test_matches_the_reference(shape):
+    """With the storage the quantizers allocate after the operands, and without it: the harness checks both."""
+    result = harness.check(run, dict(zip("mnk", shape)), form=BLOCK16)
     assert result["status"] == "pass", result
+
+
+@pytest.mark.parametrize("form", FORMS, ids=lambda f: f"{f['write']}-{f['out']}")
+@pytest.mark.parametrize("shape", [(1000, 1536, 1152), (1000, 1424, 1024)], ids=["whole_n", "partial_n"])
+def test_forms(shape, form):
+    """bf16 and fp32 outputs, overwritten and added to."""
+    result = harness.check(run, dict(zip("mnk", shape)), form={**BLOCK16, **form})
+    assert result["status"] == "pass", result
+    if form["out"] == "fp32":  # what the hardware's accumulation keeps, see the contract
+        assert float(result["metrics"]["rms_err_over_rms_ref"]) < 1e-4, result
 
 
 @pytest.mark.parametrize("accumulate", [False, True])
 @pytest.mark.parametrize("dtype", [BF16, F32])
 @pytest.mark.parametrize("config", CONFIGS)
 @pytest.mark.parametrize("shape", [(1000, 1536, 1152), (1000, 1424, 1024)], ids=["whole_n", "partial_n"])
-def test_into(shape, config, dtype, accumulate):
-    """The second entry: bf16 and fp32 outputs, a row stride above n, the product added to what is there;
-    twice, since a second call of one signature takes a shorter path."""
+def test_configs(shape, config, dtype, accumulate):
+    """Every way of staging and storing the output, into a row stride above n; twice, since a second call of one
+    signature takes a shorter path."""
     m, n, k = shape
-    operands = plain.inputs({"m": m, "n": n, "k": k}, seed=5)
-    ref = plain.reference(*operands)
-    blocked = harness.arrange(*operands)
+    operands = harness.inputs({"m": m, "n": n, "k": k}, seed=5)
+    ref = harness.reference(*operands)
+    stored = harness.stored(operands, mx.BLOCK16)
     g = torch.Generator(device="cuda").manual_seed(1)
     old = (torch.randn((m, n), device="cuda", generator=g) * ref.pow(2).mean().sqrt()).to(dtype)
     want = ref + old.double() if accumulate else ref
@@ -96,11 +106,11 @@ def test_into(shape, config, dtype, accumulate):
         buffer = torch.full((m + 2, n + 24), float("nan"), dtype=dtype, device="cuda")
         out = buffer[1:-1, 8 : 8 + n]
         out.copy_(old)
-        gemm_nt_into(*blocked, out, accumulate, CONFIGS[config])
+        launch(*stored, out, accumulate, CONFIGS[config])
         torch.cuda.synchronize()
-        checks, metrics = bf16_harness.compare(out, want, "bf16")
+        checks, metrics = harness.compare(out, want, "bf16")
         assert all(checks.values()), (checks, metrics)
-        if dtype == F32:  # what the hardware's accumulation keeps, see the contract
+        if dtype == F32:
             assert (out.double() - want).pow(2).mean().sqrt() < 1e-4 * ref.pow(2).mean().sqrt()
         out.fill_(float("nan"))
         assert torch.isnan(buffer).all(), "a store outside out"
@@ -111,28 +121,28 @@ def test_runs_on_every_gpu():
         pytest.skip("needs two visible GPUs")
     for index in (0, 1, 0):
         with torch.cuda.device(index):
-            result = harness.check(gemm_nt, {"m": 300, "n": 528, "k": 256}, device=f"cuda:{index}")
+            result = harness.check(run, {"m": 300, "n": 528, "k": 256}, form=BLOCK16, device=f"cuda:{index}")
         assert result["status"] == "pass", result
 
 
 def test_empty_operands():
     a, a_scale, b, b_scale, out = _operands()
-    gemm_nt_into(a[:0], a_scale[:0], b, b_scale, out[:0])
+    run(a[:0], a_scale[:0], b, b_scale, out[:0], **BLOCK16)
     no_k = (a[:, :0], a_scale[:, :0], b[:, :0], b_scale[:, :0], out)
-    gemm_nt_into(*no_k, accumulate=True)
+    run(*no_k, **BLOCK16, write="add")
     assert (out == 7.0).all()
-    gemm_nt_into(*no_k)
+    run(*no_k, **BLOCK16)
     assert (out == 0.0).all()
 
 
 def _operands(m=256, n=48, k=512):
-    operands = harness.inputs({"m": m, "n": n, "k": k})
+    operands = harness.stored(harness.inputs({"m": m, "n": n, "k": k}), mx.BLOCK16)
     return *operands, torch.full((m, n), 7.0, dtype=BF16, device=operands[0].device)
 
 
 def test_refuses_what_is_outside_the_contract():
     a, a_scale, b, b_scale, out = _operands()
-    raw = plain.inputs({"m": 256, "n": 48, "k": 512})
+    raw = harness.inputs({"m": 256, "n": 48, "k": 512})
     refused = {
         "n that is not a multiple of 16": (a, a_scale, b[:40], b_scale, out[:, :40].contiguous()),
         "k that is not a multiple of 128": (
@@ -153,7 +163,7 @@ def test_refuses_what_is_outside_the_contract():
         "scales that are not packed": (a, raw[1], b, raw[3], out),
         "scales of floats": (a, a_scale.view(torch.uint8).float(), b, b_scale, out),
         "a bf16 operand": (a.to(BF16), a_scale, b, b_scale, out),
-        "an fp32 output": (a, a_scale, b, b_scale, out.float()),
+        "an fp16 output": (a, a_scale, b, b_scale, out.half()),
         "an output of another shape": (a, a_scale, b, b_scale, out[:, :-16].contiguous()),
         "an output that is not contiguous": (a, a_scale, b, b_scale, _operands(48, 256)[4].t()),
         "an output that is not aligned": (
@@ -167,31 +177,40 @@ def test_refuses_what_is_outside_the_contract():
     }
     for what, operands in refused.items():
         with pytest.raises(ValueError):
-            gemm_nt(*operands)
+            run(*operands, **BLOCK16)
             pytest.fail(f"accepted {what}")
         torch.cuda.synchronize()
         assert (operands[4] == 7.0).all(), f"wrote to the output of {what}"
+    for what, form in {
+        "row-major operands": {"operand_format": mx.ROW_MAJOR},
+        "another write": {**BLOCK16, "write": "accumulate"},
+    }.items():
+        with pytest.raises(ValueError):
+            run(a, a_scale, b, b_scale, out, **form)
+            pytest.fail(f"accepted {what}")
     overlapping = torch.full((256 * 40 + 48,), 7.0, dtype=BF16, device="cuda").as_strided((256, 48), (40, 1))
     with pytest.raises(ValueError, match="row stride"):
-        gemm_nt_into(a, a_scale, b, b_scale, overlapping)
+        run(a, a_scale, b, b_scale, overlapping, **BLOCK16)
     # a tile's 256 rows of out span 2 GiB, more than a 32-bit range
     apart = torch.empty(255 * (1 << 22) + 48, dtype=BF16, device="cuda").as_strided((256, 48), (1 << 22, 1))
     with pytest.raises(ValueError, match="too long"):
-        gemm_nt_into(a, a_scale, b, b_scale, apart)
+        run(a, a_scale, b, b_scale, apart, **BLOCK16)
     with pytest.raises(ValueError, match="persist=True needs"):
-        gemm_nt_into(a, a_scale, b, b_scale, out, config=C(256, 256, 4, 1, 1, 1, persist=True))
+        launch(a, a_scale, b, b_scale, out, config=C(256, 256, 4, 1, 1, 1, persist=True))
     assert (out == 7.0).all()
 
 
 def test_supports_agrees_with_the_kernel():
     cell = kernels.by_id("gemm/gfx1250/mxfp8_nt_tdm_flydsl")
-    for m, n, k in ((256, 48, 512), (1, 16, 128), (1, N_HI + 16, 128), (300, N_HI + 16, 128)):
-        request = harness.request({"m": m, "n": n, "k": k})
+    for m, n, k in ((256, 48, 512), (1, 16, 128), (300, 16, 1152)):
+        request = harness.request({"m": m, "n": n, "k": k}, form=BLOCK16)
         try:
-            gemm_nt(*_operands(m, n, k))
+            run(*_operands(m, n, k), **BLOCK16)
             taken = True
         except ValueError:
             taken = False
         torch.cuda.synchronize()
         assert taken == harness.supported(cell, request), request
-    assert not harness.supported(cell, harness.request({"m": 256, "n": 48, "k": 512}, contiguous=False))
+    shape = {"m": 256, "n": 48, "k": 512}
+    assert not harness.supported(cell, harness.request(shape, contiguous=False, form=BLOCK16))
+    assert not harness.supported(cell, harness.request(shape))  # row-major operands: not the format it reads

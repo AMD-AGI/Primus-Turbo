@@ -991,28 +991,69 @@ def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, import
 
 
 def test_a_function_the_manifest_names_must_be_in_its_file(tmp_path):
-    names = dict(entry={"nt": "src/entry.py:gemm_nt", "nn": "src/entry.py:gemm_nn"}, layout=["NT", "NN"])
-    source = "class K:\n    def gemm_nn(self): pass\n\n\ndef supports(request): return True\n"
+    source = "class K:\n    def run(self): pass\n\n\ndef supports(request): return True\n"
     make_cell(
         tmp_path,
         files={"src/entry.py": source},
+        entry="src/entry.py:run",
+        layout=["NT", "NN"],
         supports="src/entry.py:supports",
         explain="src/entry.py:explain",
-        **names,
     )
     label = "gemm/gfx950/exact_4096"
     assert kernels.check(tmp_path) == [
-        f"{label}: entry nn: src/entry.py defines no function gemm_nn",
+        f"{label}: entry entry: src/entry.py defines no function run",
         f"{label}: explain: src/entry.py defines no function explain",
     ]
 
 
 def test_the_parameters_of_an_entry_are_read_from_its_source(tmp_path):
-    source = "def gemm_nt(a, /, b, out, *, accumulate=False): pass\n"
+    source = "def gemm_nt(a, /, b, out, *rest, accumulate=False, **more): pass\n"
     cell = kernels.load(make_cell(tmp_path, files={"src/entry.py": source}), tmp_path)
-    assert _cell.entry_parameters(cell, "entry") == ["a", "b", "out", "accumulate"]
-    assert _cell.function_parameters(cell.path / "src/entry.py", "gemm_nn") is None
-    assert _cell.function_parameters(cell.path / "src/none.py", "gemm_nt") is None
+    assert _cell.entry_signature(cell, "entry") == (["a", "b", "out", "*rest"], ["accumulate", "**more"])
+    assert _cell.function_signature(cell.path / "src/entry.py", "gemm_nn") is None
+    assert _cell.function_signature(cell.path / "src/none.py", "gemm_nt") is None
+
+
+OPERANDS = 'OPERANDS = ("a", "b", "out")\nTAKES = {"write": ("overwrite", "add"), "out": ("same", "fp32")}\n'
+
+
+def test_a_harness_that_states_its_operands_names_the_one_entry(tmp_path):
+    """``run``: the operands by position, then by keyword the layout of a Cell of several and the fields it takes more
+    than the default of; ``out`` is an operand, so not an argument."""
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", HARNESS + OPERANDS)
+
+    def cell(name, source, **changes):
+        changes = {"entry": "src/entry.py:run", **changes}
+        return make_cell(tmp_path, f"gemm/gfx950/{name}", files={"src/entry.py": source}, **changes)
+
+    adds = {"takes": {"write": ["overwrite", "add"], "out": ["same", "fp32"]}}
+    cell("one", "def run(a, b, out): pass\n")
+    cell("two", "def run(a, b, out, *, layout): pass\n", layout=["NT", "NN"])
+    cell("adds", "def run(a, b, out, *, write='overwrite'): pass\n", **adds)
+    assert kernels.check(tmp_path) == []
+    cell("renamed", "def run(x, y, out): pass\n")
+    cell("no_layout", "def run(a, b, out): pass\n", layout=["NT", "NN"])
+    cell("no_write", "def run(a, b, out): pass\n", **adds)
+    cell(
+        "more", "def run(a, b, out, *, write='overwrite'): pass\n"
+    )  # an argument for a form it does not claim
+    cell("other_name", "def gemm(a, b, out): pass\n", entry="src/entry.py:gemm")
+    two = {"nt": "src/entry.py:run", "nn": "src/entry.py:run"}
+    cell("per_layout", "def run(a, b, out): pass\n", layout=["NT", "NN"], entry=two)
+    errors = {e.split(":")[0].split("/")[-1]: e for e in kernels.check(tmp_path)}
+    where = "as kernels/gemm/_harness/gemm.py and the manifest say"
+    assert errors.pop("renamed").endswith(f"the entry is run(a, b, out) {where}, not run(x, y, out)")
+    assert errors.pop("no_layout").endswith(
+        f"the entry is run(a, b, out, *, layout) {where}, not run(a, b, out)"
+    )
+    assert errors.pop("no_write").endswith(
+        f"the entry is run(a, b, out, *, write) {where}, not run(a, b, out)"
+    )
+    assert errors.pop("more").endswith(f"the entry is run(a, b, out) {where}, not run(a, b, out, *, write)")
+    assert errors.pop("other_name").endswith(f"the entry is run(a, b, out) {where}, not gemm(a, b, out)")
+    assert "a Python Cell has one entry for all its layouts" in errors.pop("per_layout")
+    assert errors == {}
 
 
 @pytest.mark.parametrize(
@@ -1380,8 +1421,11 @@ def test_importing_a_harness_needs_no_gpu_and_no_framework():
         "assert gemm.FIELDS == ('m', 'n', 'k') and gemm.flops({'m': 2, 'n': 3, 'k': 5}) == 60\n"
         "from primus_turbo.kernels import _cell\n"
         "constants, error = _cell.harness_constants(_cell.PACKAGE_ROOT, 'gemm', 'gemm')\n"
-        "assert error is None and constants == {'FIELDS': list(gemm.FIELDS), 'LAYOUTS': list(gemm.LAYOUTS),\n"
-        "                                       'PRECISIONS': list(gemm.PRECISIONS)}, (constants, error)\n"
+        "assert error is None, error\n"
+        "assert constants['FIELDS'] == list(gemm.FIELDS) and constants['LAYOUTS'] == list(gemm.LAYOUTS)\n"
+        "assert constants['PRECISIONS'] == list(gemm.PRECISIONS) and constants['OPERANDS'] == list(gemm.OPERANDS)\n"
+        "assert constants['TAKES'] == {f: list(v) for f, v in gemm.TAKES.items()}\n"
+        "assert constants['REQUIRED'] == [dict(zip(gemm.FIELDS, s)) for s in gemm.REQUIRED]\n"
         "assert set(gemm.TOLERANCE) == set(gemm.PRECISIONS)\n"
     )
     result = _run_child(body)
@@ -1579,16 +1623,17 @@ LAYOUT_ENTRIES = {
     "nn": "src/entry.py:gemm_nt",
     "tn": "src/entry.py:gemm_nt",
 }
+NATIVE = {"abi": "c", "frameworks": ["independent"], "build": ['touch "$OUT/libk.so"']}
+NATIVE_ENTRIES = {"nt": "libk.so:gemm_nt", "nn": "libk.so:gemm_nn", "tn": "libk.so:gemm_tn"}
 
 
-def test_a_cell_of_several_layouts_names_an_entry_for_each(tmp_path):
-    cell = kernels.load(make_cell(tmp_path, layout=["NT", "NN", "TN"], entry=LAYOUT_ENTRIES), tmp_path)
-    assert cell.layouts == ["NT", "NN", "TN"] and sorted(cell.entries) == ["nn", "nt", "tn"]
-    more = {**LAYOUT_ENTRIES, "into": "src/entry.py:gemm_nt"}  # an entry of its own form, beside them
-    cell = kernels.load(
-        make_cell(tmp_path, "gemm/gfx950/more", layout=["NT", "NN", "TN"], entry=more), tmp_path
+def test_a_cell_of_several_layouts_has_one_python_entry_or_a_symbol_for_each(tmp_path):
+    cell = kernels.load(make_cell(tmp_path, layout=["NT", "NN", "TN"]), tmp_path)
+    assert cell.layouts == ["NT", "NN", "TN"] and list(cell.entries) == ["entry"]
+    native = make_cell(
+        tmp_path, "gemm/gfx950/native", layout=["NT", "NN", "TN"], entry=NATIVE_ENTRIES, **NATIVE
     )
-    assert sorted(cell.entries) == ["into", "nn", "nt", "tn"]
+    assert sorted(kernels.load(native, tmp_path).entries) == ["nn", "nt", "tn"]
     assert kernels.load(make_cell(tmp_path, "gemm/gfx950/one"), tmp_path).layouts == ["NT"]
     assert kernels.load(make_cell(tmp_path, "gemm/gfx950/none", layout=None), tmp_path).layouts == []
 
@@ -1596,13 +1641,14 @@ def test_a_cell_of_several_layouts_names_an_entry_for_each(tmp_path):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"layout": ["NT", "NN"]},  # one entry for two layouts
-        {"layout": ["NT", "NN"], "entry": {"nt": "src/entry.py:gemm_nt", "tn": "src/entry.py:gemm_nt"}},
-        {"layout": ["NT", "NT"], "entry": {"nt": "src/entry.py:gemm_nt"}},
-        {"layout": ["NT"], "entry": {"nt": "src/entry.py:gemm_nt"}},  # one layout is a name, not a list
+        {"layout": ["NT", "NN"], "entry": LAYOUT_ENTRIES},  # a Python entry per layout
+        {"layout": ["NT", "NN"], "entry": "libk.so:gemm", **NATIVE},  # one native symbol for two layouts
+        {"layout": ["NT", "NN"], "entry": {"nt": "libk.so:gemm_nt", "tn": "libk.so:gemm_tn"}, **NATIVE},
+        {"layout": ["NT", "NT"]},
+        {"layout": ["NT"]},  # one layout is a name, not a list
         {"layout": "NT", "entry": {"dense": "src/entry.py:gemm_nt", "dense_into": "src/entry.py:gemm_nt"}},
         {"layout": []},
-        {"layout": ["N T", "NN"], "entry": LAYOUT_ENTRIES},
+        {"layout": ["N T", "NN"]},
     ],
 )
 def test_layouts_and_entries_that_do_not_match_are_rejected(tmp_path, changes):
@@ -1680,7 +1726,7 @@ def test_a_native_entry_is_built_and_loaded(tmp_path, cache):
     assert library.answer() == 42 and _build.library(cell, "libk.so") is library
     with pytest.raises(BuildError, match="not a file of its build output"):
         _build.library(cell, "missing.so")
-    with pytest.raises(BuildError, match="no entry"):
+    with pytest.raises(BuildError, match="no layout 'other'"):
         _build.entry(cell, "other")
 
 
@@ -2079,7 +2125,7 @@ def test_evidence_is_the_validation_of_the_current_source_and_harness(tmp_path, 
     def record(precision, status="pass", m=4096, kind="validate"):
         shape = {"m": m, "n": 4096, "k": 4096}
         extra = {"layout": "NT", "precision": precision}
-        records.append(path, kind, kernel_id, shape, {"status": status}, {}, **extra)
+        records.append(path, kind, kernel_id, shape, {"status": status}, {"arch": "gfx950"}, **extra)
 
     def states():
         return [records.evidence(cell)["NT", p] for p in ("bf16", "fp16")]
@@ -2104,6 +2150,9 @@ def test_evidence_is_the_validation_of_the_current_source_and_harness(tmp_path, 
         assert records.validated(cell)
     (path / "tests/test_correctness.py").write_text("# not the implementation\n")
     assert records.validated(cell)
+    record("bf16", m=2), record("fp16", m=2)
+    records.append(path, "validate", kernel_id, {"m": 3}, {"status": "fail"}, {"arch": "gfx942"}, layout="NT")
+    assert records.validated(cell)  # a record of another architecture says nothing about this one
     capsys.readouterr()
     (path / "results.jsonl").write_text("{not json\n")
     assert not records.validated(cell)
@@ -2135,7 +2184,10 @@ def test_a_cell_says_which_forms_of_its_harness_it_takes(tmp_path):
             ("NT", "bf16", form) if form else ("NT", "bf16") for form in want
         }
     assert kernels.check(tmp_path) == []
-    two = {"nt": "src/entry.py:gemm_nt", "nt_add": "src/entry.py:gemm_nt"}
+    two = {
+        "nt": "src/entry.py:gemm_nt",
+        "nt_add": "src/entry.py:gemm_nt",
+    }  # a Python entry of a form of its own
     make_cell(tmp_path, "gemm/gfx950/v", takes={"alpha": True})
     make_cell(tmp_path, "gemm/gfx950/w", takes={"write": ["subtract"]})
     make_cell(tmp_path, "gemm/gfx950/x", takes={"trans_c": True}, entry=two)
@@ -2162,7 +2214,9 @@ def test_the_evidence_of_one_form_says_nothing_about_another(tmp_path):
 
     def record(status, **form):
         shape, extra = {"m": 4096, "n": 4096, "k": 4096}, {"layout": "NT", "precision": "bf16", **form}
-        _records.append(path, "validate", cell.kernel_id, shape, {"status": status}, {}, **extra)
+        _records.append(
+            path, "validate", cell.kernel_id, shape, {"status": status}, {"arch": "gfx950"}, **extra
+        )
 
     record("pass")
     assert _records.evidence(cell) == {plain: "pass", adding: "missing"}
@@ -2175,41 +2229,65 @@ def test_the_evidence_of_one_form_says_nothing_about_another(tmp_path):
     assert kernels.check(tmp_path) == []
 
 
-def test_the_benchmark_checks_and_records_every_form(tmp_path, monkeypatch, capsys):
-    """Without a line about them in the Cell's bench.py: on ``FORM_SHAPES``, or ``SHAPES``, where the Cell takes them."""
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", FORMS)
+def test_evidence_includes_every_shape_the_harness_requires(tmp_path):
+    """``partial`` until each required shape is on record, as passed or as one the Cell does not take."""
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", HARNESS + "REQUIRED = ((4, 4, 4), (8, 8, 8))\n")
+    path = make_cell(tmp_path)
+    cell = kernels.load(path, tmp_path)
+
+    def record(m, status="pass"):
+        shape, extra = {"m": m, "n": m, "k": m}, {"layout": "NT", "precision": "bf16"}
+        _records.append(
+            path, "validate", cell.kernel_id, shape, {"status": status}, {"arch": "gfx950"}, **extra
+        )
+
+    record(4)
+    assert _records.evidence(cell) == {("NT", "bf16"): "partial"} and not _records.validated(cell)
+    record(8, _records.UNSUPPORTED)
+    assert _records.evidence(cell) == {("NT", "bf16"): "pass"} and _records.validated(cell)
+    record(4, _records.UNSUPPORTED)  # a claim with no shape that ran is not evidence
+    assert _records.evidence(cell) == {("NT", "bf16"): "partial"}
+
+
+def test_the_benchmark_checks_and_records_every_form(tmp_path, capsys):
+    """On the shapes the harness requires: ``REQUIRED`` in the first form, ``REQUIRED_FORMS`` and the ``FORM_SHAPES`` of
+    the Cell's bench.py in the others; a shape the Cell does not take is recorded as that."""
+    required = "REQUIRED = ((4, 4, 4),)\nREQUIRED_FORMS = ((8, 8, 8),)\n"
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", FORMS + required)
     path = make_cell(tmp_path, takes={"write": ["overwrite", "add"], "trans_c": True})
     cell, asked = kernels.load(path, tmp_path), []
-    takes = {"write": ("overwrite", "add"), "trans_c": (False, True)}
 
-    def check(entry, shape, layout, precision, form):
-        asked.append((shape["m"], form))
-        return {"status": "fail" if form == bad else "pass"}
+    def check(entry, shape, layout, precision, form=None):
+        asked.append((shape["m"], form or {}))
+        return {"status": "fail" if bad is not None and form == bad else "pass"}
 
     harness = SimpleNamespace(
-        TAKES=takes,
+        TAKES={"write": ("overwrite", "add"), "trans_c": (False, True)},
         FIELDS=("m", "n", "k"),
-        request=lambda shape, layout, precision, form: {**shape, **form},
+        REQUIRED=((4, 4, 4),),
+        REQUIRED_FORMS=((8, 8, 8),),
+        request=lambda shape, layout, precision, form=None: {**shape, **(form or {})},
         supported=lambda cell, request: request["m"] > 1 or "write" not in request,
         check=check,
     )
-    monkeypatch.setattr(_bench._build, "entry", lambda cell: None)
-    bench = SimpleNamespace(SHAPES=[(1, 1, 1), (4, 4, 4)])
+    bench = SimpleNamespace(SHAPES=[(16, 16, 16)], FORM_SHAPES=[(1, 1, 1)])
 
-    def run(record=True):
-        return _bench._check_forms(cell, bench, harness, "NT", "bf16", {}, "the command", record)
+    def validated(shape, verdict, **extra):
+        _records.append(path, "validate", cell.kernel_id, shape, verdict, {"arch": "gfx950"}, **extra)
+
+    def run():
+        return _bench._check_required(cell, bench, harness, None, "NT", "bf16", validated)
 
     bad = None
     assert run() is False
-    add, both = {"write": "add"}, {"write": "add", "trans_c": True}
-    assert asked == [(1, {"trans_c": True}), (4, {"trans_c": True}), (4, add), (4, both)]
-    states = _records.evidence(cell)
-    assert states.pop(("NT", "bf16")) == "missing" and set(states.values()) == {"pass"} and len(states) == 3
+    trans_c, add, both = {"trans_c": True}, {"write": "add"}, {"write": "add", "trans_c": True}
+    assert asked == [(4, {}), (8, trans_c), (1, trans_c), (8, add), (8, both)]
+    assert set(_records.evidence(cell).values()) == {"pass"} and _records.validated(cell)
     bad = both
-    assert run(record=False) is True and "write=add trans_c: FAILED" in capsys.readouterr().out
-    assert _records.validated(cell, ("NT", "bf16", "write=add trans_c"))  # nothing was recorded
-    bad, bench.FORM_SHAPES = None, [(1, 1, 1)]
-    assert run() is True and "none of FORM_SHAPES is one the Cell takes" in capsys.readouterr().out
+    assert run() is True and "write=add trans_c: FAILED" in capsys.readouterr().out
+    assert not _records.validated(cell, ("NT", "bf16", "write=add trans_c"))
+    bad, harness.REQUIRED_FORMS = None, ()
+    assert run() is True and "takes no required shape in this form" in capsys.readouterr().out
 
 
 def test_a_cell_names_the_harness_of_its_variant(tmp_path):

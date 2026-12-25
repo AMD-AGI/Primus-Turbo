@@ -22,6 +22,8 @@ contract: >-
   device and one 64 MiB workspace per (device, stream). The process must already have loaded the
   ROCm runtime (importing torch does). Validated on gfx950 only.
 entry: libgemm_mxfp8_hipblaslt.so:gemm_nt
+takes:
+  out: [bf16, fp16]
 build: >-
   "$HIPCC" $ARCH_FLAGS -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -I"$COMMON/hip/hipblaslt_matmul"
   -I"$ROCM_HOME/include" src/gemm.cpp

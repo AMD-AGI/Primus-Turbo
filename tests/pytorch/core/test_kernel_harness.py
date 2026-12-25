@@ -12,11 +12,10 @@ import pytest
 import torch
 
 from primus_turbo.kernels import _records as records
+from primus_turbo.kernels.gemm._harness import _fp8
 from primus_turbo.kernels.gemm._harness import gemm as harness
 from primus_turbo.kernels.gemm._harness import gemm_fp8_tensorwise as fp8
 from primus_turbo.kernels.gemm._harness import gemm_mxfp8 as mx
-from primus_turbo.kernels.gemm._harness import gemm_mxfp8_blocked as blocked
-from primus_turbo.kernels.gemm._harness._fp8 import e4m3
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -144,13 +143,54 @@ def test_an_exception_of_the_kernel_propagates():
         ({"m": 4, "n": 4}, "NT", "bf16"),
         ({"m": 4, "n": 4, "k": 0}, "NT", "bf16"),
         ({"m": 4, "n": 4, "k": 4, "batch": 2}, "NT", "bf16"),
-        ({"m": 4, "n": 4, "k": 4}, "TT", "bf16"),
+        ({"m": 4, "n": 4, "k": 4}, "TX", "bf16"),
         ({"m": 4, "n": 4, "k": 4}, "NT", "fp8"),
     ],
 )
 def test_a_request_the_harness_does_not_define_is_refused(shape, layout, precision):
     with pytest.raises(ValueError):
         harness.inputs(shape, layout, precision)
+
+
+def _correct_in_form(layout):
+    def fn(a, b, out, write="overwrite"):
+        product = harness.reference(a, b, layout)
+        out.copy_((out.double() + product if write == "add" else product).to(out.dtype))
+
+    return fn
+
+
+@pytest.mark.parametrize(
+    "form", [{"write": "add"}, {"out": "fp32"}, {"out": "other16"}, {"write": "add", "out": "fp32"}], ids=str
+)
+@pytest.mark.parametrize("layout", ["NT", "TT"])
+def test_the_forms_of_a_call(layout, form):
+    result = harness.check(_correct_in_form(layout), SHAPE, layout, "bf16", form=form)
+    assert result["status"] == "pass", result
+    if "write" in form:  # a kernel that overwrites what it is to add to fails
+
+        def overwrites(a, b, out, write):
+            _correct(layout)(a, b, out)
+
+        assert harness.check(overwrites, SHAPE, layout, "bf16", form=form)["status"] == "fail"
+
+
+def test_a_kernel_is_called_with_the_fields_of_its_form_that_are_not_the_default():
+    seen = []
+
+    def fn(a, b, out, **form):
+        seen.append((out.dtype, form))
+        _correct_in_form("NT")(a, b, out, **form)
+
+    harness.check(fn, SHAPE, "NT", "bf16", form={"out": "fp32", "write": "overwrite"})
+    harness.check(fn, SHAPE, "NT", "fp16", form={"write": "add", "out": "other16"})
+    assert (
+        seen == [(torch.float32, {})] * 2 + [(torch.bfloat16, {"write": "add"})] * 2
+    )  # out: the tensor says it
+    with pytest.raises(ValueError):
+        harness.request(SHAPE, "NT", "fp32", form={"out": "other16"})
+    with pytest.raises(ValueError):
+        harness.request(SHAPE, "NT", "bf16", form={"write": "accumulate"})
 
 
 def test_bench_times_the_kernels_in_one_interleaved_run():
@@ -186,7 +226,7 @@ def test_fp8_operands_are_quantized_per_tensor(layout):
     a, sa, b, sb = fp8.inputs(SHAPE, layout)
     assert tuple(a.shape) == tuple(SHAPE[f] for f in fp8.LAYOUTS[layout]["a"])
     assert tuple(b.shape) == tuple(SHAPE[f] for f in fp8.LAYOUTS[layout]["b"])
-    assert a.dtype == b.dtype == e4m3(a.device)
+    assert a.dtype == b.dtype == _fp8.dtype("e4m3", a.device)
     for s in (sa, sb):
         assert s.dtype == torch.float32 and tuple(s.shape) == (1,) and float(s) > 0
     assert float(a.float().abs().max()) == torch.finfo(a.dtype).max  # the whole range of E4M3 is used
@@ -199,7 +239,7 @@ def test_fp8_operands_are_quantized_per_tensor(layout):
 def test_fp8_a_correct_kernel_passes(layout):
     result = fp8.check(_fp8_correct(layout), SHAPE, layout)
     assert result["status"] == "pass", result
-    assert float(result["metrics"]["snr_db"]) > fp8.TOLERANCE["fp8_e4m3"]["min_snr_db"] + 6
+    assert float(result["metrics"]["snr_db"]) > fp8.TOLERANCE["bf16"]["min_snr_db"] + 6
 
 
 def _fp8_wrong_kernels():
@@ -261,7 +301,8 @@ def _unblocked(x, scale):
 
 
 def _blocked_kernel(change):
-    def kernel(a, a_scale, b, b_scale, out):
+    def kernel(a, a_scale, b, b_scale, out, *, operand_format):
+        assert operand_format == "block16"
         x, y = _unblocked(a, a_scale), _unblocked(b, b_scale)
         change(x, y, out, (x @ y.T).to(out.dtype))
 
@@ -280,11 +321,11 @@ def _mx_kernel(write):
     return fn
 
 
-@pytest.mark.parametrize("out_precision", mx.OUT_PRECISIONS)
+@pytest.mark.parametrize("out_precision", mx.TAKES["out"])
 @pytest.mark.parametrize("precision", mx.PRECISIONS)
 def test_mxfp8_formats_and_outputs(precision, out_precision):
-    """Every pair of operand formats, into bf16 and fp16: a correct kernel passes, one off by 2% does not."""
-    shape, kw = {"m": 48, "n": 32, "k": 256}, {"precision": precision, "out_precision": out_precision}
+    """Every pair of operand formats, into every output: a correct kernel passes, one off by 2% does not."""
+    shape, kw = {"m": 48, "n": 32, "k": 256}, {"precision": precision, "form": {"out": out_precision}}
     a, _, b, _ = mx.inputs(shape, precision=precision)
     assert (a.dtype, b.dtype) == tuple(mx._dtype(fmt) for fmt in mx.formats(precision))
     good = mx.check(_mx_kernel(lambda out, res: out.copy_(res)), shape, **kw)
@@ -293,14 +334,15 @@ def test_mxfp8_formats_and_outputs(precision, out_precision):
 
 
 BLOCKED_SHAPE = {"m": 40, "n": 48, "k": 256}
+BLOCK16 = {"operand_format": "block16"}
 
 
 @pytest.mark.gfx1250
-@pytest.mark.parametrize("slack", [blocked.SLACK, 0])
-def test_blocked_a_correct_kernel_passes(slack):
+def test_blocked_a_correct_kernel_passes():
     kernel = _blocked_kernel(lambda x, y, out, res: out.copy_(res))
-    result = blocked.check(kernel, BLOCKED_SHAPE, slack=slack)
+    result = mx.check(kernel, BLOCKED_SHAPE, form=BLOCK16)
     assert result["status"] == "pass", result
+    assert all(result["checks"][f"no_slack.{name}"] for name in ("guard_intact", "all_finite")), result
 
 
 @pytest.mark.gfx1250
@@ -315,7 +357,7 @@ def test_blocked_a_correct_kernel_passes(slack):
     ids=["scaled", "unwritten", "short_k", "past_the_end"],
 )
 def test_blocked_a_wrong_kernel_fails(wrong):
-    assert blocked.check(_blocked_kernel(wrong), BLOCKED_SHAPE)["status"] == "fail"
+    assert mx.check(_blocked_kernel(wrong), BLOCKED_SHAPE, form=BLOCK16)["status"] == "fail"
 
 
 @pytest.mark.gfx1250
@@ -325,7 +367,7 @@ def test_blocked_operands_are_what_the_quantizers_write():
     from tests.pytorch.ref.mxfp8_ref import pack_scales, preshuffle_b16
 
     a, a_scale, b, b_scale = mx.inputs(BLOCKED_SHAPE)
-    x, x_scale, y, y_scale = blocked.arrange(a, a_scale, b, b_scale)
+    x, x_scale, y, y_scale = mx.stored((a, a_scale, b, b_scale), "block16")
     assert torch.equal(y.view(torch.uint8), preshuffle_b16(b).view(torch.uint8))
     for got, plain in ((x_scale, a_scale), (y_scale, b_scale)):
         assert torch.equal(got.view(torch.uint8), pack_scales(plain.view(torch.uint8)).view(torch.uint8))
@@ -337,5 +379,5 @@ def test_blocked_operands_are_what_the_quantizers_write():
 @pytest.mark.gfx1250
 def test_blocked_bench_times_every_kernel():
     kernel = _blocked_kernel(lambda x, y, out, res: out.copy_(res))
-    timed = blocked.bench({"one": kernel, "two": kernel}, BLOCKED_SHAPE)
+    timed = mx.bench({"one": kernel, "two": kernel}, BLOCKED_SHAPE, form=BLOCK16)
     assert set(timed) == {"one", "two"} and all(t["median_ns"] > 0 for t in timed.values())

@@ -302,10 +302,10 @@ def two_triton_cells(monkeypatch):
         )
 
     @functools.lru_cache(maxsize=None)  # set_kernel_cells clears it
-    def entry(kernel_id, layout):
+    def load(kernel_id, layout):
         if kernel_id not in fake:
-            return real_entry(kernel_id, layout)
-        return lambda a, b, out: out.copy_(a @ b.T)
+            return real_load(kernel_id, layout)
+        return (lambda a, b, out: out.copy_(a @ b.T)), None
 
     @functools.lru_cache(maxsize=None)  # set_kernel_cells clears it
     def of_backend(selection, operator, harness, backend, arch):
@@ -317,14 +317,14 @@ def two_triton_cells(monkeypatch):
             return real_supported(kernel_id, call)
         return (call.layout, call.precision) == ("NT", "bf16") and cell(kernel_id).covers(dict(call.shape))
 
-    real_cell, real_entry, real_supported = (
+    real_cell, real_load, real_supported = (
         dispatch_cells._cell,
-        dispatch_cells._entry,
+        dispatch_cells._load,
         dispatch_cells._supported,
     )
     fingerprint = dispatch_cells.source_fingerprint
     monkeypatch.setattr(dispatch_cells, "_cell", cell)
-    monkeypatch.setattr(dispatch_cells, "_entry", entry)
+    monkeypatch.setattr(dispatch_cells, "_load", load)
     monkeypatch.setattr(dispatch_cells, "_of_backend", of_backend)
     monkeypatch.setattr(dispatch_cells, "_supported", supported)
     monkeypatch.setattr(

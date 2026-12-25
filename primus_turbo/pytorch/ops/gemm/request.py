@@ -12,10 +12,13 @@ import torch
 from primus_turbo.common.device import arch_of
 from primus_turbo.kernels._dispatch_cells import aligned
 
-__all__ = ["LAYOUT", "get_gemm_logical_shape", "tune_key"]
+__all__ = ["LAYOUT", "TRANSPOSED", "get_gemm_logical_shape", "tune_key"]
 
-# (trans_a, trans_b) -> the layout as the harnesses of the Kernel Cells name it. None has a TT.
+# (trans_a, trans_b) -> the layout as the harnesses of the Kernel Cells name it, for the calls the dispatchers offer
+# the Cells. TT is left out: no Cell is offered such a call, the backends run it themselves
 LAYOUT = {(False, True): "NT", (False, False): "NN", (True, False): "TN"}
+# every pair, as the backends call a Cell's entry with it: ``run(..., layout=TRANSPOSED[trans_a, trans_b])``
+TRANSPOSED = {**LAYOUT, (True, True): "TT"}
 
 
 def get_gemm_logical_shape(

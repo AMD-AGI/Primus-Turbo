@@ -159,7 +159,7 @@ def package(tmp_path, monkeypatch):
     """A copy of the FlyDSL Cells of gfx1250 and their components, which the queries read instead of
     the package."""
     cells = [cell.path for cell in kernels.discover(arch="gfx1250")[0] if cell.backend == "flydsl"]
-    for path in (*cells, _PKG_DIR / "common/flydsl"):
+    for path in (*cells, _PKG_DIR / "common/flydsl", _PKG_DIR / "common/operand_format"):
         ignore = shutil.ignore_patterns("__pycache__", "results.jsonl")
         shutil.copytree(path, tmp_path / path.relative_to(_PKG_DIR), ignore=ignore)
     monkeypatch.setattr(_cell, "PACKAGE_ROOT", tmp_path)
@@ -185,7 +185,7 @@ def _edit(cell, **changes):
 CONTRACTS = {
     BF16: [("gemm", "gemm", "bf16")],
     MXFP8: [
-        ("gemm", "gemm_mxfp8_blocked", "mxfp8_e4m3"),
+        ("gemm", "gemm_mxfp8", "mxfp8_e4m3"),
         ("grouped_gemm", "grouped_gemm_mxfp8_blocked", "mxfp8_e4m3"),
         ("grouped_gemm", "grouped_gemm_mxfp8_blocked_variable_k", "mxfp8_e4m3"),
     ],
@@ -220,6 +220,14 @@ def test_a_missing_entry_function_reads_false(package, feature, contract):
 def test_an_archived_a_foreign_or_an_invalid_cell_reads_false(package, feature, contract, changes):
     _edit(_the_cell(package, *contract), **changes)
     assert capabilities.features("gfx1250") == _only_missing(feature)
+
+
+def test_the_mxfp8_gemm_needs_a_cell_that_reads_block16(package):
+    """A Cell of the MXFP8 GEMM that reads row-major operands is not the one the gfx1250 front end calls."""
+    cell = _the_cell(package, *CONTRACTS[MXFP8][0])
+    manifest = {key: value for key, value in cell.manifest.items() if key != "operand_format"}
+    (cell.path / "manifest.yaml").write_text(yaml.safe_dump(manifest))
+    assert capabilities.features("gfx1250") == _only_missing(MXFP8)
 
 
 @pytest.mark.parametrize("takes", [{"out": ["same", "fp32"]}, {"write": ["overwrite", "add"]}])

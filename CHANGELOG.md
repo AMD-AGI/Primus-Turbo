@@ -91,6 +91,26 @@ The entries after this section are of `main`; the operators of the branch are in
   harness can define forms of a call (`TAKES`), which a Cell lists in `takes` and is checked and recorded in one by one.
 - The bf16 variable-K Cells have one entry, `run(a, b, group_offs, group_lens, out, *, write, trans_c, cap_cu)`; the
   functions `grouped_gemm_tn*` (gfx950) and `grouped_gemm_variable_k*` (gfx1250) of their `src/entry.py` are gone.
+- The dense GEMM Cells have one entry each, `run`, which their tests, their benchmark, auto-tune and the backends of
+  `gemm` and `gemm_fp8` call, for example `run(a, b, out, *, layout, write="overwrite")`. The functions `gemm_nt`,
+  `gemm_nn`, `gemm_tn`, `gemm_into`, `gemm_fp8_nt`, `gemm_fp8_nn`, `gemm_fp8_tn` and `gemm_fp8_into` of the Triton
+  Cells, and `gemm_nt` and `gemm_nt_into` of the gfx1250 FlyDSL ones, are gone. What the `*_into` functions took
+  beyond their harness is now in the harnesses, so it is checked and recorded as the rest: the layout TT, adding into
+  `out`, an output of another dtype, E5M2 operands and one of each format, and the `[n, m]` output of the blockwise
+  FP8 GEMM. A harness that states its `OPERANDS` holds its Cells to that signature in `python -m primus_turbo.kernels
+  check`; `python -m primus_turbo.kernels new` writes it.
+- The harness `gemm_mxfp8_blocked` is gone: the MXFP8 Cell of gfx1250 is a Cell of `gemm_mxfp8` that reads its operands
+  in `block16` (`operand_format` in its manifest). How MXFP8 operands are stored, the shape of their scales, alignment,
+  packing and unpacking, is defined once, in `primus_turbo/common/operand_format/mx.py`;
+  `primus_turbo.common.mxfp8.mx1250_operands_ok` is its `is_block16`.
+- The Triton GEMM Cells share the origami tile ranking and the AMD compiler knob helpers, which each had a copy of
+  (nine and twelve copies), as the component `common/triton/gemm_host`.
+- The evidence of a Cell counts per architecture, and includes the shapes its harness requires (`REQUIRED`, and
+  `REQUIRED_FORMS` for the other forms) for every layout, precision and form it claims; a required shape that a Cell
+  does not take is recorded as such. `python -m primus_turbo.kernels evidence` answers per architecture (`-v`: per
+  claim).
+- Auto-tune: a native Cell whose build fails is not built again in that process, and one warning says why. The TURBO
+  backend of MXFP8 `gemm_fp8` on gfx950 then runs the kernel compiled into the package, as without auto-tune.
 - `grouped_gemm`, bf16 weight gradient: the FLYDSL backend of gfx950 no longer takes a call whose transposed
   output has 4 GiB or more, which its 32-bit offsets do not reach. The first write of a step into `main_grad`
   (`grad_ownership.begin_step`) stores instead of adding only where the kernel cannot change between two writes: with

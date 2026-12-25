@@ -17,7 +17,8 @@ and precision to the Cell's results.jsonl.
 import primus_turbo.pytorch  # noqa: F401  loads the extension that provides the baselines
 from primus_turbo.kernels import _bench
 
-PRECISIONS = ("fp8_e4m3",)
+PRECISIONS = ("fp8_e4m3",)  # timed; the others are checked on the shapes the harness requires
+CHECK_ONLY_PRECISIONS = ("fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
 SHAPES = [  # (m, n, k)
     (2048, 4096, 4096),  # Llama-3 8B at 2048 tokens: attention projections
     (2048, 14336, 4096),  # MLP up

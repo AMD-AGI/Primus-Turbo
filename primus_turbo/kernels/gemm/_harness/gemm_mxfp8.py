@@ -6,67 +6,69 @@
 
 """MXFP8 GEMM harness: ``out[m, n] = (a * sa) @ (b * sb).T`` with OCP MX block scales.
 
-Kernel signature (``frameworks: [pytorch]``, ``abi: python``)::
+A Cell has one entry (``frameworks: [pytorch]``, ``abi: python``)::
 
-    fn(a, a_scale, b, b_scale, out) -> None
+    run(a, a_scale, b, b_scale, out, *, operand_format="row_major", write="overwrite") -> None
 
-``a`` ``[m, k]`` and ``b`` ``[n, k]`` are 2-D FP8 torch tensors on one
-GPU; ``a_scale`` ``[m, k / 32]`` and ``b_scale`` ``[n, k / 32]`` are ``torch.float8_e8m0fnu``
-tensors on the same GPU, one power of two per row and block of ``BLOCK`` (32) consecutive
-elements along ``k``: the stored FP8 values of a block times ``2 ** (bits - 127)`` are the real
-ones. ``k`` is a multiple of 32. ``out`` is bf16 or fp16, preallocated and overwritten. The kernel is
-enqueued on torch's current stream and does not synchronize. Quantizing is not part of the
-operator: the kernel gets operands that are MXFP8 already. One layout, NT.
+``a`` ``[m, k]`` and ``b`` ``[n, k]`` are 2-D FP8 torch tensors on one GPU; ``a_scale`` and ``b_scale`` are
+``torch.float8_e8m0fnu`` tensors on the same GPU, one power of two per row and block of 32 consecutive elements along
+``k``: the stored FP8 values of a block times ``2 ** (bits - 127)`` are the real ones. ``k`` is a multiple of 32.
+``out`` is preallocated. The kernel is enqueued on torch's current stream and does not synchronize. Quantizing is not
+part of the operator: the kernel gets operands that are MXFP8 already. One layout, NT.
 
 The precision names the formats of ``a`` and ``b``: ``mxfp8_e4m3``, ``mxfp8_e5m2``, or
 ``mxfp8_e5m2xe4m3`` for an E5M2 ``a`` with an E4M3 ``b``, which the hybrid format gives the backward.
 
-Correctness (``check``): the reference is the same product in fp64 from the same FP8 operands and
-scales, so the quantization error is not in it and the bounds are those of a bf16 or fp16 result
-(``gemm/_harness/gemm.py``); ``out`` is handed over filled with NaN between two guard regions
-that must come back untouched.
+The forms of a call are ``TAKES``, the default of each field first; how a Cell declares and is held to them is said
+in ``gemm.py``:
 
-Timing (``bench``): the protocol of ``gemm/_harness/gemm.py`` (``gemm-latency-v1``), with the
-five arguments of this signature.
+``operand_format``  how the operands are stored, defined in ``primus_turbo/common/operand_format/mx.py``; a key of its
+                    own in the manifest. ``row_major``: scales ``[rows, k / 32]``. ``block16``: codes in 16x16 blocks
+                    and packed scales, ``n`` a multiple of 16 and ``k`` of 128; the rows of ``a`` past ``m`` in its
+                    last block must not change the result; ``a``, ``b`` and ``out`` start at a multiple of 16 bytes
+``write``           ``overwrite``: every element of ``out`` is replaced; ``add``: ``out = round(out + fp32 product)``
+``out``             its dtype. Not an argument: the entry sees the tensor
+
+The reference is the same product in fp64 from the row-major FP8 operands and scales, before they are packed, so the
+quantization error is not in it. Checks, bounds and timing are those of ``_dense.py``; an fp32 ``out`` is held to the
+bounds of fp16: the scaled dot products of the hardware round, so the sum is not accurate to fp32. ``block16`` operands
+are checked twice, with the storage their quantizers allocate after them and without it, and the rows past ``m`` hold NaN.
 
 The constants below are literals: ``python -m primus_turbo.kernels check`` reads them without
-importing this module, and holds the manifests of the Cells of this operator to them.
+importing this module, and holds the manifests and the entries of the Cells of this contract to them.
 """
 
+from primus_turbo.common.operand_format import mx
+from primus_turbo.kernels.gemm._harness import _dense, _fp8
 from primus_turbo.kernels.gemm._harness import gemm as _gemm
 
 FIELDS = ("m", "n", "k")
+OPERANDS = ("a", "a_scale", "b", "b_scale", "out")
 LAYOUTS = {
     "NT": {"a": ("m", "k"), "b": ("n", "k")},  # out = a @ b.T, the forward of a linear layer
 }
 PRECISIONS = ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp8_e5m2xe4m3", "mxfp8_e4m3xe5m2")
-OUT_PRECISIONS = ("bf16", "fp16")  # the bounds are those of gemm.py for the output
-PROTOCOL = {
-    "name": "gemm-latency-v1",
-    "warmup_calls": 5,
-    "target_batch_ns": 2000000,
-    "min_batch": 3,
-    "max_batch": 200,
-    "rounds": 9,
-    "order": "interleaved, reversed every other round",
+TAKES = {
+    "operand_format": ("row_major", "block16"),
+    "write": ("overwrite", "add"),
+    "out": ("bf16", "fp16", "fp32"),
 }
-BLOCK = 32  # elements along k that share one scale
+# (m, n, k): whole tiles; edges in m and n with k an odd multiple of 128; k much longer than the output; k that is no
+# multiple of 128
+REQUIRED = ((256, 512, 1024), (1000, 784, 1152), (128, 256, 8192), (512, 256, 1056))
+REQUIRED_FORMS = ((256, 512, 1024), (1000, 784, 1152))
+TOLERANCE = _dense.FP8_TOLERANCE  # by the precision of out
+PROTOCOL = _dense.PROTOCOL
+BLOCK = mx.MX_BLOCK  # elements along k that share one scale
 FORMATS = ("e4m3", "e5m2")
 FP8_MAX = {"e4m3": 448.0, "e5m2": 57344.0}  # the largest finite value
 TOP_EXPONENT = {"e4m3": 8, "e5m2": 15}  # of the top binade
 E8M0_BIAS = 127
 
 
-def _precision(precision):
-    if precision not in PRECISIONS:
-        raise ValueError(f"precision must be one of {list(PRECISIONS)}, not {precision!r}")
-
-
 def formats(precision):
     """``(format of a, format of b)`` of ``mxfp8_<a>`` or ``mxfp8_<a>x<b>``."""
-    _precision(precision)
-    names = precision.removeprefix("mxfp8_").split("x")
-    return names[0], names[-1]
+    return _fp8.formats(precision, PRECISIONS)
 
 
 def _dtype(fmt):
@@ -75,18 +77,13 @@ def _dtype(fmt):
     return {"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}[fmt]
 
 
-def _out(out_precision):
-    if out_precision not in OUT_PRECISIONS:
-        raise ValueError(f"out is one of {list(OUT_PRECISIONS)}, not {out_precision!r}")
-    return out_precision
-
-
-def _shape(shape, layout):
-    dims = _gemm._dims(shape, layout) if layout in LAYOUTS else None
-    if dims is None:
-        raise ValueError(f"layout must be one of {list(LAYOUTS)}, not {layout!r}")
-    if shape["k"] % BLOCK:
-        raise ValueError(f"k is a multiple of {BLOCK}, not {shape['k']}")
+def _shape(shape, layout, operand_format=mx.ROW_MAJOR):
+    dims = _dense.dims_of(shape, layout, LAYOUTS, FIELDS)
+    n_step, k_step = (mx.BLOCK, mx.K_STEP) if operand_format == mx.BLOCK16 else (1, BLOCK)
+    if shape["n"] % n_step or shape["k"] % k_step:
+        raise ValueError(
+            f"{operand_format}: n is a multiple of {n_step} and k of {k_step}, not {shape['n']} and {shape['k']}"
+        )
     return dims
 
 
@@ -110,7 +107,7 @@ def quantize(x, fmt="e4m3"):
 
 
 def dequantize(x_fp8, scale):
-    """The real values, in fp64, of an MXFP8 operand."""
+    """The real values, in fp64, of a row-major MXFP8 operand."""
     import torch
 
     factor = torch.exp2(scale.view(torch.uint8).double() - E8M0_BIAS)
@@ -118,16 +115,12 @@ def dequantize(x_fp8, scale):
 
 
 def inputs(shape, layout="NT", precision="mxfp8_e4m3", seed=0, device=None):
-    """The operands ``(a, a_scale, b, b_scale)`` of one shape: normally distributed values whose
+    """The row-major operands ``(a, a_scale, b, b_scale)`` of one shape: normally distributed values whose
     magnitude varies from block to block, quantized per block. The same arguments give the same
-    operands."""
+    operands. ``stored`` gives them in another format."""
     import torch
 
-    fmt_a, fmt_b = formats(precision)
-    device = torch.device("cuda" if device is None else device)
-    a_dims, b_dims = _shape(shape, layout)
-    g = torch.Generator(device=device)
-    g.manual_seed(seed * 1000003 + shape["m"] * 10007 + shape["n"] * 101 + shape["k"])
+    g, device = _fp8.seeded(shape, seed, device)
 
     def operand(dims, fmt):
         rows, k = dims
@@ -135,115 +128,75 @@ def inputs(shape, layout="NT", precision="mxfp8_e4m3", seed=0, device=None):
         spread = torch.randint(-3, 4, (rows, k // BLOCK), generator=g, device=device)
         return quantize(x * torch.exp2(spread.float()).repeat_interleave(BLOCK, dim=1), fmt)
 
-    a, a_scale = operand(a_dims, fmt_a)
-    b, b_scale = operand(b_dims, fmt_b)
-    return a, a_scale, b, b_scale
+    operands = []
+    for dims, fmt in zip(_shape(shape, layout), formats(precision)):
+        operands += operand(dims, fmt)
+    return tuple(operands)
+
+
+def stored(operands, operand_format, slack=mx.SLACK):
+    """Row-major ``(a, a_scale, b, b_scale)`` as ``operand_format`` stores them, ``slack`` bytes after the codes."""
+    if operand_format == mx.ROW_MAJOR:
+        return operands
+    a, a_scale, b, b_scale = operands
+    return mx.pack_codes(a, slack), mx.pack_scales(a_scale), mx.pack_codes(b, slack), mx.pack_scales(b_scale)
 
 
 def reference(a, a_scale, b, b_scale, layout="NT"):
-    """``(a * sa) @ (b * sb).T`` in fp64 from the MXFP8 operands."""
+    """``(a * sa) @ (b * sb).T`` in fp64 from the row-major operands."""
     return dequantize(a, a_scale) @ dequantize(b, b_scale).T
 
 
-def compare(out, ref, precision="mxfp8_e4m3", out_precision="bf16"):
-    """The checks and metrics of one output against its reference."""
-    _precision(precision)
-    _out(out_precision)
-    return _gemm.compare(out, ref, out_precision)
+def compare(out, ref, precision="bf16"):
+    """The checks and metrics of one output of ``precision`` against its reference."""
+    return _dense.compare(out, ref, TOLERANCE[precision])
 
 
-def check(fn, shape, layout="NT", precision="mxfp8_e4m3", seed=20261222, device=None, out_precision="bf16"):
-    """Run ``fn`` on the operands of ``shape`` and compare it with the reference.
+def check(fn, shape, layout="NT", precision="mxfp8_e4m3", form=None, seed=20261222, device=None):
+    """Run ``fn`` on the operands of ``shape``, in one form, and compare it with the reference.
 
     Returns ``{"status": "pass" | "fail", "checks": {...}, "metrics": {...}, "observations": {...}}``;
     an exception of the kernel propagates."""
-    import torch
-
-    _out(out_precision)
+    whole = _dense.form_of(form, TAKES)
+    _shape(shape, layout, whole["operand_format"])
     operands = inputs(shape, layout, precision, seed, device)
-    ref = reference(*operands, layout)
-    m, n = shape["m"], shape["n"]
-    device = operands[0].device
-    buf, out = _gemm.guarded_out(m, n, out_precision, device)
-    fn(*operands, out)
-    torch.cuda.synchronize(device)
-    checks, metrics = compare(out, ref, precision, out_precision)
-    checks = {"guard_intact": _gemm.guard_intact(buf, m * n), **checks}
-    _, again = _gemm.guarded_out(m, n, out_precision, device)
-    fn(*operands, again)
-    torch.cuda.synchronize(device)
-    return {
-        "status": "pass" if all(checks.values()) else "fail",
-        "checks": checks,
-        "metrics": metrics,
-        "observations": {
-            "bitwise_repeatable": bool(torch.equal(out.view(torch.int16), again.view(torch.int16)))
-        },
-    }
+    ref, results = reference(*operands, layout), []
+    for slack in (mx.SLACK, 0) if whole["operand_format"] == mx.BLOCK16 else (0,):
+        given = stored(operands, whole["operand_format"], slack)
+        results.append(_dense.check(fn, given, ref, whole["out"], form, TAKES, TOLERANCE, seed))
+    result = results[0]
+    if len(results) > 1:
+        checks = {f"no_slack.{name}": ok for name, ok in results[1]["checks"].items()}
+        result["checks"].update(checks)
+        result["status"] = "pass" if all(result["checks"].values()) else "fail"
+    return result
 
 
-def _time_batch(fn, operands, out, calls):
-    import torch
-
-    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(calls):
-        fn(*operands, out)
-    end.record()
-    end.synchronize()
-    return int(start.elapsed_time(end) * 1e6 / calls)
+def bench(fns, shape, layout="NT", precision="mxfp8_e4m3", form=None, seed=7, device=None):
+    """Time the kernels ``{name: fn}`` on the same operands, in one form, in one interleaved run (``_dense.bench``)."""
+    whole = _dense.form_of(form, TAKES)
+    _shape(shape, layout, whole["operand_format"])
+    operands = stored(inputs(shape, layout, precision, seed, device), whole["operand_format"])
+    return _dense.bench(fns, operands, shape, whole["out"], form, TAKES, PROTOCOL)
 
 
-def bench(fns, shape, layout="NT", precision="mxfp8_e4m3", seed=7, device=None, out_precision="bf16"):
-    """Time the kernels ``{name: fn}`` on the same operands in one interleaved run.
-
-    Returns ``{name: {"median_ns", "p25_ns", "p75_ns", "samples_ns", "batch"}}`` per call. Check the
-    kernels first: this function does not look at what they compute."""
-    import torch
-
-    p = PROTOCOL
-    operands = inputs(shape, layout, precision, seed, device)
-    device = operands[0].device
-    dtype = _gemm._dtype(_out(out_precision))
-    outs = {name: torch.empty((shape["m"], shape["n"]), dtype=dtype, device=device) for name in fns}
-    order, batch = sorted(fns), {}
-    for name in order:
-        for _ in range(p["warmup_calls"]):
-            fns[name](*operands, outs[name])
-        torch.cuda.synchronize(device)
-        estimate = max(_time_batch(fns[name], operands, outs[name], p["min_batch"]), 1)
-        batch[name] = max(p["min_batch"], min(p["max_batch"], p["target_batch_ns"] // estimate))
-    samples = {name: [] for name in order}
-    for r in range(p["rounds"]):
-        for name in order if r % 2 == 0 else order[::-1]:
-            samples[name].append(_time_batch(fns[name], operands, outs[name], batch[name]))
-    stats = {}
-    for name in order:
-        s = sorted(samples[name])
-        stats[name] = {
-            "median_ns": _gemm._quantile(s, 0.5),
-            "p25_ns": _gemm._quantile(s, 0.25),
-            "p75_ns": _gemm._quantile(s, 0.75),
-            "samples_ns": samples[name],
-            "batch": batch[name],
-        }
-    return stats
-
-
-def request(shape, layout="NT", precision="mxfp8_e4m3", contiguous=True):
+def request(shape, layout="NT", precision="mxfp8_e4m3", contiguous=True, form=None):
     """One call without its data, as a Cell's ``supports`` function receives it: the layout, the
-    precision, the shape fields, and whether both operands are contiguous."""
-    _precision(precision)
-    _shape(shape, layout)
-    return {"layout": layout, "precision": precision, **shape, "contiguous": bool(contiguous)}
+    precision, the shape fields, whether both operands are contiguous, and the fields of its form."""
+    formats(precision)
+    form = _dense.form_of(form, TAKES)
+    _shape(shape, layout, form["operand_format"])
+    return {"layout": layout, "precision": precision, **shape, "contiguous": bool(contiguous), **form}
 
 
-supported = _gemm.supported
+def supported(cell, request):
+    return _dense.supported(cell, request, FIELDS, TAKES)
+
 
 # The C signature of a native entry (``abi: c``): ``a`` ``[m, k]`` and ``b`` ``[n, k]`` are dense
 # row-major FP8 device buffers, ``a_scale`` ``[m, k / 32]`` and ``b_scale`` ``[n, k / 32]``
 # dense row-major E8M0 device buffers, ``out`` a preallocated ``[m, n]``. ``a_format`` and
-# ``b_format`` are indices into FORMATS, ``out_precision`` one into OUT_PRECISIONS. The work is
+# ``b_format`` are indices into FORMATS, ``out_precision`` one into NATIVE_OUT. The work is
 # enqueued on ``stream`` and not synchronized. Returns 0, 1 (an argument is wrong) or 2 (outside
 # the contract), nothing written in either case, or another value for a failure at run time;
 # ``error`` gets a message.
@@ -252,13 +205,13 @@ NATIVE_SIGNATURE = (
     "const void *b_scale, int64_t m, int64_t n, int64_t k, int32_t a_format, "
     "int32_t b_format, int32_t out_precision, void *stream, char *error, int64_t error_size)"
 )
+NATIVE_OUT = ("bf16", "fp16")
 
 
 def bind_native(function, cell, name="entry"):
-    """``fn(a, a_scale, b, b_scale, out)``, the kernel signature of this operator, for the C
-    function of a Cell's native entry. The binding checks the tensors (``ValueError``, nothing
-    written) and passes their addresses and torch's current stream. A nonzero status becomes
-    ``ValueError`` (outside the contract) or ``RuntimeError`` (a failure)."""
+    """``fn(a, a_scale, b, b_scale, out)``, the kernel signature of this contract for row-major operands and an ``out``
+    that is overwritten, for the C function of a Cell's native entry. The binding checks the tensors (``ValueError``,
+    nothing written) and passes their addresses and torch's current stream (``_dense.native_call``)."""
     import ctypes
 
     import torch
@@ -266,13 +219,16 @@ def bind_native(function, cell, name="entry"):
     function.restype = ctypes.c_int32
     function.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 3
     function.argtypes += [ctypes.c_int32] * 3 + [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int64]
-    label = f"{cell.kernel_id} (NT)"
-    e8m0, error_size = torch.float8_e8m0fnu, 512
-    operands = {}  # (dtype of a, dtype of b) -> their codes
+    layout, e8m0 = _dense.native_layout(cell, name, LAYOUTS), torch.float8_e8m0fnu
+    label = f"{cell.kernel_id} ({layout})"
+    codes = {}  # (dtype of a, dtype of b) -> their codes
     for precision in cell.precisions:
         fmt_a, fmt_b = formats(precision)
-        operands[_dtype(fmt_a), _dtype(fmt_b)] = (FORMATS.index(fmt_a), FORMATS.index(fmt_b))
-    results = {_gemm._dtype(p): code for code, p in enumerate(OUT_PRECISIONS)}
+        codes[_dtype(fmt_a), _dtype(fmt_b)] = (FORMATS.index(fmt_a), FORMATS.index(fmt_b))
+    written = [p for p in NATIVE_OUT if p in cell.takes.get("out", TAKES["out"][:1])]
+    results = {_dense.dtype(p): NATIVE_OUT.index(p) for p in written}
+    dims_of = _dense.native_dims(label, LAYOUTS[layout]["a"], LAYOUTS[layout]["b"])
+    call = _dense.native_call(label, function)
 
     def fn(a, a_scale, b, b_scale, out):
         tensors = (a, b, out, a_scale, b_scale)
@@ -280,36 +236,20 @@ def bind_native(function, cell, name="entry"):
             raise ValueError(f"{label}: a, b, out and the two scales are 2-D torch tensors")
         if not a.is_cuda or any(t.device != a.device for t in tensors):
             raise ValueError(f"{label}: the operands, the scales and out are on one GPU")
-        codes, result = operands.get((a.dtype, b.dtype)), results.get(out.dtype)
-        if codes is None or result is None:
-            raise ValueError(f"{label}: takes {list(cell.precisions)} into {list(OUT_PRECISIONS)}")
+        operands, result = codes.get((a.dtype, b.dtype)), results.get(out.dtype)
+        if operands is None or result is None:
+            raise ValueError(f"{label}: takes {list(cell.precisions)} into {written}")
         if a_scale.dtype != e8m0 or b_scale.dtype != e8m0:
             raise ValueError(f"{label}: a_scale and b_scale are float8_e8m0fnu")
         if not all(t.is_contiguous() for t in tensors):
             raise ValueError(f"{label}: a, b, out and the two scales are contiguous")
-        (m, k), n = a.shape, b.shape[0]
-        if b.shape[1] != k or k % BLOCK or min(m, n, k) < 1:
-            raise ValueError(f"{label}: a is [m, k] and b [n, k] with k a multiple of {BLOCK}")
-        if tuple(a_scale.shape) != (m, k // BLOCK) or tuple(b_scale.shape) != (n, k // BLOCK):
-            raise ValueError(f"{label}: a_scale is [m, k / {BLOCK}] and b_scale [n, k / {BLOCK}]")
-        if tuple(out.shape) != (m, n):
-            raise ValueError(f"{label}: out is [m, n] = [{m}, {n}], not {tuple(out.shape)}")
-        error = ctypes.create_string_buffer(error_size)
-
-        def call():
-            return function(
-                a.data_ptr(), b.data_ptr(), out.data_ptr(), a_scale.data_ptr(), b_scale.data_ptr(),
-                m, n, k, *codes, result, torch.cuda.current_stream(a.device).cuda_stream, error, error_size,
-            )  # fmt: skip
-
-        if torch.cuda.current_device() == a.device.index:
-            status = call()
-        else:  # the C function works on the calling thread's current device
-            with torch.cuda.device(a.device):
-                status = call()
-        if status:
-            message = f"{label}: status {status}: {error.value.decode(errors='replace')}"
-            raise ValueError(message) if status in (1, 2) else RuntimeError(message)
+        m, n, k = dims_of(a, b, out)
+        if k % BLOCK or a_scale.shape != (m, k // BLOCK) or b_scale.shape != (n, k // BLOCK):
+            raise ValueError(
+                f"{label}: k is a multiple of {BLOCK}, a_scale is [m, k / {BLOCK}] and b_scale [n, k / {BLOCK}]"
+            )
+        scales = a_scale.data_ptr(), b_scale.data_ptr()
+        call(a.device, a.data_ptr(), b.data_ptr(), out.data_ptr(), *scales, m, n, k, *operands, result)
 
     fn.__name__ = "gemm_mxfp8_nt"
     return fn

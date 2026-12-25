@@ -53,12 +53,12 @@ def test_matches_the_reference(shape):
     assert result["status"] == "pass", result
 
 
-@pytest.mark.parametrize("out_precision", harness.OUT_PRECISIONS)
+@pytest.mark.parametrize("out_precision", ["bf16", "fp16"])
 @pytest.mark.parametrize("precision", CELL.precisions)
 @pytest.mark.parametrize("shape", [(256, 256, 512), (272, 1008, 640), (2048, 4096, 4096)], ids=str)
 def test_every_format_and_output(shape, precision, out_precision):
     m, n, k = shape
-    result = harness.check(ENTRY, {"m": m, "n": n, "k": k}, precision=precision, out_precision=out_precision)
+    result = harness.check(ENTRY, {"m": m, "n": n, "k": k}, precision=precision, form={"out": out_precision})
     assert result["status"] == "pass", result
 
 

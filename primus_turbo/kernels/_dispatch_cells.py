@@ -39,7 +39,7 @@ its manifest and its records, whatever its technology.
 import functools
 import math
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple, Type, Union
+from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple, Type, Union
 
 import torch
 
@@ -81,7 +81,7 @@ def set_kernel_cells(cells: Union[None, bool, Iterable[str]]) -> None:
         _setting = True if cells else None
     else:
         _setting = tuple(cells) or None
-    for cached in (_cell, _lacks, _of_backend, _supported, _technologies):
+    for cached in (_cell, _lacks, _load, _entry, _of_backend, _supported, _technologies):
         getattr(cached, "cache_clear", lambda: None)()
     AutoKernelDispatcher.clear_all_caches()  # a tuned winner may be a Cell that is no longer on
 
@@ -167,23 +167,23 @@ def _usable(cell, arch: str) -> bool:
 
 
 @functools.lru_cache(maxsize=None)
-def _lacks(kernel_id: str, claim: tuple) -> Optional[str]:
+def _lacks(kernel_id: str, claim: tuple, arch: str) -> Optional[str]:
     """Why a Cell is a candidate for the calls of a claim only when it is named, or None for one that is without:
-    their correctness is on record for the source it has now, and it can be loaded here."""
+    their correctness on this architecture is on record for the source it has now, and it can be loaded here."""
     from primus_turbo import kernels
     from primus_turbo.kernels import _records as records
 
     cell = _cell(kernel_id)
-    if not records.validated(cell, claim):
-        return f"no passing correctness record for {' '.join(claim)} with its current source"
+    if not records.validated(cell, claim, arch):
+        return f"no passing correctness record for {' '.join(claim)} on {arch} with its current source"
     if not kernels.available(cell):
         return "its native code is not built and cannot be built here"
     return None
 
 
-def _automatic(kernel_id: str, claim: tuple) -> bool:
-    """Whether a Cell may be a candidate for the calls of a claim without being named."""
-    reason = _lacks(kernel_id, claim)
+def _automatic(kernel_id: str, call: Call) -> bool:
+    """Whether a Cell may be a candidate for a call without being named."""
+    reason = _lacks(kernel_id, call.claim, call.arch)
     if reason is not None:
         logger.warning(f"Kernel Cell {kernel_id} is not a candidate: {reason}.", once=True)
     return reason is None
@@ -235,11 +235,34 @@ def _harness_of(kernel_id: str):
 
 
 @functools.lru_cache(maxsize=None)
-def _entry(kernel_id: str, layout: str):
+def _load(kernel_id: str, layout: str) -> Tuple[Optional[Callable], Optional[Exception]]:
+    """``(entry, None)`` of a Cell, imported, or built and loaded; ``(None, why)`` when that failed. Tried once per
+    process: a build that failed takes as long to fail again. ``set_kernel_cells`` forgets it."""
     from primus_turbo import kernels
 
-    cell = _cell(kernel_id)
-    return kernels.entry(cell, layout.lower() if layout.lower() in cell.entries else None)
+    try:
+        return kernels.entry(_cell(kernel_id), layout), None
+    except Exception as e:  # noqa: BLE001 -- raised where the Cell was to run, a warning where it was to compete
+        return None, e
+
+
+def _entry(kernel_id: str, layout: str) -> Callable:
+    entry, error = _load(kernel_id, layout)
+    if error is not None:
+        raise error
+    return entry
+
+
+def _loads(kernel_id: str, layout: str) -> bool:
+    """Whether a Cell can compete: one that does not load is left out, with one warning."""
+    error = _load(kernel_id, layout)[1]
+    if error is not None:
+        logger.warning(
+            f"Kernel Cell {kernel_id} does not compete in this process, it cannot be loaded: "
+            f"{type(error).__name__}: {error}",
+            once=True,
+        )
+    return error is None
 
 
 @functools.lru_cache(maxsize=None)
@@ -304,18 +327,23 @@ class Cells:
         harness = _cell(kernel_id).harness
         return next((c for c in calls if self.harness_of(c) == harness and _supported(kernel_id, c)), None)
 
-    def candidates(self, selection, backend: str, calls: Tuple[Call, ...]) -> Tuple[str, ...]:
+    def candidates(self, selection, backend: str, calls: Tuple[Call, ...]) -> Iterator[str]:
         """Kernel IDs of the Cells of a technology that take a call, in the backend's order. Those that are not named
-        need correctness evidence for it."""
+        need correctness evidence for it, and have to load."""
         if selection is None or not calls:
-            return ()
-        found = []
+            return
         harness, arch = self.harness_of(calls[0]), calls[0].arch
         for kernel_id in _of_backend(selection, self.operator, harness, backend, arch):
             call = self.wording(kernel_id, calls)
-            if call is not None and (selection is not True or _automatic(kernel_id, call.claim)):
-                found.append(kernel_id)
-        return tuple(found)
+            if call is None:
+                continue
+            if selection is not True or (_automatic(kernel_id, call) and _loads(kernel_id, call.layout)):
+                yield kernel_id
+
+    def _competing(self, selection, backend: str, calls: Tuple[Call, ...]) -> List[str]:
+        """The :meth:`candidates` that auto-tune can time: a named one that does not load is left out as well."""
+        found = self.candidates(selection, backend, calls)
+        return [k for k in found if selection is True or _loads(k, self.wording(k, calls).layout)]
 
     def cell_backend(self, kernel_id: str) -> Type[KernelBackend]:
         """One Cell as an implementation the dispatcher can time, record and run."""
@@ -383,9 +411,9 @@ class Cells:
             def select(cls, **kwargs) -> Optional[Type[KernelBackend]]:
                 selection = kernel_cells()
                 if selection is not None:
-                    found = cells.candidates(selection, technology, cells.calls(**kwargs))
-                    if found:
-                        return cells.cell_backend(found[0])
+                    found = next(cells.candidates(selection, technology, cells.calls(**kwargs)), None)
+                    if found is not None:
+                        return cells.cell_backend(found)
                 return cls.always(**kwargs)
 
             @classmethod
@@ -416,15 +444,15 @@ class Cells:
         """What auto-tune times for a call: every implementation that takes it, once and by itself. What each backend
         runs while Cells are off, and each Cell of :func:`tune_selection`, those of a technology without a backend
         included. An existing kernel that runs a Cell already in the race (it was migrated to it) is not timed a
-        second time. ``pinned``: ``backends`` is the one backend the user pinned, which competes alone and whatever
-        its ``autotune`` flag."""
+        second time; it stays when that Cell cannot be loaded here (its own build failed). ``pinned``: ``backends`` is
+        the one backend the user pinned, which competes alone and whatever its ``autotune`` flag."""
         selection = tune_selection()
         calls = self.calls(**kwargs) if selection is not None else ()
         candidates = []
         for entry in backends.values():
             if not entry.autotune and not pinned:
                 continue
-            found = self.candidates(selection, entry.impl.technology, calls)
+            found = self._competing(selection, entry.impl.technology, calls)
             always = entry.impl.always(**kwargs)
             if always is not None and always.kernel_id(**kwargs) not in found:
                 candidates.append(always)
@@ -436,7 +464,7 @@ class Cells:
             ):
                 if technology not in registered:
                     candidates += [
-                        self.cell_backend(k) for k in self.candidates(selection, technology, calls)
+                        self.cell_backend(k) for k in self._competing(selection, technology, calls)
                     ]
         return candidates
 
@@ -461,6 +489,8 @@ class Cells:
         return None if None in reasons else "; or ".join(dict.fromkeys(reasons))
 
     def _refusal(self, cell, call: Call) -> Optional[str]:
+        from primus_turbo.kernels import _cell as cells
+
         if call.arch not in cell.archs:
             return f"it is for {', '.join(cell.archs)}, this GPU is {call.arch or 'not identified'}"
         if cell.status != "active":
@@ -471,8 +501,9 @@ class Cells:
             return f"it has the layouts {cell.layouts}, the call is {call.layout}"
         if call.precision not in cell.precisions:
             return f"it takes {cell.precisions}, the call is {call.precision}"
-        for field, value in call.form:
-            if value not in cell.takes.get(field, ()):
+        for field, values in cells.form_values(cell).items():
+            value = dict(call.form).get(field, values[0])
+            if value not in cell.takes.get(field, values[:1]):
                 return f"it does not take {field}={value}"
         if not cell.covers(dict(call.shape)):
             shape = ", ".join(f"{field}={value}" for field, value in call.shape)
@@ -504,8 +535,13 @@ class Cells:
         reasons = []
         for cell in cells:
             reason = self.refusal(cell.kernel_id, **kwargs)
-            if reason is None and selection is True:
-                reason = _lacks(cell.kernel_id, self.wording(cell.kernel_id, self.calls(**kwargs)).claim)
+            if reason is None:
+                call = self.wording(cell.kernel_id, self.calls(**kwargs))
+                reason = _lacks(cell.kernel_id, call.claim, call.arch) if selection is True else None
+                error = None if reason else _load(cell.kernel_id, call.layout)[1]
+                reason = reason or (
+                    f"it cannot be loaded: {type(error).__name__}: {error}" if error else None
+                )
             reasons.append(f"{cell.kernel_id}: {reason}")
         return f"None of its Kernel Cells takes the call: {'; '.join(reasons)}."
 

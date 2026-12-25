@@ -13,8 +13,8 @@ committed; ``harness`` is a hash of the harness that judged it, and ``build`` na
 ran, for a Cell with native code. Both hashes are of what runs: a comment, a docstring, the wrapping of
 a line or the description in a manifest is not in them (``_code``), so editing one keeps the records.
 
-``evidence(cell)`` reads the records back: which of the Cell's claims have a passing correctness
-record for the source and the harness of today.
+``evidence(cell, arch)`` reads the records back: which of the Cell's claims have passing correctness
+records of that architecture for the source and the harness of today, on every shape the harness requires.
 """
 
 import fnmatch
@@ -37,7 +37,9 @@ from primus_turbo.kernels._cell import (
     CellError,
     _yaml,
     form_name,
+    form_values,
     forms,
+    harness_components,
     harness_constants,
     harness_modules,
     harness_path,
@@ -52,6 +54,8 @@ from primus_turbo.kernels._cell import (
 # shape: the operator's fields  environment: environment()      result: what the harness returned
 # `python -m primus_turbo.kernels check` holds every line of a results.jsonl to these.
 KINDS, REQUIRED = RECORD_KINDS, RECORD_KEYS
+# The status of a ``validate`` record that says a shape is outside what the Cell takes: nothing ran.
+UNSUPPORTED = "unsupported"
 # The keys of a manifest that say something about a Cell and change nothing in what it does or claims.
 NOT_IN_THE_HASH = ("description", "provenance", "parent", "owner", "status", "tests", "benchmarks")
 _ARCH_OF_CAPABILITY = {(9, 4): "gfx942", (9, 5): "gfx950", (12, 5): "gfx1250"}
@@ -155,48 +159,69 @@ def source_hash(cell_dir, root=None):
 
 
 def harness_hash(cell):
-    """sha256 over the harness that judges a Cell (``_harness/<harness>.py`` and the modules beside
-    it that it imports, directly or through another): what "correct" and the operands of a call mean. None for a Cell without one.
-    """
+    """sha256 over the harness that judges a Cell (``_harness/<harness>.py``, the modules beside it and the components
+    that it imports, directly or through another): what "correct" and the operands of a call mean. None for a Cell
+    without one."""
     names = harness_modules(cell.root, cell.operator, cell.harness)
     if not names:
         return None
+    files = {name: harness_path(cell.root, cell.operator, name) for name in names}
+    for component in harness_components(cell.root, cell.operator, cell.harness):
+        shared, _ = _component_files(component, cell.root)
+        files.update((f"{COMMON}/{p.relative_to(cell.root / COMMON).as_posix()}", p) for p in shared)
     digest = hashlib.sha256()
-    for name in sorted(names):
-        text = _code.code(harness_path(cell.root, cell.operator, name))
-        digest.update(name.encode() + b"\0" + hashlib.sha256(text).digest())
+    for name in sorted(files):
+        digest.update(name.encode() + b"\0" + hashlib.sha256(_code.code(files[name])).digest())
     return digest.hexdigest()
 
 
-def evidence(cell):
-    """``{claim: state}`` for what a Cell claims, from the ``validate`` records of its ``results.jsonl``. A claim is
-    ``(layout, precision)``, and ``(layout, precision, form)`` for each form of a call other than the default one
-    (``form_name``): what is on record for one says nothing about another. Only records of the Cell's current
-    source and current harness count; the latest one of each shape does.
+def evidence(cell, arch=None):
+    """``{claim: state}`` for what a Cell claims on an architecture (default: its only one), from the ``validate``
+    records of its ``results.jsonl``. A claim is ``(layout, precision)``, and ``(layout, precision, form)`` for each form
+    of a call other than the default one (``form_name``): what is on record for one says nothing about another. Only
+    records of that architecture, of the Cell's current source and of its current harness count; the latest one of each
+    shape does.
 
-    ``pass``    every shape on record passed        ``fail``     one of them did not
-    ``stale``   there are records, of other code    ``missing``  there is none"""
+    ``pass``     every shape on record passed, and with them all that the harness requires (``REQUIRED``, for a form
+                 beside the first ``REQUIRED_FORMS``), except the ones on record as not supported by the Cell
+    ``fail``     one of them did not pass
+    ``partial``  a required shape is not on record
+    ``stale``    there are records, of other code        ``missing``  there is none"""
+    if arch is None:
+        if len(cell.archs) != 1:
+            raise ValueError(f"{cell.kernel_id} is for {cell.archs}: evidence is of one architecture")
+        arch = cell.archs[0]
     source, harness = source_hash(cell.path, cell.root), harness_hash(cell)
+    constants = harness_constants(cell.root, cell.operator, cell.harness)[0] or {}
+    names = form_names(cell)
+    required = {
+        name: constants.get("REQUIRED_FORMS" if i else "REQUIRED", ()) for i, name in enumerate(names)
+    }
     states = {
         _claim(layout, p, form): "missing"
         for layout in cell.layouts or [None]
         for p in cell.precisions
-        for form in form_names(cell)
+        for form in names
     }
     path, latest = cell.path / RESULTS, {}
     for line in path.read_text(encoding="utf-8").splitlines() if path.is_file() else []:
         record = json.loads(line)
         claim = _claim(record.get("layout"), record.get("precision"), record.get("form"))
-        if record["kind"] != "validate" or claim not in states:
+        if record["kind"] != "validate" or claim not in states or record["environment"].get("arch") != arch:
             continue
         if record["source"] == source and record.get("harness") == harness:
-            latest[claim, json.dumps(record["shape"], sort_keys=True)] = record["result"]["status"]
+            latest.setdefault(claim, {})[_shape_key(record["shape"])] = record["result"]["status"]
         else:
             states[claim] = "stale"
-    for claim in {claim for claim, _ in latest}:
-        passed = all(status == "pass" for (c, _), status in latest.items() if c == claim)
-        states[claim] = "pass" if passed else "fail"
+    for claim, of_shape in latest.items():
+        results = set(of_shape.values()) - {UNSUPPORTED}
+        lacking = [s for s in required[claim[2] if len(claim) > 2 else ""] if _shape_key(s) not in of_shape]
+        states[claim] = "fail" if results - {"pass"} else "partial" if lacking or not results else "pass"
     return states
+
+
+def _shape_key(shape):
+    return json.dumps(shape, sort_keys=True)
 
 
 def _claim(layout, precision, form):
@@ -204,18 +229,20 @@ def _claim(layout, precision, form):
 
 
 def form_names(cell):
-    """The names of the forms a Cell claims (``""``: the default one)."""
-    constants, _ = harness_constants(cell.root, cell.operator, cell.harness)
-    known = (constants or {}).get("TAKES")
+    """The names of the forms a Cell claims (``""``: the default one), the one its benchmark times first."""
+    known = form_values(cell)
     return [form_name(not_default(form, known)) for form in forms(cell)]
 
 
-def validated(cell, claim=None):
+def validated(cell, claim=None, arch=None):
     """Whether a claim of a Cell, or without one every claim, has passing correctness evidence for its current
-    source."""
+    source on an architecture, or without one on each of the Cell's."""
     try:
-        states = evidence(cell)
-        return states.get(claim) == "pass" if claim is not None else set(states.values()) == {"pass"}
+        for one in [arch] if arch else cell.archs:
+            states = evidence(cell, one)
+            if (states.get(claim) != "pass") if claim is not None else (set(states.values()) != {"pass"}):
+                return False
+        return True
     except (OSError, ValueError, KeyError, TypeError, AttributeError):  # a damaged file is no evidence
         return False
 

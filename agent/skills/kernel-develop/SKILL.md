@@ -85,6 +85,11 @@ Each step is a question to answer before moving on.
    - Where the harness has `TAKES`, `takes` in the manifest names the forms of a call that the entry runs beside
      the default. Claim a form only when the kernel has it: a missing one costs a candidate, a wrong one fails
      its check. An argument the harness does not define is not callable from production.
+   - Where the harness states `OPERANDS`, the entry is one function, `run`: the operands by position, then
+     `layout` and the fields of the forms you claim by keyword (`check` says what is missing). No second entry
+     for what the harness has no form for: ask for the form in the harness instead (a PR of its own).
+   - Operands stored in another order than row-major (`operand_format` in the manifest) use the definition in
+     `common/operand_format`; do not copy its shapes or packing into the Cell.
    - Declare a kernel that needs no framework object `frameworks: [independent]`, so that PyTorch
      and JAX can both bind it. Autograd, operators and XLA registration stay in the frontends.
    - A native `build` writes to `$OUT` and links with `-fvisibility=hidden -Wl,-Bsymbolic`. Without

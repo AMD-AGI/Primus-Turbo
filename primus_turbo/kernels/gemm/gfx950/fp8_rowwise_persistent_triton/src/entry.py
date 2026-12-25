@@ -4,79 +4,36 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The entries of the Cell: check the operands against the contract, then launch."""
+"""The entry of the Cell, ``run``: check the call against the contract, then launch."""
 
 import torch
 
 from .gemm_kernel import launch
 
-E4M3 = torch.float8_e4m3fn
-DTYPES = (E4M3, torch.float8_e5m2)  # of gemm_fp8_into
-OUT_DTYPES = (torch.bfloat16, torch.float16)  # of gemm_fp8_into
+DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+OUT_DTYPES = (torch.bfloat16, torch.float16)
 MAX_DIM = 16777216  # the upper end of every range in the manifest's shapes
+TRANSPOSED = {"NT": (False, True), "NN": (False, False), "TN": (True, False), "TT": (True, True)}  # a, b
 
 
-def gemm_fp8_nt(
+def run(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
     b: torch.Tensor,
     b_scale_inv: torch.Tensor,
     out: torch.Tensor,
+    *,
+    layout: str,
 ) -> None:
-    """``out[m, n] = a_scale_inv[:, None] * b_scale_inv * (a[m, k] @ b[n, k].T)`` on torch's current stream.
-    See ``contract`` in the manifest.
+    """``out[m, n] = a_scale_inv[:, None] * b_scale_inv * (op(a) @ op(b))`` on torch's current stream, ``op`` a
+    transposition where ``layout`` has a T. See ``contract`` in the manifest.
 
-    Raises ValueError for operands outside the contract; nothing is written then."""
-    _launch_e4m3(a, a_scale_inv, b, b_scale_inv, out, False, True)
-
-
-def gemm_fp8_nn(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    out: torch.Tensor,
-) -> None:
-    """``out[m, n] = a_scale_inv[:, None] * b_scale_inv * (a[m, k] @ b[k, n])``.
-    Otherwise as ``gemm_fp8_nt``."""
-    _launch_e4m3(a, a_scale_inv, b, b_scale_inv, out, False, False)
-
-
-def gemm_fp8_tn(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    out: torch.Tensor,
-) -> None:
-    """``out[m, n] = a_scale_inv[:, None] * b_scale_inv * (a[k, m].T @ b[k, n])``.
-    Otherwise as ``gemm_fp8_nt``."""
-    _launch_e4m3(a, a_scale_inv, b, b_scale_inv, out, True, False)
-
-
-def gemm_fp8_into(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    out: torch.Tensor,
-    trans_a: bool = False,
-    trans_b: bool = True,
-) -> None:
-    """The same product written to ``out`` for any transpositions: ``op`` a transposition where its flag is
-    set (both may be), operands of E4M3 or E5M2, also one of each, and an ``out`` of bfloat16 or
-    float16. Otherwise as ``gemm_fp8_nt``."""
-    _check(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b)
-    launch(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b)
-
-
-def _launch_e4m3(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b):
-    _check(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b)
-    if a.dtype != E4M3 or b.dtype != E4M3:
-        raise ValueError(f"a and b must be {E4M3}, not {a.dtype} and {b.dtype}")
-    if out.dtype != torch.bfloat16:
-        raise ValueError(f"out must be bfloat16, not {out.dtype}")
-    launch(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b)
+    Raises ValueError for a call outside the contract; nothing is written then."""
+    flags = TRANSPOSED.get(layout)
+    if flags is None:
+        raise ValueError(f"layout must be one of {list(TRANSPOSED)}, not {layout!r}")
+    _check(a, a_scale_inv, b, b_scale_inv, out, *flags)
+    launch(a, a_scale_inv, b, b_scale_inv, out, *flags)
 
 
 def _check(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b):

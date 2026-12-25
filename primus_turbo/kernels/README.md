@@ -64,7 +64,13 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    its native binding, layouts, precisions, the compatibility check, reference, bounds and timing. Where
    one product can be asked for in several forms (add to `out`, an fp32 or a transposed `out`), it
    lists them in `TAKES`: a Cell runs them through one entry, names the ones it has in `takes`, and is
-   checked and recorded in each.
+   checked and recorded in each. A harness that states its `OPERANDS` names that entry: `run`, the
+   operands by position, then by keyword `layout` where the Cell has several and each field it takes
+   more than the default of; `check` holds the Cell to it, and its tests, its benchmark, auto-tune and
+   the operator all call it. How operands are stored, where an operator has several orders, is defined
+   once in [`common/operand_format`](../common/operand_format/mx.py); a Cell names the one it reads
+   (`operand_format`). The harness also says on which shapes every Cell is checked (`REQUIRED`, and
+   `REQUIRED_FORMS` for the other forms), and the evidence of a Cell counts per architecture.
    It may read manifests, but imports no Cell, holds no kernel algorithm and does not choose which
    Cell runs: that is the operator's dispatch. It changes in a PR of its own that records every Cell it judges again. Changed timing
    gets a new protocol name, and times of different protocols are not compared. A bug found in one

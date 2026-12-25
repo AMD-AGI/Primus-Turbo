@@ -31,7 +31,7 @@ SHAPES = [  # (m, n, k)
     (2048, 128256, 4096),  # a vocabulary projection
     (1000, 3000, 500),  # no dimension a multiple of a tile
 ]
-_TRANS = {"NT": (False, True), "NN": (False, False), "TN": (True, False)}
+_TRANS = {"NT": (False, True), "NN": (False, False), "TN": (True, False), "TT": (True, True)}
 
 
 def baselines(layout):
@@ -44,6 +44,8 @@ def baselines(layout):
     def torch_matmul(a, b, out):
         torch.matmul(a.t() if trans_a else a, b.t() if trans_b else b, out=out)
 
+    if layout == "TT":  # the production hipBLASLt GEMM takes no TT
+        return {"torch_matmul": torch_matmul}
     return {"hipblaslt": hipblaslt, "torch_matmul": torch_matmul}
 
 

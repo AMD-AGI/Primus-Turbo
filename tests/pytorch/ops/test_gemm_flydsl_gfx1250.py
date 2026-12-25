@@ -32,7 +32,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 if is_gfx1250():
-    from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import gemm_nt
+    from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import run
 
 DEV, BF16 = "cuda", torch.bfloat16
 KERNEL = "gemm/gfx1250/bf16_nt_tdm_flydsl"
@@ -81,7 +81,7 @@ def test_kernel_bitwise(M, N, K):
     a, b = _int_operands(M, N, K)
     buf = torch.full((M + 2 * GUARD, N), float("nan"), dtype=BF16, device=DEV)
     out = buf[GUARD : GUARD + M]
-    gemm_nt(a, b, out)
+    run(a, b, out)
     ref = (a.double() @ b.double().T).to(BF16)
     torch.cuda.synchronize()
     assert torch.equal(out, ref)
@@ -100,7 +100,7 @@ def test_op_pinned(M, N, K):
     assert rows == [("GEMMKernelDispatcher", "FLYDSL", "user", KERNEL)]
     torch.testing.assert_close(out.float(), a.float() @ b.float().T, **get_tolerances(BF16))
     direct = torch.empty_like(out)
-    gemm_nt(a, b, direct)
+    run(a, b, direct)
     assert torch.equal(out, direct)
 
 

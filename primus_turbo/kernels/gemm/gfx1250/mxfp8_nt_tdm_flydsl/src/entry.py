@@ -11,8 +11,8 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""The entries of gemm/gfx1250/mxfp8_nt_tdm_flydsl: checks, configuration, compilation and launch. See ``contract`` in
-the manifest."""
+"""``run``, the entry of gemm/gfx1250/mxfp8_nt_tdm_flydsl, and ``launch`` under it: checks, configuration, compilation
+and launch. See ``contract`` in the manifest."""
 
 import functools
 
@@ -20,13 +20,15 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
+from primus_turbo.common.operand_format import mx
+
 from .config import MXGemmConfig, pick_config
 from .kernel import WMMA_K, _launch_gemm_mxfp8
 
 _E8M0 = (torch.uint8, torch.float8_e8m0fnu)
 _NAMES = ("a", "b", "a_scale", "b_scale", "out")
 MAX_DIM = 1 << 24
-MAX_N = (1 << 21) - 16
+WRITES = ("overwrite", "add")
 
 _COMPILED: dict = {}  # (constexprs, GPU) -> compiled launcher
 # Host plans: a call signature -> (launcher, its int arguments, its constexprs with the GPU, the bytes of storage after b the config
@@ -102,7 +104,29 @@ def _tail_safe(cfg: MXGemmConfig, K: int, a, b) -> tuple:
     return cfg._replace(kpair=1, num_buffers=min(4, 2 * cfg.num_buffers), persist=False), None
 
 
-def gemm_nt_into(
+def run(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    operand_format: str,
+    write: str = "overwrite",
+) -> None:
+    """``out[m, n] = (a * a_scale) @ (b * b_scale).T`` on torch's current stream, of operands in ``block16``
+    (``common/operand_format/mx.py``), into bfloat16 or float32; with ``write="add"`` ``out = round(out + product)``.
+    See ``contract`` in the manifest.
+
+    Raises ValueError for a call outside the contract; nothing is written then."""
+    if operand_format != mx.BLOCK16 or write not in WRITES:
+        raise ValueError(
+            f"operand_format must be {mx.BLOCK16!r} and write one of {list(WRITES)}, not {operand_format!r} and {write!r}"
+        )
+    launch(a, a_scale, b, b_scale, out, write == "add")
+
+
+def launch(
     a: torch.Tensor,
     a_scale: torch.Tensor,
     b: torch.Tensor,
@@ -111,8 +135,8 @@ def gemm_nt_into(
     accumulate: bool = False,
     config: MXGemmConfig | None = None,
 ) -> None:
-    """``out[M, N] (+)= (a * a_scale) @ (b * b_scale)^T`` into bf16 or fp32; ``accumulate``: ``out = round(out + fp32
-    result)``. ``config`` overrides the static pick of the shape."""
+    """``run`` with ``accumulate`` for ``write="add"``, and a ``config`` that overrides the static pick of the shape,
+    which the tests use."""
     dev = a.get_device()
     key = (
         (config, accumulate, dev, a.shape, a.stride(), a.dtype),
@@ -146,9 +170,11 @@ def gemm_nt_into(
     fp8 = torch.float8_e4m3fn
     if a.dtype != fp8 or b.dtype != fp8 or not a.is_contiguous() or not b.is_contiguous():
         raise ValueError("a and b must be float8_e4m3fn and dense (16x16 blocks)")
-    if K % WMMA_K or N % 16:
-        raise ValueError(f"k ({K}) must be a multiple of {WMMA_K} and n ({N}) of 16 (b in 16x16 blocks)")
-    want = tuple((-(-rows // 32), K // WMMA_K, 32, 4) for rows in (M, N))
+    if K % mx.K_STEP or N % mx.BLOCK:
+        raise ValueError(
+            f"k ({K}) must be a multiple of {mx.K_STEP} and n ({N}) of {mx.BLOCK} (b in 16x16 blocks)"
+        )
+    want = tuple(mx.scale_shape(rows, K, mx.BLOCK16) for rows in (M, N))
     if (tuple(a_scale.shape), tuple(b_scale.shape)) != want or not (
         a_scale.is_contiguous() and b_scale.is_contiguous()
     ):
@@ -204,16 +230,3 @@ def gemm_nt_into(
         if len(_PLANS) >= _MAX_PLANS:
             _PLANS.clear()
         _PLANS[key] = (fn, ints, const, slack)
-
-
-def gemm_nt(
-    a: torch.Tensor, a_scale: torch.Tensor, b: torch.Tensor, b_scale: torch.Tensor, out: torch.Tensor
-) -> None:
-    """The harness's call: ``out[m, n] = (a * a_scale) @ (b * b_scale).T``, bfloat16."""
-    if out.dtype != torch.bfloat16 or not out.is_contiguous():
-        raise ValueError(
-            f"out must be a contiguous bfloat16 tensor, not {out.dtype} with strides {out.stride()}"
-        )
-    if min(out.shape) < 1 or out.shape[1] > MAX_N:
-        raise ValueError(f"m and n are at least 1 and n at most {MAX_N}, got out {tuple(out.shape)}")
-    gemm_nt_into(a, a_scale, b, b_scale, out)

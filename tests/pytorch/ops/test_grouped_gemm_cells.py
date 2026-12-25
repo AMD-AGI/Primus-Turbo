@@ -222,10 +222,12 @@ def test_auto_tune_times_the_cell_and_keeps_the_winner_on_disk(timings, trans_c)
 def test_the_evidence_is_that_of_the_form_of_the_call(monkeypatch):
     """A Cell whose transposed calls are not on record stays a candidate for the others."""
     real = records.validated
-    monkeypatch.setattr(records, "validated", lambda cell, claim=None: claim[2:] == () and real(cell, claim))
+    monkeypatch.setattr(
+        records, "validated", lambda cell, claim, arch: claim[2:] == () and real(cell, claim, arch)
+    )
     dispatch_cells.set_kernel_cells(None)  # what is known of the records
     for trans_c, want in ((False, (CELL,)), (True, ())):
-        assert VARIABLE_K.candidates(True, "flydsl", _calls(trans_c)) == want
+        assert tuple(VARIABLE_K.candidates(True, "flydsl", _calls(trans_c))) == want
 
 
 def test_who_may_store(monkeypatch):

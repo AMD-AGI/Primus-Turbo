@@ -24,6 +24,8 @@ Code shared across Primus-Turbo. Two kinds of things live here:
 | `hip/hipblaslt_matmul` | One hipBLASLt matmul with optional operand scales: descriptors, algorithm heuristic and launch (hipblaslt_matmul.h), and the handle, workspace and C error reporting of a library that runs outside a framework (standalone.h) |
 | `hip/quantization` | The HIP quantizers and dequantizers of FP8, MXFP8, MXFP4 and MXFP6, the stochastic rounding seed, and the layout shuffles of scales and weights (quantization.h) |
 | `hip/transpose` | The transpose of a 2-D tensor on the device (transpose.h) |
+| `operand_format` | How the operands of the MXFP8 GEMMs are stored (mx.py): `row_major` and gfx1250's `block16`, the shape of their scales, alignment and the storage after an operand, packing, unpacking and the check of a call; a Cell names the one it reads (`operand_format` in its manifest) |
+| `triton/gemm_host` | Host-side helpers of the persistent Triton GEMMs: origami's analytical ranking of tiles, with a descriptor of the GPU of its own without origami (origami_select.py), the AMD compiler knobs set for a launch (knobs.py), and the architecture of the current GPU (arch.py); which tiles and knobs a kernel uses stays in its Cell |
 | `triton/grouped_rows` | Row operations around a grouped GEMM: clearing the rows of the output that belong to no group, and moving the weight gradients of a megatron-style merge |
 | `triton/quantization` | The Triton quantizers with one scale per block of 128, for the operands of the blockwise FP8 GEMMs |
 
@@ -34,7 +36,7 @@ change to one rebuilds, and may change, every HIP kernel.
 
 ```text
 primus_turbo/common/
-  <technology>/<component>/        # e.g. flydsl/buffer_ops, hip/mfma, triton/layout
+  <technology>/<component>/        # e.g. flydsl/buffer_ops, hip/mfma, triton/layout; operand_format/ is of none
     component.yaml                 # owner, description; optional common_deps, provenance
     __init__.py                    # a docstring only; so that the component is packaged
     <module>.py ...                # imported as primus_turbo.common.<technology>.<component>.<module>

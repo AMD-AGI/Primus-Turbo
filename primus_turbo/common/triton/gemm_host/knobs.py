@@ -4,11 +4,10 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""AMDGPU Triton compiler knob helpers.
+"""AMDGPU Triton compiler knob helpers: the knobs of a kernel, set for its launch and restored after it.
 
-Copied from ``primus_turbo/common/triton/tuning/triton_knobs_helper.py`` (see ``provenance`` in the manifest):
-which compiler knobs a kernel is built with is part of its performance strategy, so the Cell keeps
-its own copy. Changed: ``is_gfx950`` comes from the Cell.
+Migrated from ``primus_turbo/triton/utils/triton_knobs_helper.py`` (see ``provenance`` in ``component.yaml``). Which
+scope a kernel launches in is decided in its Kernel Cell. Changed: ``is_gfx950`` comes from ``arch.py``.
 """
 
 import contextlib

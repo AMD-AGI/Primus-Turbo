@@ -94,11 +94,18 @@ GlobalBackendManager.set_auto_tune(True)
 TIMES.update({NEW: 1.0, "legacy/hipblaslt": 2.0})
 seen["no evidence"] = call(128)
 
-cell, shape = kernels.by_id(NEW), {"m": 128, "n": 256, "k": 512}
-verdict = harness.check(kernels.entry(cell), shape, device=None if ON_GPU else "cpu")
-_records.append(cell.path, "validate", NEW, shape, verdict, _records.environment(), layout="NT", precision="bf16")
+cell, verdicts = kernels.by_id(NEW), []
+for dims in ((128, 256, 512), *harness.REQUIRED):  # what `bench --record` does with the shapes the harness requires
+    shape = dict(zip(harness.FIELDS, dims))
+    if harness.supported(cell, harness.request(shape)):
+        verdict = harness.check(kernels.entry(cell), shape, device=None if ON_GPU else "cpu")
+        verdicts.append(verdict["status"])
+    else:
+        verdict = {"status": _records.UNSUPPORTED}
+    where = _records.environment()
+    _records.append(cell.path, "validate", NEW, shape, verdict, where, layout="NT", precision="bf16")
 _dispatch_cells.set_kernel_cells(None)  # what was read of the records, and the winners, are per process
-seen["verdict"] = verdict["status"]
+seen["verdicts"] = verdicts
 
 seen["first"], seen["again"], seen["other m"] = call(128), call(128), call(256)
 D._cache.clear()  # as in the next process
@@ -123,7 +130,7 @@ import torch
 CALLS = []
 
 
-def gemm_nt(a, b, out):
+def run(a, b, out):
     if a.shape[0] != 128:
         raise ValueError(f"m is 128, not {a.shape[0]}")
     CALLS.append(tuple(out.shape))
@@ -181,7 +188,7 @@ def test_a_cell_for_one_shape_joins_by_its_directory_alone(tmp_path, where, tech
     assert chosen["default"][:2] == ("legacy/hipblaslt", "default") and seen["default"]["timed"] == []
     # auto-tune: no candidate without a passing correctness record for its source
     assert new not in seen["no evidence"]["timed"] and chosen["no evidence"][0] == "legacy/hipblaslt"
-    assert seen["verdict"] == "pass"
+    assert len(seen["verdicts"]) >= 2 and set(seen["verdicts"]) == {"pass"}
     # with one it is timed for M = 128, wins there, and is remembered in this process and for the next
     assert {new, "legacy/hipblaslt"} <= set(seen["first"]["timed"])
     assert chosen["first"][:2] == chosen["again"][:2] == chosen["next process"][:2] == (new, "autotune")

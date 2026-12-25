@@ -16,16 +16,31 @@ yours** in technology, precision and layout.
 ## Contracts
 
 A Cell implements one harness, a module of [`_harness/`](_harness/__init__.py). Its docstring is the contract:
-signature, operands, reference, tolerances, timing.
+the entry, operands, forms, reference, tolerances, the shapes every Cell is checked on, timing.
 
-| Harness | Operands | Layouts |
-|---|---|---|
-| `gemm` | bf16, fp16, fp32 | NT, NN, TN |
-| `gemm_fp8_tensorwise`, `gemm_fp8_rowwise`, `gemm_fp8_blockwise` | FP8 E4M3 with fp32 scales | NT, NN, TN |
-| `gemm_mxfp8` | MXFP8, row-major | NT |
-| `gemm_mxfp8_blocked` | MXFP8 as the gfx1250 quantizers store it | NT |
+| Harness | Operands | Layouts | Forms (`TAKES`, the default first) |
+|---|---|---|---|
+| `gemm` | bf16, fp16, fp32 | NT, NN, TN, TT | `write`: overwrite, add; `out`: same, fp32, other16 |
+| `gemm_fp8_tensorwise` | FP8 E4M3, E5M2 or one of each, a float32 scale per tensor | NT, NN, TN, TT | `write`; `out`: bf16, fp16, fp32 |
+| `gemm_fp8_rowwise` | the same, a scale per row of a and of b | NT, NN, TN, TT | `out`: bf16, fp16 |
+| `gemm_fp8_blockwise` | the same, a scale per block of 128 | NT, NN, TN | `out`: bf16, fp16; `trans_c` |
+| `gemm_mxfp8` | MXFP8, E4M3, E5M2 or one of each | NT | `operand_format`: row_major, block16; `write`; `out`: bf16, fp16, fp32 |
 
-MXFP6, MXFP4 and adding into an existing output have no harness, so no Cells yet. A new contract is a PR of its own.
+**One entry.** A Python Cell has one function, `run`, which its tests, its benchmark, auto-tune and the backends of
+`turbo.ops` all call: the harness's `OPERANDS` by position, then by keyword `layout` if the Cell has several, and each
+field of `TAKES` it takes more than the default of (`run(a, b, out, *, layout, write="overwrite")`). The dtype of
+`out` says the `out` field. The manifest lists the forms the Cell takes in `takes`, and the operand format it reads in
+`operand_format`; `check` holds the signature of `run` to them. A native Cell has a C symbol per layout, bound by the
+harness in the default form.
+
+**Operand formats** are defined once, in [`common/operand_format`](../../common/operand_format/mx.py): `block16`, the
+order gfx1250's MXFP8 GEMMs read and its quantizers write, with the shape of its scales, its alignment, the storage after
+an operand, packing and unpacking.
+
+**Evidence** of a Cell is per architecture: every layout, precision and form it claims, checked on the shapes of the
+harness's `REQUIRED` (in its first form) and `REQUIRED_FORMS` (in the others); `bench` checks them before it times.
+
+MXFP6 and MXFP4 have no harness, so no Cells yet. A new contract is a PR of its own.
 
 ## Adding a Cell
 

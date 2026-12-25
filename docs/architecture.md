@@ -100,8 +100,9 @@ code that has already chosen:
 ```python
 from primus_turbo import kernels
 
-gemm_nt = kernels.entry("gemm/gfx950/bf16_persistent_triton", "nt")
+gemm_nt = kernels.entry("gemm/gfx950/bf16_persistent_triton", "NT")   # its run, the layout bound
 gemm_nt(a, w, out)                                    # the contract is in the Cell's manifest
+gemm_nt(a, w, out_fp32, write="add")                  # a form the manifest lists in takes
 ```
 
 **Work on a kernel.** `python -m primus_turbo.kernels` is the tool: `list`, `new`, `check`,

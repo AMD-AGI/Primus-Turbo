@@ -11,6 +11,8 @@
 Needs one gfx942 GPU, torch and triton; skipped with the reason otherwise.
 """
 
+import functools
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -22,16 +24,13 @@ if tuple(torch.cuda.get_device_capability()) != (9, 4):
     pytest.skip("this Cell is written for gfx942", allow_module_level=True)
 
 from primus_turbo.kernels.gemm._harness import gemm as harness  # noqa: E402
-from primus_turbo.kernels.gemm.gfx942.bf16_persistent_triton.src.entry import (  # noqa: E402
-    gemm_into,
-    gemm_nn,
-    gemm_nt,
-    gemm_tn,
-)
+from primus_turbo.kernels.gemm.gfx942.bf16_persistent_triton.src.entry import run  # noqa: E402
 
-ENTRY = {"NT": gemm_nt, "NN": gemm_nn, "TN": gemm_tn}
-LAYOUTS = tuple(ENTRY)
+LAYOUTS = ("NT", "NN", "TN", "TT")
 PRECISIONS = ("bf16", "fp16")
+FORMS = [
+    {"write": write, "out": out} for write in ("overwrite", "add") for out in ("same", "fp32", "other16")
+]
 LO, HI = 1, 16777216  # the claimed range of m, n and k
 BIG = 16384
 
@@ -77,12 +76,28 @@ def _dtype(precision):
     return {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[precision]
 
 
+def _entry(layout):
+    return functools.partial(run, layout=layout)
+
+
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("precision", PRECISIONS)
 @pytest.mark.parametrize("shape", SHAPES, ids=_name)
 def test_matches_the_reference(shape, precision, layout):
     m, n, k = shape
-    result = harness.check(ENTRY[layout], {"m": m, "n": n, "k": k}, layout, precision)
+    result = harness.check(_entry(layout), {"m": m, "n": n, "k": k}, layout, precision)
+    assert result["status"] == "pass", result
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("precision", PRECISIONS)
+@pytest.mark.parametrize("form", FORMS, ids=lambda f: f"{f['write']}-{f['out']}")
+@pytest.mark.parametrize("shape", [(300, 520, 100), (513, 1025, 3585)], ids=_name)
+def test_forms(shape, form, precision, layout):
+    """Every form the Cell takes: out overwritten or added to, in the dtype of the operands, fp32 or the other 16-bit
+    one."""
+    m, n, k = shape
+    result = harness.check(_entry(layout), {"m": m, "n": n, "k": k}, layout, precision, form=form)
     assert result["status"] == "pass", result
 
 
@@ -90,57 +105,40 @@ def test_matches_the_reference(shape, precision, layout):
 @pytest.mark.parametrize("precision", PRECISIONS)
 @pytest.mark.parametrize("shape", [(300, 520, 100), (512, 768, 128)], ids=_name)
 def test_operands_that_are_views(shape, precision, layout):
-    """Strided, transposed-storage, misaligned and expanded operands, and a strided output."""
+    """Strided, transposed-storage, misaligned and expanded operands, and a strided output, overwritten and added to."""
     m, n, k = shape
     dtype = _dtype(precision)
     a, b = harness.inputs({"m": m, "n": n, "k": k}, layout, precision, seed=3)
+    ref = harness.reference(a, b, layout)
 
-    def run(a, b, out=None):
+    def check(a, b, out=None, write="overwrite"):
         out = torch.full((m, n), float("nan"), dtype=dtype, device=a.device) if out is None else out
-        ENTRY[layout](a, b, out)
+        before = out.double().nan_to_num() if write == "add" else 0
+        run(a, b, out, layout=layout, write=write)
         torch.cuda.synchronize()
-        checks, metrics = harness.compare(out, harness.reference(a, b, layout), precision)
+        checks, metrics = harness.compare(out, ref + before, precision)
         assert all(checks.values()), (checks, metrics)
 
     wide_a = torch.zeros((2 * a.shape[0], 3 * a.shape[1]), dtype=dtype, device=a.device)
     wide_a[::2, ::3] = a
-    run(wide_a[::2, ::3], b)  # a with steps in both dimensions
-    run(a, b.t().contiguous().t())  # each operand stored transposed
-    run(a.t().contiguous().t(), b)
+    check(wide_a[::2, ::3], b)  # a with steps in both dimensions
+    check(a, b.t().contiguous().t())  # each operand stored transposed
+    check(a.t().contiguous().t(), b)
     shifted = torch.zeros(a.numel() + 1, dtype=dtype, device=a.device)
     shifted[1:] = a.reshape(-1)
-    run(shifted[1:].view_as(a), b)  # a base pointer that is not 16-element aligned
-    run(a[:1].expand_as(a), b)  # an expanded a
-    run(a, b[:, :1].expand_as(b))  # an expanded b
+    check(shifted[1:].view_as(a), b)  # a base pointer that is not 16-element aligned
+    for x, y in ((a[:1].expand_as(a), b), (a, b[:, :1].expand_as(b))):  # an expanded operand
+        out = torch.full((m, n), float("nan"), dtype=dtype, device=a.device)
+        run(x, y, out, layout=layout)
+        torch.cuda.synchronize()
+        checks, metrics = harness.compare(out, harness.reference(x, y, layout), precision)
+        assert all(checks.values()), (checks, metrics)
     wide_out = torch.full((m, 2 * n), float("nan"), dtype=dtype, device=a.device)
-    run(a, b, wide_out[:, ::2])  # a strided output
+    check(a, b, wide_out[:, ::2])  # a strided output
     assert torch.isnan(wide_out[:, 1::2]).all()  # and nothing written between its elements
-
-
-@pytest.mark.parametrize("trans", [(False, True), (False, False), (True, False), (True, True)])
-@pytest.mark.parametrize("beta", [0.0, 1.0])
-@pytest.mark.parametrize("out_precision", ["bf16", "fp16", "fp32"])
-@pytest.mark.parametrize("precision", PRECISIONS)
-@pytest.mark.parametrize("shape", [(300, 520, 100), (513, 1025, 3585)], ids=_name)
-def test_gemm_into(shape, precision, out_precision, beta, trans):
-    """Any transpositions, an output in a dtype of its own, overwritten or accumulated into."""
-    m, n, k = shape
-    trans_a, trans_b = trans
-    a, b = harness.inputs({"m": m, "n": n, "k": k}, "NT", precision, seed=5)
-    dtype = _dtype(out_precision)
-    torch.manual_seed(1)
-    before = torch.randn((m, n), device=a.device).mul_(k**0.5).to(dtype)
-    wide = torch.full((m, 2 * n), 7.0, dtype=dtype, device=a.device)
-    wide[:, ::2] = before if beta else float("nan")
-    x = a.t().contiguous() if trans_a else a
-    y = b if trans_b else b.t().contiguous()
-    gemm_into(x, y, wide[:, ::2], trans_a, trans_b, beta)
-    torch.cuda.synchronize()
-    reference = harness.reference(a, b, "NT") + (before.double() if beta else 0)
-    # the accumulation is in fp32; an fp32 output is held to it, not to the operands' precision
-    checks, metrics = harness.compare(wide[:, ::2], reference, out_precision)
-    assert all(checks.values()), (checks, metrics)
-    assert (wide[:, 1::2] == 7.0).all()  # nothing between the elements of a strided output
+    wide_out[:, ::2] = 1.0
+    check(a, b, wide_out[:, ::2], write="add")  # added to
+    assert torch.isnan(wide_out[:, 1::2]).all()
 
 
 def _operands(m=64, n=48, k=32, dtype=torch.bfloat16, device="cuda"):
@@ -150,31 +148,15 @@ def _operands(m=64, n=48, k=32, dtype=torch.bfloat16, device="cuda"):
     return a, b, out
 
 
-def test_gemm_into_refuses():
-    a, b, out = _operands()
-    for what, args in {
-        "another beta": (a, b, out, False, True, 0.5),
-        "mixed operands": (a, b.half(), out),
-        "an fp32 operand": (a.float(), b, out),
-        "an fp64 output": (a, b, out.double()),
-        "an output of another shape": (a, b, out[:, :-1], False, True, 1.0),
-        "flags that do not fit the shapes": (a, b, out, True, True),
-    }.items():
-        with pytest.raises(ValueError):
-            gemm_into(*args)
-            pytest.fail(f"accepted {what}")
-    assert (out == 7.0).all()
-
-
 def test_refuses_what_is_outside_the_contract():
     a, b, out = _operands()
     f32 = _operands(dtype=torch.float32)
     f16 = _operands(dtype=torch.float16)
     cpu = _operands(device="cpu")
     refused = {
-        "another dtype": f32,
+        "fp32 operands": f32,
         "mixed dtypes": (a, f16[1], out),
-        "an output of another dtype": (a, b, f16[2]),
+        "an fp64 output": (a, b, out.double()),
         "k that does not agree": (a, b[:, :-1], out),
         "an output of another shape": (a, b, out[:, :-1]),
         "a 1-D operand": (a[0], b, out),
@@ -191,10 +173,21 @@ def test_refuses_what_is_outside_the_contract():
     }
     for layout in LAYOUTS:
         for what, (x, y, o) in refused.items():
-            x = x.mT if layout == "TN" and x.ndim > 1 else x
-            y = y if layout == "NT" else y.mT
-            with pytest.raises(ValueError):
-                ENTRY[layout](x, y, o)
-                pytest.fail(f"accepted {what} ({layout})")
-            torch.cuda.synchronize()
-            assert (o == 7.0).all(), f"wrote to the output of {what} ({layout})"
+            x = x.mT if layout[0] == "T" and x.ndim > 1 else x  # a is [k, m]
+            y = y.mT if layout[1] == "N" and y.ndim > 1 else y  # b is [k, n]
+            for write in ("overwrite", "add"):
+                with pytest.raises(ValueError):
+                    run(x, y, o, layout=layout, write=write)
+                    pytest.fail(f"accepted {what} ({layout}, {write})")
+                torch.cuda.synchronize()
+                assert (o == 7.0).all(), f"wrote to the output of {what} ({layout}, {write})"
+    for what, form in {
+        "another layout": {"layout": "TX"},
+        "another write": {"layout": "NT", "write": "accumulate"},
+    }.items():
+        with pytest.raises(ValueError):
+            run(a, b, out, **form)
+            pytest.fail(f"accepted {what}")
+    with pytest.raises(TypeError):
+        run(a, b, out)  # the layout is an argument
+    assert (out == 7.0).all()

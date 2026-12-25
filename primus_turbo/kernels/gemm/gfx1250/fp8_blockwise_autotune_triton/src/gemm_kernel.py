@@ -7,7 +7,7 @@
 """Triton FP8 GEMM with one scale per block of 128, NT / NN / TN, tuned per shape, for gfx1250.
 
 Migrated from ``primus_turbo/triton/gemm/gemm_fp8_kernel.py`` (see ``provenance`` in the manifest); the compiler
-knob helper it uses is a copy in this Cell. The device
+knob helper it uses is in the component triton/gemm_host. The device
 kernel has one change: edge tiles (M or N not whole tiles) claim no contiguity they do not have. ``triton.autotune`` compiles and times its search space at the first call of a
 shape (M, N, K), so that call takes minutes.
 """
@@ -20,7 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .knobs import scoped_amd_triton_knobs
+from primus_turbo.common.triton.gemm_host.knobs import scoped_amd_triton_knobs
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

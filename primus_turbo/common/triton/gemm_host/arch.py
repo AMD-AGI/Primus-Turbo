@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The architecture of the current GPU, for the copied helpers that ask for it."""
+"""The architecture of the current GPU, for the helpers of this component that ask for it."""
 
 import functools
 

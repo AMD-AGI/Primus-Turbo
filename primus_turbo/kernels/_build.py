@@ -18,9 +18,10 @@ it is complete. A forced one is renamed to a directory of its own, ``<key>.<id>`
 ``<key>.current`` is replaced by one that names it, in one step; until then, and if the build fails, the
 previous build is the current one. Which build is current is decided in one place (``_built``).
 
-``entry(cell)`` returns a Cell's entry as a callable with its operator's calling convention: a
-Python entry is imported, a native entry is built if needed, loaded with ctypes and bound by the
-operator's harness (``kernels/<operator>/_harness/<harness>.py: bind_native``).
+``entry(cell, layout)`` returns a Cell's entry as a callable with the calling convention of its harness,
+``fn(*operands, out, **form)``: a Python entry is imported, a native entry is built if needed, loaded with ctypes
+and bound by the harness (``kernels/<operator>/_harness/<harness>.py: bind_native``). Tests, benchmark and dispatch
+all call a Cell through it.
 
 Nothing here chooses a Cell, checks a request against it, or is called by a public operator unless
 that operator was asked to use a Cell. Importing this module imports no framework.
@@ -432,19 +433,23 @@ def library(cell, file):
     return _LIBRARIES[path]
 
 
-def entry(cell, name=None):
-    """The entry ``name`` of a Cell (its only entry by default) as a callable.
+def entry(cell, layout=None):
+    """The entry of a Cell for the calls of ``layout`` as a callable ``fn(*operands, out, **form)``, which every user of a
+    Cell calls: its tests, its benchmark and the operators.
 
-    ``cell`` is a ``Cell`` or a kernel ID of this package. A Python entry is the function itself.
-    A native entry with ``abi: c`` is bound by the operator's harness, which defines the C
-    signature; the framework that owns the GPU runtime must already be imported."""
+    ``cell`` is a ``Cell`` or a kernel ID of this package. A Python Cell has one entry, ``run``; the layout is bound
+    to it where the Cell has several. A native one (``abi: c``) has a symbol per layout, bound by the operator's
+    harness, which defines the C signature; the framework that owns the GPU runtime must already be imported.
+    ``layout`` may be left out for a Cell of one; for an operator without layouts it names one of several entries."""
     if isinstance(cell, str):
         cell = _cell.by_id(cell)
-    entries = cell.entries
-    if name is None:
-        if len(entries) != 1:
-            raise BuildError(f"{cell.kernel_id}: name one of its entries {sorted(entries)}")
-        name = next(iter(entries))
+    entries, layouts = cell.entries, {name.lower(): name for name in cell.layouts}
+    asked = layout.lower() if layout is not None else next(iter(layouts)) if len(layouts) == 1 else None
+    if asked is not None and layouts and asked not in layouts:
+        raise BuildError(f"{cell.kernel_id}: no layout {layout!r} (it has {cell.layouts})")
+    if asked is None and max(len(entries), len(layouts)) > 1:
+        raise BuildError(f"{cell.kernel_id}: name one of its layouts {cell.layouts or sorted(entries)}")
+    name = asked if len(entries) > 1 else next(iter(entries))
     if name not in entries:
         raise BuildError(f"{cell.kernel_id}: no entry {name!r} (it has {sorted(entries)})")
     file, symbol = entries[name].rsplit(":", 1)
@@ -452,7 +457,8 @@ def entry(cell, name=None):
         if cell.root.resolve() != _cell.PACKAGE_ROOT.resolve():
             raise BuildError(f"{cell.kernel_id}: a Python entry is imported from this package only")
         module = ".".join((cell.module, *Path(file).with_suffix("").parts))
-        return getattr(importlib.import_module(module), symbol)
+        function = getattr(importlib.import_module(module), symbol)
+        return functools.partial(function, layout=layouts[asked]) if len(layouts) > 1 else function
     abi = cell.abis[name]
     if abi != "c":
         raise BuildError(

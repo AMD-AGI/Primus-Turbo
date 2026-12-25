@@ -22,9 +22,15 @@ from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of, build_ck, is_gfx942, is_gfx950, is_gfx1250
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, float8_e5m2
 from primus_turbo.common.mxfp8 import mx1250_operands_ok, mx1250_out_ok
+from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
 from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, Cells, dtype_name
-from primus_turbo.pytorch.ops.gemm.request import LAYOUT, get_gemm_logical_shape, tune_key
+from primus_turbo.pytorch.ops.gemm.request import (
+    LAYOUT,
+    TRANSPOSED,
+    get_gemm_logical_shape,
+    tune_key,
+)
 
 __all__ = ["CELLS", "GEMMFP8KernelDispatcher", "prefers_nt"]
 
@@ -64,20 +70,16 @@ def _exchanged(a, a_scale_inv, trans_a, b, b_scale_inv, trans_b, trans_c):
 
 class _GEMMFP8Cells(Cells):
     operator = "gemm"
-    # By the scales; "blocked" is gfx1250's MX GEMM layout (common/mxfp8.py), which its packed 4-D scales tell.
-    harnesses = (
-        "gemm_fp8_tensorwise",
-        "gemm_fp8_rowwise",
-        "gemm_fp8_blockwise",
-        "gemm_mxfp8",
-        "gemm_mxfp8_blocked",
-    )
+    # By the scales. MXFP8 operands come row-major or in block16 (common/operand_format/mx.py), as gfx1250's MX GEMM
+    # reads them; the packed 4-D scales tell the second.
+    harnesses = ("gemm_fp8_tensorwise", "gemm_fp8_rowwise", "gemm_fp8_blockwise", "gemm_mxfp8")
+    _BLOCK16 = (("operand_format", mx.BLOCK16),)
 
     @staticmethod
     def _harness(granularity: ScalingGranularity, a_scale_inv: torch.Tensor) -> str:
         if granularity != ScalingGranularity.MX_BLOCKWISE:
             return f"gemm_fp8_{granularity.name.lower()}"
-        return "gemm_mxfp8_blocked" if a_scale_inv.ndim == 4 else "gemm_mxfp8"
+        return "gemm_mxfp8"
 
     @staticmethod
     def _precision(harness: str, a: torch.Tensor, b: torch.Tensor) -> Optional[str]:
@@ -86,9 +88,7 @@ class _GEMMFP8Cells(Cells):
             return None
         if harness == "gemm_mxfp8":
             return f"mxfp8_{fa}" if fa == fb else f"mxfp8_{fa}x{fb}"
-        if (fa, fb) != ("e4m3", "e4m3"):
-            return None
-        return "mxfp8_e4m3" if harness == "gemm_mxfp8_blocked" else "fp8_e4m3"
+        return "fp8_e4m3" if (fa, fb) == ("e4m3", "e4m3") else None
 
     def calls(
         self,
@@ -117,9 +117,11 @@ class _GEMMFP8Cells(Cells):
         n, b_k = (b.shape[0], b.shape[1]) if trans_b else (b.shape[1], b.shape[0])
         if b_k != k or min(m, n, k) < 1:
             return ()
-        if harness == "gemm_mxfp8_blocked":
+        form = ()
+        if harness == "gemm_mxfp8" and sa.ndim == 4:
             if layout != "NT" or not mx1250_operands_ok(a, sa, b, sb):
                 return ()
+            form = self._BLOCK16
         else:
             shapes = _scale_shapes(granularity, layout, m, n, k)
             want = torch.float8_e8m0fnu if harness == "gemm_mxfp8" else torch.float32
@@ -132,7 +134,7 @@ class _GEMMFP8Cells(Cells):
                     return ()
         shape = (("m", m), ("n", n), ("k", k))
         contiguous = a.is_contiguous() and b.is_contiguous()
-        return (Call(arch_of(a.device.index), layout, precision, shape, contiguous, harness=harness),)
+        return (Call(arch_of(a.device.index), layout, precision, shape, contiguous, form, harness=harness),)
 
     def why_no_call(
         self,
@@ -174,7 +176,7 @@ class _GEMMFP8Cells(Cells):
             sa, sb = sa.view(-1), sb.view(-1)
         shape = dict(call.shape)
         out = torch.empty((shape["m"], shape["n"]), dtype=torch.bfloat16, device=a.device)
-        entry(a, sa, b, sb, out)
+        entry(a, sa, b, sb, out, **dict(call.form))
         return out
 
 
@@ -408,7 +410,7 @@ _TRITON_CELLS = {
 def _triton_cell(granularity: ScalingGranularity, arch: str):
     # Imported at the first call, by module path: a manifest is not needed to run a Cell (nor PyYAML).
     cell = f"primus_turbo.kernels.gemm.{arch}.{_TRITON_CELLS[granularity]}"
-    return importlib.import_module(f"{cell}.src.entry").gemm_fp8_into
+    return importlib.import_module(f"{cell}.src.entry").run
 
 
 class GEMMFP8TritonBackend(KernelBackend):
@@ -480,7 +482,8 @@ class GEMMFP8TritonBackend(KernelBackend):
                 out = torch.empty(
                     get_gemm_logical_shape(a, b, trans_a, trans_b)[:2], dtype=out_dtype, device=a.device
                 )
-            kernel(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b, 1.0 if inplace_add_to_out else 0.0)
+            write = "add" if inplace_add_to_out else "overwrite"
+            kernel(a, a_scale_inv, b, b_scale_inv, out, layout=TRANSPOSED[trans_a, trans_b], write=write)
             return out
 
         assert not inplace_add_to_out, (
@@ -488,7 +491,11 @@ class GEMMFP8TritonBackend(KernelBackend):
         )
         m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
         out = torch.empty((n, m) if trans_c else (m, n), dtype=out_dtype, device=a.device)
-        kernel(a, a_scale_inv, b, b_scale_inv, out.T if trans_c else out, trans_a, trans_b)
+        layout = TRANSPOSED[trans_a, trans_b]
+        if granularity == ScalingGranularity.BLOCKWISE:  # an out of [n, m] is a form of its contract
+            kernel(a, a_scale_inv, b, b_scale_inv, out, layout=layout, trans_c=trans_c)
+        else:
+            kernel(a, a_scale_inv, b, b_scale_inv, out.T if trans_c else out, layout=layout)
         return out
 
 
@@ -568,12 +575,12 @@ def mx1250_takes(a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to_out, 
 def mx1250_run(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, store=False) -> torch.Tensor:
     """``MX1250_CELL`` into a new tensor, or added to ``out``; ``store``: replacing what is in ``out``, by the
     accumulating kernel's config without the read, so it leaves the bits of an add into a cleared ``out``."""
-    from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import gemm_nt_into
+    from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import run
 
-    accumulate = out is not None and not store
+    write = "add" if out is not None and not store else "overwrite"
     if out is None:
         out = torch.empty((a.shape[0], b.shape[0]), dtype=out_dtype, device=a.device)
-    gemm_nt_into(a, a_scale_inv, b, b_scale_inv, out, accumulate)
+    run(a, a_scale_inv, b, b_scale_inv, out, operand_format=mx.BLOCK16, write=write)
     return out
 
 

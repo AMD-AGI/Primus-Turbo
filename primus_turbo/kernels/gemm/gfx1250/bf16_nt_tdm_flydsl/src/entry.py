@@ -11,7 +11,7 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""``gemm_nt``, the entry of gemm/gfx1250/bf16_nt_tdm_flydsl: checks, configuration, compilation and launch. See
+"""``run``, the entry of gemm/gfx1250/bf16_nt_tdm_flydsl: checks, configuration, compilation and launch. See
 ``contract`` in the manifest."""
 
 import functools
@@ -76,7 +76,7 @@ def _as_ptr(t: torch.Tensor):
     return flyc.from_c_void_p(fx.Int8, t.data_ptr(), assumed_align=16)
 
 
-def gemm_nt(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+def run(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
     """``out[m, n] = a[m, k] @ b[n, k].T`` in bf16 (fp32 accumulation) on torch's current stream."""
     why = _refusal(a, b)
     if why:

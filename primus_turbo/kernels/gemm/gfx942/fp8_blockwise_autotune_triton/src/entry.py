@@ -4,82 +4,45 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The entries of the Cell: check the operands against the contract, then launch."""
+"""The entry of the Cell, ``run``: check the call against the contract, then launch."""
 
 import torch
 
 from .gemm_kernel import launch
 
-E4M3 = torch.float8_e4m3fnuz  # the matrix instructions of gfx942 read fnuz, not OCP
-DTYPES = (E4M3, torch.float8_e5m2fnuz)  # of gemm_fp8_into
-OUT_DTYPES = (torch.bfloat16, torch.float16)  # of gemm_fp8_into
-MAX_DIM = 16777216  # the upper end of m, n and k for gemm_fp8_into
-MAX_CLAIMED = 16384  # the same for the manifest's shapes
+DTYPES = (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz)  # the matrix instructions of gfx942 read fnuz
+OUT_DTYPES = (torch.bfloat16, torch.float16)
+MAX_DIM = 16777216  # of m, n and k; the manifest claims up to 16384, the range the tests cover
 BLOCK = 128  # the scale block along k, and along n of a weight
+TRANSPOSED = {"NT": (False, True), "NN": (False, False), "TN": (True, False)}  # whether a, b are
 
 
-def gemm_fp8_nt(
+def run(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
     b: torch.Tensor,
     b_scale_inv: torch.Tensor,
     out: torch.Tensor,
+    *,
+    layout: str,
+    trans_c: bool = False,
 ) -> None:
-    """``out[m, n]`` is the sum over blocks of 128 along k of ``a[m, k] @ b[n, k].T``, each block times its scales on torch's current stream.
-    See ``contract`` in the manifest.
+    """``out[m, n]`` is the sum over blocks of 128 along k of ``op(a) @ op(b)``, each block times its scales, on torch's
+    current stream, ``op`` a transposition where ``layout`` has a T; with ``trans_c``, ``out`` is ``[n, m]`` and holds the
+    product transposed. See ``contract`` in the manifest.
 
-    Raises ValueError for operands outside the contract; nothing is written then."""
-    _launch_e4m3(a, a_scale_inv, b, b_scale_inv, out, False, True)
-
-
-def gemm_fp8_nn(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    out: torch.Tensor,
-) -> None:
-    """``out[m, n]`` is the sum over blocks of 128 along k of ``a[m, k] @ b[k, n]``, each block times its scales.
-    Otherwise as ``gemm_fp8_nt``."""
-    _launch_e4m3(a, a_scale_inv, b, b_scale_inv, out, False, False)
-
-
-def gemm_fp8_tn(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    out: torch.Tensor,
-) -> None:
-    """``out[m, n]`` is the sum over blocks of 128 along k of ``a[k, m].T @ b[k, n]``, each block times its scales.
-    Otherwise as ``gemm_fp8_nt``."""
-    _launch_e4m3(a, a_scale_inv, b, b_scale_inv, out, True, False)
-
-
-def gemm_fp8_into(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    out: torch.Tensor,
-    trans_a: bool = False,
-    trans_b: bool = True,
-) -> None:
-    """The same product written to ``out`` for any transpositions: NT, NN and TN only, operands of E4M3 or
-    E5M2, also one of each, and an ``out`` of bfloat16 or float16. Otherwise as ``gemm_fp8_nt``."""
-    _check(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b)
-    launch(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b)
-
-
-def _launch_e4m3(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b):
-    _check(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b)
-    if a.dtype != E4M3 or b.dtype != E4M3:
-        raise ValueError(f"a and b must be {E4M3}, not {a.dtype} and {b.dtype}")
-    if out.dtype != torch.bfloat16:
-        raise ValueError(f"out must be bfloat16, not {out.dtype}")
-    if max(*out.shape, *a.shape) > MAX_CLAIMED:
-        raise ValueError(f"m, n and k must be in [1, {MAX_CLAIMED}]")
-    launch(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b)
+    Raises ValueError for a call outside the contract; nothing is written then."""
+    flags = TRANSPOSED.get(layout)
+    if flags is None or trans_c not in (False, True):
+        raise ValueError(
+            f"layout must be one of {list(TRANSPOSED)} and trans_c a bool, not {layout!r} and {trans_c!r}"
+        )
+    if trans_c:
+        if not isinstance(out, torch.Tensor) or out.ndim != 2:
+            raise ValueError("out must be a 2-D torch tensor")
+        out = out.T
+    _check(a, a_scale_inv, b, b_scale_inv, out, *flags)
+    launch(a, a_scale_inv, b, b_scale_inv, out, *flags)
 
 
 def _check(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b):

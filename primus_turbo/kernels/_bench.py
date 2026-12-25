@@ -9,15 +9,18 @@
     python -m primus_turbo.kernels bench KERNEL_ID [--record] [--layout L] [--precision P]
     python -m primus_turbo.kernels.<operator>.<arch>.<cell>.benchmark.bench [the same options]
 
-For each layout, precision and shape the Cell is checked against the reference of its harness, the
-baselines are checked the same way (one that is wrong is not a baseline), and all are timed in one
-interleaved run, by the protocol of the harness. ``--record`` appends a validate and a bench record
-per shape to the Cell's ``results.jsonl``. The run has the GPU to itself (``_gpu_lease``): it waits for
-another measurement on it to end, and does not start on a GPU that something else uses.
+First the evidence every Cell of the harness owes: for each layout, precision and form of a call it takes, the
+Cell is checked on the shapes the harness requires (``REQUIRED``, and ``REQUIRED_FORMS`` for every form but the
+first), a shape it does not take being recorded as that. Then, in its first form, for each layout, precision and
+shape of the ``bench.py`` it is checked against the reference of the harness, the baselines are checked the same
+way (one that is wrong is not a baseline), and all are timed in one interleaved run, by the protocol of the
+harness. ``--record`` appends the validate and the bench records to the Cell's ``results.jsonl``. The run has the
+GPU to itself (``_gpu_lease``): it waits for another measurement on it to end, and does not start on a GPU that
+something else uses.
 
 What a ``bench.py`` defines:
 
-    SHAPES                  required: tuples in the order of the harness's FIELDS
+    SHAPES                  required: what is timed, tuples in the order of the harness's FIELDS
     BASELINES               {name: fn} with the kernel signature of the harness, or
     baselines(layout[, shape])   a function that returns that dict
     LAYOUTS, PRECISIONS     default: those of the manifest
@@ -25,8 +28,9 @@ What a ``bench.py`` defines:
     CHECK_BASELINES         False for baselines that are not held to the reference
     BASELINE_MAY_FAIL       names of the harness's cases a baseline is allowed to fail
     SKIP_UNSUPPORTED        True: a shape the Cell's ``supports`` refuses is left out, not an error
-    FORM_SHAPES             the shapes on which the other forms the Cell claims (``takes``) are checked, not timed;
-                            default: SHAPES. Each form needs one that the Cell takes
+    FORM_SHAPES             more shapes than the harness requires on which the forms after the first are checked,
+                            not timed: those a form needs that the Cell takes for some shapes only. Where the
+                            harness requires none, all of them; default: SHAPES
     reset()                 called before each use of the baselines (state a baseline caches)
 
 and ends with ``if __name__ == "__main__": _bench.main(__file__)``.
@@ -83,43 +87,43 @@ def _run(cell, record, layouts, precisions, command, load) -> int:
     module = _module(cell)
     harness = importlib.import_module(_cell.harness_module(cell.operator, cell.harness))
     environment = {**records.environment(libraries=LIBRARIES), "gpu_busy_percent": load}
-    archs = cell.archs if cell.arch == _cell.GENERIC else [cell.arch]
-    if environment["arch"] not in archs:
-        sys.exit(f"{cell.kernel_id} runs on {', '.join(archs)}; this GPU is {environment['arch']}")
+    if environment["arch"] not in cell.archs:
+        sys.exit(f"{cell.kernel_id} runs on {', '.join(cell.archs)}; this GPU is {environment['arch']}")
     layouts = layouts or getattr(module, "LAYOUTS", None) or cell.layouts or [None]
     precisions = precisions or getattr(module, "PRECISIONS", None) or cell.precisions
     more = getattr(module, "CHECK_ONLY_PRECISIONS", ())
     more_shapes = {tuple(s) for s in getattr(module, "CHECK_ONLY_SHAPES", ())}
     may_fail = set(getattr(module, "BASELINE_MAY_FAIL", ()))
     reset = getattr(module, "reset", lambda: None)
+    first = first_form(cell, harness)  # the form that is timed
+    form, tag = {"form": dict(first)} if first else {}, {"form": _cell.form_name(first)} if first else {}
     print(f"{cell.kernel_id} on {environment['gpu']} ({environment['arch']}), {environment['versions']}")
     print(f"protocol {harness.PROTOCOL['name']}; median ns per call, and TFLOP/s")
     failed = False
+
+    def validated(shape, verdict, **extra):
+        if record:
+            extra = {"command": command, **extra}
+            records.append(cell.path, "validate", cell.kernel_id, shape, verdict, environment, **extra)
+
     for layout in layouts:
+        entry = _build.entry(cell, layout)
         for precision in (*precisions, *(p for p in more if p not in precisions)):
-            failed |= _check_forms(cell, module, harness, layout, precision, environment, command, record)
-        entry = _build.entry(cell, layout.lower() if len(cell.entries) > 1 else None)
+            failed |= _check_required(cell, module, harness, entry, layout, precision, validated)
         for precision in precisions:
             for dims in module.SHAPES:
                 shape = dict(zip(harness.FIELDS, dims))
                 what = f"{layout} {precision} {'x'.join(map(str, dims))}"
-                extra = {"command": command, "layout": layout, "precision": precision}
+                extra = {"layout": layout, "precision": precision, **tag}
                 if getattr(module, "SKIP_UNSUPPORTED", False) and not harness.supported(
-                    cell, harness.request(shape, layout, precision)
+                    cell, harness.request(shape, layout, precision, **form)
                 ):
                     continue
-                verdict = harness.check(entry, shape, layout, precision)
-                if record:
-                    records.append(
-                        cell.path, "validate", cell.kernel_id, shape, verdict, environment, **extra
-                    )
+                verdict = harness.check(entry, shape, layout, precision, **form)
+                validated(shape, verdict, **extra)
                 for other in more if tuple(dims) in more_shapes else ():
-                    checked = harness.check(entry, shape, layout, other)
-                    if record:
-                        tags = {**extra, "precision": other}
-                        records.append(
-                            cell.path, "validate", cell.kernel_id, shape, checked, environment, **tags
-                        )
+                    checked = harness.check(entry, shape, layout, other, **form)
+                    validated(shape, checked, **{**extra, "precision": other})
                     if checked["status"] != "pass":
                         failed = True
                         print(f"{what} {other}: FAILED the correctness check: {checked}")
@@ -131,15 +135,15 @@ def _run(cell, record, layouts, precisions, command, load) -> int:
                 if getattr(module, "CHECK_BASELINES", True):
                     for name, fn in others.items():
                         reset()
-                        checked = harness.check(fn, shape, layout, precision)
+                        checked = harness.check(fn, shape, layout, precision, **form)
                         if checked["status"] != "pass" and not (
                             may_fail and set(checked.get("failed", "?")) <= may_fail
                         ):
                             sys.exit(f"baseline {name} failed the correctness check on {what}")
                 reset()
-                stats = harness.bench({"cell": entry, **others}, shape, layout, precision)
+                stats = harness.bench({"cell": entry, **others}, shape, layout, precision, **form)
                 if record:
-                    extra["protocol"] = harness.PROTOCOL["name"]
+                    extra.update(command=command, protocol=harness.PROTOCOL["name"])
                     records.append(cell.path, "bench", cell.kernel_id, shape, stats, environment, **extra)
                 times = "  ".join(
                     f"{name} {s['median_ns']:>10d} ns {harness.flops(shape) / s['median_ns'] / 1e3:7.1f}"
@@ -152,33 +156,67 @@ def _run(cell, record, layouts, precisions, command, load) -> int:
     return 1 if failed else 0
 
 
-def _check_forms(cell, module, harness, layout, precision, environment, command, record) -> bool:
-    """Check every form of a call but the default one, which the benchmark checks and times; whether one failed."""
-    from primus_turbo.kernels import _records as records
+def first_form(cell, harness):
+    """The ``(field, value)`` pairs in which the form of a call that a Cell's benchmark times, the first it takes, differs
+    from the default one of its harness."""
+    return _cell.not_default(_cell.forms(cell)[0], getattr(harness, "TAKES", None))
 
-    failed, entry = False, None
-    for form in _cell.forms(cell):
-        pairs = _cell.not_default(form, getattr(harness, "TAKES", None))
-        if not pairs:
+
+def required_shapes(cell, module, harness):
+    """``[(pairs of a form, its shapes)]`` for every form a Cell claims: what its evidence has to be on."""
+    known, required = getattr(harness, "TAKES", None), []
+    of_forms = [*getattr(harness, "REQUIRED_FORMS", ())]
+    more = getattr(module, "FORM_SHAPES", () if of_forms else module.SHAPES)
+    of_forms += [dims for dims in more if dims not in of_forms]
+    for i, form in enumerate(_cell.forms(cell)):
+        shapes = of_forms if i else [*getattr(harness, "REQUIRED", ())]
+        required.append((_cell.not_default(form, known), shapes))
+    return required
+
+
+def why_unsupported(cell, harness, shape, layout, precision, form):
+    """Why a Cell does not take a shape in a form, or None when it does."""
+    try:
+        request = harness.request(shape, layout, precision, **form)
+    except ValueError as e:  # not a call of the contract in this form
+        return str(e)
+    return (
+        None if harness.supported(cell, request) else "outside its shapes or refused by its supports function"
+    )
+
+
+def _check_required(cell, module, harness, entry, layout, precision, validated) -> bool:
+    """Check every form of a call on the shapes the harness requires; whether one failed."""
+    failed = False
+    for pairs, shapes in required_shapes(cell, module, harness):
+        name, form, checked = _cell.form_name(pairs), {"form": dict(pairs)} if pairs else {}, 0
+        extra = {"layout": layout, "precision": precision, **({"form": name} if name else {})}
+        if not shapes:  # the harness requires none of the form that is timed
             continue
-        entry, name, checked = entry or _build.entry(cell), _cell.form_name(pairs), 0
-        for dims in getattr(module, "FORM_SHAPES", module.SHAPES):
+        for dims in shapes:
             shape = dict(zip(harness.FIELDS, dims))
-            if not harness.supported(cell, harness.request(shape, layout, precision, form=dict(pairs))):
+            why = why_unsupported(cell, harness, shape, layout, precision, form)
+            if why is not None:
+                from primus_turbo.kernels import _records as records
+
+                validated(shape, {"status": records.UNSUPPORTED, "why": why}, **extra)
                 continue
-            verdict = harness.check(entry, shape, layout, precision, form=dict(pairs))
+            verdict = harness.check(entry, shape, layout, precision, **form)
             checked += 1
-            if record:
-                extra = {"command": command, "layout": layout, "precision": precision, "form": name}
-                records.append(cell.path, "validate", cell.kernel_id, shape, verdict, environment, **extra)
+            validated(shape, verdict, **extra)
             if verdict["status"] != "pass":
                 failed = True
                 print(f"{layout} {precision} {'x'.join(map(str, dims))} {name}: FAILED: {verdict}")
-        if not checked:
+        if name and not checked and dict(pairs) != dict(first_form(cell, harness)):
             failed = True
-            print(f"{layout} {precision} {name}: none of FORM_SHAPES is one the Cell takes in this form")
+            print(
+                f"{layout} {precision} {name}: the Cell takes no required shape in this form: add one to FORM_SHAPES"
+            )
         else:
-            print(f"{layout} {precision} {name}: checked on {checked} shape(s)", flush=True)
+            print(
+                f"{layout} {precision} {name or 'default form'}: checked on {checked} required shape(s)",
+                flush=True,
+            )
     return failed
 
 

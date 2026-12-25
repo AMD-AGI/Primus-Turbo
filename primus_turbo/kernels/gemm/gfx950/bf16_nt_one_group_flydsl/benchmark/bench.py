@@ -18,11 +18,13 @@ timed in one interleaved run with the baselines:
 ``--record`` appends a validate and a bench record per shape to the Cell's results.jsonl.
 """
 
+import functools
+
 import torch
 
 import primus_turbo.pytorch  # noqa: F401  loads the extension that provides hipblaslt_gemm
 from primus_turbo.kernels import _bench
-from primus_turbo.kernels.gemm.gfx950.bf16_persistent_triton.src.entry import gemm_nt as triton_persistent
+from primus_turbo.kernels.gemm.gfx950.bf16_persistent_triton.src.entry import run as triton_persistent
 
 PRECISIONS = ("bf16", "fp16")  # the Cell's, not every precision of the harness
 SHAPES = [  # (m, n, k)
@@ -45,7 +47,11 @@ def torch_matmul(a, b, out):
     torch.matmul(a, b.t(), out=out)
 
 
-BASELINES = {"triton_persistent": triton_persistent, "hipblaslt": hipblaslt, "torch_matmul": torch_matmul}
+BASELINES = {
+    "triton_persistent": functools.partial(triton_persistent, layout="NT"),
+    "hipblaslt": hipblaslt,
+    "torch_matmul": torch_matmul,
+}
 
 if __name__ == "__main__":
     _bench.main(__file__)

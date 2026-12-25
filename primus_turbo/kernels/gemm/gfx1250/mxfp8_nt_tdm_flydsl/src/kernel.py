@@ -18,7 +18,7 @@
 """MXFP8 NT GEMM mainloop for gfx1250: ``out[M, N] (+)= (a * sa)[M, K] @ (b * sb)[N, K]^T``, fp32 accumulation,
 ``out`` bf16 or fp32, optionally ``out += result`` (beta = 1, rounded once).
 
-The operand layout is the harness's (``gemm/_harness/gemm_mxfp8_blocked.py``): E4M3 in 16x16 blocks
+The operand layout is block16 (``common/operand_format/mx.py``): E4M3 in 16x16 blocks
 ``[rows/16][K/16][16][16]`` (each block's 256 bytes contiguous: a K step of 16 rows is one 2 KiB TDM row), one E8M0
 scale byte per 32 K packed ``[ceil(rows/32)][K/128][32][4]``. Rows of ``a`` past M in its last block feed only output
 rows past M, which are not stored. A half last K step (kpair 2, K % 256 == 128) loads whole block rows of ``a`` and

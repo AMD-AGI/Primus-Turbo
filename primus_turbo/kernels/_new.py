@@ -33,8 +33,10 @@ def _text(text):
 def files(kernel_id, harness, backend, owner, layout, precisions, constants):
     """``{relative path: text}`` of a new Cell; ``constants`` are those of the harness."""
     operator, arch, name = kernel_id.split("/")
-    fields = constants["FIELDS"]
-    function = f"{operator}_{layout.lower()}" if layout else operator
+    fields, operands = constants["FIELDS"], constants.get("OPERANDS")
+    # a harness that states its operands names the entry, run, and its parameters (_cell._signature_errors)
+    function = _cell.ENTRY if operands else f"{operator}_{layout.lower()}" if layout else operator
+    parameters = ", ".join(operands) if operands else "*operands"
     shape = ", ".join(f"{f}: [1, 16384]" for f in fields)
     module = f"{_cell.PACKAGE}.{_cell.KERNELS}.{operator}"
     manifest = f"""\
@@ -53,7 +55,7 @@ def files(kernel_id, harness, backend, owner, layout, precisions, constants):
         shapes:
           - {{{shape}}}   # TODO: the ranges this Cell is validated for
         contract: >-
-          TODO: {function}(...) with the kernel signature of {operator}/_harness/{harness}.py: what the
+          TODO: {function}({parameters}), the entry of {operator}/_harness/{harness}.py: what the
           operands are, what is written, what is refused (ValueError) and what a first call costs.
         entry: src/entry.py:{function}
         supports: src/supports.py:supports
@@ -67,8 +69,8 @@ def files(kernel_id, harness, backend, owner, layout, precisions, constants):
         """TODO: what this Cell computes and how. The entry checks its operands and launches the kernel."""
 
 
-        def {function}(*operands):
-            """The kernel signature of ``{operator}/_harness/{harness}.py``: the operands, then ``out``.
+        def {function}({parameters}):
+            """The entry of ``{operator}/_harness/{harness}.py``: the operands, then ``out``.
             Raises ValueError, writing nothing, for a call outside the contract."""
             raise NotImplementedError("{kernel_id} computes nothing yet")
         '''

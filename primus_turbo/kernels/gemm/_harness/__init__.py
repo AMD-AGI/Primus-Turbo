@@ -6,12 +6,14 @@
 
 """The harnesses of the dense GEMM: what every GEMM Kernel Cell of one signature has in common.
 
-One module per signature: ``gemm`` (operands and output in one precision), ``gemm_fp8_tensorwise``,
-``gemm_fp8_rowwise``, ``gemm_fp8_blockwise``, ``gemm_mxfp8`` and ``gemm_mxfp8_blocked``. Each defines the shape fields (``FIELDS``), the operand
-layouts (``LAYOUTS``), the precisions with their bounds (``PRECISIONS``, ``TOLERANCE``), the
-reference, the verdict (``check``), the timing protocol (``PROTOCOL``, ``bench``) and the C signature
-of a native entry (``NATIVE_SIGNATURE``, ``bind_native``). Its docstring is the contract. A Cell's
-tests and benchmark call it, so that Cells are judged the same way and their times can be compared.
+One module per signature: ``gemm`` (bf16, fp16, fp32 operands), ``gemm_fp8_tensorwise``,
+``gemm_fp8_rowwise``, ``gemm_fp8_blockwise`` and ``gemm_mxfp8``. Each defines the shape fields (``FIELDS``), the
+arguments of an entry (``OPERANDS``), the operand layouts (``LAYOUTS``), the precisions (``PRECISIONS``) with the bounds
+of an output (``TOLERANCE``), the forms of a call (``TAKES``), the shapes that every Cell's evidence includes
+(``REQUIRED``, ``REQUIRED_FORMS``), the reference, the verdict (``check``), the timing protocol (``PROTOCOL``, ``bench``)
+and the C signature of a native entry (``NATIVE_SIGNATURE``, ``bind_native``). Its docstring is the contract. A Cell's
+tests and benchmark call it, so that Cells are judged the same way and their times can be compared. What
+they share is in ``_dense.py`` and ``_fp8.py``.
 
 A harness is given a Cell's entry as a callable. It may read any Cell's manifest and ask its ``supports``
 through ``primus_turbo.kernels``, but it depends on no particular Cell, holds no kernel algorithm, and

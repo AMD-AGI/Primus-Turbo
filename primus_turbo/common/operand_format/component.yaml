@@ -1,0 +1,6 @@
+owner: turbo-core
+description: >-
+  The orders in which the operands of the MXFP8 GEMMs are stored (mx.py): their names, the shape of
+  the scales, the alignment and the storage after an operand, packing and unpacking, and the check of
+  a call's operands. A Kernel Cell names the one it reads (operand_format in its manifest). Needs
+  torch.

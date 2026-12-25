@@ -53,7 +53,7 @@ def gemm_mxfp8(a, sa, b, sb, out=None, accumulate=False, config=None):
     """The dense GEMM into ``out``, a new bf16 tensor unless given."""
     if out is None:
         out = torch.empty((a.shape[0], b.shape[0]), dtype=BF16, device=a.device)
-    CELL.gemm_nt_into(a, sa, b, sb, out, accumulate, config)
+    CELL.launch(a, sa, b, sb, out, accumulate, config)
     return out
 
 
