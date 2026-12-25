@@ -263,18 +263,42 @@ __launch_bounds__(kNumThreads, 1) __global__
         return new_val;
     };
 
-    auto compact_row = [&](int gtoken, auto &&read_slot) {
+    // A token's top-k experts, read once into registers for the topk-aligned probs' aux below (the
+    // match loop is unrolled over this many, so they stay in registers); longer rows read them from
+    // global memory.
+    constexpr int kCachedTopk = 16;
+    auto          compact_row = [&](int gtoken, auto &&read_slot) {
         const int64_t row_base = static_cast<int64_t>(gtoken) * row_stride;
         int           n        = 0;
+        int           topk_row[kCachedTopk];
+        bool          cached = false;
+        if constexpr (!std::is_same_v<expert_map_t, bool>) {
+            cached = probs_topk_stride > 0 && num_topk <= kCachedTopk;
+            if (cached) {
+#pragma unroll
+                for (int k = 0; k < kCachedTopk; ++k)
+                    topk_row[k] = (k < num_topk)
+                                      ? static_cast<int>(
+                                            expert_map[static_cast<int64_t>(gtoken) * num_topk + k])
+                                      : -1;
+            }
+        }
         for (int e = 0; e < E; ++e) {
             const int s = patch(read_slot(e), e);
             if (s == 0)
                 continue;
             row_id_map[row_base + n] = s;
             int aux_val              = e;
-            // Topk-aligned probs: aux is the k with topk_idx[gtoken,k]==e.
+            // Topk-aligned probs: aux is the k with topk_idx[gtoken,k]==e (the first such k).
             if constexpr (!std::is_same_v<expert_map_t, bool>) {
-                if (probs_topk_stride > 0) {
+                if (cached) {
+                    int found = -1;
+#pragma unroll
+                    for (int k = kCachedTopk - 1; k >= 0; --k)
+                        found = (topk_row[k] == e) ? k : found;
+                    if (found >= 0)
+                        aux_val = found;
+                } else if (probs_topk_stride > 0) {
                     for (int k = 0; k < num_topk; ++k) {
                         const int ek = static_cast<int>(
                             expert_map[static_cast<int64_t>(gtoken) * num_topk + k]);
