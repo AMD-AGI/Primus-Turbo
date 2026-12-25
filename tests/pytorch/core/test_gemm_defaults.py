@@ -39,7 +39,8 @@ def test_every_name_is_a_cell_of_its_architecture_technology_and_contract(arch):
     for (technology, contract), default in here.cells.items():
         kernel_id, any_shape = defaults.cell(arch, technology, contract)
         cell = kernels.by_id(kernel_id)
-        assert (cell.backend, cell.harness, cell.status) == (technology, contract, "active") and arch in cell.archs
+        assert (cell.backend, cell.harness, cell.status) == (technology, contract, "active")
+        assert arch in cell.archs
         assert any_shape == default.any_shape
     for contract, name in here.compiled.items():
         assert kernels.by_id(f"gemm/{arch}/{name}").harness == contract
