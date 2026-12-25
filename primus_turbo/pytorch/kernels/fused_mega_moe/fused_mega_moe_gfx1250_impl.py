@@ -288,7 +288,7 @@ def _post_norm_backward_rows(
 # up to this many pool rows per balanced share the post norm's dgrad runs fused with the dispatch: there the
 # norm in the dgrad tiles is cheap and the dispatch hides behind the dgrad; on a skewed pool the norm's work
 # piles up on the tiles of the hot experts, where the Triton pass is faster
-_POST_NORM_FUSED_DGRAD_MAX_ROWS_RATIO = 1.5
+_POST_NORM_FUSED_DGRAD_MAX_ROWS_RATIO = 1.2
 
 
 def stage2_post_norm_backward(
