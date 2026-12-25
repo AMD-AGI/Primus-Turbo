@@ -27,7 +27,7 @@ from typing import Callable, List, Optional, Tuple
 
 import torch
 
-import primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl as t3_impl
+import primus_turbo.pytorch.kernels.gemm.gemm_mxfp4_h16_bwd_impl as h16_bwd
 import primus_turbo.pytorch.kernels.gemm.linear_act_fp6_a6w4_impl as linear_impl
 import primus_turbo.pytorch.kernels.gemm.mlp_proj_fp6_a6w4_impl as proj_impl
 
@@ -187,7 +187,7 @@ def install(monkeypatch) -> Calls:
     _put(monkeypatch, "primus_turbo.flydsl.quantization.a6w4_quant", quant)
     _put(monkeypatch, "primus_turbo.flydsl.quantization.mxfp4_h16_quant_kernel", h16)
     _put(monkeypatch, "primus_turbo.flydsl.gemm.gemm_a6w4_kernel_tuned", gemm)
-    monkeypatch.setattr(t3_impl, "_mxfp4_gemm", fp4_gemm)
+    monkeypatch.setattr(h16_bwd, "_mxfp4_gemm", fp4_gemm)
     return calls
 
 

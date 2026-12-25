@@ -1070,16 +1070,16 @@ class LinearActMlpProjA6W4:
         y = gemm.gemm_a6w4(aq2, wqp, sa2, sbp, h, kp, None)
         g_row, g_row_s, g_col, g_col_s = h16.flydsl_quant_mxfp4_h16_dual(g, FP4)
         w_o_col, w_o_col_s = h16.flydsl_quant_mxfp4_h16_col(w_o, FP4)
-        grad_cat = t3_impl._mxfp4_gemm(g_row, g_row_s, w_o_col, w_o_col_s)
-        grad_w_o = t3_impl._mxfp4_gemm(g_col, g_col_s, cat_col.view(FP4), cat_col_s.view(E8M0))
+        grad_cat = h16_bwd._mxfp4_gemm(g_row, g_row_s, w_o_col, w_o_col_s)
+        grad_w_o = h16_bwd._mxfp4_gemm(g_col, g_col_s, cat_col.view(FP4), cat_col_s.view(E8M0))
         grad_o, grad_act = grad_cat[:, :ko], grad_cat[:, ko:]
         grad_head = torch.cat([grad_o, grad_o, grad_o], 1)
         r1, r1_s, c1, c1_s, grad_b = h16.flydsl_quant_mxfp4_h16_dual_bias_legs_dgelu(
             grad_head, grad_act, pre, FP4
         )
         w_col, w_col_s = h16.flydsl_quant_mxfp4_h16_col(w, FP4)
-        grad_x = t3_impl._mxfp4_gemm(r1, r1_s, w_col, w_col_s)
-        grad_w = t3_impl._mxfp4_gemm(c1, c1_s, x_col.view(FP4), x_col_s.view(E8M0))
+        grad_x = h16_bwd._mxfp4_gemm(r1, r1_s, w_col, w_col_s)
+        grad_w = h16_bwd._mxfp4_gemm(c1, c1_s, x_col.view(FP4), x_col_s.view(E8M0))
         grad_b = None if b is None else grad_b[nq:]
         return y, grad_x, grad_w, grad_b, grad_w_o
 
@@ -1574,7 +1574,7 @@ def test_the_gemms_the_op_runs(row, monkeypatch):
     from primus_turbo.flydsl.gemm import gemm_a6w4_kernel_tuned as gemm
 
     seen = {"gemm_a6w4": [], "fp4_gemm": []}
-    real_gemm, real_fp4 = gemm.gemm_a6w4, t3_impl._mxfp4_gemm
+    real_gemm, real_fp4 = gemm.gemm_a6w4, h16_bwd._mxfp4_gemm
 
     def gemm_spy(aq, wq, sa, sb, n, k, *args, **kwargs):
         seen["gemm_a6w4"].append((n, k))
@@ -1585,7 +1585,7 @@ def test_the_gemms_the_op_runs(row, monkeypatch):
         return real_fp4(a_q, a_s, b_q, b_s)
 
     monkeypatch.setattr(gemm, "gemm_a6w4", gemm_spy)
-    monkeypatch.setattr(t3_impl, "_mxfp4_gemm", fp4_spy)
+    monkeypatch.setattr(h16_bwd, "_mxfp4_gemm", fp4_spy)
     leaves, g = driver.inputs(row)
     run(driver.op(row), leaves, g)
     assert seen == driver.gemm_shapes(row), f"{row.id}: GEMM sizes"
