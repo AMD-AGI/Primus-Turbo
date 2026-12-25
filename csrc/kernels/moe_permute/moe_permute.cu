@@ -120,6 +120,8 @@ __launch_bounds__(kNumThreads, 1) __global__
     int *s_excl_prefix = s_acc + E;
     int *s_tpe_prefix  = s_excl_prefix + E;
     int *s_num_padded  = s_tpe_prefix + E;
+    // [waves][E]: each wave's count of a tile's tokens per expert, then the wave's base slot.
+    int *s_wave = s_num_padded + E;
 
     const int N               = max_num_dispatched_tokens;
     const int num_token_tiles = (N + kNumItemsPerTile - 1) / kNumItemsPerTile;
@@ -166,19 +168,38 @@ __launch_bounds__(kNumThreads, 1) __global__
             __syncthreads(); // reduce → scan union reuse
         }
 
-        // Rewrite mask to 1-based slot index per expert.
-        for (int e = 0; e < E; ++e) {
-            const int local = s_tile[thread_id * E + e];
-            int       excl_block, scan_total;
-            BlockScan(shared_temp.scan).ExclusiveSum(local, excl_block, scan_total);
-            const int prev = s_acc[e];
-            // Every thread must finish reading the pre-tile base before thread 0
-            // advances it; otherwise late wavefronts pick up this tile's own
-            // aggregate and their slot indices come out kNumItemsPerTile too high.
+        // Rewrite mask to 1-based slot index per expert: the token's rank among the tile's tokens
+        // of that expert, past the earlier tiles' (s_acc). A wave ballot gives the rank within the
+        // wave, one thread per expert scans the waves' counts: two barriers per tile instead of a
+        // block scan and two barriers for every expert.
+        {
+            const int      lane    = thread_id % warpSize;
+            const int      wave    = thread_id / warpSize;
+            const int      n_waves = kNumThreads / warpSize;
+            const uint64_t below   = (uint64_t{1} << lane) - 1;
+            for (int e = 0; e < E; ++e) {
+                const int      local      = s_tile[thread_id * E + e];
+                const uint64_t mask       = __ballot(local == 1);
+                s_tile[thread_id * E + e] = (local == 1) ? __popcll(mask & below) + 1 : 0;
+                if (lane == 0)
+                    s_wave[wave * E + e] = __popcll(mask);
+            }
             __syncthreads();
-            s_tile[thread_id * E + e] = (local == 1) ? (excl_block + prev + 1) : 0;
-            if (thread_id == 0)
-                s_acc[e] += scan_total;
+            if (thread_id < E) {
+                int run = s_acc[thread_id];
+                for (int w = 0; w < n_waves; ++w) {
+                    const int count           = s_wave[w * E + thread_id];
+                    s_wave[w * E + thread_id] = run;
+                    run += count;
+                }
+                s_acc[thread_id] = run;
+            }
+            __syncthreads();
+            for (int e = 0; e < E; ++e) {
+                const int slot = s_tile[thread_id * E + e];
+                if (slot != 0)
+                    s_tile[thread_id * E + e] = slot + s_wave[wave * E + e];
+            }
             __syncthreads();
         }
 
@@ -396,9 +417,10 @@ void permute_preprocessing_impl(const expert_map_t *expert_map, int num_topk,
 
     const int num_token_tiles = (max_num_dispatched_tokens + kNumThreads - 1) / kNumThreads;
 
-    // (T + 4) * E ints: s_tile (T*E) + s_acc + s_excl_prefix + s_tpe_prefix + s_num_padded.
+    // (T + 4 + T / 32) * E ints: s_tile (T*E) + s_acc + s_excl_prefix + s_tpe_prefix + s_num_padded
+    // + s_wave (one row per wave of at least 32 lanes).
     const size_t required_temp_storage_bytes =
-        static_cast<size_t>(num_local_experts) * (kNumThreads + 4) * sizeof(int);
+        static_cast<size_t>(num_local_experts) * (kNumThreads + 4 + kNumThreads / 32) * sizeof(int);
     // Spill to vsmem when LDS is too small.
     const bool   use_vsmem = required_temp_storage_bytes > static_cast<size_t>(max_shmem_per_block);
     const size_t kernel_lds_bytes       = use_vsmem ? 0 : required_temp_storage_bytes;
