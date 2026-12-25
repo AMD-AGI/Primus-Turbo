@@ -38,7 +38,6 @@ role branches and is masked with ``live`` elsewhere -- no dynamic branch covers 
 from __future__ import annotations
 
 import functools
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -46,6 +45,7 @@ import torch
 from flydsl.expr import arith, const_expr, rocdl
 from flydsl.expr.typing import Constexpr, T
 
+import primus_turbo.common.envs as envs
 from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
     _as_ptr,
     _i32_table,
@@ -84,9 +84,7 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
 )
 from primus_turbo.flydsl.utils.buffer_ops import create_buffer_resource_from_addr
 
-# the combine's rows move to the peers with TDM (a CU copy to a peer GPU is much slower on gfx1250); 0 keeps the
-# per-lane stores, for comparison
-_COMBINE_TDM = os.environ.get("PRIMUS_TURBO_MEGA_COMBINE_TDM", "1") == "1"
+_COMBINE_TDM = envs.PRIMUS_TURBO_MEGA_COMBINE_TDM
 
 # fold rows per combine work item: two rows for each wave of the default 8-wave workgroup
 _FOLD_CHUNK_ROWS = 16

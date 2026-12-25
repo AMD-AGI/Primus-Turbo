@@ -77,6 +77,13 @@ Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK
 | `PT_MEGA_FP8_COMBINE_TUNE_REPS` | `int` | `3` | Timed samples per candidate CU split. Read once, at import of combine_autotune. Must be positive: an empty schedule would lock in at the first call, on a candidate never measured. |
 | `PT_MEGA_FP8_L1_COMBINE_CU`<br>`PT_MEGA_FP8_L2_COMBINE_CU` | `int \| None` | unset | Pin the stage-1 (L1) / stage-2 (L2) combine CU split and skip tuning for it. A positive block count; unset leaves it to the tuner. Read once, at import of the fused_mega_moe stage-1 / stage-2 FP8 impl modules. |
 
+### Mega MoE (FlyDSL BF16, gfx1250)
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `PRIMUS_TURBO_MEGA_DISPATCH_TDM` | `bool` | `True` | The dispatch moves its token rows to the peer GPUs with TDM (a CU copy to a peer GPU is much slower on gfx1250). "0" keeps the per-warp copy, for comparison. Read once, at import of `primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel`. |
+| `PRIMUS_TURBO_MEGA_COMBINE_TDM` | `bool` | `True` | The combine moves its rows to the peer GPUs with TDM. "0" keeps the per-lane stores, for comparison. Read once, at import of `primus_turbo.flydsl.mega.gfx1250.bf16.gemm_combine_kernel`. |
+
 ### JAX grouped GEMM (hipBLASLt / FlyDSL)
 
 | Variable | Type | Default | Description |

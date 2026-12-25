@@ -31,14 +31,13 @@ role out: the comm workgroups and one workgroup that waits for every sender.
 
 from __future__ import annotations
 
-import os
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl.expr import const_expr, rocdl
 from flydsl.expr.typing import Constexpr, T
 
+import primus_turbo.common.envs as envs
 from primus_turbo.flydsl.deep_ep.common import lds_base
 from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
     _as_ptr,
@@ -82,9 +81,7 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
 )
 from primus_turbo.flydsl.utils.buffer_ops import create_buffer_resource_from_addr
 
-# the dispatch's token rows move to the peers with TDM (a CU copy to a peer GPU is much slower on gfx1250); 0 keeps
-# the warp copy, for comparison
-_DISPATCH_TDM = os.environ.get("PRIMUS_TURBO_MEGA_DISPATCH_TDM", "1") == "1"
+_DISPATCH_TDM = envs.PRIMUS_TURBO_MEGA_DISPATCH_TDM
 
 
 def _addr(p):
