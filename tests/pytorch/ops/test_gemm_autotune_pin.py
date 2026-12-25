@@ -18,7 +18,9 @@ import torch
 import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.common.device import arch_of
-from primus_turbo.kernels.gemm import dispatch, dispatch_cells
+from primus_turbo.kernels import _dispatch_cells as dispatch_cells
+from primus_turbo.kernels.gemm import dispatch
+from primus_turbo.kernels.gemm.dispatch_cells import CELLS
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -184,11 +186,11 @@ def test_a_call_its_cells_do_not_take_is_refused_with_the_reason(ran, backend, k
 def test_a_cell_without_evidence_is_named_as_the_reason(ran, monkeypatch):
     from primus_turbo.kernels import _records
 
-    monkeypatch.setattr(_records, "validated", lambda cell: False)
+    monkeypatch.setattr(_records, "validated", lambda cell, claim=None: False)
     dispatch_cells.set_kernel_cells(None)  # forget the candidates found so far
     pin(BackendType.HIPKITTENS)
     said = refused(ValueError, *operands(), trans_b=True)
-    assert f"{HIPKITTENS}: no passing correctness record for its current source" in said
+    assert f"{HIPKITTENS}: no passing correctness record for NT bf16 with its current source" in said
     assert ran == []
 
 
@@ -234,7 +236,7 @@ def test_every_reason_is_one_a_reader_can_act_on(monkeypatch):
     call = dict(a=a, trans_a=False, b=b, trans_b=True, out_dtype=a.dtype, trans_c=False)
     cells = [c for c in kernels.discover(operator="gemm")[0] if c.harness == "gemm"]
     for backend in {c.backend for c in cells}:
-        said = dispatch_cells.why_no_cell(backend, **call)
+        said = CELLS.why_no_cell(backend, **call)
         for cell in cells:
             assert (f"{cell.kernel_id}: it takes" in said) == (cell.backend == backend)
         assert "None;" not in said and "None." not in said

@@ -7,6 +7,9 @@
 """``kernels/grouped_gemm/_harness/``: each harness accepts a correct kernel and fails each kind of wrong one.
 Needs one GPU of any architecture; the kernels here are torch expressions, not Cells."""
 
+import functools
+import itertools
+
 import pytest
 import torch
 
@@ -43,12 +46,9 @@ def _mx(*args):
     _rows(args[-1], args[-2], mx.reference(*args[:-1]))
 
 
-def _vk(*args):
-    _slices(args[-1], vk.reference(*args[:-1]))
-
-
-def _vk_add(*args):
-    _slices(args[-1], vk.reference(*args[:-1]), add=True)
+def _vk(*args, write="overwrite", trans_c=False, cap_cu=0):
+    products = vk.reference(*args[:-1])
+    _slices(args[-1], [p.T for p in products] if trans_c else products, add=write == "add")
 
 
 def _mxvk(*args):
@@ -79,10 +79,23 @@ def test_grouped_m_accepts_a_correct_kernel(layout, precision):
 
 @pytest.mark.parametrize("precision", vk.PRECISIONS)
 def test_variable_k_accepts_a_correct_kernel(precision):
-    assert vk.check(_vk, VK_SHAPE, precision=precision)["status"] == "pass"
-    for out_precision in (precision, "fp32"):
-        result = vk.check_accumulate(_vk_add, VK_SHAPE, precision=precision, out_precision=out_precision)
-        assert result["status"] == "pass", result
+    for values in itertools.product(*vk.TAKES.values()):
+        result = vk.check(_vk, VK_SHAPE, precision=precision, form=dict(zip(vk.TAKES, values)))
+        assert result["status"] == "pass", (values, result)
+
+
+def test_the_entry_of_a_variable_k_cell_is_told_the_form():
+    """Nothing for the default one, so a baseline that knows no forms is called as before; the dtype of ``out`` is
+    the tensor's to say."""
+    assert vk.arguments() == vk.arguments({"out": "fp32"}) == {}
+    assert vk.arguments({"write": "add", "trans_c": True, "cap_cu": True}) == {
+        "write": "add",
+        "trans_c": True,
+        "cap_cu": vk.CAP_CU,
+    }
+    for unknown in ({"alpha": 2}, {"write": "subtract"}):
+        with pytest.raises(ValueError, match="no form"):
+            vk.arguments(unknown)
 
 
 @pytest.mark.parametrize("precision", mx.PRECISIONS)
@@ -98,8 +111,8 @@ def test_mxfp8_accepts_a_correct_kernel(precision):
 def _after(correct, change):
     """``correct``, then ``change(args, out)``."""
 
-    def fn(*args):
-        correct(*args)
+    def fn(*args, **form):
+        correct(*args, **form)
         change(args, args[-1])
 
     return fn
@@ -131,7 +144,8 @@ COMMON = {
 HARNESSES = {
     "grouped_m": (gm.check, _gm(), SHAPE),
     "variable_k": (vk.check, _vk, VK_SHAPE),
-    "variable_k_add": (vk.check_accumulate, _vk_add, VK_SHAPE),
+    "variable_k_add": (functools.partial(vk.check, form={"write": "add"}), _vk, VK_SHAPE),
+    "variable_k_transposed": (functools.partial(vk.check, form={"trans_c": True}), _vk, VK_SHAPE),
     "mxfp8": (mx.check, _mx, SHAPE),
     "mxfp8_variable_k": (mxvk.check, _mxvk, VK_SHAPE),
     "mxfp8_variable_k_add": (mxvk.check_accumulate, _mxvk_add, VK_SHAPE),
@@ -191,8 +205,13 @@ def test_what_only_a_grouped_kernel_gets_wrong():
         _mx(a, sa, b, sb, offs_out, offs_out, out)
 
     assert "ragged" in _failed(mx.check, tight_reads, SHAPE)
-    assert _failed(vk.check_accumulate, _vk, VK_SHAPE)  # overwrites
-    assert _failed(vk.check, _vk_add, VK_SHAPE)  # adds to what was there
+    square = {**VK_SHAPE, "n": VK_SHAPE["m"]}
+    for form in (
+        {"write": "add"},
+        {"trans_c": True},
+    ):  # a kernel that takes the argument and does not act on it
+        assert _failed(functools.partial(vk.check, form=form), lambda *args, **form: _vk(*args), square)
+    assert _failed(vk.check, functools.partial(_vk, write="add"), VK_SHAPE)  # adds to what was there
 
 
 @pytest.mark.parametrize("value", (float("nan"), float("inf")))

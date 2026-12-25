@@ -23,8 +23,8 @@ import torch
 import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.kernels import _build
+from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels.gemm import dispatch_cells
 from primus_turbo.kernels.gemm.dispatch import GEMMKernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,
@@ -136,7 +136,11 @@ def test_a_pinned_cell_runs_as_pinned_and_tunes_nothing_with_auto_tune_on(timing
             ((512, 1024, 256), "NT"),
             "it is for gfx942, this GPU is gfx950",
         ),
-        ("gemm/gfx950/fp8_tensorwise_ck", ((512, 1024, 256), "NT"), "not of the bf16 / fp16 / fp32 GEMM"),
+        (
+            "gemm/gfx950/fp8_tensorwise_ck",
+            ((512, 1024, 256), "NT"),
+            "it is a Cell of gemm (gemm_fp8_tensorwise), and this call is of gemm",
+        ),
     ],
 )
 def test_a_pinned_cell_that_cannot_run_the_call_raises_with_the_reason(timings, kernel, call, reason):
@@ -292,6 +296,7 @@ def two_triton_cells(monkeypatch):
             frameworks=["pytorch"],
             layouts=["NT"],
             precisions=["bf16"],
+            takes={},
             shapes=shapes,
             covers=lambda s: all(lo <= s[f] <= hi for f, (lo, hi) in shapes[0].items()),
         )
@@ -303,14 +308,14 @@ def two_triton_cells(monkeypatch):
         return lambda a, b, out: out.copy_(a @ b.T)
 
     @functools.lru_cache(maxsize=None)  # set_kernel_cells clears it
-    def of_backend(selection, backend, arch):
+    def of_backend(selection, operator, harness, backend, arch):
         return (NARROW, WIDE) if backend == "triton" else ()
 
     @functools.lru_cache(maxsize=None)  # set_kernel_cells clears it
-    def supported(kernel_id, layout, precision, m, n, k, contiguous):
+    def supported(kernel_id, call):
         if kernel_id not in fake:
-            return real_supported(kernel_id, layout, precision, m, n, k, contiguous)
-        return layout == "NT" and precision == "bf16" and cell(kernel_id).covers({"m": m, "n": n, "k": k})
+            return real_supported(kernel_id, call)
+        return (call.layout, call.precision) == ("NT", "bf16") and cell(kernel_id).covers(dict(call.shape))
 
     real_cell, real_entry, real_supported = (
         dispatch_cells._cell,
@@ -325,7 +330,8 @@ def two_triton_cells(monkeypatch):
     monkeypatch.setattr(
         dispatch_cells, "source_fingerprint", lambda k: "fake" if k in fake else fingerprint(k)
     )
-    dispatch_cells._candidates.cache_clear()
+    automatic = dispatch_cells._automatic
+    monkeypatch.setattr(dispatch_cells, "_automatic", lambda k, claim: k in fake or automatic(k, claim))
 
     times = {"legacy/hipblaslt": 0.30, TRITON: 0.40, WIDE: 0.20, NARROW: 0.10}
     timed = []
@@ -338,7 +344,6 @@ def two_triton_cells(monkeypatch):
 
     monkeypatch.setattr(GEMMKernelDispatcher, "profile", classmethod(profile))
     yield times, timed
-    dispatch_cells._candidates.cache_clear()
 
 
 def test_a_specialized_cell_competes_and_the_fastest_wins(two_triton_cells):

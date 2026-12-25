@@ -15,8 +15,8 @@ import pytest
 import torch
 
 import primus_turbo.pytorch as turbo
+from primus_turbo.kernels._dispatch_cells import set_kernel_cells
 from primus_turbo.kernels.gemm.dispatch import GEMMFlyDSLBackend
-from primus_turbo.kernels.gemm.dispatch_cells import set_kernel_cells
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,

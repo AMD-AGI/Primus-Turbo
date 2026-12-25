@@ -48,7 +48,7 @@ class _Kernel(NamedTuple):
     backend: str
     precision: str
     layout: str
-    accumulates: bool = False  # one of its entries can add to ``out`` (a parameter ``accumulate``)
+    form: Tuple[Tuple[str, str], ...] = ()  # of a call, beside the default one (``takes`` in its manifest)
 
 
 class _Functions(NamedTuple):
@@ -83,7 +83,16 @@ _FEATURES = {
     # the weight gradient of turbo.ops.grouped_gemm added to main_grad by the kernel itself
     "grouped_gemm.flydsl.bf16.wgrad_accum": _Feature(
         ("gfx1250",),
-        (_Kernel("grouped_gemm", "grouped_gemm_variable_k", "flydsl", "bf16", "TN", accumulates=True),),
+        (
+            _Kernel(
+                "grouped_gemm",
+                "grouped_gemm_variable_k",
+                "flydsl",
+                "bf16",
+                "TN",
+                form=(("write", "add"), ("out", "fp32")),
+            ),
+        ),
     ),
 }
 
@@ -110,8 +119,9 @@ def _implements(cell, need: _Kernel) -> bool:
         return False
     if cell.status != "active" or "pytorch" not in cell.frameworks:
         return False
-    entries = [_cell.entry_parameters(cell, name) for name in cell.entries]
-    if None in entries or (need.accumulates and not any("accumulate" in names for names in entries)):
+    if not all(value in cell.takes.get(field, ()) for field, value in need.form):
+        return False
+    if any(_cell.entry_parameters(cell, name) is None for name in cell.entries):
         return False
     return _components_present(cell.common_deps, cell.root)
 

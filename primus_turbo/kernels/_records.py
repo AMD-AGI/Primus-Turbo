@@ -10,31 +10,41 @@ A record is one JSON object with at least the keys of ``REQUIRED``. A Cell's ben
 append records with ``append``; they are never typed or edited by hand. ``source`` is a hash of
 the Cell's implementation, so a record says which code it measured even when the checkout was not
 committed; ``harness`` is a hash of the harness that judged it, and ``build`` names the build that
-ran, for a Cell with native code.
+ran, for a Cell with native code. Both hashes are of what runs: a comment, a docstring, the wrapping of
+a line or the description in a manifest is not in them (``_code``), so editing one keeps the records.
 
 ``evidence(cell)`` reads the records back: which of the Cell's claims have a passing correctness
 record for the source and the harness of today.
 """
 
+import fnmatch
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from primus_turbo.kernels import _code
 from primus_turbo.kernels._cell import (
     COMMON,
+    COMPONENT,
     MANIFEST,
     RECORD_KEYS,
     RECORD_KINDS,
     RESULTS,
     CellError,
     _yaml,
+    form_name,
+    forms,
+    harness_constants,
     harness_modules,
     harness_path,
     load,
     load_component,
+    not_default,
+    unit_files,
 )
 
 # kind: one of KINDS            time: UTC, ISO 8601             kernel: the kernel ID
@@ -42,6 +52,8 @@ from primus_turbo.kernels._cell import (
 # shape: the operator's fields  environment: environment()      result: what the harness returned
 # `python -m primus_turbo.kernels check` holds every line of a results.jsonl to these.
 KINDS, REQUIRED = RECORD_KINDS, RECORD_KEYS
+# The keys of a manifest that say something about a Cell and change nothing in what it does or claims.
+NOT_IN_THE_HASH = ("description", "provenance", "parent", "owner", "status", "tests", "benchmarks")
 _ARCH_OF_CAPABILITY = {(9, 4): "gfx942", (9, 5): "gfx950", (12, 5): "gfx1250"}
 
 
@@ -54,8 +66,9 @@ def _generated(path):
 
 
 def _files(directory):
+    """The files under a directory that are code or data: no license, README, or file that a build wrote."""
     files = (p for p in Path(directory).rglob("*") if p.is_file() and "__pycache__" not in p.parts)
-    return sorted(p for p in files if not _generated(p))
+    return sorted(p for p in files if not _generated(p) and not _code.is_prose(p))
 
 
 def _components(cell_dir, root):
@@ -76,20 +89,68 @@ def _components(cell_dir, root):
     return sorted(seen)
 
 
+def _manifest_code(path):
+    """What a manifest says that a measurement depends on, as canonical JSON; its bytes if it cannot be read."""
+    try:
+        manifest = _yaml(path)
+        kept = {k: v for k, v in manifest.items() if k not in NOT_IN_THE_HASH}
+        if isinstance(kept.get("contract"), str):
+            kept["contract"] = " ".join(kept["contract"].split())
+        return json.dumps(kept, sort_keys=True, default=str).encode()
+    except (CellError, AttributeError, TypeError):
+        return Path(path).read_bytes()
+
+
+def _component_files(component, root):
+    """``(headers and modules, compile units)`` of a component. The units (``sources`` in its manifest) are
+    built into the package's own library; a Cell gets one only when it names it."""
+    directory = root / COMMON / component
+    try:
+        named = unit_files(directory, load_component(component, root).get("sources") or [])
+    except CellError:
+        named = []
+    files = [p for p in _files(directory) if p != directory / COMPONENT]
+    return [p for p in files if p not in named], [p for p in files if p in named]
+
+
+def _names(text, unit):
+    """Whether ``text`` (of a build command, a script, a source) names the compile unit ``unit``, or a
+    pattern it may be one of."""
+    if unit.name.encode() in text:
+        return True
+    globs = re.findall(rb"[^\s\"'/\0]*[*?\[][^\s\"'/\0]*", text)
+    return any(fnmatch.fnmatchcase(unit.name, g.decode("utf-8", "replace")) for g in globs if b"." in g)
+
+
 def source_hash(cell_dir, root=None):
-    """sha256 over the code a Cell's measurements depend on (paths and contents): its
-    ``manifest.yaml``, every file under its ``src/``, and every file of the common components it
-    uses, directly or through another component. Changing a component therefore changes the hash of
-    every Cell that uses it. ``root`` is the package directory that
-    holds ``kernels/`` and ``common/``; by default the one this Cell is in."""
-    cell_dir, digest = Path(cell_dir), hashlib.sha256()
-    for path in [cell_dir / MANIFEST, *_files(cell_dir / "src")]:
-        digest.update(path.relative_to(cell_dir).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
+    """sha256 over the code a Cell's measurements depend on: what its ``manifest.yaml`` declares, every
+    file under its ``src/``, and the files of the common components it uses, directly or through another
+    component. Changing a component therefore changes the hash of every Cell that uses it, unless the change
+    is in text (``_code``) or in a compile unit that this Cell does not build. ``root`` is the package
+    directory that holds ``kernels/`` and ``common/``; by default the one this Cell is in."""
+    cell_dir = Path(cell_dir)
     root = Path(root) if root is not None else cell_dir.resolve().parents[3]
+    parts = {MANIFEST: _manifest_code(cell_dir / MANIFEST)}
+    parts.update((p.relative_to(cell_dir).as_posix(), _code.code(p)) for p in _files(cell_dir / "src"))
+    units = {}
+
+    def name(path):
+        return f"{COMMON}/{path.relative_to(root / COMMON).as_posix()}"
+
     for component in _components(cell_dir, root):
-        for path in _files(root / COMMON / component):
-            name = f"{COMMON}/{path.relative_to(root / COMMON).as_posix()}"
-            digest.update(name.encode() + b"\0" + path.read_bytes() + b"\0")
+        files, compiled = _component_files(component, root)
+        parts.update((name(p), _code.code(p)) for p in files)
+        units.update((p, _code.code(p)) for p in compiled)
+    # a unit may name another one
+    new = list(parts.values())
+    while new:
+        text = b"\0".join(new)
+        named = [p for p in units if _names(text, p)]
+        new = [units[p] for p in named]
+        parts.update((name(p), units.pop(p)) for p in named)
+    digest = hashlib.sha256()
+    for part in sorted(parts):
+        digest.update(part.encode() + b"\0" + hashlib.sha256(parts[part]).digest())
     return digest.hexdigest()
 
 
@@ -100,26 +161,32 @@ def harness_hash(cell):
     names = harness_modules(cell.root, cell.operator, cell.harness)
     if not names:
         return None
-    files = {name: harness_path(cell.root, cell.operator, name).read_bytes() for name in names}
     digest = hashlib.sha256()
-    for name in sorted(files):
-        digest.update(name.encode() + b"\0" + files[name] + b"\0")
+    for name in sorted(names):
+        text = _code.code(harness_path(cell.root, cell.operator, name))
+        digest.update(name.encode() + b"\0" + hashlib.sha256(text).digest())
     return digest.hexdigest()
 
 
 def evidence(cell):
-    """``{(layout, precision): state}`` for what a Cell claims, from the ``validate`` records of its
-    ``results.jsonl``. Only records of the Cell's current source and current harness count; the
-    latest one of each shape does.
+    """``{claim: state}`` for what a Cell claims, from the ``validate`` records of its ``results.jsonl``. A claim is
+    ``(layout, precision)``, and ``(layout, precision, form)`` for each form of a call other than the default one
+    (``form_name``): what is on record for one says nothing about another. Only records of the Cell's current
+    source and current harness count; the latest one of each shape does.
 
     ``pass``    every shape on record passed        ``fail``     one of them did not
     ``stale``   there are records, of other code    ``missing``  there is none"""
     source, harness = source_hash(cell.path, cell.root), harness_hash(cell)
-    states = {(layout, p): "missing" for layout in cell.layouts or [None] for p in cell.precisions}
+    states = {
+        _claim(layout, p, form): "missing"
+        for layout in cell.layouts or [None]
+        for p in cell.precisions
+        for form in form_names(cell)
+    }
     path, latest = cell.path / RESULTS, {}
     for line in path.read_text(encoding="utf-8").splitlines() if path.is_file() else []:
         record = json.loads(line)
-        claim = (record.get("layout"), record.get("precision"))
+        claim = _claim(record.get("layout"), record.get("precision"), record.get("form"))
         if record["kind"] != "validate" or claim not in states:
             continue
         if record["source"] == source and record.get("harness") == harness:
@@ -132,10 +199,23 @@ def evidence(cell):
     return states
 
 
-def validated(cell):
-    """Whether every claim of a Cell has passing correctness evidence for its current source."""
+def _claim(layout, precision, form):
+    return (layout, precision, form) if form else (layout, precision)
+
+
+def form_names(cell):
+    """The names of the forms a Cell claims (``""``: the default one)."""
+    constants, _ = harness_constants(cell.root, cell.operator, cell.harness)
+    known = (constants or {}).get("TAKES")
+    return [form_name(not_default(form, known)) for form in forms(cell)]
+
+
+def validated(cell, claim=None):
+    """Whether a claim of a Cell, or without one every claim, has passing correctness evidence for its current
+    source."""
     try:
-        return set(evidence(cell).values()) == {"pass"}
+        states = evidence(cell)
+        return states.get(claim) == "pass" if claim is not None else set(states.values()) == {"pass"}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):  # a damaged file is no evidence
         return False
 

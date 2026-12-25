@@ -113,6 +113,14 @@ export PRIMUS_TURBO_GROUPED_GEMM_BACKEND=FLYDSL
 export PRIMUS_TURBO_GROUPED_GEMM_BACKEND=fp8:autotune,other:ck
 ```
 
+For the bf16 / fp16 gradient of `b`, one kernel can be pinned by its ID, as for `gemm`:
+`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:grouped_gemm/gfx950/bf16_tn_variable_k_flydsl`, or
+`set_grouped_gemm_backend(kernel=..., precision=PrecisionType.BF16_FP16_FP32)`. It runs that gradient only: the
+forward and the gradient of `a` are chosen as if nothing was pinned. A call it does not take raises with the
+reason. Auto-tune of this gradient times every kernel that takes the call and keeps the winner
+[on disk](gemm.md#auto-tune-of-gemm), in `grouped_gemm_variable_k.json`; the group lengths are not part of
+the key, the total number of rows is.
+
 | Operator | Backends |
 |---|---|
 | `grouped_gemm` | FLYDSL (gfx950, gfx1250), CK (not gfx1250), HIPBLASLT |

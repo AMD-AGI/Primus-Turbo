@@ -9,7 +9,7 @@ layout: TN
 shapes:
   - {g: [1, 512], m: [64, 16777216], n: [64, 2097151], k: [1, 16777216]}
 contract: >-
-  grouped_gemm_variable_k(a, b, group_offs, group_lens, out) -> None, the kernel signature of
+  run(a, b, group_offs, group_lens, out, *, write, trans_c, cap_cu) -> None, the call of
   grouped_gemm/_harness/grouped_gemm_variable_k.py: a [k, m], b [k, n] and out [g, m, n] of one dtype,
   bfloat16 or float16, contiguous; int64 offsets [g + 1] and lengths [g] of the groups. out[i] becomes
   a[rows].T @ b[rows] over the rows of group i, accumulated in fp32, zero for a group without rows; the
@@ -19,15 +19,15 @@ contract: >-
   stream of that GPU, not synchronized: one launch that builds the table of the experts, one that
   computes. The first call for a new (configuration, g, m, n, GPU) compiles with FlyDSL, which takes
   seconds. Raises ValueError, writing nothing, for anything else, and RuntimeError on a GPU that is not
-  gfx1250. The second entry, grouped_gemm_variable_k_into(..., out, accumulate=0), also takes group_lens
-  None (no padding rows) and implements the harness's accumulate form: accumulate=1 adds the product to
-  out, of the operands' dtype or fp32, rounded once; accumulate=2 stores the fp32 sums into an fp32 out
-  without reading it, bit for bit what 1 leaves in a zeroed one. Both need m and n that are multiples of the
-  tile, 256, or 64 where one of them is less than 256.
-entry:
-  tn: src/entry.py:grouped_gemm_variable_k
-  tn_into: src/entry.py:grouped_gemm_variable_k_into
+  gfx1250. write="add" adds the product to out, of the operands' dtype or fp32, rounded once; an fp32 out that is
+  overwritten gets the fp32 sums, bit for bit what an addition leaves in a zeroed one. Both need m and n that
+  are multiples of the tile, 256, or 64 where one of them is less than 256. group_lens may be None: no padding
+  rows.
+entry: src/entry.py:run
 supports: src/supports.py:supports
+takes:
+  write: [overwrite, add]
+  out: [same, fp32]
 explain: src/config.py:explain
 owner: turbo-core
 tests: [tests/test_correctness.py, tests/test_band_gate.py]

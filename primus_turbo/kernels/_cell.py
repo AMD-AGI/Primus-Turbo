@@ -14,6 +14,7 @@ initializes a GPU, compiles, builds or selects a kernel. The contract is describ
 """
 
 import ast
+import itertools
 import json
 import os
 import posixpath
@@ -67,6 +68,7 @@ OPTIONAL = (
     "sources",
     "common_deps",
     "supports",
+    "takes",
     "explain",
     "harness",
     "description",
@@ -178,6 +180,13 @@ class Cell:
         return [] if layout is None else list(layout) if isinstance(layout, list) else [layout]
 
     @property
+    def takes(self):
+        """``{field: values}``: the forms of a call the Cell runs, for the fields of its harness's ``TAKES``. A
+        field that is left out stands for the first value the harness gives it; ``true`` for both of a flag."""
+        takes = self.manifest.get("takes") or {}
+        return {field: [False, True] if values is True else list(values) for field, values in takes.items()}
+
+    @property
     def abis(self):
         """``{entry name: abi}``."""
         abi = self.manifest["abi"]
@@ -286,6 +295,8 @@ def validate(manifest, path, root=PACKAGE_ROOT):
     harness = manifest.get("harness")
     if "harness" in manifest and not (isinstance(harness, str) and harness.isidentifier()):
         errors.append(f"harness {harness!r} must be the name of a harness module ({HARNESS}/<harness>.py)")
+    if "takes" in manifest:
+        errors += _takes_errors(manifest["takes"])
     for key in ("supports", "explain"):
         if key in manifest and _python_ref_error(manifest[key], path):
             errors.append(f"{key} " + _python_ref_error(manifest[key], path))
@@ -403,6 +414,17 @@ def _shapes_errors(shapes):
     return errors
 
 
+def _takes_errors(takes):
+    if not isinstance(takes, dict) or not takes:
+        return ["takes must map fields of the harness's TAKES to the values the Cell runs"]
+    errors = []
+    for field, values in takes.items():
+        listed = isinstance(values, list) and values and all(isinstance(v, (str, bool)) for v in values)
+        if not isinstance(field, str) or not (values is True or (listed and len(set(values)) == len(values))):
+            errors.append(f"takes.{field}: a nonempty list of distinct values, or true for a flag")
+    return errors
+
+
 def _relative_file_error(text):
     file = PurePosixPath(text)
     if file.is_absolute() or ".." in file.parts or "\\" in text:
@@ -512,7 +534,7 @@ def _patterns(manifest):
     return sources if _strings(sources) else []
 
 
-def _unit_files(base, patterns):
+def unit_files(base, patterns):
     """The files that ``sources`` names under ``base``: paths, or glob patterns of one directory."""
     files = []
     for pattern in patterns:
@@ -537,9 +559,9 @@ def _sources_errors(manifest, path, what, inside=None):
             errors.append(f"sources: {pattern} must be under {inside}/")
         elif PurePosixPath(pattern).suffix not in COMPILE_UNIT_SUFFIXES:
             errors.append(f"sources: {pattern} is not a compile unit ({', '.join(COMPILE_UNIT_SUFFIXES)})")
-        elif not [f for f in _unit_files(path, [pattern]) if f.is_file()]:
+        elif not [f for f in unit_files(path, [pattern]) if f.is_file()]:
             errors.append(f"sources: {pattern} not found")
-    names = [f.relative_to(path).as_posix() for f in _unit_files(path, sources)] if not errors else []
+    names = [f.relative_to(path).as_posix() for f in unit_files(path, sources)] if not errors else []
     steps = manifest.get("build") or []
     steps = [steps] if isinstance(steps, str) else steps
     for name in names:
@@ -564,12 +586,12 @@ def native_units(root=PACKAGE_ROOT):
 
     for component in component_paths(root):
         manifest = _yaml_or_empty(root / COMMON / component / COMPONENT)
-        for file in _unit_files(root / COMMON / component, _patterns(manifest)):
+        for file in unit_files(root / COMMON / component, _patterns(manifest)):
             units.append((file, f"{COMMON}/{component}", manifest.get("option")))
     for manifest_file in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
         manifest = _yaml_or_empty(manifest_file)
         kernel_id = manifest_file.parent.relative_to(root / KERNELS).as_posix()
-        for file in _unit_files(manifest_file.parent, _patterns(manifest)):
+        for file in unit_files(manifest_file.parent, _patterns(manifest)):
             units.append((file, kernel_id, None))
     return units
 
@@ -1191,8 +1213,8 @@ def dispatch_import_errors(root):
 
 def harness_constants(root, operator, harness):
     """``(constants, error)`` of a harness (``harness_path``) under ``root``: its module-level
-    ``FIELDS``, ``LAYOUTS`` and ``PRECISIONS`` as lists of names, read from the source without
-    importing it. ``(None, None)`` when there is no such harness."""
+    ``FIELDS``, ``LAYOUTS`` and ``PRECISIONS`` as lists of names, and ``TAKES`` as ``{field: values}``, read
+    from the source without importing it. ``(None, None)`` when there is no such harness."""
     path = harness_path(root, operator, harness)
     if not path.is_file():
         return None, None
@@ -1205,7 +1227,7 @@ def harness_constants(root, operator, harness):
     for node in tree.body:
         targets = node.targets if isinstance(node, ast.Assign) else []
         for target in targets:
-            if isinstance(target, ast.Name) and target.id in ("FIELDS", "LAYOUTS", "PRECISIONS"):
+            if isinstance(target, ast.Name) and target.id in ("FIELDS", "LAYOUTS", "PRECISIONS", "TAKES"):
                 try:
                     value = ast.literal_eval(node.value)
                 except (ValueError, SyntaxError, RecursionError, MemoryError):
@@ -1214,6 +1236,12 @@ def harness_constants(root, operator, harness):
                 if not names or not all(isinstance(n, str) for n in names):
                     return None, f"{label}: {target.id} must be a nonempty literal of names"
                 found[target.id] = names
+                if target.id == "TAKES":
+                    if not isinstance(value, dict) or not all(
+                        isinstance(v, tuple) and v for v in value.values()
+                    ):
+                        return None, f"{label}: TAKES maps each field to a tuple of values, the default first"
+                    found["TAKES"] = {field: list(values) for field, values in value.items()}
     if "FIELDS" not in found:
         return None, f"{label}: a harness states the operator's shape fields as a literal FIELDS"
     return found, None
@@ -1259,7 +1287,43 @@ def harness_errors(root, cells):
                     f"{cell.kernel_id}: precision {', '.join(unknown)} is not one {where} defines "
                     f"({constants['PRECISIONS']}); extend the harness first"
                 )
+            errors += [f"{cell.kernel_id}: {e} ({where})" for e in _form_errors(cell, constants.get("TAKES"))]
     return errors, with_harness
+
+
+def _form_errors(cell, known):
+    """What ``takes`` of a Cell says that its harness (``TAKES``) does not define."""
+    if known is None:
+        return ["takes: the harness defines no TAKES"] if "takes" in cell.manifest else []
+    errors = [f"one entry runs every form, not {sorted(cell.entries)}"] if len(cell.entries) > 1 else []
+    for field, values in cell.takes.items():
+        if field not in known:
+            errors.append(f"takes.{field} is not one of {list(known)}")
+        elif any(not any(v is k or (v == k and type(v) is type(k)) for k in known[field]) for v in values):
+            errors.append(f"takes.{field} must be from {known[field]}, not {values}")
+    return errors
+
+
+def forms(cell):
+    """Every form of a call that a Cell claims, ``[{field: value}]`` over the fields of its harness's ``TAKES``, the
+    default form first where the Cell has it. ``[{}]`` when the harness defines no forms."""
+    constants, _ = harness_constants(cell.root, cell.operator, cell.harness)
+    known = (constants or {}).get("TAKES")
+    if not known:
+        return [{}]
+    values = [[v for v in known[f] if v in cell.takes.get(f, known[f][:1])] for f in known]
+    return [dict(zip(known, combination)) for combination in itertools.product(*values)]
+
+
+def form_name(form):
+    """The name of a form in the records, ``write=add trans_c``, from the pairs that differ from the default
+    form, in the order of the harness's ``TAKES``; ``""`` for the default one."""
+    return " ".join(field if value is True else f"{field}={value}" for field, value in form)
+
+
+def not_default(form, known):
+    """The ``(field, value)`` pairs of a form that differ from the default one (``known``: the ``TAKES``)."""
+    return tuple((f, form[f]) for f in known or () if f in form and form[f] != known[f][0])
 
 
 def shape_field_errors(cells):

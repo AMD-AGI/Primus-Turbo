@@ -680,7 +680,7 @@ def test_flydsl_declines_an_odd_width_gfx950(trans_a):
         else:
             b = torch.randn((2, 192, n), dtype=torch.bfloat16, device="cuda")
             backend, extra = dispatch.GroupedGEMMFlyDSLBackend, {}
-        assert backend.can_handle(a, b, **common, **extra) == (n % 2 == 0)
+        assert backend.can_handle(a=a, b=b, **common, **extra) == (n % 2 == 0)
 
 
 # ---------------------------------------------------------------------------

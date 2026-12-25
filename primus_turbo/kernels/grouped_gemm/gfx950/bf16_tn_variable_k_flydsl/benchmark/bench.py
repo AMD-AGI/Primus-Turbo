@@ -33,6 +33,8 @@ SHAPES = [  # (g, m, n, k)
     (5, 1000, 3000, 6400),  # m and n not multiples of a tile
 ]
 
+FORM_SHAPES = SHAPES[4:]  # transposed, and on a part of the CUs
+
 BASELINES = {"ck": _baselines.ck_variable_k, "hipblaslt": _baselines.hipblaslt_variable_k}
 
 BASELINE_MAY_FAIL = ("padded",)

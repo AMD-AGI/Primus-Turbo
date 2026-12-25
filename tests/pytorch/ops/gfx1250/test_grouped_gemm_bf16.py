@@ -248,13 +248,12 @@ def test_backend_takes_accumulating_calls(out_dtype):
     ref = _fp32_wgrad(dy, x, offs)  # [E, out, in], the weight's own layout
     old = _old_out(tuple(ref.shape)).to(out_dtype)
     out = old.clone()
-    kw = dict(trans_a=True, trans_b=False, trans_c=True, num_cu=None, inplace_add_to_out=True, out=out)
-    assert backend.can_handle(x, dy, lens, offs, **kw)
-    assert not backend.can_handle(x, dy, lens, offs, **{**kw, "out": out.to(torch.float16)})
-    assert not backend.can_handle(
-        x, dy, lens, offs, **{**kw, "out": _misaligned(tuple(out.shape), out_dtype)}
-    )
-    backend.execute(x, dy, lens, offs, **kw)
+    kw = dict(a=x, b=dy, group_lens=lens, group_offs=offs, trans_a=True, trans_b=False, trans_c=True)
+    kw.update(num_cu=None, inplace_add_to_out=True, out=out)
+    assert backend.can_handle(**kw)
+    assert not backend.can_handle(**{**kw, "out": out.to(torch.float16)})
+    assert not backend.can_handle(**{**kw, "out": _misaligned(tuple(out.shape), out_dtype)})
+    backend.execute(**kw)
     tol = 1e-5 if out_dtype == torch.float32 else ONE_ROUNDING
     assert _max_rel_err(out.float(), old.float() + ref) < tol
 

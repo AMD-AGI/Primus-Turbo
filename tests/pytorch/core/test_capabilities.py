@@ -222,16 +222,11 @@ def test_an_archived_a_foreign_or_an_invalid_cell_reads_false(package, feature, 
     assert capabilities.features("gfx1250") == _only_missing(feature)
 
 
-def test_accumulation_needs_the_entry_that_accumulates(package):
-    cell = _the_cell(package, *CONTRACTS[WGRAD][0])
-    overwrites = {
-        name: ref
-        for name, ref in cell.entries.items()
-        if "accumulate" not in _cell.entry_parameters(cell, name)
-    }
-    assert overwrites and set(overwrites) != set(cell.entries)
-    _edit(cell, entry=overwrites)  # still a valid Cell of the contract, which overwrites only
-    assert _the_cell(package, *CONTRACTS[WGRAD][0]).entries == overwrites
+@pytest.mark.parametrize("takes", [{"out": ["same", "fp32"]}, {"write": ["overwrite", "add"]}])
+def test_accumulation_needs_a_cell_that_takes_it(package, takes):
+    """Still a valid Cell of the contract: one that only overwrites, and one that adds to a bf16 ``out`` alone."""
+    _edit(_the_cell(package, *CONTRACTS[WGRAD][0]), takes=takes)
+    assert _the_cell(package, *CONTRACTS[WGRAD][0]).manifest["takes"] == takes
     assert capabilities.features("gfx1250") == _only_missing(WGRAD)
 
 

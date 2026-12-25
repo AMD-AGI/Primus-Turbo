@@ -16,5 +16,11 @@ def fits(m: int, n: int, k: int) -> bool:
     return m % 2 == 0 and n % 2 == 0 and (k + AHEAD) * max(m, n) * 2 < LIMIT
 
 
+def out_fits(g: int, m: int, n: int, trans_c: bool) -> bool:
+    """The transposed store reaches all of ``out`` with one 32-bit offset; the other one only a tile's rows."""
+    return not trans_c or g * m * n * 2 < LIMIT
+
+
 def supports(request) -> bool:
-    return request["contiguous"] and fits(request["m"], request["n"], request["k"])
+    g, m, n, k = (request[field] for field in ("g", "m", "n", "k"))
+    return request["contiguous"] and fits(m, n, k) and out_fits(g, m, n, request["trans_c"])

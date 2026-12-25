@@ -10,4 +10,5 @@ from .config import refusal
 
 
 def supports(request) -> bool:
-    return request["contiguous"] and refusal(request["m"], request["n"]) is None
+    whole_tiles = request["write"] == "add" or request["out"] == "fp32"
+    return request["contiguous"] and refusal(request["m"], request["n"], whole_tiles) is None

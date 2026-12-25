@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Kernel Cells in the GEMM dispatch (``kernels/gemm/dispatch_cells.py``): the three selection modes, what
+"""Kernel Cells in the GEMM dispatch (``kernels/_dispatch_cells.py``): the three selection modes, what
 auto-tune times and caches, and the kernel the dispatch report names."""
 
 import pytest
@@ -13,14 +13,15 @@ import torch
 import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.kernels import _build
-from primus_turbo.kernels.gemm import dispatch_cells
+from primus_turbo.kernels import _dispatch_cells as dispatch_cells
+from primus_turbo.kernels._dispatch_cells import set_kernel_cells
 from primus_turbo.kernels.gemm.dispatch import (
     _GEMM_BACKENDS,
     GEMMHipBLASLtBackend,
     GEMMKernelDispatcher,
     GEMMTritonBackend,
 )
-from primus_turbo.kernels.gemm.dispatch_cells import set_kernel_cells
+from primus_turbo.kernels.gemm.dispatch_cells import CELLS
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -59,7 +60,9 @@ def only_the_cells_of_this_file(monkeypatch):
     monkeypatch.setattr(
         dispatch_cells,
         "_automatic",
-        lambda cell: cell.kernel_id in (HIPBLASLT, HIPKITTENS, TRITON, FLYDSL) and real(cell),
+        lambda kernel_id, claim: (
+            kernel_id in (HIPBLASLT, HIPKITTENS, TRITON, FLYDSL) and real(kernel_id, claim)
+        ),
     )
 
 
@@ -307,7 +310,7 @@ def test_auto_tune_never_times_another_kernel_in_place_of_a_cell(monkeypatch):
     monkeypatch.setattr(
         GEMMKernelDispatcher,
         "_tune_candidates",
-        classmethod(lambda cls, **kwargs: [dispatch_cells.cell_backend(HIPKITTENS)]),
+        classmethod(lambda cls, **kwargs: [CELLS.cell_backend(HIPKITTENS)]),
     )
     assert GEMMKernelDispatcher.tune(**kw(a, b)) is None and set(ran) == {HIPKITTENS}
 
@@ -333,7 +336,7 @@ def test_the_tune_key_has_what_decides_the_implementation():
     assert GEMMKernelDispatcher.make_key(**kw(a.clone(), b.clone())) == keys["plain"]
     # a winner of the plain call that takes contiguous operands only is not used for the strided one
     GlobalBackendManager.set_auto_tune(True)
-    GEMMKernelDispatcher._cache.put(keys["plain"], dispatch_cells.cell_backend(HIPKITTENS))
+    GEMMKernelDispatcher._cache.put(keys["plain"], CELLS.cell_backend(HIPKITTENS))
     result = GEMMKernelDispatcher.dispatch(BackendChoice(backend=BackendType.TRITON), **calls["strided"])
     torch.testing.assert_close(result, a @ b.T, **get_tolerances(torch.bfloat16))
     assert HIPKITTENS not in kernels_run()
@@ -383,7 +386,9 @@ def test_cells_need_current_correctness_evidence_unless_named(monkeypatch):
     from primus_turbo.kernels import _records as records
 
     real = records.validated
-    monkeypatch.setattr(records, "validated", lambda cell: cell.kernel_id != HIPBLASLT and real(cell))
+    monkeypatch.setattr(
+        records, "validated", lambda cell, claim=None: cell.kernel_id != HIPBLASLT and real(cell, claim)
+    )
     a, b = operands(512, 258, 256, "NT", torch.bfloat16)
     cells(True)
     assert HIPBLASLT not in names(GEMMKernelDispatcher._tune_candidates(**kw(a, b)))
@@ -435,7 +440,7 @@ def test_the_transposed_output():
     a, b = operands(300, 520, 100, "NT", torch.bfloat16)
     kwargs = dict(a=a, trans_a=False, b=b, trans_b=True, out_dtype=torch.bfloat16, trans_c=True)
     wrapped = _GEMM_BACKENDS[BackendType.HIPBLASLT].impl
-    assert wrapped.select(**kwargs) is dispatch_cells.cell_backend(HIPBLASLT)
+    assert wrapped.select(**kwargs) is CELLS.cell_backend(HIPBLASLT)
     torch.testing.assert_close(wrapped.execute(**kwargs), (a @ b.T).T, **get_tolerances(torch.bfloat16))
 
 

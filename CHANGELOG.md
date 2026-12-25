@@ -66,6 +66,26 @@ The entries after this section are of `main`; the operators of the branch are in
 - Fixed: a GEMM whose operands are not on the current GPU is tuned, timed and run on theirs. Kernels launched on
   the current one, which was a GPU memory fault, or a slow run on remote memory after a copy between the two GPUs.
   The quantized and the grouped operators still need the current GPU to be that of the operands.
+- The record of a Kernel Cell is tied to the code that runs, no longer to every byte: a change of comments,
+  docstrings, a manifest's description, or a compile unit of a component that the Cell does not build keeps
+  its records valid. Such a change took the Cell out of auto-tune until it was measured again.
+- Kernel Cells of the bf16 / fp16 weight gradient of `grouped_gemm` compete as those of `gemm` do. Auto-tune times
+  each that takes the call and keeps the winner on disk (`grouped_gemm_variable_k.json`), one is pinned by its
+  kernel ID (`set_grouped_gemm_backend(kernel=...)`, `PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel id>`), and an
+  error says why a Cell does not take a call. The code is one for both operators,
+  `primus_turbo.kernels._dispatch_cells`: `set_kernel_cells` is there, not in `primus_turbo.kernels.gemm.dispatch_cells`.
+- A Cell's correctness records count per claim: one whose NN calls are not on record still competes for NT. A
+  harness can define forms of a call (`TAKES`), which a Cell lists in `takes` and is checked and recorded in one by one.
+- The bf16 variable-K Cells have one entry, `run(a, b, group_offs, group_lens, out, *, write, trans_c, cap_cu)`; the
+  functions `grouped_gemm_tn*` (gfx950) and `grouped_gemm_variable_k*` (gfx1250) of their `src/entry.py` are gone.
+- `grouped_gemm`, bf16 weight gradient: the FLYDSL backend of gfx950 no longer takes a call whose transposed
+  output has 4 GiB or more, which its 32-bit offsets do not reach. The first write of a step into `main_grad`
+  (`grad_ownership.begin_step`) stores instead of adding only where the kernel cannot change between two writes: with
+  a pinned kernel, or a pinned backend while auto-tune and `PRIMUS_TURBO_KERNEL_CELLS` are off.
+- `python -m primus_turbo.kernels bench` and `run --bench` wait for other benchmarks on the same GPU and
+  refuse a GPU that something else uses (`--wait`, `--allow-busy`). Auto-tune takes the same lease: it waits
+  up to 60 s for a benchmark or the auto-tune of another process on its GPU to end, and what it timed without
+  the lease is used but not saved. `PRIMUS_TURBO_GPU_LOCKS` names the directory of the leases, or `off`.
 - Native Cells: `python -m primus_turbo.kernels build --force` publishes a new directory beside the
   build before, which stays valid for a process that has its path, and is the current build from then
   on, also where the package ships one. A failed or interrupted build changes nothing. An edited

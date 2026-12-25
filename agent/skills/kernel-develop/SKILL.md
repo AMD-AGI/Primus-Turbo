@@ -82,6 +82,9 @@ Each step is a question to answer before moving on.
      stream and synchronization, who creates and releases state, what is refused.
    - `supports(request)` is a pure function in a file of its own: no GPU, environment, timing or
      framework import. It must agree with what the kernel refuses.
+   - Where the harness has `TAKES`, `takes` in the manifest names the forms of a call that the entry runs beside
+     the default. Claim a form only when the kernel has it: a missing one costs a candidate, a wrong one fails
+     its check. An argument the harness does not define is not callable from production.
    - Declare a kernel that needs no framework object `frameworks: [independent]`, so that PyTorch
      and JAX can both bind it. Autograd, operators and XLA registration stay in the frontends.
    - A native `build` writes to `$OUT` and links with `-fvisibility=hidden -Wl,-Bsymbolic`. Without
@@ -99,21 +102,24 @@ Each step is a question to answer before moving on.
    checks and times one shape while you iterate.
 7. **Is it faster, and where?** `benchmark/bench.py` is data: the shapes and the baselines. The
    driver (`python -m primus_turbo.kernels bench <kernel id>`) checks the Cell and each baseline
-   against the reference and times them in one interleaved run, on a GPU nothing else uses. A Cell
+   against the reference and times them in one interleaved run, on a GPU nothing else uses: it waits
+   for another benchmark on that GPU and refuses a busy one. Then take another GPU
+   (`HIP_VISIBLE_DEVICES`); a record made with `--allow-busy` is no performance evidence. A Cell
    with tuned shapes names an `explain` function, so `explain <kernel id> ...` shows which
    configuration a shape takes. Report every
    shape, regressions included; do not add or drop shapes after seeing results.
 8. **Can someone else reproduce it?** Run `bench <kernel id> --record` on the final source; never
    write a record by hand. Then `python -m primus_turbo.kernels evidence <kernel id>` must say
-   `pass`: any later edit to the manifest, `src/`, a component or the harness makes it stale, and
-   a stale Cell is left out of automatic selection
-   ([what counts](../../../primus_turbo/kernels/_records.py)). Put what
+   `pass`: any later change of code in `src/`, a component or the harness, or of what the manifest
+   claims, makes it stale, and a stale Cell is left out of automatic selection
+   ([what counts](../../../primus_turbo/kernels/_records.py)). Comments, docstrings and the
+   description may still change. Put what
    another agent could reuse (what worked, under which conditions, and what did not) in the PR
    description. The [knowledge base](../kernel-optimize/knowledge/) is shared: it is updated in a
    PR of its own.
-9. **Does it run where it will be used?** For a Cell of the `gemm` harness, pin it
-   (`PRIMUS_TURBO_GEMM_BACKEND="BF16:<kernel id>"`) and call `turbo.ops.gemm`; `dispatch_report()`
-   must name it. A pin never falls back, so a `RuntimeError` here means that `supports` accepts what
+9. **Does it run where it will be used?** For a Cell of the `gemm` or the `grouped_gemm_variable_k` harness, pin
+   it (`PRIMUS_TURBO_GEMM_BACKEND="BF16:<kernel id>"`, `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` likewise) and call the
+   public operator; `dispatch_report()` must name it. A pin never falls back, so a `RuntimeError` here means that `supports` accepts what
    the kernel refuses: fix the Cell. A native Cell also builds alone, from an empty
    `PRIMUS_TURBO_KERNEL_CACHE`.
 10. **Submit.** One Cell, nothing else in the diff, READMEs included: `list` finds it by its
@@ -169,5 +175,7 @@ in that Cell.
 - **Name.** `<precision>_<layout>_<specialization>_<backend>[_<variant>]`, each part only when it
   helps: `bf16_persistent_triton`, `bf16_nt_small_m_flydsl`, `bf16_nt_4096x4096x4096_hip`
   ([naming](../../../primus_turbo/kernels/README.md#layout-and-names)).
-- **Several agents at once.** Each takes its own branch, Cell name and GPUs. A Cell touches no
-  shared file, so concurrent PRs do not conflict.
+- **Several agents at once.** Each takes its own branch, worktree and Cell name. A Cell touches no
+  shared file, so concurrent PRs do not conflict. GPUs may be shared: benchmarks on one GPU queue up by
+  themselves, if every container is started with `--ipc=host` or shares `PRIMUS_TURBO_GPU_LOCKS`. Tests
+  and your own scripts take no lease, so run them on a GPU nobody is timing on.

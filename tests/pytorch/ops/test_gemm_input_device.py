@@ -18,8 +18,8 @@ import torch
 
 import primus_turbo.pytorch as turbo
 from primus_turbo.common.device import arch_of
+from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels.gemm import dispatch_cells
 from primus_turbo.kernels.gemm.dispatch import GEMMKernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,

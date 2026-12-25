@@ -15,13 +15,14 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
 import primus_turbo
 from primus_turbo import kernels
-from primus_turbo.kernels import CellError, _cell
+from primus_turbo.kernels import CellError, _bench, _cell, _records
 from primus_turbo.kernels.__main__ import main
 
 pytestmark = pytest.mark.gfx1250
@@ -232,6 +233,10 @@ def test_shapes_exact_set_range_and_fallback(tmp_path, shapes, covered, not_cove
         ({"status": "deprecated"}, "status must be one of"),
         ({"parent": "exact_4096"}, "parent must be a kernel ID"),
         ({"provenance": {"kind": "copied"}}, "provenance must be"),
+        ({"takes": ["add"]}, "takes must map fields of the harness's TAKES"),
+        ({"takes": {"write": []}}, "takes.write: a nonempty list of distinct values, or true for a flag"),
+        ({"takes": {"write": ["add", "add"]}}, "takes.write: a nonempty list of distinct values"),
+        ({"takes": {"trans_c": False}}, "takes.trans_c: a nonempty list of distinct values"),
     ],
 )
 def test_invalid_metadata_is_rejected(tmp_path, changes, message):
@@ -644,9 +649,11 @@ def test_the_harness_hash_follows_every_spelling_of_an_import(tmp_path, text):
     cell = kernels.by_id("gemm/gfx950/exact_4096", tmp_path)
 
     def changes(name):
+        path = f"kernels/gemm/_harness/{name}.py"
         before = records.harness_hash(cell)
-        assert before == records.harness_hash(cell)
-        _write(tmp_path, f"kernels/gemm/_harness/{name}.py", files[name] + "# edited\n")
+        _write(tmp_path, path, "# A remark.\n" + files[name] + "# edited\n")
+        assert records.harness_hash(cell) == before  # text is not what the harness does
+        _write(tmp_path, path, files[name] + "EDITED = 1\n")
         return records.harness_hash(cell) != before
 
     assert all(changes(name) for name in ("gemm", "_s", "_deep"))
@@ -1425,6 +1432,134 @@ def test_the_source_hash_covers_the_components_a_cell_uses(tmp_path):
     assert kernels.check(tmp_path) == []
 
 
+def test_the_source_hash_is_of_what_a_cell_runs_and_claims(tmp_path):
+    """The parts of a manifest that describe a Cell are not in the hash, those that declare it are."""
+    from primus_turbo.kernels import _records as records
+
+    def of(**keys):
+        return records.source_hash(make_cell(tmp_path, **{"description": "A Cell.", **keys}))
+
+    before = of()
+    assert of(description="Another text.") == before
+    assert of(owner="another-team") == before
+    assert of(shapes=[{"m": 4096, "n": 4096, "k": [1, 4096]}]) != before
+    assert of(contract="gemm_nt(a, b, out) -> None, another contract") != before
+    path = make_cell(tmp_path, description="A Cell.")
+    (path / "src/LICENSE").write_text("a license\n")
+    (path / "src/README.md").write_text("notes\n")
+    assert records.source_hash(path) == before
+    (path / "src/table.json").write_text("{}\n")
+    assert records.source_hash(path) != before
+
+
+def test_a_compile_unit_of_a_component_counts_for_the_cells_that_build_it(tmp_path):
+    """``sources`` of a component are built into the package's library. A Cell that includes the headers beside
+    them keeps its records when one changes; a Cell whose build names one, or a unit that names it, does not."""
+    from primus_turbo.kernels import _records as records
+
+    files = {
+        "matmul.h": "int matmul();\n",
+        "launch.cu": '#include "matmul.h"\n',
+        "factory.cu": '#include "deep.cu"\n',
+        "table.cu": "int t;\n",
+        "deep.cu": "int d;\n",
+        "all/a.cu": "int a;\n",
+    }
+    sources = ["launch.cu", "factory.cu", "table.cu", "deep.cu", "all/*.cu"]
+    component = make_component(tmp_path, "hip/lib", files=files, sources=sources)
+
+    def cell(name, script):
+        code = {"src/gemm.cu": '#include "matmul.h"\n// not table.cu\n', "src/build.sh": script}
+        return make_cell(tmp_path, f"gemm/gfx950/{name}", common_deps=["hip/lib"], files=code)
+
+    cells = {
+        "header": cell("header", "# launch.cu is not built here\nhipcc src/gemm.cu\n"),
+        "named": cell("named", 'hipcc src/gemm.cu "$COMMON/hip/lib/factory.cu"\n'),
+        "pattern": cell("pattern", 'hipcc src/gemm.cu "$COMMON"/hip/lib/all/*.cu\n'),
+    }
+
+    def stale_after(file):
+        before = {name: records.source_hash(path) for name, path in cells.items()}
+        (component / file).write_text((component / file).read_text() + "int more;\n")
+        return {name for name, path in cells.items() if records.source_hash(path) != before[name]}
+
+    assert stale_after("matmul.h") == {"header", "named", "pattern"}
+    # a pattern may name any of them: the hash does not guess
+    assert stale_after("factory.cu") == {"named", "pattern"} == stale_after("deep.cu")
+    assert stale_after("all/a.cu") == {"pattern"} == stale_after("launch.cu")
+
+
+SAME = {
+    ".py": [
+        ("x = 1  # one\n", "# a remark\n\nx = 1\n"),
+        ('"""A module."""\nx = 1\n', "x = 1\n"),
+        ("def f(a, b):\n    'Adds.'\n    return a + b\n", "def f(a, b):\n  return a + b\n"),
+        ("x = [1,\n     2]\n", "x = [1, 2]\n"),
+        ("x = 1 + \\\n    2\n", "x = 1 + 2\n"),
+    ],
+    ".cu": [
+        ("int f(int a) { return a + 1; }  // one\n", "/* f */\nint f(int a)\n{\n    return a+1;\n}\n"),
+        ("#define A  1 // one\nint a;\n", "#define A 1\n\n\nint a;\n"),
+        ("#define F(x) \\\n    (x)\n", "#define F(x) (x)\n"),
+        ("int a; // it's\nint b;\n", "int a;\nint b;\n"),
+    ],
+    ".sh": [("#!/bin/bash\n# it's a build\n\nhipcc a.cu\n", "hipcc a.cu\n")],
+}
+DIFFERENT = {
+    ".py": [
+        ("x = 1\n", "x = 2\n"),
+        ("x = '# a'\n", "x = '# b'\n"),
+        ("if a:\n    b()\nc()\n", "if a:\n    b()\n    c()\n"),
+        ("import a\nimport b\n", "import b\nimport a\n"),
+        ("f'{g()}'\n", "\n"),
+        ("x = f'{a}  {b}'\n", "x = f'{a} {b}'\n"),
+        ("x = f'{a}'\n", "x = f'{b}'\n"),
+        ("x = f\"{a['# k']}\"\n", "x = f\"{a['# j']}\"\n"),
+        ("x = 'a'\n'b'\n", "x = 'a' 'b'\n"),
+        ("def f(:\n", "def f(:  # not Python\n"),
+    ],
+    ".cu": [
+        ("int a = b + ++c;\n", "int a = b++ + c;\n"),
+        ('auto s = "// a";\n', 'auto s = "// b";\n'),
+        ('auto s = R"(\n// a\n)";\n', 'auto s = R"(\n// b\n)";\n'),
+        ("#define F(x) x\n", "#define F (x) x\n"),
+        ("#define A 1\nint a;\n", "#define A 1 int a;\n"),
+        ('#include "a.h"\n#include "b.h"\n', '#include "b.h"\n#include "a.h"\n'),
+        ("int a = 1'000; // x\nint b = 'c';\n", "int a = 1'000;\nint b = 'd';\n"),
+    ],
+    ".sh": [
+        ("cat <<E\n# a\nE\n", "cat <<E\n# b\nE\n"),
+        ("echo '\n# a\n'\n", "echo '\n# b\n'\n"),
+        ("a \\\n# b\nc\n", "a \\\nc\n"),
+    ],
+    ".json": [("{}\n", "{ }\n")],
+}
+
+
+def _codes(tmp_path, suffix, texts):
+    from primus_turbo.kernels import _code
+
+    path, codes = tmp_path / f"file{suffix}", []
+    for text in texts:
+        path.write_text(text)
+        codes.append(_code.code(path))
+    return codes
+
+
+@pytest.mark.parametrize("suffix, one, other", [(s, *pair) for s, pairs in SAME.items() for pair in pairs])
+def test_text_for_a_reader_is_not_code(tmp_path, suffix, one, other):
+    one, other = _codes(tmp_path, suffix, (one, other))
+    assert one == other
+
+
+@pytest.mark.parametrize(
+    "suffix, one, other", [(s, *pair) for s, pairs in DIFFERENT.items() for pair in pairs]
+)
+def test_what_may_have_an_effect_is_code(tmp_path, suffix, one, other):
+    one, other = _codes(tmp_path, suffix, (one, other))
+    assert one != other
+
+
 def test_the_cells_of_the_repository_are_valid():
     """Whatever Cells the repository holds pass the check; this is what the pre-commit hook runs."""
     assert kernels.check() == []
@@ -1957,7 +2092,9 @@ def test_evidence_is_the_validation_of_the_current_source_and_harness(tmp_path, 
     record("bf16", "pass", m=1)  # the latest record of a shape is the one that counts
     assert records.validated(cell)
     for file in (path / "src/entry.py", harness, harness.parent / "_shared.py"):
-        file.write_text(file.read_text() + "# changed\n")
+        file.write_text(file.read_text() + "# a remark\n")
+        assert records.validated(cell), file
+        file.write_text(file.read_text() + "CHANGED = 1\n")
         assert states() == ["stale", "stale"] and not records.validated(cell), file
         record("bf16"), record("fp16")
         assert records.validated(cell)
@@ -1968,6 +2105,107 @@ def test_evidence_is_the_validation_of_the_current_source_and_harness(tmp_path, 
     assert not records.validated(cell)
     assert main(["--root", str(tmp_path), "evidence", kernel_id]) == 1
     assert "LACKING" in capsys.readouterr().out
+
+
+# ---- the forms of a call ----
+
+FORMS = HARNESS + 'TAKES = {"write": ("overwrite", "add"), "trans_c": (False, True)}\n'
+
+
+def test_a_cell_says_which_forms_of_its_harness_it_takes(tmp_path):
+    """The harness defines the forms, the default first; a Cell lists what it runs beside the default, and a field
+    that it leaves out is the default alone."""
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", FORMS)
+    takes = {
+        "plain": (None, [""]),
+        "both": (
+            {"write": ["overwrite", "add"], "trans_c": True},
+            ["", "trans_c", "write=add", "write=add trans_c"],
+        ),
+        "adds": ({"write": ["add"]}, ["write=add"]),  # and does not overwrite
+    }
+    for name, (declared, want) in takes.items():
+        cell = kernels.load(make_cell(tmp_path, f"gemm/gfx950/{name}", takes=declared), tmp_path)
+        assert _records.form_names(cell) == want
+        assert set(_records.evidence(cell)) == {
+            ("NT", "bf16", form) if form else ("NT", "bf16") for form in want
+        }
+    assert kernels.check(tmp_path) == []
+    two = {"nt": "src/entry.py:gemm_nt", "nt_add": "src/entry.py:gemm_nt"}
+    make_cell(tmp_path, "gemm/gfx950/v", takes={"alpha": True})
+    make_cell(tmp_path, "gemm/gfx950/w", takes={"write": ["subtract"]})
+    make_cell(tmp_path, "gemm/gfx950/x", takes={"trans_c": True}, entry=two)
+    errors = kernels.check(tmp_path)
+    assert [e.split(":")[0] for e in errors] == [f"gemm/gfx950/{name}" for name in "vwx"]
+    assert "takes.alpha is not one of ['write', 'trans_c']" in errors[0]
+    assert "takes.write must be from ['overwrite', 'add'], not ['subtract']" in errors[1]
+    assert "one entry runs every form, not ['nt', 'nt_add']" in errors[2]
+
+
+def test_a_harness_without_forms_has_none_to_take(tmp_path):
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", HARNESS)
+    make_cell(tmp_path, takes={"trans_c": True})
+    assert kernels.check(tmp_path) == [
+        "gemm/gfx950/exact_4096: takes: the harness defines no TAKES (kernels/gemm/_harness/gemm.py)"
+    ]
+
+
+def test_the_evidence_of_one_form_says_nothing_about_another(tmp_path):
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", FORMS)
+    path = make_cell(tmp_path, takes={"write": ["overwrite", "add"]})
+    cell = kernels.load(path, tmp_path)
+    plain, adding = ("NT", "bf16"), ("NT", "bf16", "write=add")
+
+    def record(status, **form):
+        shape, extra = {"m": 4096, "n": 4096, "k": 4096}, {"layout": "NT", "precision": "bf16", **form}
+        _records.append(path, "validate", cell.kernel_id, shape, {"status": status}, {}, **extra)
+
+    record("pass")
+    assert _records.evidence(cell) == {plain: "pass", adding: "missing"}
+    assert _records.validated(cell, plain) and not _records.validated(cell, adding)
+    assert not _records.validated(cell) and not _records.validated(cell, ("NN", "bf16"))
+    record("fail", form="write=add")
+    assert _records.evidence(cell) == {plain: "pass", adding: "fail"} and _records.validated(cell, plain)
+    record("pass", form="write=add")
+    assert _records.validated(cell)
+    assert kernels.check(tmp_path) == []
+
+
+def test_the_benchmark_checks_and_records_every_form(tmp_path, monkeypatch, capsys):
+    """Without a line about them in the Cell's bench.py: on ``FORM_SHAPES``, or ``SHAPES``, where the Cell takes them."""
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", FORMS)
+    path = make_cell(tmp_path, takes={"write": ["overwrite", "add"], "trans_c": True})
+    cell, asked = kernels.load(path, tmp_path), []
+    takes = {"write": ("overwrite", "add"), "trans_c": (False, True)}
+
+    def check(entry, shape, layout, precision, form):
+        asked.append((shape["m"], form))
+        return {"status": "fail" if form == bad else "pass"}
+
+    harness = SimpleNamespace(
+        TAKES=takes,
+        FIELDS=("m", "n", "k"),
+        request=lambda shape, layout, precision, form: {**shape, **form},
+        supported=lambda cell, request: request["m"] > 1 or "write" not in request,
+        check=check,
+    )
+    monkeypatch.setattr(_bench._build, "entry", lambda cell: None)
+    bench = SimpleNamespace(SHAPES=[(1, 1, 1), (4, 4, 4)])
+
+    def run(record=True):
+        return _bench._check_forms(cell, bench, harness, "NT", "bf16", {}, "the command", record)
+
+    bad = None
+    assert run() is False
+    add, both = {"write": "add"}, {"write": "add", "trans_c": True}
+    assert asked == [(1, {"trans_c": True}), (4, {"trans_c": True}), (4, add), (4, both)]
+    states = _records.evidence(cell)
+    assert states.pop(("NT", "bf16")) == "missing" and set(states.values()) == {"pass"} and len(states) == 3
+    bad = both
+    assert run(record=False) is True and "write=add trans_c: FAILED" in capsys.readouterr().out
+    assert _records.validated(cell, ("NT", "bf16", "write=add trans_c"))  # nothing was recorded
+    bad, bench.FORM_SHAPES = None, [(1, 1, 1)]
+    assert run() is True and "none of FORM_SHAPES is one the Cell takes" in capsys.readouterr().out
 
 
 def test_a_cell_names_the_harness_of_its_variant(tmp_path):

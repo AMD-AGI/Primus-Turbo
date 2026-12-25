@@ -235,10 +235,12 @@ class GlobalBackendManager:
         backend: Optional[BackendType] = None,
         precision: Optional[PrecisionType] = None,
         auto_tune: bool = False,
+        kernel: Optional[str] = None,
     ) -> None:
-        """Set the Grouped GEMM backend in code."""
+        """Set the Grouped GEMM backend in code. ``kernel`` pins one Kernel Cell by its kernel ID instead of a
+        backend, for the calls of its harness: the forward and dgrad, or the variable-K wgrad."""
         cls._grouped_gemm_backend = cls._updated_backend_table(
-            cls._grouped_gemm_backend, backend, precision, auto_tune
+            cls._grouped_gemm_backend, backend, precision, auto_tune, kernel
         )
 
     @classmethod

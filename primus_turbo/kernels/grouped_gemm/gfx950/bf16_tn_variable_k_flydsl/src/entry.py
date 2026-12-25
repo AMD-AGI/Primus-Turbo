@@ -11,7 +11,7 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""The entries of grouped_gemm/gfx950/bf16_tn_variable_k_flydsl: checks, compilation and launch. See ``contract`` in the
+"""The entry of grouped_gemm/gfx950/bf16_tn_variable_k_flydsl: checks, compilation and launch. See ``contract`` in the
 manifest."""
 
 import functools
@@ -21,7 +21,7 @@ import flydsl.expr as fx
 import torch
 
 from .kernel import build_launch
-from .supports import LIMIT, fits
+from .supports import fits, out_fits
 
 MAX_GROUPS = 64  # the groups are ranked in the lanes of one wave
 
@@ -51,9 +51,9 @@ def _check(a, b, group_offs, group_lens, out, trans_c):
         raise ValueError(f"group_offs is int64 [{g + 1}], got {group_offs.dtype} {tuple(group_offs.shape)}")
     if min(m, n) < 1 or not fits(m, n, k):
         raise ValueError(f"m and n are even, and a and b are below 4 GiB, got m={m}, n={n}, k={k}")
-    if trans_c and g * m * n * 2 >= LIMIT:
+    if not out_fits(g, m, n, trans_c):
         raise ValueError(f"out is below 4 GiB with trans_c, got g={g}, m={m}, n={n}")
-    if 512 * n >= LIMIT // 2:
+    if n >= 1 << 22:
         raise ValueError(f"256 rows of out are below 2 GiB, got n={n}")
     shape = (g, n, m) if trans_c else (g, m, n)
     if tuple(out.shape) != shape:
@@ -69,17 +69,21 @@ def _check(a, b, group_offs, group_lens, out, trans_c):
         raise RuntimeError("grouped_gemm/gfx950/bf16_tn_variable_k_flydsl runs on gfx950 only")
 
 
-def grouped_gemm_tn_into(
+def run(
     a: torch.Tensor,
     b: torch.Tensor,
     group_offs: torch.Tensor,
     group_lens: torch.Tensor,
     out: torch.Tensor,
+    *,
+    write: str = "overwrite",
     trans_c: bool = False,
     cap_cu: int = 0,
 ) -> None:
-    """The harness's call. ``trans_c``: ``out`` is [g, n, m], each product transposed; ``cap_cu`` > 0 occupies at
-    most that many CUs."""
+    """The harness's call: ``out[i] = a[rows of i].T @ b[rows of i]``. ``trans_c``: ``out`` is [g, n, m], each
+    product transposed; ``cap_cu`` > 0 occupies at most that many CUs."""
+    if write != "overwrite":
+        raise ValueError(f"this kernel overwrites out, it does not {write}")
     _check(a, b, group_offs, group_lens, out, trans_c)
     m, n, g = a.shape[1], b.shape[1], group_lens.numel()
     if a.shape[0] == 0:
@@ -105,11 +109,3 @@ def grouped_gemm_tn_into(
             _COMPILED[key] = compiled
         return
     compiled(*args)
-
-
-def grouped_gemm_tn(
-    a: torch.Tensor, b: torch.Tensor, group_offs: torch.Tensor, group_lens: torch.Tensor, out: torch.Tensor
-) -> None:
-    """The harness's call: ``out[i] = a[rows of i].T @ b[rows of i]``, the rows being ``group_lens[i]`` from
-    ``group_offs[i]``."""
-    grouped_gemm_tn_into(a, b, group_offs, group_lens, out)

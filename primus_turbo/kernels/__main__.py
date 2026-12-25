@@ -19,7 +19,9 @@ test [KERNEL_ID ...] [-- PYTEST ARGS]     the tests of the named Cells (default:
 run KERNEL_ID FIELD=VALUE ... [--bench]  check one shape against the reference and, with --bench, time it
                                          beside the baselines of the Cell's benchmark; exit 1 on a failure
 bench KERNEL_ID [--record]               the Cell's benchmark: every shape of its benchmark/bench.py, checked
-                                         and timed beside its baselines; --record appends to results.jsonl
+                                         and timed beside its baselines; --record appends to results.jsonl.
+                                         It and run --bench wait for other benchmarks on the GPU (--wait
+                                         SECONDS) and refuse a GPU in use (--allow-busy)
 build [KERNEL_ID ...] [--force]          compile the native code of the named Cells (default: every
                                          Cell with a build step) into the build cache
 """
@@ -141,6 +143,17 @@ def _explain_command(args) -> int:
 
 
 def _run_command(args) -> int:
+    if not args.bench:
+        return _run_shape(args)
+    import torch
+
+    from . import _gpu_lease
+
+    with _gpu_lease.measuring(torch.cuda.current_device(), args.wait, args.allow_busy) as load:
+        return _run_shape(args, load)
+
+
+def _run_shape(args, load=None) -> int:
     import importlib
 
     import primus_turbo.pytorch  # noqa: F401  the libraries and kernels that baselines call
@@ -155,6 +168,8 @@ def _run_command(args) -> int:
         _pick("precision", args.precision, cell.precisions),
     )
     environment = records.environment(libraries=("flydsl", "triton"))
+    if args.bench:
+        environment["gpu_busy_percent"] = load
     if cell.arch not in (environment["arch"], _cell.GENERIC):
         raise _cell.CellError(f"{cell.kernel_id} runs on {cell.arch}; this GPU is {environment['arch']}")
     harness = importlib.import_module(_cell.harness_module(cell.operator, cell.harness))
@@ -238,6 +253,7 @@ def main(argv=None) -> int:
         else:
             one.add_argument("--layout", help="default: the first the Cell claims")
             one.add_argument("--bench", action="store_true", help="time it beside the baselines")
+            _bench.add_gpu_arguments(one)
             one.add_argument("--record", action="store_true", help="append to the Cell's results.jsonl")
     testing = commands.add_parser("test", help="the tests of Cells")
     testing.add_argument("kernel_id", nargs="*")
@@ -270,7 +286,9 @@ def main(argv=None) -> int:
         if args.command == "bench":
             cell = _cell.by_id(args.kernel_id, args.root)
             command = f"python -m primus_turbo.kernels {' '.join(args.argv)}"
-            return _bench.run(cell, args.record, args.layout, args.precision, command)
+            return _bench.run(
+                cell, args.record, args.layout, args.precision, command, args.wait, args.allow_busy
+            )
         if args.command == "check":
             errors = _cell.check(args.root)
             for error in errors:

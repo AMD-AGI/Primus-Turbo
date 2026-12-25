@@ -31,10 +31,10 @@ repos:
         pass_filenames: false
       - id: test-kernel-cells
         name: Tests of the Kernel Cell checker
-        entry: python -m pytest --noconftest -q -p no:cacheprovider tests/pytorch/core/test_kernel_cell.py
+        entry: python -m pytest --noconftest -q -p no:cacheprovider tests/pytorch/core/test_kernel_cell.py tests/pytorch/core/test_gpu_lease.py
         language: python
         additional_dependencies: [pyyaml, pytest]
-        files: ^(primus_turbo/kernels/[^/]+\.py|tests/pytorch/core/test_kernel_cell\.py)$
+        files: ^(primus_turbo/kernels/[^/]+\.py|tests/pytorch/core/test_(kernel_cell|gpu_lease)\.py)$
         pass_filenames: false
       - id: test-capabilities
         name: The features primus_turbo.capabilities offers have their Kernel Cells and components

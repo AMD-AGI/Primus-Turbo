@@ -32,6 +32,7 @@ import primus_turbo.common.envs as envs
 
 # Not ``from primus_turbo.kernels import``: the FlyDSL launch cache hashes what a kernel imports, and the package
 # reads every Cell by path.
+import primus_turbo.kernels._gpu_lease as _gpu_lease
 import primus_turbo.kernels._tune_store as tune_store
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager
 from primus_turbo.common.logger import logger
@@ -60,10 +61,10 @@ class KernelBackend(ABC):
         raise NotImplementedError("execute is not implemented")
 
     @classmethod
-    def select(cls, **kwargs) -> Type["KernelBackend"]:
-        """The implementation that runs these arguments, once ``can_handle`` has accepted them. The backend itself,
-        unless it offers several (Kernel Cells): the dispatcher records and executes what this returns."""
-        return cls
+    def select(cls, **kwargs) -> Optional[Type["KernelBackend"]]:
+        """The implementation that runs these arguments, or None when the backend does not take them. The backend
+        itself, unless it offers several (Kernel Cells): the dispatcher records and executes what this returns."""
+        return cls if cls.can_handle(**kwargs) else None
 
     @staticmethod
     def kernel_id(**kwargs) -> Optional[str]:
@@ -415,8 +416,8 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
     def _pinned_candidates(cls, backend: BackendType, **kwargs) -> List[Type[KernelBackend]]:
         """What auto-tune times for a call when the user pinned ``backend`` (``_tune_pinned``): the
         implementations of that backend alone. By default the one it selects."""
-        entry = cls._backends[backend]
-        return [entry.impl.select(**kwargs)] if entry.impl.can_handle(**kwargs) else []
+        impl = cls._backends[backend].impl.select(**kwargs)
+        return [] if impl is None else [impl]
 
     @classmethod
     def _candidates_for(cls, kwargs: dict, restrict: Optional[BackendType]) -> List[Type[KernelBackend]]:
@@ -597,7 +598,11 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
 
     @classmethod
     def _tune_now(cls, key, kwargs, restrict, path, record_key):
-        winner, times, failures, cands = cls._race(kwargs, restrict)
+        def waiting(holder):
+            logger.warning(f"Auto-tune of {cls.__name__} waits for the GPU, which {holder} measures on.")
+
+        with _gpu_lease.lease(cls._input_device(kwargs), _gpu_lease.TUNE_WAIT_S, waiting) as alone:
+            winner, times, failures, cands = cls._race(kwargs, restrict)
         if winner is None:
             why = (
                 "; ".join(f"{impl.__name__}: {type(e).__name__}: {e}" for impl, e in failures.items())
@@ -606,7 +611,13 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
             logger.warning(f"Auto-tune of {cls.__name__} chose nothing for {key!r}: {why}.", once=True)
             return None, why
         cls._cache.put(key, winner)
-        if path is not None:
+        if alone is False:
+            logger.warning(
+                f"Auto-tune of {cls.__name__} timed {key!r} while another process measured on the GPU: "
+                "the winner is kept for this process only.",
+                once=True,
+            )
+        elif path is not None:
             cls._save(path, record_key, kwargs, restrict, winner, times, failures, cands)
         return winner, "fresh"
 
@@ -782,9 +793,10 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
             if tunes:
                 impl, how = tuned(user_backend_enum)
             if impl is None:
-                if not entry.impl.can_handle(**kwargs):
-                    raise cls._pin_error(user_backend_enum, kwargs, tunes, how)
-                impl, how = entry.impl.select(**kwargs), None
+                impl, why = entry.impl.select(**kwargs), how
+                if impl is None:
+                    raise cls._pin_error(user_backend_enum, kwargs, tunes, why)
+                how = None
             _record_dispatch(cls, user_backend_enum, DispatchSource.USER, kwargs, impl, how)
             return impl.execute(**kwargs)
 
@@ -799,16 +811,16 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
 
         # 3. Default backend
         default_entry = cls._backends.get(default_backend_choice.backend)
-        if default_entry is not None and default_entry.impl.can_handle(**kwargs):
-            impl = default_entry.impl.select(**kwargs)
+        impl = None if default_entry is None else default_entry.impl.select(**kwargs)
+        if impl is not None:
             _record_dispatch(cls, default_backend_choice.backend, DispatchSource.DEFAULT, kwargs, impl)
             return impl.execute(**kwargs)
 
         # 4. Fallback: try all backends
         for fallback_backend_enum, fallback_backend_entry in cls._backends.items():
-            if fallback_backend_entry.impl.can_handle(**kwargs):
+            impl = fallback_backend_entry.impl.select(**kwargs)
+            if impl is not None:
                 _on_fallback(cls.__name__, default_backend_choice.backend, fallback_backend_enum, kwargs)
-                impl = fallback_backend_entry.impl.select(**kwargs)
                 _record_dispatch(cls, fallback_backend_enum, DispatchSource.FALLBACK, kwargs, impl)
                 return impl.execute(**kwargs)
 

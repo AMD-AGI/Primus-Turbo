@@ -9,8 +9,8 @@ layout: TN
 shapes:
   - {g: [1, 64], m: [2, 65536], n: [2, 65536], k: [1, 1048576]}
 contract: >-
-  grouped_gemm_tn(a, b, group_offs, group_lens, out) -> None, the kernel signature and operand layout
-  of grouped_gemm/_harness/grouped_gemm_variable_k.py: a [k, m], b [k, n] and out [g, m, n], preallocated, all
+  run(a, b, group_offs, group_lens, out, *, write, trans_c, cap_cu) -> None, the call of
+  grouped_gemm/_harness/grouped_gemm_variable_k.py: a [k, m], b [k, n] and out [g, m, n], preallocated, all
   bfloat16 or all float16; int64 group_offs [g + 1] and group_lens [g], which may leave padding rows
   between the groups. Accumulated in fp32, rounded once, every element of out overwritten; a group
   without rows gives zeros. It does not accumulate into out. m and n are even, k is anything, and g is at most 64: the
@@ -19,14 +19,13 @@ contract: >-
   than they have. The offsets and lengths are read on the GPU and not checked. Enqueued on
   torch's current stream, not synchronized. The first call for a new (g, m, n, dtype) compiles with
   FlyDSL, which takes seconds; k may change every call. Raises ValueError, writing nothing, for
-  anything else, and RuntimeError on a GPU that is not gfx950. The second entry,
-  grouped_gemm_tn_into(..., out, trans_c=False, cap_cu=0), with trans_c=True writes [g, n, m], each product
-  transposed (then out is below 4 GiB), and with cap_cu > 0 runs that many persistent workgroups and leaves the
-  other CUs free.
-entry:
-  tn: src/entry.py:grouped_gemm_tn
-  tn_into: src/entry.py:grouped_gemm_tn_into
+  anything else, and RuntimeError on a GPU that is not gfx950. With trans_c out is [g, n, m], each product
+  transposed, and below 4 GiB; with cap_cu > 0 that many persistent workgroups run and the other CUs stay free.
+entry: src/entry.py:run
 supports: src/supports.py:supports
+takes:
+  trans_c: [false, true]
+  cap_cu: true
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]

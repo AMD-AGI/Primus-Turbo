@@ -65,7 +65,8 @@ an independent review.
 4. **Do the performance claims follow from the evidence?** Cell and baselines timed in the same
    run on idle devices, for the framework and device configuration the claim is about; every
    shape reported, regressions included; records produced by the benchmark, not typed, only
-   appended, the latest ones carrying the hash of the current source.
+   appended, the latest ones carrying the hash of the current source, and `gpu_busy_percent` in their
+   environment at most 5.
 5. **Is the Cell independent, and is the PR isolated?** Implementation code depends only on its
    own files, declared components and external libraries; algorithm is local, only primitives are
    shared; the diff stays within what this kind of PR may change; nothing was edited in another

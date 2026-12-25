@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_AUTOTUNE_CACHE: str | None = None
     PRIMUS_TURBO_KERNEL_CACHE: str | None = None
     PRIMUS_TURBO_KERNEL_CELLS: str | None = None
+    PRIMUS_TURBO_GPU_LOCKS: str | None = None
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
@@ -147,8 +148,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch.
     "PRIMUS_TURBO_AUTO_TUNE": lambda: os.getenv("PRIMUS_TURBO_AUTO_TUNE", "0") == "1",
     # Directory where auto-tune keeps the winners it found, so that another process with the same
-    # Primus-Turbo commit, GPU model and libraries runs them without timing again (dense GEMM, bf16 /
-    # fp16 / fp32, so far). Below it: <commit>/<device profile>/<runtime profile>/gemm.json.
+    # Primus-Turbo commit, GPU model and libraries runs them without timing again (so far the bf16 / fp16 /
+    # fp32 GEMM and the bf16 / fp16 weight gradient of the grouped GEMM). Below it:
+    # <commit>/<device profile>/<runtime profile>/gemm.json and grouped_gemm_variable_k.json.
     # Unset: "$PRIMUS_TURBO_CACHE/autotune" (~/.cache/primus_turbo/autotune). "0" or "off": nothing
     # is read or written, and every process tunes for itself. Read at the first tuning.
     "PRIMUS_TURBO_AUTOTUNE_CACHE": lambda: os.getenv("PRIMUS_TURBO_AUTOTUNE_CACHE") or None,
@@ -246,10 +248,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # a backend (HIPBLASLT, TRITON, FLYDSL, HIPKITTENS) runs the Cells of its technology before its
     # existing kernel. In both, only Cells with a passing correctness record for their current source that
     # can be loaded here. A comma-separated list of kernel IDs: only those Cells, as named. One Cell
-    # is pinned with its kernel ID in PRIMUS_TURBO_GEMM_BACKEND ("BF16:<kernel id>"), which needs no
-    # switch and never falls back to another kernel.
-    # So far for the bf16 / fp16 / fp32 GEMM.
+    # is pinned with its kernel ID in PRIMUS_TURBO_GEMM_BACKEND ("BF16:<kernel id>") or
+    # PRIMUS_TURBO_GROUPED_GEMM_BACKEND, which needs no switch and never falls back to another kernel.
+    # So far for the bf16 / fp16 / fp32 GEMM and the bf16 / fp16 weight gradient of the grouped GEMM.
     "PRIMUS_TURBO_KERNEL_CELLS": lambda: os.getenv("PRIMUS_TURBO_KERNEL_CELLS") or None,
+    # Directory of the locks that keep two processes from timing kernels on one GPU at once: the
+    # benchmark of a Cell waits for the lock of its GPU, auto-tune waits a minute and then keeps a
+    # winner it found without the lock for its own process only. One file per GPU, named by its PCI
+    # address. Processes that should see each other need the same directory, those in containers too.
+    # Unset: ``/dev/shm/primus_turbo_gpu``, which ``docker run --ipc=host`` shares with the host.
+    # "0" or "off": no locks. Read at every timing.
+    "PRIMUS_TURBO_GPU_LOCKS": lambda: os.getenv("PRIMUS_TURBO_GPU_LOCKS") or None,
 }
 
 

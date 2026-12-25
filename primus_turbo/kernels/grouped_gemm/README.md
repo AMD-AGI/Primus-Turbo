@@ -42,8 +42,15 @@ contract, and names it with `harness` (by default `grouped_gemm`). What decides 
 
 What they have in common is in `_groups.py`: the splits of the rows that every check runs (balanced, ragged,
 skewed, empty groups, a single group), the guarded output, the verdict per group, the timing protocol.
-Overwriting is the call of every harness. Accumulating into `out` is a second entry of a variable-K
-Cell, judged by `check_accumulate`.
+
+**Forms.** The variable-K harness of bf16 / fp16 defines the forms of a call in `TAKES`: `write` (overwrite or
+add), `out` (the dtype of the operands or fp32), `trans_c`, `cap_cu`. A Cell has one entry, `run`, and lists what
+it takes beside the default under `takes` in its manifest; `bench` checks every form it lists on `FORM_SHAPES` of
+its `bench.py`, and with `--record` the evidence of each is on its own. A condition on the shape in some form is
+the Cell's `supports`, whose request names the form. The dispatch ([`dispatch_cells.py`](dispatch_cells.py)) tries
+the wordings of a call in turn: a Cell without `trans_c` gets the operands exchanged, one that cannot store
+where it may gets the call as an addition. MXFP8 variable-K has not moved yet: there, accumulating into `out` is a
+second entry, judged by `check_accumulate`.
 
 ## Configurations
 

@@ -32,11 +32,11 @@ import torch
 from tabulate import tabulate
 
 import primus_turbo.pytorch  # noqa: F401
-from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_variable_k_tdm_flydsl.src.entry import (
-    grouped_gemm_variable_k,
-    grouped_gemm_variable_k_into,
-    takes,
-)
+from primus_turbo import kernels
+from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm_variable_k as harness
+
+CELL = kernels.by_id("grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl")
+ADDS = {"write": "add", "out": "fp32"}
 
 
 def routing(num_experts, tokens, topk, seed):
@@ -66,14 +66,14 @@ def median_ms(fn, iters, warmup=3):
 
 
 def bench_weight(name, out_dim, in_dim, lens, offs, args):
-    m = int(offs[-1])
+    m, run = int(offs[-1]), kernels.entry(CELL)
     g = torch.Generator(device="cuda").manual_seed(args.seed + 1)
     dy = torch.randn(m, out_dim, device="cuda", generator=g).to(torch.bfloat16)
     x = torch.randn(m, in_dim, device="cuda", generator=g).to(torch.bfloat16)
     main_grad = torch.zeros(lens.numel(), out_dim, in_dim, device="cuda", dtype=torch.float32)
     dw = torch.empty(main_grad.shape, device="cuda", dtype=torch.bfloat16)
 
-    t_ow = median_ms(lambda: grouped_gemm_variable_k(dy, x, offs, lens, dw), args.iters)
+    t_ow = median_ms(lambda: run(dy, x, offs, lens, dw), args.iters)
     t_add = median_ms(lambda: main_grad.add_(dw), args.iters)
     row = {
         "weight": name,
@@ -84,9 +84,7 @@ def bench_weight(name, out_dim, in_dim, lens, offs, args):
         "today_ms": t_ow + t_add,
         "overwrite_TFLOPS": 2.0 * m * out_dim * in_dim / t_ow / 1e9,
     }
-    row["accumulate_ms"] = median_ms(
-        lambda: grouped_gemm_variable_k_into(dy, x, offs, lens, main_grad, accumulate=1), args.iters
-    )
+    row["accumulate_ms"] = median_ms(lambda: run(dy, x, offs, lens, main_grad, write="add"), args.iters)
     row["saves_ms"] = row["today_ms"] - row["accumulate_ms"]
     return row
 
@@ -100,7 +98,8 @@ def main(args):
     weights = [("fc1", 2 * args.ffn, args.latent), ("fc2", args.latent, args.ffn)]
     rows = []
     for name, out_dim, in_dim in weights:
-        if not takes(out_dim, in_dim, int(offs[-1]), args.num_experts, accumulate=True):
+        shape = {"g": args.num_experts, "m": out_dim, "n": in_dim, "k": int(offs[-1])}
+        if not harness.supported(CELL, harness.request(shape, form=ADDS)):
             print(f"[skip] {name}: [{out_dim}, {in_dim}] is not whole output tiles")
             continue
         rows.append(bench_weight(name, out_dim, in_dim, lens, offs, args))
@@ -118,7 +117,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Benchmark the gfx1250 FlyDSL variable-K wgrad with accumulate=1"
+        description="Benchmark the gfx1250 FlyDSL variable-K wgrad that adds to main_grad"
     )
     parser.add_argument("--num-experts", type=int, default=64, help="local experts")
     parser.add_argument("--topk", type=int, default=8)

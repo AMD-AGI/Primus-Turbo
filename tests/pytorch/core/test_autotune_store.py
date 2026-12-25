@@ -8,6 +8,7 @@
 a dispatcher whose implementations and timer the tests control (``autotune_fakes``). No GPU: the
 real GEMM is in ``tests/pytorch/ops/test_gemm_autotune.py``."""
 
+import contextlib
 import json
 import os
 import signal
@@ -19,6 +20,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from primus_turbo.kernels import _dispatch
 from primus_turbo.kernels import _tune_store as tune_store
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend
 from primus_turbo.pytorch.core.backend import (
@@ -114,6 +116,26 @@ def test_a_candidate_that_fails_is_out_and_nothing_false_is_written():
     winner, why = FakeDispatcher._tune({"x": 2})
     assert winner is None and why == "Broken: RuntimeError: no kernel for this shape"
     assert len(records()) == 1  # no winner was invented for x = 2
+
+
+def test_a_winner_timed_while_another_process_measured_is_not_kept_on_disk(monkeypatch):
+    """The lease of the GPU was not granted: this process runs what it found, the next one times it again."""
+    granted = [False]
+
+    @contextlib.contextmanager
+    def lease(device, wait, waiting):
+        waiting("process 1")
+        yield granted[0]
+
+    monkeypatch.setattr(_dispatch._gpu_lease, "lease", lease)
+    winner = NARROW.kernel_id()
+    assert tune(1) == (winner, "fresh", 6) and tune(1) == (winner, "memory", 0)
+    assert not file_of().exists()
+    new_process()
+    granted[0] = True
+    assert tune(1) == (winner, "fresh", 6) and len(records()) == 1
+    new_process()
+    assert tune(1) == (winner, "disk", 0)
 
 
 def test_another_commit_tunes_what_it_meets_and_keeps_the_records_of_the_first():

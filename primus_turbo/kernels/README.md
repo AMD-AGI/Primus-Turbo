@@ -23,6 +23,7 @@ are properties of a Cell, never directories.
 ```text
 kernels/<operator>/README.md            # scope, how to find its Cells, their contract
 kernels/<operator>/dispatch*.py         # which kernel runs a call: default, pins, auto-tune, fallback
+kernels/_dispatch_cells.py              # how Cells compete in it, the same for every operator that joins
 kernels/<operator>/_harness/<name>.py   # the contracts its Cells implement: layouts, reference, bounds, timing
 kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for source that fits several
   manifest.yaml     # what the Cell is and claims
@@ -55,11 +56,15 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    wrong result and never passes the call to another kernel.
 6. **Its own evidence.** Each Cell is checked against a reference that shares no code with a kernel,
    and timed with its baselines in one run, by the one driver ([`_bench.py`](_bench.py)): a
-   `bench.py` holds shapes and baselines, not a loop. Records count for the source they were made
-   from, never for another Cell; after a change, record again.
+   `bench.py` holds shapes and baselines, not a loop. Records count for the code they were made
+   from, never for another Cell; after a change of code, record again. Comments, docstrings and the
+   manifest's description, owner and status are not code.
 7. **One harness per contract, for all teams.** The Cells of one signature call the same harness,
    so nobody defines alone what correct means or how time is measured. It holds the signature and
-   its native binding, layouts, precisions, the compatibility check, reference, bounds and timing.
+   its native binding, layouts, precisions, the compatibility check, reference, bounds and timing. Where
+   one product can be asked for in several forms (add to `out`, an fp32 or a transposed `out`), it
+   lists them in `TAKES`: a Cell runs them through one entry, names the ones it has in `takes`, and is
+   checked and recorded in each.
    It may read manifests, but imports no Cell, holds no kernel algorithm and does not choose which
    Cell runs: that is the operator's dispatch. It changes in a PR of its own that records every Cell it judges again. Changed timing
    gets a new protocol name, and times of different protocols are not compared. A bug found in one
@@ -89,6 +94,11 @@ python -m primus_turbo.kernels evidence [KERNEL_ID ...]               # passing 
 python -m primus_turbo.kernels build [KERNEL_ID ...]                  # native code
 ```
 
+`bench` and `run --bench` hold a lease on the GPU: a second one on the same GPU waits (`--wait SECONDS`),
+and neither times on a GPU that something else keeps busy unless `--allow-busy` says so, which the record
+then shows. Choose the GPU with `HIP_VISIBLE_DEVICES`. In a container, start it with `--ipc=host` or point
+`PRIMUS_TURBO_GPU_LOCKS` at a directory all of them mount; otherwise it does not see the leases of others.
+
 `check`, `list`, `explain`, `evidence` and `new` need no GPU and no build. Manifest fields are
 defined by the schema and validator in [`_cell.py`](_cell.py), which names what is wrong; the
 existing manifests are the examples.
@@ -100,5 +110,5 @@ existing manifests are the examples.
 | write, change or migrate a kernel | [kernel-develop](../../agent/skills/kernel-develop/SKILL.md) |
 | review a kernel PR | [kernel-review](../../agent/skills/kernel-review/SKILL.md) |
 | know what correct means and how time is measured | the operator's `_harness/`, for the GEMM [`gemm/_harness/`](gemm/_harness/__init__.py) |
-| know what a record holds and when it counts | [`_records.py`](_records.py) |
+| know what a record holds and when it counts | [`_records.py`](_records.py), [`_code.py`](_code.py) |
 | know how the layers fit and why | [architecture](../../docs/architecture.md) |

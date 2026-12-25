@@ -8,30 +8,21 @@
 
 :func:`gemm` returns the product and :func:`gemm_add` adds it to a tensor. Each resolves the call to one
 implementation (the one the user pinned, the one auto-tune finds, the default, or the first that takes the
-call), records it (``PRIMUS_TURBO_DISPATCH_REPORT``) and runs it. ``dispatch_cells.py`` says how a Kernel
-Cell becomes a candidate. Whether a gradient is computed, and into which tensor, is the caller's.
+call), records it (``PRIMUS_TURBO_DISPATCH_REPORT``) and runs it. ``_dispatch_cells.py`` says how a
+Kernel Cell becomes a candidate. Whether a gradient is computed, and into which tensor, is the caller's.
 """
 
 import functools
 import importlib
-from pathlib import Path
 
 import torch
 
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.device import arch_of
-from primus_turbo.kernels import _dispatch
 from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
-from primus_turbo.kernels.gemm import dispatch_cells
-from primus_turbo.kernels.gemm.dispatch_cells import (
-    kernel_backend,
-    signature,
-    tune_candidates,
-    tune_key,
-    why_no_cell,
-    with_cells,
-)
+from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
+from primus_turbo.kernels._dispatch_cells import CellDispatcher
+from primus_turbo.kernels.gemm.dispatch_cells import CELLS, signature, tune_key
 
 __all__ = ["gemm", "gemm_add"]
 
@@ -206,45 +197,26 @@ class GEMMFlyDSLBackend(KernelBackend):
 
 
 _GEMM_BACKENDS = {
-    # Each backend offers the Kernel Cells of its technology before its own kernel (see dispatch_cells.py). Outside
+    # Each backend offers the Kernel Cells of its technology before its own kernel (see _dispatch_cells.py). Outside
     # auto-tune, Cells are off unless PRIMUS_TURBO_KERNEL_CELLS turns them on; a wrapped backend is then the class it wraps.
-    BackendType.HIPBLASLT: BackendEntry(with_cells(GEMMHipBLASLtBackend, "hipblaslt")),
-    BackendType.TRITON: BackendEntry(with_cells(GEMMTritonBackend, "triton")),
-    BackendType.FLYDSL: BackendEntry(with_cells(GEMMFlyDSLBackend, "flydsl")),
+    BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt", GEMMHipBLASLtBackend)),
+    BackendType.TRITON: BackendEntry(CELLS.backend("triton", GEMMTritonBackend)),
+    BackendType.FLYDSL: BackendEntry(CELLS.backend("flydsl", GEMMFlyDSLBackend)),
     # Cells only: with neither auto-tune nor the switch it handles nothing. Last: the fallback order above is unchanged.
-    BackendType.HIPKITTENS: BackendEntry(with_cells(None, "hipkittens")),
+    BackendType.HIPKITTENS: BackendEntry(CELLS.backend("hipkittens")),
 }
 
 
-def _native_libraries():
-    """The compiled libraries of the package: the code of the existing kernels (``legacy/hipblaslt``)."""
-    package = Path(__file__).resolve().parents[2]
-    return sorted([*package.glob("lib/*.so"), *package.glob("pytorch/_C*.so")])
-
-
-@functools.lru_cache(maxsize=None)
-def _native_fingerprint() -> str:
-    """Size and time of the package's compiled libraries: a rebuild makes another fingerprint."""
-    stats = []
-    for lib in _native_libraries():
-        try:
-            st = lib.stat()
-            stats.append(f"{lib.name}:{st.st_size}:{st.st_mtime_ns}")
-        except OSError:
-            stats.append(f"{lib.name}:missing")
-    return ",".join(stats)
-
-
-class GEMMKernelDispatcher(AutoKernelDispatcher):
+class GEMMKernelDispatcher(CellDispatcher):
     """The bf16 / fp16 / fp32 GEMM. Auto-tune times every implementation that takes a call, the Kernel
-    Cells included (``dispatch_cells.tune_selection``), keeps the winner in this process and in the tuning
+    Cells included (``_dispatch_cells.tune_selection``), keeps the winner in this process and in the tuning
     file (``tune_store``, ``PRIMUS_TURBO_AUTOTUNE_CACHE``), and with a backend pinned times that
     backend's implementations alone."""
 
+    _cells = CELLS
     _backends = _GEMM_BACKENDS
     _cache = TuneCache(1024)
     _store = tune_store.TuneStore("gemm")
-    _tune_pinned = True
 
     @classmethod
     def make_key(cls, a, b, trans_a, trans_b, out_dtype, trans_c, **kwargs):
@@ -255,51 +227,10 @@ class GEMMKernelDispatcher(AutoKernelDispatcher):
         # ``out``: the key has the rest of what decides that (tune_key).
         return (M, N, Ka, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c) + tune_key(a, b, **kwargs)
 
-    # Kernel Cells (see dispatch_cells.py).
-    @classmethod
-    def _tune_candidates(cls, **kwargs):
-        return tune_candidates(cls._backends, **kwargs)
-
-    @classmethod
-    def _pinned_candidates(cls, backend, **kwargs):
-        return tune_candidates({backend: cls._backends[backend]}, pinned=True, **kwargs)
-
-    @classmethod
-    def _why_none(cls, backend, **kwargs):
-        return why_no_cell(cls._backends[backend].impl.technology, **kwargs)
-
     # The tuning file (tune_store).
     @classmethod
     def _signature(cls, kwargs, restrict):
         return signature(restrict, **kwargs)
-
-    @classmethod
-    def _selector_fingerprint(cls):
-        return cls._files_fingerprint(
-            _dispatch.__file__, tune_store.__file__, dispatch_cells.__file__, __file__
-        )
-
-    @classmethod
-    def _impl_fingerprint(cls, impl, kwargs):
-        # A Cell, or an existing kernel that runs one: the Cell's source hash. Another existing kernel is code of
-        # the compiled libraries (hipBLASLt's version is part of the file's runtime profile).
-        kernel = impl.kernel_id(**kwargs)
-        return dispatch_cells.source_fingerprint(kernel) or f"native:{_native_fingerprint()}"
-
-    @classmethod
-    def _kernel_backend(cls, kernel, **kwargs):
-        return kernel_backend(kernel, **kwargs)
-
-    @classmethod
-    def _enum_for_impl(cls, impl):
-        # An implementation timed or pinned by itself is reported under the backend of its technology.
-        technology = getattr(impl, "technology", None)
-        for backend_enum, entry in cls._backends.items():
-            if entry.impl is impl or entry.impl.existing_kernel is impl:
-                return backend_enum
-            if technology is not None and entry.impl.technology == technology:
-                return backend_enum
-        return None
 
 
 def gemm(

@@ -1,0 +1,562 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Kernel Cells in the dispatch of an operator: the one implementation, for every operator.
+
+The unit that competes is the implementation, not the technology. The dispatcher resolves a call to
+one implementation, records it, and runs it. There are three ways to select, and each has one rule
+about what may run:
+
+- **Auto** (nothing pinned): any implementation that takes the call, a Cell or an existing kernel.
+  With auto-tune on, every one of them is timed by itself and the fastest is cached; otherwise the
+  default backend runs, and another backend only when the default one does not take the call.
+- **Backend pin** (``PRIMUS_TURBO_GEMM_BACKEND="BF16:TRITON"``): an implementation of that backend,
+  its Cells (as named, or the narrowest declared shapes first) before its existing kernel. With
+  auto-tune on they are all timed, and nothing of another backend is. A call none of them takes raises.
+- **Kernel pin** (``"BF16:<kernel id>"`` or ``set_gemm_backend(kernel=...)``): that Cell. A call it
+  does not take raises. Needs no switch.
+
+What an implementation takes is known before it runs: architecture, layout, precision, ``shapes`` and
+form (``takes``) from the manifest, then the Cell's ``supports(request)``. A Cell that refuses a call
+after that contradicts its own contract: this is an error (``RuntimeError``), never a silent run of
+another kernel, so a timing or a report is always of the implementation it names.
+
+``PRIMUS_TURBO_KERNEL_CELLS`` (or :func:`set_kernel_cells`) makes Cells candidates of the first two
+modes: ``1`` for every Cell that can be loaded here, for the calls whose layout, precision and form have
+their correctness on record for its current source, or a comma-separated list of kernel IDs, which are
+taken as named. While it is off (the default) a backend is its existing kernel or its default Cell and
+nothing else, outside auto-tune: auto-tune takes those Cells without the switch, and leaves them out only
+when the switch says ``0`` or the code ``set_kernel_cells(False)`` (:func:`tune_selection`).
+
+An operator joins with a :class:`Cells` for each of its harnesses, which says how a call of the
+dispatcher reads in the words of the harness, and a dispatcher derived from :class:`CellDispatcher`. Neither names
+a Cell or an architecture: a new Cell joins by its manifest and its records.
+"""
+
+import functools
+import math
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple, Type, Union
+
+import torch
+
+import primus_turbo.common.envs as envs
+import primus_turbo.kernels._dispatch as _dispatch
+import primus_turbo.kernels._tune_store as tune_store
+from primus_turbo.common.logger import logger
+from primus_turbo.kernels._dispatch import AutoKernelDispatcher, KernelBackend
+
+__all__ = [
+    "Call",
+    "CellDispatcher",
+    "Cells",
+    "aligned",
+    "cell_of",
+    "dtype_name",
+    "kernel_cells",
+    "set_kernel_cells",
+    "source_fingerprint",
+    "tune_selection",
+]
+
+_OFF, _ALL = ("", "0", "off", "false", "no"), ("1", "on", "true", "yes", "all")
+_UNSET = object()
+_setting = _UNSET
+
+
+# ---- the switch ----
+
+
+def set_kernel_cells(cells: Union[None, bool, Iterable[str]]) -> None:
+    """Turn Kernel Cells on or off for this process: ``True`` for every Cell found, ``False`` for
+    none, kernel IDs for only those (tried in that order within a backend), ``None`` to return
+    to ``PRIMUS_TURBO_KERNEL_CELLS``."""
+    global _setting
+    if cells is None:
+        _setting = _UNSET
+    elif isinstance(cells, bool):
+        _setting = True if cells else None
+    else:
+        _setting = tuple(cells) or None
+    for cached in (_cell, _lacks, _of_backend, _supported):
+        getattr(cached, "cache_clear", lambda: None)()
+    AutoKernelDispatcher.clear_all_caches()  # a tuned winner may be a Cell that is no longer on
+
+
+def tune_selection() -> Union[None, bool, Tuple[str, ...]]:
+    """The Cells auto-tune times: those of :func:`kernel_cells` when the switch is set, and every Cell
+    with current correctness evidence that can be loaded here (``True``) when it is not. ``None`` only
+    when the switch turns them off explicitly (``PRIMUS_TURBO_KERNEL_CELLS=0``, ``set_kernel_cells(False)``)."""
+    if _setting is _UNSET and envs.PRIMUS_TURBO_KERNEL_CELLS is None:
+        return True
+    return kernel_cells()
+
+
+def kernel_cells() -> Union[None, bool, Tuple[str, ...]]:
+    """What is in force: ``None`` (off), ``True`` (every Cell) or the kernel IDs named."""
+    if _setting is not _UNSET:
+        return _setting
+    value = envs.PRIMUS_TURBO_KERNEL_CELLS
+    if value is None:  # the default, and the path every call takes while Cells are off
+        return None
+    value = value.strip()
+    if value.lower() in _OFF:
+        return None
+    if value.lower() in _ALL:
+        return True
+    return tuple(item.strip() for item in value.split(",") if item.strip()) or None
+
+
+# ---- one call, one Cell ----
+
+
+class Call(NamedTuple):
+    """One call as a harness words it. The same product can have several wordings (transposed, or with the operands
+    exchanged); ``how`` tells the operator's ``run`` which one this is."""
+
+    arch: str
+    layout: str
+    precision: str
+    shape: Tuple[Tuple[str, int], ...]
+    contiguous: bool = True
+    form: Tuple[Tuple[str, Union[str, bool]], ...] = ()  # what differs from the harness's default form
+    how: Tuple = ()
+
+    @property
+    def claim(self) -> tuple:
+        """The key of this call in the evidence of a Cell."""
+        from primus_turbo.kernels import _cell as cells
+
+        name = cells.form_name(self.form)
+        return (self.layout, self.precision, name) if name else (self.layout, self.precision)
+
+    def words(self) -> dict:
+        shape = {"layout": self.layout, "precision": self.precision, **dict(self.shape), **dict(self.form)}
+        return {**shape, "contiguous": self.contiguous}
+
+
+@functools.lru_cache(maxsize=None)
+def _cell(kernel_id: str):
+    from primus_turbo import kernels
+
+    return kernels.by_id(kernel_id)
+
+
+def cell_of(kernel_id: str):
+    """The Cell of a kernel ID, read once per process; ``CellError`` when there is none."""
+    return _cell(kernel_id)
+
+
+def _span(cell) -> float:
+    """How much of the shape space a Cell declares: the narrower, the more specialized."""
+    return sum(
+        math.prod(float(want[1] - want[0] + 1) if isinstance(want, list) else 1.0 for want in item.values())
+        for item in cell.shapes
+    )
+
+
+def _usable(cell, arch: str) -> bool:
+    """Whether a Cell can be called here on this architecture, whatever the call."""
+    return arch in cell.archs and cell.status == "active" and "pytorch" in cell.frameworks
+
+
+@functools.lru_cache(maxsize=None)
+def _lacks(kernel_id: str, claim: tuple) -> Optional[str]:
+    """Why a Cell is a candidate for the calls of a claim only when it is named, or None for one that is without:
+    their correctness is on record for the source it has now, and it can be loaded here."""
+    from primus_turbo import kernels
+    from primus_turbo.kernels import _records as records
+
+    cell = _cell(kernel_id)
+    if not records.validated(cell, claim):
+        return f"no passing correctness record for {' '.join(claim)} with its current source"
+    if not kernels.available(cell):
+        return "its native code is not built and cannot be built here"
+    return None
+
+
+def _automatic(kernel_id: str, claim: tuple) -> bool:
+    """Whether a Cell may be a candidate for the calls of a claim without being named."""
+    reason = _lacks(kernel_id, claim)
+    if reason is not None:
+        logger.warning(f"Kernel Cell {kernel_id} is not a candidate: {reason}.", once=True)
+    return reason is None
+
+
+@functools.lru_cache(maxsize=None)
+def _of_backend(selection, operator: str, harness: str, backend: str, arch: str) -> Tuple[str, ...]:
+    """Kernel IDs of the usable Cells of one contract, technology and architecture, in the order the
+    backend offers them: as named, or the narrowest declared shapes first."""
+    from primus_turbo import kernels
+
+    if selection is True:
+        cells = sorted(kernels.discover(operator=operator)[0], key=lambda cell: (_span(cell), cell.kernel_id))
+    else:
+        cells = [_cell(kernel_id) for kernel_id in selection]
+    contract = (operator, harness, backend)
+    return tuple(
+        c.kernel_id for c in cells if (c.operator, c.harness, c.backend) == contract and _usable(c, arch)
+    )
+
+
+@functools.lru_cache(maxsize=8192)
+def _supported(kernel_id: str, call: Call) -> bool:
+    """Whether a Cell takes a call of its harness: what its manifest says, then its ``supports`` function."""
+    if not _usable(_cell(kernel_id), call.arch):
+        return False
+    harness = _harness_of(kernel_id)
+    form = {"form": dict(call.form)} if call.form else {}
+    request = harness.request(dict(call.shape), call.layout, call.precision, call.contiguous, **form)
+    return harness.supported(_cell(kernel_id), request)
+
+
+def _harness_of(kernel_id: str):
+    import importlib
+
+    from primus_turbo.kernels import _cell as cells
+
+    cell = _cell(kernel_id)
+    return importlib.import_module(cells.harness_module(cell.operator, cell.harness))
+
+
+@functools.lru_cache(maxsize=None)
+def _entry(kernel_id: str, layout: str):
+    from primus_turbo import kernels
+
+    cell = _cell(kernel_id)
+    return kernels.entry(cell, layout.lower() if layout.lower() in cell.entries else None)
+
+
+@functools.lru_cache(maxsize=None)
+def source_fingerprint(kernel_id: str) -> Optional[str]:
+    """The hash of the source a Cell's correctness records are tied to (manifest, ``src/``, the
+    components it uses), or None for an ID that names no Cell. Once per process."""
+    from primus_turbo.kernels import _records as records
+
+    try:
+        cell = _cell(kernel_id)
+    except Exception:  # noqa: BLE001 -- legacy/<backend> and the like
+        return None
+    return records.source_hash(cell.path, cell.root)
+
+
+def aligned(t: torch.Tensor) -> bool:
+    """Whether the data starts at a multiple of 16 elements, on which launch configurations depend."""
+    return t.data_ptr() % (16 * t.element_size()) == 0
+
+
+def dtype_name(dtype) -> str:
+    return str(dtype).replace("torch.", "")
+
+
+# ---- the Cells of one contract ----
+
+
+class Cells:
+    """The Cells of one harness as implementations of its operator. The operator says three things: how a call of
+    its dispatcher reads (:meth:`calls`), why one does not (:meth:`why_no_call`), and how to launch it (:meth:`run`)."""
+
+    operator: str
+    harness: str
+
+    def __init__(self):
+        self._backends: Dict[str, Type[KernelBackend]] = {}
+
+    def calls(self, **kwargs) -> Tuple[Call, ...]:
+        """The wordings of a call, the preferred one first; none for a call the harness has no words for."""
+        raise NotImplementedError
+
+    def why_no_call(self, **kwargs) -> str:
+        """Why :meth:`calls` is empty, for an error message: "it ..."."""
+        raise NotImplementedError
+
+    def run(self, entry: Callable, call: Call, **kwargs):
+        """Allocate what the dispatcher's call returns, launch ``entry``, and return it."""
+        raise NotImplementedError
+
+    def wording(self, kernel_id: str, calls: Iterable[Call]) -> Optional[Call]:
+        """The first of ``calls`` that a Cell takes."""
+        return next((call for call in calls if _supported(kernel_id, call)), None)
+
+    def candidates(self, selection, backend: str, calls: Tuple[Call, ...]) -> Tuple[str, ...]:
+        """Kernel IDs of the Cells of a technology that take a call, in the backend's order. Those that are not named
+        need correctness evidence for it."""
+        if selection is None or not calls:
+            return ()
+        found = []
+        for kernel_id in _of_backend(selection, self.operator, self.harness, backend, calls[0].arch):
+            call = self.wording(kernel_id, calls)
+            if call is not None and (selection is not True or _automatic(kernel_id, call.claim)):
+                found.append(kernel_id)
+        return tuple(found)
+
+    def cell_backend(self, kernel_id: str) -> Type[KernelBackend]:
+        """One Cell as an implementation the dispatcher can time, record and run."""
+        if kernel_id not in self._backends:
+            self._backends[kernel_id] = self._cell_backend(kernel_id)
+        return self._backends[kernel_id]
+
+    def _cell_backend(self, kernel_id: str) -> Type[KernelBackend]:
+        cells = self
+
+        class _Cell(KernelBackend):
+            kernel = kernel_id
+            technology = _cell(kernel_id).backend
+
+            @staticmethod
+            def can_handle(**kwargs) -> bool:
+                return cells.wording(kernel_id, cells.calls(**kwargs)) is not None
+
+            @staticmethod
+            def execute(**kwargs):
+                call = cells.wording(kernel_id, cells.calls(**kwargs))
+                if call is None:
+                    raise ValueError(
+                        f"Kernel Cell {kernel_id} does not take this kind of {cells.operator} call"
+                    )
+                try:
+                    return cells.run(_entry(kernel_id, call.layout), call, **kwargs)
+                except ValueError as e:
+                    raise RuntimeError(
+                        f"Kernel Cell {kernel_id} refused a call that its manifest and its supports function "
+                        f"accept ({call.words()}): {e}"
+                    ) from e
+
+        _Cell.kernel_id = staticmethod(lambda **kwargs: kernel_id)
+        _Cell.__name__ = _Cell.__qualname__ = f"{cells.operator.upper()}Cell[{kernel_id}]"
+        return _Cell
+
+    def backend(
+        self,
+        technology: str,
+        existing: Optional[Type[KernelBackend]] = None,
+        default: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> Type[KernelBackend]:
+        """The backend of one technology: its Cells in a fixed order, then what it runs while Cells are off, which is
+        an ``existing`` kernel outside Cells, or the Cell that ``default(arch)`` names. A default Cell is a decision
+        of the operator, so it needs no evidence to run."""
+        cells = self
+        backend_technology, existing_backend = technology, existing
+
+        class _Backend(existing or KernelBackend):
+            technology = backend_technology
+            existing_kernel = existing_backend
+
+            @staticmethod
+            def always(**kwargs) -> Optional[Type[KernelBackend]]:
+                """What runs a call while Cells are off, or None: it competes in auto-tune whatever the switch says."""
+                if default is not None:
+                    calls = cells.calls(**kwargs)
+                    kernel_id = default(calls[0].arch) if calls else None
+                    if kernel_id is not None and cells.wording(kernel_id, calls) is not None:
+                        return cells.cell_backend(kernel_id)
+                return existing if existing is not None and existing.can_handle(**kwargs) else None
+
+            @classmethod
+            def select(cls, **kwargs) -> Optional[Type[KernelBackend]]:
+                selection = kernel_cells()
+                if selection is not None:
+                    found = cells.candidates(selection, technology, cells.calls(**kwargs))
+                    if found:
+                        return cells.cell_backend(found[0])
+                return cls.always(**kwargs)
+
+            @classmethod
+            def can_handle(cls, **kwargs) -> bool:
+                return cls.select(**kwargs) is not None
+
+            @classmethod
+            def kernel_id(cls, **kwargs) -> Optional[str]:
+                impl = cls.select(**kwargs)
+                return None if impl is None else impl.kernel_id(**kwargs)
+
+            @classmethod
+            def execute(cls, **kwargs):
+                impl = cls.select(**kwargs)
+                if impl is None:
+                    raise ValueError(f"no kernel of {technology} takes this {cells.operator} call")
+                return impl.execute(**kwargs)
+
+        name = (
+            existing.__name__
+            if existing is not None
+            else f"{self.operator.upper()}{technology.title()}Backend"
+        )
+        _Backend.__name__ = _Backend.__qualname__ = f"{name}WithCells"
+        return _Backend
+
+    def tune_candidates(self, backends, pinned=False, **kwargs) -> List[Type[KernelBackend]]:
+        """What auto-tune times for a call: every implementation that takes it, once and by itself. What each backend
+        runs while Cells are off, and each Cell of :func:`tune_selection`. An existing kernel that
+        runs a Cell already in the race (it was migrated to it) is not timed a second time. ``pinned``:
+        ``backends`` is the one backend the user pinned, which competes whatever its ``autotune`` flag."""
+        selection = tune_selection()
+        calls = self.calls(**kwargs) if selection is not None else ()
+        candidates = []
+        for entry in backends.values():
+            if not entry.autotune and not pinned:
+                continue
+            found = self.candidates(selection, entry.impl.technology, calls)
+            always = entry.impl.always(**kwargs)
+            if always is not None and always.kernel_id(**kwargs) not in found:
+                candidates.append(always)
+            candidates += [self.cell_backend(kernel_id) for kernel_id in found]
+        return candidates
+
+    # ---- why not ----
+
+    def refusal(self, kernel_id: str, **kwargs) -> Optional[str]:
+        """Why the Cell ``kernel_id`` cannot run a call, or None when it can: the Cell exists,
+        implements this contract for this GPU, and takes the precision, the layout, the form and the shape
+        of the call (its manifest, then its ``supports`` function). Loading it is not tried."""
+        try:
+            cell = _cell(kernel_id)
+        except Exception as e:  # noqa: BLE001 -- the message says what is wrong with the ID
+            return f"no Kernel Cell has this ID ({e})"
+        if cell.operator != self.operator or cell.harness != self.harness:
+            return f"it is a Cell of {cell.operator} ({cell.harness}), and this call is of {self.harness}"
+        calls = self.calls(**kwargs)
+        if not calls:
+            return self.why_no_call(cell, **kwargs)
+        reasons = [self._refusal(cell, call) for call in calls]
+        return None if None in reasons else "; or ".join(dict.fromkeys(reasons))
+
+    def _refusal(self, cell, call: Call) -> Optional[str]:
+        if call.arch not in cell.archs:
+            return f"it is for {', '.join(cell.archs)}, this GPU is {call.arch or 'not identified'}"
+        if cell.status != "active":
+            return f"its status is {cell.status}"
+        if "pytorch" not in cell.frameworks:
+            return f"it is for {cell.frameworks}, not PyTorch"
+        if call.layout not in cell.layouts:
+            return f"it has the layouts {cell.layouts}, the call is {call.layout}"
+        if call.precision not in cell.precisions:
+            return f"it takes {cell.precisions}, the call is {call.precision}"
+        for field, value in call.form:
+            if value not in cell.takes.get(field, ()):
+                return f"it does not take {field}={value}"
+        if not cell.covers(dict(call.shape)):
+            shape = ", ".join(f"{field}={value}" for field, value in call.shape)
+            return f"{shape} is outside its shapes {cell.shapes}"
+        if not _supported(cell.kernel_id, call):
+            return f"its supports function refuses {call.words()} (the conditions are in its manifest's contract)"
+        return None
+
+    def why_no_cell(self, backend: str, **kwargs) -> str:
+        """Why no Cell of the technology ``backend`` competes for this call when auto-tune times that backend
+        alone: one sentence for the switch, or one reason for each of its Cells."""
+        from primus_turbo import kernels
+
+        selection = tune_selection()
+        if selection is None:
+            return (
+                "Its Kernel Cells are turned off (PRIMUS_TURBO_KERNEL_CELLS=0 or set_kernel_cells(False)), and no "
+                "other kernel of it takes the call."
+            )
+        if selection is True:
+            cells = [c for c in kernels.discover(operator=self.operator)[0] if c.harness == self.harness]
+        else:
+            cells = [_cell(kernel_id) for kernel_id in selection]
+        cells = [cell for cell in cells if cell.backend == backend]
+        if not cells:
+            named = "" if selection is True else f" among those named ({', '.join(selection)})"
+            return f"It has no Kernel Cell for this operator{named}."
+        reasons = []
+        for cell in cells:
+            reason = self.refusal(cell.kernel_id, **kwargs)
+            if reason is None and selection is True:
+                reason = _lacks(cell.kernel_id, self.wording(cell.kernel_id, self.calls(**kwargs)).claim)
+            reasons.append(f"{cell.kernel_id}: {reason}")
+        return f"None of its Kernel Cells takes the call: {'; '.join(reasons)}."
+
+    def kernel_backend(self, kernel_id: str, **kwargs) -> Type[KernelBackend]:
+        """The implementation for a pinned kernel ID. Raises ``ValueError`` naming the Cell and the
+        reason for a call this Cell does not take, or a Cell that cannot be loaded here: a pin never
+        runs another kernel."""
+        reason = self.refusal(kernel_id, **kwargs)
+        if reason is not None:
+            raise ValueError(
+                f"The pinned Kernel Cell {kernel_id} cannot handle this call: {reason}. Pin another Cell or a backend."
+            )
+        layout = self.wording(kernel_id, self.calls(**kwargs)).layout
+        try:
+            _entry(kernel_id, layout)  # imports, or builds and loads, its code: once per process
+        except Exception as e:  # noqa: BLE001 -- said with the Cell's ID, not run elsewhere
+            raise ValueError(
+                f"The pinned Kernel Cell {kernel_id} cannot be loaded here: {type(e).__name__}: {e}"
+            ) from e
+        return self.cell_backend(kernel_id)
+
+
+# ---- the dispatcher ----
+
+
+def _native_libraries():
+    """The compiled libraries of the package: the code of the kernels outside Cells (``legacy/<backend>``)."""
+    package = Path(__file__).resolve().parents[1]
+    return sorted([*package.glob("lib/*.so"), *package.glob("pytorch/_C*.so")])
+
+
+@functools.lru_cache(maxsize=None)
+def _native_fingerprint() -> str:
+    """Size and time of the package's compiled libraries: a rebuild makes another fingerprint."""
+    stats = []
+    for lib in _native_libraries():
+        try:
+            st = lib.stat()
+            stats.append(f"{lib.name}:{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            stats.append(f"{lib.name}:missing")
+    return ",".join(stats)
+
+
+class CellDispatcher(AutoKernelDispatcher):
+    """A dispatcher whose backends are made by ``Cells.backend``. Auto-tune times every implementation that takes a
+    call, the Kernel Cells included (:func:`tune_selection`), and with a backend pinned that backend's alone. A
+    subclass sets ``_cells``, ``_backends`` and, to keep the winners on disk, ``_store`` and ``_signature``."""
+
+    _cells: Cells
+    _tune_pinned = True
+
+    @classmethod
+    def _tune_candidates(cls, **kwargs):
+        return cls._cells.tune_candidates(cls._backends, **kwargs)
+
+    @classmethod
+    def _pinned_candidates(cls, backend, **kwargs):
+        return cls._cells.tune_candidates({backend: cls._backends[backend]}, pinned=True, **kwargs)
+
+    @classmethod
+    def _why_none(cls, backend, **kwargs):
+        return cls._cells.why_no_cell(cls._backends[backend].impl.technology, **kwargs)
+
+    @classmethod
+    def _selector_fingerprint(cls):
+        import inspect
+
+        own = {inspect.getsourcefile(cls), inspect.getsourcefile(type(cls._cells))}
+        return cls._files_fingerprint(_dispatch.__file__, tune_store.__file__, __file__, *sorted(own))
+
+    @classmethod
+    def _impl_fingerprint(cls, impl, kwargs):
+        # A Cell, or an existing kernel that runs one: the Cell's source hash. Another existing kernel is code of
+        # the compiled libraries (hipBLASLt's version is part of the file's runtime profile).
+        return source_fingerprint(impl.kernel_id(**kwargs)) or f"native:{_native_fingerprint()}"
+
+    @classmethod
+    def _kernel_backend(cls, kernel, **kwargs):
+        return cls._cells.kernel_backend(kernel, **kwargs)
+
+    @classmethod
+    def _enum_for_impl(cls, impl):
+        # An implementation timed or pinned by itself is reported under the backend of its technology.
+        technology = getattr(impl, "technology", None)
+        for backend_enum, entry in cls._backends.items():
+            if entry.impl is impl or entry.impl.existing_kernel is impl:
+                return backend_enum
+            if technology is not None and entry.impl.technology == technology:
+                return backend_enum
+        return None

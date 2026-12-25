@@ -11,7 +11,7 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""The entries of grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl: checks, configuration, compilation and launch. See
+"""The entry of grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl: checks, configuration, compilation and launch. See
 ``contract`` in the manifest."""
 
 import functools
@@ -92,46 +92,32 @@ def _refusal(m: int, n: int, k: int, g: int, accumulate: bool) -> str | None:
     return refusal(m, n, accumulate)
 
 
-def takes(m: int, n: int, k: int, g: int, accumulate: bool = False) -> bool:
-    """Whether the kernel runs this shape."""
-    return _refusal(m, n, k, g, accumulate) is None
-
-
-def grouped_gemm_variable_k(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    group_offs: torch.Tensor,
-    group_lens: torch.Tensor,
-    out: torch.Tensor,
-) -> None:
-    """``out[g] = a[rows of g].T @ b[rows of g]``, ``out`` in the dtype of a and b."""
-    grouped_gemm_variable_k_into(a, b, group_offs, group_lens, out)
-
-
-def grouped_gemm_variable_k_into(
+def run(
     a: torch.Tensor,
     b: torch.Tensor,
     group_offs: torch.Tensor,
     group_lens: torch.Tensor | None,
     out: torch.Tensor,
-    accumulate: int = 0,
+    *,
+    write: str = "overwrite",
+    trans_c: bool = False,
+    cap_cu: int = 0,
 ) -> None:
-    """``out[g] (+)= a[rows of g].T @ b[rows of g]`` in bf16 or fp16 (fp32 accumulation) on torch's current stream.
-
-    ``accumulate`` 1 adds to ``out``, which has the dtype of a and b or fp32; 2 stores the fp32 sums into an fp32 ``out``
-    without reading it: what 1 leaves in a zeroed one. ``group_lens`` None: the groups have no padding rows."""
+    """The harness's call: ``out[g] = a[rows of g].T @ b[rows of g]``, or added to ``out``, in bf16 or fp16 with fp32
+    accumulation, on torch's current stream. ``out`` has the dtype of a and b, or fp32. ``group_lens`` None: the
+    groups have no padding rows."""
+    if write not in ("overwrite", "add") or trans_c or cap_cu:
+        raise ValueError(
+            f"write is overwrite or add, without trans_c and cap_cu, got {write}, {trans_c}, {cap_cu}"
+        )
     if a.dim() != 2 or b.dim() != 2 or a.shape[0] != b.shape[0]:
         raise ValueError(f"a is [k, m] and b [k, n], got {tuple(a.shape)} and {tuple(b.shape)}")
     if a.dtype not in (torch.bfloat16, torch.float16) or b.dtype != a.dtype:
         raise ValueError(f"a and b are bfloat16 or float16, got {a.dtype} and {b.dtype}")
-    if accumulate not in (0, 1, 2):
-        raise ValueError(f"accumulate is 0, 1 or 2, got {accumulate}")
-    accumulate = int(accumulate)
-    dtypes = ((a.dtype,), (a.dtype, torch.float32), (torch.float32,))[accumulate]
-    if out.dtype not in dtypes:
-        raise ValueError(
-            f"out is {' or '.join(map(str, dtypes))} for accumulate={accumulate}, got {out.dtype}"
-        )
+    if out.dtype not in (a.dtype, torch.float32):
+        raise ValueError(f"out is {a.dtype} or torch.float32, got {out.dtype}")
+    # The kernel's epilogues: 1 adds to out, 2 stores the fp32 sums without reading out, 0 rounds and stores them.
+    accumulate = 1 if write == "add" else 2 if out.dtype == torch.float32 else 0
     (k, m), n, g = a.shape, b.shape[1], group_offs.numel() - 1
     if tuple(out.shape) != (g, m, n) or out.data_ptr() % 16:
         raise ValueError(f"out is a 16-byte aligned [{g}, {m}, {n}], got {tuple(out.shape)}")
