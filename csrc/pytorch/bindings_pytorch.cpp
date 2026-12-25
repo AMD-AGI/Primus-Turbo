@@ -148,6 +148,12 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
           "Tensor(c!) dist, Tensor(d!) dist_qdq, float ratio_threshold, float eps, "
           "Tensor(e!)? reset_count=None) -> ()");
 
+    // ********* Optimizer *********
+    m.def("flat_adamw(Tensor(a!) master_fp32, Tensor(b!) exp_avg, Tensor(c!) exp_avg_sq, "
+          "Tensor grad_bf16, Tensor(d!) out_bf16, Tensor step, float lr, float beta1, "
+          "float beta2, float eps, float weight_decay, Tensor? grad_scale=None, "
+          "Tensor? found_inf=None) -> ()");
+
     // ********* Permute (MoE token (un)permute) *********
     m.def("permute_preprocessing(Tensor expert_map, int num_local_experts, int num_topk, "
           "int pad_multiple, int num_permuted_tokens, int probs_topk_stride=0) "
@@ -271,6 +277,9 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, CUDA, m) {
     m.impl("weight_deosc_qdq", weight_deosc_qdq);
     m.impl("weight_deosc_close", weight_deosc_close);
 
+    // ********* Optimizer *********
+    m.impl("flat_adamw", flat_adamw);
+
     // ********* Permute *********
     m.impl("permute_preprocessing", permute_preprocessing);
     m.impl("permute", permute);
@@ -348,6 +357,9 @@ TORCH_LIBRARY_IMPL(primus_turbo_cpp_extension, Meta, m) {
     m.impl("weight_deosc_update", weight_deosc_update_meta);
     m.impl("weight_deosc_qdq", weight_deosc_qdq_meta);
     m.impl("weight_deosc_close", weight_deosc_close_meta);
+
+    // ********* Optimizer *********
+    m.impl("flat_adamw", flat_adamw_meta);
 
     // ********* Permute *********
     m.impl("permute_preprocessing", permute_preprocessing_meta);
