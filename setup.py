@@ -592,7 +592,9 @@ if __name__ == "__main__":
         long_description_content_type="text/markdown",
         packages=find_packages(exclude=["tests", "tests.*"]),
         # jax/lax/*.cc: compiled with hipcc on first use from the installed package (grouped_gemm_flydsl.py).
-        package_data={"primus_turbo": ["lib/*.so", "jax/lax/*.cc", *cell_package_data]},
+        package_data={
+            "primus_turbo": ["lib/*.so", "jax/lax/*.cc", "pytorch/ops/*/README.md", *cell_package_data]
+        },
         ext_modules=ext_modules,
         cmdclass={"build_ext": TurboBuildExt.with_options(use_ninja=True)},
         entry_points=entry_points,

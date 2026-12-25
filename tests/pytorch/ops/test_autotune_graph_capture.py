@@ -16,8 +16,6 @@ import torch
 import primus_turbo.pytorch as turbo
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels.gemm.dispatch import GEMMKernelDispatcher
-from primus_turbo.kernels.gemm.dispatch_fp8 import GEMMFP8KernelDispatcher
 from primus_turbo.kernels.grouped_gemm.dispatch import GroupedGEMMKernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,
@@ -26,6 +24,8 @@ from primus_turbo.pytorch.core.backend import (
     dispatch_report,
     reset_dispatch_report,
 )
+from primus_turbo.pytorch.ops.gemm.bf16 import GEMMKernelDispatcher
+from primus_turbo.pytorch.ops.gemm.fp8 import GEMMFP8KernelDispatcher
 
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)

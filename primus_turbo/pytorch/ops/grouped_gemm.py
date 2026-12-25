@@ -9,7 +9,8 @@
 This file says what a training step computes: which products, what is saved for the backward, whether the weight
 gradient is returned or written into ``main_grad``, whether it may replace what ``main_grad`` holds, and whether the
 gradients of several micro-batches are made as one. Which kernel computes a product, and whether it stored or added,
-is ``primus_turbo/kernels/grouped_gemm/dispatch.py``'s.
+is ``primus_turbo/kernels/grouped_gemm/dispatch.py``'s. One expert is a dense GEMM: it goes to that operator
+(``ops/gemm/dispatch.py``), with its settings, and never to the grouped kernels.
 """
 
 from functools import partial
@@ -19,6 +20,7 @@ import torch
 
 from primus_turbo.kernels.grouped_gemm import dispatch
 from primus_turbo.pytorch.core import grad_ownership
+from primus_turbo.pytorch.ops.gemm import dispatch as dense
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 from primus_turbo.pytorch.ops.wgrad_merge import merge_group, merge_grouped_rows
 
@@ -26,6 +28,12 @@ __all__ = ["grouped_gemm"]
 
 _torch_custom_op_wrapper = torch.library.custom_op
 _DTYPES = (torch.float16, torch.bfloat16)
+
+
+def _only(per_expert: torch.Tensor) -> torch.Tensor:
+    """The one expert's ``[..., ...]`` of a ``[1, ..., ...]``, a view."""
+    assert per_expert.size(0) == 1, f"Expected first dimension to be 1, got {per_expert.size(0)}"
+    return per_expert.squeeze(0)
 
 
 # The products as operators of the "primus_turbo" library: torch.compile traces a call as one node, by the
@@ -43,6 +51,11 @@ def grouped_gemm_impl(
     schedule: str = "static",
 ) -> torch.Tensor:
     """``out[rows of g] = a[rows of g] @ op(b[g])``: the forward, and the gradient of ``a``."""
+    if group_lens.numel() == 1:
+        w = _only(b)
+        if a.size(0) == 0:  # no row routed to the expert: hipBLASLt finds no algorithm for an M=0 GEMM
+            return a.new_zeros(0, w.size(0) if trans_b else w.size(1))
+        return dense.gemm(a, False, w, trans_b, a.dtype)
     return dispatch.grouped_gemm(a, b, group_lens, group_offs, trans_b, num_cu, schedule)
 
 
@@ -74,6 +87,11 @@ def grouped_gemm_variable_k_impl(
     schedule: str = "static",
 ) -> torch.Tensor:
     """``out[g] = a[rows of g].T @ b[rows of g]``, transposed when ``trans_c``: the gradient of the weights."""
+    if group_lens.numel() == 1:
+        if a.size(0) == 0:
+            m, n = (b.size(1), a.size(1)) if trans_c else (a.size(1), b.size(1))
+            return a.new_zeros(1, m, n)
+        return dense.gemm(a, True, b, False, a.dtype, trans_c).unsqueeze(0)
     return dispatch.grouped_gemm_variable_k(a, b, group_lens, group_offs, trans_c, num_cu, schedule)
 
 
@@ -116,6 +134,10 @@ def grouped_gemm_variable_k_accum_impl(
     ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`` asks for it). A write that did is recorded, for the consumer that
     clears the gradient buffers and can leave this one out. This happens here and not in the backward, because a
     compiled graph runs this function and not the backward's Python."""
+    if group_lens.numel() == 1:
+        if a.size(0):
+            dense.gemm_add(a, True, b, False, a.dtype, trans_c, _only(out))
+        return
     may_store = grad_ownership.first_write_stores(out, allow_overwrite)
     stored = dispatch.grouped_gemm_variable_k_into(
         a, b, group_lens, group_offs, trans_c, out, num_cu, schedule, may_store=may_store

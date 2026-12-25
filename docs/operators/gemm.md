@@ -1,8 +1,9 @@
 # Dense GEMM
 
 `out = op(a) @ op(b)` for one pair of matrices, forward and backward, in BF16 / FP16 / FP32, FP8,
-MXFP8, MXFP6 and MXFP4. This page says how to call it and how to choose what runs. The kernels
-themselves are in [`primus_turbo/kernels/gemm`](../../primus_turbo/kernels/gemm/README.md).
+MXFP8, MXFP6 and MXFP4. This page says how to call it and how to choose what runs. How a call finds its
+kernel in the code is in [`pytorch/ops/gemm`](../../primus_turbo/pytorch/ops/gemm/README.md); how to write a
+kernel in [`kernels/gemm`](../../primus_turbo/kernels/gemm/README.md).
 
 - [Usage](#usage): [BF16](#bf16--fp16--fp32), [FP8](#fp8), [MXFP8](#mxfp8), [MXFP6](#mxfp6),
   [MXFP4](#mxfp4), [gradient accumulation](#fused-gradient-accumulation),
@@ -141,8 +142,8 @@ To choose, use an environment variable or code; code wins.
 |---|---|---|
 | let every shape find its fastest kernel, and keep it on disk (`gemm`) | `PRIMUS_TURBO_AUTO_TUNE=1` (every operator), or `PRIMUS_TURBO_GEMM_BACKEND=autotune` | `set_auto_tune(True)`, or `set_gemm_backend(auto_tune=True)` |
 | pin a backend | `PRIMUS_TURBO_GEMM_BACKEND=BF16:TRITON,FP8:CK` | `set_gemm_backend(BackendType.TRITON, PrecisionType.BF16_FP16_FP32)` |
-| pin one kernel (`gemm` only) | `PRIMUS_TURBO_GEMM_BACKEND=BF16:gemm/gfx950/general_hipblaslt` | `set_gemm_backend(kernel="gemm/gfx950/general_hipblaslt", precision=...)` |
-| let the backends run [these kernels](#kernels-you-can-pin) (`gemm` only; auto-tune times them anyway) | `PRIMUS_TURBO_KERNEL_CELLS=1`, or a list of kernel IDs | `primus_turbo.kernels._dispatch_cells.set_kernel_cells(True)` |
+| pin one kernel (`gemm`, `gemm_fp8`) | `PRIMUS_TURBO_GEMM_BACKEND=BF16:gemm/gfx950/general_hipblaslt` | `set_gemm_backend(kernel="gemm/gfx950/general_hipblaslt", precision=...)` |
+| let the backends run [these kernels](#kernels-you-can-pin) (`gemm`, `gemm_fp8`; auto-tune times them anyway) | `PRIMUS_TURBO_KERNEL_CELLS=1`, or a list of kernel IDs | `primus_turbo.kernels._dispatch_cells.set_kernel_cells(True)` |
 
 ```python
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType, dispatch_report
@@ -186,11 +187,14 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
 
 With `PRIMUS_TURBO_KERNEL_CELLS=1` a backend prefers its kernels from
 [the list below](#kernels-you-can-pin), and FLYDSL also serves NT BF16 / FP16 on gfx950. It changes
-`gemm` only, and not its fused gradient accumulation.
+`gemm` and `gemm_fp8`, and not their fused gradient accumulation.
 
 ### Auto-tune of `gemm`
 
-A training job only turns it on:
+`gemm_fp8` is tuned the same way, except that its winners are kept for the process and not on disk. Its first
+call on a machine compiles the native FP8 kernels of the list below, and the two CK ones take several minutes
+each. Compile them ahead with `python -m primus_turbo.kernels build`; what was compiled is kept. A training job
+only turns auto-tune on:
 
 ```python
 GlobalBackendManager.set_auto_tune(True)        # or PRIMUS_TURBO_AUTO_TUNE=1
@@ -256,7 +260,7 @@ for row in dispatch_report():
 
 ## Kernels you can pin
 
-`gemm` can run a single kernel by its ID. The IDs that this checkout has for an architecture, with their backend, precision,
+`gemm` and `gemm_fp8` can run a single kernel by its ID. The IDs that this checkout has for an architecture, with their backend, precision,
 layout and shapes:
 
 ```bash
@@ -264,8 +268,8 @@ python -m primus_turbo.kernels list --operator gemm --arch gfx950
 ```
 
 NT is `trans_b=True`, NN no transpose, TN `trans_a=True`. `gemm` takes the kernels for bf16, fp16 and
-fp32; `gemm_fp8` takes no kernel ID: on gfx1250 its MXFP8 always runs that architecture's MXFP8 kernel, elsewhere
-it does not use the FP8 and MXFP8 ones yet. The shapes are the outer range: a kernel may
+fp32 (`BF16:<kernel id>`), `gemm_fp8` those for FP8 and MXFP8 (`FP8:<kernel id>`); on gfx1250 there is one for
+MXFP8, which is the default. The shapes are the outer range: a kernel may
 also need contiguous operands or a multiple of some size, which the `contract` in the `--json` output
 states. A pinned kernel that does not take a call raises.
 

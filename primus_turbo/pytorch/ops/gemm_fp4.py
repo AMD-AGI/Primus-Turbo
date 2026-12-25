@@ -8,8 +8,6 @@ from typing import Optional, Tuple, Union
 
 import torch
 
-from primus_turbo.kernels.gemm import dispatch_fp4
-from primus_turbo.kernels.gemm.dispatch import get_gemm_logical_shape
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
     Float4QuantConfig,
@@ -24,6 +22,8 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     check_quantized_tensor,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.ops.gemm import dispatch
+from primus_turbo.pytorch.ops.gemm.request import get_gemm_logical_shape
 from primus_turbo.pytorch.ops.quantization import quantize_fp4_with_trans
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
@@ -64,7 +64,7 @@ def gemm_fp4_impl(
     preshuffled: bool = False,
 ) -> torch.Tensor:
     """``op(a) @ op(b)``, transposed when ``trans_c``."""
-    return dispatch_fp4.gemm_fp4(
+    return dispatch.gemm_fp4(
         a,
         a_scale_inv,
         trans_a,
@@ -113,7 +113,7 @@ def gemm_fp4_accum_impl(
     preshuffled: bool = False,
 ) -> None:
     """``out += op(a) @ op(b)``, transposed when ``trans_c``."""
-    dispatch_fp4.gemm_fp4_add(
+    dispatch.gemm_fp4_add(
         a,
         a_scale_inv,
         trans_a,

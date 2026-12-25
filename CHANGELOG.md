@@ -30,8 +30,9 @@ The entries after this section are of `main`; the operators of the branch are in
   features and answers, and now also checks that the entries and components a feature needs are there.
   `normalize_arch` and `device_arch` are in `primus_turbo.common.device`. `pyyaml` is a dependency of
   the package.
-- `primus_turbo/pytorch/kernels/` is gone. Which kernel runs a call is decided beside the kernels, in
-  `primus_turbo/kernels/<operator>/dispatch*.py`; `primus_turbo/pytorch/ops` keeps the operators, their
+- `primus_turbo/pytorch/kernels/` is gone. Which kernel runs a call is decided in
+  `primus_turbo/pytorch/ops/gemm/dispatch.py` for the dense GEMM and in
+  `primus_turbo/kernels/<operator>/dispatch*.py` for the others; `primus_turbo/pytorch/ops` keeps the operators, their
   autograd and the registered ops, and `primus_turbo.pytorch.core.backend` the settings. The paths of
   `primus_turbo.pytorch.ops`, `.modules` and `.core` are unchanged; code that imported the internal modules
   changes as follows:
@@ -41,14 +42,14 @@ The entries after this section are of `main`; the operators of the branch are in
   | `gemm.gemm_impl`: `gemm_impl` | `primus_turbo.pytorch.ops.gemm` |
   | `gemm.gemm_fp8_impl`: `gemm_fp8_impl`, `gemm_fp8_accum_impl` | `primus_turbo.pytorch.ops.gemm_fp8`; `default_backend` is a `BackendType` value or `None` for the operator's default |
   | `gemm.gemm_fp4_impl`: `gemm_fp4_impl`, `gemm_fp4_accum_impl` | `primus_turbo.pytorch.ops.gemm_fp4`, likewise |
-  | `gemm.gemm_fp4_impl`: `_gemm_fp4_impl_eager` | `primus_turbo.kernels.gemm.dispatch_fp4.gemm_fp4` |
+  | `gemm.gemm_fp4_impl`: `_gemm_fp4_impl_eager` | `primus_turbo.pytorch.ops.gemm.dispatch.gemm_fp4` |
   | `gemm.gemm_fp6_impl`: `gemm_fp6_impl`, `gemm_fp6_out_impl`, `mxfp6_linear_plan` | `primus_turbo.pytorch.ops.gemm_fp6` |
   | `grouped_gemm.grouped_gemm_impl`, `grouped_gemm_fp8_impl`: the registered ops | `primus_turbo.pytorch.ops.grouped_gemm`, `grouped_gemm_fp8` |
   | `grouped_gemm.grouped_gemm_utils`: `group_offs_from_lens` | `primus_turbo.kernels.grouped_gemm.dispatch` |
   | `quantization.quantization_impl`: `*_impl` | `primus_turbo.pytorch.ops.quantization` |
   | `quantization.quantization_fp6_impl`: the packers | `primus_turbo.pytorch.ops.quantization_fp6` |
   | `quantization.quantization_fp6_impl`: sizes, layouts, `check_mxfp6_support` | `primus_turbo.common.mxfp6` |
-  | the backends and dispatchers of any of them | `primus_turbo.kernels.<operator>.dispatch*` |
+  | the backends and dispatchers of any of them | dense GEMM: `primus_turbo.pytorch.ops.gemm` (`bf16`, `fp8`, `fp6`, `fp4`); else `primus_turbo.kernels.<operator>.dispatch*` |
 
   The schemas of the registered FP8, FP4 and grouped ops changed: clear the Inductor cache after updating.
 - Fixed: with auto-tune on, an FP8 weight gradient added into `main_grad` could run on the backend tuned
@@ -73,7 +74,14 @@ The entries after this section are of `main`; the operators of the branch are in
   each that takes the call and keeps the winner on disk (`grouped_gemm_variable_k.json`), one is pinned by its
   kernel ID (`set_grouped_gemm_backend(kernel=...)`, `PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel id>`), and an
   error says why a Cell does not take a call. The code is one for both operators,
-  `primus_turbo.kernels._dispatch_cells`: `set_kernel_cells` is there, not in `primus_turbo.kernels.gemm.dispatch_cells`.
+  `primus_turbo.kernels._dispatch_cells`: `set_kernel_cells` is there.
+- `primus_turbo.pytorch.ops.gemm` is a package; the function `gemm` and every import from that path are as they
+  were. `primus_turbo/kernels/gemm/` holds kernels and their harnesses only.
+- Kernel Cells of FP8 and MXFP8 compete in `gemm_fp8` as those of bf16 do in `gemm`: auto-tune times each that takes
+  the call, one is pinned with `PRIMUS_TURBO_GEMM_BACKEND=FP8:<kernel id>`, and `dispatch_report()` names the kernel
+  of every dense GEMM. Without a setting `gemm_fp8` runs what it ran. With auto-tune on, its first call on a
+  machine compiles the native FP8 Cells, the two CK ones for several minutes each;
+  `python -m primus_turbo.kernels build` does it ahead.
 - A Cell's correctness records count per claim: one whose NN calls are not on record still competes for NT. A
   harness can define forms of a call (`TAKES`), which a Cell lists in `takes` and is checked and recorded in one by one.
 - The bf16 variable-K Cells have one entry, `run(a, b, group_offs, group_lens, out, *, write, trans_c, cap_cu)`; the

@@ -74,7 +74,7 @@ The full picture, with the reason for each choice, is [`docs/architecture.md`](.
 primus_turbo/pytorch/ops, modules     public operators and layers, autograd
 primus_turbo/pytorch/core             backend settings, quantization configs, gradient ownership
 primus_turbo/jax                      JAX bindings of grouped GEMM and quantization
-primus_turbo/kernels/<op>/dispatch*.py    which kernel runs a call: backends (can_handle + execute), dispatcher
+primus_turbo/pytorch/ops/gemm/dispatch.py, kernels/grouped_gemm/dispatch*.py    which kernel runs a call: backends (can_handle + execute), dispatcher
 primus_turbo/kernels/<op>/<arch>/<cell>   Kernel Cells: one kernel each, with tests, benchmark, records
 primus_turbo/kernels/<op>/_harness    reference, tolerances and timing shared by the Cells of a signature
 primus_turbo/common/<tech>/<component>    what several Cells are built from
@@ -88,7 +88,7 @@ the Cell's tests check; do not add a second implementation behind an operator.
 
 | Operator | `pytorch/ops` | Dispatch | Kernels | Tests | Benchmark |
 |---|---|---|---|---|---|
-| Dense GEMM | `gemm.py`, `gemm_fp8.py`, `gemm_fp6.py`, `gemm_fp4.py` | `kernels/gemm/dispatch*.py` | `kernels/gemm/` | `ops/test_gemm*.py` | `bench_gemm_turbo.py` |
+| Dense GEMM | `gemm/autograd.py`, `gemm_fp8.py`, `gemm_fp6.py`, `gemm_fp4.py` | [`pytorch/ops/gemm/dispatch.py`](../../../primus_turbo/pytorch/ops/gemm/README.md) | `kernels/gemm/` | `ops/test_gemm*.py` | `bench_gemm_turbo.py` |
 | Grouped GEMM | `grouped_gemm.py`, `grouped_gemm_fp8.py` | `kernels/grouped_gemm/dispatch*.py` | `kernels/grouped_gemm/` | `ops/test_grouped_gemm*.py`, `tests/jax` | `bench_grouped_gemm_turbo.py` |
 | Quantization | `quantization.py`, `quantization_fp6.py` | `kernels/quantization/dispatch.py` | `common/*/quantization` (`common/hip/quantization` is the native one) | `ops/test_quantization*.py` | — |
 

@@ -388,7 +388,7 @@ def test_relative_imports_stay_inside_the_cell(tmp_path):
 
 
 def _package_code(root):
-    for name in ("common/logger.py", "pytorch/ops/gemm.py"):
+    for name in ("common/logger.py", "pytorch/ops/gemm/__init__.py"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("")
 
@@ -973,16 +973,20 @@ def test_kernel_source_at_an_illegal_level_is_reported(tmp_path, name, message):
 def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, imported):
     make_cell(tmp_path)
     source = "import torch\n\nfrom primus_turbo.common.backend import BackendType\n"
-    for name in ("kernels/gemm/dispatch.py", "kernels/gemm/dispatch_fp8.py", "kernels/_dispatch.py"):
+    for name in (
+        "kernels/grouped_gemm/dispatch.py",
+        "kernels/grouped_gemm/dispatch_fp8.py",
+        "kernels/_dispatch_cells.py",
+    ):
         _write(tmp_path, name, source)
     assert kernels.check(tmp_path) == []
     listed = _cell.package_files(tmp_path)
-    assert {"kernels/gemm/dispatch.py", "kernels/gemm/dispatch_fp8.py"} <= set(listed)
+    assert {"kernels/grouped_gemm/dispatch.py", "kernels/grouped_gemm/dispatch_fp8.py"} <= set(listed)
 
     body = f"def f():\n{line}\n" if line.startswith(" ") else f"{line}\n"
-    _write(tmp_path, "kernels/gemm/dispatch_fp8.py", body)
+    _write(tmp_path, "kernels/grouped_gemm/dispatch_fp8.py", body)
     assert kernels.check(tmp_path) == [
-        f"kernels/gemm/dispatch_fp8.py: imports {imported}: an operator's dispatch imports no front end"
+        f"kernels/grouped_gemm/dispatch_fp8.py: imports {imported}: an operator's dispatch imports no front end"
     ]
 
 

@@ -250,7 +250,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # can be loaded here. A comma-separated list of kernel IDs: only those Cells, as named. One Cell
     # is pinned with its kernel ID in PRIMUS_TURBO_GEMM_BACKEND ("BF16:<kernel id>") or
     # PRIMUS_TURBO_GROUPED_GEMM_BACKEND, which needs no switch and never falls back to another kernel.
-    # So far for the bf16 / fp16 / fp32 GEMM and the bf16 / fp16 weight gradient of the grouped GEMM.
+    # So far for the dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the bf16 / fp16 weight gradient of the
+    # grouped GEMM.
     "PRIMUS_TURBO_KERNEL_CELLS": lambda: os.getenv("PRIMUS_TURBO_KERNEL_CELLS") or None,
     # Directory of the locks that keep two processes from timing kernels on one GPU at once: the
     # benchmark of a Cell waits for the lock of its GPU, auto-tune waits a minute and then keeps a

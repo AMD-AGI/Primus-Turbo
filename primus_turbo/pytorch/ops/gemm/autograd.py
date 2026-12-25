@@ -7,14 +7,14 @@
 """The dense GEMM for bf16, fp16 and fp32 with autograd.
 
 This file says what a training step computes: which products, what is saved for the backward, and
-where a gradient goes. Which kernel computes a product is decided in ``primus_turbo/kernels/gemm/dispatch.py``.
+where a gradient goes. Which kernel computes a product is decided in ``dispatch.py``.
 """
 
 from typing import Union
 
 import torch
 
-from primus_turbo.kernels.gemm import dispatch
+from primus_turbo.pytorch.ops.gemm import dispatch
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
 __all__ = ["gemm"]

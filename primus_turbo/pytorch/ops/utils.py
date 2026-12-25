@@ -10,7 +10,6 @@ from typing import Optional
 
 import torch
 
-from primus_turbo.kernels.gemm import dispatch_fp8
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.pytorch.core.low_precision import (
@@ -20,6 +19,7 @@ from primus_turbo.pytorch.core.low_precision import (
     float8_e5m2,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.ops.gemm import dispatch as dispatch_gemm
 
 # gfx1250's MX GEMM layout, the one its FlyDSL MXFP8 GEMMs read and its quantizers write for these recipes: packed
 # E8M0 scales and codes in 16x16 blocks for every operand. The names say which operand a copy feeds: an A operand
@@ -38,7 +38,7 @@ def _mx1250_choice(grouped: bool):
 def mx1250_main_grad_ok(grouped: bool, main_grad) -> bool:
     """Whether gfx1250's MXFP8 wgrad adds into ``main_grad`` in its epilogue: the (grouped) GEMM's answer
     (``adds_mx_into``)."""
-    dispatch = dispatch_grouped_fp8 if grouped else dispatch_fp8
+    dispatch = dispatch_grouped_fp8 if grouped else dispatch_gemm
     return isinstance(main_grad, torch.Tensor) and dispatch.adds_mx_into(main_grad)
 
 

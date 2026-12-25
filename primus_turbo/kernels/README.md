@@ -22,7 +22,7 @@ are properties of a Cell, never directories.
 
 ```text
 kernels/<operator>/README.md            # scope, how to find its Cells, their contract
-kernels/<operator>/dispatch*.py         # which kernel runs a call: default, pins, auto-tune, fallback
+kernels/_dispatch.py                    # which kernel runs a call: pins, auto-tune, default, fallback, the report
 kernels/_dispatch_cells.py              # how Cells compete in it, the same for every operator that joins
 kernels/<operator>/_harness/<name>.py   # the contracts its Cells implement: layouts, reference, bounds, timing
 kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for source that fits several
@@ -69,11 +69,14 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    Cell runs: that is the operator's dispatch. It changes in a PR of its own that records every Cell it judges again. Changed timing
    gets a new protocol name, and times of different protocols are not compared. A bug found in one
    Cell becomes a case of the harness: the code of the Cells is not shared, the case is.
-8. **The operator chooses, the front end uses.** `dispatch*.py` turns a call into one kernel: the pin
+8. **The dispatch chooses, the operator uses.** An operator's dispatch turns a call into one kernel: the pin
    of the user, auto-tune, the default backend, the fallback. It says what a kernel takes and what it
-   did (whether it stored into `out` or added to it). It imports no front end, and a front end names no
-   Cell: what is differentiated, saved, accumulated or returned is the front end's alone. A new Cell
-   is a candidate; it becomes the default of its operator only in a change of the dispatch that says so.
+   did (whether it stored into `out` or added to it). What is differentiated, saved, accumulated or returned
+   is not its business, and the code whose business that is names no Cell. A new Cell is a candidate; it
+   becomes the default of its operator only in a change of the dispatch that says so. The dense GEMM's
+   dispatch is in [`pytorch/ops/gemm/`](../pytorch/ops/gemm/README.md); that of grouped GEMM and of the
+   quantizers is in `kernels/<operator>/dispatch*.py`. What is under `kernels/` imports no front end, except
+   a benchmark for its baselines; `check` holds the dispatch files to it.
 9. **No hidden work or state.** Importing compiles, allocates and initializes nothing. State between
    calls is an explicit context that the caller creates and releases.
 10. **Isolated PRs.** One Cell per PR: no other Cell, dispatcher, build or public API on the side.

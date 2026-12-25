@@ -33,7 +33,7 @@ benchmarks: [benchmark/bench.py]
 description: >-
   The persistent Triton FP8 GEMM with per-tensor scales of BackendType.TRITON on gfx950, with its
   launch configuration, origami tile selection and compiler knobs. In production: the TRITON
-  backend of turbo.ops.gemm_fp8 (primus_turbo/kernels/gemm/dispatch_fp8.py) runs this
+  backend of turbo.ops.gemm_fp8 (primus_turbo/pytorch/ops/gemm/fp8.py) runs this
   Cell for every TENSORWISE call on gfx950. Imports nothing from the rest of primus_turbo. Needs
   triton; uses origami when it is installed.
 provenance:

@@ -4,52 +4,29 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The dense GEMM for FP8 operands (tensorwise, rowwise, blockwise and MXFP8 scales): which kernel runs a call.
+"""The FP8 GEMM (tensorwise, rowwise, blockwise and MXFP8 scales): how a call reads in the words of the Kernel Cells'
+harnesses, the backends, and the dispatcher that has them. ``dispatch.py`` chooses among them. A new Cell needs no
+change here (``primus_turbo/kernels/gemm/README.md``).
 
-:func:`gemm_fp8` returns the product and :func:`gemm_fp8_add` adds it to a tensor. The operands come quantized,
-as codes and inverse scales. The caller may name a backend to try first (``preferred``, a user's
-``Float8QuantConfig.default_backend``); without one the operator has a default per granularity.
+The operands come quantized, as codes and inverse scales. The shape of the scales, not only the shape of the operands,
+decides which harness a call belongs to and which kernels can read it.
 """
 
 import functools
 import importlib
+from typing import Optional, Tuple
 
 import torch
 
-from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of, build_ck, is_gfx942, is_gfx950, is_gfx1250
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, float8_e5m2
-from primus_turbo.kernels._dispatch import (
-    AutoKernelDispatcher,
-    BackendEntry,
-    DispatchSource,
-    KernelBackend,
-    TuneCache,
-    _record_dispatch,
-    written_buffer_key,
-)
-from primus_turbo.kernels.gemm.dispatch import get_gemm_logical_shape
+from primus_turbo.common.mxfp8 import mx1250_operands_ok, mx1250_out_ok
+from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
+from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, Cells, dtype_name
+from primus_turbo.pytorch.ops.gemm.request import LAYOUT, get_gemm_logical_shape, tune_key
 
-__all__ = ["adds_mx_into", "gemm_fp8", "gemm_fp8_add", "gemm_mxfp8_direct", "prefers_nt"]
-
-# ---- which kernel by default ----
-
-_DEFAULT = {
-    ScalingGranularity.TENSORWISE: BackendType.HIPBLASLT,
-    ScalingGranularity.ROWWISE: BackendType.TRITON,
-    ScalingGranularity.BLOCKWISE: BackendType.TRITON,
-    # The Turbo HIP Cell is faster on most shapes but does not repeat bit for bit, so it runs only where it is asked
-    # for.
-    ScalingGranularity.MX_BLOCKWISE: BackendType.HIPBLASLT,
-}
-
-
-def _default(granularity: ScalingGranularity, preferred: BackendType | None) -> BackendChoice:
-    """The default backend: the caller's ``preferred`` one, else the granularity's. gfx1250 has one MXFP8 kernel, its
-    FlyDSL Cell (hipBLASLt's MX GEMM is not correct there), so nothing else is tried first."""
-    if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-        return BackendChoice(backend=BackendType.FLYDSL)
-    return BackendChoice(backend=preferred or _DEFAULT[granularity])
+__all__ = ["CELLS", "GEMMFP8KernelDispatcher", "prefers_nt"]
 
 
 def prefers_nt() -> bool:
@@ -58,8 +35,153 @@ def prefers_nt() -> bool:
     return not is_gfx942()
 
 
-# ---- the backends ----
+# ---- a call in the words of the harnesses (kernels/gemm/_harness/gemm_fp8_*.py, gemm_mxfp8*.py) ----
 
+_FORMAT = {float8_e4m3: "e4m3", float8_e5m2: "e5m2"}
+_BLOCK, _MX_BLOCK = 128, 32  # elements of the contraction that share a scale
+
+
+def _scale_shapes(granularity: ScalingGranularity, layout: str, m: int, n: int, k: int):
+    """The shapes of the two scale tensors as the harness of a granularity has them; None where it has no such call."""
+    if granularity == ScalingGranularity.TENSORWISE:
+        return (1,), (1,)
+    if granularity == ScalingGranularity.ROWWISE:
+        return (m,), (n,)
+    if granularity == ScalingGranularity.BLOCKWISE:
+        kb, nb = -(-k // _BLOCK), -(-n // _BLOCK)
+        return {"NT": ((m, kb), (nb, kb)), "NN": ((m, kb), (kb, nb)), "TN": ((kb, m), (kb, n))}[layout]
+    if layout == "NT" and k % _MX_BLOCK == 0:
+        return (m, k // _MX_BLOCK), (n, k // _MX_BLOCK)
+    return None
+
+
+def _exchanged(a, a_scale_inv, trans_a, b, b_scale_inv, trans_b, trans_c):
+    """The operands of the same product with a plain output: ``(A B)^T = B^T A^T``."""
+    if trans_c:
+        return b, b_scale_inv, not trans_b, a, a_scale_inv, not trans_a
+    return a, a_scale_inv, trans_a, b, b_scale_inv, trans_b
+
+
+class _GEMMFP8Cells(Cells):
+    operator = "gemm"
+    # By the scales; "blocked" is gfx1250's MX GEMM layout (common/mxfp8.py), which its packed 4-D scales tell.
+    harnesses = (
+        "gemm_fp8_tensorwise",
+        "gemm_fp8_rowwise",
+        "gemm_fp8_blockwise",
+        "gemm_mxfp8",
+        "gemm_mxfp8_blocked",
+    )
+
+    @staticmethod
+    def _harness(granularity: ScalingGranularity, a_scale_inv: torch.Tensor) -> str:
+        if granularity != ScalingGranularity.MX_BLOCKWISE:
+            return f"gemm_fp8_{granularity.name.lower()}"
+        return "gemm_mxfp8_blocked" if a_scale_inv.ndim == 4 else "gemm_mxfp8"
+
+    @staticmethod
+    def _precision(harness: str, a: torch.Tensor, b: torch.Tensor) -> Optional[str]:
+        fa, fb = _FORMAT.get(a.dtype), _FORMAT.get(b.dtype)
+        if fa is None or fb is None:
+            return None
+        if harness == "gemm_mxfp8":
+            return f"mxfp8_{fa}" if fa == fb else f"mxfp8_{fa}x{fb}"
+        if (fa, fb) != ("e4m3", "e4m3"):
+            return None
+        return "mxfp8_e4m3" if harness == "gemm_mxfp8_blocked" else "fp8_e4m3"
+
+    def calls(
+        self,
+        a,
+        a_scale_inv,
+        trans_a,
+        b,
+        b_scale_inv,
+        trans_b,
+        out_dtype,
+        trans_c,
+        granularity,
+        inplace_add_to_out=False,
+        **kwargs,
+    ) -> Tuple[Call, ...]:
+        """None for a call no harness has words for: accumulation into ``out``, operands off the GPU, an output that is
+        not bf16, a format, a transposition or scales that no harness names."""
+        if inplace_add_to_out or a.ndim != 2 or b.ndim != 2 or not a.is_cuda or out_dtype != torch.bfloat16:
+            return ()
+        a, sa, trans_a, b, sb, trans_b = _exchanged(a, a_scale_inv, trans_a, b, b_scale_inv, trans_b, trans_c)
+        harness = self._harness(granularity, sa)
+        precision, layout = self._precision(harness, a, b), LAYOUT.get((trans_a, trans_b))
+        if precision is None or layout is None or any(t.device != a.device for t in (b, sa, sb)):
+            return ()
+        m, k = (a.shape[1], a.shape[0]) if trans_a else (a.shape[0], a.shape[1])
+        n, b_k = (b.shape[0], b.shape[1]) if trans_b else (b.shape[1], b.shape[0])
+        if b_k != k or min(m, n, k) < 1:
+            return ()
+        if harness == "gemm_mxfp8_blocked":
+            if layout != "NT" or not mx1250_operands_ok(a, sa, b, sb):
+                return ()
+        else:
+            shapes = _scale_shapes(granularity, layout, m, n, k)
+            want = torch.float8_e8m0fnu if harness == "gemm_mxfp8" else torch.float32
+            if shapes is None:
+                return ()
+            for scale, shape in zip((sa, sb), shapes):
+                # a scale per tensor or per row may come with dimensions of 1 more: run() takes them away
+                same = scale.shape == shape if len(shape) == 2 else scale.numel() == shape[0]
+                if not same or scale.dtype != want or not scale.is_contiguous():
+                    return ()
+        shape = (("m", m), ("n", n), ("k", k))
+        contiguous = a.is_contiguous() and b.is_contiguous()
+        return (Call(arch_of(a.device.index), layout, precision, shape, contiguous, harness=harness),)
+
+    def why_no_call(
+        self,
+        cell,
+        a,
+        a_scale_inv,
+        b,
+        b_scale_inv,
+        out_dtype,
+        granularity,
+        inplace_add_to_out=False,
+        **kwargs,
+    ) -> str:
+        if inplace_add_to_out:
+            return (
+                "it does not accumulate into an existing output (the fused weight gradient, "
+                "fuse_bgrad_accum_pattern); turn the fusion off, or pin a backend"
+            )
+        if a.ndim != 2 or b.ndim != 2:
+            return f"the operands are not 2-D ({a.ndim}-D and {b.ndim}-D)"
+        if not a.is_cuda or any(t.device != a.device for t in (b, a_scale_inv, b_scale_inv)):
+            return "the operands are not on one GPU"
+        if out_dtype != torch.bfloat16:
+            return f"it writes bfloat16, not {dtype_name(out_dtype)}"
+        if self._precision(cell.harness, a, b) is None:
+            return f"it takes {cell.precisions}, the operands are {dtype_name(a.dtype)} and {dtype_name(b.dtype)}"
+        harness = self._harness(granularity, a_scale_inv)
+        if cell.harness != harness:
+            return f"it is a Cell of {cell.operator} ({cell.harness}), and this call is of {harness}"
+        scales = f"a_scale_inv {tuple(a_scale_inv.shape)}, b_scale_inv {tuple(b_scale_inv.shape)}"
+        return (
+            f"the transpositions name no layout of {harness}, or the shapes of the operands and the scales are not "
+            f"those of its contract (a {tuple(a.shape)}, b {tuple(b.shape)}, {scales})"
+        )
+
+    def run(self, entry, call, a, a_scale_inv, trans_a, b, b_scale_inv, trans_b, trans_c, **kwargs):
+        a, sa, _, b, sb, _ = _exchanged(a, a_scale_inv, trans_a, b, b_scale_inv, trans_b, trans_c)
+        if call.harness in ("gemm_fp8_tensorwise", "gemm_fp8_rowwise"):
+            sa, sb = sa.view(-1), sb.view(-1)
+        shape = dict(call.shape)
+        out = torch.empty((shape["m"], shape["n"]), dtype=torch.bfloat16, device=a.device)
+        entry(a, sa, b, sb, out)
+        return out
+
+
+CELLS = _GEMMFP8Cells()
+
+
+# ---- the backends: what each technology runs outside its Cells, or for the calls no harness has words for ----
 
 _COMMON_SUPPORTED_DTYPES = (
     (float8_e4m3, float8_e4m3, torch.float16),
@@ -77,6 +199,10 @@ _HYBRID_SUPPORTED_DTYPES = (
 
 
 class GEMMFP8HipBLASLtBackend(KernelBackend):
+    @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/hipblaslt"
+
     SUPPORTED_GRANULARITIES = {
         ScalingGranularity.TENSORWISE,
         ScalingGranularity.MX_BLOCKWISE,
@@ -171,6 +297,10 @@ class GEMMFP8HipBLASLtBackend(KernelBackend):
 
 
 class GEMMFP8CKBackend(KernelBackend):
+    @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/ck"
+
     SUPPORTED_GRANULARITIES = {
         ScalingGranularity.TENSORWISE,
         ScalingGranularity.ROWWISE,
@@ -243,6 +373,7 @@ class GEMMFP8CKBackend(KernelBackend):
         out_dtype: torch.dtype,
         trans_c: bool,
         granularity: ScalingGranularity,
+        **kwargs,
     ):
         if trans_c:
             lhs, rhs = b, a
@@ -408,6 +539,7 @@ class GEMMFP8TurboBackend(KernelBackend):
         out_dtype: torch.dtype,
         trans_c: bool,
         granularity: ScalingGranularity,
+        **kwargs,
     ):
         return torch.ops.primus_turbo_cpp_extension.turbo_gemm_fp8(
             a, a_scale_inv, b, b_scale_inv, out_dtype, trans_a, trans_b, trans_c, granularity.name
@@ -418,40 +550,25 @@ class GEMMFP8TurboBackend(KernelBackend):
 MX1250_CELL = "gemm/gfx1250/mxfp8_nt_tdm_flydsl"
 
 
-def mx1250_operands_ok(a, a_scale_inv, b, b_scale_inv, batch: tuple = ()) -> bool:
-    """Operands in gfx1250's MX GEMM layout, the one its FlyDSL MX GEMMs are given: E4M3 ``a [M, K]`` and
-    ``b [*batch, N, K]`` in dense 16x16 blocks (K % 128 == 0 as the quantizers pad it, N % 16 == 0; ``a``'s storage
-    holding its last 16-row block, as the quantizers allocate it), both 16-byte aligned, with packed E8M0 scales
-    ``[.., ceil(rows / 32), K / 128, 32, 4]``."""
-    k = a.shape[-1]
-    ok = b.shape[-1] == k and k % 128 == 0 and b.shape[-2] % 16 == 0 and b.is_contiguous()
-    ok = ok and a.is_contiguous()
-    for t, scale, lead in ((a, a_scale_inv, ()), (b, b_scale_inv, batch)):
-        ok = ok and t.dtype == torch.float8_e4m3fn and t.data_ptr() % 16 == 0 and scale.is_contiguous()
-        ok = ok and scale.shape == (*lead, -(-t.shape[-2] // 32), k // 128, 32, 4)
-    return ok
-
-
-def mx1250_out_ok(shape: tuple, out_dtype, inplace_add_to_out: bool, out) -> bool:
-    """What gfx1250's MX GEMMs write: a bf16 result, or beta=1 into a contiguous bf16 / fp32 ``out`` of ``shape``."""
-    if not inplace_add_to_out:
-        return out_dtype == torch.bfloat16
-    ok = out is not None and out.dtype in (torch.bfloat16, torch.float32) and out.shape == shape
-    return ok and out.is_contiguous() and out.data_ptr() % 16 == 0
-
-
-def mx1250_only_flydsl(choice: BackendChoice | None) -> bool:
-    """Whether a user's choice leaves gfx1250's MXFP8 GEMMs to their one backend, FlyDSL."""
-    return choice is None or (choice.backend in (None, BackendType.FLYDSL) and not choice.auto_tune)
-
-
-def _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to_out, out) -> bool:
+def mx1250_takes(a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to_out, out) -> bool:
     """Whether gfx1250's MX GEMM (``MX1250_CELL``) takes this NT GEMM."""
     if a.dim() != 2 or b.dim() != 2:
         return False
     shape = (a.shape[0], b.shape[0])
     ok = mx1250_operands_ok(a, a_scale_inv, b, b_scale_inv)
     return ok and mx1250_out_ok(shape, out_dtype, inplace_add_to_out, out)
+
+
+def mx1250_run(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, store=False) -> torch.Tensor:
+    """``MX1250_CELL`` into a new tensor, or added to ``out``; ``store``: replacing what is in ``out``, by the
+    accumulating kernel's config without the read, so it leaves the bits of an add into a cleared ``out``."""
+    from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import gemm_nt_into
+
+    accumulate = out is not None and not store
+    if out is None:
+        out = torch.empty((a.shape[0], b.shape[0]), dtype=out_dtype, device=a.device)
+    gemm_nt_into(a, a_scale_inv, b, b_scale_inv, out, accumulate)
+    return out
 
 
 class GEMMFP8FlyDSLBackend(KernelBackend):
@@ -479,7 +596,7 @@ class GEMMFP8FlyDSLBackend(KernelBackend):
         if granularity != ScalingGranularity.MX_BLOCKWISE or not is_gfx1250():
             return False
         nt = not trans_a and trans_b and not trans_c
-        return nt and _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to_out, out)
+        return nt and mx1250_takes(a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to_out, out)
 
     @staticmethod
     def execute(
@@ -496,156 +613,29 @@ class GEMMFP8FlyDSLBackend(KernelBackend):
         out: torch.Tensor | None = None,
         **kwargs,
     ):
-        from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import gemm_nt_into
-
-        if not inplace_add_to_out:
-            out = torch.empty((a.shape[0], b.shape[0]), dtype=out_dtype, device=a.device)
-        gemm_nt_into(a, a_scale_inv, b, b_scale_inv, out, inplace_add_to_out)
-        return out
+        return mx1250_run(a, a_scale_inv, b, b_scale_inv, out_dtype, out if inplace_add_to_out else None)
 
 
-_GEMM_FP8_BACKENDS = {
-    BackendType.TURBO: BackendEntry(GEMMFP8TurboBackend),
-    BackendType.HIPBLASLT: BackendEntry(GEMMFP8HipBLASLtBackend),
-    BackendType.CK: BackendEntry(GEMMFP8CKBackend),
-    BackendType.TRITON: BackendEntry(GEMMFP8TritonBackend),
-    BackendType.FLYDSL: BackendEntry(GEMMFP8FlyDSLBackend),
-}
+class GEMMFP8KernelDispatcher(CellDispatcher):
+    """The FP8 GEMM. Auto-tune times every implementation that takes a call, the Kernel Cells of its harness included,
+    keeps the winner in this process, and with a backend pinned times that backend's implementations alone."""
 
-
-class GEMMFP8KernelDispatcher(AutoKernelDispatcher):
-    _backends = _GEMM_FP8_BACKENDS
+    _cells = CELLS
+    # Each backend offers the Kernel Cells of its technology before its own kernel, as in bf16.py. TURBO is the hand-tuned
+    # HIP kernels of the package, so the Cells of technology "hip" are its.
+    _backends = {
+        BackendType.TURBO: BackendEntry(CELLS.backend("hip", GEMMFP8TurboBackend)),
+        BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt", GEMMFP8HipBLASLtBackend)),
+        BackendType.CK: BackendEntry(CELLS.backend("ck", GEMMFP8CKBackend)),
+        BackendType.TRITON: BackendEntry(CELLS.backend("triton", GEMMFP8TritonBackend)),
+        BackendType.FLYDSL: BackendEntry(CELLS.backend("flydsl", GEMMFP8FlyDSLBackend)),
+    }
     _cache = TuneCache(1024)
 
     @classmethod
-    def make_key(
-        cls,
-        a,
-        b,
-        trans_a,
-        trans_b,
-        trans_c,
-        out_dtype,
-        granularity,
-        inplace_add_to_out=False,
-        out=None,
-        **kwargs,
-    ):
+    def make_key(cls, a, b, trans_a, trans_b, trans_c, out_dtype, granularity, **kwargs):
         m, n, k = get_gemm_logical_shape(a, b, trans_a, trans_b)
-        into = written_buffer_key(inplace_add_to_out, out)
-        return (m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity, into)
-
-
-# ---- the calls ----
-
-
-def _pinned() -> BackendChoice | None:
-    return GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)
-
-
-def gemm_fp8(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool,
-    granularity: ScalingGranularity,
-    preferred: BackendType | None = None,
-) -> torch.Tensor:
-    """``op(a) @ op(b)`` in ``out_dtype``, transposed when ``trans_c``."""
-    return GEMMFP8KernelDispatcher.dispatch(
-        _default(granularity, preferred),
-        _pinned(),
-        a=a,
-        b=b,
-        a_scale_inv=a_scale_inv,
-        b_scale_inv=b_scale_inv,
-        out_dtype=out_dtype,
-        trans_a=trans_a,
-        trans_b=trans_b,
-        trans_c=trans_c,
-        granularity=granularity,
-    )
-
-
-def gemm_fp8_add(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool,
-    granularity: ScalingGranularity,
-    out: torch.Tensor,
-    preferred: BackendType | None = None,
-) -> None:
-    """``out += op(a) @ op(b)`` (transposed when ``trans_c``) in one kernel, its epilogue at beta=1.
-
-    hipBLASLt, the tensorwise Triton Cell and gfx1250's MXFP8 Cell accumulate. Another backend does not take the
-    call: pinned, it raises, and auto-tune leaves it out."""
-    GEMMFP8KernelDispatcher.dispatch(
-        _default(granularity, preferred),
-        _pinned(),
-        a=a,
-        b=b,
-        a_scale_inv=a_scale_inv,
-        b_scale_inv=b_scale_inv,
-        out_dtype=out_dtype,
-        trans_a=trans_a,
-        trans_b=trans_b,
-        trans_c=trans_c,
-        granularity=granularity,
-        inplace_add_to_out=True,
-        out=out,
-    )
-
-
-def adds_mx_into(out: torch.Tensor) -> bool:
-    """Whether gfx1250's MXFP8 GEMM adds into ``out`` in its epilogue: a bf16 or fp32 tensor, contiguous and 16-byte
-    aligned, with the Cell's backend the one that runs (no other pinned) and no auto-tune asked for this
-    operator."""
-    return mx1250_only_flydsl(_pinned()) and mx1250_out_ok(out.shape, None, True, out)
-
-
-def gemm_mxfp8_direct(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    out_dtype: torch.dtype,
-    out: torch.Tensor | None = None,
-    may_store: bool = False,
-) -> tuple[torch.Tensor, bool] | None:
-    """gfx1250's MXFP8 GEMM (NT) without the steps of the dispatcher, where they could only end at its Cell: with no
-    backend pinned, no auto-tune, and operands the Cell takes; ``None`` otherwise, and on another architecture.
-    The call is recorded as the dispatcher's.
-
-    Returns the result, a new tensor or ``out`` with the product added, and whether ``out`` was replaced instead,
-    which ``may_store`` allows: the store runs the accumulating kernel's config without the read of ``out``, so
-    it leaves the bits of an add into a cleared ``out``."""
-    if not is_gfx1250():
-        return None
-    pinned = _pinned()
-    if pinned is not None and (pinned.backend is not None or pinned.auto_tune):
-        return None
-    if GlobalBackendManager.auto_tune_enabled():
-        return None
-    accumulate = out is not None
-    if not _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, accumulate, out):
-        return None
-    from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import gemm_nt_into
-
-    mx = ScalingGranularity.MX_BLOCKWISE
-    key = dict(a=a, b=b, trans_a=False, trans_b=True, trans_c=False, out_dtype=out_dtype, granularity=mx)
-    _record_dispatch(
-        GEMMFP8KernelDispatcher, BackendType.FLYDSL, DispatchSource.DEFAULT, key, GEMMFP8FlyDSLBackend
-    )
-    res = out if accumulate else torch.empty((a.shape[0], b.shape[0]), dtype=out_dtype, device=a.device)
-    stored = accumulate and may_store
-    gemm_nt_into(a, a_scale_inv, b, b_scale_inv, res, accumulate and not stored)
-    return res, stored
+        # The scales of one granularity come in more than one layout (gfx1250's are 4-D).
+        scales = tuple(kwargs[s].ndim for s in ("a_scale_inv", "b_scale_inv") if s in kwargs)
+        key = (m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity, scales)
+        return key + tune_key(a, b, **kwargs)

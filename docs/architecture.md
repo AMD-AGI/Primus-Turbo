@@ -10,13 +10,15 @@ built, and how it is used. The rest explains the Cell, its tests and its benchma
 primus_turbo/
   pytorch/                          the PyTorch front end
     ops/  modules/                  public operators and layers (turbo.ops.gemm ...), autograd
+    ops/gemm/dispatch.py            which kernel runs a dense GEMM: default, pins, auto-tune, fallback
     core/                           the backend settings, quantization configs, gradient ownership
     bindings/                       C++: registers the torch operators, converts their tensors
   jax/                              the JAX front end
     lax/  primitive/  core/         public functions and JAX primitives
     bindings/                       C++: the FFI handlers
   kernels/                          Kernel Cells and the tools that read them
-    <operator>/dispatch*.py         which kernel runs a call: default, pins, auto-tune, fallback
+    _dispatch.py, _dispatch_cells.py  how a kernel is chosen, tuned and reported, for every operator
+    grouped_gemm/, quantization/dispatch*.py  the same as ops/gemm/dispatch.py, for these two
     <operator>/_harness/            what correct means and how time is measured, per call signature
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
@@ -122,13 +124,14 @@ gemm_nt(a, w, out)                                    # the contract is in the C
 
 The backward goes the same way: the gradient of `a` to `bf16_nn_grouped_m_flydsl`, the gradient of
 `w` to `bf16_tn_variable_k_flydsl`. A shape the Cell does not take falls back to a library backend,
-and `PRIMUS_TURBO_DISPATCH_REPORT` says so.
+and `PRIMUS_TURBO_DISPATCH_REPORT` says so. The dense GEMM is followed the same way, with auto-tune and pinned
+Cells, in [`pytorch/ops/gemm/README.md`](../primus_turbo/pytorch/ops/gemm/README.md).
 
 **How Cells are chosen is written once**, in [`_dispatch_cells.py`](../primus_turbo/kernels/_dispatch_cells.py):
 which Cells compete, on what evidence, a pin by kernel ID, the reason for a refusal, the winners on disk. An
-operator adds a `dispatch_cells.py` that says how one of its calls reads in the words of the harness, and
-names no Cell there. `gemm` and the variable-K grouped GEMM (bf16, fp16) are on it: a new Cell of theirs joins
-auto-tune by its directory alone. The other operators still name their Cells in `dispatch*.py`.
+operator adds a `Cells` that says how one of its calls reads in the words of the harness, and names no Cell
+there. The dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the variable-K grouped GEMM (bf16, fp16) are on it: a new
+Cell of theirs joins auto-tune by its directory alone. The other operators still name their Cells in `dispatch*.py`.
 
 The two sides of that call divide the work, and neither knows the other's part:
 

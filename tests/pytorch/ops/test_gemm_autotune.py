@@ -25,7 +25,6 @@ from primus_turbo import kernels
 from primus_turbo.kernels import _build
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels.gemm.dispatch import GEMMKernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -34,6 +33,7 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.ops.gemm import gemm_accum_impl
+from primus_turbo.pytorch.ops.gemm.bf16 import GEMMKernelDispatcher
 
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
@@ -191,7 +191,7 @@ def test_auto_tune_alone_times_the_cells_and_keeps_the_winner(timings):
         "import json, torch\n"
         "import primus_turbo.pytorch as turbo\n"
         "from primus_turbo.pytorch.core.backend import GlobalBackendManager, dispatch_report\n"
-        "from primus_turbo.kernels.gemm.dispatch import GEMMKernelDispatcher\n"
+        "from primus_turbo.pytorch.ops.gemm.bf16 import GEMMKernelDispatcher\n"
         "timed, profile = [], GEMMKernelDispatcher.profile\n"
         "GEMMKernelDispatcher.profile = classmethod(lambda cls, impl, **kw: (timed.append(1), profile(impl, **kw))[1])\n"
         "GlobalBackendManager.set_auto_tune(True)\n"

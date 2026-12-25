@@ -1196,7 +1196,7 @@ def dispatch_import_errors(root):
     training step does with the result to the front end that calls it."""
     base, errors = Path(root) / KERNELS, []
     files = [f for f in sorted(base.glob("*/*.py")) if _DISPATCH.fullmatch(f.name)]
-    for file in [*sorted(base.glob("_dispatch.py")), *files]:
+    for file in [*sorted(base.glob("_dispatch*.py")), *files]:
         label = file.relative_to(root).as_posix()
         found, error = _file_imports(file)
         if error:

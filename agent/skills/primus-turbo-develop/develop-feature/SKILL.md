@@ -1,6 +1,6 @@
 ---
 name: develop-feature
-description: Change a public Primus-Turbo operator - its Python API and autograd (pytorch/ops), its choice of a kernel (kernels/<operator>/dispatch), a framework binding (pytorch/bindings, jax/bindings), or a module - and wire a Kernel Cell into production. Kernels themselves are Kernel Cells and follow kernel-develop. Use when the task is the operator around a kernel, not the kernel.
+description: Change a public Primus-Turbo operator - its Python API and autograd (pytorch/ops), its choice of a kernel (pytorch/ops/gemm/dispatch.py, kernels/<operator>/dispatch), a framework binding (pytorch/bindings, jax/bindings), or a module - and wire a Kernel Cell into production. Kernels themselves are Kernel Cells and follow kernel-develop. Use when the task is the operator around a kernel, not the kernel.
 ---
 
 # Changing an Operator in Primus-Turbo
@@ -13,7 +13,7 @@ what surrounds it.
 
 ```
 1. The math or speed of a kernel            → its Cell (kernel-develop), nothing here.
-2. Which kernel runs a call, or when         → kernels/<operator>/dispatch*.py
+2. Which kernel runs a call, or when         → dense GEMM: pytorch/ops/gemm/dispatch.py; else kernels/<operator>/dispatch*.py
 3. Arguments, autograd, quantization flow    → pytorch/ops/<operator>.py
 4. A native binding or a library launcher    → pytorch/bindings, jax/bindings, common/hip  (rebuild)
 5. A layer for model code                    → pytorch/modules
@@ -22,7 +22,7 @@ what surrounds it.
 ## `pytorch/ops/`: Python API and autograd
 
 A `torch.autograd.Function` wrapped by a thin function exported from `pytorch/ops/__init__.py`.
-Copy the closest operator: `ops/gemm.py` (two operands), `ops/gemm_fp8.py` (quantized variants,
+Copy the closest operator: `ops/gemm/autograd.py` (two operands), `ops/gemm_fp8.py` (quantized variants,
 several backends), `ops/grouped_gemm.py` (groups, variable-K backward, fused accumulation).
 
 Conventions those files follow: validate dimensions early; infer `out_dtype` when `None`; carry
@@ -38,11 +38,14 @@ add no other. An operator reports what it did, and the front end records it.
 Each product is a `torch.library.custom_op` with a `register_fake` twin that calls the operator's dispatch, so
 torch.compile traces it as one node and the kernel is chosen when the node runs.
 
-## `kernels/<operator>/dispatch*.py`: which kernel runs a call
+## The dispatch: which kernel runs a call
 
-`kernels/gemm/dispatch.py` shows the pattern: one `KernelBackend` per backend with `can_handle` and
-`execute`, an `AutoKernelDispatcher` with its `_backends` and `make_key`, the default of each architecture,
-and the operator's entries, which the front end calls. It imports no front end.
+The dense GEMM shows the pattern ([`pytorch/ops/gemm/README.md`](../../../../primus_turbo/pytorch/ops/gemm/README.md)
+follows a call through it). `dispatch.py` has the entries that the operators call, the defaults, and one way from a
+request to a kernel, `_run`. A file per precision (`bf16.py`, `fp8.py`, ...) has one `KernelBackend` per backend with
+`can_handle` and `execute`, a `Cells` that words a call for the harness, and the dispatcher with its `_backends` and
+`make_key`. Those of grouped GEMM and of the quantizers are `kernels/<operator>/dispatch*.py`; they import no front end.
+A Cell of a contract that a `Cells` words needs no change here.
 
 - `can_handle` returns `False`, never raises, for what the backend does not take. For a backend
   that runs a Cell it asks the Cell (`supports`, through the harness), so the two cannot disagree.

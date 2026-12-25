@@ -31,9 +31,9 @@ taken as named. While it is off (the default) a backend is its existing kernel o
 nothing else, outside auto-tune: auto-tune takes those Cells without the switch, and leaves them out only
 when the switch says ``0`` or the code ``set_kernel_cells(False)`` (:func:`tune_selection`).
 
-An operator joins with a :class:`Cells` for each of its harnesses, which says how a call of the
-dispatcher reads in the words of the harness, and a dispatcher derived from :class:`CellDispatcher`. Neither names
-a Cell or an architecture: a new Cell joins by its manifest and its records.
+An operator joins with a :class:`Cells`, which says how a call of its dispatcher reads in the words of a harness,
+and a dispatcher derived from :class:`CellDispatcher`. Neither names a Cell or an architecture: a new Cell joins by
+its manifest and its records, whatever its technology.
 """
 
 import functools
@@ -81,7 +81,7 @@ def set_kernel_cells(cells: Union[None, bool, Iterable[str]]) -> None:
         _setting = True if cells else None
     else:
         _setting = tuple(cells) or None
-    for cached in (_cell, _lacks, _of_backend, _supported):
+    for cached in (_cell, _lacks, _of_backend, _supported, _technologies):
         getattr(cached, "cache_clear", lambda: None)()
     AutoKernelDispatcher.clear_all_caches()  # a tuned winner may be a Cell that is no longer on
 
@@ -124,6 +124,9 @@ class Call(NamedTuple):
     contiguous: bool = True
     form: Tuple[Tuple[str, Union[str, bool]], ...] = ()  # what differs from the harness's default form
     how: Tuple = ()
+    harness: Optional[str] = (
+        None  # whose words these are, where the operator has several; None: ``Cells.harness``
+    )
 
     @property
     def claim(self) -> tuple:
@@ -190,16 +193,25 @@ def _automatic(kernel_id: str, claim: tuple) -> bool:
 def _of_backend(selection, operator: str, harness: str, backend: str, arch: str) -> Tuple[str, ...]:
     """Kernel IDs of the usable Cells of one contract, technology and architecture, in the order the
     backend offers them: as named, or the narrowest declared shapes first."""
+    return tuple(
+        c.kernel_id for c in _of_contract(selection, operator, harness, arch) if c.backend == backend
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _technologies(selection, operator: str, harness: str, arch: str) -> Tuple[str, ...]:
+    """The technologies that have a usable Cell of one contract and architecture."""
+    return tuple(dict.fromkeys(c.backend for c in _of_contract(selection, operator, harness, arch)))
+
+
+def _of_contract(selection, operator, harness, arch):
     from primus_turbo import kernels
 
     if selection is True:
         cells = sorted(kernels.discover(operator=operator)[0], key=lambda cell: (_span(cell), cell.kernel_id))
     else:
         cells = [_cell(kernel_id) for kernel_id in selection]
-    contract = (operator, harness, backend)
-    return tuple(
-        c.kernel_id for c in cells if (c.operator, c.harness, c.backend) == contract and _usable(c, arch)
-    )
+    return [c for c in cells if (c.operator, c.harness) == (operator, harness) and _usable(c, arch)]
 
 
 @functools.lru_cache(maxsize=8192)
@@ -256,11 +268,14 @@ def dtype_name(dtype) -> str:
 
 
 class Cells:
-    """The Cells of one harness as implementations of its operator. The operator says three things: how a call of
-    its dispatcher reads (:meth:`calls`), why one does not (:meth:`why_no_call`), and how to launch it (:meth:`run`)."""
+    """The Cells of an operator as implementations of its dispatcher. The operator says three things: how a call of
+    the dispatcher reads in the words of a harness (:meth:`calls`), why one does not (:meth:`why_no_call`), and how
+    to launch it (:meth:`run`). Most have one harness. One whose calls fall under several contracts (the FP8 GEMM, by
+    its scales) lists them in ``harnesses`` and names that of a call in ``Call.harness``."""
 
     operator: str
-    harness: str
+    harness: Optional[str] = None
+    harnesses: Tuple[str, ...] = ()
 
     def __init__(self):
         self._backends: Dict[str, Type[KernelBackend]] = {}
@@ -277,9 +292,17 @@ class Cells:
         """Allocate what the dispatcher's call returns, launch ``entry``, and return it."""
         raise NotImplementedError
 
+    def harness_of(self, call: Call) -> str:
+        return call.harness or self.harness
+
+    def _harnesses(self, calls: Tuple[Call, ...]) -> Tuple[str, ...]:
+        """The harness of a call, one for all its wordings, or every one it could have been."""
+        return (self.harness_of(calls[0]),) if calls else self.harnesses or (self.harness,)
+
     def wording(self, kernel_id: str, calls: Iterable[Call]) -> Optional[Call]:
-        """The first of ``calls`` that a Cell takes."""
-        return next((call for call in calls if _supported(kernel_id, call)), None)
+        """The first of ``calls`` that a Cell takes; none that is of another harness than the Cell."""
+        harness = _cell(kernel_id).harness
+        return next((c for c in calls if self.harness_of(c) == harness and _supported(kernel_id, c)), None)
 
     def candidates(self, selection, backend: str, calls: Tuple[Call, ...]) -> Tuple[str, ...]:
         """Kernel IDs of the Cells of a technology that take a call, in the backend's order. Those that are not named
@@ -287,7 +310,8 @@ class Cells:
         if selection is None or not calls:
             return ()
         found = []
-        for kernel_id in _of_backend(selection, self.operator, self.harness, backend, calls[0].arch):
+        harness, arch = self.harness_of(calls[0]), calls[0].arch
+        for kernel_id in _of_backend(selection, self.operator, harness, backend, arch):
             call = self.wording(kernel_id, calls)
             if call is not None and (selection is not True or _automatic(kernel_id, call.claim)):
                 found.append(kernel_id)
@@ -390,9 +414,10 @@ class Cells:
 
     def tune_candidates(self, backends, pinned=False, **kwargs) -> List[Type[KernelBackend]]:
         """What auto-tune times for a call: every implementation that takes it, once and by itself. What each backend
-        runs while Cells are off, and each Cell of :func:`tune_selection`. An existing kernel that
-        runs a Cell already in the race (it was migrated to it) is not timed a second time. ``pinned``:
-        ``backends`` is the one backend the user pinned, which competes whatever its ``autotune`` flag."""
+        runs while Cells are off, and each Cell of :func:`tune_selection`, those of a technology without a backend
+        included. An existing kernel that runs a Cell already in the race (it was migrated to it) is not timed a
+        second time. ``pinned``: ``backends`` is the one backend the user pinned, which competes alone and whatever
+        its ``autotune`` flag."""
         selection = tune_selection()
         calls = self.calls(**kwargs) if selection is not None else ()
         candidates = []
@@ -404,6 +429,15 @@ class Cells:
             if always is not None and always.kernel_id(**kwargs) not in found:
                 candidates.append(always)
             candidates += [self.cell_backend(kernel_id) for kernel_id in found]
+        if calls and not pinned:
+            registered = {entry.impl.technology for entry in backends.values()}
+            for technology in _technologies(
+                selection, self.operator, self.harness_of(calls[0]), calls[0].arch
+            ):
+                if technology not in registered:
+                    candidates += [
+                        self.cell_backend(k) for k in self.candidates(selection, technology, calls)
+                    ]
         return candidates
 
     # ---- why not ----
@@ -416,9 +450,11 @@ class Cells:
             cell = _cell(kernel_id)
         except Exception as e:  # noqa: BLE001 -- the message says what is wrong with the ID
             return f"no Kernel Cell has this ID ({e})"
-        if cell.operator != self.operator or cell.harness != self.harness:
-            return f"it is a Cell of {cell.operator} ({cell.harness}), and this call is of {self.harness}"
         calls = self.calls(**kwargs)
+        harnesses = self._harnesses(calls)
+        if cell.operator != self.operator or cell.harness not in harnesses:
+            of = " or ".join(harnesses)
+            return f"it is a Cell of {cell.operator} ({cell.harness}), and this call is of {of}"
         if not calls:
             return self.why_no_call(cell, **kwargs)
         reasons = [self._refusal(cell, call) for call in calls]
@@ -457,7 +493,8 @@ class Cells:
                 "other kernel of it takes the call."
             )
         if selection is True:
-            cells = [c for c in kernels.discover(operator=self.operator)[0] if c.harness == self.harness]
+            harnesses = self._harnesses(self.calls(**kwargs))
+            cells = [c for c in kernels.discover(operator=self.operator)[0] if c.harness in harnesses]
         else:
             cells = [_cell(kernel_id) for kernel_id in selection]
         cells = [cell for cell in cells if cell.backend == backend]
@@ -560,3 +597,8 @@ class CellDispatcher(AutoKernelDispatcher):
             if technology is not None and entry.impl.technology == technology:
                 return backend_enum
         return None
+
+    @classmethod
+    def _backend_name(cls, impl):
+        # A Cell of a technology that no BackendType stands for is reported under the technology.
+        return super()._backend_name(impl) or getattr(impl, "technology", "").upper() or None

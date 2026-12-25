@@ -7,7 +7,7 @@
 """The harnesses of the dense GEMM: what every GEMM Kernel Cell of one signature has in common.
 
 One module per signature: ``gemm`` (operands and output in one precision), ``gemm_fp8_tensorwise``,
-``gemm_fp8_rowwise`` and ``gemm_mxfp8``. Each defines the shape fields (``FIELDS``), the operand
+``gemm_fp8_rowwise``, ``gemm_fp8_blockwise``, ``gemm_mxfp8`` and ``gemm_mxfp8_blocked``. Each defines the shape fields (``FIELDS``), the operand
 layouts (``LAYOUTS``), the precisions with their bounds (``PRECISIONS``, ``TOLERANCE``), the
 reference, the verdict (``check``), the timing protocol (``PROTOCOL``, ``bench``) and the C signature
 of a native entry (``NATIVE_SIGNATURE``, ``bind_native``). Its docstring is the contract. A Cell's

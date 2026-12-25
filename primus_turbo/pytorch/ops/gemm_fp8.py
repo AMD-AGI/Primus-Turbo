@@ -8,9 +8,6 @@ from typing import Optional, Tuple, Union
 
 import torch
 
-from primus_turbo.kernels.gemm import dispatch_fp8
-from primus_turbo.kernels.gemm.dispatch import get_gemm_logical_shape
-from primus_turbo.kernels.gemm.dispatch_fp4 import FP4_GEMM_MAX_OUT_BYTES
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
     Float4QuantConfig,
@@ -26,6 +23,10 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     check_quantized_tensor,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.ops.gemm import dispatch
+from primus_turbo.pytorch.ops.gemm.fp4 import FP4_GEMM_MAX_OUT_BYTES
+from primus_turbo.pytorch.ops.gemm.fp8 import prefers_nt
+from primus_turbo.pytorch.ops.gemm.request import get_gemm_logical_shape
 from primus_turbo.pytorch.ops.gemm_fp4 import _FP4_RECIPES, _config_backend, _fp4_mx_backward, _preferred
 from primus_turbo.pytorch.ops.quantization import (
     quantize_fp8,
@@ -70,7 +71,7 @@ def gemm_fp8_impl(
     default_backend: Optional[int],
 ) -> torch.Tensor:
     """``op(a) @ op(b)``, transposed when ``trans_c``."""
-    return dispatch_fp8.gemm_fp8(
+    return dispatch.gemm_fp8(
         a,
         a_scale_inv,
         trans_a,
@@ -116,7 +117,7 @@ def gemm_fp8_accum_impl(
     default_backend: Optional[int],
 ) -> None:
     """``out += op(a) @ op(b)``, transposed when ``trans_c``."""
-    dispatch_fp8.gemm_fp8_add(
+    dispatch.gemm_fp8_add(
         a,
         a_scale_inv,
         trans_a,
@@ -153,7 +154,7 @@ def gemm_fp8_accum_impl_meta(
 @torch.compiler.assume_constant_result  # traced by the tensorwise path; the answer is fixed per device
 def _nt_gradients(trans_a: bool, trans_b: bool) -> bool:
     """Whether the backward of a tensorwise GEMM computes NT products of transposed operands."""
-    return not trans_a and trans_b and dispatch_fp8.prefers_nt()
+    return not trans_a and trans_b and prefers_nt()
 
 
 def _bgrad_gemm_fp8_impl_wrapper(
@@ -635,7 +636,7 @@ def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, allo
     """gfx1250's MXFP8 GEMM (NT), as ``gemm_fp8_impl`` or, with ``out``, ``gemm_fp8_accum_impl`` run it, without
     torch.library's per-call dispatch or the dispatcher's. Returns None where the custom op has to run: under
     torch.compile, for tensor subclasses (e.g. fake tensors), and where the operator has a choice to make
-    (``dispatch_fp8.gemm_mxfp8_direct``). A torch dispatch mode over real tensors (an op counter, make_fx) and a
+    (``dispatch.gemm_mxfp8_direct``). A torch dispatch mode over real tensors (an op counter, make_fx) and a
     profiler's op rows see the custom op only, not this call. ``allow_overwrite``: ``out`` is a weight's main_grad
     with this wgrad as its only writer, so the first write of a step may replace it
     (``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT``)."""
@@ -644,7 +645,7 @@ def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, allo
     if any(t is not None and type(t) is not torch.Tensor for t in (a, a_scale_inv, b, b_scale_inv, out)):
         return None
     may_store = out is not None and grad_ownership.first_write_stores(out, allow_overwrite)
-    ran = dispatch_fp8.gemm_mxfp8_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out, may_store)
+    ran = dispatch.gemm_mxfp8_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out, may_store)
     if ran is None:
         return None
     res, stored = ran

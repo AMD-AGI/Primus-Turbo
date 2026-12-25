@@ -4,22 +4,27 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The operators' choice of a kernel for low-precision operands (``kernels/gemm/dispatch_fp8.py``, ``dispatch_fp4.py``,
+"""The operators' choice of a kernel for low-precision operands (``ops/gemm/dispatch.py``, ``fp8.py``, ``fp4.py``,
 ``kernels/grouped_gemm/dispatch_fp8.py``): the defaults per architecture, and what a tuned choice may serve."""
 
 import pytest
 import torch
 
-from primus_turbo.kernels.gemm import dispatch_fp4, dispatch_fp8
 from primus_turbo.kernels.grouped_gemm import dispatch as dispatch_grouped
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
-from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager
+from primus_turbo.pytorch.core.backend import (
+    BackendType,
+    GlobalBackendManager,
+    dispatch_report,
+    reset_dispatch_report,
+)
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     ScalingGranularity,
     float8_e4m3,
 )
 from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8
+from primus_turbo.pytorch.ops.gemm import dispatch, fp4, fp8
 
 BF16 = torch.bfloat16
 TENSORWISE, ROWWISE = ScalingGranularity.TENSORWISE, ScalingGranularity.ROWWISE
@@ -31,7 +36,7 @@ def arch(monkeypatch):
     """Sets the architecture the dispatch sees, with the CK kernels built."""
 
     def fake(name):
-        for module in (dispatch_fp8, dispatch_fp4, dispatch_grouped, dispatch_grouped_fp8):
+        for module in (dispatch, fp8, fp4, dispatch_grouped, dispatch_grouped_fp8):
             for known in ("gfx942", "gfx950", "gfx1250"):
                 if hasattr(module, f"is_{known}"):
                     monkeypatch.setattr(module, f"is_{known}", lambda known=known: known == name)
@@ -47,13 +52,13 @@ def test_the_default_backends(arch, name):
     """The dense GEMM's default follows the scales, and a config may name another one; gfx1250's MXFP8 GEMMs have one
     kernel. The grouped GEMM's is CK where it runs and accumulates nothing."""
     arch(name)
-    dense = {g: dispatch_fp8._default(g, None).backend.name for g in ScalingGranularity}
+    dense = {g: dispatch._fp8_default(g, None).name for g in ScalingGranularity}
     mx = "FLYDSL" if name == "gfx1250" else "HIPBLASLT"
     assert dense == {TENSORWISE: "HIPBLASLT", ROWWISE: "TRITON", BLOCKWISE: "TRITON", MX: mx}
-    assert dispatch_fp8._default(TENSORWISE, BackendType.CK).backend is BackendType.CK
-    turbo = dispatch_fp8._default(MX, BackendType.TURBO).backend
+    assert dispatch._fp8_default(TENSORWISE, BackendType.CK) is BackendType.CK
+    turbo = dispatch._fp8_default(MX, BackendType.TURBO)
     assert turbo is (BackendType.FLYDSL if name == "gfx1250" else BackendType.TURBO)
-    assert dispatch_fp8.prefers_nt() is (name != "gfx942")
+    assert fp8.prefers_nt() is (name != "gfx942")
 
     a = torch.zeros(1)
     grouped = lambda *args: dispatch_grouped_fp8._default(a, *args).backend.name  # noqa: E731
@@ -73,8 +78,8 @@ def test_a_choice_for_a_returning_call_does_not_serve_an_accumulating_one():
     grouped = dict(a=a, b=a, a_scales=scale, b_scales=scale, group_lens=lens, group_offs=offs, num_cu=None)
     grouped.update(trans_a=True, trans_b=False, trans_c=False, out_dtype=BF16, granularity=TENSORWISE)
     for dispatcher, call, shape in (
-        (dispatch_fp8.GEMMFP8KernelDispatcher, dense, (64, 64)),
-        (dispatch_fp4.GEMMFP4KernelDispatcher, dense, (64, 64)),
+        (fp8.GEMMFP8KernelDispatcher, dense, (64, 64)),
+        (fp4.GEMMFP4KernelDispatcher, dense, (64, 64)),
         (dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher, grouped, (2, 64, 64)),
     ):
         fp32, bf16 = torch.zeros(shape), torch.zeros(shape, dtype=BF16)
@@ -89,14 +94,15 @@ def test_a_choice_for_a_returning_call_does_not_serve_an_accumulating_one():
 def test_auto_tune_keeps_a_fused_gradient(monkeypatch, grouped):
     """A returned weight gradient, then a fused one of the same shape, with auto-tune on and CK the winner of the first:
     CK does not accumulate, and the second must reach ``main_grad`` all the same, once."""
-    if not dispatch_fp8.build_ck() or dispatch_fp8.is_gfx1250():
+    if not fp8.build_ck() or fp8.is_gfx1250():
         pytest.skip("CK runs neither here nor in this build")
     dispatcher = (
         dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher
         if grouped
-        else dispatch_fp8.GEMMFP8KernelDispatcher
+        else fp8.GEMMFP8KernelDispatcher
     )
     ck = dispatcher._backends[BackendType.CK].impl
+    ck = getattr(ck, "existing_kernel", ck)  # a backend with Cells: its kernel outside them
     monkeypatch.setattr(dispatcher, "_cache", type(dispatcher._cache)(16))
     monkeypatch.setattr(
         dispatcher, "profile", classmethod(lambda cls, impl, **kw: 1.0 if impl is ck else 2.0)
@@ -115,8 +121,11 @@ def test_auto_tune_keeps_a_fused_gradient(monkeypatch, grouped):
         return w.main_grad - 2.0 if fuse else w.grad.float()
 
     GlobalBackendManager.set_auto_tune(True)
+    reset_dispatch_report()
     try:
-        returned, fused = backward(None), backward("megatron")
+        returned = backward(None)
+        assert "CK" in {r["backend"] for r in dispatch_report() if r["dispatcher"] == dispatcher.__name__}
+        fused = backward("megatron")
     finally:
         GlobalBackendManager.reset()
     assert returned.abs().max() > 1

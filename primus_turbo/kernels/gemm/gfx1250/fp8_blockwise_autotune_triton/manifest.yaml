@@ -35,7 +35,7 @@ benchmarks: [benchmark/bench.py]
 description: >-
   The Triton FP8 GEMM with one scale per block of 128 of BackendType.TRITON on gfx1250, with its
   autotune search space per layout and compiler knobs. In production: the TRITON backend of
-  turbo.ops.gemm_fp8 (primus_turbo/kernels/gemm/dispatch_fp8.py) runs this Cell for every
+  turbo.ops.gemm_fp8 (primus_turbo/pytorch/ops/gemm/fp8.py) runs this Cell for every
   BLOCKWISE call on gfx1250. Imports nothing from the rest of primus_turbo. Needs triton. Its
   configuration is the one tuned on gfx942, which gfx1250 has always run; it was not tuned for
   gfx1250.

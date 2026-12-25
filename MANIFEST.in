@@ -14,6 +14,7 @@ recursive-include primus_turbo *.h *.hpp *.cuh *.cu *.cpp *.cc
 # Kernel Cells: manifests, sources, licenses and records (kernel_cell_package_data in setup.py).
 recursive-include primus_turbo/kernels *
 recursive-include primus_turbo/common *.yaml *.md LICENSE
+recursive-include primus_turbo/pytorch *.md
 recursive-exclude primus_turbo/kernels *.pyc
 prune primus_turbo/kernels/*/*/*/_built
 # What hipify writes beside a source when the extensions are built.

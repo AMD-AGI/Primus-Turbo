@@ -4,17 +4,16 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The dense GEMM for MXFP4 operands: which kernel runs a call.
+"""The MXFP4 GEMM: its two backends, hipBLASLt and AITER, and the dispatcher that has them. ``dispatch.py`` chooses.
 
-:func:`gemm_fp4` returns the product and :func:`gemm_fp4_add` adds it to a tensor. The operands come quantized, as
-packed codes and E8M0 inverse scales, raw or already in AITER's layout (``preshuffled``). The caller may name a
-backend to try first (``preferred``, a user's ``Float4QuantConfig.default_backend``).
+The operands come quantized, as packed codes and E8M0 inverse scales, raw or already in AITER's layout
+(``preshuffled``). There is no harness for MXFP4 GEMMs, so no Kernel Cells either: both kernels are of a library.
 """
 
 import torch
 
-from primus_turbo.common.aiter_utils import get_aiter
-from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.common.aiter_gemm import aiter_gemm_a4w4
+from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import is_gfx942, is_gfx950
 from primus_turbo.common.low_precision import ScalingGranularity, float4_e2m1fn_x2
 from primus_turbo.kernels._dispatch import (
@@ -24,13 +23,9 @@ from primus_turbo.kernels._dispatch import (
     TuneCache,
     written_buffer_key,
 )
-from primus_turbo.kernels.gemm.dispatch import get_gemm_logical_shape
+from primus_turbo.pytorch.ops.gemm.request import get_gemm_logical_shape
 
-__all__ = ["FP4_GEMM_MAX_OUT_BYTES", "fp4_gemm_out_fits", "gemm_fp4", "gemm_fp4_add"]
-
-
-def ceil_div(a, b):
-    return (a + b - 1) // b
+__all__ = ["FP4_GEMM_MAX_OUT_BYTES", "GEMMFP4KernelDispatcher", "fp4_gemm_out_fits"]
 
 
 _COMMON_SUPPORTED_DTYPES = (
@@ -52,6 +47,10 @@ def fp4_gemm_out_fits(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) 
 
 
 class GEMMFP4HipBLASLtBackend(KernelBackend):
+    @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/hipblaslt"
+
     SUPPORTED_GRANULARITIES = {
         ScalingGranularity.MX_BLOCKWISE,
     }
@@ -159,24 +158,11 @@ class GEMMFP4HipBLASLtBackend(KernelBackend):
         )
 
 
-def aiter_gemm_a4w4(a, b, a_scale_inv, b_scale_inv, out_dtype):
-    """``aiter.gemm_a4w4`` on a shuffled ``b`` whose rows are padded to whole 256-wide N tiles.
-
-    AITER's 192x256, 224x256, 256x256 and 128x512 asm kernels store the whole last N tile with no
-    mask at N, so at a ragged N the extra columns overwrite the start of the next output row
-    (ROCm/aiter#9151). Zero rows appended after the shuffle are zero 16-row shuffle blocks, and the
-    shuffled scales already have 256-row padding.
-    """
-    n = b.size(0)
-    n_pad = ceil_div(n, 256) * 256
-    if n_pad != n:
-        pad = b.new_zeros((n_pad - n, b.size(1)), dtype=torch.uint8)
-        b = torch.cat((b.view(torch.uint8), pad)).view(b.dtype)
-    out = get_aiter().gemm_a4w4(a, b, a_scale_inv, b_scale_inv, dtype=out_dtype, bpreshuffle=True)
-    return out if n_pad == n else out[:, :n].contiguous()
-
-
 class GEMMFP4AITERBackend(KernelBackend):
+    @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/aiter"
+
     SUPPORTED_GRANULARITIES = {
         ScalingGranularity.MX_BLOCKWISE,
     }
@@ -321,73 +307,3 @@ class GEMMFP4KernelDispatcher(AutoKernelDispatcher):
             a.stride(0),
             b.stride(0),
         )
-
-
-def _default(preshuffled: bool, preferred: BackendType | None) -> BackendChoice:
-    """The default backend: the caller's ``preferred`` one, else AITER for operands in its layout, which hipBLASLt
-    refuses, and hipBLASLt for raw ones."""
-    return BackendChoice(backend=preferred or (BackendType.AITER if preshuffled else BackendType.HIPBLASLT))
-
-
-def gemm_fp4(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool,
-    granularity: ScalingGranularity,
-    preferred: BackendType | None = None,
-    preshuffled: bool = False,
-) -> torch.Tensor:
-    """``op(a) @ op(b)`` in ``out_dtype``, transposed when ``trans_c``."""
-    return GEMMFP4KernelDispatcher.dispatch(
-        _default(preshuffled, preferred),
-        GlobalBackendManager.get_gemm_backend(PrecisionType.FP4),
-        a=a,
-        b=b,
-        a_scale_inv=a_scale_inv,
-        b_scale_inv=b_scale_inv,
-        out_dtype=out_dtype,
-        trans_a=trans_a,
-        trans_b=trans_b,
-        trans_c=trans_c,
-        granularity=granularity,
-        preshuffled=preshuffled,
-    )
-
-
-def gemm_fp4_add(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool,
-    granularity: ScalingGranularity,
-    out: torch.Tensor,
-    preferred: BackendType | None = None,
-    preshuffled: bool = False,
-) -> None:
-    """``out += op(a) @ op(b)`` (transposed when ``trans_c``) in one kernel, its epilogue at beta=1: hipBLASLt's.
-    Another backend does not take the call: pinned, it raises, and auto-tune leaves it out."""
-    GEMMFP4KernelDispatcher.dispatch(
-        _default(preshuffled, preferred),
-        GlobalBackendManager.get_gemm_backend(PrecisionType.FP4),
-        a=a,
-        b=b,
-        a_scale_inv=a_scale_inv,
-        b_scale_inv=b_scale_inv,
-        out_dtype=out_dtype,
-        trans_a=trans_a,
-        trans_b=trans_b,
-        trans_c=trans_c,
-        granularity=granularity,
-        preshuffled=preshuffled,
-        inplace_add_to_out=True,
-        out=out,
-    )

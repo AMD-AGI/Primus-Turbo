@@ -14,6 +14,7 @@ import pytest
 import torch
 
 import primus_turbo.common.envs as envs
+from primus_turbo.common import aiter_gemm
 from primus_turbo.common.mxfp6 import (
     check_mxfp6_support,
     mxfp6_data_region,
@@ -21,9 +22,9 @@ from primus_turbo.common.mxfp6 import (
     mxfp6_pack_sizes,
     tag_mxfp6_pack,
 )
-from primus_turbo.kernels.gemm import dispatch_fp6 as impl_module
-from primus_turbo.kernels.gemm.dispatch_fp6 import _validate_blobs
+from primus_turbo.kernels._dispatch import TuneCache
 from primus_turbo.pytorch.core import grad_ownership
+from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.pytorch.core.low_precision import (
     Float6QuantConfig,
     Format,
@@ -31,6 +32,8 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     ScalingStrategy,
 )
+from primus_turbo.pytorch.ops.gemm import dispatch, fp6
+from primus_turbo.pytorch.ops.gemm.fp6 import _validate_blobs
 from primus_turbo.pytorch.ops.gemm_fp6 import _gemm_fp6_out, gemm_fp6, gemm_fp6_impl, gemm_fp6_out_impl
 from primus_turbo.pytorch.ops.quantization_fp6 import (
     quantize_mxfp6_col,
@@ -63,6 +66,7 @@ def _seed_each_test():
 SNR_THRESHOLD_DB = 24
 
 MX = ScalingGranularity.MX_BLOCKWISE.value
+AITER = BackendType.AITER
 
 # (M, N, K): small shapes, plus one LLM layer (4096 tokens through a Llama-3-8B MLP: the
 # up projection, and the down projection whose K is the FFN width).
@@ -303,28 +307,27 @@ def test_validate_blobs_rejects_malformed_operands():
         _validate_blobs(**good, m=m, n=512, k=k)
 
 
-def test_operand_blobs_a_launch_reads_stay_below_2gib():
-    """Every blob one A6W6 launch reads (B whole, A per row chunk) must be below 2 GiB: refused by the AITER
-    backend, raised by the blob checks. Meta blobs: sizes only."""
+def test_operand_blobs_a_launch_reads_stay_below_2gib(monkeypatch):
+    """Every blob one A6W6 launch reads (B whole, A per row chunk) must be below 2 GiB. It is AITER's limit and not the
+    contract's: its backend refuses the call, and the error says why. Meta blobs: sizes only."""
 
     def blobs(m, n, k):
         sizes = (*mxfp6_pack_sizes(m, k), *mxfp6_pack_sizes(n, k))
         return [torch.empty(x, dtype=torch.uint8, device="meta") for x in sizes]
 
-    kwargs = dict(out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE)
-    aiter = impl_module.GEMMFP6AITERBackend
+    calls = _stub_backends(monkeypatch)
+    aiter, mx = fp6.GEMMFP6AITERBackend, ScalingGranularity.MX_BLOCKWISE
     # an output past 2 GiB is chunked; its A rows per chunk and B are small
-    assert impl_module._launch_blobs_in_range(98304, 12288, 3072)
+    assert aiter.can_handle(m=98304, n=12288, k=3072)
     for m, n, k in ((256, 65536, 65536), (65536, 256, 65536)):  # B, then one row chunk of A, past 2 GiB
-        assert not impl_module._launch_blobs_in_range(m, n, k)
-        with pytest.raises(ValueError, match="reaches 2 GiB"):
-            _validate_blobs(*blobs(m, n, k), m, n, k)
-        assert not aiter.can_handle(*blobs(m, n, k), m, n, k, **kwargs)
-    # off-GPU operands and empty dimensions are refused, not an error
-    m, n, k = 256, 512, 1024
-    cpu = [torch.empty(x, dtype=torch.uint8) for x in (*mxfp6_pack_sizes(m, k), *mxfp6_pack_sizes(n, k))]
-    assert not aiter.can_handle(*cpu, m, n, k, **kwargs)
-    assert not aiter.can_handle(*cpu, m, 0, k, **kwargs)
+        _validate_blobs(*blobs(m, n, k), m, n, k)  # inside the contract: another backend may take it
+        assert not aiter.can_handle(m=m, n=n, k=k)
+        for pin in (None, AITER):
+            GlobalBackendManager.set_gemm_backend(pin, PrecisionType.FP6)
+            with pytest.raises(ValueError, match="reaches 2 GiB"):
+                dispatch.gemm_fp6(*blobs(m, n, k), m, n, k, torch.bfloat16, mx)
+    GlobalBackendManager.reset()
+    assert calls == []
 
 
 def test_gemm_fp6_impl_fake_on_meta():
@@ -337,20 +340,18 @@ def test_gemm_fp6_impl_fake_on_meta():
 
 def test_gemm_fp6_backend_selection(monkeypatch):
     """AITER by default and when selected; a backend without an MXFP6 GEMM rejected."""
-    from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
-
     calls = _stub_backends(monkeypatch)
     m, n, k = 256, 512, 512
     blobs = _cpu_blobs(m, n, k)
     try:
-        impl_module.gemm_fp6(*blobs, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE)
+        dispatch.gemm_fp6(*blobs, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE)
         GlobalBackendManager.set_gemm_backend(BackendType.AITER, PrecisionType.FP6)
-        impl_module.gemm_fp6(*blobs, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE)
+        dispatch.gemm_fp6(*blobs, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE)
         assert [c[0] for c in calls] == ["aiter", "aiter"]
         for backend in (BackendType.FLYDSL, BackendType.HIPBLASLT):
             GlobalBackendManager.set_gemm_backend(backend, PrecisionType.FP6)
             with pytest.raises(ValueError, match="not registered"):
-                impl_module.gemm_fp6(*blobs, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE)
+                dispatch.gemm_fp6(*blobs, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE)
     finally:
         GlobalBackendManager.reset()
 
@@ -507,12 +508,12 @@ def test_gemm_fp6_out_body_off_gpu(monkeypatch, with_bias_epilogue, record):
     from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 
     fake = _FakeAiter(with_bias_epilogue)
-    monkeypatch.setattr(impl_module, "get_aiter", lambda: fake)
-    monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(aiter_gemm, "get_aiter", lambda: fake)
+    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     recorded = []
     monkeypatch.setattr(grad_ownership, "record_overwrite", recorded.append)
-    impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
+    aiter_gemm.aiter_has_a6w6_bias_epilogue.cache_clear()
     GlobalBackendManager.set_gemm_backend(BackendType.AITER, PrecisionType.FP6)
     try:
         m, n, k = 256, 512, 256
@@ -528,11 +529,11 @@ def test_gemm_fp6_out_body_off_gpu(monkeypatch, with_bias_epilogue, record):
         assert recorded == ([out] if record else [])
     finally:
         GlobalBackendManager.reset()
-        impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
+        aiter_gemm.aiter_has_a6w6_bias_epilogue.cache_clear()
 
 
 def test_gemm_fp6_out_rejects_bad_buffers(monkeypatch):
-    monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
     m, n, k = 256, 512, 256
     blobs = (
         torch.empty(mxfp6_pack_sizes(m, k)[0], dtype=torch.uint8),
@@ -542,7 +543,7 @@ def test_gemm_fp6_out_rejects_bad_buffers(monkeypatch):
     )
 
     def run(out, bias=None, mm=m):
-        impl_module.gemm_fp6_into(*blobs, out, mm, n, k, ScalingGranularity.MX_BLOCKWISE, bias)
+        dispatch.gemm_fp6_into(*blobs, out, mm, n, k, ScalingGranularity.MX_BLOCKWISE, bias)
 
     with pytest.raises(TypeError, match="bf16"):
         run(torch.empty((m, n), dtype=torch.float32))
@@ -582,11 +583,11 @@ def test_bias_epilogue_probe_reads_the_signature(monkeypatch):
             pass
 
     for fake, expected in ((Old, False), (New, True)):
-        monkeypatch.setattr(impl_module, "get_aiter", lambda fake=fake: fake)
-        impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
-        assert impl_module.aiter_has_a6w6_bias_epilogue("gemm_a6w6") is expected
-        assert impl_module.aiter_has_a6w6_bias_epilogue("gemm_a6w6_asm") is False  # absent
-    impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
+        monkeypatch.setattr(aiter_gemm, "get_aiter", lambda fake=fake: fake)
+        aiter_gemm.aiter_has_a6w6_bias_epilogue.cache_clear()
+        assert aiter_gemm.aiter_has_a6w6_bias_epilogue("gemm_a6w6") is expected
+        assert aiter_gemm.aiter_has_a6w6_bias_epilogue("gemm_a6w6_asm") is False  # absent
+    aiter_gemm.aiter_has_a6w6_bias_epilogue.cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -619,32 +620,22 @@ def _stub_backends(monkeypatch):
             calls.append(("aiter_out", *out.shape, k, None))
             out.zero_()
 
-    monkeypatch.setattr(impl_module, "get_aiter", lambda: _Aiter)
-    monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: True)
-    impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
-    monkeypatch.setattr(impl_module.GEMMFP6KernelDispatcher, "_cache", impl_module.TuneCache(16))
+    monkeypatch.setattr(aiter_gemm, "get_aiter", lambda: _Aiter)
+    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
+    aiter_gemm.aiter_has_a6w6_bias_epilogue.cache_clear()
+    monkeypatch.setattr(fp6.GEMMFP6KernelDispatcher, "_cache", TuneCache(16))
     return calls
 
 
-def _can_handle(backend, m, n, k, blobs=None, bias=None, out=None, layout="aiter"):
+def _in_contract(m, n, k, blobs=None, bias=None, out=None, layout="aiter"):
     blobs = blobs if blobs is not None else _cpu_blobs(m, n, k)
-    return backend.can_handle(
-        *blobs,
-        m=m,
-        n=n,
-        k=k,
-        out_dtype=torch.bfloat16,
-        granularity=ScalingGranularity.MX_BLOCKWISE,
-        bias=bias,
-        out=out,
-        layout=layout,
-    )
+    fp6.check(*blobs, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE, bias, layout, out)
 
 
-def test_aiter_backend_can_handle(monkeypatch):
-    """AITER takes K a multiple of 128 and buffers at any address, on gfx950 only."""
+def test_the_contract_and_what_aiter_takes(monkeypatch):
+    """K a multiple of 128 and buffers at any address, on gfx950 only; AITER reads its own layout."""
     _stub_backends(monkeypatch)
-    aiter = impl_module.GEMMFP6AITERBackend
+    aiter = fp6.GEMMFP6AITERBackend
     for m, n, k in [
         (256, 256, 256),
         (256, 512, 1024),
@@ -652,13 +643,15 @@ def test_aiter_backend_can_handle(monkeypatch):
         (256, 3072, 15360),
         (256, 256, 384),
     ]:
-        assert _can_handle(aiter, m, n, k), (m, n, k)
-    assert _can_handle(aiter, 256, 256, 256, _cpu_blobs(256, 256, 256, offset=8))
+        _in_contract(m, n, k)
+        assert aiter.can_handle(m=m, n=n, k=k), (m, n, k)
+    _in_contract(256, 256, 256, _cpu_blobs(256, 256, 256, offset=8))
     out = torch.empty(256 * 256 + 4, dtype=torch.bfloat16)[4:].view(256, 256)  # 8-byte offset
-    assert _can_handle(aiter, 256, 256, 256, out=out)
-    assert not _can_handle(aiter, 256, 256, 256, layout="fp4")
-    monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: False)
-    assert not _can_handle(aiter, 256, 256, 256)
+    _in_contract(256, 256, 256, out=out)
+    assert not aiter.can_handle(m=256, n=256, k=256, layout="fp4")
+    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: False)
+    with pytest.raises(RuntimeError, match="requires gfx950"):
+        _in_contract(256, 256, 256)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the common case is CUDA buffers")
@@ -666,8 +659,8 @@ def test_aiter_backend_can_handle(monkeypatch):
 def test_args_ok_accepts_only_what_the_checks_accept(layout, monkeypatch):
     """``_args_ok`` (the op bodies' shortcut past the checks that raise) holds only where those checks pass.
     Host logic: any GPU, with gfx950 pretended."""
-    monkeypatch.setattr(impl_module, "_GFX950_BY_INDEX", {})
-    monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(fp6, "_GFX950_BY_INDEX", {})
+    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
     m, n, k = 512, 768, 1024
     blobs = tuple(
         torch.zeros(x, dtype=torch.uint8, device="cuda")
@@ -677,7 +670,7 @@ def test_args_ok_accepts_only_what_the_checks_accept(layout, monkeypatch):
     bias = torch.zeros(n, dtype=torch.bfloat16, device="cuda")
 
     def ok(*bl, mm=m, gran=ScalingGranularity.MX_BLOCKWISE, b=bias, o=out, lay=layout):
-        return impl_module._args_ok(*bl, mm, n, k, gran, b, lay, o)
+        return fp6._args_ok(*bl, mm, n, k, gran, b, lay, o)
 
     assert ok(*blobs) and ok(*blobs, b=None) and ok(*blobs, o=None)
     a, a_s, b, b_s = blobs
@@ -711,7 +704,7 @@ def test_aiter_backend_splits_outputs_of_2gib_and_more(monkeypatch):
     blob and its scales."""
     calls = _stub_backends(monkeypatch)
     m, n, k = 1280, 512, 512
-    monkeypatch.setattr(impl_module, "_MAX_OUT_BYTES", 2 * 256 * n * 2 + 1)
+    monkeypatch.setattr(aiter_gemm, "_MAX_OUT_BYTES", 2 * 256 * n * 2 + 1)
     a, a_s, b, b_s = _cpu_blobs(m, n, k)
     tile, tile_s = mxfp6_pack_sizes(256, k)
     seen, configs = [], []
@@ -736,10 +729,11 @@ def test_aiter_backend_splits_outputs_of_2gib_and_more(monkeypatch):
             )
             out_.fill_(len(seen))
 
-    monkeypatch.setattr(impl_module, "get_aiter", lambda: _Aiter)
-    aiter = impl_module.GEMMFP6AITERBackend
-    kwargs = dict(m=m, n=n, k=k, out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE)
-    assert aiter.can_handle(a, a_s, b, b_s, **kwargs)
+    monkeypatch.setattr(aiter_gemm, "get_aiter", lambda: _Aiter)
+    aiter = fp6.GEMMFP6AITERBackend
+    kwargs = dict(a=a, a_scale=a_s, b=b, b_scale=b_s, m=m, n=n, k=k, out_dtype=torch.bfloat16)
+    kwargs.update(granularity=ScalingGranularity.MX_BLOCKWISE)
+    assert aiter.can_handle(**kwargs)
     expected = [
         (0, 2 * tile, 0, 2 * tile_s, 512, n, "tuned"),
         (2 * tile, 2 * tile, 2 * tile_s, 2 * tile_s, 512, n, "tuned"),
@@ -747,20 +741,19 @@ def test_aiter_backend_splits_outputs_of_2gib_and_more(monkeypatch):
     ]
     for given in (None, torch.full((m, n), float("nan"), dtype=torch.bfloat16)):
         seen.clear()
-        out = aiter.execute(a, a_s, b, b_s, out=given, **kwargs)
+        out = aiter.execute(out=given, **kwargs)
         assert seen == expected and out.shape == (m, n)
         assert given is None or out is given
         assert [out[r, 0].item() for r in (0, 511, 512, 1023, 1024, 1279)] == [1, 1, 2, 2, 3, 3]
     assert set(configs) == {(m, n, k)} and calls == []
-    monkeypatch.setattr(impl_module, "_MAX_OUT_BYTES", 255 * n * 2)
-    assert not aiter.can_handle(a, a_s, b, b_s, **kwargs)
+    monkeypatch.setattr(aiter_gemm, "_MAX_OUT_BYTES", 255 * n * 2)
+    assert not aiter.can_handle(**kwargs)
 
 
 def test_aiter_is_the_only_backend_and_the_default():
-    BT = impl_module.BackendType
-    assert list(impl_module._GEMM_FP6_BACKENDS) == [BT.AITER]
-    assert impl_module._GEMM_FP6_BACKENDS[BT.AITER].impl is impl_module.GEMMFP6AITERBackend
-    assert impl_module._DEFAULT_BACKEND.backend == BT.AITER
+    backends = fp6.GEMMFP6KernelDispatcher._backends
+    assert list(backends) == [AITER] and backends[AITER].impl is fp6.GEMMFP6AITERBackend
+    assert dispatch._FP6_DEFAULT is AITER
 
 
 @pytest.mark.parametrize("m,n,k", [(98304, 12288, 3072)])

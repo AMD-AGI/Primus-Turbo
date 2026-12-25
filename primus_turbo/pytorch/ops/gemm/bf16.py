@@ -4,44 +4,92 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The dense GEMM for bf16, fp16 and fp32 operands: which kernel runs a call.
-
-:func:`gemm` returns the product and :func:`gemm_add` adds it to a tensor. Each resolves the call to one
-implementation (the one the user pinned, the one auto-tune finds, the default, or the first that takes the
-call), records it (``PRIMUS_TURBO_DISPATCH_REPORT``) and runs it. ``_dispatch_cells.py`` says how a
-Kernel Cell becomes a candidate. Whether a gradient is computed, and into which tensor, is the caller's.
-"""
+"""The bf16 / fp16 / fp32 GEMM: how a call reads in the words of the Kernel Cells' harness, the backends, and the
+dispatcher that has them. ``dispatch.py`` chooses among them. A new Cell needs no change here
+(``primus_turbo/kernels/gemm/README.md``)."""
 
 import functools
 import importlib
+from typing import Tuple
 
 import torch
 
-from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
 from primus_turbo.kernels import _tune_store as tune_store
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
-from primus_turbo.kernels._dispatch_cells import CellDispatcher
-from primus_turbo.kernels.gemm.dispatch_cells import CELLS, signature, tune_key
+from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, Cells, aligned, dtype_name
+from primus_turbo.pytorch.ops.gemm.request import LAYOUT, get_gemm_logical_shape, tune_key
 
-__all__ = ["gemm", "gemm_add"]
+__all__ = ["CELLS", "GEMMKernelDispatcher"]
 
-_DEFAULT = BackendChoice(backend=BackendType.HIPBLASLT)
+# ---- a call in the words of the harness (kernels/gemm/_harness/gemm.py) ----
+
+_PRECISION = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
+
+
+def _exchanged(a, trans_a, b, trans_b, trans_c):
+    """The operands of the same product with a plain output: ``(A B)^T = B^T A^T``."""
+    return (b, a, not trans_b, not trans_a) if trans_c else (a, b, trans_a, trans_b)
+
+
+class _GEMMCells(Cells):
+    operator = harness = "gemm"
+
+    def calls(
+        self, a, trans_a, b, trans_b, out_dtype, trans_c, inplace_add_to_out=False, **kwargs
+    ) -> Tuple[Call, ...]:
+        """None for a call the harness has no words for: accumulation into ``out``, operands off the GPU, an empty or
+        inconsistent shape, a dtype or a transposition no layout names."""
+        if inplace_add_to_out or a.ndim != 2 or b.ndim != 2 or not a.is_cuda:
+            return ()
+        if a.dtype not in _PRECISION or b.dtype != a.dtype or out_dtype != a.dtype:
+            return ()
+        a, b, trans_a, trans_b = _exchanged(a, trans_a, b, trans_b, trans_c)
+        layout = LAYOUT.get((trans_a, trans_b))
+        if layout is None:
+            return ()
+        m, k = (a.shape[1], a.shape[0]) if trans_a else (a.shape[0], a.shape[1])
+        n, b_k = (b.shape[0], b.shape[1]) if trans_b else (b.shape[1], b.shape[0])
+        if b_k != k or min(m, n, k) < 1:
+            return ()
+        shape = (("m", m), ("n", n), ("k", k))
+        contiguous = a.is_contiguous() and b.is_contiguous()
+        return (Call(arch_of(a.device.index), layout, _PRECISION[a.dtype], shape, contiguous),)
+
+    def why_no_call(self, cell, a, b, out_dtype, inplace_add_to_out=False, **kwargs) -> str:
+        if inplace_add_to_out:
+            return (
+                "it does not accumulate into an existing output (the fused weight gradient, "
+                "fuse_bgrad_accum_pattern); turn the fusion off, or pin a backend"
+            )
+        if a.ndim != 2 or b.ndim != 2:
+            return f"the operands are not 2-D ({a.ndim}-D and {b.ndim}-D)"
+        if not a.is_cuda or not b.is_cuda or a.device != b.device:
+            return "the operands are not on one GPU"
+        if a.dtype not in _PRECISION or b.dtype != a.dtype:
+            return f"it takes {cell.precisions}, the operands are {dtype_name(a.dtype)} and {dtype_name(b.dtype)}"
+        if out_dtype != a.dtype:
+            return f"it writes the operands' precision ({dtype_name(a.dtype)}), not {dtype_name(out_dtype)}"
+        return (
+            "the transpositions name no GEMM layout (NT, NN, TN), or the shapes of the operands do not agree"
+        )
+
+    def run(self, entry, call, a, trans_a, b, trans_b, trans_c, **kwargs):
+        a, b, _, _ = _exchanged(a, trans_a, b, trans_b, trans_c)
+        shape = dict(call.shape)
+        out = torch.empty((shape["m"], shape["n"]), dtype=a.dtype, device=a.device)
+        entry(a, b, out)
+        return out
+
+
+CELLS = _GEMMCells()
+
+
+# ---- the backends: what each technology runs outside its Cells, or for the calls the harness has no words for ----
+
 _COMMON_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _HIPBLASLT_SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
-
-
-def get_gemm_logical_shape(
-    a: torch.Tensor, b: torch.Tensor, trans_a: bool, trans_b: bool
-) -> tuple[int, int, int]:
-    """``(M, N, K)`` of ``op(a) @ op(b)``."""
-    assert a.ndim == 2 and b.ndim == 2, (
-        f"Expected both a and b to be 2D tensors, but got a.ndim={a.ndim}, b.ndim={b.ndim}"
-    )
-    m, ka = (a.shape[1], a.shape[0]) if trans_a else (a.shape[0], a.shape[1])
-    n, kb = (b.shape[0], b.shape[1]) if trans_b else (b.shape[1], b.shape[0])
-    assert ka == kb, f"GEMM K mismatch: a has K={ka}, b has K={kb}"
-    return m, n, ka
 
 
 class GEMMHipBLASLtBackend(KernelBackend):
@@ -197,7 +245,7 @@ class GEMMFlyDSLBackend(KernelBackend):
 
 
 _GEMM_BACKENDS = {
-    # Each backend offers the Kernel Cells of its technology before its own kernel (see _dispatch_cells.py). Outside
+    # Each backend offers the Kernel Cells of its technology before its own kernel (see kernels/_dispatch_cells.py). Outside
     # auto-tune, Cells are off unless PRIMUS_TURBO_KERNEL_CELLS turns them on; a wrapped backend is then the class it wraps.
     BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt", GEMMHipBLASLtBackend)),
     BackendType.TRITON: BackendEntry(CELLS.backend("triton", GEMMTritonBackend)),
@@ -205,6 +253,48 @@ _GEMM_BACKENDS = {
     # Cells only: with neither auto-tune nor the switch it handles nothing. Last: the fallback order above is unchanged.
     BackendType.HIPKITTENS: BackendEntry(CELLS.backend("hipkittens")),
 }
+
+
+def _signature(
+    restrict,
+    a,
+    trans_a,
+    b,
+    trans_b,
+    out_dtype,
+    trans_c,
+    inplace_add_to_out=False,
+    out=None,
+    **kwargs,
+) -> dict:
+    """The record key of a call in the tuning file: the dispatcher's key (shape, dtypes,
+    transpositions) and :func:`~.request.tune_key` (architecture, strides, alignment, accumulation and the
+    output it accumulates into), with the backend the user pinned (``restrict``), as JSON values."""
+    m = a.shape[1] if trans_a else a.shape[0]
+    k = a.shape[0] if trans_a else a.shape[1]
+    n = b.shape[0] if trans_b else b.shape[1]
+    into = None
+    if inplace_add_to_out and out is not None:
+        into = {"dtype": dtype_name(out.dtype), "stride": list(out.stride()), "aligned": aligned(out)}
+    return {
+        "m": m,
+        "n": n,
+        "k": k,
+        "a_dtype": dtype_name(a.dtype),
+        "b_dtype": dtype_name(b.dtype),
+        "out_dtype": dtype_name(out_dtype),
+        "trans_a": bool(trans_a),
+        "trans_b": bool(trans_b),
+        "trans_c": bool(trans_c),
+        "arch": arch_of(a.device.index) if a.is_cuda else "",
+        "a_stride": list(a.stride()),
+        "b_stride": list(b.stride()),
+        "a_aligned": aligned(a),
+        "b_aligned": aligned(b),
+        "accumulate": bool(inplace_add_to_out),
+        "into": into,
+        "backend": None if restrict is None else restrict.name,
+    }
 
 
 class GEMMKernelDispatcher(CellDispatcher):
@@ -220,9 +310,7 @@ class GEMMKernelDispatcher(CellDispatcher):
 
     @classmethod
     def make_key(cls, a, b, trans_a, trans_b, out_dtype, trans_c, **kwargs):
-        M = a.shape[1] if trans_a else a.shape[0]
-        Ka = a.shape[0] if trans_a else a.shape[1]
-        N = b.shape[0] if trans_b else b.shape[1]
+        M, N, Ka = get_gemm_logical_shape(a, b, trans_a, trans_b)
         # A Cell may take a call of this shape and not another one of it, and not every kernel accumulates into
         # ``out``: the key has the rest of what decides that (tune_key).
         return (M, N, Ka, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c) + tune_key(a, b, **kwargs)
@@ -230,52 +318,4 @@ class GEMMKernelDispatcher(CellDispatcher):
     # The tuning file (tune_store).
     @classmethod
     def _signature(cls, kwargs, restrict):
-        return signature(restrict, **kwargs)
-
-
-def gemm(
-    a: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool = False,
-) -> torch.Tensor:
-    """``op(a) @ op(b)`` in ``out_dtype``, transposed when ``trans_c``."""
-    return GEMMKernelDispatcher.dispatch(
-        _DEFAULT,
-        GlobalBackendManager.get_gemm_backend(PrecisionType.BF16_FP16_FP32),
-        a=a,
-        trans_a=trans_a,
-        b=b,
-        trans_b=trans_b,
-        out_dtype=out_dtype,
-        trans_c=trans_c,
-    )
-
-
-def gemm_add(
-    a: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool,
-    out: torch.Tensor,
-) -> None:
-    """``out += op(a) @ op(b)`` (transposed when ``trans_c``) in one kernel, its epilogue at beta=1.
-
-    A backend that cannot accumulate does not take the call: pinned, it raises, and auto-tune leaves it
-    out. Auto-tune times the candidates on a scratch buffer, so ``out`` is written once, by the winner."""
-    GEMMKernelDispatcher.dispatch(
-        _DEFAULT,
-        GlobalBackendManager.get_gemm_backend(PrecisionType.BF16_FP16_FP32),
-        a=a,
-        trans_a=trans_a,
-        b=b,
-        trans_b=trans_b,
-        out_dtype=out_dtype,
-        trans_c=trans_c,
-        inplace_add_to_out=True,
-        out=out,
-    )
+        return _signature(restrict, **kwargs)

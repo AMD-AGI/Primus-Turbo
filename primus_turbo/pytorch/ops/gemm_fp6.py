@@ -40,7 +40,6 @@ from typing import Dict, NamedTuple, Optional, Tuple
 import torch
 
 import primus_turbo.common.envs as envs
-from primus_turbo.kernels.gemm import dispatch_fp6
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_TILE_SIZE,
@@ -49,6 +48,8 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     check_mxfp6_support,
 )
+from primus_turbo.pytorch.ops.gemm import dispatch
+from primus_turbo.pytorch.ops.gemm.fp6 import mxfp6_fp4_gemm_supported
 from primus_turbo.pytorch.ops.quantization_fp6 import quantize_mxfp6_dual
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
@@ -75,8 +76,8 @@ def gemm_fp6_impl(
     """``A[M, K] @ B[N, K].T (+ bias[N])`` on packed operands in ``layout``, into a new ``[M, N]`` tensor.
 
     ``layout="aiter"`` runs on AITER's A6W6 GEMM, ``layout="fp4"`` (MXFP4 operands) on Turbo's MXFP4 GEMM; see
-    ``kernels/gemm/dispatch_fp6.py``."""
-    return dispatch_fp6.gemm_fp6(
+    ``ops/gemm/fp6.py``."""
+    return dispatch.gemm_fp6(
         a, a_scale, b, b_scale, m, n, k, out_dtype, ScalingGranularity(granularity), bias, layout
     )
 
@@ -114,7 +115,7 @@ def _gemm_fp6_out(
     layout: str = "aiter",
 ) -> None:
     """Body of ``gemm_fp6_out_impl``, kept as a plain function so it is testable off-GPU."""
-    dispatch_fp6.gemm_fp6_into(
+    dispatch.gemm_fp6_into(
         a, a_scale, b, b_scale, out, m, n, k, ScalingGranularity(granularity), bias, layout
     )
     # The GEMM stores with beta=0, i.e. it replaces every element of ``out``. Recorded so a
@@ -219,7 +220,7 @@ def _backward_layout(fmt: Optional[Format], mnk: Tuple[int, int, int]) -> str:
     if fmt != Format.E2M1_X2:
         return "aiter"
     m, n, k = mnk
-    if not dispatch_fp6.mxfp6_fp4_gemm_supported(m, n, k):
+    if not mxfp6_fp4_gemm_supported(m, n, k):
         raise ValueError(
             f"no MXFP4 GEMM for the {m}x{n}x{k} GEMM (M, N, K multiples of {MXFP6_TILE_SIZE}, "
             "output below 2 GiB)"

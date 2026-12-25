@@ -16,14 +16,8 @@ import pytest
 import torch
 
 import primus_turbo.common.envs as envs
+from primus_turbo.common import aiter_gemm
 from primus_turbo.common.mxfp6 import mxfp6_pack_layout, mxfp6_pack_sizes, tag_mxfp6_pack
-from primus_turbo.kernels.gemm import dispatch_fp6 as impl_module
-from primus_turbo.kernels.gemm.dispatch_fp6 import (
-    GEMMFP6AITERBackend,
-    GEMMFP6KernelDispatcher,
-    gemm_fp6,
-    gemm_fp6_into,
-)
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -36,6 +30,9 @@ from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScalingGranularity,
 )
+from primus_turbo.pytorch.ops.gemm import dispatch, fp6
+from primus_turbo.pytorch.ops.gemm.dispatch import gemm_fp6, gemm_fp6_into
+from primus_turbo.pytorch.ops.gemm.fp6 import GEMMFP6AITERBackend, GEMMFP6KernelDispatcher
 from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6_impl, gemm_fp6_out_impl
 
 MX = ScalingGranularity.MX_BLOCKWISE
@@ -61,19 +58,19 @@ class _Stubs:
 @pytest.fixture
 def stubs(monkeypatch):
     st = _Stubs()
-    monkeypatch.setattr(impl_module, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
     monkeypatch.setattr(
-        impl_module,
+        aiter_gemm,
         "get_aiter",
         lambda: type(
             "Aiter", (), {"gemm_a6w6": staticmethod(st.aiter), "gemm_a6w6_asm": staticmethod(st.aiter_asm)}
         ),
     )
-    impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
+    aiter_gemm.aiter_has_a6w6_bias_epilogue.cache_clear()
     GlobalBackendManager.reset()
     reset_dispatch_report()
     yield st
-    impl_module.aiter_has_a6w6_bias_epilogue.cache_clear()
+    aiter_gemm.aiter_has_a6w6_bias_epilogue.cache_clear()
     GlobalBackendManager.reset()
     reset_dispatch_report()
 
@@ -103,7 +100,7 @@ def test_aiter_is_registered_alone_and_is_the_default():
     assert list(GEMMFP6KernelDispatcher._backends) == [AITER]
     entry = GEMMFP6KernelDispatcher._backends[AITER]
     assert entry.impl is GEMMFP6AITERBackend and not entry.autotune
-    assert impl_module._DEFAULT_BACKEND.backend == AITER
+    assert dispatch._FP6_DEFAULT is AITER
 
 
 def test_default_is_aiter_and_is_recorded(stubs):
@@ -174,9 +171,8 @@ def test_the_by_shape_report_has_the_pick(stubs, monkeypatch, tmp_path):
 
 
 def test_aiter_reads_only_aiters_layout(stubs):
-    kwargs = dict(m=M, n=N, k=K, out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE)
-    assert GEMMFP6AITERBackend.can_handle(*_blobs(), **kwargs)
-    assert not GEMMFP6AITERBackend.can_handle(*_blobs(), layout="fp4", **kwargs)
+    assert GEMMFP6AITERBackend.can_handle(m=M, n=N, k=K)
+    assert not GEMMFP6AITERBackend.can_handle(m=M, n=N, k=K, layout="fp4")
 
 
 def test_gemm_fp6_signatures_and_config_fields():
@@ -206,27 +202,26 @@ def test_gemm_fp6_signatures_and_config_fields():
 # ── the pack-layout tag ─────────────────────────────────────────────────────────────────────────────────────────
 
 
-def _can_handle(backend, blobs, **extra):
-    a, a_s, b, b_s = blobs
-    return backend.can_handle(
-        a, a_s, b, b_s, M, N, K, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE, layout="aiter", **extra
-    )
+def _check(blobs):
+    """The contract of every MXFP6 call, asked before a backend is chosen."""
+    fp6.check(*blobs, M, N, K, torch.bfloat16, MX, None, "aiter")
 
 
 def test_untagged_and_aiter_tagged_blobs_are_accepted(stubs):
     blobs = _blobs()
-    assert _can_handle(GEMMFP6AITERBackend, blobs)
+    _check(blobs)
     tag_mxfp6_pack("aiter", *blobs)
     assert [mxfp6_pack_layout(t) for t in blobs] == ["aiter"] * 4
-    assert _can_handle(GEMMFP6AITERBackend, blobs)
+    _check(blobs)
 
 
 @pytest.mark.parametrize("which", [0, 1, 2, 3])
-def test_aiter_rejects_a_blob_tagged_for_another_layout(stubs, which):
+def test_a_blob_tagged_for_another_layout_is_outside_the_contract(stubs, which):
     blobs = _blobs()
     tag_mxfp6_pack("aiter", *blobs)
     tag_mxfp6_pack("fp4", blobs[which])
-    assert not _can_handle(GEMMFP6AITERBackend, blobs)
+    with pytest.raises(ValueError, match="packed as 'fp4', but the GEMM reads layout 'aiter'"):
+        _check(blobs)
 
 
 def test_a_mismatched_tag_makes_dispatch_raise_instead_of_misreading(stubs):
@@ -240,17 +235,12 @@ def test_a_mismatched_tag_makes_dispatch_raise_instead_of_misreading(stubs):
     assert stubs.calls == []  # no kernel saw the data
 
 
-def test_a_pinned_backend_raises_on_a_mismatched_tag_through_the_dispatcher(stubs):
+def test_a_mismatched_tag_raises_with_a_backend_pinned(stubs):
     blobs = _blobs()
     tag_mxfp6_pack("fp4", blobs[0])
     GlobalBackendManager.set_gemm_backend(AITER, PrecisionType.FP6)
-    with pytest.raises(ValueError, match="cannot handle"):
-        GEMMFP6KernelDispatcher.dispatch(
-            impl_module._DEFAULT_BACKEND,
-            GlobalBackendManager.get_gemm_backend(PrecisionType.FP6),
-            a=blobs[0], a_scale=blobs[1], b=blobs[2], b_scale=blobs[3], m=M, n=N, k=K,
-            out_dtype=torch.bfloat16, granularity=ScalingGranularity.MX_BLOCKWISE, layout="aiter",
-        )  # fmt: skip
+    with pytest.raises(ValueError, match="packed as 'fp4'"):
+        _run(blobs)
     assert stubs.calls == []
 
 

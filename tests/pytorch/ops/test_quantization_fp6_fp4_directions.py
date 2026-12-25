@@ -23,7 +23,6 @@ import pytest
 import torch
 
 from primus_turbo.common.mxfp6 import MXFP6_LAYOUTS, mxfp6_data_region, mxfp6_pack_sizes
-from primus_turbo.kernels.gemm import dispatch_fp4, dispatch_fp6
 from primus_turbo.pytorch.core import low_precision
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
@@ -32,6 +31,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
 )
 from primus_turbo.pytorch.core.utils import is_gfx950
+from primus_turbo.pytorch.ops.gemm import dispatch, fp6
 from primus_turbo.pytorch.ops.gemm_fp6 import (
     _gemm_fp6_out,
     gemm_fp6_impl,
@@ -85,9 +85,9 @@ def test_fake_sizes_follow_mixed_precision(row_layout, col_layout):
 
 
 def test_fp4_gemm_supported_is_arithmetic():
-    assert dispatch_fp6.mxfp6_fp4_gemm_supported(16384, 3072, 12288)
-    assert not dispatch_fp6.mxfp6_fp4_gemm_supported(16384, 3072, 3000)
-    assert not dispatch_fp6.mxfp6_fp4_gemm_supported(1 << 16, 1 << 15, 256)  # output past 2 GiB
+    assert fp6.mxfp6_fp4_gemm_supported(16384, 3072, 12288)
+    assert not fp6.mxfp6_fp4_gemm_supported(16384, 3072, 3000)
+    assert not fp6.mxfp6_fp4_gemm_supported(1 << 16, 1 << 15, 256)  # output past 2 GiB
 
 
 def test_float6_config_backward_formats():
@@ -119,10 +119,10 @@ def test_fp4_blobs_must_be_aligned():
     m, n, k = 256, 512, 1024
     sizes = (*mxfp6_pack_sizes(m, k, "fp4"), *mxfp6_pack_sizes(n, k, "fp4"))
     blobs = [torch.zeros(x, dtype=torch.uint8) for x in sizes]
-    dispatch_fp6._validate_blobs(*blobs, m, n, k, layout="fp4")
+    fp6._validate_blobs(*blobs, m, n, k, layout="fp4")
     shifted = torch.zeros(blobs[1].numel() + 16, dtype=torch.uint8)[4 : 4 + blobs[1].numel()]
     with pytest.raises(ValueError, match="a_scale must start 16-byte aligned"):
-        dispatch_fp6._validate_blobs(blobs[0], shifted, *blobs[2:], m, n, k, layout="fp4")
+        fp6._validate_blobs(blobs[0], shifted, *blobs[2:], m, n, k, layout="fp4")
 
 
 @requires_mxfp4
@@ -136,13 +136,13 @@ def test_fp4_layout_runs_on_the_mxfp4_gemm(monkeypatch):
         seen.append((a, a_scale, trans_a, b, b_scale, trans_b, out_dtype, trans_c, granularity))
         return torch.full((a.shape[0], b.shape[0]), 2.0, dtype=out_dtype)
 
-    monkeypatch.setattr(dispatch_fp6, "gemm_fp4", gemm_fp4)
-    monkeypatch.setattr(dispatch_fp6, "is_gfx950_device", lambda device: True)
+    monkeypatch.setattr(dispatch, "gemm_fp4", gemm_fp4)
+    monkeypatch.setattr(fp6, "is_gfx950_device", lambda device: True)
     m, n, k = 512, 768, 3072
     a, a_s = (torch.zeros(x, dtype=torch.uint8) for x in mxfp6_pack_sizes(m, k, "fp4"))
     b, b_s = (torch.zeros(x, dtype=torch.uint8) for x in mxfp6_pack_sizes(n, k, "fp4"))
     bias = torch.arange(n, dtype=torch.bfloat16)
-    got = dispatch_fp6.gemm_fp6(
+    got = dispatch.gemm_fp6(
         a, a_s, b, b_s, m, n, k, torch.bfloat16, ScalingGranularity.MX_BLOCKWISE, bias, "fp4"
     )
     ((qa, sa, ta, qb, sb, tb, out_dtype, tc, gran),) = seen
@@ -156,7 +156,7 @@ def test_fp4_layout_runs_on_the_mxfp4_gemm(monkeypatch):
         torch.bfloat16,
         ScalingGranularity.MX_BLOCKWISE,
     )
-    assert dispatch_fp4._default(preshuffled=False, preferred=None).backend is BackendType.HIPBLASLT
+    assert dispatch._fp4_default(preshuffled=False, preferred=None) is BackendType.HIPBLASLT
     assert torch.equal(got, (2.0 + bias).expand(m, n))
     out = torch.full((m, n), float("nan"), dtype=torch.bfloat16)
     _gemm_fp6_out(a, a_s, b, b_s, out, m, n, k, _GRAN, bias, False, "fp4")

@@ -19,7 +19,6 @@ import torch
 import torch._dynamo.testing
 
 import primus_turbo.common.envs as _envs
-from primus_turbo.kernels.gemm.dispatch_fp4 import GEMMFP4KernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -40,6 +39,7 @@ from primus_turbo.pytorch.core.low_precision import (
 )
 from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensor
 from primus_turbo.pytorch.ops import gemm_fp4, gemm_fp8
+from primus_turbo.pytorch.ops.gemm.fp4 import GEMMFP4KernelDispatcher
 from primus_turbo.pytorch.ops.grouped_gemm_fp8 import grouped_gemm_fp8
 from primus_turbo.pytorch.ops.quantization import set_sr_seed
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
@@ -322,7 +322,7 @@ def test_size_check_reads_the_layout_first():
 
 def test_fp4_backends_refuse_outputs_of_2p31_elements():
     """hipBLASLt and AITER refuse an FP4 GEMM whose output has 2**31 elements or more."""
-    from primus_turbo.kernels.gemm import dispatch_fp4 as impl
+    from primus_turbo.pytorch.ops.gemm import fp4 as impl
 
     def ops(m, n, k=8192):
         a = torch.empty((m, k // 2), dtype=torch.float4_e2m1fn_x2, device="meta")

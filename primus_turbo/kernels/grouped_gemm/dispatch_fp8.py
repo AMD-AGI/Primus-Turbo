@@ -21,9 +21,9 @@ import torch
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.device import arch_of, build_ck, is_gfx950, is_gfx1250
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, float8_e5m2
+from primus_turbo.common.mxfp8 import mx1250_only_flydsl, mx1250_operands_ok, mx1250_out_ok
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache, written_buffer_key
-from primus_turbo.kernels.gemm.dispatch_fp8 import mx1250_only_flydsl, mx1250_operands_ok, mx1250_out_ok
 from primus_turbo.kernels.grouped_gemm.dispatch import HIPBLASLT_WAITS, GroupedDispatcher, library_default
 
 __all__ = [
@@ -645,7 +645,7 @@ def _pinned() -> BackendChoice | None:
 
 
 def adds_mx_into(out: torch.Tensor) -> bool:
-    """``kernels/gemm/dispatch_fp8.adds_mx_into`` of the grouped GEMM: the same outs, with this operator's
+    """The dense GEMM's ``adds_mx_into`` (``pytorch/ops/gemm/dispatch.py``) for the grouped GEMM: the same outs, with this operator's
     settings."""
     return mx1250_only_flydsl(_pinned()) and mx1250_out_ok(out.shape, None, True, out)
 

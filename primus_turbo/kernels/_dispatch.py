@@ -5,8 +5,10 @@
 ###############################################################################
 
 """How an operator picks the implementation that runs a call: the pinned kernel or backend, else the
-auto-tuned winner, else the default, else the first backend that takes the call. The backends of an
-operator and the rules of its own are in ``primus_turbo/kernels/<operator>/dispatch*.py``.
+auto-tuned winner, else the default, else the first backend that takes the call. ``choose`` decides it, as a
+:class:`Choice` that also says why; ``run`` records the choice for ``dispatch_report()`` and executes it;
+``dispatch`` does both. The backends of an operator and the rules of its own are beside its front end
+(``primus_turbo/pytorch/ops/gemm/dispatch.py``) or in ``primus_turbo/kernels/<operator>/dispatch*.py``.
 
 This module imports torch; ``primus_turbo.kernels`` does not import it."""
 
@@ -24,7 +26,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, Hashable, List, Optional, Tuple, Type
+from typing import Any, Dict, Hashable, List, NamedTuple, Optional, Tuple, Type
 
 import torch
 
@@ -40,6 +42,7 @@ from primus_turbo.common.logger import logger
 __all__ = [
     "AutoKernelDispatcher",
     "BackendEntry",
+    "Choice",
     "DispatchSource",
     "KernelBackend",
     "TuneCache",
@@ -70,6 +73,12 @@ class KernelBackend(ABC):
     def kernel_id(**kwargs) -> Optional[str]:
         """Which kernel ``execute`` runs for these arguments, for ``dispatch_report()``. None: the backend does not
         say, and the report names the backend only."""
+        return None
+
+    @staticmethod
+    def why_not(**kwargs) -> Optional[str]:
+        """Why this backend does not take these arguments, for the error of a call that nothing runs; None when
+        ``can_handle`` alone knows."""
         return None
 
     @staticmethod
@@ -209,19 +218,25 @@ _DISPATCH_SHAPES_CAPACITY = 10000
 _dispatch_atexit_registered = False
 
 
-def _record_dispatch(
-    dispatcher: Type["AutoKernelDispatcher"],
-    backend: BackendType,
-    source: DispatchSource,
-    kwargs: dict,
-    impl: Optional[Type[KernelBackend]] = None,
-    tune: Optional[str] = None,
-) -> None:
+class Choice(NamedTuple):
+    """Which implementation runs a call, and why: what ``choose`` returns, ``run`` executes and
+    ``dispatch_report()`` shows."""
+
+    impl: Type[KernelBackend]
+    # The name of its BackendType, or of the technology of a Kernel Cell that has none. None: not registered with
+    # the dispatcher, and not recorded.
+    backend: Optional[str]
+    source: DispatchSource
+    kernel: Optional[str] = None  # the kernel ID (KernelBackend.kernel_id)
+    tune: Optional[str] = None  # where auto-tune had it from: "fresh", "memory" or "disk"
+
+
+def _record_dispatch(dispatcher: Type["AutoKernelDispatcher"], choice: Choice, kwargs: dict) -> None:
     # Same reason as _on_fallback: nothing host-side should be traced into the graph.
     if torch.compiler.is_compiling():
         return
-    backend_name, source_name = backend._name_, source._value_
-    kernel = impl.kernel_id(**kwargs) if impl is not None else None
+    _, backend_name, source, kernel, tune = choice
+    source_name = source._value_
     counts_key = (dispatcher, backend_name, source_name, kernel)
     _dispatch_counts[counts_key] = _dispatch_counts.get(counts_key, 0) + 1
     if tune is not None:
@@ -287,8 +302,8 @@ def dispatch_report(by_shape: bool = False) -> List[Dict[str, Any]]:
     implementation auto-tune chose add ``"tune"``, ``{how: calls}`` with ``how`` one of ``fresh``
     (timed at that call), ``memory`` (found in this process's cache) and ``disk`` (found in a tuning
     file written by an earlier process, ``PRIMUS_TURBO_AUTOTUNE_CACHE``).
-    With ``by_shape=True`` the rows are per input shape (the dispatcher's ``make_key``, as a string) and need PRIMUS_TURBO_DISPATCH_REPORT to have been
-    set while dispatching -- without it there are none.
+    With ``by_shape=True`` the rows are per input shape (the dispatcher's ``make_key``, as a string)
+    and need PRIMUS_TURBO_DISPATCH_REPORT to have been set while dispatching -- without it there are none.
     """
 
     def named(kernel, hows):
@@ -720,113 +735,149 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         tuning_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Any:
-        """Choose the implementation of a call and run it, on the GPU of its operands: that GPU is the current one
-        meanwhile, and the caller's is again afterwards. Kernels launch on the current GPU's stream and allocate there,
-        and the timer records its events and synchronizes there; with another GPU current they read the operands
-        remotely, or fault."""
-        device = cls._input_device(kwargs)
-        if device is None or device == torch.cuda.current_device():
-            return cls._dispatch(default_backend_choice, user_backend_choice, tuning_kwargs, kwargs)
-        # A graph captured on the caller's GPU does not capture a call that runs on another one, but nothing may
-        # synchronize while it is captured.
-        capturing = cls._is_graph_capturing()
-        with torch.cuda.device(device):
-            return cls._dispatch(
-                default_backend_choice, user_backend_choice, tuning_kwargs, kwargs, capturing
-            )
+        """Choose the implementation of a call (:meth:`choose`) and run it (:meth:`run`)."""
+        choice = cls.choose(default_backend_choice, user_backend_choice, kwargs, tuning_kwargs)
+        return cls.run(choice, kwargs)
 
     @classmethod
-    def _dispatch(
+    def run(cls, choice: Choice, request: Dict[str, Any]) -> Any:
+        """Record a choice for ``dispatch_report()`` and execute it, on the GPU of the operands: that GPU is the
+        current one meanwhile, and the caller's is again afterwards. Kernels launch on the current GPU's stream and
+        allocate there; with another GPU current they read the operands remotely, or fault."""
+        if choice.backend is not None:
+            _record_dispatch(cls, choice, request)
+        device = cls._input_device(request)
+        if device is None or device == torch.cuda.current_device():
+            return choice.impl.execute(**request)
+        with torch.cuda.device(device):
+            return choice.impl.execute(**request)
+
+    @classmethod
+    def choose(
         cls,
-        default_backend_choice: BackendChoice,
-        user_backend_choice: Optional[BackendChoice],
-        tuning_kwargs: Optional[Dict[str, Any]],
-        kwargs: Dict[str, Any],
+        default: BackendChoice,
+        user: Optional[BackendChoice],
+        request: Dict[str, Any],
+        tuning_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Choice:
+        """Which implementation runs a call (``request``: its arguments), and why. The first of these that applies:
+
+        1. ``user.kernel``, a Kernel Cell the user pinned: that Cell, or ``ValueError`` with the reason;
+        2. ``user.backend``, a backend the user pinned: an implementation of it, or ``ValueError``. With auto-tune
+           on, its implementations compete, and only they;
+        3. auto-tune, when it is on: the fastest of all the implementations that take the call;
+        4. ``default``, the operator's own choice;
+        5. the first registered backend that takes the call, with a warning.
+
+        ``DispatchSource`` names them: ``user``, ``user``, ``autotune``, ``default``, ``fallback``. Only auto-tune
+        runs anything: a call it has not seen is timed here. ``tuning_kwargs``: the arguments to time it with, where
+        they differ from the call's."""
+        device = cls._input_device(request)
+        if device is None or device == torch.cuda.current_device():
+            return cls._choose(default, user, request, tuning_kwargs)
+        # The timer records its events and synchronizes on the current GPU, so that has to be the operands'. A graph
+        # captured on the caller's GPU does not capture a call that runs on another one, but nothing may synchronize
+        # while it is captured.
+        capturing = cls._is_graph_capturing()
+        with torch.cuda.device(device):
+            return cls._choose(default, user, request, tuning_kwargs, capturing)
+
+    @classmethod
+    def _choose(
+        cls,
+        default: BackendChoice,
+        user: Optional[BackendChoice],
+        request: Dict[str, Any],
+        tuning_kwargs: Optional[Dict[str, Any]] = None,
         capturing: bool = False,
-    ) -> Any:
-        # 0. User specified kernel: one Kernel Cell, for a dispatcher that has Cells. Nothing is tuned for it.
-        if user_backend_choice is not None and user_backend_choice.kernel is not None:
-            kernel_impl = cls._kernel_backend(user_backend_choice.kernel, **kwargs)
-            kernel_enum = cls._enum_for_impl(kernel_impl)
-            if kernel_enum is not None:
-                _record_dispatch(cls, kernel_enum, DispatchSource.USER, kwargs, kernel_impl)
-            return kernel_impl.execute(**kwargs)
+    ) -> Choice:
+        def chosen(
+            impl, backend: Optional[str], source: DispatchSource, tune: Optional[str] = None
+        ) -> Choice:
+            # Nothing host-side should be traced into a graph (see _record_dispatch).
+            kernel = None if torch.compiler.is_compiling() else impl.kernel_id(**request)
+            return Choice(impl, backend, source, kernel, tune)
+
+        # 1. The kernel the user pinned: one Kernel Cell, for a dispatcher that has Cells. Nothing is tuned for it.
+        if user is not None and user.kernel is not None:
+            impl = cls._kernel_backend(user.kernel, **request)
+            return chosen(impl, cls._backend_name(impl), DispatchSource.USER)
 
         auto_tune = (
-            (user_backend_choice is not None and user_backend_choice.auto_tune)
-            or default_backend_choice.auto_tune
+            (user is not None and user.auto_tune)
+            or default.auto_tune
             or GlobalBackendManager.auto_tune_enabled()
         )
 
-        def tuned(restrict: Optional[BackendType] = None):
-            """Auto-tune's ``(winner, how)`` for this call."""
-            # Mutating ops can profile with scratch tensors while executing with ``kwargs``.
-            tune_args = tuning_kwargs if tuning_kwargs is not None else kwargs
-            # A timing synchronizes, which a CUDA graph cannot capture: a captured call runs what the calls before the
-            # capture found, or goes on as without auto-tune.
-            if capturing or cls._is_graph_capturing():
-                winner, how = cls._tuned_before(tune_args, restrict)
-                if winner is None:
-                    how = (
-                        "the call was not tuned before this CUDA graph capture, and nothing is timed during one. "
-                        "Run the call once before the capture"
-                    )
-                    logger.warning(f"Auto-tune chose nothing for a call of {cls.__name__}: {how}.", once=True)
-                return winner, how
-            if restrict is None and cls._overrides_tune():
-                return cls.tune(**tune_args), None
-            return cls._tune(tune_args, restrict)
-
-        # 1. User specified backend (env or code) - highest priority
-        if user_backend_choice is not None and user_backend_choice.backend is not None:
-            user_backend_enum = user_backend_choice.backend
-            if user_backend_enum not in cls._backends:
+        # 2. The backend the user pinned. With auto-tune on, its implementations compete, and only they. They may take
+        # calls that the backend's own choice does not: a Cell competes without being turned on.
+        if user is not None and user.backend is not None:
+            if user.backend not in cls._backends:
                 raise ValueError(
-                    f"User specified backend {user_backend_enum.name} is not registered for {cls.__name__}. "
+                    f"User specified backend {user.backend.name} is not registered for {cls.__name__}. "
                     f"Available backends: {[b.name for b in cls._backends.keys()]}"
                 )
-            entry = cls._backends[user_backend_enum]
             impl = how = None
-            # With auto-tune on, the implementations of the pinned backend compete, and only they. They may take calls
-            # that the backend's own choice does not: a Cell competes without being turned on.
             tunes = cls._tune_pinned and auto_tune
             if tunes:
-                impl, how = tuned(user_backend_enum)
+                impl, how = cls._tuned(request, tuning_kwargs, user.backend, capturing)
             if impl is None:
-                impl, why = entry.impl.select(**kwargs), how
+                impl, why = cls._backends[user.backend].impl.select(**request), how
                 if impl is None:
-                    raise cls._pin_error(user_backend_enum, kwargs, tunes, why)
+                    raise cls._pin_error(user.backend, request, tunes, why)
                 how = None
-            _record_dispatch(cls, user_backend_enum, DispatchSource.USER, kwargs, impl, how)
-            return impl.execute(**kwargs)
+            return chosen(impl, user.backend._name_, DispatchSource.USER, how)
 
-        # 2. Auto tune
+        # 3. Auto-tune
         if auto_tune:
-            backend_cls, how = tuned()
-            if backend_cls is not None:
-                tuned_enum = cls._enum_for_impl(backend_cls)
-                if tuned_enum is not None:
-                    _record_dispatch(cls, tuned_enum, DispatchSource.AUTOTUNE, kwargs, backend_cls, how)
-                return backend_cls.execute(**kwargs)
-
-        # 3. Default backend
-        default_entry = cls._backends.get(default_backend_choice.backend)
-        impl = None if default_entry is None else default_entry.impl.select(**kwargs)
-        if impl is not None:
-            _record_dispatch(cls, default_backend_choice.backend, DispatchSource.DEFAULT, kwargs, impl)
-            return impl.execute(**kwargs)
-
-        # 4. Fallback: try all backends
-        for fallback_backend_enum, fallback_backend_entry in cls._backends.items():
-            impl = fallback_backend_entry.impl.select(**kwargs)
+            impl, how = cls._tuned(request, tuning_kwargs, None, capturing)
             if impl is not None:
-                _on_fallback(cls.__name__, default_backend_choice.backend, fallback_backend_enum, kwargs)
-                _record_dispatch(cls, fallback_backend_enum, DispatchSource.FALLBACK, kwargs, impl)
-                return impl.execute(**kwargs)
+                return chosen(impl, cls._backend_name(impl), DispatchSource.AUTOTUNE, how)
 
+        # 4. The default
+        entry = cls._backends.get(default.backend)
+        impl = None if entry is None else entry.impl.select(**request)
+        if impl is not None:
+            return chosen(impl, default.backend._name_, DispatchSource.DEFAULT)
+
+        # 5. Whatever else takes the call
+        for backend, entry in cls._backends.items():
+            impl = entry.impl.select(**request)
+            if impl is not None:
+                _on_fallback(cls.__name__, default.backend, backend, request)
+                return chosen(impl, backend._name_, DispatchSource.FALLBACK)
+
+        reasons = {backend.name: entry.impl.why_not(**request) for backend, entry in cls._backends.items()}
+        reasons = "".join(f" {name}: {why}." for name, why in reasons.items() if why)
         raise ValueError(
-            f"No compatible backend found for {cls.__name__} with inputs: {_format_kwargs(kwargs)}"
+            f"No compatible backend found for {cls.__name__} with inputs: {_format_kwargs(request)}.{reasons}"
         )
+
+    @classmethod
+    def _tuned(
+        cls,
+        request: Dict[str, Any],
+        tuning_kwargs: Optional[Dict[str, Any]],
+        restrict: Optional[BackendType],
+        capturing: bool,
+    ) -> Tuple[Optional[Type[KernelBackend]], Optional[str]]:
+        """Auto-tune's ``(winner, how)`` for a call, or ``(None, why)``."""
+        # Mutating ops can profile with scratch tensors while executing with the call's own.
+        tune_args = tuning_kwargs if tuning_kwargs is not None else request
+        # A timing synchronizes, which a CUDA graph cannot capture: a captured call runs what the calls before the
+        # capture found, or goes on as without auto-tune.
+        if capturing or cls._is_graph_capturing():
+            winner, how = cls._tuned_before(tune_args, restrict)
+            if winner is None:
+                how = (
+                    "the call was not tuned before this CUDA graph capture, and nothing is timed during one. "
+                    "Run the call once before the capture"
+                )
+                logger.warning(f"Auto-tune chose nothing for a call of {cls.__name__}: {how}.", once=True)
+            return winner, how
+        if restrict is None and cls._overrides_tune():
+            return cls.tune(**tune_args), None
+        return cls._tune(tune_args, restrict)
 
     @classmethod
     def _pin_error(cls, backend: BackendType, kwargs: dict, tunes: bool, why: Optional[str]) -> Exception:
@@ -838,10 +889,11 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
                 f"User specified backend {backend.name} has an implementation for the given inputs, but auto-tune, "
                 f"which has to choose it, chose none: {why}. Inputs: {call}"
             )
-        reasons = cls._why_none(backend, **kwargs) if tunes else ""
+        why_not = cls._backends[backend].impl.why_not
+        reasons = cls._why_none(backend, **kwargs) if tunes else why_not(**kwargs)
         return ValueError(
             f"User specified backend {backend.name} cannot handle the given inputs: {call}. "
-            + (f"{reasons} " if reasons else "")
+            + (f"{reasons.rstrip('.')}. " if reasons else "")
             + "Please check input constraints or choose a different backend."
         )
 
@@ -864,6 +916,12 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
             if entry.impl is impl:
                 return backend_enum
         return None
+
+    @classmethod
+    def _backend_name(cls, impl: Type[KernelBackend]) -> Optional[str]:
+        """What ``dispatch_report()`` calls the backend of an implementation, None for one it does not record."""
+        backend = cls._enum_for_impl(impl)
+        return None if backend is None else backend._name_
 
 
 GlobalBackendManager.on_reset(AutoKernelDispatcher.clear_all_caches)
