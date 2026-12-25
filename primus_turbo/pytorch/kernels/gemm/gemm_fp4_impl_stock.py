@@ -9,34 +9,6 @@ from typing import Optional, Tuple
 
 import torch
 
-# The flux selector loads this module for names the flux GEMM does not define
-# (the GLU epilogues). Those two modules both register primus_turbo::gemm_fp4_impl.
-# Defining that schema a second time corrupts the dispatcher, and torch.compile
-# then segfaults inside the op instead of raising. Reuse the op already registered.
-_SKIP_FAKE = set()
-
-
-def _torch_custom_op_wrapper(name, mutates_args=(), device_types="cuda"):
-    def deco(fn):
-        short = name.split("::", 1)[1]
-        ns = getattr(torch.ops, "primus_turbo", None)
-        if ns is not None and hasattr(ns, short):
-            _SKIP_FAKE.add(short)
-            return getattr(ns, short)
-        return torch.library.custom_op(name, mutates_args=mutates_args, device_types=device_types)(fn)
-
-    return deco
-
-
-def _register_fake(op, short):
-    def deco(fn):
-        if short in _SKIP_FAKE:
-            return fn
-        return op.register_fake(fn)
-
-    return deco
-
-
 from primus_turbo.common.aiter_utils import get_aiter
 from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import (
     dense_dglu_epi_quant_supported,
@@ -60,6 +32,16 @@ from primus_turbo.pytorch.core.backend import (
 )
 from primus_turbo.pytorch.core.low_precision import MXFP4_BLOCK_SIZE, ScalingGranularity, float4_e2m1fn_x2
 from primus_turbo.pytorch.core.utils import is_gfx942, is_gfx950
+
+# The flux selector loads this module for names the flux GEMM does not define (the GLU epilogues), and gemm_fp6_impl
+# loads it on its own. Those two modules both define primus_turbo::gemm_fp4_impl; gemm_fp4_op_registry registers each
+# name once, so this module reuses the op the other one registered.
+from primus_turbo.pytorch.kernels.gemm.gemm_fp4_op_registry import (  # noqa: E402
+    custom_op_once as _torch_custom_op_wrapper,
+)
+from primus_turbo.pytorch.kernels.gemm.gemm_fp4_op_registry import (  # noqa: E402
+    register_fake_once as _register_fake,
+)
 
 
 def ceil_div(a, b):
@@ -820,7 +802,7 @@ def gemm_fp4_glu_quant_impl(
     return l1, row_out, row_sc, col_out, col_sc
 
 
-@gemm_fp4_glu_quant_impl.register_fake
+@_register_fake(gemm_fp4_glu_quant_impl, "gemm_fp4_glu_quant_impl")
 def gemm_fp4_glu_quant_impl_meta(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
@@ -891,7 +873,7 @@ def gemm_fp4_dglu_quant_impl(
     return row_out, row_sc, col_out, col_sc
 
 
-@gemm_fp4_dglu_quant_impl.register_fake
+@_register_fake(gemm_fp4_dglu_quant_impl, "gemm_fp4_dglu_quant_impl")
 def gemm_fp4_dglu_quant_impl_meta(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
