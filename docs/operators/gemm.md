@@ -162,8 +162,13 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
 - **Name the precision.** `PRIMUS_TURBO_GEMM_BACKEND=CK` applies to every precision, and `gemm` has
   no CK backend.
 - **Auto-tune** times the candidates at the first call of each shape and keeps the winner for the
-  process. It suits stable shapes, and is skipped during CUDA graph capture. For `gemm` it also keeps
-  the winner on disk, see [below](#auto-tune-of-gemm).
+  process. It suits stable shapes. For `gemm` it also keeps the winner on disk, see
+  [below](#auto-tune-of-gemm).
+- **CUDA graphs: run the call once before you capture it.** A captured call runs the winner that the
+  calls before the capture found, and does nothing else: no timing, and no reading or writing of the
+  tuning file. A call that was not tuned runs as without auto-tune. That needs the earlier call too:
+  the first use of a kernel in a process compiles or loads it, which a capture cannot do (hipBLASLt
+  ends the process). `torch.cuda.make_graphed_callables` has warm-up iterations that do this.
 - `PRIMUS_TURBO_DISPATCH_REPORT=<file>` writes the choice for every shape at exit;
   `PRIMUS_TURBO_STRICT_DISPATCH=1` makes a fallback from the default backend an error. All variables:
   [environment](../env.md).
@@ -207,6 +212,7 @@ same Primus-Turbo commit, GPU model and libraries finds it without timing anythi
 | auto-tune, signature seen in this process | memory | `tune: {"memory": n}` |
 | auto-tune, signature in the file | the file; nothing is timed | `tune: {"disk": n}` |
 | auto-tune, signature new | timed now, then written to the file | `tune: {"fresh": n}` |
+| auto-tune, during a CUDA graph capture | memory only; else the next line (with a backend pinned: its own choice) | `tune: {"memory": n}` |
 | none of the above | the default backend, hipBLASLt | `source: default` |
 
 ```python

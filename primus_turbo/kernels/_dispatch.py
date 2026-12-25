@@ -457,6 +457,17 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
             return cached, "memory"
         return cls._tune_miss(key, kwargs, restrict)
 
+    @classmethod
+    def _tuned_before(
+        cls, kwargs: dict, restrict: Optional[BackendType] = None
+    ) -> Tuple[Optional[Type[KernelBackend]], Optional[str]]:
+        """What :func:`_tune` finds in this process's cache, and nothing else: no file is read or locked, and no
+        candidate is timed. A dispatcher that replaced ``tune`` keeps its choices its own way: none is found."""
+        if restrict is None and cls._overrides_tune():
+            return None, None
+        cached = cls._cache.get(cls._tune_key(kwargs, restrict))
+        return cached, None if cached is None else "memory"
+
     # ---- the tuning file (tune_store); a dispatcher keeps one by setting ``_store`` ----
 
     # The TuneStore of this dispatcher, or None: its winners last as long as the process.
@@ -700,13 +711,30 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
                 _record_dispatch(cls, kernel_enum, DispatchSource.USER, kwargs, kernel_impl)
             return kernel_impl.execute(**kwargs)
 
-        def auto_tune() -> bool:
-            # NOTE: Skip autotune during cuda graph capture.
-            return (
-                (user_backend_choice is not None and user_backend_choice.auto_tune)
-                or default_backend_choice.auto_tune
-                or GlobalBackendManager.auto_tune_enabled()
-            ) and not cls._is_graph_capturing()
+        auto_tune = (
+            (user_backend_choice is not None and user_backend_choice.auto_tune)
+            or default_backend_choice.auto_tune
+            or GlobalBackendManager.auto_tune_enabled()
+        )
+
+        def tuned(restrict: Optional[BackendType] = None):
+            """Auto-tune's ``(winner, how)`` for this call."""
+            # Mutating ops can profile with scratch tensors while executing with ``kwargs``.
+            tune_args = tuning_kwargs if tuning_kwargs is not None else kwargs
+            # A timing synchronizes, which a CUDA graph cannot capture: a captured call runs what the calls before the
+            # capture found, or goes on as without auto-tune.
+            if cls._is_graph_capturing():
+                winner, how = cls._tuned_before(tune_args, restrict)
+                if winner is None:
+                    logger.warning(
+                        f"Auto-tune: {cls.__name__} met a call during a CUDA graph capture that was not tuned before "
+                        "it, and runs it as without auto-tune. Run the call once before the capture.",
+                        once=True,
+                    )
+                return winner, how
+            if restrict is None and cls._overrides_tune():
+                return cls.tune(**tune_args), None
+            return cls._tune(tune_args, restrict)
 
         # 1. User specified backend (env or code) - highest priority
         if user_backend_choice is not None and user_backend_choice.backend is not None:
@@ -724,22 +752,15 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
                 )
             impl, how = entry.impl.select(**kwargs), None
             # With auto-tune on, the implementations of the pinned backend compete, and only they.
-            if cls._tune_pinned and auto_tune():
-                tuned, how = cls._tune(
-                    tuning_kwargs if tuning_kwargs is not None else kwargs, user_backend_enum
-                )
-                impl = tuned if tuned is not None else impl
+            if cls._tune_pinned and auto_tune:
+                winner, how = tuned(user_backend_enum)
+                impl = winner if winner is not None else impl
             _record_dispatch(cls, user_backend_enum, DispatchSource.USER, kwargs, impl, how)
             return impl.execute(**kwargs)
 
         # 2. Auto tune
-        if auto_tune():
-            # Mutating ops can profile with scratch tensors while executing with ``kwargs``.
-            tune_args = tuning_kwargs if tuning_kwargs is not None else kwargs
-            if cls._overrides_tune():
-                backend_cls, how = cls.tune(**tune_args), None
-            else:
-                backend_cls, how = cls._tune(tune_args)
+        if auto_tune:
+            backend_cls, how = tuned()
             if backend_cls is not None:
                 tuned_enum = cls._enum_for_impl(backend_cls)
                 if tuned_enum is not None:

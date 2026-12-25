@@ -255,6 +255,113 @@ def test_an_accumulating_call_is_timed_on_scratch_and_adds_once():
     torch.testing.assert_close(out, torch.full((4,), 8.0))
 
 
+# ---- a CUDA graph is captured: what is in memory is used, and nothing else is done ----
+
+
+@pytest.fixture
+def capture(monkeypatch):
+    """Call it to begin a capture. From then on, touching the tuning file or timing a candidate is an error, which the
+    test sees even if the dispatcher would go on without the file."""
+    touched = []
+
+    def forbid(name):
+        def touch(*args, **kwargs):
+            touched.append(name)
+            raise AssertionError(f"{name} during a capture")
+
+        return touch
+
+    def begin():
+        monkeypatch.setattr(FakeDispatcher, "_is_graph_capturing", staticmethod(lambda: True))
+        for name in ("path", "lookup", "records", "signature_lock", "save"):
+            monkeypatch.setattr(tune_store.TuneStore, name, forbid(name))
+        for name in ("_flock", "cache_root"):
+            monkeypatch.setattr(tune_store, name, forbid(name))
+        for name in ("_race", "profile"):
+            monkeypatch.setattr(FakeDispatcher, name, classmethod(forbid(name)))
+        reset_dispatch_report()
+
+    yield begin
+    assert touched == []
+
+
+def reported():
+    return [(r["source"], r["kernel"], r.get("tune")) for r in dispatch_report()]
+
+
+DEFAULT, TRITON = BackendChoice(BackendType.HIPBLASLT), BackendChoice(backend=BackendType.TRITON)
+
+
+@pytest.mark.parametrize("found", ["fresh", "disk"])
+def test_a_captured_call_runs_the_winner_of_its_warm_up(capture, found):
+    GlobalBackendManager.set_auto_tune(True)
+    if found == "disk":
+        tune(1)
+        new_process()
+    assert FakeDispatcher.dispatch(DEFAULT, x=1) == NARROW.kernel_id()
+    assert reported() == [("autotune", NARROW.kernel_id(), {found: 1})]
+    capture()
+    assert FakeDispatcher.dispatch(DEFAULT, x=1) == NARROW.kernel_id()  # not the default, hipBLASLt
+    assert reported() == [("autotune", NARROW.kernel_id(), {"memory": 1})]
+
+
+def test_a_captured_call_without_a_warm_up_runs_the_default(capture):
+    GlobalBackendManager.set_auto_tune(True)
+    tune(1)
+    tune(2)
+    new_process()
+    tune(1)
+    capture()
+    # x = 2 is in the file only, x = 1 accumulating is another signature than x = 1
+    assert FakeDispatcher.dispatch(DEFAULT, x=2) == LT.kernel_id()
+    assert FakeDispatcher.dispatch(DEFAULT, x=1, accumulate=True, out=torch.zeros(4)) == LT.kernel_id()
+    assert reported() == [("default", LT.kernel_id(), None)]
+
+
+def test_a_captured_call_of_a_pinned_backend_runs_that_backend(capture):
+    GlobalBackendManager.set_auto_tune(True)
+    fakes.TIMES[LT.kernel_id()] = 0.1  # the fastest of all, not of the pinned backend
+    assert FakeDispatcher.dispatch(DEFAULT, x=1) == LT.kernel_id()
+    assert FakeDispatcher.dispatch(DEFAULT, x=2) == LT.kernel_id()
+    assert FakeDispatcher.dispatch(DEFAULT, TRITON, x=1) == NARROW.kernel_id()
+    capture()
+    assert FakeDispatcher.dispatch(DEFAULT, TRITON, x=1) == NARROW.kernel_id()
+    # x = 2 was tuned without the pin only: the backend's own choice, not the winner of all
+    assert FakeDispatcher.dispatch(DEFAULT, TRITON, x=2) == WIDE.kernel_id()
+    assert sorted(reported(), key=str) == [
+        ("user", NARROW.kernel_id(), {"memory": 1}),
+        ("user", WIDE.kernel_id(), None),
+    ]
+
+
+def test_a_captured_call_with_auto_tune_off_ignores_what_was_tuned(capture):
+    tune(1)
+    tune(1, BackendType.TRITON)
+    capture()
+    assert FakeDispatcher.dispatch(DEFAULT, x=1) == LT.kernel_id()
+    assert FakeDispatcher.dispatch(DEFAULT, TRITON, x=1) == WIDE.kernel_id()
+
+
+def test_a_pinned_kernel_goes_before_the_winner_in_a_capture(capture, monkeypatch):
+    GlobalBackendManager.set_auto_tune(True)
+    assert FakeDispatcher.dispatch(DEFAULT, x=1) == NARROW.kernel_id()
+    monkeypatch.setattr(FakeDispatcher, "_kernel_backend", classmethod(lambda cls, kernel, **kw: WIDE))
+    capture()
+    assert FakeDispatcher.dispatch(DEFAULT, BackendChoice(kernel=WIDE.kernel_id()), x=1) == WIDE.kernel_id()
+
+
+def test_a_dispatcher_with_a_tune_of_its_own_is_not_asked_during_a_capture(capture, monkeypatch):
+    GlobalBackendManager.set_auto_tune(True)
+    asked = []
+    monkeypatch.setattr(
+        FakeDispatcher, "tune", classmethod(lambda cls, **kwargs: asked.append(kwargs) or WIDE)
+    )
+    assert FakeDispatcher.dispatch(DEFAULT, x=1) == WIDE.kernel_id()
+    capture()
+    assert FakeDispatcher.dispatch(DEFAULT, x=1) == LT.kernel_id()
+    assert len(asked) == 1
+
+
 # ---- several processes ----
 
 

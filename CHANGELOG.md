@@ -56,6 +56,10 @@ The entries after this section are of `main`; the operators of the branch are in
   without an error and `gemm_fp8` raised `TypeError`.
 - Fixed: the hipBLASLt grouped GEMM read the group lengths before they were written when the backward ran
   right after the operator that computes them, which gave wrong gradients or a GPU memory fault.
+- Auto-tune and CUDA graphs: a call captured into a graph runs the winner that the calls before the capture
+  found; it ran the default backend, whatever the warm-up had chosen. This holds for every GEMM with
+  auto-tune. Nothing is timed, read from the tuning file or written to it during a capture; a call that was not
+  run before the capture is not tuned.
 - Native Cells: `python -m primus_turbo.kernels build --force` publishes a new directory beside the
   build before, which stays valid for a process that has its path, and is the current build from then
   on, also where the package ships one. A failed or interrupted build changes nothing. An edited
