@@ -483,9 +483,11 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     ``dgrad_format`` / ``wgrad_format``: the precision of the two backward GEMMs, MXFP6 (``E2M3``, the default) or
     MXFP4 (``E2M1_X2``). An MXFP4 backward GEMM reads MXFP4 directions that the same dual packers write next to the
     MXFP6 forward ones (the 32-point Hadamard along its contraction axis, AITER's MXFP4 quantization) and runs A4W4;
-    the forward stays MXFP6. A backward GEMM whose shape the FlyDSL MXFP4 GEMM tiles narrower than 256 x 256 runs in
-    MXFP6 instead, with a one-time warning. Only the FLYDSL MXFP4 GEMM reads those directions: with the MXFP4 GEMM
-    backend set explicitly to another backend (e.g. ``PRIMUS_TURBO_GEMM_BACKEND=fp4:hipblaslt``), ``E2M1_X2`` raises.
+    the forward stays MXFP6. A backward GEMM whose shape the FlyDSL MXFP4 GEMM tiles other than 256 x 256 raises
+    ``ValueError`` in forward (the packers' MXFP4 operands use the 256 x 256 tilescale layout); it is never run in MXFP6
+    instead, because that would change its precision: use ``E2M3`` for that backward GEMM, or a shape that tiles
+    256 x 256. Only the FLYDSL MXFP4 GEMM reads those directions: with the MXFP4 GEMM backend set explicitly to another
+    backend (e.g. ``PRIMUS_TURBO_GEMM_BACKEND=fp4:hipblaslt``), ``E2M1_X2`` raises.
 
     ``fprop_weight_format``: the format of the weight in the forward GEMM (``MXFP6_FPROP_WEIGHT_FORMATS``). ``E2M3``
     (the default) is the A6W6 forward. ``E2M1_X2`` is the A6W4 forward: an E2M3 activation (``format``) by an E2M1 weight,
