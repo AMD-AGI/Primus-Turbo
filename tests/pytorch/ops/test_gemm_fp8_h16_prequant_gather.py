@@ -99,6 +99,22 @@ needs_fsdp2_records = pytest.mark.skipif(
 )
 
 
+def _reset_dynamo():
+    """``torch._dynamo.reset()``, retried once when torch's own loop over its backends raises ``dictionary changed size during iteration``.
+
+    ``reset()`` iterates the live ``cached_backends`` dict and calls each backend's ``reset()``. A ``mode="reduce-overhead"`` compile that died
+    before it ran (``test_gemm_fp8_fp4_backward.py::test_captures_and_replays_under_cuda_graphs`` on a host without the GPU) leaves a backend whose
+    ``reset()`` imports ``torch._inductor.cudagraph_trees`` for the first time, and that import builds a dynamo context without a callback, which
+    registers itself in the same dict: the first ``reset()`` after it fails, once, and the second one (the module is imported by then) passes.
+    Any other error is raised as it is."""
+    try:
+        torch._dynamo.reset()
+    except RuntimeError as e:
+        if "dictionary changed size during iteration" not in str(e):
+            raise
+        torch._dynamo.reset()
+
+
 @pytest.fixture
 def opaque_config_traces():
     """``gemm_fp8`` branches on ``config.mxfp4_backward()`` inside a compiled function, and the config is an opaque value type: a torch whose
@@ -115,14 +131,14 @@ def _dynamo_traces_config_methods():
     def branch_on_config(x):
         return x + 1 if H16_DYNAMIC.mxfp4_backward() else x
 
-    torch._dynamo.reset()
+    _reset_dynamo()
     try:
         torch.compile(branch_on_config, backend="eager", fullgraph=True)(torch.zeros(1))
         return True
     except Exception:
         return False
     finally:
-        torch._dynamo.reset()
+        _reset_dynamo()
 
 
 # Every linear weight shape of the in-tree transformer, [N, K] (the shapes of test_mxfp6_a6w4_planes.IN_TREE_SHAPES)
@@ -950,7 +966,7 @@ def _trace(config, states, calls=2):
 
         return make_boxed_func(run)
 
-    torch._dynamo.reset()
+    _reset_dynamo()
     m, n, k = 300, 1024, 512
 
     def fn(x, w, state=states):
@@ -964,7 +980,7 @@ def _trace(config, states, calls=2):
         weight, _, _ = _weight(n, k, 2, requires_grad=True)
         compiled(x, weight).backward(torch.zeros(m, n, dtype=BF16))
     ops = [[str(node.target) for node in g.graph.nodes if node.op == "call_function"] for g in graphs]
-    torch._dynamo.reset()
+    _reset_dynamo()
     return [[t.split(".")[1] for t in names if t.startswith("primus_turbo.")] for names in ops]
 
 
@@ -1362,7 +1378,7 @@ def test_gpu_compiled_equals_eager_and_a_new_scale_is_not_a_recompile():
     from torch._dynamo.testing import CompileCounterWithBackend
 
     n, k, world, m = 3072, 3072, 2, 1024
-    torch._dynamo.reset()
+    _reset_dynamo()
     states = [DelayedScalingStateOnUse(H16_DELAYED, "cuda") for _ in range(2)]
     w0 = _master(n, k, seed=1).to(BF16)
     for (
@@ -1406,7 +1422,7 @@ def test_gpu_compiled_equals_eager_and_a_new_scale_is_not_a_recompile():
             frames = counter.frame_count
             assert frames >= 1
     assert counter.frame_count == frames  # a new scale and new bytes in the same buffers are not a recompile
-    torch._dynamo.reset()
+    _reset_dynamo()
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1655,7 +1671,7 @@ def run_switch(mesh, shard_group, reshard, compiled, *, skip_refill=False):
     report = install_a6w4_copy_out(net, lambda w: isinstance(w, DualShardWeight))
     copy_out = report.copy_out
     if compiled:
-        torch._dynamo.reset()
+        _reset_dynamo()
         torch._dynamo.utils.counters.clear()
         for block in net.blocks:
             block.compile(backend="inductor", fullgraph=True, dynamic=False)
