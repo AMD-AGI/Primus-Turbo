@@ -1355,9 +1355,10 @@ def gemm_fp8(
             ``ScalingStrategy.DELAYED`` config (whose backward is MXFP4) and rejected otherwise,
             made for the config's format. Each call casts ``a`` and ``b`` with the scales it holds
             (measured on the spot until it has some) and stores the next ones in it.
-        wgrad_sink: Defers the weight gradient (keyword-only, every granularity and the MXFP4 backward). An
-            object with ``push(task)``: backward quantizes the output gradient (ROWWISE: along its last axis
-            only) and runs the dX GEMM as usual but, instead of the dW GEMM, pushes a
+        wgrad_sink: Defers the weight gradient (keyword-only; every granularity and the MX_BLOCKWISE MXFP4
+            backward; ``ValueError`` with the tensorwise forward on an MXFP4 backward, whose route returns the
+            gradient the ordinary way). An object with ``push(task)``: backward quantizes the output gradient
+            (ROWWISE: along its last axis only) and runs the dX GEMM as usual but, instead of the dW GEMM, pushes a
             :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask` and returns no gradient for ``b``; the
             task's ``compute()`` runs the same dW call later, with the same operands, and the caller hands the
             result to ``b``. With ROWWISE the task also holds the bf16 output gradient until ``compute()`` or
@@ -1447,6 +1448,12 @@ def gemm_fp8(
     # The "h16_all" recipe is the tensorwise forward's MXFP4 backward (``mxfp4_backward_recipe`` also names the recipes of
     # other forwards, which are not this route's).
     if config.mxfp4_backward() and mxfp4_backward_recipe(config) == "h16_all":
+        if wgrad_sink is not None:
+            raise ValueError(
+                "gemm_fp8: wgrad_sink is not supported with the tensorwise forward on an MXFP4 backward "
+                "(mxfp4_backward_recipe 'h16_all'): that route returns the weight gradient the ordinary way, so "
+                "the gradient would not be deferred (use an MX_BLOCKWISE config for a deferred MXFP4 backward)"
+            )
         return _gemm_fp8_mxfp4_backward(
             a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern, scaling_state
         )

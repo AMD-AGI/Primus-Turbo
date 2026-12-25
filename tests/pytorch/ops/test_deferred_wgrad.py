@@ -337,6 +337,18 @@ def test_refusals_have_no_side_effects(case_name, monkeypatch):
     assert sink.tasks == [], "a refused call pushed a task"
 
 
+def test_the_tensorwise_mxfp4_backward_route_refuses_a_sink():
+    """The tensorwise forward on an MXFP4 backward (``mxfp4_backward_recipe`` "h16_all") returns the weight gradient the ordinary
+    way, so ``gemm_fp8`` refuses a sink up front instead of silently not deferring. Host test: nothing is quantized or launched."""
+    config = Float8QuantConfig(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2)
+    a = torch.randn(256, 512, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.nn.Parameter(torch.randn(384, 512, dtype=torch.bfloat16))
+    sink = ListSink()
+    with pytest.raises(ValueError, match="wgrad_sink.*MXFP4 backward"):
+        gemm_fp8(a, w, False, True, torch.bfloat16, config, wgrad_sink=sink)
+    assert sink.tasks == [], "a refused call pushed a task"
+
+
 # ---------------------------------------------------------------------------
 # T-5: mutation guard
 # ---------------------------------------------------------------------------
