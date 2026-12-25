@@ -240,10 +240,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # free the space. Unset: ``~/.cache/primus_turbo/kernels``.
     # Read at the first build or load of a Cell.
     "PRIMUS_TURBO_KERNEL_CACHE": lambda: os.getenv("PRIMUS_TURBO_KERNEL_CACHE") or None,
-    # Kernel Cells (primus_turbo/kernels) in the dispatch. Unset or "0": off, every backend runs its
-    # existing kernel. "1": each Cell that can run a call is an auto-tune candidate of its own, and
+    # Kernel Cells (primus_turbo/kernels) in the dispatch. Unset: each Cell that can run a call is an
+    # auto-tune candidate of its own, with a backend pinned too, and without auto-tune every backend
+    # runs its existing kernel. "0": no Cell, in auto-tune neither. "1": also without auto-tune
     # a backend (HIPBLASLT, TRITON, FLYDSL, HIPKITTENS) runs the Cells of its technology before its
-    # existing kernel; only Cells with a passing correctness record for their current source that
+    # existing kernel. In both, only Cells with a passing correctness record for their current source that
     # can be loaded here. A comma-separated list of kernel IDs: only those Cells, as named. One Cell
     # is pinned with its kernel ID in PRIMUS_TURBO_GEMM_BACKEND ("BF16:<kernel id>"), which needs no
     # switch and never falls back to another kernel.
