@@ -153,10 +153,9 @@ def test_can_handle():
     assert _can_handle(a, b)
     assert _can_handle(t(1, 128), t(8, 128))
     assert _can_handle(t(300, 2880), t(520, 2880))
-    # the backward's layouts: NN (dgrad) and TN (wgrad); a transposed C; another output or operand type
+    # the backward's layouts: NN (dgrad) and TN (wgrad); another output or operand type
     assert not _can_handle(a, t(1024, 768), trans_b=False)
     assert not _can_handle(t(1024, 512), b, trans_a=True)
-    assert not _can_handle(a, b, trans_c=True)
     assert not _can_handle(a, b, out_dtype=torch.float32)
     assert not _can_handle(
         t(512, 1024, dtype=torch.float16), t(768, 1024, dtype=torch.float16), out_dtype=torch.float16
@@ -165,9 +164,26 @@ def test_can_handle():
     assert not _can_handle(a, b, inplace_add_to_out=True, out=t(512, 768))
     # N not a multiple of 8; K not a multiple of 64, or a single k-tile; K mismatch
     assert not _can_handle(a, t(100, 1024))
+    # a transposed C is the NT product of the operands exchanged, (A B^T)^T = B A^T: its N is A's M
+    assert _can_handle(a, b, trans_c=True)
+    assert not _can_handle(t(100, 1024), b, trans_c=True)
     assert not _can_handle(t(512, 96), t(768, 96))
     assert not _can_handle(t(512, 64), t(768, 64))
     assert not _can_handle(a, t(768, 512))
-    # strided or not 16-byte aligned operands
+    # strided operands; one not 16-byte aligned is taken, the entry copies it
     assert not _can_handle(t(1024, 512).T, b)
-    assert not _can_handle(t(512 * 1024 + 1)[1:].view(512, 1024), b)
+    assert _can_handle(t(512 * 1024 + 1)[1:].view(512, 1024), b)
+
+
+def test_transposed_c_and_unaligned_operand():
+    """The calls of ``test_can_handle`` that the backend takes in another form, bitwise against the exact product."""
+    M, N, K = 304, 520, 192
+    a, b = _int_operands(M, N, K)
+    ref = (a.double() @ b.double().T).to(BF16)
+    execute = _GEMM_BACKENDS[BackendType.FLYDSL].impl.execute
+    out = execute(a=a, trans_a=False, b=b, trans_b=True, out_dtype=BF16, trans_c=True)
+    assert out.shape == (N, M) and torch.equal(out, ref.T)
+    unaligned = torch.empty(M * K + 1, dtype=BF16, device=DEV)[1:].view(M, K)
+    unaligned.copy_(a)
+    out = execute(a=unaligned, trans_a=False, b=b, trans_b=True, out_dtype=BF16, trans_c=False)
+    assert torch.equal(out, ref)

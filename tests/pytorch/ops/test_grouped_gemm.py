@@ -623,6 +623,8 @@ def test_grouped_gemm_variable_k_backend(B, M, N, K, dtype, trans_c, backend):
         pytest.skip("CUDA not available")
     if backend is BackendType.FLYDSL and get_device_compute_capability() not in ((9, 5), (12, 5)):
         pytest.skip("FlyDSL bf16 variable-K grouped GEMM is implemented for gfx950 and gfx1250 only")
+    if backend is BackendType.CK and is_gfx1250():
+        pytest.skip("CK is not built for gfx1250")
 
     torch.manual_seed(42)
     device = "cuda"
