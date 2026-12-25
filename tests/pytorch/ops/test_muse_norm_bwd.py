@@ -13,6 +13,8 @@ import torch
 
 from primus_turbo.pytorch.core.utils import is_gfx1250
 
+pytestmark = pytest.mark.gfx1250
+
 if not is_gfx1250():
     pytest.skip("gfx1250 kernels", allow_module_level=True)
 
@@ -72,11 +74,11 @@ def _rel(a, b):
     return ((a.float() - b.float()).norm() / b.float().norm()).item()
 
 
-def _inputs(rows, h, seed):
+def _inputs(rows, h, seed, gate_dtype=BF):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     x, res, g = (torch.randn(rows, h, device="cuda", generator=gen).to(BF) for _ in range(3))
     gain = (1 + 0.1 * torch.randn(h, device="cuda", generator=gen)).float()
-    gate = (0.5 * torch.randn(h, device="cuda", generator=gen)).to(BF)
+    gate = (0.5 * torch.randn(h, device="cuda", generator=gen)).to(gate_dtype)
     return x, res, g, gain, gate
 
 
@@ -94,8 +96,9 @@ def test_centered_norm_bwd(rows, h):
 
 @pytest.mark.parametrize("rows,h", [(256, 4096), (512, 8192)])
 @pytest.mark.parametrize("post", [False, True])
-def test_gated_residual_bwd(rows, h, post):
-    x, res, g, gain, gate = _inputs(rows, h, 1)
+@pytest.mark.parametrize("gate_dtype", [torch.float32, BF])  # Muse Spark keeps the gate fp32
+def test_gated_residual_bwd(rows, h, post, gate_dtype):
+    x, res, g, gain, gate = _inputs(rows, h, 1, gate_dtype)
     post_gain = gain if post else None
     gm_ref, pm_ref = torch.full((h,), 0.25, device="cuda"), torch.full((h,), 0.5, device="cuda")
     gm, pm = gm_ref.clone(), pm_ref.clone()

@@ -291,7 +291,12 @@ def _make_gated_bwd(h, eps, inv_temp, rows, has_post, waves):
         itv = fx.arith.constant_vector(inv_temp, f32v)
         beta, alpha, pgain = [], [], []
         for c in cols:
-            w = fx.arith.mulf(fx.arith.extf(f32v, buffer_load(gate_r, c, vec_width=VEC, dtype=bf16)), itv)
+            gate = _vector.shuffle(
+                buffer_load(gate_r, c, vec_width=4, dtype=f32),
+                buffer_load(gate_r, c + fx.Int32(4), vec_width=4, dtype=f32),
+                list(range(8)),
+            )
+            w = fx.arith.mulf(gate, itv)
             # sigmoid(w) and sigmoid(-w), each from its own exp as the eager formula has them
             bt = fx.arith.divf(one, fx.arith.addf(one, fmath.exp(fx.arith.negf(w))))
             sm = fx.arith.divf(one, fx.arith.addf(one, fmath.exp(w)))
@@ -471,7 +476,8 @@ def muse_gated_residual_bwd_accum(
     d_branch, d_res = torch.empty_like(b2), torch.empty_like(r2)
     part = torch.empty(n_rows // rows_per_wg, 3, h, dtype=torch.float32, device=branch.device)
     has_post = post_gain is not None
-    gate_c = gate.contiguous()
+    # the gate as fp32 (Muse Spark keeps it fp32 in a bf16 model); its gradient is rounded to its own dtype
+    gate_c = gate.float().contiguous()
     pgain = post_gain.float().contiguous() if has_post else gate_c
     run_launcher(
         _launch_gated_bwd,
