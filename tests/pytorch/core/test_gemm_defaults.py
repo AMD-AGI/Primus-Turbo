@@ -15,10 +15,10 @@ import pytest
 from primus_turbo import kernels
 from primus_turbo.common.backend import BackendType
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.pytorch.ops.gemm import defaults, fp8
+from primus_turbo.pytorch.ops.gemm import defaults, fp4, fp8
 
 ARCHS = sorted(m.name for m in pkgutil.iter_modules(defaults.__path__))
-CONTRACTS = {"gemm", *fp8.CONTRACT.values(), "gemm_mxfp4", "gemm_mxfp6"}
+CONTRACTS = {"gemm", *fp8.CONTRACT.values(), fp4.contract_of(False), fp4.contract_of(True), "gemm_mxfp6"}
 # the backends of a technology: what a default Cell's technology must be for its backend to run it
 TECHNOLOGY = {"triton": BackendType.TRITON, "flydsl": BackendType.FLYDSL, "hip": BackendType.TURBO}
 
@@ -48,6 +48,20 @@ def test_every_name_is_a_cell_of_its_architecture_technology_and_contract(arch):
         technology = next((t for t, b in TECHNOLOGY.items() if b is backend), None)
         if technology is not None:
             assert (technology, contract) in here.cells, (arch, contract, backend)
+
+
+def test_the_mxfp4_and_mxfp6_defaults_are_data_and_compute_their_contract_on_gfx950():
+    """hipBLASLt for raw MXFP4 operands, AITER for those in its layout, AITER's MXFP6 GEMM: each listed as computing
+    its contract on gfx950, so that the default runs there and no fallback is needed."""
+    here = defaults.of("gfx950")
+    for contract, backend in (
+        (fp4.contract_of(False), BackendType.HIPBLASLT),
+        (fp4.contract_of(True), BackendType.AITER),
+        ("gemm_mxfp6", BackendType.AITER),
+    ):
+        assert here.backend[contract] is backend
+        assert defaults.library("gfx950", backend.name.lower(), contract)
+    assert not defaults.library("gfx950", "hipblaslt", fp4.contract_of(True))
 
 
 def test_an_architecture_without_a_file_has_the_common_backends_and_no_cell():

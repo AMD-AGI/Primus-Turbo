@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import primus_turbo.common.envs as envs
-from primus_turbo.common import aiter_gemm
 from primus_turbo.common.mxfp6 import mxfp6_pack_layout, mxfp6_pack_sizes, tag_mxfp6_pack
 from primus_turbo.pytorch.core.backend import (
     BackendType,
@@ -30,7 +29,7 @@ from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScalingGranularity,
 )
-from primus_turbo.pytorch.ops.gemm import dispatch, fp6
+from primus_turbo.pytorch.ops.gemm import aiter_gemm, defaults, fp6
 from primus_turbo.pytorch.ops.gemm.dispatch import gemm_fp6, gemm_fp6_into
 from primus_turbo.pytorch.ops.gemm.fp6 import GEMMFP6AITERBackend, GEMMFP6KernelDispatcher
 from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6_impl, gemm_fp6_out_impl
@@ -100,7 +99,7 @@ def test_aiter_is_registered_alone_and_is_the_default():
     assert list(GEMMFP6KernelDispatcher._backends) == [AITER]
     entry = GEMMFP6KernelDispatcher._backends[AITER]
     assert entry.impl is GEMMFP6AITERBackend and not entry.autotune
-    assert dispatch._FP6_DEFAULT is AITER
+    assert defaults.of("gfx950").backend["gemm_mxfp6"] is AITER
 
 
 def test_default_is_aiter_and_is_recorded(stubs):

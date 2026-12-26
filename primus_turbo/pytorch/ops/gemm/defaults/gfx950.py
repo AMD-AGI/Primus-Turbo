@@ -26,5 +26,6 @@ DEFAULTS = Defaults(
         "gemm_mxfp8": frozenset({"hipblaslt"}),
         "gemm_mxfp6": frozenset({"aiter"}),
         "gemm_mxfp4": frozenset({"hipblaslt", "aiter"}),
+        "gemm_mxfp4_preshuffled": frozenset({"aiter"}),
     },
 )

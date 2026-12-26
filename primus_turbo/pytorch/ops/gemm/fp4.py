@@ -7,12 +7,12 @@
 """The MXFP4 GEMM: its two backends, hipBLASLt and AITER, and the dispatcher that has them. ``dispatch.py`` chooses.
 
 The operands come quantized, as packed codes and E8M0 inverse scales, raw or already in AITER's layout
-(``preshuffled``). There is no harness for MXFP4 GEMMs, so no Kernel Cells either: both kernels are of a library.
+(``preshuffled``), two contracts (:func:`contract_of`). There is no harness for MXFP4 GEMMs, so no Kernel Cells either:
+both kernels are of a library.
 """
 
 import torch
 
-from primus_turbo.common.aiter_gemm import aiter_gemm_a4w4
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity, float4_e2m1fn_x2
@@ -24,9 +24,16 @@ from primus_turbo.kernels._dispatch import (
     written_buffer_key,
 )
 from primus_turbo.pytorch.ops.gemm import defaults
+from primus_turbo.pytorch.ops.gemm.aiter_gemm import aiter_gemm_a4w4
 from primus_turbo.pytorch.ops.gemm.request import get_gemm_logical_shape
 
-__all__ = ["FP4_GEMM_MAX_OUT_BYTES", "GEMMFP4KernelDispatcher", "fp4_gemm_out_fits"]
+__all__ = ["FP4_GEMM_MAX_OUT_BYTES", "GEMMFP4KernelDispatcher", "contract_of", "fp4_gemm_out_fits"]
+
+
+def contract_of(preshuffled: bool) -> str:
+    """The contract of MXFP4 operands, its key in ``defaults``: raw E8M0 scales, or scales and ``b`` already in
+    AITER's layout."""
+    return "gemm_mxfp4_preshuffled" if preshuffled else "gemm_mxfp4"
 
 
 _COMMON_SUPPORTED_DTYPES = (
@@ -206,7 +213,7 @@ class GEMMFP4AITERBackend(KernelBackend):
         # TODO: this backend has no beta=1 accumulate epilogue yet.
         supported &= not inplace_add_to_out
         # TODO(ruibin): add gfx1250 support for aiter backend.
-        supported &= defaults.library(arch_of(a.device.index), "aiter", "gemm_mxfp4")
+        supported &= defaults.library(arch_of(a.device.index), "aiter", contract_of(preshuffled))
         supported &= fp4_gemm_out_fits(a, b, out_dtype)
         # check ScalingGranularity
         supported &= granularity in GEMMFP4AITERBackend.SUPPORTED_GRANULARITIES
