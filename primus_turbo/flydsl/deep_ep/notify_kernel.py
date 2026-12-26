@@ -84,9 +84,9 @@ def _make_notify_dispatch(
             barrier_block(barrier_ptrs_res, rank, num_ranks, True, "notify_dispatch/enter")
 
             # peer[rank, t] = tokens we send to t; peer's expert rows likewise
+            tokens_res = create_buffer_resource(NUM_TOKENS_PER_RANK, max_size=True)
+            experts_res = create_buffer_resource(NUM_TOKENS_PER_EXPERT, max_size=True)
             if thread_id < fx.Int32(num_ranks):
-                tokens_res = create_buffer_resource(NUM_TOKENS_PER_RANK, max_size=True)
-                experts_res = create_buffer_resource(NUM_TOKENS_PER_EXPERT, max_size=True)
                 peer = _load_lane_ptr(buffer_ptrs_res, thread_id)
                 if fx.const_expr(full_rank_matrix):
                     for t in range_constexpr(num_ranks):
@@ -99,13 +99,18 @@ def _make_notify_dispatch(
                         rank * fx.Int32(num_ranks) + thread_id,
                         load_i32(tokens_res, thread_id),
                     )
-                for i in range(num_experts_per_rank):
-                    count = load_i32(experts_res, thread_id * fx.Int32(num_experts_per_rank) + fx.Int32(i))
-                    _st_sys(
-                        peer,
-                        fx.Int32(num_ranks * num_ranks) + rank * fx.Int32(num_experts_per_rank) + fx.Int32(i),
-                        count,
-                    )
+            # one (destination rank, expert) count per thread: a per-destination loop makes every
+            # remote store wait for the one before it, which grows with the experts per rank
+            pair = thread_id
+            while pair < fx.Int32(num_ranks * num_experts_per_rank):
+                dst_rank = pair // fx.Int32(num_experts_per_rank)
+                expert = pair % fx.Int32(num_experts_per_rank)
+                _st_sys(
+                    _load_lane_ptr(buffer_ptrs_res, dst_rank),
+                    fx.Int32(num_ranks * num_ranks) + rank * fx.Int32(num_experts_per_rank) + expert,
+                    load_i32(experts_res, pair),
+                )
+                pair = pair + fx.Int32(NOTIFY_THREADS)
             barrier_block(barrier_ptrs_res, rank, num_ranks, False, "notify_dispatch/gathered")
 
             local = _load_ptr(buffer_ptrs_res, rank)
