@@ -16,11 +16,11 @@ FP8 row pack, which the forward GEMM reads, and as its MXFP4 column pack on the 
 ``DelayedScaling`` (``quantize_fp8_tensorwise``: a scale in, the amax raised in place, ``scale_inv`` out), so a caller that
 holds a ``DelayedScalingState`` hands it ``scale`` and ``amax`` as they are and no scale is kept in the op:
 
-  - ``scale`` given (a ready operand): the cast multiplies by ``scale``. With ``pack_col`` one FlyDSL kernel reads ``x`` once,
-    writes the row pack and the column pack and leaves its per-thread abs-max partials, which two small launches fold into
-    ``amax`` and ``scale_inv`` (the composition of ``flydsl_quant_fp8_mxfp4_dual``; a finalize kernel would fold them into
-    the kernel's own launch). Without ``pack_col`` it is ``quantize_fp8`` TENSORWISE with ``amax_out``, as ``gemm_fp8`` casts
-    an operand that needs no column pack.
+  - ``scale`` given (a ready operand): the cast multiplies by ``scale``. With ``pack_col`` one FlyDSL kernel reads ``x`` once and
+    writes the row pack and the column pack; in the same launch each block raises ``amax`` with one atomic max (on the abs bit
+    patterns, so a NaN or an Inf lands in it) and one thread writes ``scale_inv = 1 / scale``, as the HIP cast of ``quantize_fp8``
+    does (``quant_fp8_mxfp4_dual_amax_fold``). Without ``pack_col`` it is ``quantize_fp8`` TENSORWISE with ``amax_out``, as
+    ``gemm_fp8`` casts an operand that needs no column pack.
   - ``scale`` None (an operand that is not ready, or a state that belongs to no recipe): the tensor's own scale, as the dynamic
     ``gemm_fp8`` finds it (``1 / (448 / amax)``); the row pack is that cast and the column pack is
     ``flydsl_quant_mxfp4_h16_col``: today's bits, from two kernels.
@@ -129,15 +129,12 @@ def _fp8_h16_dual(
     if scale is not None and pack_col:
         from primus_turbo.flydsl.quantization import mxfp4_h16_quant_kernel as h16
 
-        # One read of x: the FP8 row pack with ``scale``, the MXFP4 column pack, and one abs-max partial per thread (the
-        # kernel's own ``scale`` argument is the multiplier of the cast, a one-element float32 tensor).
-        x_fp8, col, col_s, partials = h16.flydsl_quant_fp8_mxfp4_dual(x, fp4, fp8, scale.reshape(1))
-        if amax is not None:
-            # The partials are abs bit patterns reinterpreted as float32, so a NaN or an Inf in x lands in amax as such, as
-            # in the cast of ``quantize_fp8``; ``step()`` then refuses the amax.
-            torch.maximum(amax, partials.amax(), out=amax)
-        # ``1 / scale``, which the cast kernel of ``quantize_fp8`` writes as ``scale_inv``; a new tensor, 0-d.
-        return x_fp8, torch.reciprocal(scale).reshape(()), col.view(torch.uint8), col_s.view(torch.uint8)
+        # One read of x and one launch: the FP8 row pack with ``scale`` (the multiplier of the cast), the MXFP4 column pack,
+        # ``amax`` raised by an atomic max of each block's abs-max on the bit patterns (so a NaN or an Inf in x lands in amax as
+        # such, as in the cast of ``quantize_fp8``, and ``step()`` refuses it), and ``1 / scale`` written as ``scale_inv``, as
+        # the cast kernel of ``quantize_fp8`` writes it: a new tensor, 0-d.
+        x_fp8, scale_inv, col, col_s = h16.quant_fp8_mxfp4_dual_amax_fold(x, fp4, fp8, scale, amax)
+        return x_fp8, scale_inv, col.view(torch.uint8), col_s.view(torch.uint8)
     if scale is not None:
         x_fp8, scale_inv = quantize_fp8_tensorwise_pad_impl(x, fp8, k_align=1, scale=scale, amax_out=amax)
         return x_fp8, scale_inv, no_col, no_col.clone()

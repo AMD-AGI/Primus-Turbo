@@ -107,6 +107,39 @@ def test_the_fused_pack_equals_the_two_kernel_route_bit_for_bit(shape, kind):
     assert torch.equal(amax_a, amax_b) and float(amax_a) == float(x.float().abs().amax()), "amax"
 
 
+@pytest.mark.parametrize("record", [True, False], ids=["amax", "no_amax"])
+@pytest.mark.parametrize("shape", SHAPES)
+def test_the_folded_launch_equals_the_partials_and_the_three_launches_it_replaced(shape, record):
+    """The launch that raises the amax and writes ``scale_inv`` itself against the dual kernel with its per-thread partials folded by
+    ``partials.amax()``, ``torch.maximum(out=)`` and ``torch.reciprocal`` (what the op was before the fold): every output bit for bit,
+    with an amax that is already higher in one case and a lower one in another."""
+    from primus_turbo.flydsl.quantization import mxfp4_h16_quant_kernel as h16
+
+    r, c = shape
+    x = _data("outlier", r, c, seed=21)
+    scale = _scale_of(_data("gauss", r, c, seed=22, amp=0.8))
+    top = float(x.float().abs().amax())
+    # the blocks race for the amax: launch each case four times
+    starts = [v for v in (0.0, top / 2, top * 4) for _ in range(4)]
+    for start in starts:
+        amax_a = torch.full((), start, device="cuda")
+        amax_b = amax_a.clone()
+        q, si, col, col_s = h16.quant_fp8_mxfp4_dual_amax_fold(
+            x, float4_e2m1fn_x2, float8_e4m3, scale, amax_a if record else None
+        )
+        rq, rcol, rcol_s, partials = h16.flydsl_quant_fp8_mxfp4_dual(
+            x, float4_e2m1fn_x2, float8_e4m3, scale.reshape(1)
+        )
+        torch.maximum(amax_b, partials.amax(), out=amax_b)
+        assert torch.equal(_u8(q), _u8(rq)), "FP8 codes"
+        assert torch.equal(_u8(col), _u8(rcol)) and torch.equal(_u8(col_s), _u8(rcol_s)), "column pack"
+        assert si.shape == () and torch.equal(si, torch.reciprocal(scale).reshape(())), "scale_inv"
+        if record:
+            assert torch.equal(amax_a, amax_b) and float(amax_a) == max(start, top), "amax"
+        else:
+            assert float(amax_a) == start, "no amax given: the buffer must not move"
+
+
 def test_the_amax_is_raised_never_lowered_and_nan_and_inf_land_in_it():
     r, c = 512, 1024
     x = _data("gauss", r, c, seed=3)
