@@ -66,8 +66,7 @@ SUPPORTED_GPU_ARCHS = ["gfx942", "gfx950", "gfx1250"]
 #
 # A component that needs CK says so in its component.yaml (option: ck).
 #
-# A Cell under kernels/<operator>/<arch>/ is built when <arch> is one of the build's architectures,
-# and a binding guards what it calls of such a Cell with the PRIMUS_TURBO_<ARCH> macro.
+# A Cell under kernels/<operator>/<arch>/ is built when <arch> is one of the build's architectures.
 
 
 def get_submodule_folders():
@@ -158,15 +157,16 @@ def build_kernel_cells(offload_arch_list):
 
 def native_include_dirs():
     """What every native source of the package is compiled with: the repository root (a binding
-    names a Cell's header by its path, primus_turbo/kernels/<operator>/<arch>/<cell>/src/x.h) and
+    names a header of the package by its path, primus_turbo/pytorch/bindings/extensions.h) and
     the components that hold headers, which are included by file name."""
     return [PROJECT_ROOT, *CELL_METADATA.native_include_dirs(PROJECT_ROOT / "primus_turbo")]
 
 
 def kernel_library_sources():
-    """The compile units of libprimus_turbo_kernels: what the components (component.yaml) and the
-    Cells (manifest.yaml) declare as ``sources``, for the architectures and the options of this
-    build. There is no list here: a Cell or a component joins the build by its own manifest."""
+    """The compile units of libprimus_turbo_kernels: what the components (component.yaml) declare as
+    ``sources``, for the architectures and the options of this build. There is no list here: a
+    component joins the build by its own manifest. A Cell is compiled by its own build commands
+    (build_kernel_cells), never into this library."""
     enabled = {"ck": ck_backend_enabled()}
     units = [
         file
@@ -213,10 +213,6 @@ def filter_files_by_arch(files):
     for file in files:
         # Normalize to forward slashes so markers match regardless of platform.
         file_str = str(file).replace(os.sep, "/")
-        # A source under an <arch>/ directory builds when the arch is in the build.
-        arch_dirs = [d for d in file_str.split("/")[:-1] if d in SUPPORTED_GPU_ARCHS]
-        if arch_dirs and f"--offload-arch={arch_dirs[-1]}" not in offload_arch_list:
-            continue
         if file_str.endswith("_gfx942.cu") or file_str.endswith("_gfx942.hip"):
             if enabled_gfx942:
                 filtered_files.append(file)

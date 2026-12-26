@@ -43,9 +43,15 @@ SHAPES = [
     (2048, 4096, 14336),
     (4096, 4096, 4096),
 ]
+# above the claimed range, which the TURBO backend runs too (any_shape in ops/gemm/defaults/gfx950.py)
+ABOVE = [
+    (32768, 256, 4096),
+    (256, 32768, 4096),
+    (256, 256, 32768),
+]
 
 
-@pytest.mark.parametrize("shape", SHAPES + CORNERS, ids=lambda s: "x".join(map(str, s)))
+@pytest.mark.parametrize("shape", SHAPES + CORNERS + ABOVE, ids=lambda s: "x".join(map(str, s)))
 def test_matches_the_reference(shape):
     m, n, k = shape
     result = harness.check(ENTRY, {"m": m, "n": n, "k": k})
@@ -90,6 +96,50 @@ def test_refuses_what_is_outside_the_contract():
         torch.cuda.synchronize()
         if operands[4].dtype == torch.bfloat16:
             assert (operands[4] == 7.0).all(), f"wrote to the output of {what}"
+
+
+@pytest.mark.parametrize(
+    "m, n, k",
+    [(16, 16, 1 << 23), (65536, 16, 65536), (16, 65536, 65536)],
+    ids=["k of 2^23", "m * k of 2^32", "n * k of 2^32"],
+)
+def test_refuses_what_its_32_bit_offsets_do_not_address(m, n, k):
+    """Above the claimed range the entry is the judge: refused, nothing written, and supports agrees."""
+    assert not kernels.supports(CELL)(kernels.request(CELL, {"m": m, "n": n, "k": k}))
+    e4m3, e8m0 = torch.float8_e4m3fn, torch.float8_e8m0fnu
+    a, b = torch.empty((m, k), dtype=e4m3, device="cuda"), torch.empty((n, k), dtype=e4m3, device="cuda")
+    a_scale = torch.empty((m, k // 32), dtype=e8m0, device="cuda")
+    b_scale = torch.empty((n, k // 32), dtype=e8m0, device="cuda")
+    out = torch.full((m, n), 7.0, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="below 2"):
+        ENTRY(a, a_scale, b, b_scale, out)
+    torch.cuda.synchronize()
+    assert (out == 7.0).all()
+
+
+def test_a_call_captured_into_a_cuda_graph_keeps_its_workspace():
+    """The scale workspace of a captured call is the graph's: larger calls made between replays do not take it."""
+    small = harness.inputs({"m": 256, "n": 256, "k": 512}, seed=1)
+    large = harness.inputs({"m": 4096, "n": 4096, "k": 4096}, seed=2)
+    out = torch.empty((256, 256), dtype=torch.bfloat16, device="cuda")
+    large_out = torch.empty((4096, 4096), dtype=torch.bfloat16, device="cuda")
+    ENTRY(*small, out)  # loaded before the capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ENTRY(*small, out)
+    reference = harness.reference(*small)
+    for _ in range(3):
+        out.zero_()
+        ENTRY(*large, large_out)
+        graph.replay()
+        torch.cuda.synchronize()
+        checks, metrics = harness.compare(out, reference)
+        assert all(checks.values()), metrics
+
+
+def test_supports_takes_what_is_just_below_those_limits():
+    for m, n, k in ((16, 16, (1 << 23) - 128), (65520, 16, 65536), (16, 65520, 65536)):
+        assert kernels.supports(CELL)(kernels.request(CELL, {"m": m, "n": n, "k": k})), (m, n, k)
 
 
 def test_supports_agrees_with_the_kernel():

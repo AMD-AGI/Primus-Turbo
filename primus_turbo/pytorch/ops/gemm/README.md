@@ -79,7 +79,8 @@ The pinned Kernel Cell gemm/gfx950/bf16_nt_hipkittens cannot handle this call: i
 What this package adds to those rules is small:
 
 - **The defaults** are in `defaults/<arch>.py`, data only: per contract the backend that runs it, the Cell that a backend
-  without a kernel of its own runs (TRITON its four Triton Cells, FLYDSL on gfx1250 its two), which libraries compute
+  without a kernel of its own runs (TRITON its four Triton Cells, FLYDSL on gfx1250 its two, TURBO on gfx950 its MXFP8
+  Cell) and whether it runs it above the shapes its manifest claims (`any_shape`), which libraries compute
   a contract right there, and the contracts with one kernel. bf16, fp16 and fp32 run hipBLASLt. FP8 follows the scales:
   hipBLASLt for one per tensor and for MXFP8, Triton per row and per block. MXFP6 runs AITER; MXFP4 hipBLASLt, or AITER
   for operands already in its layout. gfx1250 has one MXFP8 kernel, a FlyDSL Cell. A new architecture without a file

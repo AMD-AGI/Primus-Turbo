@@ -42,15 +42,15 @@ GPU_ARCHS=gfx942 pip install --no-build-isolation -e . -v
 | You changed | Rebuild needed? |
 |-------------|-----------------|
 | Python / Triton (`primus_turbo/**.py`) | No (editable install picks it up immediately) |
-| C++ / HIP (any `.cu`, `.cpp`, `.h`, `.cuh` under `primus_turbo/`), a `sources` list in a manifest, or an op schema in `bindings_pytorch.cpp` | Yes: re-run the editable install command |
+| C++ / HIP (any `.cu`, `.cpp`, `.h`, `.cuh` under `primus_turbo/`), a `sources` list in a `component.yaml`, or an op schema in `bindings_pytorch.cpp` | Yes: re-run the editable install command (a native Cell alone: `python -m primus_turbo.kernels build <kernel-id>`) |
 
-Arch-specialized sources are filtered by path: a unit under an `<arch>/` directory (a Cell's), or named `*_gfx942.{cu,hip}` / `*_gfx950.{cu,hip}`, compiles only when that arch is in `GPU_ARCHS` (see `setup.py: filter_files_by_arch`). `python -m primus_turbo.kernels check` (pre-commit) reports a name that spells an architecture any other way. No list of an architecture's kernels exists: `python -m primus_turbo.kernels list --arch gfx1250` reads the manifests.
+Arch-specialized sources are filtered by path: a native Cell under an `<arch>/` directory is built (`setup.py: build_kernel_cells`), and a unit named `*_gfx942.{cu,hip}` / `*_gfx950.{cu,hip}` compiled (`setup.py: filter_files_by_arch`), only when that arch is in `GPU_ARCHS`. `python -m primus_turbo.kernels check` (pre-commit) reports a name that spells an architecture any other way. No list of an architecture's kernels exists: `python -m primus_turbo.kernels list --arch gfx1250` reads the manifests.
 
 ### Build artifacts (3 layers, kernel lib decoupled from frontends)
 
 | Artifact | Source | Notes |
 |----------|--------|-------|
-| `libprimus_turbo_kernels.so` | the `sources` of every Cell (`manifest.yaml`) and component (`component.yaml`) | All HIP/CK/hipBLASLt/turbo kernels, frontend-agnostic; no source list in `setup.py` |
+| `libprimus_turbo_kernels.so` | the `sources` of every component (`component.yaml`) | The CK and hipBLASLt launchers and the other HIP components, frontend-agnostic; no source list in `setup.py` |
 | `primus_turbo.pytorch._C` | `primus_turbo/pytorch/bindings/` | PyTorch bindings, links the `.so` above |
 | `primus_turbo.jax._C` | `primus_turbo/jax/bindings/` | JAX bindings (`PRIMUS_TURBO_FRAMEWORK=JAX`) |
 

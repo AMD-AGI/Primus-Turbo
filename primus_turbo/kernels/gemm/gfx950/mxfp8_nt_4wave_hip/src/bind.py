@@ -9,16 +9,19 @@ operands and an ``out`` that is overwritten, for ``gemm_nt`` of ``gemm.cu``::
 
     int32_t gemm_nt(const void *a, const void *b, void *out, const void *a_scale, const void *b_scale,
                     int64_t m, int64_t n, int64_t k, int32_t a_format, int32_t b_format,
-                    int32_t out_precision, void *stream, char *error, int64_t error_size);
+                    int32_t out_precision, void *workspace, int64_t workspace_bytes, void *stream,
+                    char *error, int64_t error_size);
 
 ``a`` ``[m, k]`` and ``b`` ``[n, k]`` are dense row-major FP8 device buffers, ``a_scale`` ``[m, k / 32]`` and
 ``b_scale`` ``[n, k / 32]`` dense row-major E8M0 device buffers, ``out`` a preallocated ``[m, n]``. ``a_format`` and
-``b_format`` are 0 (E4M3) or 1 (E5M2), ``out_precision`` 0 (bf16) or 1 (fp16). The work is enqueued on ``stream``, on
-the calling thread's current device, and not synchronized. It returns 0, or, with a message in ``error`` and nothing
-written, 1 for an invalid argument and 2 for a call outside the contract (both become ``ValueError``, as a Python entry
-raises), any other value for a failure at run time (``RuntimeError``).
+``b_format`` are 0 (E4M3) or 1 (E5M2), ``out_precision`` 0 (bf16) or 1 (fp16). ``workspace`` holds the preshuffled
+scales, ``4 * (m + n) * k / 32`` bytes. The work is enqueued on ``stream``, on the calling thread's current device, and
+not synchronized. It returns 0, or, with a message in ``error`` and nothing written, 1 for an invalid argument and 2
+for a call outside the contract (both become ``ValueError``, as a Python entry raises), any other value for a failure
+at run time (``RuntimeError``).
 
-The binding checks the tensors (``ValueError``, nothing written) and passes their addresses and torch's current stream.
+The binding checks the tensors (``ValueError``, nothing written) and passes their addresses, a workspace allocated for
+the call by torch on its current stream, and that stream; so a call captured into a CUDA graph keeps its own.
 """
 
 import ctypes
@@ -54,8 +57,8 @@ def _call(label, function):
 
 def bind(function, name):
     function.restype = ctypes.c_int32
-    function.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 3
-    function.argtypes += [ctypes.c_int32] * 3 + [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int64]
+    function.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int64] * 3 + [ctypes.c_int32] * 3
+    function.argtypes += [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int64]
     label, e8m0 = f"{KERNEL} (NT)", torch.float8_e8m0fnu
     call = _call(label, function)
 
@@ -82,7 +85,12 @@ def bind(function, name):
             )
         scales = a_scale.data_ptr(), b_scale.data_ptr()
         formats = FORMATS[a.dtype], FORMATS[b.dtype]
-        call(a.device, a.data_ptr(), b.data_ptr(), out.data_ptr(), *scales, m, n, k, *formats, OUT[out.dtype])
+        workspace = torch.empty(4 * (m + n) * (k // BLOCK), dtype=torch.uint8, device=a.device)
+        call(
+            a.device,
+            *(a.data_ptr(), b.data_ptr(), out.data_ptr(), *scales, m, n, k, *formats, OUT[out.dtype]),
+            *(workspace.data_ptr(), workspace.numel()),
+        )
 
     fn.__name__ = "gemm_mxfp8_nt"
     return fn
