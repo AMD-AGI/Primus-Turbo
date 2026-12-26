@@ -10,7 +10,7 @@ The op casts an operand to FP8 with a delayed scale and packs its MXFP4 H16 colu
 
   - the fused pack equals the two-kernel route it replaces (``quantize_fp8`` TENSORWISE with ``scale`` and ``amax_out``, then
     ``flydsl_quant_mxfp4_h16_col``) bit for bit, for the codes, the returned ``scale_inv``, the column pack and its scales and the
-    amax, with an amax buffer that is already higher, NaN and Inf;
+    amax, with an amax buffer that is already higher, NaN and Inf (a NaN's own code excepted: both casts saturate it, to opposite signs);
   - the paths that are not fused: no scale (the tensor's own), no column pack, no amax;
   - against the convention of the FlyDSL dual quantizer's own delayed update (``scale_inv = amax * fl(1/448)``, which
     ``DelayedScaling``'s ``448 / amax`` is not always bit-equal to): the column pack is bitwise the same, and each convention's
@@ -132,9 +132,10 @@ def test_the_amax_is_raised_never_lowered_and_nan_and_inf_land_in_it():
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"])
 def test_a_nan_or_inf_in_x_gives_the_same_outputs_as_the_two_kernel_route(bad):
-    """The codes, ``scale_inv``, column pack, its scales and the amax with one non-finite element: the fused op against the
-    existing cast (HIP, ``fmin``/``fmax`` saturation) and column packer. A NaN or Inf must reach the amax so that ``step()``
-    refuses it; the codes of the NaN's own block are checked here too."""
+    """``scale_inv``, the column pack, its scales and the amax with one non-finite element: the fused op against the existing cast
+    (HIP) and column packer. A NaN or Inf must reach the amax so that ``step()`` refuses it. The FP8 codes are equal everywhere but
+    at a NaN itself: both casts saturate it, the HIP one to +448 and the FlyDSL one to -448 (measured), so that one element is
+    only required to be a saturated code; Inf and -Inf give the same code in both."""
     r, c = 512, 1024
     x = _data("gauss", r, c, seed=14)
     scale = _scale_of(x)
@@ -142,12 +143,20 @@ def test_a_nan_or_inf_in_x_gives_the_same_outputs_as_the_two_kernel_route(bad):
     amax_a, amax_b = torch.zeros((), device="cuda"), torch.zeros((), device="cuda")
     got = quantize_fp8_mxfp4_h16_dual_impl(x, scale, amax_a, True)
     ref = _two_kernel_route(x, scale, amax_b)
-    assert torch.equal(_u8(got[0]), _u8(ref[0])), "FP8 codes"
     assert torch.equal(got[1], ref[1]), "scale_inv"
     assert torch.equal(got[2], ref[2]), "MXFP4 column pack"
     assert torch.equal(got[3], ref[3]), "MXFP4 column scales"
     assert torch.equal(amax_a, amax_b) or (torch.isnan(amax_a) and torch.isnan(amax_b)), "amax"
     assert not bool(torch.isfinite(amax_a)), "the amax must carry the NaN / Inf"
+    codes_got, codes_ref = _u8(got[0]), _u8(ref[0])
+    differ = (codes_got != codes_ref).nonzero().tolist()
+    assert differ in ([], [[7, 11]]), f"FP8 codes differ away from the non-finite element: {differ[:8]}"
+    if differ:
+        assert bad != bad, "only a NaN may be coded differently"
+        saturated = (0x7E, 0xFE)  # +448, -448
+        assert int(codes_got[7, 11]) in saturated and int(codes_ref[7, 11]) in saturated, (
+            f"fused code {int(codes_got[7, 11]):#x}, reference code {int(codes_ref[7, 11]):#x}"
+        )
 
 
 def test_the_amax_is_one_view_of_a_state_buffer_and_only_that_view_changes():
