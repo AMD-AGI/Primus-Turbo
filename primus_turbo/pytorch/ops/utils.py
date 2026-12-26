@@ -88,8 +88,9 @@ def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu
         ]
         raise NotImplementedError(
             f"{who}: gfx1250's MXFP8 wgrad adds into a main_grad that is bf16 or fp32, contiguous and 16-byte "
-            f"aligned, on its FlyDSL kernels without a per-op auto-tune request; got (dtype, contiguous, "
-            f"data_ptr % 16) {got}. mx_wgrad_accum_supported tells; without the fuse pattern the wgrad is returned."
+            f"aligned, on its FlyDSL kernels (the grouped GEMM's without a per-op auto-tune request); got (dtype, "
+            f"contiguous, data_ptr % 16) {got}. mx_wgrad_accum_supported tells; without the fuse pattern the wgrad "
+            "is returned."
         )
     return MX_A, MX_B, MX_W
 

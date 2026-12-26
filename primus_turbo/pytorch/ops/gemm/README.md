@@ -88,8 +88,12 @@ What this package adds to those rules is small:
 - **How a call reads in the words of a harness** is `CELLS` in `bf16.py` and `fp8.py`: architecture, layout, precision, shape,
   and the form (adding into `out`, the dtype of `out`, a transposed `out`, the operand format). Which Cell takes it is
   their manifests' answer alone, for a default Cell as for any other, so a new one changes no file here. The words are
-  worked out once per call (`_dispatch_cells.Worded`). MXFP6 and MXFP4 have no harness
-  and therefore no Cells.
+  worked out once per call (`_dispatch_cells.Worded`). An accumulation that may replace `out` instead
+  (`gemm_fp8_add(may_store=True)`, the first fused wgrad of a step) is worded that way first, for the Cells that take
+  it. MXFP6 and MXFP4 have no harness and therefore no Cells.
+- **What a front end asks before it quantizes** is answered from the same manifests: `mxfp8_operand_format`, the
+  operand format of the Cell that the MXFP8 GEMM runs (the one it quantizes into), and `adds_mx_into`, whether that
+  Cell adds into a given `out`.
 - **What a call must satisfy, whoever runs it**, is checked before the choice (`fp6.check`). **What one backend cannot
   do** is its `can_handle`, and its `why_not` for the message. What one Cell cannot do is in that Cell.
 

@@ -8,6 +8,7 @@ from typing import Optional, Tuple, Union
 
 import torch
 
+from primus_turbo.kernels.quantization import dispatch as quantization_dispatch
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
     Float4QuantConfig,
@@ -21,7 +22,6 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensorPair,
     check_quantized_tensor,
 )
-from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.ops.gemm import dispatch
 from primus_turbo.pytorch.ops.gemm.request import get_gemm_logical_shape
 from primus_turbo.pytorch.ops.quantization import quantize_fp4_with_trans
@@ -526,10 +526,10 @@ def gemm_fp4(
         - E2M1_X2
 
     torch.compile: a call on plain bf16 / fp16 tensors with a bf16 / fp16 output, without
-    ``fuse_bgrad_accum_pattern`` or ``use_gradient_sr`` and off gfx1250, is traced into the
-    caller's graph (preshuffled operands included). Every other call (``QuantizedTensor`` /
-    ``QuantizedTensorPair`` inputs, fused gradient accumulation, stochastic rounding, gfx1250,
-    other dtypes) runs outside it, as a graph break.
+    ``fuse_bgrad_accum_pattern`` or ``use_gradient_sr`` and on a GPU the FlyDSL dual quantize runs on
+    (not gfx1250), is traced into the caller's graph (preshuffled operands included). Every other call
+    (``QuantizedTensor`` / ``QuantizedTensorPair`` inputs, fused gradient accumulation, stochastic
+    rounding, gfx1250, other dtypes) runs outside it, as a graph break.
 
     Example::
 
@@ -554,14 +554,14 @@ def gemm_fp4(
         and config.granularity == ScalingGranularity.MX_BLOCKWISE
         and fuse_bgrad_accum_pattern is None
         and not config.use_gradient_sr
-        and not is_gfx1250()
+        and quantization_dispatch.flydsl_dual_runs()
         and a.dtype in half
         and b.dtype in half
         and (out_dtype or torch.promote_types(a.dtype, b.dtype)) in half
     ):
         # On plain tensors without stochastic rounding the MX path builds no QuantizedTensor: its quantizes and GEMMs
         # are registered ops (the FlyDSL dual quantize under compile, the HIP one, gemm_fp4_impl), so it stays in the
-        # caller's graph.
+        # caller's graph, on a GPU the FlyDSL dual quantize runs on.
         return _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
     return _gemm_fp4_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
 

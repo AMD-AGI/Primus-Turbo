@@ -174,6 +174,13 @@ The entries after this section are of `main`; the operators of the branch are in
   `primus_turbo/pytorch/ops/gemm/aiter_gemm.py`, beside the two backends that use it.
 - Fixed: the hipBLASLt backend of `gemm_fp8` took calls its binding refuses: TT, NN with a transposed output, and
   operands that are not contiguous. They raised at run time, and now another backend runs them.
+- `gemm_fp8` with MX_BLOCKWISE quantizes into the operand format of the Cell that the MXFP8 GEMM runs
+  (`dispatch.mxfp8_operand_format`, from its manifest) instead of asking whether the GPU is gfx1250, and
+  `mx_wgrad_accum_supported` reads what that Cell takes. On gfx1250 its GEMMs run through the custom ops and the
+  dispatcher, as on every other GPU: the direct call of the FlyDSL Cell is gone, and the first fused wgrad of a step
+  that replaces an fp32 `main_grad` (`PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`) is a form of the dispatched call. A
+  per-op auto-tune request no longer makes that wgrad refuse a `main_grad`: the dense tuner times on a scratch
+  buffer.
 
 ### New features
 
