@@ -870,8 +870,7 @@ class GroupedGEMMVariableKSegmentsKernelDispatcher(AutoKernelDispatcher):
 _torch_custom_op_wrapper = torch.library.custom_op
 
 
-@_torch_custom_op_wrapper("primus_turbo::grouped_gemm_impl", mutates_args=(), device_types="cuda")
-def grouped_gemm_impl(
+def grouped_gemm_eager(
     a: torch.Tensor,
     b: torch.Tensor,
     group_lens: torch.Tensor,
@@ -901,6 +900,13 @@ def grouped_gemm_impl(
     out = GroupedGEMMKernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
     out = grouped_gemm_output_tail_kernel(out, group_offs)
     return out
+
+
+# The custom op (what torch.compile traces). Eager callers inside an autograd.Function may call
+# grouped_gemm_eager directly, without the op's dispatcher round trip on every call.
+grouped_gemm_impl = _torch_custom_op_wrapper(
+    "primus_turbo::grouped_gemm_impl", mutates_args=(), device_types="cuda"
+)(grouped_gemm_eager)
 
 
 @_torch_custom_op_wrapper("primus_turbo::grouped_gemm_variable_k_impl", mutates_args=(), device_types="cuda")
