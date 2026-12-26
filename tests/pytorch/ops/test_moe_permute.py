@@ -23,6 +23,9 @@ from tests.pytorch.ref.permuatation_ref import (
 )
 from tests.pytorch.test_utils import get_tolerances
 
+# Shared by every architecture; the marker also runs it on gfx1250 (tests/conftest.py).
+pytestmark = pytest.mark.gfx1250
+
 BACKENDS = [BackendType.TRITON, BackendType.TURBO]
 
 
@@ -1063,3 +1066,89 @@ def test_moe_permute_quantize_empty_input(pad_multiple):
     )
     assert isinstance(got, QuantizedTensor)
     assert got.shape == (0, 256) and got.qdata.shape == (0, 256)
+
+
+# --- HIP permute / unpermute against an exact reference, bit for bit ---
+# Hidden sizes cover gfx1250's register-resident forms (every pack count they take) and the chunked
+# kernels; a worst-case receive buffer has rows past num_dispatched_tokens.
+
+
+def _exact_permute_reference(x, probs, row_id_map, num_tokens, num_experts, num_permuted):
+    """Permuted tokens / probs as the kernels write them: each routed row a copy of its token's row (its
+    prob), every other row (padding, dropped) zero."""
+    rows = row_id_map[:num_tokens].long()
+    n_routed = rows[:, 2 * num_experts]
+    out = torch.zeros(num_permuted, x.shape[1], dtype=x.dtype, device=x.device)
+    out_p = torch.zeros(num_permuted, dtype=probs.dtype, device=x.device)
+    for idx in range(int(n_routed.max())):
+        dst = rows[:, idx]
+        live = (idx < n_routed) & (dst > 0)
+        tok = live.nonzero(as_tuple=True)[0]
+        out[dst[tok] - 1] = x[tok]
+        out_p[dst[tok] - 1] = probs[tok, rows[tok, num_experts + idx]]
+    return out, out_p
+
+
+def _exact_unpermute_reference(perm, pprobs, row_id_map, num_tokens, num_experts, probs_width):
+    """Each token's routed rows summed in fp32 in row_id_map order, rounded once; its probs scattered back."""
+    rows = row_id_map[:num_tokens].long()
+    n_routed = rows[:, 2 * num_experts]
+    acc = torch.zeros(num_tokens, perm.shape[1], dtype=torch.float32, device=perm.device)
+    probs = torch.zeros(num_tokens, probs_width, dtype=pprobs.dtype, device=perm.device)
+    for idx in range(int(n_routed.max())):
+        src = rows[:, idx]
+        live = (idx < n_routed) & (src > 0)
+        acc += torch.where(live[:, None], perm[torch.where(live, src - 1, 0)].float(), 0.0)
+        tok = live.nonzero(as_tuple=True)[0]
+        probs[tok, rows[tok, num_experts + idx]] = pprobs[src[tok] - 1]
+    return acc.to(perm.dtype), probs
+
+
+@pytest.mark.parametrize("hidden_size", [512, 1024, 2048, 4096, 7168, 8192])
+@pytest.mark.parametrize("pad_multiple", [0, 16])
+@pytest.mark.parametrize("worst_case_buffer", [False, True])
+def test_turbo_permute_unpermute_bitwise(hidden_size, pad_multiple, worst_case_buffer):
+    from primus_turbo.pytorch.kernels.moe.moe_permute_impl import TurboBackend
+
+    num_tokens, num_experts, num_topk = 1500, 16, 8
+    rows = num_tokens + 300 if worst_case_buffer else num_tokens
+    g = torch.Generator(device="cuda").manual_seed(hidden_size + pad_multiple)
+    experts = torch.rand(rows, 64, generator=g, device="cuda").topk(num_topk, dim=-1).indices - 24
+    topk = torch.where((experts >= 0) & (experts < num_experts), experts, -1).to(torch.int64)
+    # every received token has a local expert (an expert-parallel receive buffer holds only those)
+    topk[:, 0] = torch.randint(0, num_experts, (rows,), generator=g, device="cuda")
+    topk[:, 1:] = torch.where(topk[:, 1:] == topk[:, :1], -1, topk[:, 1:])
+    topk[num_tokens:] = -1
+    x = torch.randn(rows, hidden_size, generator=g, device="cuda").to(torch.bfloat16)
+    probs = torch.rand(rows, num_topk, generator=g, device="cuda")
+    row_id_map, tokens_per_expert, _, num_dispatched = (
+        torch.ops.primus_turbo_cpp_extension.permute_preprocessing(
+            topk, num_experts, num_topk, pad_multiple, -1, num_topk
+        )
+    )
+    num_permuted = int(tokens_per_expert.sum())
+
+    perm, _, pprobs = TurboBackend.permute(
+        x,
+        row_id_map,
+        num_dispatched,
+        num_permuted,
+        num_experts,
+        hidden_size,
+        pad_multiple,
+        None,
+        probs,
+        0,
+        False,
+        num_topk,
+    )
+    want, want_p = _exact_permute_reference(x, probs, row_id_map, num_tokens, num_experts, num_permuted)
+    assert torch.equal(perm, want)
+    assert torch.equal(pprobs, want_p)
+
+    unp, unp_p = TurboBackend.unpermute(
+        perm, row_id_map, num_dispatched, rows, num_experts, hidden_size, pprobs, num_topk, None
+    )
+    want_u, want_up = _exact_unpermute_reference(perm, pprobs, row_id_map, num_tokens, num_experts, num_topk)
+    assert torch.equal(unp[:num_tokens], want_u)
+    assert torch.equal(unp_p[:num_tokens], want_up)
