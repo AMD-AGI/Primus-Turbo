@@ -7,10 +7,11 @@
 """GroupedGemmFunc calls the grouped GEMM implementation directly in eager and the custom op under torch.compile:
 both give the same bits, forward and backward."""
 
+import importlib
+
 import pytest
 import torch
 
-import primus_turbo.pytorch.ops.grouped_gemm as grouped_gemm_ops
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
     grouped_gemm_eager,
     grouped_gemm_impl,
@@ -18,6 +19,8 @@ from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
 from primus_turbo.pytorch.ops import grouped_gemm
 
 pytestmark = pytest.mark.gfx1250
+# the module, not the grouped_gemm function primus_turbo.pytorch.ops exports under the same name
+grouped_gemm_ops = importlib.import_module("primus_turbo.pytorch.ops.grouped_gemm")
 
 
 def _inputs(seed=0, G=8, M=2048, N=512, K=256):
