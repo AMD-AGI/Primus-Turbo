@@ -67,8 +67,7 @@ SHARD_ROWS_MULTIPLE = MXFP4_BLOCK_SIZE
 
 def fp8_h16_shard_unsupported(n: int, k: int, world: int) -> Optional[str]:
     """Why an ``[n, k]`` weight cannot be pre-quantized for the tensorwise FP8 forward with an MXFP4 H16 backward over ``world`` FSDP2 shards, or
-    ``None``: ``n`` and ``k`` multiples of 256, ``n`` split evenly, and a shard of whole 32-row MX blocks (the payloads are uint8: scale rows of
-    ``ns / 32`` bytes of any length need a one-pass copy-out). This is the one place a framework asks whether a weight takes the pre-quantized
+    ``None``: ``n`` and ``k`` multiples of 256, ``n`` split evenly, and a shard of whole 32-row MX blocks. This is the one place a framework asks whether a weight takes the pre-quantized
     gather. Plain arithmetic."""
     if world < 1:
         return f"world size must be positive, got {world}"
