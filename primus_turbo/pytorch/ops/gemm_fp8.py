@@ -25,7 +25,6 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingStrategy,
     check_mxfp4_support,
     check_mxfp8_support,
-    float4_e2m1fn_x2,
 )
 from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensor,
@@ -46,6 +45,7 @@ from primus_turbo.pytorch.kernels.gemm.gemm_mxfp4_h16_bwd_impl import (
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp8_h16_impl import (
     fp8_h16_operands_error,
+    quantize_fp8_mxfp4_h16_dual_impl,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp8_impl
 from primus_turbo.pytorch.ops.gemm_fp4 import _FP4_RECIPES, _fp4_mx_backward
@@ -1052,25 +1052,17 @@ class FP8GemmMXFunction(torch.autograd.Function):
         )
 
 
-def _mxfp4_h16_col_pack(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``x [R, C]`` (bf16) -> its MXFP4 column pack on the 16-point Hadamard, ``(col [C, R/2], col_s [C, R/32])``: the uint8
-    bytes of the pack that the backward GEMMs read."""
-    from primus_turbo.flydsl.quantization import mxfp4_h16_quant_kernel as h16
-
-    col, col_s = h16.flydsl_quant_mxfp4_h16_col(x, float4_e2m1fn_x2)
-    return col.view(torch.uint8), col_s.view(torch.uint8)
-
-
 class FP8GemmTensorMXFP4BwdFunction(torch.autograd.Function):
     """``out = x @ w.T``: a tensorwise FP8 forward (E4M3, one scale per operand) and an MXFP4 backward on the 16-point
     Hadamard (the "h16_all" recipe: the output gradient, the weight and the activation, each rotated along its contraction
     axis, 1x32 blocks, E8M0 scales, round to nearest).
 
-    The two operands are cast exactly as ``FP8GemmTensorFunction`` casts its own (``_quantize_tensorwise_operand``) with the
-    input and weight slots of a ``ForwardDelayedScalingState``: with the stored scale once the operand is ready, measuring
-    its own amax until then, recording the amax of what it casts for the recipe's next ``step()``. The output-gradient
-    slot of the state is not read: the backward casts no gradient in FP8. M is zero-padded to 256 rows before the casts and
-    the output is sliced back, so the padded rows cost no amax and the activation's column pack covers them as zeros.
+    Each operand is cast and packed by ``quantize_fp8_mxfp4_h16_dual_impl`` with the input or the weight slot of a
+    ``ForwardDelayedScalingState``, as ``FP8GemmTensorFunction`` casts its own: with the stored scale once the operand is
+    ready (one fused FP8 row pack and MXFP4 column pack), measuring its own amax until then, recording the amax of what it
+    casts for the recipe's next ``step()``. The output-gradient slot of the state is not read: the backward casts no gradient
+    in FP8. M is zero-padded to 256 rows before the casts and the output is sliced back, so the padded rows cost no amax and
+    the activation's column pack covers them as zeros.
 
     Saved for the backward: the two column packs (the weight's for the data gradient, the activation's for the weight
     gradient), each made only for the gradient that reads it (``ctx.needs_input_grad``), and none without a backward.
@@ -1095,9 +1087,16 @@ class FP8GemmTensorMXFP4BwdFunction(torch.autograd.Function):
         mp = _padded_rows(m)
         x = _pad_rows(x.contiguous(), mp)
         w = w.contiguous()
-        fwd_dtype = _get_fp8_dtype(config.format, True)
-        x_fp8, x_scale_inv = _quantize_tensorwise_operand(x, fwd_dtype, config, scale_x, amax_x, ready_x)
-        w_fp8, w_scale_inv = _quantize_tensorwise_operand(w, fwd_dtype, config, scale_w, amax_w, ready_w)
+        # the weight's column pack feeds the data gradient and the activation's the weight gradient
+        pack_w = want_grad and ctx.needs_input_grad[0]
+        pack_x = want_grad and ctx.needs_input_grad[1]
+        # a ready operand casts with the state's scale; one that is not casts with its own and records its amax beside it
+        x_fp8, x_scale_inv, x_col, x_col_s = quantize_fp8_mxfp4_h16_dual_impl(
+            x, scale_x if ready_x else None, amax_x, pack_x
+        )
+        w_fp8, w_scale_inv, w_col, w_col_s = quantize_fp8_mxfp4_h16_dual_impl(
+            w, scale_w if ready_w else None, amax_w, pack_w
+        )
         out = gemm_fp8_impl(
             x_fp8,
             x_scale_inv,
@@ -1113,9 +1112,6 @@ class FP8GemmTensorMXFP4BwdFunction(torch.autograd.Function):
         if mp != m:
             out = out[:m]
         if want_grad:
-            empty = out.new_empty((0,), dtype=torch.uint8)
-            w_col, w_col_s = _mxfp4_h16_col_pack(w) if ctx.needs_input_grad[0] else (empty, empty)
-            x_col, x_col_s = _mxfp4_h16_col_pack(x) if ctx.needs_input_grad[1] else (empty, empty)
             ctx.save_for_backward(w_col, w_col_s, x_col, x_col_s)
         return out
 

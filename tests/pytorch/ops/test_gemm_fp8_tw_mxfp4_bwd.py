@@ -185,25 +185,36 @@ def test_the_grouped_ops_refuse_the_new_combination(op):
 
 
 class _Ops:
-    """The kernels the route reaches, stubbed on the CPU, and a record of every call. The cast raises its ``amax_out``
-    to the abs-max in place, as the real cast does."""
+    """The kernels the route reaches, stubbed on the CPU, and a record of every call. The pack raises its ``amax`` to the
+    abs-max in place, as the real op does, with a scale or without."""
 
     def __init__(self, monkeypatch):
         self.calls = []
-        monkeypatch.setattr(fp8_ops, "quantize_fp8", self.cast)
+        monkeypatch.setattr(fp8_ops, "quantize_fp8_mxfp4_h16_dual_impl", self.dual)
         monkeypatch.setattr(fp8_ops, "gemm_fp8_impl", self.gemm)
-        monkeypatch.setattr(fp8_ops, "_mxfp4_h16_col_pack", self.col)
         monkeypatch.setattr(fp8_ops, "gemm_mxfp4_h16_bwd_impl", self.bwd)
 
     def named(self, name):
         return [c for c in self.calls if c[0] == name]
 
-    def cast(self, x, dtype, granularity, *, scale=None, amax_out=None, **kwargs):
-        self.calls.append(("cast", tuple(x.shape), scale, amax_out))
-        if amax_out is not None:
-            amax_out.copy_(torch.maximum(amax_out, x.detach().abs().amax().float()))
+    def dual(self, x, scale, amax, pack_col):
+        """One operand: a cast (``("cast", shape, scale, amax)``) and, when asked, its column pack (``("col", shape)``)."""
+        self.calls.append(("cast", tuple(x.shape), scale, amax))
+        if amax is not None:
+            amax.copy_(torch.maximum(amax, x.detach().abs().amax().float()))
         scale_inv = torch.ones(()) if scale is None else 1.0 / scale
-        return torch.zeros(x.shape, dtype=float8_e4m3), scale_inv
+        q = torch.zeros(x.shape, dtype=float8_e4m3)
+        if not pack_col:
+            empty = torch.zeros(0, dtype=torch.uint8)
+            return q, scale_inv, empty, empty.clone()
+        self.calls.append(("col", tuple(x.shape)))
+        r, c = x.shape
+        return (
+            q,
+            scale_inv,
+            torch.zeros(c, r // 2, dtype=torch.uint8),
+            torch.zeros(c, r // 32, dtype=torch.uint8),
+        )
 
     def gemm(self, a, a_si, trans_a, b, b_si, trans_b, out_dtype, trans_c, *, granularity, default_backend):
         self.calls.append(
@@ -375,8 +386,9 @@ def test_the_casts_see_the_scales_and_amaxes_of_the_state_call_by_call(host_gfx9
         prev_amax = state.amax[0].clone()
         recipe.step()
         assert state.ready and recipe._waiting == [] and recipe._ready_poll is None
-    # the first call casts dynamically (no scale passed, the amax recorded beside the cast), the next two with the scale
-    assert seen == [(False, False, False, False)] + [(True, True, True, True)] * 2
+    # the first call casts dynamically (no scale passed, the amax given to be recorded beside the cast), the next two with
+    # the scale
+    assert seen == [(False, True, False, True)] + [(True, True, True, True)] * 2
 
 
 def test_the_output_gradient_slot_is_never_passed_to_a_cast_or_changed(host_gfx950, monkeypatch):
@@ -424,9 +436,9 @@ def test_a_ready_operand_that_does_not_record_this_step_passes_no_amax(host_gfx9
         _gemm(_t(256, 512), _t(256, 512), state)
         seen.append([(c[2] is not None, c[3] is not None) for c in ops.named("cast")])
         recipe.step()
-    # (scale passed, amax passed): the first call is dynamic, the second is ready and the interval skips its record, the
-    # third records
-    assert seen == [[(False, False)] * 2, [(True, False)] * 2, [(True, True)] * 2]
+    # (scale passed, amax passed): the first call is dynamic and records, the second is ready and the interval skips its
+    # record, the third records
+    assert seen == [[(False, True)] * 2, [(True, False)] * 2, [(True, True)] * 2]
 
 
 # ── the autograd function on the stubbed ops ──────────────────────────────────────────────────────────────────
@@ -449,7 +461,7 @@ def test_forward_pads_m_casts_the_padded_activation_and_slices_back(host_gfx950,
 @pytest.mark.parametrize(
     "wants, packs",
     [
-        ((True, True), [("col", (256, 512)), ("col", (512, 512))]),
+        ((True, True), [("col", (512, 512)), ("col", (256, 512))]),
         ((True, False), [("col", (256, 512))]),
         ((False, True), [("col", (512, 512))]),
     ],
@@ -461,7 +473,9 @@ def test_backward_packs_only_what_it_reads_and_returns_only_the_gradients_it_was
     m, n, k = 300, 256, 512
     x, w = _t(m, k).requires_grad_(wants[0]), _t(n, k).requires_grad_(wants[1])
     out = _gemm(x, w, _state())
-    assert ops.named("col") == packs  # the weight's pack for dgrad, then the padded activation's for wgrad
+    assert (
+        ops.named("col") == packs
+    )  # packed with the casts: the padded activation's (wgrad), then the weight's (dgrad)
     out.backward(torch.ones_like(out))
     (call,) = ops.named("bwd")
     assert call[1] == (m, n) and call[4:] == wants

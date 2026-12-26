@@ -4,13 +4,16 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The two ops under the tensorwise FP8 forward with an MXFP4 H16 backward, on the host: registered functionally (no
-mutated argument) with fakes, their output shapes under the fake mode and every shape refusal, before any kernel.
+"""The two ops under the tensorwise FP8 forward with an MXFP4 H16 backward, on the host: registered with fakes (the backward
+functionally, the pack mutating only its ``amax``), their output shapes under the fake mode and every shape refusal, before
+any kernel.
 
 ``gemm_mxfp4_h16_bwd_impl``: the backward on packs a forward saved. ``quantize_fp8_mxfp4_h16_dual_impl``: an operand's FP8
-row pack and MXFP4 H16 column pack. Nothing here launches a kernel; the GPU tests of the route are in
-``test_gemm_fp8_tw_mxfp4_bwd.py``.
+row pack and MXFP4 H16 column pack. Nothing here launches a kernel; the GPU tests of the pack are in
+``test_fp8_h16_dual_gfx950.py`` and of the route in ``test_gemm_fp8_tw_mxfp4_bwd.py``.
 """
+
+import re
 
 import pytest
 import torch
@@ -27,55 +30,71 @@ def _t(*shape, dtype=BF16, device="cpu"):
     return torch.zeros(shape, dtype=dtype, device=device)
 
 
-def test_the_ops_are_registered_functionally_with_fakes_under_the_primus_turbo_namespace():
+def test_the_ops_are_registered_with_fakes_under_the_primus_turbo_namespace():
     for name in ("gemm_mxfp4_h16_bwd_impl", "quantize_fp8_mxfp4_h16_dual_impl"):
         op = getattr(torch.ops.primus_turbo, name)
-        schema = str(op.default._schema)
-        assert "Tensor" in schema
-        assert "!" not in schema, (
-            f"{name} mutates an argument: {schema}"
-        )  # functional: nothing is written in place
+        assert "Tensor" in str(op.default._schema)
+    # the backward is functional; the pack writes its ``amax`` argument in place and nothing else (quantize_fp8's convention)
+    assert "!" not in str(torch.ops.primus_turbo.gemm_mxfp4_h16_bwd_impl.default._schema)
+    schema = str(torch.ops.primus_turbo.quantize_fp8_mxfp4_h16_dual_impl.default._schema)
+    assert re.search(r"Tensor\(a\d*!\)\? amax", schema) and schema.count("!") == 1, schema
     assert bwd_impl.gemm_mxfp4_h16_bwd_impl._abstract_fn is not None
     assert dual_impl.quantize_fp8_mxfp4_h16_dual_impl._abstract_fn is not None
 
 
-@pytest.mark.parametrize("delayed", [True, False])
+@pytest.mark.parametrize("pack_col", [True, False])
+@pytest.mark.parametrize(
+    "scale_given, amax_given", [(True, True), (True, False), (False, True), (False, False)]
+)
 @pytest.mark.parametrize("m", [256, 384])
-def test_dual_fake_shapes(delayed, m):
+def test_dual_fake_shapes(m, scale_given, amax_given, pack_col):
     k = 1024
     with FakeTensorMode(allow_non_fake_inputs=True):
         x = _t(m, k)
-        si = _t(dtype=torch.float32) if delayed else None
-        row, used, col, col_s, nxt = torch.ops.primus_turbo.quantize_fp8_mxfp4_h16_dual_impl(
-            x, si, True, delayed
+        scale = _t(dtype=torch.float32) if scale_given else None
+        amax = _t(dtype=torch.float32) if amax_given else None
+        row, scale_inv, col, col_s = torch.ops.primus_turbo.quantize_fp8_mxfp4_h16_dual_impl(
+            x, scale, amax, pack_col
         )
     assert (row.shape, row.dtype) == ((m, k), float8_e4m3)
-    assert (used.shape, used.dtype) == ((), torch.float32)
-    assert (col.shape, col.dtype) == ((k, m // 2), torch.uint8)
-    assert (col_s.shape, col_s.dtype) == ((k, m // 32), torch.uint8)
-    assert nxt.shape == (() if delayed else (0,)) and nxt.dtype == torch.float32
+    assert (scale_inv.shape, scale_inv.dtype) == ((), torch.float32)
+    assert (col.shape, col.dtype) == (((k, m // 2) if pack_col else (0,)), torch.uint8)
+    assert (col_s.shape, col_s.dtype) == (((k, m // 32) if pack_col else (0,)), torch.uint8)
 
 
 @pytest.mark.parametrize(
-    "x,si,delayed,match",
+    "x,scale,amax,pack_col,match",
     [
-        (_t(256, 1024), None, True, "scale_inv is given with delayed=True and only then"),
-        (_t(256, 1024), _t(dtype=torch.float32), False, "scale_inv is given with delayed=True and only then"),
-        (_t(256, 1024), _t(2, dtype=torch.float32), True, "one-element float32"),
-        (_t(256, 1024), _t(dtype=BF16), True, "one-element float32"),
-        (_t(192, 1024), None, False, "multiple of 128"),
-        (_t(256, 1000), None, False, "multiple of 128 and C of 256"),
-        (_t(256, 1024, dtype=torch.float32), None, False, "contiguous bf16"),
-        (_t(1024, 256).t(), None, False, "contiguous bf16"),
-        (_t(8, 256, 1024), None, False, "must be 2D"),
+        (_t(256, 1024), _t(2, dtype=torch.float32), None, True, "scale must be a one-element"),
+        (_t(256, 1024), _t(dtype=BF16), None, True, "scale must be a one-element"),
+        (_t(256, 1024), None, _t(dtype=BF16), True, "amax must be a one-element"),
+        (_t(256, 1024), None, _t(1, 2, dtype=torch.float32), True, "amax must be a one-element"),
+        (_t(192, 1024), None, None, True, "multiple of 128"),
+        (_t(256, 1000), None, None, True, "multiple of 128 and C of 256"),
+        (_t(256, 1024, dtype=torch.float32), None, None, False, "contiguous bf16"),
+        (_t(1024, 256).t(), None, None, False, "contiguous bf16"),
+        (_t(8, 256, 1024), None, None, False, "must be 2D"),
+        (_t(0, 1024), None, None, False, "must not be empty"),
     ],
 )
-def test_dual_op_refusals(x, si, delayed, match):
+def test_dual_op_refusals(x, scale, amax, pack_col, match):
     with FakeTensorMode(allow_non_fake_inputs=True):
         with pytest.raises(ValueError, match=match):
-            torch.ops.primus_turbo.quantize_fp8_mxfp4_h16_dual_impl(x, si, True, delayed)
+            torch.ops.primus_turbo.quantize_fp8_mxfp4_h16_dual_impl(x, scale, amax, pack_col)
     with pytest.raises(ValueError, match=match):  # and the body, as the real op runs it
-        dual_impl._fp8_h16_dual(x, si, True, delayed)
+        dual_impl._fp8_h16_dual(x, scale, amax, pack_col)
+
+
+def test_the_tiles_matter_only_with_a_column_pack():
+    """The column packer's tiles (128 rows, 256 columns) are not the cast's: a call without a pack takes any 2D bf16 tensor."""
+    assert dual_impl.fp8_h16_dual_shape_error(_t(192, 1000), None, None, False) is None
+    assert dual_impl.fp8_h16_dual_shape_error(_t(192, 1000), None, None, True) is not None
+    assert (
+        dual_impl.fp8_h16_dual_shape_error(
+            _t(256, 1024), _t(dtype=torch.float32), _t(dtype=torch.float32), True
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize("want", [(True, True), (True, False), (False, True)])

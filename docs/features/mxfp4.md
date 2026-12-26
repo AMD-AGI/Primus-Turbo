@@ -224,6 +224,10 @@ recipe.step()  # once per optimizer step
 - Plain contiguous `bfloat16` operands `a [M, K]` and `b [N, K]` (`trans_b=True`), a `bfloat16` output, gfx950, `N` and
   `K` multiples of 256, any `M` of at least 1 (padded inside). No `fuse_bgrad_accum_pattern`, no `QuantizedTensor`
   operand. The call is a `torch.compile` graph break.
+- Each operand is cast and packed by one op, `quantize_fp8_mxfp4_h16_dual_impl(x, scale, amax, pack_col)`: with the
+  stored scale (a ready operand) one FlyDSL kernel reads it once and writes the FP8 row pack and the MXFP4 column
+  pack, and the abs-max is folded into `amax`; an operand that is not ready casts with its own scale and
+  records its amax beside the cast.
 - Only the dense `gemm_fp8` reads the fields; `grouped_gemm_fp8` and `grouped_mlp_fp8` raise `ValueError`, as above.
 
 ### Gradient accumulation into `main_grad`

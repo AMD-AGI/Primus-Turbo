@@ -9,24 +9,28 @@
 FP8 row pack, which the forward GEMM reads, and as its MXFP4 column pack on the 16-point Hadamard, which the backward reads
 (the activation's for the weight gradient, the weight's for the data gradient; ``gemm_mxfp4_h16_bwd_impl``)::
 
-    x_fp8 [R, C] e4m3 = cast(x, scale)            tensorwise: one scale for the tensor, ``scale_inv = amax / 448``
+    x_fp8 [R, C] e4m3 = cast(x, scale)            tensorwise: one scale for the tensor, ``scale_inv = 1 / scale``
     x_col [C, R/2], x_col_s [C, R/32]             = pack4(x^T): H16 along R, 1x32 blocks, E8M0, round to nearest
 
-``quantize_fp8_mxfp4_h16_dual_impl`` is one functional custom op with two ways to find the scale:
+``quantize_fp8_mxfp4_h16_dual_impl`` is one custom op with the argument convention of ``quantize_fp8`` TENSORWISE in
+``DelayedScaling`` (``quantize_fp8_tensorwise``: a scale in, the amax raised in place, ``scale_inv`` out), so a caller that
+holds a ``DelayedScalingState`` hands it ``scale`` and ``amax`` as they are and no scale is kept in the op:
 
-  - ``delayed=False``: the scale is the tensor's own, found as the dynamic ``gemm_fp8`` finds it (``quantize_fp8``
-    TENSORWISE, which computes ``1 / (448 / amax)``). The row pack is that cast and the column pack is
+  - ``scale`` given (a ready operand): the cast multiplies by ``scale``. With ``pack_col`` one FlyDSL kernel reads ``x`` once,
+    writes the row pack and the column pack and leaves its per-thread abs-max partials, which two small launches fold into
+    ``amax`` and ``scale_inv`` (the composition of ``flydsl_quant_fp8_mxfp4_dual``; a finalize kernel would fold them into
+    the kernel's own launch). Without ``pack_col`` it is ``quantize_fp8`` TENSORWISE with ``amax_out``, as ``gemm_fp8`` casts
+    an operand that needs no column pack.
+  - ``scale`` None (an operand that is not ready, or a state that belongs to no recipe): the tensor's own scale, as the dynamic
+    ``gemm_fp8`` finds it (``1 / (448 / amax)``); the row pack is that cast and the column pack is
     ``flydsl_quant_mxfp4_h16_col``: today's bits, from two kernels.
-  - ``delayed=True``: ``scale_inv`` is the scale an earlier call left (``primed``), or, for an operand that has none yet
-    (``primed=False``), the tensor's own ``amax.float().clamp(min=1e-12) / 448`` measured first. One fused kernel
-    (``flydsl_quant_fp8_mxfp4_dual_delayed``) casts with that scale, writes the column pack and reduces this tensor's amax,
-    and the op returns the scale it used and the next one (``amax.float().clamp(min=1e-12) / 448`` again).
+  - ``amax`` given: raised to the abs-max of ``x`` (before scaling) in every case, as the cast of ``quantize_fp8`` does; the
+    buffer is never lowered, and its owner resets it to +0 (``DelayedScaling.step()``). None records nothing.
 
-The op writes nothing it was given: the caller stores the next scale. ``delayed=True`` is update-on-use, the protocol of the
-fused kernel (the scale an earlier call left in, the next one out); it is not the protocol of ``DelayedScaling`` (a scale in,
-an amax raised in place, a scale found once per ``step()``), so a caller that keeps its scales in a ``DelayedScalingState``
-casts and packs the column with the two kernels one after the other until the op takes that protocol. The packers load when
-the op first runs: importing this module loads no FlyDSL kernel, and no environment variable selects one.
+The FP8 codes of the fused path are the codes ``quantize_fp8(x, scale=scale)`` gives (the same multiply, the same saturation
+to +-448, the same conversion), and the column pack does not depend on the scale: it is the bytes of
+``flydsl_quant_mxfp4_h16_col(x)``. Only ``amax`` is written. The packers load when the op first runs: importing this module
+loads no FlyDSL kernel, and no environment variable selects one.
 """
 
 from typing import Optional, Tuple
@@ -52,29 +56,35 @@ FP8_H16_ROW_ALIGN = 128
 FP8_H16_COL_ALIGN = 256
 
 
+def _one_float(t: torch.Tensor, device: torch.device) -> bool:
+    return t.numel() == 1 and t.dtype == torch.float32 and t.device == device and t.is_contiguous()
+
+
 def fp8_h16_dual_shape_error(
-    x: torch.Tensor, scale_inv: Optional[torch.Tensor] = None, delayed: bool = False
+    x: torch.Tensor,
+    scale: Optional[torch.Tensor] = None,
+    amax: Optional[torch.Tensor] = None,
+    pack_col: bool = True,
 ) -> Optional[str]:
-    """Why ``x [R, C]`` (and the scale of a delayed call) do not fit ``quantize_fp8_mxfp4_h16_dual_impl``, or None."""
+    """Why ``x [R, C]``, ``scale`` and ``amax`` do not fit ``quantize_fp8_mxfp4_h16_dual_impl``, or None."""
     if x.ndim != 2:
         return f"x must be 2D [R, C], got {x.ndim}D"
     if x.dtype != torch.bfloat16 or not x.is_contiguous():
         return f"x must be a contiguous bf16 tensor, got {x.dtype} (contiguous: {x.is_contiguous()})"
     r, c = x.shape
-    if r % FP8_H16_ROW_ALIGN or c % FP8_H16_COL_ALIGN:
+    if r <= 0 or c <= 0:
+        return f"x must not be empty, got R={r} C={c}"
+    if pack_col and (r % FP8_H16_ROW_ALIGN or c % FP8_H16_COL_ALIGN):
         return (
-            f"R must be a multiple of {FP8_H16_ROW_ALIGN} and C of {FP8_H16_COL_ALIGN} (the fused packer's tiles), "
+            f"R must be a multiple of {FP8_H16_ROW_ALIGN} and C of {FP8_H16_COL_ALIGN} (the column packer's tiles), "
             f"got R={r} C={c}"
         )
-    if delayed != (scale_inv is not None):
-        return f"scale_inv is given with delayed=True and only then, got delayed={delayed} and scale_inv={scale_inv!r}"
-    if scale_inv is not None and (
-        scale_inv.numel() != 1 or scale_inv.dtype != torch.float32 or scale_inv.device != x.device
-    ):
-        return (
-            "scale_inv must be a one-element float32 tensor on x's device, got "
-            f"shape={tuple(scale_inv.shape)}, dtype={scale_inv.dtype}, device={scale_inv.device}"
-        )
+    for name, t in (("scale", scale), ("amax", amax)):
+        if t is not None and not _one_float(t, x.device):
+            return (
+                f"{name} must be a one-element contiguous float32 tensor on x's device (or None), got "
+                f"shape={tuple(t.shape)}, dtype={t.dtype}, device={t.device}"
+            )
     return None
 
 
@@ -102,77 +112,72 @@ def fp8_h16_operands_error(x: torch.Tensor, w: torch.Tensor) -> Optional[str]:
     return None
 
 
-def _check(x: torch.Tensor, scale_inv: Optional[torch.Tensor], delayed: bool) -> None:
-    err = fp8_h16_dual_shape_error(x, scale_inv, delayed)
+def _check(
+    x: torch.Tensor, scale: Optional[torch.Tensor], amax: Optional[torch.Tensor], pack_col: bool
+) -> None:
+    err = fp8_h16_dual_shape_error(x, scale, amax, pack_col)
     if err is not None:
         raise ValueError(f"FP8 + MXFP4 H16 pack (Float8QuantConfig TENSORWISE, E2M1_X2 backward): {err}")
 
 
-def _scale_inv_from_amax(amax: torch.Tensor) -> torch.Tensor:
-    """``amax`` -> ``scale_inv`` of the delayed recipe: ``amax.float().clamp(min=1e-12) / 448``, the arithmetic of
-    ``flydsl_quant_fp8_mxfp4_dual_delayed``. It is not the dynamic cast's ``1 / (448 / amax)``
-    (``quantize_fp8_tensorwise``), which is not the same float in general.
-
-    ``.float()`` before the divide is load-bearing: the ``amax()`` of a bf16 tensor is bf16, so dividing first would round
-    the quotient to bf16's 8 significant bits and move the scale of the whole tensor (many FP8 codes flip).
-
-    448 is the E4M3 maximum, the ``_FP8_SAT`` of the fused kernel (this path is gfx950 only, ``is_gfx950_device``): the
-    literal keeps this scale bit-identical to the kernel's own."""
-    return amax.float().clamp(min=1e-12) / 448.0
-
-
 def _fp8_h16_dual(
-    x: torch.Tensor, scale_inv: Optional[torch.Tensor], primed: bool, delayed: bool
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    _check(x, scale_inv, delayed)
+    x: torch.Tensor, scale: Optional[torch.Tensor], amax: Optional[torch.Tensor], pack_col: bool
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _check(x, scale, amax, pack_col)
+    fp4, fp8 = float4_e2m1fn_x2, float8_e4m3
+    no_col = x.new_empty((0,), dtype=torch.uint8)
+    if scale is not None and pack_col:
+        from primus_turbo.flydsl.quantization import mxfp4_h16_quant_kernel as h16
+
+        # One read of x: the FP8 row pack with ``scale``, the MXFP4 column pack, and one abs-max partial per thread (the
+        # kernel's own ``scale`` argument is the multiplier of the cast, a one-element float32 tensor).
+        x_fp8, col, col_s, partials = h16.flydsl_quant_fp8_mxfp4_dual(x, fp4, fp8, scale.reshape(1))
+        if amax is not None:
+            # The partials are abs bit patterns reinterpreted as float32, so a NaN or an Inf in x lands in amax as such, as
+            # in the cast of ``quantize_fp8``; ``step()`` then refuses the amax.
+            torch.maximum(amax, partials.amax(), out=amax)
+        # ``1 / scale``, which the cast kernel of ``quantize_fp8`` writes as ``scale_inv``; a new tensor, 0-d.
+        return x_fp8, torch.reciprocal(scale).reshape(()), col.view(torch.uint8), col_s.view(torch.uint8)
+    if scale is not None:
+        x_fp8, scale_inv = quantize_fp8_tensorwise_pad_impl(x, fp8, k_align=1, scale=scale, amax_out=amax)
+        return x_fp8, scale_inv, no_col, no_col.clone()
+    x_fp8, scale_inv = quantize_fp8_tensorwise_pad_impl(x, fp8, k_align=1)
+    if amax is not None:
+        # An operand that is not ready casts dynamically and records its amax beside the cast, as ``gemm_fp8`` does.
+        torch.maximum(amax, x.abs().amax().float(), out=amax)
+    if not pack_col:
+        return x_fp8, scale_inv, no_col, no_col.clone()
     from primus_turbo.flydsl.quantization import mxfp4_h16_quant_kernel as h16
 
-    fp4, fp8 = float4_e2m1fn_x2, float8_e4m3
-    if not delayed:
-        x_fp8, used = quantize_fp8_tensorwise_pad_impl(x, fp8, k_align=1)
-        col, col_s = h16.flydsl_quant_mxfp4_h16_col(x, fp4)
-        return (
-            x_fp8,
-            used,
-            col.view(torch.uint8),
-            col_s.view(torch.uint8),
-            x.new_empty((0,), dtype=torch.float32),
-        )
-    # The kernel reads the scale it casts with and reduces this tensor's amax into the next one; ``used`` is the scale
-    # that applied, which the op returns (a copy: an op does not return its input).
-    used = scale_inv.clone() if primed else _scale_inv_from_amax(x.abs().amax())
-    x_fp8, col, col_s, nxt = h16.flydsl_quant_fp8_mxfp4_dual_delayed(x, fp4, fp8, used.reshape(1))
-    return x_fp8, used.reshape(()), col.view(torch.uint8), col_s.view(torch.uint8), nxt.reshape(())
+    col, col_s = h16.flydsl_quant_mxfp4_h16_col(x, fp4)
+    return x_fp8, scale_inv, col.view(torch.uint8), col_s.view(torch.uint8)
 
 
 @torch.library.custom_op(
-    "primus_turbo::quantize_fp8_mxfp4_h16_dual_impl", mutates_args=(), device_types="cuda"
+    "primus_turbo::quantize_fp8_mxfp4_h16_dual_impl", mutates_args=("amax",), device_types="cuda"
 )
 def quantize_fp8_mxfp4_h16_dual_impl(
-    x: torch.Tensor, scale_inv: Optional[torch.Tensor], primed: bool, delayed: bool
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``x [R, C]`` (bf16) -> ``(x_fp8, used_scale_inv, x_col, x_col_s, next_scale_inv)`` (module docstring).
+    x: torch.Tensor, scale: Optional[torch.Tensor], amax: Optional[torch.Tensor], pack_col: bool
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``x [R, C]`` (bf16) -> ``(x_fp8, scale_inv, x_col, x_col_s)`` (module docstring); ``amax`` is raised in place.
 
-    ``x_fp8 [R, C]`` is E4M3; ``used_scale_inv`` is the 0-d float32 ``scale_inv`` the cast used, which the GEMM needs for
-    the dequantization; ``x_col [C, R/2]`` and ``x_col_s [C, R/32]`` are the uint8 bytes of the MXFP4 column pack and its
-    E8M0 scales. ``delayed=True`` takes the ``scale_inv`` of an earlier call (``primed``) or measures one first (not
-    ``primed``; ``scale_inv`` is then not read) and returns ``next_scale_inv``, this tensor's
-    ``amax.float().clamp(min=1e-12) / 448``, as a 0-d float32 tensor for the caller to store; ``delayed=False`` takes no
-    ``scale_inv`` and returns an empty ``next_scale_inv``.
-    ``R`` a multiple of 128, ``C`` of 256."""
-    return _fp8_h16_dual(x, scale_inv, primed, delayed)
+    ``x_fp8 [R, C]`` is E4M3 and ``scale_inv`` the 0-d float32 ``1 / scale`` the GEMM needs for the dequantization (the
+    tensor's own scale when ``scale`` is None). ``x_col [C, R/2]`` and ``x_col_s [C, R/32]`` are the uint8 bytes of the MXFP4
+    H16 column pack and its E8M0 scales, empty when ``pack_col`` is False. ``scale`` and ``amax`` are one-element float32
+    tensors on ``x``'s device (a 0-d view of a ``DelayedScalingState`` is one); ``amax`` is only ever raised, to the abs-max
+    of ``x``. ``R`` a multiple of 128 and ``C`` of 256 with ``pack_col``."""
+    return _fp8_h16_dual(x, scale, amax, pack_col)
 
 
 @quantize_fp8_mxfp4_h16_dual_impl.register_fake
 def _quantize_fp8_mxfp4_h16_dual_impl_fake(
-    x: torch.Tensor, scale_inv: Optional[torch.Tensor], primed: bool, delayed: bool
+    x: torch.Tensor, scale: Optional[torch.Tensor], amax: Optional[torch.Tensor], pack_col: bool
 ):
-    _check(x, scale_inv, delayed)
+    _check(x, scale, amax, pack_col)
     r, c = x.shape
     return (
         x.new_empty((r, c), dtype=float8_e4m3),
         x.new_empty((), dtype=torch.float32),
-        x.new_empty((c, r // 2), dtype=torch.uint8),
-        x.new_empty((c, r // 32), dtype=torch.uint8),
-        x.new_empty(() if delayed else (0,), dtype=torch.float32),
+        x.new_empty((c, r // 2) if pack_col else (0,), dtype=torch.uint8),
+        x.new_empty((c, r // 32) if pack_col else (0,), dtype=torch.uint8),
     )
