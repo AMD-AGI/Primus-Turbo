@@ -264,6 +264,10 @@ def test_unreadable_manifests_are_rejected(tmp_path):
 def test_a_cell_holds_real_files_only(tmp_path):
     path = make_cell(tmp_path)
     other = make_cell(tmp_path, "gemm/gfx950/other")
+    built = path / "_built" / "0123456789abcdef"
+    built.mkdir(parents=True)
+    (built / "libentry.so").symlink_to(other / "src" / "entry.py")
+    kernels.load(path, tmp_path)  # what its build wrote is not the Cell's own
     (path / "src" / "shared.py").symlink_to(other / "src" / "entry.py")
     with pytest.raises(CellError, match="symlink src/shared.py"):
         kernels.load(path, tmp_path)
