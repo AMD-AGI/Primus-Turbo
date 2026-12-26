@@ -14,7 +14,6 @@ import pytest
 import torch
 
 import primus_turbo.common.envs as envs
-from primus_turbo.common import aiter_gemm
 from primus_turbo.common.mxfp6 import (
     check_mxfp6_support,
     mxfp6_data_region,
@@ -32,7 +31,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     ScalingStrategy,
 )
-from primus_turbo.pytorch.ops.gemm import dispatch, fp6
+from primus_turbo.pytorch.ops.gemm import aiter_gemm, defaults, dispatch, fp6
 from primus_turbo.pytorch.ops.gemm.fp6 import _validate_blobs
 from primus_turbo.pytorch.ops.gemm_fp6 import _gemm_fp6_out, gemm_fp6, gemm_fp6_impl, gemm_fp6_out_impl
 from primus_turbo.pytorch.ops.quantization_fp6 import (
@@ -650,7 +649,7 @@ def test_the_contract_and_what_aiter_takes(monkeypatch):
     _in_contract(256, 256, 256, out=out)
     assert not aiter.can_handle(m=256, n=256, k=256, layout="fp4")
     monkeypatch.setattr(fp6, "_runs_on", lambda device: False)
-    with pytest.raises(RuntimeError, match="requires gfx950"):
+    with pytest.raises(RuntimeError, match="MXFP6 GEMM does not run on"):
         _in_contract(256, 256, 256)
 
 
@@ -753,7 +752,7 @@ def test_aiter_backend_splits_outputs_of_2gib_and_more(monkeypatch):
 def test_aiter_is_the_only_backend_and_the_default():
     backends = fp6.GEMMFP6KernelDispatcher._backends
     assert list(backends) == [AITER] and backends[AITER].impl is fp6.GEMMFP6AITERBackend
-    assert dispatch._FP6_DEFAULT is AITER
+    assert defaults.of("gfx950").backend["gemm_mxfp6"] is AITER
 
 
 @pytest.mark.parametrize("m,n,k", [(98304, 12288, 3072)])

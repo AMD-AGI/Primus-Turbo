@@ -69,7 +69,7 @@ y = turbo.ops.gemm_fp8(x, w, trans_b=True, config=config)
 | `granularity` | `TENSORWISE` (default), `ROWWISE`, `BLOCKWISE`, `MX_BLOCKWISE` (this is MXFP8) |
 | `block_size` | required for `BLOCKWISE` and `MX_BLOCKWISE` |
 | `scale_dtype` | `FP32` (default); `E8M0` for `MX_BLOCKWISE` |
-| `default_backend` | the backend to try first instead of the built-in default. A pin or auto-tune still wins |
+| `default_backend` | the backend to try first instead of the default of `pytorch/ops/gemm/defaults/<arch>.py`. A pin or auto-tune still wins |
 
 ### MXFP8
 

@@ -47,7 +47,7 @@ from primus_turbo.common.low_precision import ScalingGranularity
 from primus_turbo.common.mxfp8 import mx1250_only_flydsl, mx1250_out_ok
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher, Choice, DispatchSource, _record_dispatch
-from primus_turbo.pytorch.ops.gemm import defaults, fp6, fp8
+from primus_turbo.pytorch.ops.gemm import defaults, fp4, fp6, fp8
 from primus_turbo.pytorch.ops.gemm.bf16 import GEMMKernelDispatcher
 from primus_turbo.pytorch.ops.gemm.fp4 import GEMMFP4KernelDispatcher
 from primus_turbo.pytorch.ops.gemm.fp6 import GEMMFP6KernelDispatcher
@@ -116,24 +116,17 @@ def _kind(dispatcher, default: BackendType, pinned: Optional[BackendChoice], req
     return default, user, strict, dispatch_cells.kernel_cells(), dispatcher.make_key(**request)
 
 
-# ---- what runs when nobody asks for anything else: defaults/<arch>.py, and here what no architecture changes ----
-
-_FP6_DEFAULT = BackendType.AITER
+# ---- what runs when nobody asks for anything else: defaults/<arch>.py ----
 
 
 def _default(contract: str, a: torch.Tensor, preferred: Optional[BackendType] = None) -> BackendType:
-    """The caller's ``preferred`` backend (``Float8QuantConfig.default_backend``), else the default of the contract on the
-    GPU of ``a``. Where a contract has one kernel (``Defaults.single``) nothing else is tried first."""
+    """The caller's ``preferred`` backend (``Float8QuantConfig.default_backend``, ``Float4QuantConfig``'s), else the
+    default of the contract on the GPU of ``a``. Where a contract has one kernel (``Defaults.single``) nothing else is
+    tried first."""
     here = defaults.of(arch_of(a.get_device()))
     if preferred is not None and contract not in here.single:
         return preferred
     return here.backend[contract]
-
-
-def _fp4_default(preshuffled: bool, preferred: Optional[BackendType]) -> BackendType:
-    """The caller's ``preferred`` backend (``Float4QuantConfig.default_backend``), else AITER for operands in its
-    layout, which hipBLASLt refuses, and hipBLASLt for raw ones."""
-    return preferred or (BackendType.AITER if preshuffled else BackendType.HIPBLASLT)
 
 
 # ---- bf16, fp16, fp32 ----
@@ -290,7 +283,7 @@ def gemm_fp6(
         return _gemm_fp6_as_fp4(a, a_scale, b, b_scale, m, n, k, bias)
     request = dict(a=a, a_scale=a_scale, b=b, b_scale=b_scale, m=m, n=n, k=k, out_dtype=out_dtype)
     request.update(granularity=granularity, bias=bias, layout=layout)
-    return _run(GEMMFP6KernelDispatcher, _FP6_DEFAULT, PrecisionType.FP6, request)
+    return _run(GEMMFP6KernelDispatcher, _default("gemm_mxfp6", a), PrecisionType.FP6, request)
 
 
 def gemm_fp6_into(
@@ -314,7 +307,7 @@ def gemm_fp6_into(
         return
     request = dict(a=a, a_scale=a_scale, b=b, b_scale=b_scale, m=m, n=n, k=k, out_dtype=torch.bfloat16)
     request.update(granularity=granularity, bias=bias, layout=layout, out=out)
-    _run(GEMMFP6KernelDispatcher, _FP6_DEFAULT, PrecisionType.FP6, request)
+    _run(GEMMFP6KernelDispatcher, _default("gemm_mxfp6", a), PrecisionType.FP6, request)
 
 
 def _gemm_fp6_as_fp4(a, a_scale, b, b_scale, m: int, n: int, k: int, bias) -> torch.Tensor:
@@ -350,7 +343,8 @@ def gemm_fp4(
         a=a, a_scale_inv=a_scale_inv, trans_a=trans_a, b=b, b_scale_inv=b_scale_inv, trans_b=trans_b
     )
     request.update(out_dtype=out_dtype, trans_c=trans_c, granularity=granularity, preshuffled=preshuffled)
-    return _run(GEMMFP4KernelDispatcher, _fp4_default(preshuffled, preferred), PrecisionType.FP4, request)
+    default = _default(fp4.contract_of(preshuffled), a, preferred)
+    return _run(GEMMFP4KernelDispatcher, default, PrecisionType.FP4, request)
 
 
 def gemm_fp4_add(
@@ -374,4 +368,5 @@ def gemm_fp4_add(
     )
     request.update(out_dtype=out_dtype, trans_c=trans_c, granularity=granularity, preshuffled=preshuffled)
     request.update(inplace_add_to_out=True, out=out)
-    _run(GEMMFP4KernelDispatcher, _fp4_default(preshuffled, preferred), PrecisionType.FP4, request)
+    default = _default(fp4.contract_of(preshuffled), a, preferred)
+    _run(GEMMFP4KernelDispatcher, default, PrecisionType.FP4, request)

@@ -19,7 +19,7 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.core.low_precision import Float4QuantConfig
-from primus_turbo.pytorch.ops.gemm import dispatch
+from primus_turbo.pytorch.ops.gemm import dispatch, fp4
 from primus_turbo.pytorch.ops.gemm_fp4 import _config_backend, _preferred, gemm_fp4
 from tests.pytorch.ops.determinism_helper import require_mxfp4
 
@@ -86,12 +86,14 @@ def test_fx_repr_hash_and_equality():
         ({"default_backend": BackendType.AITER, "use_preshuffle": True}, BackendType.AITER),
     ],
 )
-def test_backend_resolution(kwargs, expected):
-    """The config's backend, else the operator's default for the operands' layout."""
+def test_backend_resolution(kwargs, expected, monkeypatch):
+    """The config's backend, else the default of ``defaults/gfx950.py`` for the operands' layout."""
     config = Float4QuantConfig(**kwargs)
     preferred = _preferred(_config_backend(config))
     assert preferred == kwargs.get("default_backend")
-    assert dispatch._fp4_default(config.use_preshuffle, preferred) == expected
+    monkeypatch.setattr(dispatch, "arch_of", lambda index: "gfx950")
+    contract = fp4.contract_of(config.use_preshuffle)
+    assert dispatch._default(contract, torch.empty(0), preferred) == expected
 
 
 # ---------------------------------------------------------------------------

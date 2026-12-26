@@ -168,6 +168,12 @@ The entries after this section are of `main`; the operators of the branch are in
   a new one by its directory alone. `results.jsonl` and `python -m primus_turbo.kernels evidence` are the author's
   data, for review. `PRIMUS_TURBO_AUTOTUNE_FORCE=1` times every signature again once per run instead of using the
   winner on disk.
+- The defaults of the MXFP4 and MXFP6 GEMMs are data in `defaults/<arch>.py` too: hipBLASLt for raw MXFP4 operands
+  (`gemm_mxfp4`), AITER for those already in its layout (`gemm_mxfp4_preshuffled`) and for MXFP6 (`gemm_mxfp6`). What
+  runs is unchanged. AITER's launch moved from `primus_turbo/common/aiter_gemm.py` to
+  `primus_turbo/pytorch/ops/gemm/aiter_gemm.py`, beside the two backends that use it.
+- Fixed: the hipBLASLt backend of `gemm_fp8` took calls its binding refuses: TT, NN with a transposed output, and
+  operands that are not contiguous. They raised at run time, and now another backend runs them.
 
 ### New features
 
