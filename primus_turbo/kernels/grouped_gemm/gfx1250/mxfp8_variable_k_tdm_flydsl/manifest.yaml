@@ -1,0 +1,64 @@
+operator: grouped_gemm
+harness: grouped_gemm_mxfp8_blocked_variable_k
+arch: gfx1250
+backend: flydsl
+precision: mxfp8_e4m3
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - {g: [1, 512], m: [1, 16777216], n: [16, 1048576], k: [128, 16777216]}
+contract: >-
+  grouped_gemm_variable_k(a, a_scale, b, b_scale, group_offs, out) -> None, the kernel signature and
+  operand layout of grouped_gemm/_harness/grouped_gemm_mxfp8_blocked_variable_k.py: a [m, k] and b
+  [n, k] FP8 E4M3 in 16x16 blocks, packed E8M0 scales (float8_e8m0fnu, or their bytes as uint8),
+  int64 offsets of the groups along k, each group a multiple of 128 columns, out a preallocated
+  contiguous bfloat16 [g, m, n]; every element of out is overwritten with the product over its
+  group's columns, accumulated in fp32, zero for a group without columns. All tensors are on torch's
+  current device; a, b and out start at a multiple of 16 bytes; out overlaps no input. The offsets are
+  trusted: a kernel cannot check them without a synchronization. Where a or b has less than 2048
+  bytes of storage after its last block, a slower configuration that reads nothing there runs.
+  Enqueued on torch's current stream, not synchronized. The first call for a new configuration
+  compiles with FlyDSL, which takes seconds. Raises ValueError, writing nothing, for anything else,
+  and RuntimeError on a GPU that is not gfx1250. The second entry, grouped_gemm_variable_k_into(...,
+  out, accumulate=False, config=None), also implements the harness's accumulate form: accumulate=True
+  adds the product to out, rounded once, and leaves the slice of a group without columns as it is.
+  out may be float32 and its row stride any multiple of 8 from n up. An fp32 output is not
+  accurate to fp32, since the scaled dot products of the hardware round. config overrides the static
+  choice of tile, pipeline and cluster. It also takes empty operands.
+entry:
+  nt: src/entry.py:grouped_gemm_variable_k
+  nt_into: src/entry.py:grouped_gemm_variable_k_into
+supports: src/supports.py:supports
+explain: src/config.py:explain
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives only; the algorithm is in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores
+description: >-
+  Variable-K MXFP8 GEMM for MI455X: tiles of up to 256 x 384 on 2 x 2 wave32 waves, 2 to 4 LDS slots
+  filled by the Tensor Data Mover, WMMA 16x16x128 with block scales, workgroup clusters that multicast
+  the shared operand tiles, persistent workgroups that refill the slots of the next tile during the
+  drain, and a static table of configurations per shape. In production: the weight gradient of
+  turbo.ops.grouped_gemm_fp8 on gfx1250, its accumulation into main_grad included, and that of the
+  MXFP8 MegaMoE backward run this Cell. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 2875775ce089f7353838f51f1e79dc6a8e788e4d
+  upstream_paths:
+    - primus_turbo/flydsl/gemm/gfx1250/gemm_mxfp8_kernel.py
+    - primus_turbo/flydsl/gemm/gfx1250/gemm_mxfp8_heuristic.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_device_helpers.py
+  changes: >-
+    src/kernel.py is the upstream mainloop with the modes of the dense and the grouped-M GEMM and the
+    scheduling options only they use removed: what is left compiles to the same machine code.
+    src/config.py is the variable-K part of the configuration tables, src/entry.py the variable-K path
+    of the host launcher with a given out and ValueError for every refusal
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team; the mainloop is adapted from aiter (https://github.com/ROCm/aiter, MIT)

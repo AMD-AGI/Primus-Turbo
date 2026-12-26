@@ -19,7 +19,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingRecipe,
     check_mxfp8_support,
 )
-from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
+from primus_turbo.pytorch.ops.quantization import (
     quantize_mxfp8_impl,
 )
 
@@ -83,7 +83,7 @@ def test_dual_quant_matches_row_slices(m, k):
 def test_a_batch_with_a_2_31_element_output_is_refused():
     """The fp8 outputs keep 32-bit byte offsets per batch: a batch whose padded output reaches 2^31 elements raises
     instead of being written wrong."""
-    from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import quant_mxfp8_raw
+    from primus_turbo.common.flydsl.quantization.mxfp8_quant_flydsl import quant_mxfp8_raw
 
     if _free_gib() < 6:
         pytest.skip("needs about 6 GiB of free device memory")

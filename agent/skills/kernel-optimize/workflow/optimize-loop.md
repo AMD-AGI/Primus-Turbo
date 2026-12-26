@@ -187,7 +187,7 @@ The baseline round uses the same `summary.md` structure as later rounds. Its "Si
 **Goal**: Find the most worthwhile direction for the next round, rather than tuning blindly.
 
 **Required actions**:
-- Consult the in-repo knowledge base before proposing new directions: route by `target_op` into [`../knowledge/ops/`](../knowledge/ops/) (`gemm/`, `attention/`), by `target_gpu` into [`../knowledge/hardware/`](../knowledge/hardware/) (`overview.md` outline first, then `gfx942/`, `gfx950/`), and by `target_lang` into [`../knowledge/backend/`](../knowledge/backend/) (currently `flydsl/`). Read each area's `overview.md` first, then its `optimization-directions.md`. For ops / GPUs / backends not yet covered there, rely on the profiling skill and the agent's own knowledge
+- Consult the in-repo knowledge base before proposing new directions: route by `target_op` into [`../knowledge/ops/`](../knowledge/ops/) (`gemm/`), by `target_gpu` into [`../knowledge/hardware/`](../knowledge/hardware/) (`overview.md` outline first, then `gfx942/`, `gfx950/`), and by `target_lang` into [`../knowledge/backend/`](../knowledge/backend/) (currently `flydsl/`). Read each area's `overview.md` first, then its `optimization-directions.md`. For ops / GPUs / backends not yet covered there, rely on the profiling skill and the agent's own knowledge
 - Read the core implementation of the current best version
 - Review recent accepted versions and failed attempts (from campaign log)
 - Profile or analyze benchmark metrics as needed to identify the current main bottleneck

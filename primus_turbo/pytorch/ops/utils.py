@@ -10,11 +10,8 @@ from typing import Optional
 
 import torch
 
-from primus_turbo.pytorch.core.backend import (
-    BackendType,
-    GlobalBackendManager,
-    PrecisionType,
-)
+from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
+from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScalingRecipe,
@@ -22,6 +19,7 @@ from primus_turbo.pytorch.core.low_precision import (
     float8_e5m2,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.ops.gemm import dispatch as dispatch_gemm
 
 # gfx1250's MX GEMM layout, the one its FlyDSL MXFP8 GEMMs read and its quantizers write for these recipes: packed
 # E8M0 scales and codes in 16x16 blocks for every operand. The names say which operand a copy feeds: an A operand
@@ -38,27 +36,20 @@ def _mx1250_choice(grouped: bool):
 
 
 def mx1250_main_grad_ok(grouped: bool, main_grad) -> bool:
-    """Whether gfx1250's MXFP8 wgrad adds into ``main_grad`` in its epilogue: a tensor its FlyDSL kernels take
-    (``mx1250_out_ok``: bf16 / fp32, contiguous, 16-byte aligned), with FlyDSL the backend that runs (no other
-    pinned) and no per-op auto-tune request, whose tuner would time the accumulating GEMM on ``main_grad`` itself.
-    """
-    from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import mx1250_out_ok
-
-    choice = _mx1250_choice(grouped)
-    ok = choice is None or (choice.backend in (None, BackendType.FLYDSL) and not choice.auto_tune)
-    return (
-        ok and isinstance(main_grad, torch.Tensor) and mx1250_out_ok(main_grad.shape, None, True, main_grad)
-    )
+    """Whether gfx1250's MXFP8 wgrad adds into ``main_grad`` in its epilogue: the (grouped) GEMM's answer
+    (``adds_mx_into``)."""
+    dispatch = dispatch_grouped_fp8 if grouped else dispatch_gemm
+    return isinstance(main_grad, torch.Tensor) and dispatch.adds_mx_into(main_grad)
 
 
-def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu_width=None, strict=True):
+def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu_width=None):
     """The scaling recipes ``(MX_A, MX_B, MX_W)`` of the MXFP8 op ``who`` on gfx1250: the row and column copies of
     its activation ``a`` / ``a_t``, the copies of its ``weights`` (each followed by its transposed copy or None).
 
     gfx1250's FlyDSL kernels run MXFP8 in that one layout. A call they do not take (format, dtypes, weight shape,
     ``glu_width``: the fused MLP's I, a pinned backend, a pre-quantized operand in another layout, or, with a
     ``fuse`` pattern, a ``main_grad`` the wgrad cannot add into) raises NotImplementedError, before any weight is
-    marked; without ``strict`` it returns None (the caller has another path).
+    marked.
     """
     from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensor
 
@@ -78,8 +69,6 @@ def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu
             ok = ok and t.shape[-2] % align == 0 and t.shape[-1] % align == 0
     main_grads = [] if fuse is None else [getattr(w, "main_grad", None) for w in weights[::2]]
     adds = all(g is None or mx1250_main_grad_ok(grouped, g) for g in main_grads)
-    if not (ok and adds) and not strict:
-        return None
     if not ok:
         operands = [t for t in (a, a_t, *weights) if t is not None]
         got = [
@@ -106,7 +95,7 @@ def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu
 
 
 def mx_wgrad_accum_supported(grouped: bool, main_grad: torch.Tensor) -> bool:
-    """Whether the MXFP8 wgrad of ``gemm_fp8`` / (``grouped``) ``grouped_gemm_fp8`` and ``grouped_mlp_fp8`` adds
+    """Whether the MXFP8 wgrad of ``gemm_fp8`` / (``grouped``) ``grouped_gemm_fp8`` adds
     into this ``main_grad`` in its epilogue (``fuse_bgrad_accum_pattern`` / ``fuse_wgrad_accum_pattern``) on
     gfx1250, see ``mx1250_main_grad_ok``. A framework asks before it passes the pattern, and adds the returned
     wgrad itself where this is False. Answered for gfx1250 only: False on the other archs, where frameworks keep

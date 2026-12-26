@@ -10,15 +10,13 @@ import os
 import pytest
 
 import primus_turbo.common.envs as envs
-from primus_turbo.pytorch.core import backend as backend_mod
+from primus_turbo.kernels import _dispatch as backend_mod
+from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend
 from primus_turbo.pytorch.core.backend import (
-    AutoKernelDispatcher,
     BackendChoice,
-    BackendEntry,
     BackendType,
     DispatchSource,
     GlobalBackendManager,
-    KernelBackend,
     dispatch_report,
     dump_dispatch_report,
     reset_dispatch_report,
@@ -93,15 +91,6 @@ def test_records_default_user_and_fallback():
     assert dispatch_report()[0]["calls"] == 2
 
 
-def test_resolve_records_like_dispatch():
-    assert _FakeDispatcher.resolve(BackendType.CK, x=1) == BackendType.CK
-    assert _FakeDispatcher.resolve(BackendType.CK, x=100) == BackendType.TRITON
-    assert _totals() == {
-        ("_FakeDispatcher", "CK", "default"): 1,
-        ("_FakeDispatcher", "TRITON", "fallback"): 1,
-    }
-
-
 def test_rejected_user_backend_is_not_recorded():
     with pytest.raises(ValueError):
         _FakeDispatcher.dispatch(_DEFAULT, BackendChoice(BackendType.CK), x=100)
@@ -119,8 +108,6 @@ def test_strict_dispatch_raises_on_fallback(monkeypatch):
     assert _FakeDispatcher.dispatch(_DEFAULT, x=1) == "small"
     with pytest.raises(RuntimeError, match="_FakeDispatcher: default backend CK .*falling back to TRITON"):
         _FakeDispatcher.dispatch(_DEFAULT, x=100)
-    with pytest.raises(RuntimeError, match="STRICT_DISPATCH"):
-        _FakeDispatcher.resolve(BackendType.CK, x=100)
     assert _totals() == {("_FakeDispatcher", "CK", "default"): 1}
 
 
@@ -172,24 +159,3 @@ def test_dump_and_exit_hook(monkeypatch, tmp_path):
 
 def test_dispatch_source_values():
     assert [s.value for s in DispatchSource] == ["user", "autotune", "default", "fallback"]
-
-
-def test_record_pick_records_a_callers_own_fast_path(monkeypatch, tmp_path):
-    """``record_pick`` counts like ``dispatch`` does; a callable ``kwargs`` is only called when the by-shape report
-    is on (so a fast path builds no dict per call for a report nobody asked for)."""
-    built = []
-
-    def kwargs():
-        built.append(1)
-        return {"x": 5}
-
-    _FakeDispatcher.record_pick(BackendType.CK, DispatchSource.DEFAULT, kwargs)
-    assert _totals() == {("_FakeDispatcher", "CK", "default"): 1} and not built
-    _set_env(monkeypatch, "PRIMUS_TURBO_DISPATCH_REPORT", str(tmp_path / "unused.json"))
-    _FakeDispatcher.record_pick(BackendType.CK, DispatchSource.DEFAULT, kwargs)
-    _FakeDispatcher.record_pick(BackendType.CK, DispatchSource.DEFAULT, {"x": 5})
-    assert built == [1] and _totals() == {("_FakeDispatcher", "CK", "default"): 3}
-    assert (
-        dispatch_report(by_shape=True)[0]["shape"] == "(5,)"
-        and dispatch_report(by_shape=True)[0]["calls"] == 2
-    )

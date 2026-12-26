@@ -1,0 +1,76 @@
+# Grouped GEMM kernels
+
+The kernels that compute one GEMM per group (expert) in one launch, where the length of each group is
+known on the GPU only. Not here: the dense GEMM ([`gemm/`](../gemm/README.md)), and grouped GEMMs fused
+with an activation, with quantization of the output or with communication; each would be an operator
+of its own.
+
+This directory is for people who write kernels. To call the grouped GEMM, see
+[`docs/operators/grouped_gemm.md`](../../../docs/operators/grouped_gemm.md).
+
+## Two families
+
+| Family | Computes | Used for | Lengths that vary |
+|---|---|---|---|
+| grouped-M | `out[rows of i] = a[rows of i] @ op(b[i])` | forward, gradient of `a` | rows of the output |
+| variable-K | `out[i] = a[rows of i].T @ b[rows of i]` | gradient of `b` | contraction |
+
+They are separate contracts and separate Cells: a kernel of one can be replaced without the other.
+
+## Layout
+
+```text
+grouped_gemm/<gfx ID>/<cell>/     # Cells written for one architecture
+grouped_gemm/generic/<cell>/      # Cells whose source fits several; the manifest names them
+grouped_gemm/_harness/            # the contracts the Cells implement and are judged by
+```
+
+`python -m primus_turbo.kernels list --operator grouped_gemm` lists the Cells from their manifests.
+Adding one edits nothing in this file.
+
+## Contract
+
+A Cell implements one harness, a module of [`_harness/`](_harness/__init__.py) whose docstring is the
+contract, and names it with `harness` (by default `grouped_gemm`). What decides the module:
+
+- **the family**, as above;
+- **how the operands are stored.** bf16 / fp16 have one form on every architecture. MXFP8 has plain
+  row-major operands with raw scales on gfx950, and blocked operands with packed scales on gfx1250: two
+  harnesses, because no kernel can take both. Neither is converted into the other to share one;
+- **which offsets there are.** bf16 grouped-M has one table; MXFP8 grouped-M reads padded rows and writes tight
+  ones, with a table for each; bf16 variable-K has offsets and true lengths.
+
+What they have in common is in `_groups.py`: the splits of the rows that every check runs (balanced, ragged,
+skewed, empty groups, a single group), the guarded output, the verdict per group, the timing protocol.
+
+**Forms.** The variable-K harness of bf16 / fp16 defines the forms of a call in `TAKES`: `write` (overwrite or
+add), `out` (the dtype of the operands or fp32), `trans_c`, `cap_cu`. A Cell has one entry, `run`, and lists what
+it takes beside the default under `takes` in its manifest; `bench` checks every form it lists on `FORM_SHAPES` of
+its `bench.py`, and with `--record` the evidence of each is on its own. A condition on the shape in some form is
+the Cell's `supports`, whose request names the form. The dispatch ([`dispatch_cells.py`](dispatch_cells.py)) tries
+the wordings of a call in turn: a Cell without `trans_c` gets the operands exchanged, one that cannot store
+where it may gets the call as an addition. MXFP8 variable-K has not moved yet: there, accumulating into `out` is a
+second entry, judged by `check_accumulate`.
+
+## Configurations
+
+A Cell with tuned shapes keeps its table and the rule that resolves a shape to a row in
+`src/config.py`, and names `explain: src/config.py:explain` in its manifest. The rule is the Cell's:
+an exact row, the nearest measured rows per group (`m // g`), the conditions under which a row
+applies, and what runs when none does. One implementation serves every workload; a new workload
+adds rows, not a kernel. `python -m primus_turbo.kernels explain <kernel id> g=.. m=.. n=.. k=..`
+prints the row and the launch configuration; with `m=FIRST:LAST` it prints where they change.
+
+## Developing and validating
+
+Start with the [kernel-develop](../../../agent/skills/kernel-develop/SKILL.md) skill and the
+[rules](../README.md#rules). For one Cell, on a GPU of its architecture:
+
+```bash
+python -m primus_turbo.kernels new grouped_gemm/<arch>/<cell> --harness <harness> --backend <backend> --owner <team>
+python -m primus_turbo.kernels check
+python -m primus_turbo.kernels test  grouped_gemm/<arch>/<cell>
+python -m primus_turbo.kernels run   grouped_gemm/<arch>/<cell> g=32 m=16384 n=6144 k=6144 --bench   # one shape
+python -m primus_turbo.kernels bench grouped_gemm/<arch>/<cell> --record    # nothing else on the GPU
+python -m primus_turbo.kernels evidence grouped_gemm/<arch>/<cell>
+```

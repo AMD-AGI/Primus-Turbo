@@ -36,11 +36,10 @@ from primus_turbo.pytorch.core.quantized_tensor import (
 from primus_turbo.pytorch.core.utils import (
     build_ck,
     get_device_compute_capability,
-    is_gfx950,
     is_gfx1250,
 )
 from primus_turbo.pytorch.ops import GEMM_FP8_KEPT_OPS, gemm_fp8
-from primus_turbo.pytorch.ops.gemm_fp8 import _deter_use_nt_layout_gemm_in_bwd
+from primus_turbo.pytorch.ops.gemm_fp8 import _nt_gradients
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     ACCUM_DENSE_SHAPE,
     DET_DTYPES,
@@ -74,7 +73,6 @@ TENSORWISE_BACKEND_CONFIGS = [
     (BackendType.TRITON, False),
     (BackendType.CK, False),
     (BackendType.HIPBLASLT, False),
-    (BackendType.FLYDSL, False),
 ]
 TRITON_CK_BACKEND_CONFIGS = [
     (None, False),
@@ -87,7 +85,6 @@ MX_BACKEND_CONFIGS = [
     (None, True),
     (BackendType.HIPBLASLT, False),
     (BackendType.TURBO, False),
-    (BackendType.FLYDSL, False),
 ]
 
 
@@ -107,9 +104,6 @@ def _run_gemm_fp8_test(
     # Skip redundant test: auto_tune is ignored when backend is explicitly specified
     if backend is not None and auto_tune:
         pytest.skip("auto_tune is ignored when backend is explicitly specified")
-
-    if backend == BackendType.FLYDSL and get_device_compute_capability() < (9, 5):
-        pytest.skip("FlyDSL fp8 GEMM is gfx950-only")
 
     # Set backend and auto_tune config
     GlobalBackendManager.set_gemm_backend(backend)
@@ -276,13 +270,6 @@ def test_gemm_fp8_mx_blockwise(m, n, k, layout, format, dtype, backend, auto_tun
         if m % 128 != 0 or m < 384 or n % 128 != 0 or n < 384:
             pytest.skip("TURBO backward GEMMs require m,n%128==0 and m,n>=384")
 
-    if backend == BackendType.FLYDSL:
-        if layout != "NT" or k % 128 != 0 or k < 256:
-            pytest.skip("FLYDSL backend requires NT layout, k%128==0, k>=256")
-        # Backward GEMMs use m and n as their k dimension; they must also satisfy FLYDSL constraints
-        if m % 128 != 0 or m < 256 or n % 128 != 0 or n < 256:
-            pytest.skip("FLYDSL backward GEMMs require m,n%128==0 and m,n>=256")
-
     _run_gemm_fp8_test(
         m=m,
         n=n,
@@ -325,9 +312,6 @@ def _run_gemm_fp8_quantized_tensor_test(
     # Skip redundant test: auto_tune is ignored when backend is explicitly specified
     if backend is not None and auto_tune:
         pytest.skip("auto_tune is ignored when backend is explicitly specified")
-
-    if backend == BackendType.FLYDSL and get_device_compute_capability() < (9, 5):
-        pytest.skip("FlyDSL fp8 GEMM is gfx950-only")
 
     GlobalBackendManager.set_gemm_backend(backend)
     GlobalBackendManager.set_auto_tune(auto_tune)
@@ -437,7 +421,7 @@ def _run_gemm_fp8_quantized_tensor_test(
 @pytest.mark.parametrize("layout", ["NT", "NN"])
 @pytest.mark.parametrize("format", [Format.E4M3, Format.E5M2])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("backend", [None, BackendType.CK, BackendType.HIPBLASLT, BackendType.FLYDSL])
+@pytest.mark.parametrize("backend", [None, BackendType.CK, BackendType.HIPBLASLT])
 def test_gemm_fp8_tensorwise_quantized_tensor(m, n, k, layout, format, dtype, backend):
     """TENSORWISE gemm with pre-quantized QuantizedTensor inputs."""
     _run_gemm_fp8_quantized_tensor_test(
@@ -544,8 +528,7 @@ def _run_gemm_fp8_fused_grad_accum_test(
     accumulate target instead of returning a gradient for autograd to add on top, so
     the check is that the buffer moved by exactly the wgrad the ordinary path produces.
 
-    ``main_grad_dtype`` is fp32 as Megatron allocates it; FlyDSL's accumulate epilogue
-    writes 16-bit only, so its coverage passes the weight's own dtype instead.
+    ``main_grad_dtype`` is fp32 as Megatron allocates it, or the weight's own dtype.
     """
     seed = 42
     torch.manual_seed(seed)
@@ -630,11 +613,8 @@ def _run_gemm_fp8_fused_grad_accum_test(
 @pytest.mark.parametrize("layout", ["NT", "NN", "TN"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("format", [Format.E4M3, Format.HYBRID])
-@pytest.mark.parametrize("backend", [None, BackendType.TRITON, BackendType.HIPBLASLT, BackendType.FLYDSL])
+@pytest.mark.parametrize("backend", [None, BackendType.TRITON, BackendType.HIPBLASLT])
 def test_gemm_fp8_tensorwise_fused_grad_accum(layout, dtype, format, backend):
-    if backend == BackendType.FLYDSL and get_device_compute_capability() < (9, 5):
-        pytest.skip("FlyDSL fp8 GEMM is gfx950-only")
-    main_grad_dtype = dtype if backend == BackendType.FLYDSL else torch.float32
     _run_gemm_fp8_fused_grad_accum_test(
         m=256,
         n=512,
@@ -643,19 +623,18 @@ def test_gemm_fp8_tensorwise_fused_grad_accum(layout, dtype, format, backend):
         dtype=dtype,
         format=format,
         backend=backend,
-        main_grad_dtype=main_grad_dtype,
+        main_grad_dtype=torch.float32,
         granularity=ScalingGranularity.TENSORWISE,
     )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("format", [Format.E4M3, Format.HYBRID])
-@pytest.mark.parametrize("backend", [None, BackendType.HIPBLASLT, BackendType.FLYDSL])
+@pytest.mark.parametrize("backend", [None, BackendType.HIPBLASLT])
 def test_gemm_fp8_mx_fused_grad_accum(dtype, format, backend):
     """MXFP8 is NT-only, so the layout sweep collapses to a single entry."""
     if get_device_compute_capability() < (9, 5):
         pytest.skip("MXFP8 GEMM is gfx950-only")
-    main_grad_dtype = dtype if backend == BackendType.FLYDSL else torch.float32
     _run_gemm_fp8_fused_grad_accum_test(
         m=256,
         n=512,
@@ -664,7 +643,7 @@ def test_gemm_fp8_mx_fused_grad_accum(dtype, format, backend):
         dtype=dtype,
         format=format,
         backend=backend,
-        main_grad_dtype=main_grad_dtype,
+        main_grad_dtype=torch.float32,
         granularity=ScalingGranularity.MX_BLOCKWISE,
         block_size=MXFP8_BLOCK_SIZE,
         scale_dtype=ScaleDtype.E8M0,
@@ -713,17 +692,13 @@ def _run_nt_fwd_bwd(m, n, k, config):
     return _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config)
 
 
-@pytest.mark.parametrize("backend", [BackendType.FLYDSL, BackendType.TRITON, BackendType.HIPBLASLT])
+@pytest.mark.parametrize("backend", [BackendType.TRITON, BackendType.HIPBLASLT])
 def test_gemm_fp8_config_default_backend(dispatch_state, backend):
-    """The config's backend runs all three GEMMs, as the same kernels a pinned backend runs;
-    where it cannot run at all (FlyDSL before gfx950) every GEMM falls back."""
+    """The config's backend runs all three GEMMs, as the same kernels a pinned backend runs."""
     torch.manual_seed(0)
     config = Float8QuantConfig(default_backend=backend)
     got = _run_nt_fwd_bwd(512, 1024, 1024, config)
 
-    if backend == BackendType.FLYDSL and not is_gfx950():
-        assert _fp8_gemm_choices() == {("HIPBLASLT", "fallback"): 3}
-        return
     assert _fp8_gemm_choices() == {(backend.name, "default"): 3}
 
     torch.manual_seed(0)
@@ -733,11 +708,10 @@ def test_gemm_fp8_config_default_backend(dispatch_state, backend):
 
 def test_gemm_fp8_config_default_backend_falls_back(dispatch_state, monkeypatch):
     """A shape the config's backend refuses falls back on its own, and is an error under
-    PRIMUS_TURBO_STRICT_DISPATCH. FlyDSL needs K > 128, so only the K = 64 forward falls back."""
-    require_gfx950("FlyDSL")
-    config = Float8QuantConfig(default_backend=BackendType.FLYDSL)
+    PRIMUS_TURBO_STRICT_DISPATCH. TURBO has no tensorwise GEMM."""
+    config = Float8QuantConfig(default_backend=BackendType.TURBO)
     _run_nt_fwd_bwd(512, 1024, 64, config)
-    assert _fp8_gemm_choices() == {("FLYDSL", "default"): 2, ("HIPBLASLT", "fallback"): 1}
+    assert _fp8_gemm_choices() == {("HIPBLASLT", "fallback"): 3}
 
     monkeypatch.setenv("PRIMUS_TURBO_STRICT_DISPATCH", "1")
     envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
@@ -774,16 +748,16 @@ def test_gemm_fp8_user_backend_overrides_config_default(dispatch_state):
     [
         (ScalingGranularity.ROWWISE, BackendType.TRITON),
         (ScalingGranularity.BLOCKWISE, BackendType.TRITON),
-        (ScalingGranularity.MX_BLOCKWISE, BackendType.FLYDSL),
+        (ScalingGranularity.MX_BLOCKWISE, BackendType.HIPBLASLT),
     ],
 )
 def test_gemm_fp8_config_default_backend_other_granularities(dispatch_state, granularity, builtin):
     """Every granularity reads the field; without it each keeps its built-in default."""
     if granularity == ScalingGranularity.MX_BLOCKWISE:
         require_mxfp8()
-        require_gfx950("FlyDSL")
+        require_gfx950("the TURBO MXFP8 GEMM")
         kwargs = dict(block_size=MXFP8_BLOCK_SIZE, scale_dtype=ScaleDtype.E8M0)
-        preferred = BackendType.HIPBLASLT
+        preferred = BackendType.TURBO
     else:
         kwargs = dict(block_size=128) if granularity == ScalingGranularity.BLOCKWISE else {}
         preferred = BackendType.CK
@@ -803,7 +777,7 @@ def test_gemm_fp8_config_default_backend_other_granularities(dispatch_state, gra
 def test_float8_quant_config_default_backend_validation_and_fx_repr():
     with pytest.raises(AssertionError, match="default_backend must be a BackendType"):
         Float8QuantConfig(default_backend="flydsl")
-    for config in (Float8QuantConfig(), Float8QuantConfig(default_backend=BackendType.FLYDSL)):
+    for config in (Float8QuantConfig(), Float8QuantConfig(default_backend=BackendType.HIPBLASLT)):
         source, globals_ = config.__fx_repr__()
         assert eval(source, globals_) == config
 
@@ -814,8 +788,6 @@ def test_float8_quant_config_default_backend_validation_and_fx_repr():
 _gemm_fp8_module = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
 
 
-# (256, 512, 64): K = 64, which FlyDSL leaves to another backend. (16384, 3072, 4096): FLUX.1's
-# context_embedder, whose weight gradient FlyDSL's TN split once got wrong (#589).
 @pytest.mark.parametrize("m, n, k", [(256, 512, 64), (1032, 1536, 1024), (16384, 3072, 4096)])
 @pytest.mark.parametrize(
     "layout, nt_bwd",
@@ -823,14 +795,14 @@ _gemm_fp8_module = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
     ids=["NT-nt_bwd", "NT", "NN", "TN"],
 )
 @pytest.mark.parametrize("format", [Format.E4M3, Format.HYBRID])
-@pytest.mark.parametrize("default_backend", [None, BackendType.FLYDSL], ids=["default", "FLYDSL"])
+@pytest.mark.parametrize("default_backend", [None, BackendType.TRITON], ids=["default", "TRITON"])
 def test_gemm_fp8_tensorwise_compile(monkeypatch, m, n, k, layout, nt_bwd, format, default_backend):
     """fullgraph compile of forward and backward, bit-identical to eager.
 
     ``nt_bwd`` picks the backward layout independently of the arch: transposed operands saved in
     forward for NT GEMMs (gfx950's choice for an NT forward) or the operands themselves (gfx942's).
     """
-    monkeypatch.setattr(_gemm_fp8_module, "_deter_use_nt_layout_gemm_in_bwd", lambda trans_a, trans_b: nt_bwd)
+    monkeypatch.setattr(_gemm_fp8_module, "_nt_gradients", lambda trans_a, trans_b: nt_bwd)
     torch._dynamo.reset()
     dtype = torch.bfloat16
     trans_a, trans_b = layout[0] == "T", layout[1] == "T"
@@ -850,8 +822,7 @@ def test_gemm_fp8_tensorwise_compile(monkeypatch, m, n, k, layout, nt_bwd, forma
     assert compute_snr(c_ref, eager[0]) > snr_threshold
 
 
-# ---- MX_BLOCKWISE under torch.compile. MX needs NT; FlyDSL (MX's default backend) wants m, n, k multiples of 128 and
-# at least 256.
+# ---- MX_BLOCKWISE under torch.compile. MX needs NT.
 def _skip_unless_traced_mx():
     mxfp8_supported, reason = check_mxfp8_support()
     if not mxfp8_supported:
@@ -934,8 +905,8 @@ def test_gemm_fp8_mx_blockwise_compile_large_operand():
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_gemm_fp8_mx_blockwise_compile_dynamic_m(dtype):
-    """With M dynamic, each token count is bit-identical to eager, including M not a multiple of the MX alignments;
-    at most one graph per M-alignment branch."""
+    """With M dynamic, each token count is bit-identical to eager, including M not a multiple of the MX alignments of
+    the quantizers; at most one graph per M-alignment branch."""
     from torch._dynamo.utils import counters
 
     _skip_unless_traced_mx()
@@ -945,13 +916,23 @@ def test_gemm_fp8_mx_blockwise_compile_dynamic_m(dtype):
     config = _mx_config()
     b0 = torch.randn(n, k, dtype=dtype, device="cuda")
     compiled = torch.compile(gemm_fp8, fullgraph=True, dynamic=True)
-    # never equal to N or K (so duck sizing adds no M == K guard); 200 and 1000 are not multiples of the alignments
-    for m in (384, 640, 1152, 200, 1000):
+    # never equal to N or K (so duck sizing adds no M == K guard); 208 and 1008 are not multiples of the alignments
+    for m in (384, 640, 1152, 208, 1008):
         a0 = torch.randn(m, k, dtype=dtype, device="cuda")
         grad_c = torch.randn(m, n, dtype=dtype, device="cuda")
         eager = _gemm_fp8_fwd_bwd(gemm_fp8, a0, b0, grad_c, False, True, config, dtype)
         _assert_bitwise_equal(_gemm_fp8_fwd_bwd(compiled, a0, b0, grad_c, False, True, config, dtype), eager)
     assert counters["stats"]["unique_graphs"] <= 2, counters["stats"]["unique_graphs"]
+
+
+@pytest.mark.parametrize("m, n", [(200, 512), (384, 520)])
+def test_gemm_fp8_mx_blockwise_refuses_part_of_a_block(m, n):
+    """gfx950's MXFP8 GEMMs take M and N in blocks of 16. Anything else raises in the forward, with the shape."""
+    _skip_unless_traced_mx()
+    a = torch.randn(m, 256, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(n, 256, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match=rf"No compatible backend.*\[{m}, 256\]"):
+        gemm_fp8(a, b, trans_b=True, config=_mx_config())
 
 
 def _gemm_calls_under_selective_checkpointing(fn, a0, b0, grad_c, op_names, keep):
@@ -1041,8 +1022,8 @@ def test_float8_linear_mx_compiles_as_one_graph():
 
 def test_float8_linear_mx_captures_and_replays_under_cuda_graphs():
     """mode="reduce-overhead": the MX path is captured in CUDA graphs (no cudagraph skip) and every replay, on fresh
-    inputs, is bit-identical to eager, forward and backward. The host-side backend choice and FlyDSL kernel lookup
-    run at capture only; this checks that the replayed kernels are the eager ones."""
+    inputs, is bit-identical to eager, forward and backward. The host-side backend choice runs at
+    capture only; this checks that the replayed kernels are the eager ones."""
     from torch._dynamo.utils import counters
 
     from primus_turbo.pytorch.modules import Float8Linear
@@ -1143,12 +1124,11 @@ DET_MX_SHAPES = [(1024, 2048, 1536), (4096, 6144, 4096)]
 @pytest.mark.parametrize("dtype", DET_DTYPES)
 @pytest.mark.parametrize(
     "backend",
-    [None, BackendType.HIPBLASLT, BackendType.TURBO, BackendType.FLYDSL],
-    ids=["default", "HIPBLASLT", "TURBO", "FLYDSL"],
+    [None, BackendType.HIPBLASLT, BackendType.TURBO],
+    ids=["default", "HIPBLASLT", "TURBO"],
 )
 @pytest.mark.deterministic
 def test_det_gemm_fp8_mx(request, det_seed, m, n, k, fmt, dtype, backend):
-    skip_flydsl_on_gfx942(backend)
     if backend == BackendType.TURBO:
         pytest.skip("TURBO backend is not deterministic")
     require_mxfp8()
@@ -1158,13 +1138,63 @@ def test_det_gemm_fp8_mx(request, det_seed, m, n, k, fmt, dtype, backend):
     )
 
 
-def _skip_flydsl_before_gfx950(backend):
-    if backend == BackendType.FLYDSL and get_device_compute_capability() < (9, 5):
-        pytest.skip("FlyDSL fp8 GEMM is gfx950-only")
+@pytest.mark.parametrize("granularity", [ScalingGranularity.TENSORWISE, ScalingGranularity.ROWWISE])
+def test_ck_refuses_the_shapes_it_computes_wrong(dispatch_state, granularity):
+    """CK writes wrong values for an N that is no multiple of 8 and, for TN, an M that is none of 4: a pinned CK raises,
+    and auto-tune does not choose it."""
+    if not build_ck() or is_gfx1250():
+        pytest.skip("CK runs neither here nor in this build")
+    from primus_turbo.pytorch.ops.gemm.fp8 import GEMMFP8CKBackend
+
+    def takes(m, n, k, trans_a):
+        # the FP8 format of the GPU: fnuz on gfx942, OCP from gfx950 on
+        a = torch.empty((k, m) if trans_a else (m, k), dtype=float8_e4m3, device="cuda")
+        b = torch.empty((k, n), dtype=float8_e4m3, device="cuda")
+        return GEMMFP8CKBackend.can_handle(
+            a, None, trans_a, b, None, False, torch.bfloat16, False, granularity
+        )
+
+    assert takes(510, 512, 512, False) and takes(508, 512, 512, True)
+    assert not takes(512, 508, 512, False) and not takes(512, 508, 512, True)
+    assert not takes(510, 512, 512, True)
+
+    config = Float8QuantConfig(granularity=granularity)
+    a = torch.randn(512, 512, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(508, 512, dtype=torch.bfloat16, device="cuda")
+    GlobalBackendManager.set_auto_tune(True)
+    out = gemm_fp8(a, b, trans_b=True, config=config)
+    assert compute_snr(a.double() @ b.double().T, out.double()) > 28
+    GlobalBackendManager.reset()
+    GlobalBackendManager.set_gemm_backend(BackendType.CK, PrecisionType.FP8)
+    with pytest.raises(ValueError):
+        gemm_fp8(a, b, trans_b=True, config=config)
 
 
-# Inputs stay un-normalized so the FlyDSL fp16 NN m=2056 wgrad's split-K partials exceed fp16's
-# range and need the f32 handoff.
+def test_ck_refuses_tt_and_a_blockwise_n_off_its_blocks():
+    """Measured on gfx942 and gfx950: CK has no TT (it raises), and its blockwise TN is wrong, 8 to 18 dB, for an n that
+    is no multiple of 128."""
+    if not build_ck() or is_gfx1250():
+        pytest.skip("CK runs neither here nor in this build")
+    from primus_turbo.pytorch.ops.gemm.fp8 import GEMMFP8CKBackend
+
+    def takes(m, n, k, trans_a, trans_b, granularity):
+        a = torch.empty((k, m) if trans_a else (m, k), dtype=float8_e4m3, device="cuda")
+        b = torch.empty((n, k) if trans_b else (k, n), dtype=float8_e4m3, device="cuda")
+        return GEMMFP8CKBackend.can_handle(
+            a, None, trans_a, b, None, trans_b, torch.bfloat16, False, granularity
+        )
+
+    for granularity in (
+        ScalingGranularity.TENSORWISE,
+        ScalingGranularity.ROWWISE,
+        ScalingGranularity.BLOCKWISE,
+    ):
+        assert takes(512, 512, 512, True, False, granularity)
+        assert not takes(512, 512, 512, True, True, granularity)
+    assert takes(1000, 768, 1152, True, False, ScalingGranularity.BLOCKWISE)
+    assert not takes(1024, 784, 1152, True, False, ScalingGranularity.BLOCKWISE)
+
+
 _DET_SHAPES = [(255, 1024, 576), (1032, 4096, 1024), (2056, 2048, 2048)]
 
 
@@ -1172,17 +1202,10 @@ _DET_SHAPES = [(255, 1024, 576), (1032, 4096, 1024), (2056, 2048, 2048)]
 @pytest.mark.parametrize("layout", ["NN", "NT"])
 @pytest.mark.parametrize("format", [Format.E4M3, Format.E5M2])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize(
-    "backend", [BackendType.CK, BackendType.HIPBLASLT, BackendType.TRITON, BackendType.FLYDSL]
-)
+@pytest.mark.parametrize("backend", [BackendType.CK, BackendType.HIPBLASLT, BackendType.TRITON])
 @pytest.mark.deterministic
 def test_det_gemm_fp8_tensorwise(request, det_seed, m, n, k, layout, format, dtype, backend):
-    _skip_flydsl_before_gfx950(backend)
-    if (
-        backend == BackendType.CK
-        and m % 32 != 0
-        and _deter_use_nt_layout_gemm_in_bwd(False, layout[1] == "T")
-    ):
+    if backend == BackendType.CK and m % 32 != 0 and _nt_gradients(False, layout[1] == "T"):
         pytest.skip("CK backend requires m to be a multiple of 32 for the NT-layout wgrad")
     GlobalBackendManager.set_gemm_backend(backend)
     config = Float8QuantConfig(granularity=ScalingGranularity.TENSORWISE, format=format)
@@ -1233,25 +1256,20 @@ def test_det_gemm_fp8_blockwise_triton(request, det_seed, m, n, k, layout, forma
 _TW = Float8QuantConfig(format=Format.E4M3, granularity=ScalingGranularity.TENSORWISE)
 
 
-# (granularity, backend, main_grad dtype). FlyDSL's 16-bit accumulate epilogue takes main_grad in
-# the output dtype.
 @pytest.mark.parametrize("microbatches", [1, 2], ids=["mb1", "mb2"])
 @pytest.mark.parametrize(
     "granularity, backend, main_grad_dtype",
     [
         pytest.param("tw", BackendType.HIPBLASLT, torch.float32, id="gemm_fp8-tw-HIPBLASLT"),
         pytest.param("tw", BackendType.TRITON, torch.float32, id="gemm_fp8-tw-TRITON"),
-        pytest.param("tw", BackendType.FLYDSL, torch.bfloat16, id="gemm_fp8-tw-FLYDSL"),
         pytest.param("mx", None, torch.float32, id="gemm_fp8-mx-default"),
-        pytest.param("mx", BackendType.FLYDSL, torch.bfloat16, id="gemm_fp8-mx-FLYDSL"),
+        pytest.param("mx", None, torch.bfloat16, id="gemm_fp8-mx-default-bf16"),
     ],
 )
 @pytest.mark.deterministic
 def test_det_fused_grad_accum(request, det_seed, granularity, backend, main_grad_dtype, microbatches):
     if granularity == "mx":
         require_mxfp8()
-    if backend == BackendType.FLYDSL:
-        require_gfx950("FlyDSL")
     GlobalBackendManager.set_gemm_backend(backend)
     config = mx8_config() if granularity == "mx" else _TW
     check_fused_grad_accum(

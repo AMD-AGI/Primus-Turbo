@@ -1,0 +1,52 @@
+operator: gemm
+arch: gfx950
+backend: triton
+precision: [bf16, fp16]
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN, TN, TT]
+shapes:
+  - {m: [1, 16777216], n: [1, 16777216], k: [1, 16777216]}
+contract: >-
+  run(a, b, out, *, layout, write="overwrite") -> None, the entry of gemm/_harness/gemm.py: 2-D
+  torch tensors on one GPU, a and b both bfloat16 or both float16, out [m, n] preallocated and
+  bfloat16, float16 or float32 whatever the dtype of a and b; out = op(a) @ op(b), op a
+  transposition where the layout has a T (NT a[m, k] @ b[n, k].T, NN a[m, k] @ b[k, n], TN a[k, m].T
+  @ b[k, n], TT a[k, m].T @ b[n, k].T), accumulated in fp32; write="overwrite" replaces every
+  element of out, write="add" sets out = round(out + product). a and b may be views with any strides
+  (an expanded operand is copied first); out is any view with positive strides that overlaps neither
+  operand. Enqueued on torch's current stream, not synchronized. The first call for a new launch
+  configuration compiles with Triton. Raises ValueError, writing nothing, for another layout or
+  write, other dtypes or mixed ones, other ranks, shapes that do not agree, operands on different
+  devices or not on a GPU, and m, n or k outside [1, 16777216]. Written and validated for gfx950; on
+  another architecture it is outside its claim.
+entry: src/entry.py:run
+takes:
+  write: [overwrite, add]
+  out: [same, fp32, other16]
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  - triton/gemm_host   # origami's tile ranking and the scoped AMD compiler knobs
+description: >-
+  The persistent Triton GEMM of BackendType.TRITON on gfx950, with its launch configuration, origami
+  tile selection and compiler knobs. In production: the TRITON backend of turbo.ops.gemm
+  (primus_turbo/pytorch/ops/gemm/bf16.py) runs this Cell for every call on gfx950. Imports from the
+  rest of primus_turbo only the component triton/gemm_host. Needs triton; uses origami when it is
+  installed.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 28154a2a
+  upstream_paths:
+    - primus_turbo/triton/gemm/gemm_kernel.py
+    - primus_turbo/triton/utils/origami.py
+    - primus_turbo/triton/utils/triton_knobs_helper.py
+  changes: >-
+    device kernel unchanged; the launcher reduced to the gfx950 configuration and a given out
+    (trans_c is the caller's); operand checks moved to entry.py and raise ValueError instead of
+    asserting; origami.py and triton_knobs_helper.py are the component triton/gemm_host
+  license: MIT
+  acknowledgement: >-
+    upstream header: persistent kernels adapted from tritonBLAS (https://github.com/ROCm/tritonBLAS)

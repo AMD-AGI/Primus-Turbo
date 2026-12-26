@@ -1,0 +1,56 @@
+operator: grouped_gemm
+harness: grouped_gemm
+arch: gfx950
+backend: flydsl
+precision: [bf16, fp16]
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - {g: [1, 1024], m: [1, 4194304], n: [1, 65536], k: [128, 16384]}
+contract: >-
+  grouped_gemm_nt(a, b, group_offs, out) -> None, the kernel signature and operand layout of
+  grouped_gemm/_harness/grouped_gemm.py: a [m, k], b [g, n, k] and out [m, n], preallocated, all
+  bfloat16 or all float16; int64 group_offs [g + 1]. Accumulated in fp32, rounded once; every row
+  that group_offs covers is overwritten, no other row is written. k is a multiple of 64 and at least
+  128. All tensors are contiguous and on torch's current device, a and b aligned to 4
+  bytes; out overlaps no input. One group's b is below 2 GiB. The offsets are read on the GPU
+  and not checked. Enqueued on torch's current stream, not synchronized. The first call for a new
+  (number of 256-row blocks of m, g, n, k, dtype) compiles with FlyDSL, which takes seconds and grows with k:
+  the K loop is unrolled. Raises ValueError, writing nothing, for anything else, and
+  RuntimeError on a GPU that is not gfx950. The second entry, grouped_gemm_nt_into(..., out, cap_cu=0),
+  with cap_cu > 0 runs that many persistent workgroups and leaves the other CUs free.
+entry:
+  nt: src/entry.py:grouped_gemm_nt
+  nt_into: src/entry.py:grouped_gemm_nt_into
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives only; the algorithm is in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer stores
+  - flydsl/prims        # LDS barrier, integer helpers, wave-level reads
+description: >-
+  Grouped-M bf16 / fp16 NT GEMM for MI355X, the forward of a mixture of experts: tiles of 256 x 256
+  that hold rows of one group only, cut on the GPU, on 2 x 4 waves, two LDS stages per operand half
+  filled two K steps ahead, MFMA 16x16x32, one workgroup per tile, stores of two columns at once.
+  Production: the FLYDSL backend of the bf16 grouped GEMM on gfx950, its default. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 61a0dcb5d098ae24a7af009d6fb9e505bc87cefa
+  upstream_paths:
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel.py
+    - primus_turbo/flydsl/gemm/gemm_bf16_kernel.py
+    - primus_turbo/flydsl/utils/gemm_helper.py
+  changes: >-
+    src/kernel.py is the grouped NT launch of grouped_gemm_bf16_kernel.py and the tile of
+    gemm_bf16_kernel.py, src/helpers.py what they use of the helpers, both reduced to the modes this
+    launch uses. What is left compiles to the same machine code. src/entry.py is the host wrapper with a
+    given out, ValueError for every refusal, and compiled launchers per GPU
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team

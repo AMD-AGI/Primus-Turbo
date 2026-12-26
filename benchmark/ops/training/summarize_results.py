@@ -20,16 +20,6 @@ NV_PLATFORM = "CUDA"
 
 # AMD Benchmark Ops
 AMD_BENCHMARK_OPS = {
-    "Attention": {
-        "PyTorch": "attention_torch_benchmark.csv",
-        "Turbo(Aiter/CK)": "attention_benchmark.csv",
-    },
-    "Attention-Deterministic": {
-        "Turbo(Aiter/CK)": "attention_deterministic_benchmark.csv",
-    },
-    "Attention-FP8": {
-        "Turbo(Triton)": "attention_fp8_benchmark.csv",
-    },
     "GEMM": {
         "PyTorch": "gemm_torch_benchmark.csv",
         "TE": "gemm_te_benchmark.csv",
@@ -59,35 +49,23 @@ AMD_BENCHMARK_OPS = {
         "PyTorch": "grouped_gemm_torch_benchmark.csv",
         "TE": "grouped_gemm_te_benchmark.csv",
         "Turbo(Hipblaslt)": "grouped_gemm_hipblaslt_benchmark.csv",
-        "Turbo(Triton)": "grouped_gemm_triton_benchmark.csv",
+        "Turbo(FlyDSL)": "grouped_gemm_flydsl_benchmark.csv",
         "Turbo(CK)": "grouped_gemm_ck_benchmark.csv",
         "Turbo(AutoTune)": "grouped_gemm_autotune_benchmark.csv",
     },
     "Grouped-GEMM-FP8-Tensorwise": {
         "TE": "grouped_gemm_fp8_tensorwise_te_benchmark.csv",
         "Turbo(Hipblaslt)": "grouped_gemm_fp8_tensorwise_hipblaslt_benchmark.csv",
-        "Turbo(Triton)": "grouped_gemm_fp8_tensorwise_triton_benchmark.csv",
         "Turbo(CK)": "grouped_gemm_fp8_tensorwise_ck_benchmark.csv",
         "Turbo(AutoTune)": "grouped_gemm_fp8_tensorwise_autotune_benchmark.csv",
     },
     "Grouped-GEMM-FP8-Rowwise": {
         "Turbo(CK)": "grouped_gemm_fp8_rowwise_ck_benchmark.csv",
-        "Turbo(Triton)": "grouped_gemm_fp8_rowwise_triton_benchmark.csv",
-    },
-    "Grouped-GEMM-FP8-Blockwise": {
-        "Turbo(CK)": "grouped_gemm_fp8_blockwise_ck_benchmark.csv",
-        "Turbo(Triton)": "grouped_gemm_fp8_blockwise_triton_benchmark.csv",
-    },
-    "DeepEP-Intranode": {
-        "Turbo": "deep_ep_intranode_turbo_benchmark.csv",
     },
 }
 
 # NVIDIA Benchmark Ops
 NV_BENCHMARK_OPS = {
-    "Attention": {
-        "PyTorch": "attention_torch_benchmark.csv",
-    },
     "GEMM": {
         "PyTorch": "gemm_torch_benchmark.csv",
         "TE": "gemm_te_benchmark.csv",

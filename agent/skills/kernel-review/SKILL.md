@@ -7,9 +7,10 @@ description: Review a Primus-Turbo kernel pull request against the Kernel Cell c
 
 This skill is a guide: how to approach the review and where judgment is needed. The rules being
 reviewed against are not restated here; they are in
-[`kernels/README.md`](../../../primus_turbo/kernels/README.md),
+[`kernels/README.md`](../../../primus_turbo/kernels/README.md), the manifest schema in
+[`kernels/_cell.py`](../../../primus_turbo/kernels/_cell.py),
 [`common/README.md`](../../../primus_turbo/common/README.md) and
-[`docs/design/kernel_cells.md`](../../../docs/design/kernel_cells.md). Take them from the base
+[`docs/architecture.md`](../../../docs/architecture.md). Take them from the base
 branch, not from the PR. Authors run the same review on their own PR first; a self-review is not
 an independent review.
 
@@ -28,20 +29,24 @@ an independent review.
 
 ## Procedure
 
-1. Pin the base and head SHA, list the changed files, and decide what kind of PR it is: one new
-   or changed Cell, a common component, a planned migration (a phase of #879), or a shared change
-   (tools, docs, build, CI). The kind decides which paths may change; a PR that mixes kinds is
-   split.
+1. Pin the base and head SHA, list the changed files, and decide what kind of PR it is: **new
+   Cell**, **existing Cell**, **legacy migration**, **common component**,
+   **new operator**, **harness**, or another shared change (dispatcher, tools, docs, build, CI). The kind decides which paths may
+   change and what must be shown ([where things live](../../../docs/architecture.md#1-layout));
+   a PR that mixes kinds is split.
 2. Let the tools do their part first:
 
    ```bash
    python -m primus_turbo.kernels check
+   python -m primus_turbo.kernels evidence     # stale or missing: the PR did not record its final source
    pre-commit run --from-ref <base> --to-ref <head>
    ```
 
    What they report needs no second opinion. Your attention goes to what they cannot see.
-3. If the hardware and framework the Cell claims are available and idle, re-run the Cell's tests,
-   and its benchmark when performance is claimed.
+3. If the hardware and framework the Cell claims are available and idle, re-run the Cell's tests
+   (`python -m primus_turbo.kernels test <kernel id>`), and its benchmark when performance is
+   claimed (`bench <kernel id>`, without `--record`: records are the author's). A `bench.py` holds
+   shapes and baselines only; one with its own loop, checks or timing is a finding.
 4. Read every changed file in full and answer the questions below.
 
 ## Questions to answer
@@ -51,21 +56,45 @@ an independent review.
    code and the tests support; an existing kernel ID keeps its contract.
 2. **Is it correct, and is that shown?** An independent reference that shares no code with any
    kernel; criteria not loosened to pass; the claimed ranges, conditions and frameworks covered;
-   results on the target hardware present.
+   results on the target hardware present. Where the operator has a harness
+   (`kernels/<operator>/_harness/`), the tests use it unchanged and the PR does not edit it.
 3. **Is it safe?** Bounds and tails, 32-bit overflow, writes outside the operands; work on the
    caller's stream without hidden synchronization; resources released, also after a failure, and
    never while a kernel may still use them; for multi-GPU, no write outside the region the
    protocol assigns.
 4. **Do the performance claims follow from the evidence?** Cell and baselines timed in the same
    run on idle devices, for the framework and device configuration the claim is about; every
-   shape reported, regressions included; records produced by the benchmark, not typed.
+   shape reported, regressions included; records produced by the benchmark, not typed, only
+   appended, the latest ones carrying the hash of the current source, and `gpu_busy_percent` in their
+   environment at most 5.
 5. **Is the Cell independent, and is the PR isolated?** Implementation code depends only on its
    own files, declared components and external libraries; algorithm is local, only primitives are
    shared; the diff stays within what this kind of PR may change; nothing was edited in another
    Cell, a legacy kernel, a frontend, a runtime or the build as a side effect; public APIs,
-   autograd and default backends are unchanged.
-6. **Who owns it, and where did it come from?** A real owner; for copied or migrated code, its
+   autograd and default backends are unchanged. Production code (dispatch, `kernels/_build.py`, the
+   frontends) never imports or calls a harness, only reads its literals as data; whether a Cell takes
+   a call is `kernels.accepts`, and a native Cell binds its C functions in its own `src/bind.py`.
+6. **Does selection stay honest?** `supports` agrees with what the kernel refuses; a pinned kernel
+   or backend raises instead of running something else; a candidate is timed as itself; the report
+   names the kernel that ran; with Cells off, only a migrated kernel changes what runs.
+7. **Who owns it, and where did it come from?** A real owner; for copied or migrated code, its
    origin, headers and license.
+
+## What each kind must show in addition
+
+- **Existing Cell**: old and new version timed in one run; the contract and the claims not
+  narrowed; the public operator's tests when production runs the Cell.
+- **Legacy migration**: every caller of the old entry accounted for; results and time against the
+  code it replaces, in one run, small shapes included; accumulation, views, autograd and graph
+  capture; the operator's tests against the same run on the base branch, failures compared by
+  name; the replaced code really deleted, and what stays listed with its reason; an installed
+  wheel. No tuning mixed in.
+- **Common component**: one result per dependent Cell, transitive ones included.
+- **Harness**: every Cell it judges recorded again; tolerances not loosened; a new protocol name
+  if timing changed. `check` finds imports of Cells, of other package code and dynamic ones. Look
+  for what it cannot see: tile, main loop, pipeline or schedule code; a rule that picks a kernel by
+  speed; `kernels.entry` on another Cell in place of the one under test; code loaded by other means.
+- **New operator**: its README, harness and routing row only, without a Cell or dispatch.
 
 ## Severity
 
@@ -76,7 +105,10 @@ an independent review.
   - a shared dependency change that introduces production behavior nobody validated;
   - correctness or performance evidence from one Cell presented as evidence for another Cell
     that was modified;
-  - copied code whose origin, ownership or licensing is unclear.
+  - copied code whose origin, ownership or licensing is unclear;
+  - a silent run of another kernel where a kernel or backend was pinned;
+  - a migration that leaves two live implementations of the same calls, or changes a public
+    operator's results or default backend.
 - **Major**: maintainability, unnecessary generalization, missing evidence, or a significant
   performance concern. Resolved or explicitly accepted by the owner before merge. In particular:
   - an unnecessary shared abstraction that couples independent Cells;
@@ -84,6 +116,7 @@ an independent review.
   - a change to a shared primitive without an analysis of the affected Cells or an adequate
     validation plan;
   - a dependency on legacy kernel internals;
+  - stale or missing evidence for a claim of an active Cell;
   - a change propagated to several Cells without checking that it applies to each.
 - **Minor**: non-blocking documentation and code-quality improvements.
 
@@ -91,6 +124,9 @@ When unsure between two levels, state the uncertainty and what evidence would se
 raise or lower a finding to reach an outcome.
 
 ## Not a finding
+
+A new Cell that no README mentions is complete: Cells are found by their manifests. The reverse is one
+(Minor): a README that lists Cells or repeats what a manifest states.
 
 These are intended by the architecture and are not reported, at any severity:
 
@@ -109,7 +145,7 @@ can be asked for is each Cell's own evidence, and the origin of copied code.
 
 ```text
 PR <number> - <title>     Base <sha>  Head <sha>     Role: independent | self-review
-Kind: Cell | common component | planned migration (phase <n>) | shared change
+Kind: new Cell | existing Cell | legacy migration (phase <n>) | common component | shared change
 Kernel: <operator>/<arch>/<cell>, owner, frameworks, devices claimed
 
 Checks

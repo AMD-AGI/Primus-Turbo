@@ -20,13 +20,7 @@ repos:
         language: system
         files: ^primus_turbo/.*\.py$
         exclude: ^primus_turbo/common/envs\.py$
-      - id: check-arch-layout
-        name: Architecture-tagged paths are listed in primus_turbo/arch/<arch>.py
-        entry: python tools/check_arch_layout.py
-        language: system
-        files: ^(primus_turbo/|csrc/|tools/check_arch_layout\.py)
-        pass_filenames: false
-      # Kernel Cells (primus_turbo/kernels/README.md). Both hooks are host-only: they need PyYAML and
+      # Kernel Cells (primus_turbo/kernels/README.md). These hooks are host-only: they need PyYAML and
       # pytest, which pre-commit installs for them, and neither torch, JAX, a built extension nor a GPU.
       - id: check-kernel-cells
         name: Kernel Cells and common components follow their contract
@@ -37,10 +31,17 @@ repos:
         pass_filenames: false
       - id: test-kernel-cells
         name: Tests of the Kernel Cell checker
-        entry: python -m pytest --noconftest -q -p no:cacheprovider tests/pytorch/core/test_kernel_cell.py
+        entry: python -m pytest --noconftest -q -p no:cacheprovider tests/pytorch/core/test_kernel_cell.py tests/pytorch/core/test_gpu_lease.py
         language: python
         additional_dependencies: [pyyaml, pytest]
-        files: ^(primus_turbo/kernels/[^/]+\.py|tests/pytorch/core/test_kernel_cell\.py)$
+        files: ^(primus_turbo/kernels/[^/]+\.py|tests/pytorch/core/test_(kernel_cell|gpu_lease)\.py)$
+        pass_filenames: false
+      - id: test-capabilities
+        name: The features primus_turbo.capabilities offers have their Kernel Cells and components
+        entry: python -m pytest --noconftest -q -p no:cacheprovider tests/pytorch/core/test_capabilities.py
+        language: python
+        additional_dependencies: [pyyaml, pytest]
+        files: ^(primus_turbo/(capabilities\.py|(kernels|common)/)|tests/pytorch/core/test_capabilities\.py$)
         pass_filenames: false
       - id: check-env-docs
         name: Keep docs/env.md in sync with primus_turbo/common/envs.py

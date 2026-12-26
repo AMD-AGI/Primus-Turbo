@@ -4,11 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import torch
 from torch._subclasses.fake_tensor import is_fake
 
+from primus_turbo.kernels.quantization import dispatch
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
     MXFP8_BLOCK_SIZE,
@@ -16,29 +17,6 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingRecipe,
     float4_e2m1fn_x2,
 )
-from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
-    _check_mxfp8_mxfp4_dual_args,
-    dequant_fp8_blockwise_for_weight_impl,
-    dequant_fp8_blockwise_impl,
-    dequantize_fp8_rowwise_impl,
-    dequantize_fp8_tensorwise_impl,
-    dequantize_mxfp4_impl,
-    dequantize_mxfp8_impl,
-    grouped_dequantize_mxfp8_impl,
-    grouped_quantize_mxfp4_impl,
-    grouped_quantize_mxfp8_impl,
-    quant_fp8_blockwise_dual_impl,
-    quant_fp8_blockwise_for_weight_impl,
-    quant_fp8_blockwise_impl,
-    quantize_fp8_rowwise_impl,
-    quantize_fp8_tensorwise_pad_impl,
-    quantize_mxfp4_impl,
-    quantize_mxfp8_impl,
-    quantize_mxfp8_mxfp4_dual_eager,
-    quantize_mxfp8_mxfp4_dual_impl,
-)
-from primus_turbo.pytorch.ops.moe_gather import lookup_permuted_activation_seam
 
 __all__ = [
     "quantize_fp8",
@@ -57,6 +35,552 @@ __all__ = [
     "set_sr_seed",
     "sr_step_seed",
 ]
+
+
+# ---- the native operators with one kernel ----
+
+
+def quantize_fp8_tensorwise_pad_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    pad_n: bool = False,
+    k_align: int = 128,
+    amax_partials: Optional[torch.Tensor] = None,
+    scale: Optional[torch.Tensor] = None,
+    amax_out: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-tensor fp8 cast + last-dim (K) pad to Kp=ceil(K, k_align), pad columns zeroed;
+    ``k_align`` is the cpp op's ``padding_align_size`` (128 = K-aligned operand, 1 =
+    unpadded copy-free). ``pad_n`` also pads penultimate N -> ceil128(N). Any ndim >= 1.
+
+    ``amax_partials`` skips the pass that re-reads ``x`` for its abs-amax: whoever wrote
+    ``x`` reduced it on the way out and left the result here, as non-negative float32
+    partials (the cpp op bounds how many). A max is exact and order-independent, so the
+    scale -- and the fp8 output -- are unchanged.
+
+    ``scale`` skips the amax pass altogether: the cast multiplies by this one-element
+    float32 tensor, and the returned ``scale_inv`` is its reciprocal. It and
+    ``amax_partials`` are alternatives.
+
+    ``amax_out`` (needs ``scale``) is a one-element float32 buffer the cast raises to the
+    abs-max of ``x`` (before scaling) while it reads ``x`` anyway, so the next delayed scale
+    costs no extra pass. It is a running max: the buffer is never lowered, so one buffer shared
+    by several casts holds their maximum, and its owner resets it to +0 (e.g.
+    ``amax_out.zero_()``). Not to ``-inf`` or any other value with the sign bit set: the max
+    compares float bit patterns as unsigned, so such a buffer is never raised and the amax
+    silently stays negative. A NaN or Inf in ``x`` lands in it as NaN or Inf (it is not
+    dropped). The cast's output is unchanged."""
+    x = x.contiguous()
+    pad_n_align = 128 if pad_n else 1
+    args = (x, out_dtype, scale, k_align, pad_n_align, amax_partials)
+    if amax_out is not None:
+        # Passed only when given: every argument adds host time to this launch-bound call.
+        args += (amax_out,)
+    x_fp8, scale_inv = torch.ops.primus_turbo_cpp_extension.quantize_fp8_tensorwise(*args)
+    return x_fp8, scale_inv
+
+
+def quantize_fp8_rowwise_impl(
+    x: torch.Tensor, out_dtype: torch.dtype, axis: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Quantize FP8 Row-Wise
+    """
+    assert x.is_contiguous(), "The x tensor must be contiguous."
+    x_fp8, scale_inv = torch.ops.primus_turbo_cpp_extension.quantize_fp8_rowwise(x, out_dtype, axis, None)
+
+    return x_fp8, scale_inv
+
+
+def dequantize_fp8_tensorwise_impl(x: torch.Tensor, out_dtype: torch.dtype, scale_inv: torch.Tensor):
+    """
+    DeQuantize FP8 Tensor-Wise
+    """
+    return torch.ops.primus_turbo_cpp_extension.dequantize_fp8_tensorwise(x, scale_inv, out_dtype)
+
+
+def dequantize_fp8_rowwise_impl(x: torch.Tensor, out_dtype: torch.dtype, axis: int, scale_inv: torch.Tensor):
+    """
+    DeQuantize FP8 Row-Wise
+    """
+    assert x.is_contiguous(), "The x tensor must be contiguous."
+    assert scale_inv.is_contiguous(), "The scale_inv tensor must be contiguous."
+
+    return torch.ops.primus_turbo_cpp_extension.dequantize_fp8_rowwise(x, scale_inv, axis, out_dtype)
+
+
+def dequantize_mxfp8_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    axis: int,
+    block_size: int,
+    scale_inv: torch.Tensor,
+    scaling_recipe: Optional[ScalingRecipe] = None,
+) -> torch.Tensor:
+    x, scale_inv = dispatch.unshuffle_mxfp8(x, scale_inv, scaling_recipe)
+    assert x.is_contiguous(), "The x tensor must be contiguous."
+    assert x.dim() in (2, 3), "The x must be a 2D or 3D tensor."
+    assert scale_inv.dim() == x.dim(), "The scale_inv rank must match x."
+    assert scale_inv.is_contiguous(), "The scale_inv tensor must be contiguous."
+    if x.dim() == 2:
+        assert axis in (0, 1), "The axis must be 0 or 1 for 2D input."
+    else:
+        assert axis in (1, 2), "The axis must be 1 or 2 for 3D input."
+    SUPPORTED_OUT_DTYPES = [torch.float16, torch.bfloat16, torch.float32]
+    assert out_dtype in SUPPORTED_OUT_DTYPES, (
+        f"The out dtype must be one of {SUPPORTED_OUT_DTYPES} but got {out_dtype}."
+    )
+
+    row_length = x.size(-1)
+    assert row_length % block_size == 0, (
+        "The last dimension of the x tensor must be divisible by the block size."
+    )
+
+    return torch.ops.primus_turbo_cpp_extension.dequantize_mxfp8(x, scale_inv, axis, block_size, out_dtype)
+
+
+def grouped_dequantize_mxfp8_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    axis: int,
+    block_size: int,
+    scale_inv: torch.Tensor,
+    group_offs: torch.Tensor,
+    group_offs_padded: torch.Tensor,
+    total_M: Optional[int] = None,
+    scaling_recipe: Optional[ScalingRecipe] = None,
+) -> torch.Tensor:
+    x, scale_inv = dispatch.unshuffle_mxfp8(x, scale_inv, scaling_recipe)
+    assert x.is_contiguous(), "The x tensor must be contiguous."
+    assert x.dim() == 2, "The x must be 2D tensor."
+    assert scale_inv.dim() == 2, "The scale_inv must be 2D tensor."
+    assert scale_inv.is_contiguous(), "The scale_inv tensor must be contiguous."
+    assert axis in (0, 1), "The axis must be 0 or 1."
+    SUPPORTED_OUT_DTYPES = [torch.float16, torch.bfloat16, torch.float32]
+    assert out_dtype in SUPPORTED_OUT_DTYPES, (
+        f"The out dtype must be one of {SUPPORTED_OUT_DTYPES} but got {out_dtype}."
+    )
+
+    _, row_length = x.size()
+    assert row_length % block_size == 0, (
+        "The last dimension of the x tensor must be divisible by the block size."
+    )
+
+    return torch.ops.primus_turbo_cpp_extension.grouped_dequantize_mxfp8(
+        x, scale_inv, group_offs, group_offs_padded, axis, block_size, out_dtype, total_M
+    )
+
+
+def dequantize_mxfp4_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    axis: int,
+    block_size: int,
+    scale_inv: torch.Tensor,
+) -> torch.Tensor:
+    # The kernel takes no row pitch; the FlyDSL MXFP4 quant's row-wise data has one.
+    x = x.contiguous()
+    assert x.dim() in (2, 3), "The x must be a 2D or 3D tensor."
+    assert scale_inv.dim() == x.dim(), "The scale_inv rank must match x."
+    assert scale_inv.is_contiguous(), "The scale_inv tensor must be contiguous."
+    assert x.dtype == torch.float4_e2m1fn_x2, f"The x dtype must be torch.float4_e2m1fn_x2 but got {x.dtype}."
+    SUPPORTED_OUT_DTYPES = [torch.float16, torch.bfloat16, torch.float32]
+    assert out_dtype in SUPPORTED_OUT_DTYPES, (
+        f"The out dtype must be one of {SUPPORTED_OUT_DTYPES} but got {out_dtype}."
+    )
+
+    if x.dim() == 2:
+        assert axis in (0, 1), "The axis must be 0 or 1 for 2D input."
+        # NOTE: x is packed in the last dimension (2 fp4 per byte).
+        row_length = x.size(1) * 2
+    else:
+        assert axis in (1, 2), "The axis must be 1 or 2 for 3D input."
+        row_length = x.size(2) * 2
+    assert row_length % block_size == 0, (
+        "The last dimension of the x tensor must be divisible by the block size."
+    )
+
+    return torch.ops.primus_turbo_cpp_extension.dequantize_mxfp4(x, scale_inv, axis, block_size, out_dtype)
+
+
+# ---- the operators torch.compile traces as one node ----
+
+# These kernels are launched from Python, which torch.compile cannot trace: the launch is a registered operator, traced
+# by the shapes its fake function returns.
+
+
+def _ceil_div(a, b):
+    return (a + b - 1) // b
+
+
+@torch.library.custom_op("primus_turbo::quant_fp8_blockwise_impl", mutates_args=())
+def quant_fp8_blockwise_impl(
+    x: torch.Tensor,
+    dtype: torch.dtype,
+    axis: int,
+    block_size: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``(x_fp8, scales)`` of a contiguous 2D tensor, an fp32 scale per block of ``block_size`` along ``axis``."""
+    return dispatch.quant_fp8_blockwise(x, dtype, axis, block_size)
+
+
+@quant_fp8_blockwise_impl.register_fake
+def quant_fp8_blockwise_impl_meta(
+    x: torch.Tensor,
+    dtype: torch.dtype,
+    axis: int,
+    block_size: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    assert x.dim() == 2, "Input must be 2D"
+    assert axis in (-2, -1, 0, 1), f"axis must be 0 or 1 (or -1, -2), got {axis}"
+    axis = axis % 2
+
+    M, N = x.shape
+    x_fp8 = torch.empty((M, N), dtype=dtype, device=x.device)
+    scales_shape = (M, _ceil_div(N, block_size)) if axis == 1 else (_ceil_div(M, block_size), N)
+    x_scales = torch.empty(scales_shape, dtype=torch.float32, device=x.device)
+    return x_fp8, x_scales
+
+
+@torch.library.custom_op("primus_turbo::dequant_fp8_blockwise_impl", mutates_args=())
+def dequant_fp8_blockwise_impl(
+    x_fp8: torch.Tensor,
+    scale_inv: torch.Tensor,
+    out_dtype: torch.dtype,
+    axis: int,
+    block_size: int = 128,
+) -> torch.Tensor:
+    """Dequantize a 2D 1D-block (row/col) blockwise-quantized tensor."""
+    return dispatch.dequant_fp8_blockwise(x_fp8, scale_inv, out_dtype, axis, block_size)
+
+
+@dequant_fp8_blockwise_impl.register_fake
+def dequant_fp8_blockwise_impl_meta(
+    x_fp8: torch.Tensor,
+    scale_inv: torch.Tensor,
+    out_dtype: torch.dtype,
+    axis: int,
+    block_size: int = 128,
+) -> torch.Tensor:
+    assert x_fp8.dim() == 2, "Input must be 2D"
+    M, N = x_fp8.shape
+    return torch.empty((M, N), dtype=out_dtype, device=x_fp8.device)
+
+
+@torch.library.custom_op("primus_turbo::dequant_fp8_blockwise_for_weight_impl", mutates_args=())
+def dequant_fp8_blockwise_for_weight_impl(
+    w_fp8: torch.Tensor,
+    scale_inv: torch.Tensor,
+    out_dtype: torch.dtype,
+    block_size: int = 128,
+) -> torch.Tensor:
+    """Dequantize a 2D/3D 2D-block (``[..., cdiv(M,BS), cdiv(N,BS)]`` scale) weight.
+
+    Inverse of :func:`quant_fp8_blockwise_for_weight_impl`.
+    """
+    return dispatch.dequant_fp8_blockwise_for_weight(w_fp8, scale_inv, out_dtype, block_size)
+
+
+@dequant_fp8_blockwise_for_weight_impl.register_fake
+def dequant_fp8_blockwise_for_weight_impl_meta(
+    w_fp8: torch.Tensor,
+    scale_inv: torch.Tensor,
+    out_dtype: torch.dtype,
+    block_size: int = 128,
+) -> torch.Tensor:
+    assert w_fp8.dim() in (2, 3)
+    return torch.empty(w_fp8.shape, dtype=out_dtype, device=w_fp8.device)
+
+
+@torch.library.custom_op("primus_turbo::quant_fp8_blockwise_dual_impl", mutates_args=())
+def quant_fp8_blockwise_dual_impl(
+    x: torch.Tensor,
+    dtype: torch.dtype,
+    block_size: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize a 2D tensor in both blockwise row and column modes in one pass.
+
+    NOTE: This op is registered as ``torch.library.custom_op`` (opaque to
+    inductor) instead of ``triton_op`` + ``wrap_triton``. On the AMD MI300
+    (gfx942) + Triton 3.7 combination, the analysis pass
+    ``identify_mutated_tensors`` raises ``IndexError('Function argument index
+    out of range')`` while generating TTIR. PyTorch then falls back to the
+    conservative "all inputs mutated" path, but in this PyTorch build that
+    fallback only checks ``isinstance(value, Tensor)`` and misses ``TensorBox``
+    values seen during inductor lowering, so the kernel call is silently
+    eliminated by DCE and the returned ``torch.empty`` buffers leak as the
+    "outputs". The opaque ``custom_op`` registration sidesteps the
+    ``identify_mutated_tensors`` path entirely and matches the pattern already
+    used by ``quant_fp8_blockwise_impl`` and
+    ``quant_fp8_blockwise_for_weight_impl``.
+    """
+    return dispatch.quant_fp8_blockwise_dual(x, dtype, block_size)
+
+
+@quant_fp8_blockwise_dual_impl.register_fake
+def quant_fp8_blockwise_dual_impl_meta(
+    x: torch.Tensor,
+    dtype: torch.dtype,
+    block_size: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    assert x.dim() == 2, "Input must be 2D"
+    M, N = x.shape
+    row_scales_shape = (M, _ceil_div(N, block_size))
+    col_scales_shape = (_ceil_div(M, block_size), N)
+    x_fp8_row = torch.empty((M, N), dtype=dtype, device=x.device)
+    x_scales_row = torch.empty(row_scales_shape, dtype=torch.float32, device=x.device)
+    x_fp8_col = torch.empty((M, N), dtype=dtype, device=x.device)
+    x_scales_col = torch.empty(col_scales_shape, dtype=torch.float32, device=x.device)
+    return x_fp8_row, x_scales_row, x_fp8_col, x_scales_col
+
+
+@torch.library.custom_op("primus_turbo::quant_fp8_blockwise_for_weight_impl", mutates_args=())
+def quant_fp8_blockwise_for_weight_impl(
+    w: torch.Tensor,
+    dtype: torch.dtype,
+    block_size: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``(w_fp8, scales)`` of a 2D or 3D weight, an fp32 scale per ``block_size`` x ``block_size`` tile."""
+    return dispatch.quant_fp8_blockwise_for_weight(w, dtype, block_size)
+
+
+@quant_fp8_blockwise_for_weight_impl.register_fake
+def quant_fp8_blockwise_for_weight_impl_meta(
+    w: torch.Tensor,
+    dtype: torch.dtype,
+    block_size: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    assert w.dim() in (2, 3)
+    ori_dims = w.dim()
+    if ori_dims == 2:
+        B, M, N = 1, *w.shape
+        w = w.unsqueeze(0)
+    else:
+        B, M, N = w.shape
+    w_fp8 = torch.empty((B, M, N), dtype=dtype, device=w.device)
+    w_scales = torch.empty(
+        (B, _ceil_div(M, block_size), _ceil_div(N, block_size)),
+        dtype=torch.float32,
+        device=w.device,
+    )
+    if ori_dims == 2:
+        w_fp8 = w_fp8.squeeze(0)
+        w_scales = w_scales.squeeze(0)
+    return w_fp8, w_scales
+
+
+@torch.library.custom_op(
+    "primus_turbo::quantize_mxfp8_dual_flydsl_impl", mutates_args=(), device_types="cuda"
+)
+def quantize_mxfp8_dual_flydsl_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_use_2d_block: bool,
+    col_use_2d_block: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The FlyDSL dual-cast MXFP8 quantize of a 2D [M, K] or 3D [B, M, K] bf16 / fp16 input, as a registered op, so
+    torch.compile traces through the FlyDSL launch. ``quantize_mxfp8_impl`` calls it under compile only; eager calls
+    launch the kernel directly, without the op dispatch.
+
+    Returns (row fp8 [.., M, Kp], row E8M0 scale [.., M, Kp // 32], col fp8 [.., K, Mp], col E8M0 scale
+    [.., K, Mp // 32]) with Kp = ceil(K / 128) * 128 and Mp = ceil(M / 128) * 128, the layout of the HIP
+    ``quantize_mxfp8_dual``. Only the recipes ``quantize_mxfp8_impl`` sends to FlyDSL reach it (no shuffled
+    scales or outputs), so ``use_2d_block`` of the row and column recipes is the only recipe field it takes, as
+    bools: Inductor does not lower an opaque ``ScalingRecipe`` argument of a custom op.
+    """
+    dispatch.check_flydsl_mxfp8_dual(x, out_dtype)
+    return dispatch.flydsl_mxfp8_dual(x, out_dtype, row_use_2d_block, col_use_2d_block)
+
+
+@quantize_mxfp8_dual_flydsl_impl.register_fake
+def _quantize_mxfp8_dual_flydsl_fake(x, out_dtype, row_use_2d_block, col_use_2d_block):
+    dispatch.check_flydsl_mxfp8_dual(x, out_dtype)
+    *lead, m, k = x.shape
+    mp, kp = (m + 127) // 128 * 128, (k + 127) // 128 * 128
+    e8m0 = torch.float8_e8m0fnu
+    return (
+        x.new_empty((*lead, m, kp), dtype=out_dtype),
+        x.new_empty((*lead, m, kp // MXFP8_BLOCK_SIZE), dtype=e8m0),
+        x.new_empty((*lead, k, mp), dtype=out_dtype),
+        x.new_empty((*lead, k, mp // MXFP8_BLOCK_SIZE), dtype=e8m0),
+    )
+
+
+@torch.library.custom_op(
+    "primus_turbo::quantize_mxfp4_dual_flydsl_impl", mutates_args=(), device_types="cuda"
+)
+def quantize_mxfp4_dual_flydsl_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_use_rht: bool,
+    col_use_rht: bool,
+    row_use_2d_block: bool,
+    col_use_2d_block: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The FlyDSL dual-cast MXFP4 quantize of a 2D [R, C] bf16 input, as a registered op, so torch.compile traces
+    through the FlyDSL launch. ``quantize_mxfp4_impl`` calls it under compile only; eager calls launch the kernel
+    directly.
+
+    Returns (row fp4 [R, DP / 2], row E8M0 scale [R, CP / 32], col fp4 [C, RP / 2], col E8M0 scale [C, RP / 32]) with
+    the extents of ``dispatch.mxfp4_dual_extents``. The row output is the whole row-pitched buffer: the caller takes
+    its first CP / 2 columns, the view the eager path returns. The recipe fields the FlyDSL dual reads come as plain arguments
+    (Inductor does not lower an opaque ``ScalingRecipe`` argument of a custom op); stochastic rounding is not taken
+    (its seed is host state drawn per call) and shuffled recipes keep the HIP path.
+    """
+    dispatch.check_flydsl_mxfp4_dual(x, out_dtype)
+    R, C = x.shape
+    CP, RP, DP = dispatch.mxfp4_dual_extents(R, C)
+    row, row_scale, col, col_scale = dispatch.flydsl_mxfp4_dual(
+        x,
+        out_dtype,
+        row_use_rht,
+        col_use_rht,
+        row_use_2d_block,
+        col_use_2d_block,
+        scale_rounding_mode,
+    )
+    # The fake describes these extents; a kernel variant with another layout must fail here, not trace wrong.
+    if (
+        row.shape != (R, CP // 2)
+        or row.stride() != (DP // 2, 1)
+        or row.storage_offset() != 0
+        or row_scale.shape != (R, CP // 32)
+        or col.shape != (C, RP // 2)
+        or col_scale.shape != (C, RP // 32)
+    ):
+        raise RuntimeError(
+            "quantize_mxfp4_dual_flydsl_impl: the FlyDSL dual returned an unexpected layout "
+            f"{[tuple(t.shape) for t in (row, row_scale, col, col_scale)]}, row stride {row.stride()}"
+        )
+    return row.as_strided((R, DP // 2), (DP // 2, 1)), row_scale, col, col_scale
+
+
+@quantize_mxfp4_dual_flydsl_impl.register_fake
+def _quantize_mxfp4_dual_flydsl_fake(
+    x, out_dtype, row_use_rht, col_use_rht, row_use_2d_block, col_use_2d_block, scale_rounding_mode
+):
+    dispatch.check_flydsl_mxfp4_dual(x, out_dtype)
+    R, C = x.shape
+    CP, RP, DP = dispatch.mxfp4_dual_extents(R, C)
+    e8m0 = torch.float8_e8m0fnu
+    return (
+        x.new_empty((R, DP // 2), dtype=out_dtype),
+        x.new_empty((R, CP // 32), dtype=e8m0),
+        x.new_empty((C, RP // 2), dtype=out_dtype),
+        x.new_empty((C, RP // 32), dtype=e8m0),
+    )
+
+
+def _traced_mxfp4_dual(x, out_dtype, row_rht, col_rht, row_2d, col_2d, scale_rounding_mode):
+    """``quantize_mxfp4_dual_flydsl_impl`` with the row output the eager launch returns: the op's whole pitched buffer,
+    sliced."""
+    row_full, row_scale, col, col_scale = quantize_mxfp4_dual_flydsl_impl(
+        x, out_dtype, row_rht, col_rht, row_2d, col_2d, scale_rounding_mode
+    )
+    CP = dispatch.mxfp4_dual_extents(x.shape[0], x.shape[1])[0]
+    return row_full[:, : CP // 2], row_scale, col, col_scale
+
+
+@torch.library.custom_op("primus_turbo::quantize_mxfp8_mxfp4_dual_impl", mutates_args=(), device_types="cuda")
+def quantize_mxfp8_mxfp4_dual_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_2d: bool,
+    row_shuffle_scale: bool,
+    row_shuffle_out: bool,
+    col_2d: bool,
+    col_rht: bool,
+    col_sr: bool,
+    col_shuffle_scale: bool,
+    col_shuffle_out: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The custom-op form of ``dispatch.quantize_mxfp8_mxfp4_dual`` (for ``torch.compile`` and fake tracing)."""
+    return dispatch.quantize_mxfp8_mxfp4_dual(
+        x,
+        out_dtype,
+        row_2d,
+        row_shuffle_scale,
+        row_shuffle_out,
+        col_2d,
+        col_rht,
+        col_sr,
+        col_shuffle_scale,
+        col_shuffle_out,
+        scale_rounding_mode,
+    )
+
+
+@quantize_mxfp8_mxfp4_dual_impl.register_fake
+def _quantize_mxfp8_mxfp4_dual_impl_fake(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_2d: bool,
+    row_shuffle_scale: bool,
+    row_shuffle_out: bool,
+    col_2d: bool,
+    col_rht: bool,
+    col_sr: bool,
+    col_shuffle_scale: bool,
+    col_shuffle_out: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dispatch.check_mxfp8_mxfp4_dual_args(x, out_dtype, scale_rounding_mode)
+    rows, cols = x.shape
+    q8, s8, q4, s4 = dispatch.mxfp8_mxfp4_dual_shapes(rows, cols, row_shuffle_scale, col_shuffle_scale)
+    return (
+        x.new_empty(q8, dtype=out_dtype),
+        x.new_empty(s8, dtype=torch.float8_e8m0fnu),
+        x.new_empty(q4, dtype=torch.float4_e2m1fn_x2),
+        x.new_empty(s4, dtype=torch.float8_e8m0fnu),
+    )
+
+
+# ---- MXFP8 and MXFP4: the operator chooses the kernel; under torch.compile a FlyDSL launch goes through its op ----
+
+
+def quantize_mxfp8_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    axis: Optional[int],
+    block_size: int,
+    with_trans: bool = False,
+    scaling_recipe: Optional[ScalingRecipe] = None,
+    scaling_recipe_for_trans: Optional[ScalingRecipe] = None,
+) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    assert block_size == MXFP8_BLOCK_SIZE, f"The block size must be {MXFP8_BLOCK_SIZE} for MXFP8 quantization"
+    flydsl_dual = quantize_mxfp8_dual_flydsl_impl if torch.compiler.is_compiling() else None
+    return dispatch.quantize_mxfp8(
+        x, out_dtype, axis, with_trans, scaling_recipe, scaling_recipe_for_trans, flydsl_dual
+    )
+
+
+def quantize_mxfp4_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    axis: Optional[int],
+    block_size: int,
+    with_trans: bool = False,
+    scaling_recipe: Optional[ScalingRecipe] = None,
+    scaling_recipe_for_trans: Optional[ScalingRecipe] = None,
+    scale_rounding_mode: int = 0,
+) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    assert block_size == MXFP4_BLOCK_SIZE, f"The block size must be {MXFP4_BLOCK_SIZE} for MXFP4 quantization"
+    flydsl_dual = _traced_mxfp4_dual if torch.compiler.is_compiling() else None
+    return dispatch.quantize_mxfp4(
+        x,
+        out_dtype,
+        axis,
+        with_trans,
+        scaling_recipe,
+        scaling_recipe_for_trans,
+        scale_rounding_mode,
+        flydsl_dual,
+    )
+
+
+# ---- the public functions ----
 
 
 def quantize_fp8(
@@ -177,7 +701,7 @@ def quantize_fp8_with_trans(
             3. The block size must be 32.
             4. The return value is x_rowwise, x_scale_inv_rowwise, x_colwise and x_scale_inv_colwise.
             5. gfx1250: the shuffle flags of ``scaling_recipe`` (row copy) and ``scaling_recipe_for_trans``
-               (column copy) ask for its MX GEMM layout (``quantization_impl._gfx1250_mxfp8``);
+               (column copy) ask for its MX GEMM layout (``kernels/quantization/dispatch.py``);
                ``dequantize_fp8`` with the same recipe undoes it.
     """
     if granularity == ScalingGranularity.MX_BLOCKWISE:
@@ -223,11 +747,10 @@ def grouped_quantize_fp8(
             f"The block size must be {MXFP8_BLOCK_SIZE} for MXFP8 quantization"
         )
 
-        return grouped_quantize_mxfp8_impl(
+        return dispatch.grouped_quantize_mxfp8(
             x,
             out_dtype,
             axis,
-            block_size,
             group_lens,
             group_offs,
             False,
@@ -247,9 +770,6 @@ def grouped_quantize_fp8_with_trans(
     block_size: Optional[int] = None,
     scaling_recipe: Optional[ScalingRecipe] = None,
     scaling_recipe_for_trans: Optional[ScalingRecipe] = None,
-    dest2src: Optional[torch.Tensor] = None,
-    permuted_probs: Optional[torch.Tensor] = None,
-    total_m: Optional[int] = None,
 ) -> Tuple[
     torch.Tensor,
     torch.Tensor,
@@ -263,36 +783,23 @@ def grouped_quantize_fp8_with_trans(
     """
     FP8 Grouped Quantize with trans
 
-    ``dest2src`` / ``permuted_probs`` / ``total_m``: the routing/permute -> MXFP8 fusion
-    handoff, with the same contract as :func:`grouped_quantize_fp4_with_trans` (``x`` is
-    then the pre-permutation source); the side table is looked up on gfx1250 only, where
-    the MXFP8 consumer of the handoff runs.
     Returns (q_row, s_row, q_col, s_col, lens_row, offs_row, lens_col, offs_col): rows padded
     to 32 per group, columns to 128; gfx1250's layout as in :func:`quantize_fp8_with_trans`.
     """
-    if dest2src is None and granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-        _seam = lookup_permuted_activation_seam(x)
-        if _seam is not None:
-            total_m = int(x.shape[0])
-            x, dest2src, permuted_probs = _seam
     if granularity == ScalingGranularity.MX_BLOCKWISE:
         assert block_size == MXFP8_BLOCK_SIZE, (
             f"The block size must be {MXFP8_BLOCK_SIZE} for MXFP8 quantization"
         )
 
-        return grouped_quantize_mxfp8_impl(
+        return dispatch.grouped_quantize_mxfp8(
             x,
             out_dtype,
             None,
-            block_size,
             group_lens,
             group_offs,
             True,
             scaling_recipe,
             scaling_recipe_for_trans,
-            dest2src=dest2src,
-            permuted_probs=permuted_probs,
-            total_m=total_m,
         )
     else:
         raise NotImplementedError(f"Unknown granularity {granularity}")
@@ -451,11 +958,10 @@ def grouped_quantize_fp4(
         assert x.ndim == 2, "grouped MXFP4 quantize expects a 2D packed-M tensor"
         assert axis in (0, 1), "axis must be 0 (colwise) or 1 (rowwise) for grouped MXFP4"
 
-        return grouped_quantize_mxfp4_impl(
+        return dispatch.grouped_quantize_mxfp4(
             x,
             out_dtype,
             axis,
-            block_size,
             group_lens,
             group_offs,
             False,
@@ -477,9 +983,6 @@ def grouped_quantize_fp4_with_trans(
     scaling_recipe: Optional[ScalingRecipe] = None,
     scaling_recipe_for_trans: Optional[ScalingRecipe] = None,
     scale_rounding_mode: int = 0,
-    dest2src: Optional[torch.Tensor] = None,
-    permuted_probs: Optional[torch.Tensor] = None,
-    total_m: Optional[int] = None,
 ) -> Tuple[
     torch.Tensor,
     torch.Tensor,
@@ -505,50 +1008,24 @@ def grouped_quantize_fp4_with_trans(
     group_lens_padded_col, group_offs_padded_col)`` to mirror
     :func:`grouped_quantize_fp8_with_trans`. Row-wise is tight-M, so its padded
     layout equals the original ``group_lens`` / ``group_offs``.
-
-    ``dest2src`` (the routing/permute -> MXFP4 fusion handoff): when given, ``x`` is instead
-    the PRE-permutation source activation, gathered internally as row
-    ``dest2src[row]`` per destination row -- the caller never has to materialize
-    the separately-permuted ``[total_m, N]`` buffer. ``total_m`` (the permuted row
-    count) is then required, and ``permuted_probs`` may be given to zero-fill a
-    destination row whose prob is exactly 0.0 (the routing_map padding rule).
-
-    If ``dest2src`` is not given, ``x`` is checked against the same fusion's
-    side table (see :func:`primus_turbo.pytorch.ops.moe_gather.register_permuted_activation_seam`): a
-    permute that skipped materializing its output (because nothing between it
-    and here reads that buffer's bytes) registers the real seam there instead.
-    A hit transparently resolves to the same gather this function would do had
-    the caller passed ``dest2src`` explicitly, so any existing caller of this
-    function -- including one that still calls a permute op and this function
-    as two separate, unrelated-looking steps -- keeps getting a correct result
-    without needing to know the fusion exists. A miss leaves ``x`` untouched.
     """
     assert out_dtype == float4_e2m1fn_x2, "The out_dtype must be float4_e2m1fn_x2 for MXFP4 quantization"
-    if dest2src is None:
-        _seam = lookup_permuted_activation_seam(x)
-        if _seam is not None:
-            total_m = int(x.shape[0])
-            x, dest2src, permuted_probs = _seam
     if granularity == ScalingGranularity.MX_BLOCKWISE:
         assert block_size == MXFP4_BLOCK_SIZE, (
             f"The block size must be {MXFP4_BLOCK_SIZE} for MXFP4 quantization"
         )
         assert x.ndim == 2, "grouped MXFP4 quantize expects a 2D packed-M tensor"
 
-        return grouped_quantize_mxfp4_impl(
+        return dispatch.grouped_quantize_mxfp4(
             x,
             out_dtype,
             None,
-            block_size,
             group_lens,
             group_offs,
             True,
             scaling_recipe,
             scaling_recipe_for_trans,
             scale_rounding_mode,
-            dest2src=dest2src,
-            permuted_probs=permuted_probs,
-            total_m=total_m,
         )
     else:
         raise NotImplementedError(f"Unknown granularity {granularity}")
@@ -657,7 +1134,7 @@ def quantize_fp8_with_fp4_trans(
             "it cannot run under torch.compile (identical calls could be merged) or CUDA graph capture (the seed "
             "would be frozen). Call it eagerly, outside capture."
         )
-    _check_mxfp8_mxfp4_dual_args(x, out_dtype, scale_rounding_mode)  # before the device dispatch
+    dispatch.check_mxfp8_mxfp4_dual_args(x, out_dtype, scale_rounding_mode)  # before the device dispatch
     if not (torch.compiler.is_compiling() or is_fake(x) or x.is_meta):
         if not x.is_cuda:
             raise ValueError(f"The input tensor must be a CUDA tensor but got device {x.device}.")
@@ -671,7 +1148,7 @@ def quantize_fp8_with_fp4_trans(
     op = (
         quantize_mxfp8_mxfp4_dual_impl
         if torch.compiler.is_compiling() or is_fake(x) or x.is_meta
-        else quantize_mxfp8_mxfp4_dual_eager
+        else dispatch.quantize_mxfp8_mxfp4_dual
     )
     return op(
         x,

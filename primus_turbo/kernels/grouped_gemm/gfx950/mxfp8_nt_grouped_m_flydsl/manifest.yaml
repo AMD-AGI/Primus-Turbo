@@ -1,0 +1,65 @@
+operator: grouped_gemm
+harness: grouped_gemm_mxfp8
+arch: gfx950
+backend: flydsl
+precision: [mxfp8_e4m3, mxfp8_e5m2, mxfp8_e5m2xe4m3, mxfp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - {g: [1, 256], m: [1, 4194304], n: [1, 65536], k: [256, 32768]}
+contract: >-
+  grouped_gemm_nt(a, a_scale, b, b_scale, group_offs, group_offs_out, out) -> None, the kernel
+  signature and operand layout of grouped_gemm/_harness/grouped_gemm_mxfp8.py: a [rows, k] and
+  b [g, n, k] in FP8 E4M3 or E5M2, each its own; one E8M0 scale per row and 32 elements
+  (float8_e8m0fnu, or its bytes as uint8); two int64 [g + 1] offset tables; out bfloat16 or float16
+  [m, n], preallocated. Accumulated in fp32, rounded once; every row of out that group_offs_out
+  covers is overwritten, no other row is written. k is a multiple of 128 and at least 256. All tensors are contiguous and on
+  torch's current device, a and b aligned to 16 bytes and the scales to 4; out overlaps no input.
+  The scales of a, with up to 64 more rows per group, and those of b, with n rounded up to 256, are
+  below 2 GiB each. The offsets are read on the GPU and not checked. Enqueued on torch's current
+  stream, not synchronized; the workspace of the repacked scales is kept per shape and stream. The
+  first call for a new (g, n, k, formats, out dtype) compiles with FlyDSL, which takes seconds at g = 32
+  and minutes at g = 1024, the search for the group of a tile being unrolled over g, and races 5
+  configurations where auto-tune is on. Raises ValueError, writing nothing, for
+  anything else, and RuntimeError on a GPU that is not gfx950. The second entry,
+  grouped_gemm_nt_into(..., out, num_cu=-1, b_k_blocked=False), is the same product with what the harness has no form
+  for: num_cu > 0 runs one persistent workgroup per CU, and b_k_blocked takes a b whose groups are
+  stored [k / 128, n, 128] (then n * k is below 2 GiB).
+entry:
+  nt: src/entry.py:grouped_gemm_nt
+  nt_into: src/entry.py:grouped_gemm_nt_into
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives only; the algorithm is in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores
+  - flydsl/prims        # LDS barrier, integer helpers, wave-level reads
+  - flydsl/autotune    # the engine that times candidates and caches the pick; what is raced is in src/config.py
+description: >-
+  Grouped-M MXFP8 NT GEMM for MI355X, the forward and the dgrad of a mixture of experts: tiles of
+  256 x 256 or 128 x 256 on 2 x 4 waves, two LDS stages per operand half filled two K steps ahead,
+  MFMA 16x16x128 with block scales, one workgroup per tile. The scales are repacked by a kernel in
+  the same launch. Production: the FLYDSL backend, which is the default, of the MXFP8 grouped GEMM
+  on gfx950, and the GEMM stage of the MXFP8 grouped GLU kernels. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 61a0dcb5d098ae24a7af009d6fb9e505bc87cefa
+  upstream_paths:
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_mxfp8_kernel.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_fp8_kernel.py
+    - primus_turbo/flydsl/utils/gemm_helper.py
+    - primus_turbo/flydsl/gemm/gemm_mxfp8_kernel.py
+  changes: >-
+    src/kernel.py is the grouped-M half of grouped_gemm_mxfp8_kernel.py; src/helpers.py is what it
+    uses of the helpers, reduced to the modes it uses. What is left compiles to the same machine
+    code. The helpers are the stock variant, not the one the environment selects. src/entry.py is the
+    host wrapper with a given out, ValueError for every refusal, and compiled launchers per GPU
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team

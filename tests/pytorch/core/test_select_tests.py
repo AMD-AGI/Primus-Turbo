@@ -321,7 +321,7 @@ def test_facades_only_reexport():
     [
         ("primus_turbo/pytorch/ops/gemm_fp8.py", "gemm_fp8", "ops/test_gemm_fp8.py"),
         ("primus_turbo/pytorch/ops/gemm_fp8.py", "gemm_fp8", "modules/test_linear_fp8.py"),
-        ("primus_turbo/common/envs.py", "PRIMUS_TURBO_ATTN_BACKEND", "ops/test_attention.py"),
+        ("primus_turbo/common/envs.py", "PRIMUS_TURBO_WGRAD_ACCUM_MERGE", "ops/test_grouped_gemm.py"),
         ("tests/pytorch/test_utils.py", "compute_snr", "ops/test_grouped_gemm_fp8.py"),
     ],
 )
@@ -331,10 +331,9 @@ def test_names_of_this_repository(graph, file, name, test):
     assert len(tests) < len(graph.tests)
 
 
-def test_operators_of_this_repository():
-    bindings = "csrc/pytorch/bindings_pytorch.cpp"
-    graph = Graph(ROOT, {bindings: (ROOT / bindings).read_text()})
-    reached = graph.reach({("csrc/kernels/shuffle/shuffle.cu", "shuffle_weight")})
-    assert (select_tests.EXTENSION, "shuffle_weight") in reached
-    assert f"{FULL}/ops/test_quantization.py" in reached
-    assert (select_tests.EXTENSION, "hipblaslt_gemm") not in reached
+def test_native_sources_of_this_repository():
+    """The Kernel Cells hold them under primus_turbo/, where the C++ part does not look (csrc/)."""
+    kernels = ROOT / "primus_turbo" / "kernels"
+    for path in (min(kernels.rglob("*.cu")), min(kernels.rglob("manifest.yaml"))):
+        name = path.relative_to(ROOT).as_posix()
+        assert select([name], ROOT, {name: path.read_text()}) == [FULL], name

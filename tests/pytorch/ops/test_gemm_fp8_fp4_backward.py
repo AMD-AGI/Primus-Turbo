@@ -22,6 +22,7 @@ import primus_turbo.common.envs as _envs
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
+    PrecisionType,
     dispatch_report,
     reset_dispatch_report,
 )
@@ -38,8 +39,8 @@ from primus_turbo.pytorch.core.low_precision import (
 )
 from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensor
 from primus_turbo.pytorch.ops import gemm_fp4, gemm_fp8
+from primus_turbo.pytorch.ops.gemm.fp4 import GEMMFP4KernelDispatcher
 from primus_turbo.pytorch.ops.grouped_gemm_fp8 import grouped_gemm_fp8
-from primus_turbo.pytorch.ops.grouped_mlp_fp8 import grouped_mlp_fp8
 from primus_turbo.pytorch.ops.quantization import set_sr_seed
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     _det_seed,
@@ -53,8 +54,7 @@ from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fi
 )
 
 _gemm_fp8_module = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
-_gemm_fp4_impl_module = importlib.import_module("primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl")
-_low_precision_module = importlib.import_module("primus_turbo.pytorch.core.low_precision")
+_low_precision_module = importlib.import_module("primus_turbo.common.low_precision")
 
 _SHAPES = [(512, 768, 1024), (256, 1536, 512), (1024, 512, 2048)]  # M, N, K: non-square on purpose
 _SR_SEED = 20261212
@@ -123,7 +123,7 @@ def test_config_defaults_keep_the_backward_in_the_forward_format():
 
 def test_config_accepts_the_fp4_backward():
     assert _mx8_fp4_bwd().mxfp4_backward()
-    fp4 = Float4QuantConfig(use_gradient_sr=True, scale_rounding_mode=1, default_backend=BackendType.FLYDSL)
+    fp4 = Float4QuantConfig(use_gradient_sr=True, scale_rounding_mode=1, default_backend=BackendType.AITER)
     assert _mx8_fp4_bwd(fp4).fp4_backward is fp4
 
 
@@ -169,7 +169,7 @@ def test_config_validation(kwargs, match):
 
 
 def test_config_fx_repr_hash_and_equality_nest_the_fp4_config():
-    fp4 = Float4QuantConfig(use_gradient_sr=True, default_backend=BackendType.FLYDSL, scale_rounding_mode=2)
+    fp4 = Float4QuantConfig(use_gradient_sr=True, default_backend=BackendType.AITER, scale_rounding_mode=2)
     configs = [
         _mx8(),
         _mx8_fp4_bwd(),
@@ -187,29 +187,6 @@ def test_config_fx_repr_hash_and_equality_nest_the_fp4_config():
 
 def test_hybrid_is_still_accepted_without_an_fp4_backward():
     assert _mx8(format=Format.HYBRID).format == Format.HYBRID
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        dict(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2),
-        dict(
-            dgrad_format=Format.E2M1_X2,
-            wgrad_format=Format.E2M1_X2,
-            fp4_backward=Float4QuantConfig(use_gradient_sr=True),
-        ),
-    ],
-    ids=["formats", "formats+fp4_backward"],
-)
-def test_grouped_ops_reject_the_fp4_backward_fields(kwargs):
-    """One config shared by dense and grouped layers must not give MXFP4 gradients on the dense layers and
-    MXFP8 on the experts without a word: the grouped ops raise (CPU: the check runs before any tensor is read)."""
-    config = _mx8(**kwargs)
-    x, w, lens = torch.zeros(1, 1), torch.zeros(1, 1, 1), torch.ones(1, dtype=torch.int64)
-    with pytest.raises(ValueError, match="grouped_gemm_fp8"):
-        grouped_gemm_fp8(x, w, lens, config=config)
-    with pytest.raises(ValueError, match="grouped_mlp_fp8"):
-        grouped_mlp_fp8(x, w, w, lens, torch.ones(1), config=config)
 
 
 # ---------------------------------------------------------------------------
@@ -305,42 +282,31 @@ def test_unservable_shape_raises_in_forward_not_in_backward(m, n):
     [(131072, 2048, 16384, "dX [M, K]"), (1024, 131072, 16384, "dW [N, K]")],
     ids=["dX_2p31", "dW_2p31"],
 )
-def test_preshuffled_backward_output_of_2p31_elements_is_refused_in_forward(m, n, k, output):
-    """With use_preshuffle only AITER can run the backward GEMMs, and it refuses an output of 2**31 elements: the
-    forward raises a ValueError first, before any kernel runs (meta tensors: no kernel could), naming the output
-    and the way round it."""
+@pytest.mark.parametrize("use_preshuffle", [False, True])
+def test_backward_output_of_2p31_elements_is_refused_in_forward(m, n, k, output, use_preshuffle):
+    """No FP4 GEMM writes an output of 2**31 bf16 elements: the forward raises a ValueError first, before any kernel
+    runs (meta tensors: no kernel could), naming the output and the way round it."""
     x = torch.empty((m, k), dtype=torch.bfloat16, device="meta", requires_grad=True)
     w = torch.empty((n, k), dtype=torch.bfloat16, device="meta", requires_grad=True)
-    config = _mx8_fp4_bwd(Float4QuantConfig(use_preshuffle=True))
-    with pytest.raises(ValueError, match=r"2\*\*31") as info:
+    config = _mx8_fp4_bwd(Float4QuantConfig(use_preshuffle=use_preshuffle))
+    with pytest.raises(ValueError, match=r"2\*\*32") as info:
         gemm_fp8(x, w, trans_b=True, out_dtype=torch.bfloat16, config=config)
     message = str(info.value)
     assert output in message
-    assert "use_preshuffle=False" in message and "split the micro-batch" in message
+    assert "split the micro-batch" in message
 
 
-@pytest.mark.parametrize("use_preshuffle", [False, True])
 @pytest.mark.parametrize(
     "m, n, k",
     [(130048, 2048, 16384), (130048, 16384, 2048), (131072, 16384, 2048), (1024, 131008, 16384)],
     ids=["x_below", "dY_below", "dY_2p31", "dW_below"],
 )
-def test_shapes_the_size_check_accepts(m, n, k, use_preshuffle):
+def test_shapes_the_size_check_accepts(m, n, k):
     """130048 x 16384 = 2,130,706,432 elements is below 2**31, and grad_out [M, N] has no limit: the size check
-    raises nothing (shape-only), with either setting."""
+    raises nothing (shape-only)."""
     x = torch.empty((m, k), dtype=torch.bfloat16, device="meta")
     w = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
-    _gemm_fp8_module._check_fp4_backward_servable(x, w, use_preshuffle)
-
-
-@pytest.mark.parametrize(
-    "m, n, k", [(131072, 2048, 16384), (1024, 131072, 16384)], ids=["dX_2p31", "dW_2p31"]
-)
-def test_backward_outputs_of_2p31_elements_pass_the_forward_check_without_preshuffle(m, n, k):
-    """Without use_preshuffle the dispatcher runs such an output on FlyDSL, so the forward does not refuse it."""
-    x = torch.empty((m, k), dtype=torch.bfloat16, device="meta")
-    w = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
-    _gemm_fp8_module._check_fp4_backward_servable(x, w, False)
+    _gemm_fp8_module._check_fp4_backward_servable(x, w)
 
 
 def test_size_check_reads_the_layout_first():
@@ -355,54 +321,47 @@ def test_size_check_reads_the_layout_first():
 
 
 def test_fp4_backends_refuse_outputs_of_2p31_elements():
-    """hipBLASLt and AITER refuse an FP4 GEMM whose output has 2**31 elements or more (FlyDSL does not), in the
-    stock implementation and in the one the selector loaded. Importing the other packaged implementation would
-    register ``primus_turbo::gemm_fp4_impl`` again and switch the process to it, so it is not imported here."""
-    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl as selector
-    from primus_turbo.pytorch.kernels.gemm import gemm_fp4_impl_stock
-
-    impls = {gemm_fp4_impl_stock, selector._implementation}
+    """hipBLASLt and AITER refuse an FP4 GEMM whose output has 2**31 elements or more."""
+    from primus_turbo.pytorch.ops.gemm import fp4 as impl
 
     def ops(m, n, k=8192):
         a = torch.empty((m, k // 2), dtype=torch.float4_e2m1fn_x2, device="meta")
         b = torch.empty((n, k // 2), dtype=torch.float4_e2m1fn_x2, device="meta")
         return a, b
 
-    for impl in impls:
-        assert impl.fp4_gemm_out_fits(*ops(262144 - 128, 8192), torch.bfloat16)
-        assert not impl.fp4_gemm_out_fits(*ops(262144, 8192), torch.bfloat16)
-        assert impl.fp4_gemm_out_fits(*ops(131072 - 128, 8192), torch.float32)
-        assert not impl.fp4_gemm_out_fits(*ops(131072, 8192), torch.float32)
+    assert impl.fp4_gemm_out_fits(*ops(262144 - 128, 8192), torch.bfloat16)
+    assert not impl.fp4_gemm_out_fits(*ops(262144, 8192), torch.bfloat16)
+    assert impl.fp4_gemm_out_fits(*ops(131072 - 128, 8192), torch.float32)
+    assert not impl.fp4_gemm_out_fits(*ops(131072, 8192), torch.float32)
     if not torch.cuda.is_available():
         return
     require_mxfp4()
     args = dict(trans_a=False, trans_b=True, out_dtype=torch.bfloat16, trans_c=False)
-    for impl in impls:
-        for backend in (impl.GEMMFP4HipBLASLtBackend, impl.GEMMFP4AITERBackend):
-            for m, fits in ((262144 - 128, True), (262144, False)):
-                a, b = ops(m, 8192)
-                scale = torch.empty((1, 1), dtype=torch.uint8, device="meta")
-                got = backend.can_handle(
-                    a, scale, b=b, b_scale_inv=scale, granularity=ScalingGranularity.MX_BLOCKWISE, **args
-                )
-                if fits:
-                    continue  # other conditions (the device) decide; only the refusal is pinned
-                assert got is False, (impl.__name__, backend.__name__)
-        # hipBLASLt accumulating into an fp32 buffer: the limit is on its bytes, 2**30 elements
-        a, b = ops(131072, 8192)
-        acc = torch.empty((131072, 8192), dtype=torch.float32, device="meta")
-        scale = torch.empty((1, 1), dtype=torch.uint8, device="meta")
-        got = impl.GEMMFP4HipBLASLtBackend.can_handle(
-            a,
-            scale,
-            b=b,
-            b_scale_inv=scale,
-            granularity=ScalingGranularity.MX_BLOCKWISE,
-            inplace_add_to_out=True,
-            out=acc,
-            **args,
-        )
-        assert got is False, impl.__name__
+    for backend in (impl.GEMMFP4HipBLASLtBackend, impl.GEMMFP4AITERBackend):
+        for m, fits in ((262144 - 128, True), (262144, False)):
+            a, b = ops(m, 8192)
+            scale = torch.empty((1, 1), dtype=torch.uint8, device="meta")
+            got = backend.can_handle(
+                a, scale, b=b, b_scale_inv=scale, granularity=ScalingGranularity.MX_BLOCKWISE, **args
+            )
+            if fits:
+                continue  # other conditions (the device) decide; only the refusal is pinned
+            assert got is False, backend.__name__
+    # hipBLASLt accumulating into an fp32 buffer: the limit is on its bytes, 2**30 elements
+    a, b = ops(131072, 8192)
+    acc = torch.empty((131072, 8192), dtype=torch.float32, device="meta")
+    scale = torch.empty((1, 1), dtype=torch.uint8, device="meta")
+    got = impl.GEMMFP4HipBLASLtBackend.can_handle(
+        a,
+        scale,
+        b=b,
+        b_scale_inv=scale,
+        granularity=ScalingGranularity.MX_BLOCKWISE,
+        inplace_add_to_out=True,
+        out=acc,
+        **args,
+    )
+    assert got is False
 
 
 def _free_gib() -> float:
@@ -415,10 +374,11 @@ def _free_gib() -> float:
     return torch.cuda.mem_get_info()[0] / 2**30
 
 
-def test_grad_out_past_2p31_elements_runs():
+def test_grad_out_past_2p31_elements_runs(dispatch_state):
     """grad_out [M, N] past 2**31 elements, on the default backends: the output and dX equal the same call on
     the two row halves byte for byte (rows are independent), and dW the sum of the halves' dW to within the
-    summation order."""
+    summation order. The halves' forward is pinned to the backend that ran the whole one: hipBLASLt, the
+    default for the halves on gfx950, does not take an output of 4 GiB, and rounds to bf16 differently."""
     require_mxfp4()
     require_mxfp8()
     if _free_gib() < 48:
@@ -428,6 +388,8 @@ def test_grad_out_past_2p31_elements_runs():
     x0, w0, dy = _inputs(m, n, k, seed=5)
     config = _mx8_fp4_bwd()
     out, dx, dw = _fwd_bwd(gemm_fp8, config, x0, w0, dy)
+    (forward,) = [r for r in dispatch_report() if r["dispatcher"] == "GEMMFP8KernelDispatcher"]
+    GlobalBackendManager.set_gemm_backend(BackendType[forward["backend"]], PrecisionType.FP8)
     h = m // 2
     dw_sum = torch.zeros_like(dw, dtype=torch.float32)
     for rows in (slice(0, h), slice(h, m)):
@@ -438,89 +400,21 @@ def test_grad_out_past_2p31_elements_runs():
     assert ((dw.float() - dw_sum).norm() / dw_sum.norm()).item() < 1e-2
 
 
-def test_x_past_2p31_elements_runs_on_flydsl():
-    """x [M, K] past 2**31 elements without preshuffle: dX [M, K] has 2**31 elements or more, which hipBLASLt and
-    AITER refuse, so dispatch runs it on FlyDSL. The output and dX equal the same call on the two row halves, with
-    the backward pinned to FlyDSL (the halves fit every backend), byte for byte, and dW the sum of the halves' dW to
-    within the summation order."""
-    require_mxfp4()
-    require_mxfp8()
-    if _free_gib() < 48:
-        pytest.skip("needs about 48 GiB of free GPU memory")
-    m, n, k = 262144 + 1024, 1024, 8192  # x and dX: 2**31 + 2**23 elements; halves of 131584 rows
-    assert m * k > 2**31
-    x0, w0, dy = _inputs(m, n, k, seed=6)
-    out, dx, dw = _fwd_bwd(gemm_fp8, _mx8_fp4_bwd(), x0, w0, dy)
-    flydsl = _mx8_fp4_bwd(Float4QuantConfig(default_backend=BackendType.FLYDSL))
-    h = m // 2
-    dw_sum = torch.zeros_like(dw, dtype=torch.float32)
-    for rows in (slice(0, h), slice(h, m)):
-        out_h, dx_h, dw_h = _fwd_bwd(gemm_fp8, flydsl, x0[rows], w0, dy[rows])
-        assert torch.equal(out[rows], out_h) and torch.equal(dx[rows], dx_h)
-        dw_sum += dw_h.float()
-        del out_h, dx_h, dw_h
-    assert ((dw.float() - dw_sum).norm() / dw_sum.norm()).item() < 1e-2
-
-
-def test_weight_gradient_past_2p31_elements_runs_on_flydsl():
-    """w and dW [N, K] past 2**31 elements without preshuffle: hipBLASLt and AITER refuse the dW GEMM, so dispatch
-    runs it on FlyDSL. The output columns and dW rows equal the same call on the two halves of the weight's rows,
-    with the backward pinned to FlyDSL, byte for byte (they are independent), and dX the sum of the halves' dX to
-    within the summation order."""
-    require_mxfp4()
-    require_mxfp8()
-    if _free_gib() < 48:
-        pytest.skip("needs about 48 GiB of free GPU memory")
-    m, n, k = 1024, 131072 + 1024, 16384  # w and dW: 2**31 + 2**24 elements; halves of 66048 rows
-    assert n * k > 2**31
-    x0, w0, dy = _inputs(m, n, k, seed=7)
-    out, dx, dw = _fwd_bwd(gemm_fp8, _mx8_fp4_bwd(), x0, w0, dy)
-    flydsl = _mx8_fp4_bwd(Float4QuantConfig(default_backend=BackendType.FLYDSL))
-    h = n // 2
-    dx_sum = torch.zeros_like(dx, dtype=torch.float32)
-    for rows in (slice(0, h), slice(h, n)):
-        out_h, dx_h, dw_h = _fwd_bwd(gemm_fp8, flydsl, x0, w0[rows], dy[:, rows].contiguous())
-        assert torch.equal(out[:, rows], out_h) and torch.equal(dw[rows], dw_h)
-        dx_sum += dx_h.float()
-        del out_h, dx_h, dw_h
-    assert ((dx.float() - dx_sum).norm() / dx_sum.norm()).item() < 1e-2
-
-
-def test_gemm_fp4_output_past_2p31_elements_is_correct():
-    """gemm_fp4 with an output of 2**31 elements or more, on default dispatch: hipBLASLt and AITER refuse it (AITER
-    would write wrong rows), and the result equals FlyDSL's on the two row halves byte for byte."""
-    require_mxfp4()
-    if _free_gib() < 32:
-        pytest.skip("needs about 32 GiB of free GPU memory")
-    m, n, k = 262144 + 1024, 8192, 1024  # out: 2**31 + 2**23 elements
-    x0, w0, _ = _inputs(m, n, k, seed=8)
-    # The halves fit every backend: pin the one the full-size call dispatches to
-    flydsl = Float4QuantConfig(default_backend=BackendType.FLYDSL)
-    with torch.no_grad():
-        out = gemm_fp4(x0, w0, trans_b=True, out_dtype=x0.dtype, config=Float4QuantConfig())
-        h = m // 2
-        for rows in (slice(0, h), slice(h, m)):
-            assert torch.equal(
-                out[rows], gemm_fp4(x0[rows], w0, trans_b=True, out_dtype=x0.dtype, config=flydsl)
-            )
-
-
 @pytest.mark.parametrize(
     "n, dtype, refused",
     [
         (131072, torch.float32, True),
         (131072, torch.float16, True),
-        (131072, torch.bfloat16, False),
+        (131072, torch.bfloat16, True),
+        (131072 - 64, torch.bfloat16, False),
         (65536 + 1024, torch.float32, True),
         (65536 - 64, torch.float32, False),
     ],
-    ids=["fp32_2p31", "fp16_2p31", "bf16_2p31", "fp32_2p30", "fp32_below_2p30"],
+    ids=["fp32_2p31", "fp16_2p31", "bf16_2p31", "bf16_below_2p31", "fp32_2p30", "fp32_below_2p30"],
 )
 def test_fused_accumulation_of_a_large_dw(n, dtype, refused):
-    """With fuse_bgrad_accum_pattern, a dW [N, K] accumulated into a main_grad of another dtype than the (bf16)
-    output runs on hipBLASLt only (FlyDSL accumulates only into the output's dtype), which refuses an output of
-    2**32 bytes or more: 2**31 fp16 or 2**30 fp32 elements. The forward raises first. Into a main_grad of the
-    output's dtype FlyDSL can, so the forward check passes it (shape-only)."""
+    """With fuse_bgrad_accum_pattern, a dW [N, K] accumulated into main_grad is limited by main_grad's bytes: 2**31
+    elements of a 16-bit one, 2**30 fp32 ones. The forward raises first (shape-only)."""
     x = torch.empty((256, 16384), dtype=torch.bfloat16, device="meta", requires_grad=True)
     w = torch.empty((n, 16384), dtype=torch.bfloat16, device="meta", requires_grad=True)
     w.main_grad = torch.empty(w.shape, dtype=dtype, device="meta")
@@ -652,10 +546,10 @@ def test_forward_bytes_equal_the_mxfp8_forward(m, n, k):
 def _fp4_cases():
     """(id, Float4QuantConfig kwargs): every default_backend x preshuffle x SR combination that is valid."""
     cases = []
-    for backend in (None, BackendType.HIPBLASLT, BackendType.AITER, BackendType.FLYDSL):
+    for backend in (None, BackendType.HIPBLASLT, BackendType.AITER):
         for preshuffle in (False, True):
-            if backend in (BackendType.HIPBLASLT, BackendType.FLYDSL) and preshuffle:
-                continue  # Float4QuantConfig refuses them: the preshuffled scales are AITER's layout
+            if backend == BackendType.HIPBLASLT and preshuffle:
+                continue  # Float4QuantConfig refuses it: the preshuffled scales are AITER's layout
             for sr in (False, True):
                 name = f"{backend.name if backend else 'default'}-{'preshuffle' if preshuffle else 'raw'}-{'sr' if sr else 'nosr'}"
                 cases.append(
@@ -666,10 +560,8 @@ def _fp4_cases():
     return cases
 
 
-# Token counts the op pads (to a multiple of 128) and gemm_fp4 runs as they are: 272 and 1040 are not multiples
-# of FlyDSL's 64, so gemm_fp4 would take another library there; 320 is, so FlyDSL serves both sides. 288 is a
-# multiple of 32 but not of 64, which tells the stochastic-rounding boundary (64, the FlyDSL dual quantizer's)
-# from a 32-row block size.
+# Token counts the op pads (to a multiple of 128) and gemm_fp4 runs as they are. 288 is a multiple of 32 but not of
+# 64, which tells the stochastic-rounding boundary (64, the FlyDSL dual quantizer's) from a 32-row block size.
 _PADDED_SHAPES = [(272, 768, 1024), (1040, 512, 1024), (320, 768, 1024), (288, 768, 1024)]
 
 
@@ -689,12 +581,6 @@ def test_gradient_bytes_equal_gemm_fp4(dispatch_state, m, n, k, fp4_kwargs):
     the gradient with the same kernel)."""
     require_mxfp4()
     require_mxfp8()
-    if fp4_kwargs["default_backend"] == BackendType.FLYDSL:
-        require_gfx950("FlyDSL MXFP4 GEMM")
-        if m % 64:
-            pytest.skip(
-                "gemm_fp4 cannot run FlyDSL at this M, so the two sides would use different libraries"
-            )
     if fp4_kwargs["use_gradient_sr"] and not _same_gradient_quantizer(m, fp4_kwargs):
         pytest.skip(
             "with stochastic rounding and no preshuffle, gemm_fp4 quantizes a gradient of this M with another "
@@ -798,43 +684,15 @@ def test_saved_tensors_are_the_fp4_columns_only(m, n, k):
     assert {d for d, _ in fp8_saved.saved} & {float8_e4m3}
 
 
-@pytest.mark.parametrize(
-    "x_grad, w_grad", [(True, False), (False, True)], ids=["frozen_weight", "frozen_activation"]
-)
-@pytest.mark.parametrize("op", ["gemm_fp4", "gemm_fp8_fp4_backward"])
-def test_needs_input_grad_is_honoured(dispatch_state, op, x_grad, w_grad):
-    """A gradient that is not needed is neither computed nor returned, and the other one does not
-    change."""
-    require_mxfp4()
-    require_mxfp8()
-    m, n, k = 512, 768, 1024
-    x0, w0, dy = _inputs(m, n, k, seed=11)
-    fn, config = (gemm_fp4, Float4QuantConfig()) if op == "gemm_fp4" else (gemm_fp8, _mx8_fp4_bwd())
-
-    _, full_dx, full_dw = _fwd_bwd(fn, config, x0, w0, dy)
-    reset_dispatch_report()
-    _, dx, dw = _fwd_bwd(fn, config, x0, w0, dy, x_grad=x_grad, w_grad=w_grad)
-
-    if x_grad:
-        assert dw is None and torch.equal(dx, full_dx)
-    else:
-        assert dx is None and torch.equal(dw, full_dw)
-    # gemm_fp4: forward + the one gradient GEMM; the new path: one MXFP4 GEMM.
-    assert _calls("GEMMFP4KernelDispatcher") == (2 if op == "gemm_fp4" else 1)
-
-
-@pytest.mark.parametrize("backend", [BackendType.HIPBLASLT, BackendType.FLYDSL])
-def test_fuse_bgrad_accum_matches_gemm_fp4(dispatch_state, backend):
+@pytest.mark.parametrize("main_grad_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_fuse_bgrad_accum_matches_gemm_fp4(dispatch_state, main_grad_dtype):
     """The Megatron accumulate-into-``main_grad`` epilogue gives ``gemm_fp4``'s main_grad bytes."""
     require_mxfp4()
     require_mxfp8()
-    if backend == BackendType.FLYDSL:
-        require_gfx950("FlyDSL MXFP4 GEMM")
     m, n, k = 1024, 1536, 1024
     x0, w0, dy = _inputs(m, n, k, seed=13)
-    main_grad_dtype = torch.bfloat16 if backend == BackendType.FLYDSL else torch.float32
     previous = torch.randn(n, k, dtype=main_grad_dtype, device="cuda", generator=make_generator(17))
-    fp4 = Float4QuantConfig(default_backend=backend)
+    fp4 = Float4QuantConfig()
 
     def run(fn, config):
         w = w0.clone().requires_grad_(True)
@@ -926,19 +784,16 @@ def _padded(t, rows):
 
 @pytest.mark.parametrize(
     "fp4_kwargs",
-    [dict(), dict(default_backend=BackendType.FLYDSL), dict(use_preshuffle=True)],
-    ids=["default", "FLYDSL", "preshuffle"],
+    [dict(), dict(default_backend=BackendType.AITER), dict(use_preshuffle=True)],
+    ids=["default", "AITER", "preshuffle"],
 )
 @pytest.mark.parametrize("m", [1000, 1040, 272, 2000, 1, 17])
 def test_unaligned_tokens_are_padded_inside_the_op(dispatch_state, monkeypatch, m, fp4_kwargs):
     """A token count off a multiple of 128 (down to one token) runs: the op pads the tokens with zero rows and drops them again,
     so the output, dX and dW are byte-identical to the same call on explicitly zero-padded operands, sliced.
-    Under strict dispatch, so the backward GEMMs run on the configured backend at the padded size (FlyDSL
-    takes M in multiples of 64 only, so M = 1040 would fall back unpadded)."""
+    Under strict dispatch, so the backward GEMMs run on the configured backend at the padded size."""
     require_mxfp4()
     require_mxfp8()
-    if fp4_kwargs.get("default_backend") == BackendType.FLYDSL:
-        require_gfx950("FlyDSL MXFP4 GEMM")
     monkeypatch.setenv("PRIMUS_TURBO_STRICT_DISPATCH", "1")
     _envs.reset_cache("PRIMUS_TURBO_STRICT_DISPATCH")
     config = _mx8_fp4_bwd(Float4QuantConfig(**fp4_kwargs))
@@ -1030,19 +885,17 @@ def _require_traced():
     "fp4_kwargs",
     [
         dict(),
-        dict(default_backend=BackendType.FLYDSL),
+        dict(default_backend=BackendType.AITER),
         dict(use_preshuffle=True),
         dict(scale_rounding_mode=1),
     ],
-    ids=["default", "FLYDSL", "preshuffle", "srm1"],
+    ids=["default", "AITER", "preshuffle", "srm1"],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_compiles_as_one_graph_bit_identical_to_eager(dtype, fp4_kwargs):
     """The MXFP8 forward / MXFP4 backward traces like the all-MXFP8 path: one graph and no break, and a
     fullgraph compile of forward and backward gives the eager bytes."""
     _require_traced()
-    if fp4_kwargs.get("default_backend") == BackendType.FLYDSL:
-        require_gfx950("FlyDSL MXFP4 GEMM")
     if fp4_kwargs.get("use_preshuffle") and dtype == torch.float16:
         pytest.skip("the preshuffled (AITER) MXFP4 GEMM writes bf16 only, eager as well")
     torch._dynamo.reset()
@@ -1122,10 +975,9 @@ def test_strict_dispatch_holds_for_the_backward_under_compile(dispatch_state, mo
     of running them on another library (under CUDA graphs as well, before anything is recorded); without it
     they fall back and the dispatch report records it."""
     _require_traced()
-    require_gfx950("FlyDSL MXFP4 GEMM")
-    flydsl = _gemm_fp4_impl_module.GEMMFP4KernelDispatcher._backends[BackendType.FLYDSL].impl
-    monkeypatch.setattr(flydsl, "can_handle", staticmethod(lambda **kwargs: False))
-    config = _mx8_fp4_bwd(Float4QuantConfig(default_backend=BackendType.FLYDSL))
+    aiter = GEMMFP4KernelDispatcher._backends[BackendType.AITER].impl
+    monkeypatch.setattr(aiter, "can_handle", staticmethod(lambda **kwargs: False))
+    config = _mx8_fp4_bwd(Float4QuantConfig(default_backend=BackendType.AITER))
     x0, w0, dy = _inputs(512, 768, 1024, seed=53)
 
     torch._dynamo.reset()
@@ -1140,23 +992,19 @@ def test_strict_dispatch_holds_for_the_backward_under_compile(dispatch_state, mo
     reset_dispatch_report()
     _fwd_bwd(torch.compile(gemm_fp8, fullgraph=True, mode=mode), config, x0, w0, dy)
     picks = [r for r in dispatch_report() if r["dispatcher"] == "GEMMFP4KernelDispatcher"]
-    assert picks and all(r["source"] == "fallback" and r["backend"] != "FLYDSL" for r in picks)
+    assert picks and all(r["source"] == "fallback" and r["backend"] != "AITER" for r in picks)
 
 
 # ---------------------------------------------------------------------------
 # Determinism (run with --deterministic-only)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("mnk", [(512, 768, 1024), (1024, 1024, 512)])
-@pytest.mark.parametrize(
-    "backend", [None, BackendType.FLYDSL, BackendType.AITER], ids=["default", "FLYDSL", "AITER"]
-)
+@pytest.mark.parametrize("backend", [None, BackendType.AITER], ids=["default", "AITER"])
 @pytest.mark.deterministic
 def test_det_gemm_fp8_fp4_backward(request, det_seed, mnk, backend):
     """MXFP8 forward + MXFP4 backward, SR off: bit-exact across repeats."""
     require_mxfp4()
     require_mxfp8()
-    if backend == BackendType.FLYDSL:
-        require_gfx950("FlyDSL MXFP4 GEMM")
     m, n, k = mnk
     gen = make_generator(det_seed)
     a0 = randn((m, k), torch.bfloat16, gen, normalize=True)
@@ -1173,3 +1021,49 @@ def test_det_gemm_fp8_fp4_backward(request, det_seed, mnk, backend):
         return {"out": c, "dgrad": a.grad, "wgrad": b.grad}
 
     check_determinism(request.node.nodeid, run_once, dense_ref(a0, b0, g), snr_floor=10)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2),
+        dict(
+            dgrad_format=Format.E2M1_X2,
+            wgrad_format=Format.E2M1_X2,
+            fp4_backward=Float4QuantConfig(use_gradient_sr=True),
+        ),
+    ],
+    ids=["formats", "formats+fp4_backward"],
+)
+def test_grouped_gemm_rejects_the_fp4_backward_fields(kwargs):
+    """One config shared by dense and grouped layers must not give MXFP4 gradients on the dense layers and
+    MXFP8 on the experts without a word: the grouped op raises (CPU: the check runs before any tensor is read)."""
+    config = _mx8(**kwargs)
+    x, w, lens = torch.zeros(1, 1), torch.zeros(1, 1, 1), torch.ones(1, dtype=torch.int64)
+    with pytest.raises(ValueError, match="grouped_gemm_fp8"):
+        grouped_gemm_fp8(x, w, lens, config=config)
+
+
+@pytest.mark.parametrize(
+    "x_grad, w_grad", [(True, False), (False, True)], ids=["frozen_weight", "frozen_activation"]
+)
+@pytest.mark.parametrize("op", ["gemm_fp4", "gemm_fp8_fp4_backward"])
+def test_needs_input_grad_is_honoured(dispatch_state, op, x_grad, w_grad):
+    """A gradient that is not needed is neither computed nor returned, and the other one does not
+    change."""
+    require_mxfp4()
+    require_mxfp8()
+    m, n, k = 512, 768, 1024
+    x0, w0, dy = _inputs(m, n, k, seed=11)
+    fn, config = (gemm_fp4, Float4QuantConfig()) if op == "gemm_fp4" else (gemm_fp8, _mx8_fp4_bwd())
+
+    _, full_dx, full_dw = _fwd_bwd(fn, config, x0, w0, dy)
+    reset_dispatch_report()
+    _, dx, dw = _fwd_bwd(fn, config, x0, w0, dy, x_grad=x_grad, w_grad=w_grad)
+
+    if x_grad:
+        assert dw is None and torch.equal(dx, full_dx)
+    else:
+        assert dx is None and torch.equal(dw, full_dw)
+    # gemm_fp4: forward + the one gradient GEMM; the new path: one MXFP4 GEMM.
+    assert _calls("GEMMFP4KernelDispatcher") == (2 if op == "gemm_fp4" else 1)

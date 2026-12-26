@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""gfx1250's FlyDSL bf16 dense GEMM (``primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel``) and its place in
+"""gfx1250's FlyDSL bf16 dense GEMM (the Kernel Cell ``gemm/gfx1250/bf16_nt_tdm_flydsl``) and its place in
 ``gemm``'s dispatch (``BackendType.FLYDSL``).
 
 The kernel against an exact reference, bitwise: small-integer operands keep every product and partial sum exact
@@ -15,6 +15,7 @@ import pytest
 import torch
 
 import primus_turbo.pytorch as turbo
+from primus_turbo.kernels._dispatch_cells import set_kernel_cells
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -23,7 +24,7 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.gemm.gemm_impl import GEMMFlyDSLBackend
+from primus_turbo.pytorch.ops.gemm.bf16 import _GEMM_BACKENDS
 from tests.pytorch.test_utils import get_tolerances
 
 pytestmark = pytest.mark.skipif(
@@ -31,9 +32,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 if is_gfx1250():
-    from primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel import gemm_bf16_nt_gfx1250
+    from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import run
 
 DEV, BF16 = "cuda", torch.bfloat16
+KERNEL = "gemm/gfx1250/bf16_nt_tdm_flydsl"
 GUARD = 3  # NaN rows on either side of ``out``
 
 
@@ -41,6 +43,7 @@ GUARD = 3  # NaN rows on either side of ``out``
 def _backend_state():
     GlobalBackendManager.reset()
     yield
+    set_kernel_cells(None)
     GlobalBackendManager.reset()
 
 
@@ -78,11 +81,10 @@ def test_kernel_bitwise(M, N, K):
     a, b = _int_operands(M, N, K)
     buf = torch.full((M + 2 * GUARD, N), float("nan"), dtype=BF16, device=DEV)
     out = buf[GUARD : GUARD + M]
-    got = gemm_bf16_nt_gfx1250(a, b, out=out)
+    run(a, b, out)
     ref = (a.double() @ b.double().T).to(BF16)
     torch.cuda.synchronize()
-    assert got.data_ptr() == out.data_ptr()
-    assert torch.equal(got, ref)
+    assert torch.equal(out, ref)
     assert buf[:GUARD].isnan().all() and buf[GUARD + M :].isnan().all()
 
 
@@ -94,10 +96,29 @@ def test_op_pinned(M, N, K):
     GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
     reset_dispatch_report()
     out = turbo.ops.gemm(a, b, trans_b=True)
-    rows = [(r["dispatcher"], r["backend"], r["source"]) for r in dispatch_report()]
-    assert rows == [("GEMMKernelDispatcher", "FLYDSL", "user")]
+    rows = [(r["dispatcher"], r["backend"], r["source"], r["kernel"]) for r in dispatch_report()]
+    assert rows == [("GEMMKernelDispatcher", "FLYDSL", "user", KERNEL)]
     torch.testing.assert_close(out.float(), a.float() @ b.float().T, **get_tolerances(BF16))
-    assert torch.equal(out, gemm_bf16_nt_gfx1250(a, b))
+    direct = torch.empty_like(out)
+    run(a, b, direct)
+    assert torch.equal(out, direct)
+
+
+@pytest.mark.parametrize("cells", [None, (KERNEL,)], ids=["cells_off", "cells_on"])
+def test_pins_of_the_kernel(cells):
+    """The backend pin and the kernel pin run the same Cell, with the Cells switch on or off. An operand that is not
+    16-byte aligned is refused by the backend; the Cell, when it is named, copies it."""
+    a, b = _randn_operands(300, 520, 192)
+    set_kernel_cells(cells)
+    outs = []
+    for pin in ({"backend": BackendType.FLYDSL}, {"kernel": KERNEL}):
+        GlobalBackendManager.set_gemm_backend(**pin, precision=PrecisionType.BF16_FP16_FP32)
+        reset_dispatch_report()
+        outs.append(turbo.ops.gemm(a, b, trans_b=True))
+        assert [r["kernel"] for r in dispatch_report()] == [KERNEL]
+    shifted = torch.cat([a.new_zeros(1), a.reshape(-1)])[1:].view(a.shape)
+    outs.append(turbo.ops.gemm(shifted, b, trans_b=True))
+    assert torch.equal(outs[0], outs[1]) and torch.equal(outs[0], outs[2])
 
 
 def test_autotune_training_step():
@@ -121,7 +142,7 @@ def test_autotune_training_step():
 
 def _can_handle(a, b, trans_a=False, trans_b=True, out_dtype=BF16, trans_c=False, **kwargs):
     kwargs.update(a=a, trans_a=trans_a, b=b, trans_b=trans_b, out_dtype=out_dtype, trans_c=trans_c)
-    return GEMMFlyDSLBackend.can_handle(**kwargs)
+    return _GEMM_BACKENDS[BackendType.FLYDSL].impl.can_handle(**kwargs)
 
 
 def test_can_handle():
@@ -132,10 +153,9 @@ def test_can_handle():
     assert _can_handle(a, b)
     assert _can_handle(t(1, 128), t(8, 128))
     assert _can_handle(t(300, 2880), t(520, 2880))
-    # the backward's layouts: NN (dgrad) and TN (wgrad); a transposed C; another output or operand type
+    # the backward's layouts: NN (dgrad) and TN (wgrad); another output or operand type
     assert not _can_handle(a, t(1024, 768), trans_b=False)
     assert not _can_handle(t(1024, 512), b, trans_a=True)
-    assert not _can_handle(a, b, trans_c=True)
     assert not _can_handle(a, b, out_dtype=torch.float32)
     assert not _can_handle(
         t(512, 1024, dtype=torch.float16), t(768, 1024, dtype=torch.float16), out_dtype=torch.float16
@@ -144,9 +164,26 @@ def test_can_handle():
     assert not _can_handle(a, b, inplace_add_to_out=True, out=t(512, 768))
     # N not a multiple of 8; K not a multiple of 64, or a single k-tile; K mismatch
     assert not _can_handle(a, t(100, 1024))
+    # a transposed C is the NT product of the operands exchanged, (A B^T)^T = B A^T: its N is A's M
+    assert _can_handle(a, b, trans_c=True)
+    assert not _can_handle(t(100, 1024), b, trans_c=True)
     assert not _can_handle(t(512, 96), t(768, 96))
     assert not _can_handle(t(512, 64), t(768, 64))
     assert not _can_handle(a, t(768, 512))
-    # strided or not 16-byte aligned operands
+    # strided operands; one not 16-byte aligned is taken, the entry copies it
     assert not _can_handle(t(1024, 512).T, b)
-    assert not _can_handle(t(512 * 1024 + 1)[1:].view(512, 1024), b)
+    assert _can_handle(t(512 * 1024 + 1)[1:].view(512, 1024), b)
+
+
+def test_transposed_c_and_unaligned_operand():
+    """The calls of ``test_can_handle`` that the backend takes in another form, bitwise against the exact product."""
+    M, N, K = 304, 520, 192
+    a, b = _int_operands(M, N, K)
+    ref = (a.double() @ b.double().T).to(BF16)
+    execute = _GEMM_BACKENDS[BackendType.FLYDSL].impl.execute
+    out = execute(a=a, trans_a=False, b=b, trans_b=True, out_dtype=BF16, trans_c=True)
+    assert out.shape == (N, M) and torch.equal(out, ref.T)
+    unaligned = torch.empty(M * K + 1, dtype=BF16, device=DEV)[1:].view(M, K)
+    unaligned.copy_(a)
+    out = execute(a=unaligned, trans_a=False, b=b, trans_b=True, out_dtype=BF16, trans_c=False)
+    assert torch.equal(out, ref)

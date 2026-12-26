@@ -14,10 +14,12 @@ initializes a GPU, compiles, builds or selects a kernel. The contract is describ
 """
 
 import ast
+import itertools
 import json
 import os
 import posixpath
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -25,9 +27,31 @@ PACKAGE = "primus_turbo"
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent  # the directory holding kernels/ and common/
 KERNELS = "kernels"
 COMMON = "common"
+FAMILY_README = "README.md"  # a family directory (kernels/<operator>/) holds it, its dispatch and its harness
 MANIFEST = "manifest.yaml"
 COMPONENT = "component.yaml"
 RESULTS = "results.jsonl"
+# The operator harnesses: kernels/<operator>/_harness/<harness>.py states the shape fields, layouts and
+# precisions of a contract as literal constants, and the Cells that implement it are held to them.
+HARNESS = "_harness"
+# The operator's dispatch, kernels/<operator>/dispatch.py and dispatch_<what>.py: which kernel runs a call. The
+# front ends call it, so it imports none of them.
+_DISPATCH = re.compile(r"dispatch(_[a-z0-9]+)*\.py")
+FRONT_ENDS = ("pytorch", "jax")
+# What a harness may import besides the modules beside it, the standard library and the names
+# primus_turbo.kernels offers; and what would hide an import from harness_modules.
+HARNESS_FRAMEWORKS = ("torch",)
+# What a harness states about its contract as literals: the shape fields; the operand layouts; the precisions; the
+# positional arguments of an entry, in order; the forms of a call, {field: values}, the default first; the shapes that
+# the evidence of every Cell has to include, for the first form a Cell takes and for each other one.
+HARNESS_CONSTANTS = ("FIELDS", "LAYOUTS", "PRECISIONS", "OPERANDS", "TAKES", "REQUIRED", "REQUIRED_FORMS")
+# The one name of a Python entry, and the field of TAKES that a manifest gives as a key of its own.
+ENTRY, OPERAND_FORMAT = "run", "operand_format"
+_IMPORT_MODULES = ("builtins", "importlib", "pkgutil", "runpy", "zipimport")
+_IMPORT_NAMES = ("__import__", "eval", "exec", "import_module")
+# A line of results.jsonl (written by primus_turbo.kernels._records.append) has these keys.
+RECORD_KEYS = ("kind", "time", "kernel", "source", "commit", "command", "shape", "environment", "result")
+RECORD_KINDS = ("validate", "bench")
 
 REQUIRED = (
     "operator",
@@ -48,14 +72,27 @@ OPTIONAL = (
     "layout",
     "build",
     "common_deps",
-    "legacy_deps",
+    "supports",
+    "operand_format",
+    "takes",
+    "explain",
+    "harness",
     "description",
     "status",
     "parent",
     "provenance",
 )
 COMPONENT_REQUIRED = ("owner", "description")
-COMPONENT_OPTIONAL = ("common_deps", "provenance")
+COMPONENT_OPTIONAL = ("common_deps", "provenance", "sources", "option")
+# ``sources`` (a component): the compile units that the build of the package compiles into its kernels
+# library, once each. Everything else native in the directory is a header. A component may name the
+# build option without which it is left out (``option: ck``). A Cell has none: its own ``build`` alone
+# compiles it.
+NOT_A_CELL_KEY = {
+    "sources": "sources: a Cell is compiled by its own build alone; what the package compiles is a component",
+}
+COMPILE_UNIT_SUFFIXES = (".cu", ".cpp", ".cc")
+BUILD_OPTIONS = ("ck",)
 STATUSES = ("active", "archived")
 PROVENANCE_KINDS = ("new", "migrated", "external-library-adapter")
 NOT_AN_OWNER = ("unconfirmed", "unknown", "none", "nobody", "tbd", "todo")
@@ -79,6 +116,8 @@ NATIVE_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".cu", ".h", ".hpp", ".cuh", ".h
 # start with a letter, which keeps them apart from this package's own modules (_cell.py, __main__.py).
 _IDENT = re.compile(r"[a-z][a-z0-9_]*\Z")
 _ARCH = re.compile(r"gfx[0-9][0-9a-z]*\Z")
+_GFX_ID = re.compile(r"gfx[0-9]", re.I)
+_PRODUCT = re.compile(r"mi[0-9]{3}[a-z]?", re.I)
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]*\Z")  # backend, precision, owner: attributes, never paths
 _LAYOUT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 _PARENT_DIR = re.compile(r"(^|[\s'\"=:/])\.\.([/\s'\"]|$)")
@@ -121,6 +160,12 @@ class Cell:
         raise AttributeError(key)
 
     @property
+    def harness(self):
+        """The name of the harness (``_harness/<harness>.py`` of its operator) whose contract the
+        Cell implements: the operator's own, or the one of the operator's variant the manifest names."""
+        return self.manifest.get("harness") or self.manifest["operator"]
+
+    @property
     def status(self):
         return self.manifest.get("status", "active")
 
@@ -139,8 +184,21 @@ class Cell:
         return list(precision) if isinstance(precision, list) else [precision]
 
     @property
-    def legacy_deps(self):
-        return list(self.manifest.get("legacy_deps") or [])
+    def layouts(self):
+        """The operand layouts of the Cell (empty where the operation has only one)."""
+        layout = self.manifest.get("layout")
+        return [] if layout is None else list(layout) if isinstance(layout, list) else [layout]
+
+    @property
+    def takes(self):
+        """``{field: values}``: the forms of a call the Cell runs, for the fields of its harness's ``TAKES``: what
+        ``takes`` of the manifest lists and ``operand_format``. A field that is left out stands for the first value
+        the harness gives it; ``true`` for both of a flag."""
+        takes = dict(self.manifest.get("takes") or {})
+        formats = self.manifest.get(OPERAND_FORMAT)
+        if formats is not None:
+            takes = {OPERAND_FORMAT: formats if isinstance(formats, list) else [formats], **takes}
+        return {field: [False, True] if values is True else list(values) for field, values in takes.items()}
 
     @property
     def abis(self):
@@ -150,8 +208,8 @@ class Cell:
 
     @property
     def entries(self):
-        """``{name: reference}``: one entry named ``entry``, or the named entries of a Cell whose
-        kernels work together under one execution protocol."""
+        """``{name: reference}``: one entry named ``entry``, or the named entries of a native Cell with a symbol per
+        layout, or of a Cell whose kernels work together under one execution protocol."""
         entry = self.manifest["entry"]
         return dict(entry) if isinstance(entry, dict) else {"entry": entry}
 
@@ -182,7 +240,7 @@ def _item_covers(item, shape):
 
 def _yaml(path):
     try:
-        import yaml  # a development dependency (requirements.txt), needed only to read metadata
+        import yaml  # needed only to read metadata, so importing this module does not need it
     except ImportError:
         raise CellError("reading Kernel Cell metadata needs PyYAML (pip install pyyaml)") from None
     try:
@@ -202,7 +260,7 @@ def validate(manifest, path, root=PACKAGE_ROOT):
     if not isinstance(manifest, dict):
         return ["manifest must be a mapping"]
     errors = [f"missing {k}" for k in REQUIRED if k not in manifest]
-    errors += [f"unknown key {k!r}" for k in manifest if k not in REQUIRED + OPTIONAL]
+    errors += [NOT_A_CELL_KEY.get(k, f"unknown key {k!r}") for k in manifest if k not in REQUIRED + OPTIONAL]
     if errors:
         return errors
     path, root = Path(path), Path(root)
@@ -232,10 +290,8 @@ def validate(manifest, path, root=PACKAGE_ROOT):
         or len(set(names)) != len(names)
     ):
         errors.append("precision must be a lowercase name, or a nonempty list of distinct ones")
-    if "layout" in manifest and not (
-        isinstance(manifest["layout"], str) and _LAYOUT.fullmatch(manifest["layout"])
-    ):
-        errors.append("layout must be a short name (for example NT)")
+    if "layout" in manifest:
+        errors += _layout_errors(manifest)
     errors += _framework_errors(manifest) + _shapes_errors(manifest["shapes"])
     if not isinstance(manifest["contract"], str) or not manifest["contract"].strip():
         errors.append("contract must state the entry's inputs, outputs and calling convention")
@@ -248,10 +304,26 @@ def validate(manifest, path, root=PACKAGE_ROOT):
             for n in dirnames + filenames
             if os.path.islink(os.path.join(dirpath, n))
         ]
+        dirnames[:] = [d for d in dirnames if d != "_built"]
     errors += _entry_errors(manifest, path) + _build_errors(manifest)
+    harness = manifest.get("harness")
+    if "harness" in manifest and not (isinstance(harness, str) and harness.isidentifier()):
+        errors.append(f"harness {harness!r} must be the name of a harness module ({HARNESS}/<harness>.py)")
+    if "takes" in manifest:
+        errors += _takes_errors(manifest["takes"])
+    if OPERAND_FORMAT in manifest:
+        formats = manifest[OPERAND_FORMAT]
+        names = formats if isinstance(formats, list) else [formats]
+        if not _strings(names) or not names or len(set(names)) != len(names):
+            errors.append(
+                f"{OPERAND_FORMAT} must be a name of the harness's TAKES, or a list of distinct ones"
+            )
+    for key in ("supports", "explain"):
+        if key in manifest and _python_ref_error(manifest[key], path):
+            errors.append(f"{key} " + _python_ref_error(manifest[key], path))
     for key in ("tests", "benchmarks"):
         errors += _files_errors(key, manifest[key], path)
-    errors += _owner_errors(manifest["owner"]) + _deps_errors(manifest) + _legacy_errors(manifest)
+    errors += _owner_errors(manifest["owner"]) + _deps_errors(manifest)
     if "description" in manifest and not isinstance(manifest["description"], str):
         errors.append("description must be text")
     if manifest.get("status", "active") not in STATUSES:
@@ -278,6 +350,34 @@ def _arch_errors(manifest):
         return [f"arch must be a gfx ID (for example gfx942, gfx950, gfx1250) or {GENERIC!r}"]
     if archs is not None:
         return [f"archs belongs to a {GENERIC} Cell; this one is for {arch}"]
+    return []
+
+
+def _layout_errors(manifest):
+    """``layout`` is one name, or a list of names. A Python Cell of a list has one entry, which takes the layout by
+    keyword; a native one has a symbol, and so an entry, named after each (lowercase). Of several entries of a Cell of
+    one layout, the one named after it is what the tools check and time; whether there may be others is said by the
+    harness (``_signature_errors``)."""
+    layout, entry = manifest["layout"], manifest.get("entry")
+    names = [layout] if isinstance(layout, str) else layout
+    if (
+        not _strings(names)
+        or not all(_LAYOUT.fullmatch(name) for name in names)
+        or len(set(names)) != len(names)
+        or (names is layout and len(names) < 2)
+    ):
+        return ["layout must be a short name (for example NT) or a list of distinct ones"]
+    want = sorted(name.lower() for name in names)
+    if len(names) == 1:
+        if isinstance(entry, dict) and len(entry) > 1 and want[0] not in entry:
+            return [f"of several entries, the one of layout {layout} is named {want[0]}"]
+    elif manifest.get("abi") == "python":
+        if isinstance(entry, dict):
+            return [f"a Python Cell has one entry for all its layouts, not {sorted(map(str, entry))}"]
+    elif not isinstance(entry, dict) or sorted(map(str, entry)) != want:
+        return [
+            f"a native Cell of several layouts has an entry named after each, in lowercase, and no other ({want})"
+        ]
     return []
 
 
@@ -341,6 +441,17 @@ def _shapes_errors(shapes):
     return errors
 
 
+def _takes_errors(takes):
+    if not isinstance(takes, dict) or not takes:
+        return ["takes must map fields of the harness's TAKES to the values the Cell runs"]
+    errors = []
+    for field, values in takes.items():
+        listed = isinstance(values, list) and values and all(isinstance(v, (str, bool)) for v in values)
+        if not isinstance(field, str) or not (values is True or (listed and len(set(values)) == len(values))):
+            errors.append(f"takes.{field}: a nonempty list of distinct values, or true for a flag")
+    return errors
+
+
 def _relative_file_error(text):
     file = PurePosixPath(text)
     if file.is_absolute() or ".." in file.parts or "\\" in text:
@@ -361,6 +472,72 @@ def _python_ref_error(ref, path):
     if not (path / file).is_file():
         return f"file {file} not found"
     return None
+
+
+def function_signature(file, name):
+    """``(positional, keyword only)`` parameter names of the function ``name`` that a Python file defines at module
+    level, read from its source, ``*args`` and ``**kwargs`` with their stars; None when it defines none (or there is no
+    such file)."""
+    try:
+        body = ast.parse(Path(file).read_text(encoding="utf-8")).body
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    for node in body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            args = node.args
+            positional = [arg.arg for arg in (*args.posonlyargs, *args.args)]
+            positional += [f"*{args.vararg.arg}"] if args.vararg else []
+            keywords = [arg.arg for arg in args.kwonlyargs] + ([f"**{args.kwarg.arg}"] if args.kwarg else [])
+            return positional, keywords
+    return None
+
+
+def entry_signature(cell, name):
+    """``function_signature`` of the Python entry ``name`` of a Cell; None for a native entry, which
+    only the built library has."""
+    file, symbol = cell.entries[name].split(":")
+    return function_signature(cell.path / file, symbol) if file.endswith(".py") else None
+
+
+def _signature_errors(cell, constants, where):
+    """Whether the entry of a Python Cell is the one its harness defines, for a harness that states its ``OPERANDS``:
+    one function, ``run``, with these by position, and by keyword the layout, if the Cell has several, and each field
+    of ``TAKES`` it takes another value than the default of. A field named after an operand (``out``) is not an
+    argument: the tensor says it."""
+    references = list(cell.entries.values())
+    file, symbol = references[0].split(":")
+    if "OPERANDS" not in constants or not file.endswith(".py"):
+        return []
+    if len(references) > 1:
+        return [f"a Cell has one entry, {ENTRY}, for every call it takes, not {sorted(cell.entries)}"]
+    found = function_signature(cell.path / file, symbol)
+    if found is None:
+        return []  # reported by _symbol_errors
+    known, operands = constants.get("TAKES") or {}, constants["OPERANDS"]
+    fields = [
+        f for f, values in cell.takes.items() if f in known and values != known[f][:1] and f not in operands
+    ]
+    want = operands, sorted((["layout"] if len(cell.layouts) > 1 else []) + fields)
+    if symbol == ENTRY and (found[0], sorted(found[1])) == want:
+        return []
+    return [
+        f"the entry is {ENTRY}({', '.join([*want[0], '*', *want[1]] if want[1] else want[0])}) as {where} and the "
+        f"manifest say, not {symbol}({', '.join([*found[0], '*', *found[1]] if found[1] else found[0])})"
+    ]
+
+
+def _symbol_errors(cell):
+    """The Python functions the manifest names that their files do not define."""
+    named = {f"entry {name}": ref for name, ref in cell.entries.items() if ref.split(":")[0].endswith(".py")}
+    named.update({key: cell.manifest[key] for key in ("supports", "explain") if key in cell.manifest})
+    errors = []
+    for label, ref in named.items():
+        file, symbol = ref.split(":")
+        if _file_imports(cell.path / file)[1]:
+            continue  # cannot be parsed: import_errors reports it
+        if function_signature(cell.path / file, symbol) is None:
+            errors.append(f"{cell.kernel_id}: {label}: {file} defines no function {symbol}")
+    return errors
 
 
 def _entry_errors(manifest, path):
@@ -408,6 +585,134 @@ def _build_errors(manifest):
     return errors
 
 
+def _patterns(manifest):
+    """The ``sources`` of a manifest, or nothing when they are not a list of strings (reported by
+    the validation of that manifest)."""
+    sources = manifest.get("sources")
+    return sources if _strings(sources) else []
+
+
+def unit_files(base, patterns):
+    """The files that ``sources`` names under ``base``: paths, or glob patterns of one directory."""
+    files = []
+    for pattern in patterns:
+        found = sorted(base.glob(pattern)) if any(c in pattern for c in "*?[") else [base / pattern]
+        files += [f for f in found if f not in files]
+    return files
+
+
+def _sources_errors(manifest, path):
+    """``sources`` of a component: its compile units, each named once."""
+    sources = manifest.get("sources")
+    if sources is None:
+        return []
+    if not _strings(sources) or not sources:
+        return ["sources must be a nonempty list of compile units of the component"]
+    errors, path = [], Path(path)
+    for pattern in sources:
+        if _relative_file_error(pattern):
+            errors.append(f"sources: {pattern} " + _relative_file_error(pattern))
+        elif PurePosixPath(pattern).suffix not in COMPILE_UNIT_SUFFIXES:
+            errors.append(f"sources: {pattern} is not a compile unit ({', '.join(COMPILE_UNIT_SUFFIXES)})")
+        elif not [f for f in unit_files(path, [pattern]) if f.is_file()]:
+            errors.append(f"sources: {pattern} not found")
+    return errors
+
+
+def native_units(root=PACKAGE_ROOT):
+    """``[(file, owner, option)]``: every compile unit that the components under ``root`` declare
+    (``sources``), in a fixed order. ``owner`` is ``common/<component>``; ``option`` the build option of
+    the component, or None. The build of the package compiles exactly these into its kernels library,
+    so a new component joins it by its manifest."""
+    root, units = Path(root), []
+
+    def _yaml_or_empty(path):  # a manifest that cannot be read is reported where it is validated
+        try:
+            manifest = _yaml(path)
+        except CellError:
+            return {}
+        return manifest if isinstance(manifest, dict) else {}
+
+    for component in component_paths(root):
+        manifest = _yaml_or_empty(root / COMMON / component / COMPONENT)
+        for file in unit_files(root / COMMON / component, _patterns(manifest)):
+            units.append((file, f"{COMMON}/{component}", manifest.get("option")))
+    return units
+
+
+def native_include_dirs(root=PACKAGE_ROOT):
+    """The directories whose headers native sources include by file name: every component that holds
+    native files."""
+    root = Path(root)
+    return [
+        root / COMMON / component
+        for component in component_paths(root)
+        if any(p.suffix in NATIVE_SUFFIXES for p in (root / COMMON / component).rglob("*") if p.is_file())
+    ]
+
+
+def package_files(root=PACKAGE_ROOT):
+    """What a package of ``root`` must carry besides its Python packages, relative to ``root``: the
+    files of the Cells (their directories are not packages), the operators' dispatch and harnesses, and
+    what a component holds besides modules. File by file, because a build writes beside the sources: what hipify
+    generates (``x_hip.h``, ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
+    root = Path(root)
+    files = [root / KERNELS / "README.md", root / COMMON / "README.md"]
+    files += sorted((root / KERNELS).glob("*/README.md"))
+    files += sorted((root / KERNELS).glob("*/dispatch*.py"))
+    files += sorted((root / KERNELS).glob(f"*/{HARNESS}/*.py"))
+    for manifest in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
+        files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
+    for component in component_paths(root):
+        files += sorted(
+            p for p in (root / COMMON / component).rglob("*") if p.is_file() and p.suffix != ".py"
+        )
+    return [
+        f.relative_to(root).as_posix()
+        for f in files
+        if f.is_file()
+        and not {"__pycache__", "_built"} & set(f.parts)
+        and f.suffix not in (".pyc", ".so")
+        and not _generated_by_hipify(f)
+    ]
+
+
+def native_errors(root=PACKAGE_ROOT):
+    """What would make the one build ambiguous: a compile unit declared twice, and two headers of the
+    include directories with one file name."""
+    root, errors, seen = Path(root), [], {}
+    for file, owner, _ in native_units(root):
+        if file in seen:
+            errors.append(
+                f"{file.relative_to(root).as_posix()} is a compile unit of {seen[file]} and of {owner}"
+            )
+        seen[file] = owner
+    names = {}
+    for directory in native_include_dirs(root):
+        for header in sorted(directory.iterdir()):
+            if (
+                header.is_file()
+                and header.suffix in NATIVE_SUFFIXES
+                and header.suffix not in COMPILE_UNIT_SUFFIXES
+            ):
+                if _generated_by_hipify(header):
+                    continue
+                names.setdefault(header.name, []).append(directory.relative_to(root).as_posix())
+    errors += [
+        f"header {name} is in {' and '.join(where)}: headers of components are included by file name"
+        for name, where in sorted(names.items())
+        if len(where) > 1
+    ]
+    return errors
+
+
+def _generated_by_hipify(path):
+    """Whether a build wrote ``path`` beside its source (``x_hip.h`` from ``x.h``, ``x.hip`` from ``x.cu``)."""
+    if path.suffix == ".hip":
+        return path.with_suffix(".cu").is_file()
+    return path.stem.endswith("_hip") and path.with_name(path.name.replace("_hip.", ".")).is_file()
+
+
 def _files_errors(key, value, path):
     if not _strings(value) or not value:
         return [f"{key} must be a nonempty list of files of the Cell"]
@@ -432,21 +737,6 @@ def _deps_errors(manifest):
         return []
     return [
         f"common_deps must be a list of distinct component paths relative to {COMMON}/ (like flydsl/buffer_ops)"
-    ]
-
-
-def _legacy_errors(manifest):
-    deps = manifest.get("legacy_deps", [])
-    ok = _strings(deps) and all(_MODULE.fullmatch(d) for d in deps) and len(set(deps)) == len(deps)
-    reserved = (f"{PACKAGE}.{KERNELS}", f"{PACKAGE}.{COMMON}")
-    if not ok or not all(d.startswith(PACKAGE + ".") for d in deps):
-        return [
-            f"legacy_deps must be a list of distinct modules of {PACKAGE} (like {PACKAGE}.flydsl.utils.prims)"
-        ]
-    return [
-        f"legacy_deps: {d} is not legacy code (a Cell is never a dependency; a component goes in common_deps)"
-        for d in deps
-        if d == reserved[0] or d.startswith(reserved[0] + ".")
     ]
 
 
@@ -534,8 +824,8 @@ def _has_files(directory):
 
 def layout_errors(root=PACKAGE_ROOT):
     """What is under ``kernels/`` without being in a Cell: a file at the operator or architecture
-    level, a directory there that is not named like one, a Cell directory without a manifest, and a
-    manifest inside a Cell. Found by walking the tree, so code cannot avoid the checks by not having
+    level (an operator has its README.md, its dispatch and its ``_harness/`` of Python modules there), a
+    directory there that is not named like one, a Cell directory without a manifest, and a manifest inside a Cell. Found by walking the tree, so code cannot avoid the checks by not having
     a manifest. The package's own files directly in ``kernels/`` are not kernels; directories that
     hold nothing but caches are skipped."""
     base, errors = Path(root) / KERNELS, []
@@ -554,9 +844,16 @@ def layout_errors(root=PACKAGE_ROOT):
         if not _IDENT.fullmatch(operator):
             errors.append(f"{KERNELS}/{operator}/: an operator directory is a lowercase identifier")
         arch_dirs, files = _children(op_dir)
-        errors += stray(op_dir, files)
+        errors += stray(op_dir, [f for f in files if f != FAMILY_README and not _DISPATCH.fullmatch(f)])
         for arch in arch_dirs:
             arch_dir = op_dir / arch
+            if arch == HARNESS:
+                dirs, files = _children(arch_dir)
+                errors += [
+                    f"{arch_dir.relative_to(root).as_posix()}/{name}: {HARNESS}/ holds Python modules only"
+                    for name in dirs + [f for f in files if not f.endswith(".py")]
+                ]
+                continue
             if not _has_files(arch_dir):
                 continue
             if not _ARCH.fullmatch(arch) and arch != GENERIC:
@@ -581,6 +878,32 @@ def layout_errors(root=PACKAGE_ROOT):
     return errors
 
 
+def naming_errors(root=PACKAGE_ROOT):
+    """Names under ``kernels/`` and ``common/`` that say an architecture in a way nothing else reads. The
+    build takes a compile unit for one architecture only by a directory that is the gfx ID or by an ID
+    that is a whole part of the file name (``x_gfx950.cu``), so any other spelling is compiled for
+    every architecture. A Python module of one architecture goes in a directory named after it."""
+    errors = []
+    for tree in (KERNELS, COMMON):
+        for dirpath, dirnames, filenames in os.walk(Path(root) / tree):
+            dirnames[:] = sorted(d for d in dirnames if not _ignored(d) and d != "_built")
+            where = Path(dirpath).relative_to(root).as_posix()
+            for name in [*dirnames, *sorted(f for f in filenames if not _ignored(f))]:
+                parts = re.split(r"[_.]", name)
+                if any(_PRODUCT.fullmatch(part) for part in parts):
+                    errors.append(f"{where}/{name}: name an architecture by its gfx ID, not by a product")
+                elif any(_GFX_ID.search(part) and not _ARCH.fullmatch(part) for part in parts):
+                    errors.append(f"{where}/{name}: a gfx ID is a whole part of a name, between '_' or '.'")
+                elif any(_ARCH.fullmatch(part) for part in parts) and (
+                    name.endswith(".py") or (name in dirnames and len(parts) > 1)
+                ):
+                    errors.append(
+                        f"{where}/{name}: the code of one architecture goes in a directory that is "
+                        "exactly its gfx ID"
+                    )
+    return errors
+
+
 # -- components -----------------------------------------------------------------------------------
 def validate_component(manifest):
     if not isinstance(manifest, dict):
@@ -591,6 +914,8 @@ def validate_component(manifest):
         return errors
     if not isinstance(manifest["description"], str) or not manifest["description"].strip():
         errors.append("description must say what the component provides")
+    if "option" in manifest and manifest["option"] not in BUILD_OPTIONS:
+        errors.append(f"option must be one of {list(BUILD_OPTIONS)}")
     return errors + _owner_errors(manifest["owner"]) + _deps_errors(manifest)
 
 
@@ -693,17 +1018,11 @@ def role_of(rel, manifest=None):
     return "src"
 
 
-def _legacy_ok(module, declared):
-    """Whether importing ``module`` is covered by a declared legacy dependency: the dependency itself,
-    something inside it, or a package on the way to it."""
-    return any(module == d or module.startswith(d + ".") or d.startswith(module + ".") for d in declared)
-
-
 def import_errors(root, base, own, allowed, what, manifest=None):
     """The boundary violations of the Python files under ``base`` (a Cell or a component), whose own
     package is ``own``: a relative import that leaves the directory, a component used without being
     in ``allowed`` (its declared ``common_deps``), and for implementation code an import of another
-    Cell or of the Cell tools, or of other ``primus_turbo`` code that ``legacy_deps`` does not list.
+    Cell, of the Cell tools or of any other ``primus_turbo`` code.
     A Cell's tests may import other implementations to compare with, and its benchmarks other Cells
     as baselines. Imports built from strings at run time are not seen."""
     errors, kernels, common = [], f"{PACKAGE}.{KERNELS}", f"{PACKAGE}.{COMMON}"
@@ -731,11 +1050,10 @@ def import_errors(root, base, own, allowed, what, manifest=None):
                 if component not in allowed:
                     errors.append(f"{label}: uses {COMMON}/{component} without declaring it in common_deps")
             elif what == "Cell" and isolated and module.startswith(PACKAGE + "."):
-                if not _legacy_ok(module, (manifest or {}).get("legacy_deps") or []):
-                    errors.append(
-                        f"{label}: imports {module} without declaring it in legacy_deps (code of "
-                        f"{PACKAGE} outside {KERNELS}/ and the components)"
-                    )
+                errors.append(
+                    f"{label}: imports {module} (a Cell's src/ uses its own files, the components in "
+                    "common_deps and external libraries)"
+                )
     return list(dict.fromkeys(errors))
 
 
@@ -789,12 +1107,6 @@ def boundary_errors(cell):
             load_component(dep, cell.root)
         except CellError as e:
             errors.append(f"{cell.kernel_id}: common_deps: {e}")
-    for dep in cell.legacy_deps:
-        target = cell.root.joinpath(*dep.split(".")[1:])
-        if not (target.is_dir() or target.with_suffix(".py").is_file()):
-            errors.append(f"{cell.kernel_id}: legacy_deps: no module {dep}")
-        elif _component_of(cell.root, dep.split(".")[2:]) and dep.startswith(f"{PACKAGE}.{COMMON}."):
-            errors.append(f"{cell.kernel_id}: legacy_deps: {dep} is a component; list it in common_deps")
     allowed = set(cell.common_deps)
     errors += import_errors(cell.root, cell.path, cell.module, allowed, "Cell", cell.manifest)
     return errors + include_errors(cell.root, cell.path, cell.kernel_id, allowed, "Cell", cell.manifest)
@@ -811,12 +1123,298 @@ def _results_errors(cell):
     errors = []
     for n, line in enumerate(lines, 1):
         try:
-            ok = isinstance(json.loads(line), dict)
+            record = json.loads(line)
         except (ValueError, RecursionError):
-            ok = False
-        if not ok:
+            record = None
+        if not isinstance(record, dict):
             errors.append(f"{cell.kernel_id}: {RESULTS} line {n} is not a JSON object")
+            continue
+        missing = [k for k in RECORD_KEYS if k not in record]
+        if missing:
+            errors.append(f"{cell.kernel_id}: {RESULTS} line {n} lacks {', '.join(missing)}")
+        elif record["kind"] not in RECORD_KINDS:
+            errors.append(f"{cell.kernel_id}: {RESULTS} line {n}: kind must be one of {list(RECORD_KINDS)}")
+        elif record["kernel"] != cell.kernel_id:
+            errors.append(f"{cell.kernel_id}: {RESULTS} line {n} is a record of {record['kernel']!r}")
     return errors
+
+
+def harness_path(root, operator, harness):
+    """Where the harness ``harness`` of ``operator`` is, whether or not it exists."""
+    return Path(root) / KERNELS / operator / HARNESS / f"{harness}.py"
+
+
+def harness_module(operator, harness=None):
+    """The module name of a harness, or of the package that holds the harnesses of ``operator``."""
+    return ".".join([PACKAGE, KERNELS, operator, HARNESS, *([harness] if harness else [])])
+
+
+def _harness_imports(path, operator):
+    """``(modules, components, errors)`` of a harness module: the modules beside it that it imports, the components, and
+    every import a harness must not have. All spellings of the import statement count, wherever they are in the
+    file; imports by other means are errors, so nothing the module depends on is left out silently."""
+    package, tools, common = harness_module(operator), f"{PACKAGE}.{KERNELS}", f"{PACKAGE}.{COMMON}."
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError) as e:
+        return set(), set(), [f"cannot be parsed ({type(e).__name__})"]
+    modules, components, errors = set(), set(), []
+
+    def imported(name, imports_from=False):
+        parts = name.split(".")
+        if name.startswith(package + "."):
+            module = name[len(package) + 1 :].split(".")[0]
+            if (path.parent / f"{module}.py").is_file():
+                modules.add(module)
+            else:
+                errors.append(f"imports {name}, which is no module of its {HARNESS}/")
+        elif name == package:
+            errors.append(f"imports the package {package}; import its modules")
+        elif name.startswith(common) and _component_of(path.parents[3], parts[2:]):
+            components.add(_component_of(path.parents[3], parts[2:]))
+        elif parts[0] == PACKAGE:
+            public = name.startswith(tools + ".") and imports_from and len(parts) == 3
+            public = public and not parts[2].startswith("_") and not (path.parents[2] / parts[2]).exists()
+            if name != tools and not public:
+                errors.append(
+                    f"imports {name}: of {PACKAGE}, a harness uses only what {tools} offers and components"
+                )
+        elif parts[0] in _IMPORT_MODULES:
+            errors.append(f"imports {parts[0]}: a harness imports with import statements only")
+        elif parts[0] not in HARNESS_FRAMEWORKS and parts[0] not in sys.stdlib_module_names:
+            errors.append(f"imports {name}: not the standard library or one of {HARNESS_FRAMEWORKS}")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = package.split(".")[: max(0, 5 - node.level)] if node.level else []
+            base = ".".join(base + ([node.module] if node.module else []))
+            if any(alias.name == "*" for alias in node.names):
+                errors.append(f"imports * from {base}: name what is imported")
+            elif base in (PACKAGE, tools, package) or package.startswith(base + "."):
+                for alias in node.names:  # a name of a package: a module of it, or what it offers
+                    imported(f"{base}.{alias.name}", imports_from=True)
+            else:
+                imported(base)
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            name = getattr(node, "id", None) or getattr(node, "attr", None)
+            of_sys = isinstance(node, ast.Attribute) and getattr(node.value, "id", None) == "sys"
+            if (name in _IMPORT_NAMES and (isinstance(node, ast.Name) or name == "import_module")) or (
+                of_sys and name == "modules"
+            ):
+                errors.append(f"uses {name}: a harness imports with import statements only")
+    return modules, components, errors
+
+
+def harness_modules(root, operator, harness):
+    """The names of the modules a harness consists of: itself and the ones beside it that it imports,
+    directly or through another. Empty when there is no such harness."""
+    todo, seen = [harness], set()
+    while todo:
+        name = todo.pop()
+        path = harness_path(root, operator, name)
+        if name not in seen and path.is_file():
+            seen.add(name)
+            todo += _harness_imports(path, operator)[0]
+    return seen
+
+
+def harness_components(root, operator, harness):
+    """The components that the modules of a harness import, sorted: definitions it shares with the kernels, such as the
+    order in which an operand is stored."""
+    used = set()
+    for name in harness_modules(root, operator, harness):
+        used |= _harness_imports(harness_path(root, operator, name), operator)[1]
+    return sorted(used)
+
+
+def harness_import_errors(root):
+    """The imports no harness may have: of a Cell, of other code of the package than components and the names
+    ``primus_turbo.kernels`` offers, and any that ``harness_modules`` cannot follow. An
+    ``__init__.py`` is a docstring only, because the hash of a harness does not include it."""
+    errors = []
+    for path in sorted(Path(root).glob(f"{KERNELS}/*/{HARNESS}/*.py")):
+        label = path.relative_to(root).as_posix()
+        errors += [f"{label}: {e}" for e in _harness_imports(path, path.parents[1].name)[2]]
+        if path.name == "__init__.py":
+            try:
+                body = ast.parse(path.read_text(encoding="utf-8")).body
+            except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+                continue  # reported above
+            if body and (len(body) > 1 or ast.get_docstring(ast.Module(body, [])) is None):
+                errors.append(f"{label}: holds a docstring only; put code in a module")
+    return errors
+
+
+def dispatch_import_errors(root):
+    """The dispatch code that imports a front end: the choice of a kernel belongs to the operator, and what a
+    training step does with the result to the front end that calls it."""
+    base, errors = Path(root) / KERNELS, []
+    files = [f for f in sorted(base.glob("*/*.py")) if _DISPATCH.fullmatch(f.name)]
+    for file in [*sorted(base.glob("_dispatch*.py")), *files]:
+        label = file.relative_to(root).as_posix()
+        found, error = _file_imports(file)
+        if error:
+            errors.append(f"{label}: {error}")
+            continue
+        for front_end in FRONT_ENDS:
+            package = f"{PACKAGE}.{front_end}"
+            used = [m if not level else f"{PACKAGE}.{m}" for m, level in found]
+            used = [m for m in used if m == package or m.startswith(package + ".")]
+            if used:
+                errors.append(f"{label}: imports {used[0]}: an operator's dispatch imports no front end")
+    return errors
+
+
+def harness_constants(root, operator, harness):
+    """``(constants, error)`` of a harness (``harness_path``) under ``root``: the module-level literals of
+    ``HARNESS_CONSTANTS`` it has, read from the source without importing it: ``TAKES`` as ``{field: values}``, the shapes
+    of ``REQUIRED`` and ``REQUIRED_FORMS`` as ``[{field: int}]``, the others as lists of names. ``(None, None)`` when
+    there is no such harness."""
+    path = harness_path(root, operator, harness)
+    if not path.is_file():
+        return None, None
+    label = path.relative_to(root).as_posix()
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, SyntaxError, RecursionError, MemoryError) as e:
+        return None, f"{label}: cannot be parsed ({type(e).__name__})"
+    found = {}
+    for node in tree.body:
+        for target in node.targets if isinstance(node, ast.Assign) else []:
+            if not isinstance(target, ast.Name) or target.id not in HARNESS_CONSTANTS:
+                continue
+            try:
+                found[target.id] = ast.literal_eval(node.value)
+            except (ValueError, SyntaxError, RecursionError, MemoryError):
+                return None, f"{label}: {target.id} must be a literal"
+    if "FIELDS" not in found:
+        return None, f"{label}: a harness states the operator's shape fields as a literal FIELDS"
+    for name, value in found.items():
+        listed = isinstance(value, (tuple, list, dict)) and bool(value)
+        if name in ("REQUIRED", "REQUIRED_FORMS"):
+            fields = list(found["FIELDS"])
+            if not listed or not all(
+                isinstance(dims, tuple)
+                and len(dims) == len(fields)
+                and all(type(d) is int and d > 0 for d in dims)
+                for dims in value
+            ):
+                return None, f"{label}: {name} lists shapes, each with a positive integer per field of FIELDS"
+            continue
+        if not listed or not all(isinstance(n, str) for n in value):
+            return None, f"{label}: {name} must be a nonempty literal of names"
+        if name == "TAKES" and not (
+            isinstance(value, dict) and all(isinstance(v, tuple) and v for v in value.values())
+        ):
+            return None, f"{label}: TAKES maps each field to a tuple of values, the default first"
+    fields = list(found["FIELDS"])
+    for name, value in found.items():
+        if name in ("REQUIRED", "REQUIRED_FORMS"):
+            found[name] = [dict(zip(fields, dims)) for dims in value]
+        else:
+            found[name] = {f: list(v) for f, v in value.items()} if name == "TAKES" else list(value)
+    return found, None
+
+
+def harness_errors(root, cells):
+    """``(errors, harnesses)``: each Cell whose shape fields, layout or precisions are not the ones
+    of its harness (``harness_path``, by default the one named after its operator), each Cell that
+    names a harness that does not exist; and the ``(operator, harness)`` that exist."""
+    errors, with_harness = [], set()
+    for operator, name in sorted({(c.operator, c.harness) for c in cells}):
+        where = harness_path(root, operator, name).relative_to(root).as_posix()
+        constants, error = harness_constants(root, operator, name)
+        if error:
+            errors.append(error)
+        of_harness = sorted(
+            (c for c in cells if (c.operator, c.harness) == (operator, name)), key=lambda c: c.kernel_id
+        )
+        if not constants:
+            errors += [
+                f"{c.kernel_id}: harness {name!r} names no {where}"
+                for c in of_harness
+                if not error and "harness" in c.manifest
+            ]
+            continue
+        with_harness.add((operator, name))
+        for cell in of_harness:
+            fields = sorted(cell.manifest["shapes"][0])
+            if fields != sorted(constants["FIELDS"]):
+                errors.append(
+                    f"{cell.kernel_id}: shapes use the fields {fields}, but {where} defines "
+                    f"{sorted(constants['FIELDS'])}"
+                )
+            if "LAYOUTS" in constants and (
+                not cell.layouts or any(name not in constants["LAYOUTS"] for name in cell.layouts)
+            ):
+                errors.append(
+                    f"{cell.kernel_id}: layout must be one of {constants['LAYOUTS']} ({where}), not {cell.layout!r}"
+                )
+            unknown = [p for p in cell.precisions if p not in constants.get("PRECISIONS", cell.precisions)]
+            if unknown:
+                errors.append(
+                    f"{cell.kernel_id}: precision {', '.join(unknown)} is not one {where} defines "
+                    f"({constants['PRECISIONS']}); extend the harness first"
+                )
+            found = _form_errors(cell, constants.get("TAKES"), "OPERANDS" in constants)
+            errors += [f"{cell.kernel_id}: {e} ({where})" for e in found]
+            errors += [f"{cell.kernel_id}: {e}" for e in _signature_errors(cell, constants, where)]
+    return errors, with_harness
+
+
+def _form_errors(cell, known, operands=False):
+    """What ``takes`` and ``operand_format`` of a Cell say that its harness (``TAKES``) does not define, and a Python
+    Cell with an entry of its own for another form. Where the harness states its ``OPERANDS``, ``_signature_errors``
+    says the last."""
+    if known is None:
+        return [
+            f"{key}: the harness defines no TAKES"
+            for key in ("takes", OPERAND_FORMAT)
+            if key in cell.manifest
+        ]
+    python = all(ref.split(":")[0].endswith(".py") for ref in cell.entries.values())
+    errors = []
+    if python and not operands and len(cell.entries) > 1:
+        errors.append(f"one entry runs every form, not {sorted(cell.entries)}")
+    if OPERAND_FORMAT in (cell.manifest.get("takes") or {}):
+        errors.append(f"{OPERAND_FORMAT} is a key of the manifest, not of takes")
+    for field, values in cell.takes.items():
+        if field not in known:
+            errors.append(f"takes.{field} is not one of {list(known)}")
+        elif any(not any(v is k or (v == k and type(v) is type(k)) for k in known[field]) for v in values):
+            errors.append(f"takes.{field} must be from {known[field]}, not {values}")
+    return errors
+
+
+def form_values(cell):
+    """The ``TAKES`` of a Cell's harness, ``{}`` when it defines none."""
+    constants, _ = harness_constants(cell.root, cell.operator, cell.harness)
+    return (constants or {}).get("TAKES") or {}
+
+
+def forms(cell):
+    """Every form of a call that a Cell claims, ``[{field: value}]`` over the fields of its harness's ``TAKES``. The first
+    is the one its benchmark times: the default of every field the Cell takes it of, else the first value it does take.
+    ``[{}]`` when the harness defines no forms."""
+    known = form_values(cell)
+    if not known:
+        return [{}]
+    values = [[v for v in known[f] if v in cell.takes.get(f, known[f][:1])] for f in known]
+    return [dict(zip(known, combination)) for combination in itertools.product(*values)]
+
+
+def form_name(form):
+    """The name of a form in the records, ``write=add trans_c``, from the pairs that differ from the default
+    form, in the order of the harness's ``TAKES``; ``""`` for the default one."""
+    return " ".join(field if value is True else f"{field}={value}" for field, value in form)
+
+
+def not_default(form, known):
+    """The ``(field, value)`` pairs of a form that differ from the default one (``known``: the ``TAKES``)."""
+    return tuple((f, form[f]) for f in known or () if f in form and form[f] != known[f][0])
 
 
 def shape_field_errors(cells):
@@ -843,21 +1441,28 @@ def shape_field_errors(cells):
 
 def check(root=PACKAGE_ROOT):
     """Every violation of the Cell and component contracts under ``root``, as error strings: files
-    under ``kernels/`` that are in no Cell, Cells without a manifest, invalid manifests, undeclared,
+    under ``kernels/`` that are in no Cell, Cells without a manifest, invalid manifests, functions a
+    manifest names that its source does not define, architectures misspelled in names, undeclared,
     missing or cyclic components, implementation code reaching into another Cell (Python imports and
-    native includes) or into undeclared legacy code, Cells of one operator with different shape
-    fields, unreadable records, and anything under ``common/`` depending on a Cell."""
+    native includes) or into other code of the package, Cells that do not use the shape fields, layouts,
+    precisions, forms and entry signature of their operator's harness (or, without one, the shape fields of the
+    operator's other Cells), harnesses with an import they must not have, dispatch code that imports a front end, unreadable or incomplete records, and anything under ``common/`` depending on a
+    Cell."""
     root = Path(root).resolve()
-    errors = layout_errors(root)
+    errors = layout_errors(root) + naming_errors(root)
     cells, invalid = discover(root)
     errors += invalid
     for cell in cells:
-        errors += boundary_errors(cell) + _results_errors(cell)
-    errors += shape_field_errors(cells)
+        errors += _symbol_errors(cell) + boundary_errors(cell) + _results_errors(cell)
+    harness, with_harness = harness_errors(root, cells)
+    errors += harness_import_errors(root) + dispatch_import_errors(root)
+    errors += harness + shape_field_errors([c for c in cells if (c.operator, c.harness) not in with_harness])
     components, graph = component_paths(root), {}
     for path in components:
         try:
-            graph[path] = list(load_component(path, root).get("common_deps") or [])
+            component = load_component(path, root)
+            graph[path] = list(component.get("common_deps") or [])
+            errors += [f"{COMMON}/{path}: {e}" for e in _sources_errors(component, root / COMMON / path)]
         except CellError as e:
             errors.append(str(e))
     for path, deps in graph.items():
@@ -868,6 +1473,10 @@ def check(root=PACKAGE_ROOT):
         errors += import_errors(root, root / COMMON / path, own, {path, *deps}, "component")
         errors += include_errors(root, root / COMMON / path, None, {path, *deps}, "component")
     errors += cycle_errors(graph)
+    try:
+        errors += native_errors(root)
+    except CellError as e:
+        errors.append(str(e))
     # the rest of common/ (the existing utilities) depends on no Cell either
     inside = tuple(f"{p}/" for p in components)
     common = root / COMMON

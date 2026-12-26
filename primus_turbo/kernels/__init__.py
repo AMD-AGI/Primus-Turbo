@@ -6,12 +6,28 @@
 
 """Kernel Cells: independent kernels at ``primus_turbo/kernels/<operator>/<arch>/<cell>/``.
 
-Importing this package imports no Cell, no kernel backend and no torch: it only offers the
-metadata functions below, which read ``manifest.yaml`` files. No public operator dispatches
-through it yet. The contract is in ``primus_turbo/kernels/README.md``;
+Importing this package imports no Cell, no kernel backend and no torch. It offers the metadata
+functions below, which read ``manifest.yaml`` files, ``build``, which compiles a Cell's native code
+(the package build and ``python -m primus_turbo.kernels build`` call it), and ``entry``, which returns a
+Cell's entry as a callable. The contract is in ``primus_turbo/kernels/README.md``;
 ``python -m primus_turbo.kernels check`` verifies it.
 """
 
+from ._build import BuildError, accepts, available, build, entry, request, supports
 from ._cell import Cell, CellError, by_id, check, discover, load, validate
 
-__all__ = ["Cell", "CellError", "by_id", "check", "discover", "load", "validate"]
+__all__ = [
+    "BuildError",
+    "Cell",
+    "CellError",
+    "accepts",
+    "available",
+    "build",
+    "by_id",
+    "check",
+    "discover",
+    "entry",
+    "load",
+    "request",
+    "validate",
+]

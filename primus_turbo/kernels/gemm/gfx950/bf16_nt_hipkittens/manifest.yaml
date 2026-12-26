@@ -1,0 +1,55 @@
+operator: gemm
+arch: gfx950
+backend: hipkittens
+precision: bf16
+frameworks: [pytorch]
+abi: c
+layout: NT
+shapes:
+  - {m: [256, 16384], n: [2, 16384], k: [8, 16384]}
+contract: >-
+  gemm_nt, a C function with the C signature of src/bind.py, for the entry of
+  gemm/_harness/gemm.py: a [m, k], b [n, k] and out [m, n] are dense row-major bf16 device
+  buffers, out preallocated and overlapping neither operand; out = a @ b.T, accumulated in fp32,
+  every element of out overwritten. m is a multiple of 256, n is even, k is a multiple of 8, all
+  at most 16384. The work is enqueued on the given stream of the calling thread's current device
+  and not synchronized. A nonzero status, with nothing written, for a null buffer or a precision
+  other than bf16 (1), a shape outside the above (2), or a failed launch (3). Bound for PyTorch by
+  src/bind.py, which refuses tensors that are not contiguous, not 2-D, not bf16, on different
+  devices, or of shapes that do not agree. No state. Written for gfx950 (CDNA4) and validated
+  there only.
+entry: libgemm_hipkittens.so:gemm_nt
+build: bash src/build.sh
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  HipKittens' CDNA4 bf16 GEMM tile (256 x 256 tiles, K steps of 64, eight waves): the tile, mainloop, schedule and
+  epilogue are copies in this Cell, compiled into a library of its own with a C entry. It needs
+  the HipKittens headers of the 3rdparty/hipkittens submodule, so it builds from a source
+  checkout.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 2875775ce089f7353838f51f1e79dc6a8e788e4d
+  upstream_paths:
+    - csrc/kernels/zero/gemm/gfx950/kernel.cuh
+    - csrc/kernels/zero/gemm/gfx950/mainloop.cuh
+    - csrc/kernels/zero/gemm/gfx950/tile_config.cuh
+    - csrc/kernels/zero/gemm/gfx950/hk.cuh
+    - csrc/kernels/zero/gemm/gfx950/zero_gemm.cu
+    - csrc/kernels/zero/gemm/launch.cuh
+    - csrc/kernels/zero/gemm/schedule.cuh
+    - csrc/kernels/zero/gemm/epilogue.cuh
+    - csrc/kernels/zero/gemm/operand.cuh
+    - csrc/kernels/zero/common/arch/arch.cuh
+    - csrc/kernels/zero/common/arch/gfx950/arch.cuh
+    - csrc/kernels/zero/common/arch/target.h
+    - csrc/kernels/zero/common/sync/sys_sync.cuh
+  changes: >-
+    the device code is unchanged (the headers differ from their originals in include paths only,
+    and arch.cuh in dropping the gfx1250 branch); the host launcher is new: one tile
+    configuration with group_m 16, the grouped schedule and the store epilogue, checks that
+    return a status instead of throwing; the weight-gradient kernel (wgrad.cuh) and the
+    collective schedules are not part of this Cell.

@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The gfx1250 MXFP8 GEMM kernels (``primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel``) against the recipe
-reference, bitwise: integer-valued operands (exact in fp32) in the GEMM layout (packed scales, a and b in 16x16
-blocks).
+"""The gfx1250 MXFP8 GEMM kernels, dense (the Kernel Cell ``gemm/gfx1250/mxfp8_nt_tdm_flydsl``) and grouped
+(``grouped_gemm/gfx1250/mxfp8_nt_grouped_m_tdm_flydsl`` and ``mxfp8_variable_k_tdm_flydsl``), against the recipe
+reference, bitwise: integer-valued operands (exact in fp32) in the GEMM layout (packed scales, a and b in 16x16 blocks).
 Outputs sit between NaN guard rows: a missed store leaves NaN, a stray one past ``out`` hits a guard."""
 
 import math
@@ -14,15 +14,15 @@ import math
 import pytest
 import torch
 
-from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
-    DENSE,
-    GROUPED_M,
-    SCHED_P384,
-    VARIABLE_K,
-    pick_config,
-    pick_grouped_config,
+from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.config import MXGemmConfig as C
+from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.config import pick_config
+from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src.config import SCHED_P384
+from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src.config import (
+    pick_config as pick_grouped_m,
 )
-from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import MXGemmConfig as C
+from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src.config import (
+    pick_config as pick_variable_k,
+)
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from tests.pytorch.ref.mxfp8_ref import (
     PAD_SCALE,
@@ -38,17 +38,39 @@ pytestmark = pytest.mark.skipif(
 )
 
 if is_gfx1250():
-    import primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel as KM
-    from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
-        gemm_mxfp8_gfx1250,
-        grouped_gemm_mxfp8_gfx1250,
-        grouped_gemm_mxfp8_variable_k_gfx1250,
-    )
+    from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src import entry as CELL
+    from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src import entry as NT
+    from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src import entry as VK
 
 DEV = "cuda"
 BF16, F32 = torch.bfloat16, torch.float32
+GROUPED_M, VARIABLE_K = 0, 1
 DEFAULT = C(256, 256, 2, 2, 2, 2)
 KP1_C2X4 = C(256, 256, 4, 1, 2, 4)  # dense o_proj fwd; the routed experts' grouped-M
+
+
+def gemm_mxfp8(a, sa, b, sb, out=None, accumulate=False, config=None):
+    """The dense GEMM into ``out``, a new bf16 tensor unless given."""
+    if out is None:
+        out = torch.empty((a.shape[0], b.shape[0]), dtype=BF16, device=a.device)
+    CELL.launch(a, sa, b, sb, out, accumulate, config)
+    return out
+
+
+def grouped_gemm_mxfp8(a, sa, b, sb, offs, offs_padded, m, out=None, config=None):
+    """The forward / dgrad Cell into ``out``, a new bf16 tensor unless given."""
+    if out is None:
+        out = torch.empty((m, b.shape[1]), dtype=BF16, device=a.device)
+    NT.grouped_gemm_nt_into(a, sa, b, sb, offs_padded, offs, out, config)
+    return out
+
+
+def grouped_gemm_mxfp8_variable_k(a, sa, b, sb, offs, out=None, accumulate=False, config=None):
+    """The wgrad Cell into ``out``, a new bf16 tensor unless given."""
+    if out is None:
+        out = torch.empty((offs.numel() - 1, a.shape[0], b.shape[0]), dtype=BF16, device=a.device)
+    VK.grouped_gemm_variable_k_into(a, sa, b, sb, offs, out, accumulate, config)
+    return out
 
 
 def _slack(t, extra=4096):
@@ -102,7 +124,7 @@ def _run_dense(cfg, M, N, K, dt, acc):
     c0 = _old_c((M, N), dt, seed=M + N)
     out, check = _guarded((M, N), dt, c0 if acc else None)
     a, sa, b, sb = _blocked(a), pack_scales(sa), _slack(preshuffle_b16(b)), pack_scales(sb)
-    gemm_mxfp8_gfx1250(a, sa, b, sb, out_dtype=dt, out=out, config=cfg, accumulate=acc)
+    gemm_mxfp8(a, sa, b, sb, out=out, config=cfg, accumulate=acc)
     _eq(out, (ref + c0.float()) if acc else ref)
     check()
 
@@ -119,7 +141,7 @@ def _production_kernels():
     128, as the quantizers pad it), each with a reduced shape that compiles to the same constexprs: the cluster the
     entry point shrinks to, an M tail, the N and K tails of the production shape, K past one pipeline revolution; a
     persistent kernel gets more tiles than workgroups, so that workgroups run several."""
-    kernels = {}
+    kernels, n_cus = {}, CELL._num_cus(0)
     for T, n_out, k_in in SHAPES:
         calls = [(T, n_out, k_in, BF16, False), (T, k_in, n_out, BF16, False)]
         calls += [(n_out, k_in, T, dt, acc) for dt, acc in ((BF16, False), (BF16, True), (F32, True))]
@@ -127,19 +149,19 @@ def _production_kernels():
             K = -(-K // 128) * 128
             cfg = pick_config(M, N, K, beta1=acc and dt == BF16)
             step = 128 * cfg.kpair
-            const = KM.constexprs(DENSE, cfg, M, N, 1, K % step != 0, dt == F32, acc)
-            cm, cn, persist = const[4], const[5], const[12]
+            const = CELL.constexprs(cfg, M, N, K % step != 0, dt == F32, acc, n_cus)
+            cm, cn, persist = const[4], const[5], const[10]
             nt = 3 * cn  # odd multiples of the cluster: the entry point keeps it
             mt = cm * (2 * (150 // (cm * nt)) + 1 if persist else 3)
             m, n = mt * cfg.tile_m - 100, nt * cfg.tile_n - (48 if N % cfg.tile_n else 0)
             k = (cfg.num_buffers + 1) * step + (128 if K % step else 0)
-            assert KM.constexprs(DENSE, cfg, m, n, 1, k % step != 0, dt == F32, acc) == const
+            assert CELL.constexprs(cfg, m, n, k % step != 0, dt == F32, acc, n_cus) == const
             kernels.setdefault(const, (cfg, (m, n, k), dt, acc))
     return kernels
 
 
 def _kernel_id(c):
-    flags = zip(("_kt", "", "", "_f32", "_acc", "_ce", "_p"), c[6:13])
+    flags = zip(("_kt", "_f32", "_acc", "_ce", "_p"), c[6:11])
     return f"t{c[0]}x{c[1]}_nb{c[2]}_kp{c[3]}_c{c[4]}x{c[5]}" + "".join(f for f, on in flags if on is True)
 
 
@@ -195,12 +217,12 @@ def test_grouped_gemm_mxfp8():
     N, K = 1024, 2048
     a, sa, b, sb, offs, offs_p, ref = _grouped(RAGGED, N, K, seed=7)
     out, check = _guarded((sum(RAGGED), N), BF16)
-    grouped_gemm_mxfp8_gfx1250(a, sa, b, sb, offs, offs_p, sum(RAGGED), out=out)
+    grouped_gemm_mxfp8(a, sa, b, sb, offs, offs_p, sum(RAGGED), out=out)
     _eq(out, ref)
     check()
     zero = torch.zeros_like(offs)
     out, check = _guarded((64, N), BF16)
-    grouped_gemm_mxfp8_gfx1250(a, sa, b, sb, zero, zero, 64, out=out)
+    grouped_gemm_mxfp8(a, sa, b, sb, zero, zero, 64, out=out)
     assert torch.isnan(out).all()
     check()
 
@@ -213,7 +235,7 @@ def test_grouped_gemm_mxfp8_many_experts(K):
     N = 1024
     a, sa, b, sb, offs, offs_p, ref = _grouped(lens, N, K, seed=11)
     out, check = _guarded((sum(lens), N), BF16)
-    grouped_gemm_mxfp8_gfx1250(a, sa, b, sb, offs, offs_p, sum(lens), out=out)
+    grouped_gemm_mxfp8(a, sa, b, sb, offs, offs_p, sum(lens), out=out)
     _eq(out, ref)
     check()
 
@@ -262,12 +284,12 @@ def test_grouped_gemm_mxfp8_variable_k(G, N, kinds):
     for dt, acc in kinds:
         c0 = _old_c((G, M, N), dt, seed=G + N)
         out, check = _guarded((G, M, N), dt, c0 if acc else None)
-        grouped_gemm_mxfp8_variable_k_gfx1250(a, sa, b, sb, offs, out_dtype=dt, out=out, accumulate=acc)
+        grouped_gemm_mxfp8_variable_k(a, sa, b, sb, offs, out=out, accumulate=acc)
         _eq(out, (ref + c0.float()) if acc else ref)
         check()
 
 
-# The routed experts with tuned configs in ``pick_grouped_config``, at micro-batch 1 / 2 / 4: Kimi K3.1 Pro's 224
+# The routed experts with tuned configs in the Cells' ``pick_config``, at micro-batch 1 / 2 / 4: Kimi K3.1 Pro's 224
 # local experts (896 at EP 4), fc1 (6144, 3584), fc2 (3584, 3072), 293 / 585 / 1170 rows per expert; MiniMax-M3's 32
 # local experts, fc1 (6144, 6144), fc2 (6144, 3072), 512 / 1024 / 2048 rows per expert.
 KIMI_G = 224
@@ -285,30 +307,29 @@ def _table_kernels(G, linears, all_rows, k):
     itself, whose shape they hold). Grouped-M K is cut to ``k`` K steps of 128, past the slot ring, so the refills
     carry over to the next tile (a multiple of 3 for the 256 x 384 tiles: whole revolutions of their 3 slots, as in
     production)."""
-    kernels = {}
+    kernels, n_cus = {}, CELL._num_cus(0)
     for rows in all_rows:
         for n_out, k_in in linears:
             for N, K in ((n_out, k_in), (k_in, n_out)):  # fwd, dgrad
-                cfg = pick_grouped_config(GROUPED_M, N, K, True, G * rows, G=G)
-                const = KM.constexprs(GROUPED_M, cfg, G * rows, N, G, False, False, False)
+                cfg = pick_grouped_m(N, K, True, G * rows, G)
+                const = NT.constexprs(cfg, N, G, False, False, n_cus)
                 n = next(
                     t * 256
                     for t in range(1, N // 256 + 1)
-                    if KM.constexprs(GROUPED_M, cfg, 0, t * 256, G, False, False, False) == const
+                    if NT.constexprs(cfg, t * 256, G, False, False, n_cus) == const
                 )
-                kernels.setdefault(const, (GROUPED_M, cfg, n, k * 128, rows))
+                kernels.setdefault((GROUPED_M, const), (GROUPED_M, cfg, n, k * 128, rows))
             # wgrad into [G, n_out, k_in] over the column copies' 128-padded tokens (the table's rows: T // G)
             T = G * (-(-rows // 128) * 128)
-            cfg = pick_grouped_config(VARIABLE_K, k_in, T, True, n_out, G=G)
-            const = KM.constexprs(VARIABLE_K, cfg, n_out, k_in, G, True, False, False, ldc=k_in)
+            cfg = pick_variable_k(n_out, k_in, T, True, G)
+            const = VK.constexprs(cfg, n_out, k_in, G, True, False, False, k_in, n_cus)
             m, n = next(
                 (mt * 256, nt * 256)
                 for mt in range(1, n_out // 256 + 1)
                 for nt in range(1, k_in // 256 + 1)
-                if KM.constexprs(VARIABLE_K, cfg, mt * 256, nt * 256, G, True, False, False, ldc=nt * 256)
-                == const
+                if VK.constexprs(cfg, mt * 256, nt * 256, G, True, False, False, nt * 256, n_cus) == const
             )
-            kernels.setdefault(const, (VARIABLE_K, cfg, n, m, rows))
+            kernels.setdefault((VARIABLE_K, const), (VARIABLE_K, cfg, n, m, rows))
     return sorted(kernels.values(), key=lambda c: (c[0], c[4], c[2], c[3], c[1]))
 
 
@@ -345,14 +366,14 @@ def _run_table_kernel(G, mode, cfg, N, km, rows):
         a, sa, b, sb, offs, offs_p, ref = _grouped(lens, N, km, seed=rows)
 
         def call(out):
-            return grouped_gemm_mxfp8_gfx1250(a, sa, b, sb, offs, offs_p, sum(lens), out=out, config=cfg)
+            return grouped_gemm_mxfp8(a, sa, b, sb, offs, offs_p, sum(lens), out=out, config=cfg)
 
         shape = (sum(lens), N)
     else:
         a, sa, b, sb, offs, ref = _vk(lens, km, N, seed=rows)
 
         def call(out):
-            return grouped_gemm_mxfp8_variable_k_gfx1250(a, sa, b, sb, offs, out=out, config=cfg)
+            return grouped_gemm_mxfp8_variable_k(a, sa, b, sb, offs, out=out, config=cfg)
 
         shape = (G, km, N)
     out, check = _guarded(shape, BF16)
@@ -391,11 +412,13 @@ def test_grouped_gemm_mxfp8_384_two_revolutions(mode, cfg, N, km, rows):
 def test_grouped_gemm_mxfp8_384_non_persistent():
     """A persistent 256 x 384 config (``SCHED_P384``) on a K that is not whole revolutions of its 3 slots (8 K steps)
     runs non-persistent: the 256 x 384 tile with its plain staged epilogue (three column blocks a row)."""
-    cfg = pick_grouped_config(GROUPED_M, 6144, 6144, True, MINIMAX_G * 512, G=MINIMAX_G)
+    cfg = pick_grouped_m(6144, 6144, True, MINIMAX_G * 512, MINIMAX_G)
     assert cfg.persist and cfg.sched & SCHED_P384
     plain = cfg._replace(persist=False, sched=cfg.sched & ~SCHED_P384)
     _run_table_kernel(MINIMAX_G, GROUPED_M, cfg, 1280, 1024, 512)
-    assert KM.constexprs(GROUPED_M, plain, 0, 1280, MINIMAX_G, False, False, False) in KM._COMPILED
+    gpu = torch.cuda.current_device()
+    const = NT.constexprs(plain, 1280, MINIMAX_G, False, False, CELL._num_cus(gpu))
+    assert (*const, gpu) in NT._COMPILED
 
 
 def test_gemm_mxfp8_deterministic():
@@ -408,10 +431,10 @@ def test_gemm_mxfp8_deterministic():
     *grouped, _ = _grouped(RAGGED, 1024, 2048, seed=7)
     *vk, _ = _vk(_vk_lens(32), 320, 2560, seed=13)
     c0 = _old_c((32, 320, 2560), BF16, seed=7)
-    wgrad = grouped_gemm_mxfp8_variable_k_gfx1250
+    wgrad = grouped_gemm_mxfp8_variable_k
     calls = (
-        (lambda out: gemm_mxfp8_gfx1250(*dense, out=out, config=KP1_C2X4), (1000, 2048)),
-        (lambda out: grouped_gemm_mxfp8_gfx1250(*grouped, sum(RAGGED), out=out), (sum(RAGGED), 1024)),
+        (lambda out: gemm_mxfp8(*dense, out=out, config=KP1_C2X4), (1000, 2048)),
+        (lambda out: grouped_gemm_mxfp8(*grouped, sum(RAGGED), out=out), (sum(RAGGED), 1024)),
         (lambda out: wgrad(*vk, out=out.copy_(c0), accumulate=True), (32, 320, 2560)),
     )
     for call, shape in calls:
@@ -432,11 +455,11 @@ def test_gemm_mxfp8_tail_at_allocation_end():
     a, sa, b, sb = int_valued_operands(M, N, K, seed=1)
     ref = gemm_ref(a, sa, b, sb).float()
     a0, a = _blocked(a, 0), _blocked(a)
-    assert a0.numel() == 10 << 20 and KM._slack(a0) == 0
+    assert a0.numel() == 10 << 20 and NT._slack(a0) == 0
     sa, sb, bs = pack_scales(sa), pack_scales(sb), preshuffle_b16(b)
-    _eq(gemm_mxfp8_gfx1250(a, sa, _slack(bs), sb), ref)
-    _eq(gemm_mxfp8_gfx1250(a0, sa, _slack(bs), sb), ref)  # a without slack: kpair 1
-    _eq(gemm_mxfp8_gfx1250(a, sa, _slack(bs, 0), sb), ref)  # b without slack: kpair 1
+    _eq(gemm_mxfp8(a, sa, _slack(bs), sb), ref)
+    _eq(gemm_mxfp8(a0, sa, _slack(bs), sb), ref)  # a without slack: kpair 1
+    _eq(gemm_mxfp8(a, sa, _slack(bs, 0), sb), ref)  # b without slack: kpair 1
     # beta = 1 into bf16, K % 256 == 128: the persistent c2x2 default needs b's slack; without it kpair 1
     M, N, K = 4096, 3072, 4224
     a, sa, b, sb = int_valued_operands(M, N, K, seed=2)
@@ -444,18 +467,18 @@ def test_gemm_mxfp8_tail_at_allocation_end():
     out = _old_c((M, N), BF16, seed=2)
     ref = ref + out.float()
     a, sa, b, sb = _blocked(a), pack_scales(sa), _slack(preshuffle_b16(b), 0), pack_scales(sb)
-    gemm_mxfp8_gfx1250(a, sa, b, sb, out=out, accumulate=True)
+    gemm_mxfp8(a, sa, b, sb, out=out, accumulate=True)
     _eq(out, ref)
     # grouped-M, K < 2048 (the persistent kpair-2 default), K % 256 == 128, b without its slack: kpair 1
     a, sa, b, sb, offs, offs_p, ref = _grouped([5000, 0, 6000, 4000], 512, 640, seed=3)
-    _eq(grouped_gemm_mxfp8_gfx1250(a, sa, _slack(b, 0), sb, offs, offs_p, 15000), ref)
+    _eq(grouped_gemm_mxfp8(a, sa, _slack(b, 0), sb, offs, offs_p, 15000), ref)
     # variable-K, odd counts of 128 tokens and an empty last expert (its K step starts at T, the end of a and b)
     lens = [384, 128, 1408, 2048, 1152, 0]
     a, sa, b, sb, offs, ref = _vk(lens, 2048, 2048, seed=4)
     a0, _, b0, _, _, _ = _vk(lens, 2048, 2048, seed=4, extra=0)
     for x, y in ((a, b), (a0, b), (a, b0)):  # kpair 2 with half steps; a or b without slack: kpair 1
-        _eq(grouped_gemm_mxfp8_variable_k_gfx1250(x, sa, y, sb, offs), ref)
-    out = grouped_gemm_mxfp8_variable_k_gfx1250(a[:, :0], sa[:, :0], b[:, :0], sb[:, :0], offs * 0)
+        _eq(grouped_gemm_mxfp8_variable_k(x, sa, y, sb, offs), ref)
+    out = grouped_gemm_mxfp8_variable_k(a[:, :0], sa[:, :0], b[:, :0], sb[:, :0], offs * 0)
     assert out.shape == ref.shape and not out.any()
 
 
@@ -463,26 +486,22 @@ def test_gemm_mxfp8_rejects():
     a, sa, b, sb = int_valued_operands(256, 256, 256)
     sa4, sb4, bs = pack_scales(sa), pack_scales(sb), preshuffle_b16(b)
     with pytest.raises(ValueError, match="16x16 blocks"):  # N % 16 != 0
-        gemm_mxfp8_gfx1250(a, sa4, bs[:248], sb4)
+        gemm_mxfp8(a, sa4, bs[:248], sb4)
     with pytest.raises(ValueError, match="multiple of 128"):  # (the quantizers pad K)
-        gemm_mxfp8_gfx1250(a[:, :192].contiguous(), sa4, bs[:, :192].contiguous(), sb4)
+        gemm_mxfp8(a[:, :192].contiguous(), sa4, bs[:, :192].contiguous(), sb4)
     with pytest.raises(ValueError, match="packed"):  # raw scales [rows, K / 32]
-        gemm_mxfp8_gfx1250(a, sa, bs, sb)
+        gemm_mxfp8(a, sa, bs, sb)
     with pytest.raises(ValueError, match="E8M0"):
-        gemm_mxfp8_gfx1250(a, sa4.float(), bs, sb4)
+        gemm_mxfp8(a, sa4.float(), bs, sb4)
     with pytest.raises(ValueError, match="last 16-row block"):  # 250 rows, a storage of 250 rows
-        gemm_mxfp8_gfx1250(a[:250].clone(), sa4, bs, sb4)
+        gemm_mxfp8(a[:250].clone(), sa4, bs, sb4)
     with pytest.raises(ValueError, match="dense"):  # strided rows
-        gemm_mxfp8_gfx1250(
-            a[:, :128], sa4[:, :1].contiguous(), bs[:, :128].contiguous(), sb4[:, :1].contiguous()
-        )
+        gemm_mxfp8(a[:, :128], sa4[:, :1].contiguous(), bs[:, :128].contiguous(), sb4[:, :1].contiguous())
     with pytest.raises(ValueError, match="persist=True needs"):
-        gemm_mxfp8_gfx1250(a, sa4, bs, sb4, config=C(256, 256, 4, 1, 1, 1, persist=True))
+        gemm_mxfp8(a, sa4, bs, sb4, config=C(256, 256, 4, 1, 1, 1, persist=True))
     out = torch.empty(256 * 128 + 128, dtype=BF16, device=DEV).as_strided((256, 256), (128, 1))
     with pytest.raises(ValueError, match="row stride"):  # overlapping output rows
-        gemm_mxfp8_gfx1250(a, sa4, bs, sb4, out=out)
+        gemm_mxfp8(a, sa4, bs, sb4, out=out)
     offs = torch.tensor([0, 128, 256, 256], dtype=torch.int64, device=DEV)
     with pytest.raises(ValueError, match="contiguous int64"):
-        grouped_gemm_mxfp8_gfx1250(
-            a, sa4, bs.view(1, 256, 256), sb4.view(1, 8, 2, 32, 4), offs[::2], offs[::2], 256
-        )
+        grouped_gemm_mxfp8(a, sa4, bs.view(1, 256, 256), sb4.view(1, 8, 2, 32, 4), offs[::2], offs[::2], 256)

@@ -22,8 +22,8 @@ Before the loop starts, read [`../../../rules/iteration_rules.mdc`](../../../rul
 | Requirement | Where to get it |
 |-------------|-----------------|
 | Kernel source file path | hub `SKILL.md` → Code Map |
-| Focused test command | hub `SKILL.md` → Test & Bench; e.g. `pytest tests/pytorch/ops/test_gemm_fp8.py -v -k "blockwise and TRITON"` |
-| Focused benchmark command | [`../verify-performance/SKILL.md`](../verify-performance/SKILL.md); e.g. `PRIMUS_TURBO_GEMM_BACKEND=TRITON python benchmark/ops/training/bench_gemm_turbo.py --dtype fp8 --granularity blockwise` |
+| Focused test command | hub `SKILL.md` → Test & Bench; e.g. `pytest tests/pytorch/ops/test_gemm_fp8.py -v -k "blockwise and TRITON"`; for a Kernel Cell also `python -m primus_turbo.kernels test <kernel id>` |
+| Focused benchmark command | [`../verify-performance/SKILL.md`](../verify-performance/SKILL.md); e.g. `PRIMUS_TURBO_GEMM_BACKEND=TRITON python benchmark/ops/training/bench_gemm_turbo.py --dtype fp8 --granularity blockwise`; for a Kernel Cell also `python -m primus_turbo.kernels bench <kernel id>` ("Kernel Cells" below) |
 | Benchmark output format / metrics | [`../verify-performance/SKILL.md`](../verify-performance/SKILL.md) (`Forward/Backward TFLOPS`, `Check` gate) |
 | Quick validation harness | "Quick validation" below |
 | Scoring rules | "Optimization scoring" below |
@@ -52,7 +52,7 @@ Combined-step derivation (preferred for fwd+bwd GEMM-class ops) is in [`../verif
 ## Quick validation
 
 **Two tools, separate roles** — do not compare absolute numbers across them (they use different timing engines):
-- **`quick_test_bench.py`** (this folder, copied into the campaign dir) is the **authoritative source for round-to-round per-shape regression gating**. BASELINE (round-1) and every VALIDATE round run THIS script and compare its `--summary-csv` output. It uses a hand-rolled `time.perf_counter` loop.
+- **`quick_test_bench.py`** (this folder, copied into the campaign dir) is the **authoritative source for round-to-round per-shape regression gating**. BASELINE (round-1) and every VALIDATE round run THIS script and compare its `--summary-csv` output. It uses a hand-rolled `time.perf_counter` loop, inside the GPU lease of `python -m primus_turbo.kernels bench`: it waits for another measurement on its GPU and refuses a GPU that something else uses. Keep that when adapting it; a run with `--allow-busy` gates nothing.
 - the **full `bench_<op>_turbo.py`** (see [`../verify-performance/SKILL.md`](../verify-performance/SKILL.md), `torch.utils.benchmark.Timer`) is used only to (i) pick `representative_shapes` from the full shape set and (ii) do final acceptance after the campaign.
 
 Both validation levels run via `quick_test_bench.py`, differing only in `SHAPES`:
@@ -72,3 +72,11 @@ label,B,M,N,K,Check,Forward TFLOPS,Forward TFLOPS_stddev,Backward TFLOPS,Backwar
 `Check` uses `PASS` / `FAIL`; `*_stddev` are absolute stddev in the metric's unit. Record the invocation in `manifest.yaml` as `quick_command: "python <campaign_dir>/quick_test_bench.py"`; BASELINE and every VALIDATE append `--summary-csv <round_dir>/artifacts/benchmark.csv`.
 
 **Schema scope:** the columns above are **GEMM-class specific** (`M,N,K` dims, `Forward/Backward TFLOPS`, `out_snr/da_snr/db_snr`). For a non-GEMM op, keep `label`, `Check`, and the `*_stddev` convention, but replace the GEMM-only columns with the ones your `primary_metric` needs — e.g. a memory-bound op (per "Optimization scoring") uses `Forward GB/s` / `Backward GB/s` instead of TFLOPS, and a single-output op replaces `out_snr/da_snr/db_snr` with its own correctness metric. Whichever schema you pick, freeze it at BASELINE, keep it byte-identical across all rounds, and update whichever CSV reader you use (the `mcp__turbo__parse_bench_csv` mapping if it is configured, else your direct `csv.DictReader`) to match — the per-shape regression gate keys on exact column names.
+
+## Kernel Cells
+
+When the kernel is a Cell (`primus_turbo/kernels/<operator>/<arch>/<cell>/`), its harness judges it, and the campaign changes an existing Cell ([`../../kernel-develop/SKILL.md`](../../kernel-develop/SKILL.md) → "An existing Cell"):
+
+- Every VALIDATE round also runs `python -m primus_turbo.kernels run <kernel id> <field>=<value> ... --bench` on the representative shapes: the harness's reference and tolerances, the Cell timed beside its baselines in one run, under the lease. A round whose `run` fails is rejected, whatever the CSV says.
+- Final acceptance times the base version against the final one in one interleaved run (a worktree at the base commit), not two records of different days; then `python -m primus_turbo.kernels test <kernel id>`, and `bench <kernel id> --record` on the committed final source, so that `evidence <kernel id>` says `pass`.
+- A generic Cell (`<operator>/generic/<cell>`) runs on every architecture its manifest lists in `archs`: a change for one of them is validated, and recorded, on each.

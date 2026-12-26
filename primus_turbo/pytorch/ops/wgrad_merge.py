@@ -26,12 +26,13 @@ from typing import Callable, List, Sequence, Tuple
 import torch
 
 import primus_turbo.common.envs as envs
+from primus_turbo.common.operand_format import mx
 
 __all__ = ["merge_group", "merge_grouped_rows", "merge_mx_columns"]
 
-# gfx1250's MX GEMMs may read one K step past an operand whose K ends in a half step (see
-# ``_tail_safe`` in flydsl/gemm/gfx1250/gemm_mxfp8_kernel.py); its quantizers allocate the same.
-_MX_STORAGE_SLACK = 4096
+# gfx1250's MX GEMMs may read one K step past an operand whose K ends in a half step (see ``_tail_safe`` of its
+# mxfp8 Kernel Cells); block16 defines the storage after an operand, and its quantizers allocate the same.
+_MX_STORAGE_SLACK = mx.SLACK
 
 # The last plan and what it was made for: an expert MLP's wgrads are merged one after the other over
 # the same group lengths. The tensors are kept so that their addresses stay theirs.
@@ -117,7 +118,7 @@ def _merge_units(
     merged = out[: rows * total * unit].view(rows, total, unit)
     words = [_words(part, (rows, size)) for part, size in zip(parts, plan.sizes)]
     if unit % 8 == 0 and all(w is not None for w in words):
-        from primus_turbo.triton.grouped_gemm.grouped_gemm_wgrad_merge_kernel import (
+        from primus_turbo.common.triton.grouped_rows.wgrad_merge import (
             merge_units,
         )
 

@@ -4,85 +4,176 @@
 # See LICENSE for license information.
 ###############################################################################
 
+"""The grouped GEMM for bf16 and fp16 with autograd: one GEMM per expert of a mixture of experts.
+
+This file says what a training step computes: which products, what is saved for the backward, whether the weight
+gradient is returned or written into ``main_grad``, whether it may replace what ``main_grad`` holds, and whether the
+gradients of several micro-batches are made as one. Which kernel computes a product, and whether it stored or added,
+is ``primus_turbo/kernels/grouped_gemm/dispatch.py``'s. One expert is a dense GEMM: it goes to that operator
+(``ops/gemm/dispatch.py``), with its settings, and never to the grouped kernels.
+"""
+
 from functools import partial
-from typing import Optional, Sequence, Union
+from typing import Union
 
 import torch
 
+from primus_turbo.kernels.grouped_gemm import dispatch
 from primus_turbo.pytorch.core import grad_ownership
-from primus_turbo.pytorch.core.backend import BackendType
-from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
-from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
-    grouped_gemm_impl,
-    grouped_gemm_segments_impl,
-    grouped_gemm_variable_k_accum_impl,
-    grouped_gemm_variable_k_impl,
-    grouped_gemm_variable_k_segments_accum_impl,
-)
-from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
-    group_offs_from_lens,
-)
+from primus_turbo.pytorch.ops.gemm import dispatch as dense
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 from primus_turbo.pytorch.ops.wgrad_merge import merge_group, merge_grouped_rows
 
 __all__ = ["grouped_gemm"]
 
-
-def _merged_bgrad(main_grad: torch.Tensor, held: list, wgrad: dict) -> None:
-    """The wgrad of the held micro-batches ``(a, grad_out, group_lens, group_offs)`` as one GEMM over all their
-    rows, added into ``main_grad`` (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``)."""
-    operands = held[0] if len(held) == 1 else merge_grouped_rows([h[:3] for h in held])
-    grouped_gemm_variable_k_accum_impl(*operands, out=main_grad, allow_overwrite=True, **wgrad)
+_torch_custom_op_wrapper = torch.library.custom_op
+_DTYPES = (torch.float16, torch.bfloat16)
 
 
-def _bgrad_grouped_gemm_impl_wrapper(
+def _only(per_expert: torch.Tensor) -> torch.Tensor:
+    """The one expert's ``[..., ...]`` of a ``[1, ..., ...]``, a view."""
+    assert per_expert.size(0) == 1, f"Expected first dimension to be 1, got {per_expert.size(0)}"
+    return per_expert.squeeze(0)
+
+
+# The products as operators of the "primus_turbo" library: torch.compile traces a call as one node, by the
+# shape its fake function returns, and the choice of a kernel is made when the node runs.
+
+
+@_torch_custom_op_wrapper("primus_turbo::grouped_gemm_impl", mutates_args=(), device_types="cuda")
+def grouped_gemm_impl(
     a: torch.Tensor,
     b: torch.Tensor,
     group_lens: torch.Tensor,
     group_offs: torch.Tensor,
-    trans_a: bool,
     trans_b: bool,
+    num_cu: int | None,
+    schedule: str = "static",
+) -> torch.Tensor:
+    """``out[rows of g] = a[rows of g] @ op(b[g])``: the forward, and the gradient of ``a``."""
+    if group_lens.numel() == 1:
+        w = _only(b)
+        if a.size(0) == 0:  # no row routed to the expert: hipBLASLt finds no algorithm for an M=0 GEMM
+            return a.new_zeros(0, w.size(0) if trans_b else w.size(1))
+        return dense.gemm(a, False, w, trans_b, a.dtype)
+    return dispatch.grouped_gemm(a, b, group_lens, group_offs, trans_b, num_cu, schedule)
+
+
+@grouped_gemm_impl.register_fake
+def grouped_gemm_impl_meta(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
+    trans_b: bool,
+    num_cu: int | None,
+    schedule: str = "static",
+) -> torch.Tensor:
+    assert a.dim() == 2, f"a must be 2D, got {a.shape}"
+    assert b.dim() == 3, f"b must be 3D, got {b.shape}"
+    assert a.dtype in _DTYPES, f"a must be float16 or bfloat16, got {a.dtype}"
+    assert b.dtype in _DTYPES, f"b must be float16 or bfloat16, got {b.dtype}"
+    return torch.empty((a.shape[0], b.shape[-2] if trans_b else b.shape[-1]), device=a.device, dtype=a.dtype)
+
+
+@_torch_custom_op_wrapper("primus_turbo::grouped_gemm_variable_k_impl", mutates_args=(), device_types="cuda")
+def grouped_gemm_variable_k_impl(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
     trans_c: bool,
     num_cu: int | None,
-    default_backend: int,
     schedule: str = "static",
-    inplace_add_to_out: bool = False,
-    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Run the variable-K wgrad GEMM, accumulating into ``out`` when asked to.
+    """``out[g] = a[rows of g].T @ b[rows of g]``, transposed when ``trans_c``: the gradient of the weights."""
+    if group_lens.numel() == 1:
+        if a.size(0) == 0:
+            m, n = (b.size(1), a.size(1)) if trans_c else (a.size(1), b.size(1))
+            return a.new_zeros(1, m, n)
+        return dense.gemm(a, True, b, False, a.dtype, trans_c).unsqueeze(0)
+    return dispatch.grouped_gemm_variable_k(a, b, group_lens, group_offs, trans_c, num_cu, schedule)
 
-    Returns the weight gradient for autograd, or a dummy buffer when the wgrad went
-    straight into ``out``: forward already flagged the weight, so the training
-    framework's own accumulation step stands down. Megatron still expects a tensor
-    rather than None there, so its backward hooks stay on the main thread; the
-    contents are never read. It is handed back in the weight's own dtype, since a
-    mismatch would make autograd allocate and cast a full-size copy.
-    """
-    inputs = (a, b, group_lens, group_offs)
-    options = dict(
-        trans_a=trans_a,
-        trans_b=trans_b,
-        trans_c=trans_c,
-        num_cu=num_cu,
-        schedule=schedule,
+
+@grouped_gemm_variable_k_impl.register_fake
+def grouped_gemm_variable_k_impl_meta(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
+    trans_c: bool,
+    num_cu: int | None,
+    schedule: str = "static",
+) -> torch.Tensor:
+    assert a.dim() == 2, f"a must be 2D, got {a.shape}"
+    assert b.dim() == 2, f"b must be 2D, got {b.shape}"
+    assert a.dtype in _DTYPES, f"a must be float16 or bfloat16, got {a.dtype}"
+    assert b.dtype in _DTYPES, f"b must be float16 or bfloat16, got {b.dtype}"
+    m, n = (b.shape[1], a.shape[1]) if trans_c else (a.shape[1], b.shape[1])
+    return torch.empty((group_lens.shape[0], m, n), device=a.device, dtype=a.dtype)
+
+
+@_torch_custom_op_wrapper(
+    "primus_turbo::grouped_gemm_variable_k_accum_impl", mutates_args={"out"}, device_types="cuda"
+)
+def grouped_gemm_variable_k_accum_impl(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
+    trans_c: bool,
+    out: torch.Tensor,
+    num_cu: int | None,
+    schedule: str = "static",
+    allow_overwrite: bool = False,
+) -> None:
+    """``out[g] += a[rows of g].T @ b[rows of g]``, transposed when ``trans_c``.
+
+    ``allow_overwrite``: the caller is the only writer of ``out`` in a step, so the step's first write may replace
+    what ``out`` holds instead of adding to it (``core.grad_ownership`` knows which write is the first and whether
+    ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`` asks for it). A write that did is recorded, for the consumer that
+    clears the gradient buffers and can leave this one out. This happens here and not in the backward, because a
+    compiled graph runs this function and not the backward's Python."""
+    if group_lens.numel() == 1:
+        if a.size(0):
+            dense.gemm_add(a, True, b, False, a.dtype, trans_c, _only(out))
+        return
+    may_store = grad_ownership.first_write_stores(out, allow_overwrite)
+    stored = dispatch.grouped_gemm_variable_k_into(
+        a, b, group_lens, group_offs, trans_c, out, num_cu, schedule, may_store=may_store
     )
+    if stored:
+        grad_ownership.record_overwrite(out, first_write=True)
 
-    if not inplace_add_to_out:
-        return grouped_gemm_variable_k_impl(*inputs, default_backend=default_backend, **options)
 
-    assert out is not None, "out should not be None when inplace_add_to_out is True"
-    # The wgrad keeps the caller's default backend: hipBLASLt and Triton both carry the
-    # beta=1 epilogue. Backends without it report `inplace_add_to_out` as unsupported,
-    # which keeps an explicitly pinned backend or auto-tune from silently landing
-    # somewhere that ignores `out`.
-    # allow_overwrite: a fused weight's main_grad has this wgrad as its only writer, so the
-    # first one of a step may replace it (PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT).
+@grouped_gemm_variable_k_accum_impl.register_fake
+def grouped_gemm_variable_k_accum_impl_meta(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor,
+    trans_c: bool,
+    out: torch.Tensor,
+    num_cu: int | None,
+    schedule: str = "static",
+    allow_overwrite: bool = False,
+) -> None:
+    assert a.dim() == 2, f"a must be 2D, got {a.shape}"
+    assert b.dim() == 2, f"b must be 2D, got {b.shape}"
+    assert out.dim() == 3, f"out must be 3D, got {out.shape}"
+
+
+def _add_wgrad(main_grad: torch.Tensor, held: list, trans_b: bool, options: dict) -> None:
+    """The weight gradient of the micro-batches ``held`` (each ``(a, grad_out, group_lens, group_offs)``) into
+    ``main_grad``: of one, or of several as one product over all their rows (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``).
+
+    A fused weight's ``main_grad`` has these gradients as its only writer, hence ``allow_overwrite``."""
+    a, grad_out, group_lens, group_offs = (
+        held[0] if len(held) == 1 else merge_grouped_rows([h[:3] for h in held])
+    )
     grouped_gemm_variable_k_accum_impl(
-        *inputs, default_backend=default_backend, out=out, allow_overwrite=True, **options
+        a, grad_out, group_lens, group_offs, trans_c=trans_b, out=main_grad, allow_overwrite=True, **options
     )
-
-    return _get_dummy_wgrad(out.shape, b.dtype)
 
 
 class GroupedGemmFunc(torch.autograd.Function):
@@ -99,37 +190,12 @@ class GroupedGemmFunc(torch.autograd.Function):
         fuse_bgrad_accum_pattern: Union[None, str] = None,
         tight_offs: bool = False,  # group_offs is the prefix sum of group_lens (grouped_gemm made it)
     ):
-        fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
-        if len(group_lens) == 1:
-            assert b.size(0) == 1, f"Expected first dimension to be 1, got {b.size(0)}"
-            b_2d = b.squeeze(0)
-            if a.size(0) == 0:
-                # No token routed to the expert: hipBLASLt finds no algorithm for an M=0 GEMM.
-                out = a.new_zeros(0, b_2d.size(0) if trans_b else b_2d.size(1))
-            else:
-                out = gemm_impl(
-                    a, False, b_2d, trans_b, a.dtype, False, default_backend=BackendType.HIPBLASLT.value
-                )
-        else:
-            out = grouped_gemm_impl(
-                a,
-                b,
-                group_lens,
-                group_offs,
-                trans_a=False,
-                trans_b=trans_b,
-                num_cu=num_cu,
-                default_backend=BackendType.TRITON.value,
-                maybe_pre_sync=True,
-                schedule=schedule,
-            )
+        _, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
+        ctx.options = dict(num_cu=num_cu, schedule=schedule)
+        out = grouped_gemm_impl(a, b, group_lens, group_offs, trans_b=trans_b, **ctx.options)
         ctx.save_for_backward(a, b, group_lens, group_offs)
-        ctx.trans_a = False
         ctx.trans_b = trans_b
-        ctx.num_cu = num_cu
-        ctx.schedule = schedule
-        ctx.fuse_bgrad_accum = fuse_bgrad_accum
-        ctx.main_grad = main_grad
+        ctx.main_grad = main_grad  # None: the weight gradient is returned
         ctx.tight_offs = tight_offs
         return out
 
@@ -137,181 +203,38 @@ class GroupedGemmFunc(torch.autograd.Function):
     def backward(ctx, grad_out):
         if not grad_out.is_contiguous():
             grad_out = grad_out.contiguous()
-
         a, b, group_lens, group_offs = ctx.saved_tensors
-        if len(group_lens) == 1 and a.size(0) == 0:
-            # No token routed to the expert: no input gradient, and a zero weight gradient.
-            grad_a = torch.zeros_like(a)
-            if ctx.fuse_bgrad_accum:
-                grad_b = _get_dummy_wgrad(b.shape, b.dtype)
-            else:
-                grad_b = torch.zeros_like(b)
-        elif len(group_lens) == 1:
-            assert b.size(0) == 1, f"Expected first dimension to be 1, got {b.size(0)}"
-            b_2d = b.squeeze(0)
-            grad_a = gemm_impl(
-                grad_out,
-                False,
-                b_2d,
-                not ctx.trans_b,
-                a.dtype,
-                ctx.trans_a,
-                default_backend=BackendType.HIPBLASLT.value,
+
+        # grad_a[rows of g] = grad_out[rows of g] @ op(b[g])^T
+        grad_a = grouped_gemm_impl(
+            grad_out, b, group_lens, group_offs, trans_b=not ctx.trans_b, **ctx.options
+        )
+
+        # grad_b[g] = a[rows of g]^T @ grad_out[rows of g], in the layout of b
+        if ctx.main_grad is None:
+            grad_b = grouped_gemm_variable_k_impl(
+                a, grad_out, group_lens, group_offs, trans_c=ctx.trans_b, **ctx.options
             )
-            if ctx.fuse_bgrad_accum:
-                # main_grad matches b's [1, ...] shape; the dense GEMM writes 2D, and
-                # squeeze(0) is a view so the accumulation lands in the real buffer.
-                gemm_accum_impl(
-                    a,
-                    True,
-                    grad_out,
-                    False,
-                    b.dtype,
-                    ctx.trans_b,
-                    out=ctx.main_grad.squeeze(0),
-                    default_backend=BackendType.HIPBLASLT.value,
-                )
-                grad_b = _get_dummy_wgrad(b.shape, b.dtype)
-            else:
-                grad_b = gemm_impl(
-                    a,
-                    True,
-                    grad_out,
-                    False,
-                    b.dtype,
-                    ctx.trans_b,
-                    default_backend=BackendType.HIPBLASLT.value,
-                ).view(b.size())
         else:
-            grad_a = grouped_gemm_impl(
-                grad_out,
-                b,
-                group_lens,
-                group_offs,
-                trans_a=False,
-                trans_b=not ctx.trans_b,
-                num_cu=ctx.num_cu,
-                default_backend=BackendType.TRITON.value,
-                schedule=ctx.schedule,
-            )
-            wgrad = dict(
-                trans_a=not ctx.trans_a,
-                trans_b=False,
-                trans_c=ctx.trans_b,
-                num_cu=ctx.num_cu,
-                default_backend=BackendType.TRITON.value,
-                schedule=ctx.schedule,
-            )
-            merge = merge_group() if ctx.fuse_bgrad_accum and ctx.tight_offs and is_gfx1250() else 1
-            if merge > 1:
-                # Held (detached: no graph kept) until the step's last micro-batch or ``merge`` of them, then
-                # one GEMM over all their rows reads and writes main_grad once.
-                held = grad_ownership.merge_writes(
-                    ctx.main_grad,
-                    (a.detach(), grad_out.detach(), group_lens, group_offs),
-                    partial(_merged_bgrad, wgrad=wgrad),
-                    merge,
-                )
-                if held is not None:
-                    _merged_bgrad(ctx.main_grad, held, wgrad)
-                grad_b = _get_dummy_wgrad(ctx.main_grad.shape, b.dtype)
-            else:
-                grad_b = _bgrad_grouped_gemm_impl_wrapper(
-                    a,
-                    grad_out,
-                    group_lens,
-                    group_offs,
-                    **wgrad,
-                    inplace_add_to_out=ctx.fuse_bgrad_accum,
-                    out=ctx.main_grad,
-                )
+            # Into main_grad: forward flagged the weight, so the framework's own accumulation stands down. Several
+            # micro-batches may be held (detached: no graph kept) until the step's last one, or merge_group() of
+            # them, and then read and write main_grad once.
+            held = [(a, grad_out, group_lens, group_offs)]
+            add = partial(_add_wgrad, trans_b=ctx.trans_b, options=ctx.options)
+            if ctx.tight_offs and merge_group() > 1 and dispatch.prefers_merged_writes(group_lens):
+                operands = (a.detach(), grad_out.detach(), group_lens, group_offs)
+                held = grad_ownership.merge_writes(ctx.main_grad, operands, add, merge_group())
+            if held is not None:
+                add(ctx.main_grad, held)
+            # Megatron expects a tensor rather than None, so that its backward hooks stay on the main thread. It is
+            # never read, and has the weight's dtype, or autograd would allocate and cast a full-size copy.
+            grad_b = _get_dummy_wgrad(b.shape, b.dtype)
         return grad_a, grad_b, None, None, None, None, None, None, None
-
-
-class GroupedGemmSegmentsFunc(torch.autograd.Function):
-    """``GroupedGemmFunc`` with the weights split into segments ``b[s]`` of shape [G_s, ...]: group g of
-    segment s is ``b[s][g - sum(G_0..G_{s-1})]``. Every pass is a single launch over all segments, and the
-    fused wgrad accumulates into each segment's own ``main_grad``."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        a: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_b: bool,
-        num_cu: int | None,
-        schedule: str,
-        fuse_bgrad_accum_pattern: Union[None, str],
-        *b: torch.Tensor,
-    ):
-        main_grads = [_setup_fused_grad_accum(s, fuse_bgrad_accum_pattern)[1] for s in b]
-        fuse_bgrad_accum = fuse_bgrad_accum_pattern is not None
-        if fuse_bgrad_accum:
-            assert len({g.dtype for g in main_grads}) == 1, (
-                f"all segments' main_grad must share one dtype, got {[g.dtype for g in main_grads]}"
-            )
-        out = grouped_gemm_segments_impl(
-            a,
-            list(b),
-            group_lens,
-            group_offs,
-            trans_a=False,
-            trans_b=trans_b,
-            num_cu=num_cu,
-            default_backend=BackendType.TRITON.value,
-            maybe_pre_sync=True,
-            schedule=schedule,
-        )
-        ctx.save_for_backward(a, group_lens, group_offs, *b)
-        ctx.trans_b = trans_b
-        ctx.num_cu = num_cu
-        ctx.schedule = schedule
-        ctx.fuse_bgrad_accum = fuse_bgrad_accum
-        ctx.main_grads = main_grads
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out):
-        if not grad_out.is_contiguous():
-            grad_out = grad_out.contiguous()
-
-        a, group_lens, group_offs, *b = ctx.saved_tensors
-        grad_a = grouped_gemm_segments_impl(
-            grad_out,
-            b,
-            group_lens,
-            group_offs,
-            trans_a=False,
-            trans_b=not ctx.trans_b,
-            num_cu=ctx.num_cu,
-            default_backend=BackendType.TRITON.value,
-            schedule=ctx.schedule,
-        )
-        wgrad_options = dict(
-            trans_a=True,
-            trans_b=False,
-            trans_c=ctx.trans_b,
-            num_cu=ctx.num_cu,
-            default_backend=BackendType.TRITON.value,
-            schedule=ctx.schedule,
-        )
-        if ctx.fuse_bgrad_accum:
-            grouped_gemm_variable_k_segments_accum_impl(
-                a, grad_out, group_lens, group_offs, out=ctx.main_grads, **wgrad_options
-            )
-            # See _bgrad_grouped_gemm_impl_wrapper for why a dummy rather than None.
-            grad_b = [_get_dummy_wgrad(s.shape, s.dtype) for s in b]
-        else:
-            grad_b = grouped_gemm_variable_k_impl(a, grad_out, group_lens, group_offs, **wgrad_options).split(
-                [s.shape[0] for s in b]
-            )
-        return grad_a, None, None, None, None, None, None, *grad_b
 
 
 def grouped_gemm(
     a: torch.Tensor,
-    b: Union[torch.Tensor, Sequence[torch.Tensor]],
+    b: torch.Tensor,
     group_lens: torch.Tensor,
     group_offs: torch.Tensor | None = None,
     trans_b: bool = False,
@@ -324,17 +247,13 @@ def grouped_gemm(
 
     Args:
         a (torch.Tensor): Shape [sum(group_lens), K], DType float16/bfloat16.
-        b (torch.Tensor | Sequence[torch.Tensor]): Shape [G, K, N] (or [G, N, K] if trans_b=True), DType
-            float16/bfloat16. May also be a list of up to 4 segments of shape [G_s, K, N] (or [G_s, N, K]) with
-            sum(G_s) == G, all in one dtype: group g of segment s uses ``b[s][g - sum(G_0..G_{s-1})]``, so
-            weights held in separate tensors (e.g. an MoE layer's experts and its replicas of other experts)
-            run in a single launch per pass without being copied together. Segments are supported by the
-            Triton backend only.
+        b (torch.Tensor): Shape [G, K, N] (or [G, N, K] if trans_b=True), DType float16/bfloat16.
         group_lens (torch.Tensor): Rows per expert of shape [G], int64. sum(group_lens) == a.size(0).
         group_offs (torch.Tensor | None): Exclusive prefix-sum of group_lens, shape [G+1].
                                           If None, it will be computed internally.
         trans_b (bool): If True, treat each b[g] as transposed.
-        num_cu (int | None): Limit the number of CUs to use. None = default.
+        num_cu (int | None): A hint to the kernel to use at most this many CUs; one without such a limit
+            ignores it. None = default.
             Must be None when ``schedule="work_steal"`` -- the work-stealing
             kernel was designed and tested for full-device launches, and the
             heuristic / per-XCD slot layout assume the persistent grid spans
@@ -343,8 +262,8 @@ def grouped_gemm(
             * ``"static"`` (default): static-stride persistent kernel.
             * ``"work_steal"``: work-stealing persistent kernel with a kernel-
               aware heuristic that picks per-XCD / global / hierarchical tile
-              claims based on tensor metadata. Supported on the Triton and CK
-              backends; HIPBLASLT advertises only ``"static"``. Internal WS
+              claims based on tensor metadata. Supported by the CK backend on
+              gfx950 only. Internal WS
               sub-modes are not exposed at this layer; tune via the kernel-
               level entry points when needed. Requires ``num_cu=None`` (see
               ``num_cu`` above).
@@ -353,8 +272,7 @@ def grouped_gemm(
             ``b.main_grad`` directly instead of returning a gradient the framework
             then adds. ``"megatron"`` is the only supported pattern; ``b`` must
             carry ``main_grad`` / ``grad_added_to_main_grad``. Defaults to None
-            (no fusion). With segments, every segment must carry its own
-            ``main_grad``, and all of them must share one dtype.
+            (no fusion).
 
     Returns:
         torch.Tensor: Output of shape [sum(group_lens), N], same dtype/device as `a`.
@@ -378,27 +296,7 @@ def grouped_gemm(
 
     tight_offs = group_offs is None
     if tight_offs:
-        group_offs = group_offs_from_lens(group_lens)
-
-    if not isinstance(b, torch.Tensor):
-        b = list(b)
-        if len(b) == 1:
-            b = b[0]
-        else:
-            num_groups = sum(s.shape[0] for s in b)
-            assert group_lens.numel() == num_groups, (
-                f"group_lens has {group_lens.numel()} groups, the weight segments {num_groups}"
-            )
-            return GroupedGemmSegmentsFunc.apply(
-                a,
-                group_lens,
-                group_offs,
-                trans_b,
-                num_cu,
-                schedule,
-                fuse_bgrad_accum_pattern,
-                *b,
-            )
+        group_offs = dispatch.group_offs_from_lens(group_lens)
 
     return GroupedGemmFunc.apply(
         a,

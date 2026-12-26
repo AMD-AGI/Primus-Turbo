@@ -1,0 +1,28 @@
+owner: turbo-core
+description: >-
+  The HIP quantizers and dequantizers whose outputs are the operands of the low-precision GEMMs:
+  FP8 with one scale per tensor, per row or per block (quantization_tensorwise.cu, _rowwise.cu,
+  _blockwise.cu), MXFP8, MXFP4 and MXFP6 with their scale layouts (quantization_mxfp8.cu, _mxfp4.cu,
+  _mxfp6_gfx950.cu, dequantization_*.cu), the stochastic rounding seed (sr_seed.cu), the amax
+  reductions they start from (reduce.cu, reduce.h) and the layout shuffles of scales and weights
+  (shuffle.cu, shuffle.h). turbo.ops.quantize_* and the low-precision GEMM operators call them
+  through the framework bindings. quantization.h declares the launches; the .cuh files are device
+  code shared by the compile units.
+sources:
+  - dequantization_mxfp4.cu
+  - dequantization_mxfp8.cu
+  - quantization_blockwise.cu
+  - quantization_mxfp4.cu
+  - quantization_mxfp6_gfx950.cu
+  - quantization_mxfp8.cu
+  - quantization_rowwise.cu
+  - quantization_tensorwise.cu
+  - sr_seed.cu
+  - reduce.cu
+  - shuffle.cu
+common_deps: [hip/base, hip/dtype, hip/device]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: 2feb9111
+  paths: [csrc/kernels/quantization, csrc/kernels/reduce, csrc/kernels/shuffle, csrc/include/primus_turbo]

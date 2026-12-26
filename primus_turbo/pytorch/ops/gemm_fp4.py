@@ -22,10 +22,8 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     check_quantized_tensor,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import (
-    gemm_fp4_accum_impl,
-    gemm_fp4_impl,
-)
+from primus_turbo.pytorch.ops.gemm import dispatch
+from primus_turbo.pytorch.ops.gemm.request import get_gemm_logical_shape
 from primus_turbo.pytorch.ops.quantization import quantize_fp4_with_trans
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
@@ -33,10 +31,122 @@ __all__ = ["gemm_fp4", "GEMM_FP4_KEPT_OPS"]
 
 # Keep list for selective activation checkpointing: the forward GEMM of ``gemm_fp4`` as an op name in torch's
 # ``namespace::name`` form. A policy that keeps this op's output recomputes only the quantize kernels, not the GEMM.
-# The forward GEMM runs through the op under torch.compile, and eagerly with one exception: the packed-scale (P3)
-# implementation with host dispatch on (``FLUX_FP4_DISPATCH=host_dispatch`` or ``FLUX_FP4_HOST_DISPATCH=1``) skips the
-# dispatcher on eager calls, so an eager keep policy does not see that GEMM and recomputes it.
+# The forward GEMM runs through the op eagerly and under torch.compile.
 GEMM_FP4_KEPT_OPS = ("primus_turbo::gemm_fp4_impl",)
+
+
+# The products as operators of the "primus_turbo" library: torch.compile traces a call as one node, by the
+# shape its fake function returns, and the choice of a kernel is made when the node runs. ``default_backend``: the
+# ``BackendType`` value of the backend the user's config wants tried first, None for the operator's own default.
+
+
+def _preferred(default_backend: Optional[int]) -> Optional[BackendType]:
+    return None if default_backend is None else BackendType(default_backend)
+
+
+def _config_backend(config) -> Optional[int]:
+    """The backend the config wants tried first, as the custom ops take it."""
+    return None if config.default_backend is None else config.default_backend.value
+
+
+@torch.library.custom_op("primus_turbo::gemm_fp4_impl", mutates_args=(), device_types="cuda")
+def gemm_fp4_impl(
+    a: torch.Tensor,
+    a_scale_inv: torch.Tensor,
+    trans_a: bool,
+    b: torch.Tensor,
+    b_scale_inv: torch.Tensor,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    trans_c: bool,
+    granularity: int,
+    default_backend: Optional[int],
+    preshuffled: bool = False,
+) -> torch.Tensor:
+    """``op(a) @ op(b)``, transposed when ``trans_c``."""
+    return dispatch.gemm_fp4(
+        a,
+        a_scale_inv,
+        trans_a,
+        b,
+        b_scale_inv,
+        trans_b,
+        out_dtype,
+        trans_c,
+        ScalingGranularity(granularity),
+        _preferred(default_backend),
+        preshuffled,
+    )
+
+
+@gemm_fp4_impl.register_fake
+def gemm_fp4_impl_meta(
+    a: torch.Tensor,
+    a_scale_inv: torch.Tensor,
+    trans_a: bool,
+    b: torch.Tensor,
+    b_scale_inv: torch.Tensor,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    trans_c: bool,
+    granularity: int,
+    default_backend: Optional[int],
+    preshuffled: bool = False,
+) -> torch.Tensor:
+    m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
+    return torch.empty((n, m) if trans_c else (m, n), dtype=out_dtype, device=a.device)
+
+
+@torch.library.custom_op("primus_turbo::gemm_fp4_accum_impl", mutates_args={"out"}, device_types="cuda")
+def gemm_fp4_accum_impl(
+    a: torch.Tensor,
+    a_scale_inv: torch.Tensor,
+    trans_a: bool,
+    b: torch.Tensor,
+    b_scale_inv: torch.Tensor,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    trans_c: bool,
+    granularity: int,
+    out: torch.Tensor,
+    default_backend: Optional[int],
+    preshuffled: bool = False,
+) -> None:
+    """``out += op(a) @ op(b)``, transposed when ``trans_c``."""
+    dispatch.gemm_fp4_add(
+        a,
+        a_scale_inv,
+        trans_a,
+        b,
+        b_scale_inv,
+        trans_b,
+        out_dtype,
+        trans_c,
+        ScalingGranularity(granularity),
+        out,
+        _preferred(default_backend),
+        preshuffled,
+    )
+
+
+@gemm_fp4_accum_impl.register_fake
+def gemm_fp4_accum_impl_meta(
+    a: torch.Tensor,
+    a_scale_inv: torch.Tensor,
+    trans_a: bool,
+    b: torch.Tensor,
+    b_scale_inv: torch.Tensor,
+    trans_b: bool,
+    out_dtype: torch.dtype,
+    trans_c: bool,
+    granularity: int,
+    out: torch.Tensor,
+    default_backend: Optional[int],
+    preshuffled: bool = False,
+) -> None:
+    m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
+    shape = (n, m) if trans_c else (m, n)
+    assert tuple(out.shape) == shape, f"out shape {tuple(out.shape)} must equal {shape}"
 
 
 def _fp4_recipes(preshuffle: bool, gradient_sr: bool) -> dict:
@@ -68,13 +178,6 @@ def _fp4_recipes(preshuffle: bool, gradient_sr: bool) -> dict:
 _FP4_RECIPES = {(p, sr): _fp4_recipes(p, sr) for p in (False, True) for sr in (False, True)}
 
 
-def _fp4_gemm_backend(config: Float4QuantConfig) -> int:
-    """The ``BackendType`` value ``gemm_fp4``'s GEMMs try first: ``config.default_backend``, else AITER
-    for preshuffled operands and HIPBLASLT otherwise."""
-    builtin = BackendType.AITER if config.use_preshuffle else BackendType.HIPBLASLT
-    return (config.default_backend or builtin).value
-
-
 def _bgrad_gemm_fp4_impl_wrapper(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
@@ -85,11 +188,10 @@ def _bgrad_gemm_fp4_impl_wrapper(
     out_dtype: torch.dtype,
     trans_c: bool,
     granularity: int,
-    default_backend: int,
+    default_backend: Optional[int],
     preshuffled: bool = False,
     inplace_add_to_out: bool = False,
     out: Optional[torch.Tensor] = None,
-    allow_narrow_n_tile: bool = True,
 ) -> torch.Tensor:
     """Run the wgrad GEMM, accumulating into ``out`` when asked to.
 
@@ -107,7 +209,6 @@ def _bgrad_gemm_fp4_impl_wrapper(
         granularity=granularity,
         default_backend=default_backend,
         preshuffled=preshuffled,
-        allow_narrow_n_tile=allow_narrow_n_tile,
     )
 
     if not inplace_add_to_out:
@@ -144,7 +245,7 @@ def _fp4_mx_backward(
     grad_out = grad_out.view(grad_out.shape[0], -1).contiguous()
 
     preshuffle = config.use_preshuffle
-    default_backend = _fp4_gemm_backend(config)
+    default_backend = _config_backend(config)
     recipes = _FP4_RECIPES[(preshuffle, bool(config.use_gradient_sr))]
 
     g_row, g_row_scale, g_col, g_col_scale = quantize_fp4_with_trans(
@@ -173,7 +274,6 @@ def _fp4_mx_backward(
             granularity=config.granularity.value,
             default_backend=default_backend,
             preshuffled=preshuffle,
-            allow_narrow_n_tile=not config.use_contention_aware_launch,
         )
 
     if need_b:
@@ -190,7 +290,6 @@ def _fp4_mx_backward(
             granularity=config.granularity.value,
             default_backend=default_backend,
             preshuffled=preshuffle,
-            allow_narrow_n_tile=not config.use_contention_aware_launch,
             inplace_add_to_out=fuse_bgrad_accum,
             out=main_grad,
         )
@@ -302,9 +401,8 @@ class FP4GemmMXFunction(torch.autograd.Function):
             out_dtype,
             False,
             granularity=config.granularity.value,
-            default_backend=_fp4_gemm_backend(config),
+            default_backend=_config_backend(config),
             preshuffled=preshuffle,
-            allow_narrow_n_tile=not config.use_contention_aware_launch,
         )
 
         ctx.save_for_backward(a_col, a_col_scale, b_col, b_col_scale)
@@ -414,10 +512,9 @@ def gemm_fp4(
             directly instead of returning a gradient the framework then adds.
             ``"megatron"`` is the only supported pattern; ``b`` must carry
             ``main_grad`` / ``grad_added_to_main_grad``. The accumulate epilogue is
-            carried by the hipBLASLt and FlyDSL backends, so this requires
-            ``use_preshuffle=False``. hipBLASLt accumulates into an fp32 / bf16 / fp16
-            ``main_grad``; FlyDSL needs it in the weight's own dtype (its store is
-            16-bit). Defaults to None (no fusion).
+            carried by the hipBLASLt backend, so this requires
+            ``use_preshuffle=False``. It accumulates into an fp32 / bf16 / fp16
+            ``main_grad``. Defaults to None (no fusion).
 
     Returns:
         torch.Tensor: Output matrix with shape (M, N)
@@ -488,7 +585,7 @@ def _gemm_fp4_dispatch(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_acc
 
     assert not (fuse_bgrad_accum_pattern is not None and config.use_preshuffle), (
         "fuse_bgrad_accum_pattern requires use_preshuffle=False: the FP4 beta=1 wgrad epilogue "
-        "lives in the hipBLASLt and FlyDSL backends, both of which take raw (non-preshuffled) "
+        "lives in the hipBLASLt backend, which takes raw (non-preshuffled) "
         "E8M0 scales; the AITER preshuffled path has no accumulate epilogue."
     )
 

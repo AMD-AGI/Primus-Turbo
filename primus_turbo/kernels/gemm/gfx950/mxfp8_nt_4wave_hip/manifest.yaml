@@ -1,0 +1,57 @@
+operator: gemm
+harness: gemm_mxfp8
+arch: gfx950
+backend: hip
+precision: [mxfp8_e4m3, mxfp8_e5m2, mxfp8_e5m2xe4m3, mxfp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: c
+layout: NT
+shapes:
+  - {m: [16, 16384], n: [16, 16384], k: [384, 16384]}
+contract: >-
+  gemm_nt, a C function with the C signature of src/bind.py, for the entry of
+  gemm/_harness/gemm_mxfp8.py: a [m, k] and b [n, k] are dense row-major FP8 device buffers, each
+  E4M3 or E5M2, a_scale [m, k / 32] and b_scale [n, k / 32] dense row-major E8M0 device buffers,
+  out a preallocated bf16 or fp16 [m, n] that overlaps no input, workspace a device buffer of
+  4 * (m + n) * k / 32 bytes for the preshuffled scales; out = the product of the dequantized
+  operands, accumulated in fp32, every element overwritten. m and n are multiples of 16 and at
+  least 16, k a multiple of 128 and at least 384 and below 2^23, and m * k and n * k below 2^32
+  (the 32-bit buffer descriptors and offsets of the kernel); its shapes are the ones its tests
+  cover. The work (two scale preshuffles and the GEMM) is enqueued on the given stream of the
+  calling thread's current device and not synchronized. A nonzero status, with nothing written,
+  for a null buffer, an unknown format or a workspace too small (1), a shape outside the above (2),
+  or a failed launch (3). No state. Bound for PyTorch by src/bind.py, which refuses tensors that are
+  not contiguous, not 2-D, of other dtypes, on different devices, or of shapes that do not agree,
+  and allocates the workspace for each call from torch on its current stream. Validated on gfx950
+  only.
+entry: libgemm_mxfp8_hip.so:gemm_nt
+takes:
+  out: [bf16, fp16]
+build: >-
+  "$HIPCC" $ARCH_FLAGS -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -Wl,-Bsymbolic
+  -DPRIMUS_TURBO_GFX950 -I"$COMMON/hip/device" -I"$COMMON/hip/dtype" -I"$COMMON/hip/base"
+  -I"$ROCM_HOME/include" -Isrc src/gemm.cu
+  -o "$OUT/libgemm_mxfp8_hip.so" -lamdhip64
+common_deps: [hip/device, hip/dtype, hip/base]
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The Turbo MXFP8 GEMM, which the TURBO backend of gemm_fp8 (MX_BLOCKWISE) runs on gfx950 whatever
+  PRIMUS_TURBO_KERNEL_CELLS says (ops/gemm/defaults/gfx950.py), above the claimed shapes too: the
+  256x256x128 tile, 16x16x128 MFMA, 4-wave HIP kernel and its scale preshuffle, in a library of its
+  own.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 2875775ce089f7353838f51f1e79dc6a8e788e4d
+  upstream_paths:
+    - csrc/kernels/gemm/turbo_gemm.cu
+    - csrc/kernels/gemm/turbo/turbo_gemm_mxfp8_kernel.h
+    - csrc/pytorch/gemm/turbo_gemm.cpp
+  changes: >-
+    The kernel header is verbatim but for its include lines (the device headers are components). The launch moved to
+    src/launch.h; a C entry instead of a torch custom operator, which the binding passes the scale workspace it
+    allocates per call; errors are returned as a status and a message. The entry refuses k of 2^23 or more and m * k
+    or n * k of 2^32 or more, which the 32-bit buffer descriptors and offsets of the kernel do not address.

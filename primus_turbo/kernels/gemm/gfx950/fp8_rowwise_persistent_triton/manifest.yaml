@@ -1,0 +1,58 @@
+operator: gemm
+harness: gemm_fp8_rowwise
+arch: gfx950
+backend: triton
+precision: [fp8_e4m3, fp8_e5m2, fp8_e5m2xe4m3, fp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN, TN, TT]
+shapes:
+  - {m: [1, 16777216], n: [1, 16777216], k: [1, 16777216]}
+contract: >-
+  run(a, a_scale_inv, b, b_scale_inv, out, *, layout) -> None, the entry of
+  gemm/_harness/gemm_fp8_rowwise.py: 2-D torch tensors on one GPU, a and b float8_e4m3fn or
+  float8_e5m2, one of each too, a_scale_inv float32 with m elements and b_scale_inv with n,
+  contiguous, in any shape such as [m] or [m, 1], out [m, n] preallocated and bfloat16 or float16;
+  out = a_scale_inv[:, None] * b_scale_inv * op(a) @ op(b), op a transposition where the layout (NT,
+  NN, TN or TT) has a T, accumulated in fp32, every element of out overwritten. a and b may be views
+  with any strides (an expanded operand is copied first); out is any view with positive strides that
+  overlaps neither operand. Enqueued on torch's current stream, not synchronized. The first call for
+  a new launch configuration compiles with Triton. Raises ValueError, writing nothing, for another
+  layout, operands that are not FP8, an out of another dtype, scales of another size or dtype or not
+  contiguous, other ranks, shapes that do not agree, operands that are not on one GPU, and m, n or k
+  outside [1, 16777216]. Written and validated for gfx950; on another architecture it is outside its
+  claim.
+entry: src/entry.py:run
+takes:
+  out: [bf16, fp16]
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  - triton/gemm_host   # origami's tile ranking and the scoped AMD compiler knobs
+description: >-
+  The persistent Triton FP8 GEMM with one scale per row of BackendType.TRITON on gfx950, with its
+  launch configuration, origami tile selection and compiler knobs. In production: the TRITON backend
+  of turbo.ops.gemm_fp8 (primus_turbo/pytorch/ops/gemm/fp8.py) runs this Cell for every ROWWISE call
+  on gfx950. Imports from the rest of primus_turbo only the component triton/gemm_host. Needs
+  triton; uses origami when it is installed.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 28154a2a
+  upstream_paths:
+    - primus_turbo/triton/gemm/gemm_fp8_kernel.py
+    - primus_turbo/triton/gemm/gemm_kernel.py
+    - primus_turbo/triton/utils/origami.py
+    - primus_turbo/triton/utils/triton_knobs_helper.py
+  changes: >-
+    device kernel fixed for edge tiles: where M or N is not a whole number of tiles, indices that
+    wrap around are no longer declared contiguous nor written; the original wrote wrong values to
+    the first rows and columns of such shapes, or read past its operands, and faulted at k = 1;
+    shapes of whole tiles give the same bits as before; the launcher reduced to the gfx950
+    configuration and a given out (trans_c is the caller's); operand checks moved to entry.py and
+    raise ValueError instead of asserting; origami.py and triton_knobs_helper.py are the component
+    triton/gemm_host
+  license: MIT
+  acknowledgement: >-
+    upstream header: persistent kernels adapted from tritonBLAS (https://github.com/ROCm/tritonBLAS)
