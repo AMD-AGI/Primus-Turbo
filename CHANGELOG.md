@@ -79,9 +79,7 @@ The entries after this section are of `main`; the operators of the branch are in
   were. `primus_turbo/kernels/gemm/` holds kernels and their harnesses only.
 - Kernel Cells of FP8 and MXFP8 compete in `gemm_fp8` as those of bf16 do in `gemm`: auto-tune times each that takes
   the call, one is pinned with `PRIMUS_TURBO_GEMM_BACKEND=FP8:<kernel id>`, and `dispatch_report()` names the kernel
-  of every dense GEMM. Without a setting `gemm_fp8` runs what it ran. With auto-tune on, its first call on a
-  machine compiles the native FP8 Cells, the two CK ones for several minutes each;
-  `python -m primus_turbo.kernels build` does it ahead.
+  of every dense GEMM. Without a setting `gemm_fp8` runs what it ran.
 - Fixed: the CK backend of `gemm_fp8` takes only shapes it computes right: N a multiple of 8 and, with a transposed
   A, M a multiple of 4. For others it returned wrong values, about 20 to 27 dB instead of 28.5, which changed from run
   to run, and auto-tune could choose it. Another backend runs them now; with CK pinned they raise.
@@ -139,11 +137,12 @@ The entries after this section are of `main`; the operators of the branch are in
   refuse a GPU that something else uses (`--wait`, `--allow-busy`). Auto-tune takes the same lease: it waits
   up to 60 s for a benchmark or the auto-tune of another process on its GPU to end, and what it timed without
   the lease is used but not saved. `PRIMUS_TURBO_GPU_LOCKS` names the directory of the leases, or `off`.
-- Native Cells: `python -m primus_turbo.kernels build --force` publishes a new directory beside the
-  build before, which stays valid for a process that has its path, and is the current build from then
-  on, also where the package ships one. A failed or interrupted build changes nothing. An edited
-  third-party header is seen by the next build in the same process. Builds of different Cells or keys
-  do not wait for each other. Old builds stay in `PRIMUS_TURBO_KERNEL_CACHE` until it is deleted.
+- Native Cells are compiled when the package is installed, each by the `build` commands of its manifest, in
+  parallel, and ship in it (`<cell>/_built/`); a Cell that does not compile fails the install. Nothing compiles
+  a Cell at run time: the machine that runs one needs no `hipcc`, and a Cell without a build of its current
+  source is not loaded. After an edit in a checkout, `python -m primus_turbo.kernels build [KERNEL_ID]`
+  rebuilds it. `PRIMUS_TURBO_BUILD_KERNEL_CELLS`, `PRIMUS_TURBO_KERNEL_CACHE`, `build --force` and
+  `build --into-package` are gone.
 - `torch.compile` with MXFP4: code that Inductor cached with an earlier version calls the MXFP4 GEMM with
   an argument that is gone (`expected at most 11 argument(s)`). Clear the Inductor cache after updating.
 - Calls that no remaining kernel takes raise in the forward: MXFP8 `gemm_fp8` on gfx950 with M or N

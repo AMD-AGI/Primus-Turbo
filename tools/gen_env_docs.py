@@ -62,7 +62,8 @@ BUILD_VARIABLES = (
     (
         "MAX_JOBS",
         "ninja's worker count; 64 jobs per HIP compile",
-        "Number of ninja workers, and of parallel jobs within each HIP compile (`-parallel-jobs`).",
+        "Number of ninja workers, of parallel jobs within each HIP compile (`-parallel-jobs`), and of "
+        "native Kernel Cells built at a time (by default one per CPU).",
     ),
     (
         "CXX",

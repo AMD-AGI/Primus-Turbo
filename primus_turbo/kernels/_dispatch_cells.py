@@ -194,11 +194,11 @@ def _usable(cell, arch: str) -> bool:
 @functools.lru_cache(maxsize=None)
 def _lacks(kernel_id: str) -> Optional[str]:
     """Why a Cell is a candidate only when it is named, or None for one that is without: its native code, if any, is
-    built or can be built here."""
+    built for its current source."""
     from primus_turbo import kernels
 
     if not kernels.available(_cell(kernel_id)):
-        return "its native code is not built and cannot be built here"
+        return "its native code is not built for its current source"
     return None
 
 
@@ -269,8 +269,8 @@ def _supported(kernel_id: str, call: Call) -> bool:
 
 @functools.lru_cache(maxsize=None)
 def _load(kernel_id: str, layout: str) -> Tuple[Optional[Callable], Optional[Exception]]:
-    """``(entry, None)`` of a Cell, imported, or built and loaded; ``(None, why)`` when that failed. Tried once per
-    process: a build that failed takes as long to fail again. ``set_kernel_cells`` forgets it."""
+    """``(entry, None)`` of a Cell, imported or loaded; ``(None, why)`` when that failed. Tried once per process;
+    ``set_kernel_cells`` forgets it."""
     from primus_turbo import kernels
 
     try:

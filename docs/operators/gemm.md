@@ -191,10 +191,8 @@ With `PRIMUS_TURBO_KERNEL_CELLS=1` a backend prefers its kernels from
 
 ### Auto-tune of `gemm`
 
-`gemm_fp8` is tuned the same way, except that its winners are kept for the process and not on disk. Its first
-call on a machine compiles the native FP8 kernels of the list below, and the two CK ones take several minutes
-each. Compile them ahead with `python -m primus_turbo.kernels build`; what was compiled is kept. A training job
-only turns auto-tune on:
+`gemm_fp8` is tuned the same way, except that its winners are kept for the process and not on disk. A training
+job only turns auto-tune on:
 
 ```python
 GlobalBackendManager.set_auto_tune(True)        # or PRIMUS_TURBO_AUTO_TUNE=1
@@ -276,5 +274,5 @@ MXFP8, which is the default. The shapes are the outer range: a kernel may
 also need contiguous operands or a multiple of some size, which the `contract` in the `--json` output
 states. A pinned kernel that does not take a call raises.
 
-Native kernels compile at their first use, which needs `hipcc`, unless Primus-Turbo was installed with
-`PRIMUS_TURBO_BUILD_KERNEL_CELLS=1`. Those built on a submodule also need a source checkout for that.
+Native kernels are compiled when Primus-Turbo is installed, each by the `build` commands of its manifest, and
+ship in the package: nothing compiles one at run time, and the machine that runs it needs no `hipcc`.

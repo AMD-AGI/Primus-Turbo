@@ -8,9 +8,10 @@
 
     pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/fp8_rowwise_ck
 
-Needs one gfx950 GPU, torch, and either hipcc with the 3rdparty/composable_kernel submodule (the
-Cell is built on first use, which takes minutes) or a shipped build; skipped with the reason
-otherwise.
+Needs one gfx950 GPU and torch; skipped with the reason otherwise. The Cell's library is built
+with the package; after an edit, in a checkout:
+
+    python -m primus_turbo.kernels build gemm/gfx950/fp8_rowwise_ck
 """
 
 import pytest
@@ -23,19 +24,10 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("this Cell is written and validated for gfx950", allow_module_level=True)
 
 from primus_turbo import kernels  # noqa: E402
-from primus_turbo.kernels import _build  # noqa: E402
 from primus_turbo.kernels.gemm._harness import gemm_fp8_rowwise as harness  # noqa: E402
 
 KERNEL = "gemm/gfx950/fp8_rowwise_ck"
 CELL = kernels.by_id(KERNEL)
-_HEADERS = (
-    CELL.root.parent / "3rdparty" / "composable_kernel" / "include" / "ck_tile" / "ops" / "gemm_quant.hpp"
-)
-if _build.built(CELL) is None and (_build.hipcc() is None or not _HEADERS.is_file()):
-    pytest.skip(
-        "needs a build of this Cell, or hipcc and the 3rdparty/composable_kernel submodule",
-        allow_module_level=True,
-    )
 
 LAYOUTS = ("NT", "NN", "TN")
 ENTRY = {layout: kernels.entry(KERNEL, layout.lower()) for layout in LAYOUTS}

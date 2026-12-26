@@ -52,7 +52,9 @@ pip install --no-build-isolation .        (-e . for development; python setup.py
    ├─ libprimus_turbo_kernels.so      every compile unit that a Cell's manifest.yaml or a component's
    │                                  component.yaml lists under `sources`
    ├─ primus_turbo/pytorch/_C*.so     primus_turbo/pytorch/bindings/**, linked against the library
-   └─ primus_turbo/jax/_C*.so         primus_turbo/jax/bindings/**   (PRIMUS_TURBO_FRAMEWORK=JAX)
+   ├─ primus_turbo/jax/_C*.so         primus_turbo/jax/bindings/**   (PRIMUS_TURBO_FRAMEWORK=JAX)
+   └─ <cell>/_built/<key>/            each native Cell of the target architectures that has a library of
+                                      its own, by the `build:` commands of its manifest
 ```
 
 - **No source list in `setup.py`.** A Cell or a component joins the build by naming its compile
@@ -65,9 +67,15 @@ pip install --no-build-isolation .        (-e . for development; python setup.py
   machine). A unit under an `<arch>/` directory, or named `*_<arch>.cu`, is compiled only when
   that architecture is a target.
 - **Options.** `PRIMUS_TURBO_BUILD_CK=0` leaves out the components that name `option: ck`.
+- **A Cell with a library of its own builds itself, at install.** It says how it is compiled, with its
+  own flags (`build:` in its manifest: commands, or `bash src/build.sh`), and the install runs that for
+  each such Cell of the target architectures, in parallel. A Cell that does not compile fails the
+  install. Nothing compiles a Cell later: a Cell without a build of its current source is not loaded.
+  After an edit in a checkout, `python -m primus_turbo.kernels build KERNEL_ID` rebuilds it alone.
 - **Python kernels** (Triton, FlyDSL) are not built: they compile on their first call.
 - **Packages.** The sdist carries every native source under `primus_turbo/`; a wheel carries the
-  three libraries, the Python, and the manifests, tests and benchmarks of the Cells.
+  three libraries, the builds of the native Cells, the Python, and the manifests, tests and
+  benchmarks of the Cells.
 
 All variables: [Environment variables](./env.md). Every install method: [Install](./install.md).
 
@@ -202,7 +210,7 @@ row begins, without a GPU.
 | the Cell's tests | `python -m primus_turbo.kernels test KERNEL_ID [-- pytest args]` | yes |
 | the Cell's benchmark | `python -m primus_turbo.kernels bench KERNEL_ID [--record]` | yes, alone |
 | what is on record | `python -m primus_turbo.kernels evidence [KERNEL_ID]` | no |
-| native code | `python -m primus_turbo.kernels build [KERNEL_ID]` | no |
+| rebuild a native Cell after an edit | `python -m primus_turbo.kernels build [KERNEL_ID]` | no |
 
 Skills for coding agents walk through each kind of change:
 [kernel-develop](../agent/skills/kernel-develop/SKILL.md),
@@ -238,9 +246,9 @@ calls are the components `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm` and
 Python package that a backend imports.
 
 Five gfx950 Cells of the dense GEMM wrap the same components (`fp8_*_ck`, `*_hipblaslt`) in a library
-that they build themselves (`build:` in the manifest). Those library calls therefore have two launch
-paths on gfx950: the backend of the public operator, and the Cell, which measures the call and can be
-pinned by its ID.
+that they build themselves (`build:` in the manifest), so those components are compiled twice. Those
+library calls therefore have two launch paths on gfx950: the backend of the public operator, and the
+Cell, which measures the call and can be pinned by its ID.
 
 ## Why it is built this way
 

@@ -98,6 +98,9 @@ Each step is a question to answer before moving on.
      `-Bsymbolic` a kernel copied from production may silently run the production copy, because
      both libraries export the same device symbols. The other build variables are in the
      `environment` docstring of [`_build.py`](../../../primus_turbo/kernels/_build.py).
+   - The install runs your `build` (and fails when it does not compile); nothing builds a Cell on the
+     way. After each edit of native code, `python -m primus_turbo.kernels build <kernel id>` before you
+     test: a Cell without a build of its current source does not load.
 6. **Is it correct?** Tests in the Cell, on the Cell's architecture, against an independent
    reference; through the operator's harness when it has one (its `check` holds the reference
    and the tolerances: do not define your own, and do not edit it in a Cell PR). The harness
@@ -118,8 +121,8 @@ Each step is a question to answer before moving on.
 8. **Can someone else reproduce it?** Run `bench <kernel id> --record` on the final source; never
    write a record by hand. Then `python -m primus_turbo.kernels evidence <kernel id>` must say
    `pass`: any later change of code in `src/`, a component or the harness, or of what the manifest
-   claims, makes it stale, and a stale Cell is left out of automatic selection
-   ([what counts](../../../primus_turbo/kernels/_records.py)). Comments, docstrings and the
+   claims, makes it stale ([what counts](../../../primus_turbo/kernels/_records.py)). The records are for
+   review: the dispatch does not read them. Comments, docstrings and the
    description may still change. Put what
    another agent could reuse (what worked, under which conditions, and what did not) in the PR
    description. The [knowledge base](../kernel-optimize/knowledge/) is shared: it is updated in a
@@ -127,8 +130,8 @@ Each step is a question to answer before moving on.
 9. **Does it run where it will be used?** For a Cell of the `gemm` or the `grouped_gemm_variable_k` harness, pin
    it (`PRIMUS_TURBO_GEMM_BACKEND="BF16:<kernel id>"`, `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` likewise) and call the
    public operator; `dispatch_report()` must name it. A pin never falls back, so a `RuntimeError` here means that `supports` accepts what
-   the kernel refuses: fix the Cell. A native Cell also builds alone, from an empty
-   `PRIMUS_TURBO_KERNEL_CACHE`.
+   the kernel refuses: fix the Cell. A native Cell also builds alone: delete its `_built/` and run
+   `python -m primus_turbo.kernels build <kernel id>`.
 10. **Submit.** One Cell, nothing else in the diff, READMEs included: `list` finds it by its
    manifest. `check`, `pre-commit`, the Cell's tests on GPU.
    Self-review with [kernel-review](../kernel-review/SKILL.md). In the PR: the kernel ID and its

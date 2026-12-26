@@ -48,7 +48,6 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_AUTO_TUNE: bool = False
     PRIMUS_TURBO_AUTOTUNE_CACHE: str | None = None
     PRIMUS_TURBO_AUTOTUNE_FORCE: bool = False
-    PRIMUS_TURBO_KERNEL_CACHE: str | None = None
     PRIMUS_TURBO_KERNEL_CELLS: str | None = None
     PRIMUS_TURBO_GPU_LOCKS: str | None = None
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
@@ -243,12 +242,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Set (to any value): log the plans and tuning of the hipBLASLt grouped GEMM.
     "PRIMUS_TURBO_HB_GG_VERBOSE": lambda: os.getenv("PRIMUS_TURBO_HB_GG_VERBOSE") is not None,
     # ================== Kernel Cells ==================
-    # Directory where the native code of Kernel Cells (``primus_turbo/kernels``) is built and
-    # cached, one subdirectory per Cell and build key (source, toolchain, libraries), and one per forced
-    # build of a key. No build is deleted, since a process may still load it: delete the directory to
-    # free the space. Unset: ``~/.cache/primus_turbo/kernels``.
-    # Read at the first build or load of a Cell.
-    "PRIMUS_TURBO_KERNEL_CACHE": lambda: os.getenv("PRIMUS_TURBO_KERNEL_CACHE") or None,
     # Kernel Cells (primus_turbo/kernels) in the dispatch. Unset: each Cell that can run a call is an
     # auto-tune candidate of its own, with a backend pinned too, and without auto-tune every backend
     # runs its existing kernel. "0": no Cell, in auto-tune neither. "1": also without auto-tune

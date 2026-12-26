@@ -8,8 +8,10 @@
 
     pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/general_hipblaslt
 
-Needs one gfx950 GPU, torch and hipcc (the Cell's library is built on first use); skipped with the
-reason otherwise.
+Needs one gfx950 GPU and torch; skipped with the reason otherwise. The Cell's library is built
+with the package; after an edit, in a checkout:
+
+    python -m primus_turbo.kernels build gemm/gfx950/general_hipblaslt
 """
 
 import ctypes
@@ -26,9 +28,6 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
 from primus_turbo import kernels  # noqa: E402
 from primus_turbo.kernels import _build  # noqa: E402
 from primus_turbo.kernels.gemm._harness import gemm as harness  # noqa: E402
-
-if _build.hipcc() is None and _build.built(kernels.by_id("gemm/gfx950/general_hipblaslt")) is None:
-    pytest.skip("needs hipcc to build the Cell, or a shipped build", allow_module_level=True)
 
 KERNEL = "gemm/gfx950/general_hipblaslt"
 LAYOUTS = ("NT", "NN", "TN")

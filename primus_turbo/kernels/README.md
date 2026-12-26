@@ -102,7 +102,7 @@ python -m primus_turbo.kernels run KERNEL_ID FIELD=VALUE ... [--bench]   # one s
 python -m primus_turbo.kernels test [KERNEL_ID ...] [-- PYTEST ARGS]  # the Cells' tests
 python -m primus_turbo.kernels bench KERNEL_ID [--record]             # the Cell's benchmark
 python -m primus_turbo.kernels evidence [KERNEL_ID ...]               # passing records for the current source
-python -m primus_turbo.kernels build [KERNEL_ID ...]                  # native code
+python -m primus_turbo.kernels build [KERNEL_ID ...]                  # native code, after an edit (install builds it)
 ```
 
 `bench` and `run --bench` hold a lease on the GPU: a second one on the same GPU waits (`--wait SECONDS`),

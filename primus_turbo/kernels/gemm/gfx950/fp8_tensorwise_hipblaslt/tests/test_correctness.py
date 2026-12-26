@@ -8,8 +8,10 @@
 
     pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/fp8_tensorwise_hipblaslt
 
-Needs one gfx950 GPU, torch and hipcc (the library is built on first use) or a shipped build;
-skipped with the reason otherwise.
+Needs one gfx950 GPU and torch; skipped with the reason otherwise. The Cell's library is built
+with the package; after an edit, in a checkout:
+
+    python -m primus_turbo.kernels build gemm/gfx950/fp8_tensorwise_hipblaslt
 """
 
 import pytest
@@ -22,13 +24,10 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("this Cell is written and validated for gfx950", allow_module_level=True)
 
 from primus_turbo import kernels  # noqa: E402
-from primus_turbo.kernels import _build  # noqa: E402
 from primus_turbo.kernels.gemm._harness import gemm_fp8_tensorwise as harness  # noqa: E402
 
 KERNEL = "gemm/gfx950/fp8_tensorwise_hipblaslt"
 CELL = kernels.by_id(KERNEL)
-if _build.built(CELL) is None and _build.hipcc() is None:
-    pytest.skip("needs hipcc to build the Cell, or a shipped build", allow_module_level=True)
 
 LAYOUTS = ("NT", "NN", "TN")
 ENTRY = {layout: kernels.entry(KERNEL, layout.lower()) for layout in LAYOUTS}
