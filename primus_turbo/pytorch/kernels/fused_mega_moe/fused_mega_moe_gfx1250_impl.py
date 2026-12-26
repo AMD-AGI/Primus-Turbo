@@ -53,6 +53,7 @@ from primus_turbo.flydsl.mega.gfx1250.bf16.variable_k import (
 from primus_turbo.flydsl.mega.gfx1250.bf16.x_redispatch_kernel import get_x_redispatch
 from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import (
     DispatchHandle,
+    finish_dispatch_prologue,
     run_dispatch_prologue,
 )
 from primus_turbo.flydsl.mega.gfx1250.swiglu_kernel import (
@@ -144,9 +145,18 @@ def _fp32_wgrad(a, b, handle, out):
     _pool_wgrad(out, held)
 
 
-def stage1_forward(x, w1, group, topk_idx, topk_weights):
-    """dispatch + L1 GEMM. Returns ``(l1_out, dispatch_weights, handle)``."""
-    handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_weights)
+def stage1_forward(x, w1, group, topk_idx, topk_weights, prologue=None):
+    """dispatch + L1 GEMM. Returns ``(l1_out, dispatch_weights, handle)``. ``prologue``: the dispatch prologue of
+    these routing weights, launched ahead (:func:`launch_run_dispatch_prologue`), else it runs here."""
+    if prologue is None:
+        handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_weights)
+    else:
+        if prologue.num_tokens != x.shape[0] or prologue.symm.hidden != x.shape[1]:
+            raise ValueError(
+                f"the launched dispatch prologue is for {prologue.num_tokens} x {prologue.symm.hidden} tokens, "
+                f"got x of shape {tuple(x.shape)}"
+            )
+        handle, dispatch_weights = finish_dispatch_prologue(prologue)
     return dispatch_gemm_nt_gfx1250(x, w1, handle), dispatch_weights, handle
 
 
