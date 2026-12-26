@@ -117,6 +117,26 @@ def test_refuses_what_its_32_bit_offsets_do_not_address(m, n, k):
     assert (out == 7.0).all()
 
 
+def test_a_call_captured_into_a_cuda_graph_keeps_its_workspace():
+    """The scale workspace of a captured call is the graph's: larger calls made between replays do not take it."""
+    small = harness.inputs({"m": 256, "n": 256, "k": 512}, seed=1)
+    large = harness.inputs({"m": 4096, "n": 4096, "k": 4096}, seed=2)
+    out = torch.empty((256, 256), dtype=torch.bfloat16, device="cuda")
+    large_out = torch.empty((4096, 4096), dtype=torch.bfloat16, device="cuda")
+    ENTRY(*small, out)  # loaded before the capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ENTRY(*small, out)
+    reference = harness.reference(*small)
+    for _ in range(3):
+        out.zero_()
+        ENTRY(*large, large_out)
+        graph.replay()
+        torch.cuda.synchronize()
+        checks, metrics = harness.compare(out, reference)
+        assert all(checks.values()), metrics
+
+
 def test_supports_takes_what_is_just_below_those_limits():
     for m, n, k in ((16, 16, (1 << 23) - 128), (65520, 16, 65536), (16, 65520, 65536)):
         assert kernels.supports(CELL)(kernels.request(CELL, {"m": m, "n": n, "k": k})), (m, n, k)
