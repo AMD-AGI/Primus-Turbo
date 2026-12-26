@@ -60,7 +60,7 @@ The entries after this section are of `main`; the operators of the branch are in
 - Auto-tune and CUDA graphs: a call captured into a graph runs the winner that the calls before the capture
   found; it ran the default backend, whatever the warm-up had chosen. This holds for every GEMM with
   auto-tune. Nothing is timed, read from the tuning file or written to it during a capture; a call that was not
-  run before the capture is not tuned. The hipBLASLt Cells, which can be the winner, can now be captured.
+  run before the capture is not tuned.
 - Auto-tune with a backend pinned: `gemm` asks that backend's Kernel Cells whether they take the call, without
   `PRIMUS_TURBO_KERNEL_CELLS`. HIPKITTENS and, on gfx950, FLYDSL raised `cannot handle the given inputs` although
   their Cell takes it. The error for a call that none takes now says why, Cell by Cell.

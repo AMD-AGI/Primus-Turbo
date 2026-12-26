@@ -21,7 +21,7 @@ Code shared across Primus-Turbo. Two kinds of things live here:
 | `hip/device` | Device-side instruction wrappers for hand-written MFMA kernels: buffer resource descriptors and global / LDS loads with wait counters (memory.cuh), the MFMA instructions (mfma.cuh), and pinned VGPR / AGPR access (register.cuh) |
 | `hip/dtype` | The scalar types of HIP kernels: FP8 E4M3 / E5M2 / E8M0, FP4, and the fp16 / bf16 aliases, with their conversions |
 | `hip/group_offsets` | The offset of each group from the group lengths, computed on the device (group_offsets.h) |
-| `hip/hipblaslt_matmul` | One hipBLASLt matmul with optional operand scales: descriptors, algorithm heuristic and launch (hipblaslt_matmul.h), and the handle, workspace and C error reporting of a library that runs outside a framework (standalone.h) |
+| `hip/hipblaslt_matmul` | One hipBLASLt matmul with optional operand scales: descriptors, algorithm heuristic and launch (hipblaslt_matmul.h) |
 | `hip/quantization` | The HIP quantizers and dequantizers of FP8, MXFP8, MXFP4 and MXFP6, the stochastic rounding seed, and the layout shuffles of scales and weights (quantization.h) |
 | `hip/transpose` | The transpose of a 2-D tensor on the device (transpose.h) |
 | `operand_format` | How the operands of the MXFP8 GEMMs are stored (mx.py): `row_major` and gfx1250's `block16`, the shape of their scales, alignment and the storage after an operand, packing, unpacking and the check of a call; a Cell names the one it reads (`operand_format` in its manifest) |

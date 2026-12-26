@@ -2151,7 +2151,7 @@ def test_explain_refuses_what_it_cannot_answer(capsys):
     assert "g=... k=... m=... n=..." in capsys.readouterr().err
     assert main(["explain", TUNED_CELL, "g=1:2", "n=6144", "k=6144", "m=1:2"]) == 2
     assert main(["explain", TUNED_CELL, "g=32", "n=6144", "k=6144", "m=x"]) == 2
-    assert main(["explain", "gemm/gfx950/general_hipblaslt", "m=1", "n=1", "k=1"]) == 1
+    assert main(["explain", "gemm/gfx950/bf16_nt_hipkittens", "m=1", "n=1", "k=1"]) == 1
     assert "declares no explain" in capsys.readouterr().out
 
 

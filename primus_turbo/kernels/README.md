@@ -35,7 +35,7 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
 
 - The path `<operator>/<arch>/<cell>` is the **kernel ID**. It is never renamed or reused.
 - A Cell is named `<precision>_<layout>_<specialization>_<backend>[_<variant>]`, in lowercase, each
-  part only where it helps: `bf16_persistent_triton`, `fp8_tensorwise_ck`, `general_hipblaslt`.
+  part only where it helps: `bf16_persistent_triton`, `bf16_nt_hipkittens`, `mxfp8_nt_4wave_hip`.
 - A manifest is the whole registration, and the only place where a kernel's properties are written. A
   new Cell edits nothing outside its directory: no list, no `__init__.py`, no README. Only a new
   operator adds its `README.md`, which routes to its Cells and harness, and a row above.

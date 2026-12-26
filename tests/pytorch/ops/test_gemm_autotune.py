@@ -38,7 +38,7 @@ if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
 if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("the GEMM Cells are validated for gfx950", allow_module_level=True)
-HIPBLASLT_CELL, HIPKITTENS = "gemm/gfx950/general_hipblaslt", "gemm/gfx950/bf16_nt_hipkittens"
+HIPKITTENS = "gemm/gfx950/bf16_nt_hipkittens"
 TRITON = "gemm/gfx950/bf16_persistent_triton"
 BF16 = PrecisionType.BF16_FP16_FP32
 _CHECKOUT = Path(__file__).resolve().parents[3]
@@ -134,7 +134,7 @@ def test_a_pinned_cell_runs_as_pinned_and_tunes_nothing_with_auto_tune_on(timing
             "it is for gfx942, this GPU is gfx950",
         ),
         (
-            "gemm/gfx950/fp8_tensorwise_ck",
+            "gemm/gfx950/fp8_tensorwise_persistent_triton",
             ((512, 1024, 256), "NT"),
             "it is a Cell of gemm (gemm_fp8_tensorwise), and this call is of gemm",
         ),
@@ -171,7 +171,7 @@ def test_auto_tune_alone_times_the_cells_and_keeps_the_winner(timings):
     a, b = operands(512, 1024, 256)
     close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
     (record,) = tuned_records().values()
-    assert {"legacy/hipblaslt", HIPBLASLT_CELL, HIPKITTENS, TRITON} <= set(record["candidates"])
+    assert {"legacy/hipblaslt", HIPKITTENS, TRITON} <= set(record["candidates"])
     assert set(timings) == set(record["candidates"]) and record["winner"] in record["times_ms"]
     assert record["signature"]["m"] == 512 and record["signature"]["backend"] is None
     assert json.loads(tuning_file().read_text())["commit"] == tune_store.turbo_commit()
@@ -245,14 +245,14 @@ def test_an_accumulating_gemm_adds_into_out_once(timings, initial):
 
 def test_a_pinned_backend_tunes_its_own_implementations_only(timings):
     GlobalBackendManager.set_auto_tune(True)
-    GlobalBackendManager.set_gemm_backend(BackendType.HIPBLASLT, BF16)
+    GlobalBackendManager.set_gemm_backend(BackendType.TRITON, BF16)
     a, b = operands(512, 1024, 256)
     close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
     (record,) = tuned_records().values()
-    assert set(record["candidates"]) == {"legacy/hipblaslt", HIPBLASLT_CELL} == set(timings)
-    assert record["signature"]["backend"] == "HIPBLASLT"
+    assert set(record["candidates"]) == {TRITON} == set(timings)
+    assert record["signature"]["backend"] == "TRITON"
     (row,) = rows()
-    assert (row["source"], row["backend"], row["kernel"]) == ("user", "HIPBLASLT", record["winner"])
+    assert (row["source"], row["backend"], row["kernel"]) == ("user", "TRITON", record["winner"])
 
 
 def test_cells_turned_off_are_not_timed(timings):
