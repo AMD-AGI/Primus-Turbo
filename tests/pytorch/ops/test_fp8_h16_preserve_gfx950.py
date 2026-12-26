@@ -14,8 +14,13 @@ restore are device copies on the current stream. Checked here, with ``gemm_fp8``
     and through the HIP cast (no gradient): scale, amax and ready flags come back bit for bit, and the recipe then trains exactly
     as a control that never evaluated, also when the evaluation is compiled and when the training steps are;
   - a readiness poll pending at the entry, whose promotion the evaluation's own ``step()`` consumes, is back in place at the exit;
-  - snapshot and restore enqueue device copies and read nothing back (the CUDA sync debug mode would raise), and on a side stream
-    the whole round trip is ordered after the casts that stream launched.
+  - snapshot and restore enqueue device copies and read nothing back (the CUDA sync debug mode would raise);
+  - streams, in both directions: casts launched on a side stream inside a block on the training stream, and a block entered
+    and left on a side stream while training runs on the default one. Each is ordered with ``wait_stream`` and then matches a
+    control that never evaluated; work queued ahead of the side stream's casts and of the training step's update makes the
+    order matter;
+  - under ``torch.compile``, an evaluation that starts with a state not ready and readies it compiles the casts for the new
+    flags, and the training step after the restore compiles nothing.
 """
 
 import contextlib
@@ -143,20 +148,44 @@ def test_an_evaluation_inside_preserve_leaves_scale_amax_and_ready_bitwise_uncha
         _assert_same(_capture(recipe, states), _capture(control, control_states), poll=False)
 
 
+def _graphs():
+    return torch._dynamo.utils.counters["stats"]["unique_graphs"]
+
+
 def test_a_compiled_training_step_and_a_compiled_evaluation_around_preserve():
+    """The state is not ready at the entry: it ran for the first time in the last training step, so its scale is pending in the
+    readiness poll. The evaluation's ``step()`` readies it, which compiles the casts for the new flags (counted, the graph for a
+    ready operand is new). The restore puts the flags back (``_assert_same`` compares them), so the next training step casts with
+    the flags it did before the evaluation: it finds its graph and compiles nothing (counted). Values match a control that never
+    evaluated."""
     compiled = torch.compile(gemm_fp8, fullgraph=True)
 
     def run(evaluate):
         torch._dynamo.reset()
         recipe, states = _setup(n_states=1)
-        for step in range(3):
-            _train(compiled, recipe, states, step)
-        before = _capture(recipe, states)
+        _train(
+            compiled, recipe, states, 0, only=set()
+        )  # packs the recipe; the state ran nowhere, so it has no scale
+        _train(
+            compiled, recipe, states, 1
+        )  # its first forward casts dynamically; the flags that say it got a scale are pending
+        assert states[0]._ready == (False, False, True) and recipe._ready_poll is not None
+        graphs_before = _graphs()
         if evaluate:
+            before = _capture(recipe, states)
             with preserve_delayed_scaling(recipe):
-                _evaluate(compiled, recipe, states, "fused", per_batch_step=True)
+                _evaluate(compiled, recipe, states, "fused", per_batch_step=True, batches=2)
+                assert states[0].ready, "the evaluation must ready the state, or the test proves nothing"
                 assert _differs(_capture(recipe, states), before)
+                assert _graphs() > graphs_before, "the new flags must cost a compile"
             _assert_same(_capture(recipe, states), before)
+            assert states[0]._ready == (False, False, True)
+            graphs_after_evaluation = _graphs()
+        _train(compiled, recipe, states, 2)
+        if evaluate:
+            assert _graphs() == graphs_after_evaluation, (
+                "the training step after the restore must compile nothing"
+            )
         for step in range(3, 5):
             _train(compiled, recipe, states, step)
         return _capture(recipe, states)
@@ -225,15 +254,101 @@ def test_snapshot_and_restore_read_nothing_back_to_the_host():
     _assert_same(_capture(recipe, states), before)
 
 
-def test_on_a_side_stream_the_round_trip_is_ordered_after_the_casts_that_stream_launched():
+_CYCLES_PER_MS = []
+
+
+def _spin(ms):
+    """Occupy the current stream for about ``ms`` milliseconds with a kernel that uses one wave, so that kernels of other streams
+    still run meanwhile (a stream busy with large GEMMs would starve them, and the order would not matter)."""
+    if not _CYCLES_PER_MS:
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        torch.cuda._sleep(1)
+        torch.cuda.synchronize()
+        start.record()
+        torch.cuda._sleep(10**7)
+        end.record()
+        end.synchronize()
+        elapsed = start.elapsed_time(end)
+        if elapsed < 0.1:  # pragma: no cover - a build whose sleep kernel does not sleep
+            pytest.skip("torch.cuda._sleep does not sleep on this build")
+        _CYCLES_PER_MS.append(10**7 / elapsed)
+    torch.cuda._sleep(int(ms * _CYCLES_PER_MS[0]))
+
+
+def _warm():
+    """A training step and an evaluation on a throwaway recipe, and the spin's calibration: after it no kernel is built or loaded
+    while a spin is pending (the host would wait for a build, the spin would end meanwhile, and the streams would be ordered by
+    that wait and not by ``wait_stream``; the first call of a ready-state variant of the cast is such a build)."""
+    recipe, states = _setup()
+    for step in range(4):
+        _train(gemm_fp8, recipe, states, step)
+    with preserve_delayed_scaling(recipe):
+        _evaluate(gemm_fp8, recipe, states, "fused", per_batch_step=True, batches=2)
+    _spin(1)
+    torch.cuda.synchronize()
+
+
+def test_casts_launched_on_a_side_stream_inside_the_block_are_ordered_by_wait_stream():
+    """The snapshot and the restore are on the training stream, the evaluation's casts on a side stream. The snapshot is queued
+    behind a spin on the training stream, the casts follow a shorter one on the side stream: without ``side.wait_stream(train)`` they
+    would run before the snapshot and it would hold their amaxes; without ``train.wait_stream(side)`` the restore would run before
+    them and they would raise the restored amaxes."""
+    _warm()
     recipe, states = _setup()
     for step in range(3):
         _train(gemm_fp8, recipe, states, step)
-    torch.cuda.synchronize()
     before = _capture(recipe, states)
-    side = torch.cuda.Stream()
-    with torch.cuda.stream(side):
-        with preserve_delayed_scaling(recipe):
-            _evaluate(gemm_fp8, recipe, states, "fused", per_batch_step=False, batches=4)
-    side.synchronize()
+    train, side = torch.cuda.current_stream(), torch.cuda.Stream()
+    _spin(80)
+    if train.query():
+        pytest.skip("the spin was done before the block was entered: the order proves nothing (a slow host)")
+    with preserve_delayed_scaling(recipe):
+        side.wait_stream(train)  # the casts come after the snapshot
+        with torch.cuda.stream(side):
+            _spin(20)
+            _evaluate(gemm_fp8, recipe, states, "fused", per_batch_step=False, batches=3)
+        train.wait_stream(side)  # the restore comes after the casts
+        assert _differs(_capture(recipe, states), before), (
+            "the casts must change the amaxes, or the test proves nothing"
+        )
     _assert_same(_capture(recipe, states), before)
+    torch.cuda.synchronize()
+    _assert_same(_capture(recipe, states), before)
+
+
+def test_a_block_entered_and_left_on_another_stream_than_the_training_stream_is_ordered_by_wait_stream():
+    """Training runs on the default stream, the block on a side stream. The update of the last training step is queued behind a spin, so
+    a snapshot that did not wait for it would hold the scales from before, and the restore, which comes after a longer spin and the
+    evaluation, would then undo that update; a training step that did not wait for the restore would run first, and the restore would
+    undo it too. Compared with a control that never evaluates, after the block, and after one more training step once the device is
+    idle."""
+
+    _warm()
+
+    def run(evaluate):
+        recipe, states = _setup()
+        for step in range(3):
+            _train(gemm_fp8, recipe, states, step)
+        if evaluate:
+            _spin(300)  # longer than the host takes to queue the training step
+        _train(gemm_fp8, recipe, states, 3)
+        if evaluate:
+            train, side = torch.cuda.current_stream(), torch.cuda.Stream()
+            if train.query():
+                pytest.skip(
+                    "the training step was done before the block was entered: the order proves nothing (a slow host)"
+                )
+            side.wait_stream(train)  # the snapshot comes after the training step's update
+            with torch.cuda.stream(side):
+                with preserve_delayed_scaling(recipe):
+                    _spin(600)
+                    _evaluate(gemm_fp8, recipe, states, "fused", per_batch_step=True, batches=2)
+            train.wait_stream(side)  # the next forward comes after the restore
+        after_block = _capture(recipe, states)
+        _train(gemm_fp8, recipe, states, 4)
+        torch.cuda.synchronize()
+        return after_block, _capture(recipe, states)
+
+    (block_a, step_a), (block_b, step_b) = run(True), run(False)
+    _assert_same(block_a, block_b, poll=False)
+    _assert_same(step_a, step_b, poll=False)

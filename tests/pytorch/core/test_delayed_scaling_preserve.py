@@ -320,12 +320,27 @@ def test_it_refuses_states_that_are_not_packed_yet_and_what_is_not_a_recipe():
         DelayedScalingSnapshot(DELAYED)
 
 
-@pytest.mark.parametrize("change", ["make", "register", "drop", "reset", "move"])
-def test_it_refuses_to_restore_a_recipe_whose_states_changed_in_the_block(change):
+CHANGES = ["make", "register", "drop", "reset", "move", "make_then_step"]
+
+
+def _bytes(tensors):
+    return [bytes(t.detach().numpy().tobytes()) for t in tensors]
+
+
+@pytest.mark.parametrize("change", CHANGES)
+def test_it_refuses_to_restore_a_recipe_whose_states_changed_in_the_block_and_writes_nothing_back(change):
+    """``make_then_step`` is the one that no ``_repack`` flag shows: a state made in the block and then a ``step()`` in the
+    block, which packs the recipe again into new flat buffers and so consumes ``_repack``. Only the buffers' identity says the
+    layout changed. For every change: what the evaluation left in the buffers the snapshot was made of, and the step count and
+    the readiness poll it left, are what is there after the refusal. A restore that wrote the saved values back first and then
+    raised would leave the saved ones."""
     recipe, states = _trained()
     extra = copy.deepcopy(states[0])
+    old_buffers = [t for scale, amax, _ in recipe._buffers for t in (scale, amax)]
+    entry = _bytes(old_buffers)
     with pytest.raises(RuntimeError, match="cannot be restored"):
         with preserve_delayed_scaling(recipe):
+            _evaluate(states, per_batch_step=True, recipe=recipe, batches=2)
             if change == "make":
                 make_forward_state(recipe, DELAYED, CPU)
             elif change == "register":
@@ -334,10 +349,19 @@ def test_it_refuses_to_restore_a_recipe_whose_states_changed_in_the_block(change
                 recipe.drop(states[2])
             elif change == "reset":
                 states[0].reset()
-            else:
+            elif change == "move":
                 states[0].to(torch.device("meta"))
-    # nothing was written back to buffers that are no longer the states' own
-    assert recipe._repack
+            else:
+                make_forward_state(recipe, DELAYED, CPU)
+                recipe.step()
+                assert not recipe._repack  # packed again: the flag that the other changes leave is gone
+            left = (_bytes(old_buffers), recipe._num_steps, recipe._ready_poll)
+            assert left[0] != entry, (
+                "the evaluation must have changed the buffers, or the test proves nothing"
+            )
+    assert recipe._repack == (change != "make_then_step")
+    assert (_bytes(old_buffers), recipe._num_steps) == left[:2]
+    assert recipe._ready_poll is left[2]
 
 
 def test_a_failed_restore_does_not_hide_the_exception_of_the_block():
