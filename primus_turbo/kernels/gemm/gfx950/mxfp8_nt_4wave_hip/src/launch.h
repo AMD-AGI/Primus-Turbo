@@ -13,8 +13,7 @@
 #include "dtype.h"
 #include "turbo_gemm_mxfp8_kernel.h"
 
-// The launch of this Cell. Two libraries compile it: the Cell's own (gemm.cu) and the extension of
-// the package (turbo_gemm.cu, beside this file), which production's TURBO backend calls.
+// The launch of this Cell's kernel, which gemm.cu calls.
 
 namespace primus_turbo {
 namespace turbo {

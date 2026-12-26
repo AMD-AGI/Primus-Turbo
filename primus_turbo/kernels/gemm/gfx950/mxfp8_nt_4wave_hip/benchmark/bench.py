@@ -4,14 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Benchmark of gemm/gfx950/mxfp8_nt_4wave_hip against its baselines, in one run.
+"""Benchmark of gemm/gfx950/mxfp8_nt_4wave_hip against its baseline, in one run.
 
     python -m primus_turbo.kernels bench gemm/gfx950/mxfp8_nt_4wave_hip [--record]
 
-Baselines, on the same MXFP8 operands and the same GPU: the production Turbo MXFP8 GEMM this
-Cell was copied from, whose binding allocates its result and its workspace per call (the copy
-into the output is timed with it), and the production hipBLASLt MXFP8 GEMM writing into the same
-preallocated output.
+Baseline, on the same MXFP8 operands and the same GPU: the production hipBLASLt MXFP8 GEMM writing
+into the same preallocated output.
 Every kernel is checked against the harness reference first and only timed when it passes. Needs
 one gfx950 GPU that nothing else uses. ``--record`` appends a validate and a bench record per
 shape to the Cell's results.jsonl.
@@ -46,10 +44,7 @@ def baselines():
             a, a_scale, b, b_scale, out.dtype, False, True, False, "MX_BLOCKWISE", 0.0, out
         )
 
-    def turbo(a, a_scale, b, b_scale, out):
-        out.copy_(ops.turbo_gemm_fp8(a, a_scale, b, b_scale, out.dtype, False, True, False, "MX_BLOCKWISE"))
-
-    return {"production_turbo_plus_copy": turbo, "production_hipblaslt": hipblaslt}
+    return {"production_hipblaslt": hipblaslt}
 
 
 if __name__ == "__main__":

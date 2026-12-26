@@ -82,7 +82,7 @@ def set_kernel_cells(cells: Union[None, bool, Iterable[str]]) -> None:
         _setting = True if cells else None
     else:
         _setting = tuple(cells) or None
-    for cached in (_cell, _kind, _lacks, _load, _entry, _of_backend, _supported, _technologies):
+    for cached in (_cell, _kind, _lacks, _load, _entry, _of_backend, _supported, _taken_above, _technologies):
         getattr(cached, "cache_clear", lambda: None)()
     AutoKernelDispatcher.clear_all_caches()  # a tuned winner may be a Cell that is no longer on
 
@@ -267,6 +267,31 @@ def _supported(kernel_id: str, call: Call) -> bool:
     return kernels.accepts(cell, request)
 
 
+@functools.lru_cache(maxsize=8192)
+def _taken_above(kernel_id: str, call: Call) -> bool:
+    """Whether a Cell that a backend runs above the ranges of its manifest too takes a call: one of its kind, with no
+    dimension below the lower end of a range it claims, that its ``supports`` function, if it has one, accepts."""
+    if not _of_kind(kernel_id, call):
+        return False
+    from primus_turbo import kernels
+
+    cell, shape = _cell(kernel_id), dict(call.shape)
+
+    def at_least(item):
+        return all(
+            shape.get(f, 0) >= (want[0] if isinstance(want, list) else want) for f, want in item.items()
+        )
+
+    if not any(at_least(item) for item in cell.manifest["shapes"]):
+        return False
+    fn = kernels.supports(cell)
+    if fn is None:
+        return True
+    return bool(
+        fn(kernels.request(cell, shape, call.layout, call.precision, call.contiguous, dict(call.form)))
+    )
+
+
 @functools.lru_cache(maxsize=None)
 def _load(kernel_id: str, layout: str) -> Tuple[Optional[Callable], Optional[Exception]]:
     """``(entry, None)`` of a Cell, imported or loaded; ``(None, why)`` when that failed. Tried once per process;
@@ -407,7 +432,7 @@ class Cells:
                 if words is not None:
                     words.memo.setdefault(found, call)
                 break
-            if cell[1] and _of_kind(cell[0], call):
+            if cell[1] and _taken_above(cell[0], call):
                 found = cell[0]
                 break
         if words is not None:
@@ -453,7 +478,7 @@ class Cells:
             def execute(**kwargs):
                 call = cells.wording_for(kernel_id, kwargs)
                 if call is None:  # a default Cell above the ranges of its manifest: its entry is the judge
-                    call = next((c for c in cells.worded(kwargs) if _of_kind(kernel_id, c)), None)
+                    call = next((c for c in cells.worded(kwargs) if _taken_above(kernel_id, c)), None)
                     if call is not None:
                         return cells.run(_entry(kernel_id, call.layout), call, **kwargs)
                     raise ValueError(
@@ -543,9 +568,9 @@ class Cells:
     def tune_candidates(self, backends, pinned=False, **kwargs) -> List[Type[KernelBackend]]:
         """What auto-tune times for a call: every implementation that takes it, once and by itself. What each backend
         runs while Cells are off, and each Cell of :func:`tune_selection`, those of a technology without a backend
-        included. An existing kernel that runs a Cell already in the race (it was migrated to it) is not timed a
-        second time; it stays when that Cell cannot be loaded here (its own build failed). ``pinned``: ``backends`` is
-        the one backend the user pinned, which competes alone and whatever its ``autotune`` flag."""
+        included. What a backend runs that is a Cell already in the race is not timed a second time; it stays when that
+        Cell is not in the race here (it cannot be loaded). ``pinned``: ``backends`` is the one backend the user
+        pinned, which competes alone and whatever its ``autotune`` flag."""
         selection = tune_selection()
         calls = self.worded(kwargs) if selection is not None else ()
         candidates = []

@@ -5,8 +5,8 @@
 ###############################################################################
 
 """``primus_turbo/kernels/_dispatch_cells.py``: a Cell that cannot be loaded here (its native build fails) is tried
-once per process and leaves a backend that runs the same kernel compiled otherwise in the race. Host-only: the Cell,
-its words and its backend are stand-ins."""
+once per process, and what a backend runs under the same kernel ID stays in the race. Host-only: the Cell, its words
+and its backend are stand-ins."""
 
 from types import SimpleNamespace
 
@@ -28,7 +28,7 @@ class _Words(dispatch_cells.Cells):
 
 
 class _Turbo(KernelBackend):
-    """A backend whose own kernel is the Cell's, compiled into the package."""
+    """A backend that runs a kernel under the Cell's ID."""
 
     technology = "hip"
 

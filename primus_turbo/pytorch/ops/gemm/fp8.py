@@ -478,68 +478,6 @@ class GEMMFP8CKBackend(KernelBackend):
         )
 
 
-class GEMMFP8TurboBackend(KernelBackend):
-    """The hand-tuned MXFP8 GEMM of a Kernel Cell (``Defaults.compiled``) as it is compiled into the package.
-
-    Supports MX_BLOCKWISE only. NT layout. Tile 256x256x128.
-    Shape constraints: m,n % 16 == 0, k % 128 == 0, k >= 384.
-    """
-
-    SUPPORTED_GRANULARITIES = {
-        ScalingGranularity.MX_BLOCKWISE,
-    }
-
-    SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
-
-    @staticmethod
-    def kernel_id(a: torch.Tensor, **kwargs) -> Optional[str]:
-        arch = arch_of(a.device.index)
-        cell = defaults.of(arch).compiled.get("gemm_mxfp8")
-        return cell and f"gemm/{arch}/{cell}"  # its source, compiled into the extension
-
-    @staticmethod
-    def can_handle(
-        a: torch.Tensor,
-        a_scale_inv: torch.Tensor,
-        trans_a: bool,
-        b: torch.Tensor,
-        b_scale_inv: torch.Tensor,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        trans_c: bool,
-        granularity: ScalingGranularity,
-        inplace_add_to_out: bool = False,
-        **kwargs,
-    ) -> bool:
-        supported = True
-        # This backend has no beta=1 accumulate epilogue.
-        supported &= not inplace_add_to_out
-        supported &= "gemm_mxfp8" in defaults.of(arch_of(a.device.index)).compiled
-        supported &= granularity in GEMMFP8TurboBackend.SUPPORTED_GRANULARITIES
-        supported &= (a.dtype, b.dtype, out_dtype) in GEMMFP8TurboBackend.SUPPORTED_DTYPES
-        supported &= not trans_a and trans_b and not trans_c
-        m, n, k = get_gemm_logical_shape(a, b, trans_a, trans_b)
-        supported &= m % 16 == 0 and n % 16 == 0 and k % 128 == 0 and k >= 384
-        return supported
-
-    @staticmethod
-    def execute(
-        a: torch.Tensor,
-        a_scale_inv: torch.Tensor,
-        trans_a: bool,
-        b: torch.Tensor,
-        b_scale_inv: torch.Tensor,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        trans_c: bool,
-        granularity: ScalingGranularity,
-        **kwargs,
-    ):
-        return torch.ops.primus_turbo_cpp_extension.turbo_gemm_fp8(
-            a, a_scale_inv, b, b_scale_inv, out_dtype, trans_a, trans_b, trans_c, granularity.name
-        )
-
-
 def block16_takes(a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to_out, out) -> bool:
     """Whether the operands and the output are those of an NT MXFP8 GEMM in ``block16``: :meth:`_GEMMFP8Cells.calls`
     for the caller that knows the rest (``dispatch.gemm_mxfp8_direct``)."""
@@ -565,10 +503,10 @@ class GEMMFP8KernelDispatcher(CellDispatcher):
     keeps the winner in this process, and with a backend pinned times that backend's implementations alone."""
 
     _cells = CELLS
-    # Each backend offers the Kernel Cells of its technology before its own kernel, as in bf16.py. TURBO is the hand-tuned
-    # HIP kernels of the package, so the Cells of technology "hip" are its. TRITON and FLYDSL are Cells only.
+    # Each backend offers the Kernel Cells of its technology before its own kernel, as in bf16.py. TURBO is the
+    # hand-tuned HIP Cells, and like TRITON and FLYDSL it is Cells only.
     _backends = {
-        BackendType.TURBO: BackendEntry(CELLS.backend("hip", GEMMFP8TurboBackend)),
+        BackendType.TURBO: BackendEntry(CELLS.backend("hip")),
         BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt", GEMMFP8HipBLASLtBackend)),
         BackendType.CK: BackendEntry(CELLS.backend("ck", GEMMFP8CKBackend)),
         BackendType.TRITON: BackendEntry(CELLS.backend("triton")),

@@ -71,7 +71,6 @@ OPTIONAL = (
     "archs",
     "layout",
     "build",
-    "sources",
     "common_deps",
     "supports",
     "operand_format",
@@ -85,9 +84,13 @@ OPTIONAL = (
 )
 COMPONENT_REQUIRED = ("owner", "description")
 COMPONENT_OPTIONAL = ("common_deps", "provenance", "sources", "option")
-# ``sources`` (a Cell, a component): the compile units that the build of the package compiles into
-# its kernels library, once each. Everything else native in the directory is a header. A component
-# may name the build option without which it is left out (``option: ck``).
+# ``sources`` (a component): the compile units that the build of the package compiles into its kernels
+# library, once each. Everything else native in the directory is a header. A component may name the
+# build option without which it is left out (``option: ck``). A Cell has none: its own ``build`` alone
+# compiles it.
+NOT_A_CELL_KEY = {
+    "sources": "sources: a Cell is compiled by its own build alone; what the package compiles is a component",
+}
 COMPILE_UNIT_SUFFIXES = (".cu", ".cpp", ".cc")
 BUILD_OPTIONS = ("ck",)
 STATUSES = ("active", "archived")
@@ -257,7 +260,7 @@ def validate(manifest, path, root=PACKAGE_ROOT):
     if not isinstance(manifest, dict):
         return ["manifest must be a mapping"]
     errors = [f"missing {k}" for k in REQUIRED if k not in manifest]
-    errors += [f"unknown key {k!r}" for k in manifest if k not in REQUIRED + OPTIONAL]
+    errors += [NOT_A_CELL_KEY.get(k, f"unknown key {k!r}") for k in manifest if k not in REQUIRED + OPTIONAL]
     if errors:
         return errors
     path, root = Path(path), Path(root)
@@ -303,7 +306,6 @@ def validate(manifest, path, root=PACKAGE_ROOT):
         ]
         dirnames[:] = [d for d in dirnames if d != "_built"]
     errors += _entry_errors(manifest, path) + _build_errors(manifest)
-    errors += _sources_errors(manifest, path, "Cell", inside="src")
     harness = manifest.get("harness")
     if "harness" in manifest and not (isinstance(harness, str) and harness.isidentifier()):
         errors.append(f"harness {harness!r} must be the name of a harness module ({HARNESS}/<harness>.py)")
@@ -599,38 +601,29 @@ def unit_files(base, patterns):
     return files
 
 
-def _sources_errors(manifest, path, what, inside=None):
-    """``sources``: compile units of the directory (for a Cell, under src/), each named once, and not
-    also built by the Cell's own ``build``."""
+def _sources_errors(manifest, path):
+    """``sources`` of a component: its compile units, each named once."""
     sources = manifest.get("sources")
     if sources is None:
         return []
     if not _strings(sources) or not sources:
-        return [f"sources must be a nonempty list of compile units of the {what}"]
+        return ["sources must be a nonempty list of compile units of the component"]
     errors, path = [], Path(path)
     for pattern in sources:
         if _relative_file_error(pattern):
             errors.append(f"sources: {pattern} " + _relative_file_error(pattern))
-        elif inside and PurePosixPath(pattern).parts[0] != inside:
-            errors.append(f"sources: {pattern} must be under {inside}/")
         elif PurePosixPath(pattern).suffix not in COMPILE_UNIT_SUFFIXES:
             errors.append(f"sources: {pattern} is not a compile unit ({', '.join(COMPILE_UNIT_SUFFIXES)})")
         elif not [f for f in unit_files(path, [pattern]) if f.is_file()]:
             errors.append(f"sources: {pattern} not found")
-    names = [f.relative_to(path).as_posix() for f in unit_files(path, sources)] if not errors else []
-    steps = manifest.get("build") or []
-    steps = [steps] if isinstance(steps, str) else steps
-    for name in names:
-        if any(name in step for step in steps if isinstance(step, str)):
-            errors.append(f"sources: {name} is also compiled by build (one build per compile unit)")
     return errors
 
 
 def native_units(root=PACKAGE_ROOT):
-    """``[(file, owner, option)]``: every compile unit that the components and the Cells under
-    ``root`` declare (``sources``), in a fixed order. ``owner`` is ``common/<component>`` or a kernel
-    ID; ``option`` the build option of a component, or None. The build of the package compiles
-    exactly these into its kernels library, so a new Cell or component joins it by its manifest."""
+    """``[(file, owner, option)]``: every compile unit that the components under ``root`` declare
+    (``sources``), in a fixed order. ``owner`` is ``common/<component>``; ``option`` the build option of
+    the component, or None. The build of the package compiles exactly these into its kernels library,
+    so a new component joins it by its manifest."""
     root, units = Path(root), []
 
     def _yaml_or_empty(path):  # a manifest that cannot be read is reported where it is validated
@@ -644,11 +637,6 @@ def native_units(root=PACKAGE_ROOT):
         manifest = _yaml_or_empty(root / COMMON / component / COMPONENT)
         for file in unit_files(root / COMMON / component, _patterns(manifest)):
             units.append((file, f"{COMMON}/{component}", manifest.get("option")))
-    for manifest_file in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
-        manifest = _yaml_or_empty(manifest_file)
-        kernel_id = manifest_file.parent.relative_to(root / KERNELS).as_posix()
-        for file in unit_files(manifest_file.parent, _patterns(manifest)):
-            units.append((file, kernel_id, None))
     return units
 
 
@@ -1474,9 +1462,7 @@ def check(root=PACKAGE_ROOT):
         try:
             component = load_component(path, root)
             graph[path] = list(component.get("common_deps") or [])
-            errors += [
-                f"{COMMON}/{path}: {e}" for e in _sources_errors(component, root / COMMON / path, "component")
-            ]
+            errors += [f"{COMMON}/{path}: {e}" for e in _sources_errors(component, root / COMMON / path)]
         except CellError as e:
             errors.append(str(e))
     for path, deps in graph.items():

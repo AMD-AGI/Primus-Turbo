@@ -2264,8 +2264,9 @@ def test_a_benchmark_is_data_for_the_one_driver(cell):
 
 
 def test_the_build_compiles_what_the_manifests_name(tmp_path):
-    """``sources`` of a component and of a Cell are the compile units of the package's kernels
-    library; a header beside them is not, and nothing else lists them."""
+    """``sources`` of a component are the compile units of the package's kernels library; a header
+    beside them is not, nor is a source of a Cell, which its own build compiles, and nothing else
+    lists them."""
     make_component(
         tmp_path,
         "hip/matmul",
@@ -2273,7 +2274,7 @@ def test_the_build_compiles_what_the_manifests_name(tmp_path):
         sources=["matmul.cu", "instances/*.cu"],
         option="ck",
     )
-    cell = make_cell(tmp_path, files={"src/launch.cu": "", "src/launch.h": ""}, sources=["src/launch.cu"])
+    cell = make_cell(tmp_path, files={"src/launch.cu": "", "src/launch.h": ""})
     units = [
         (f.relative_to(tmp_path).as_posix(), owner, option)
         for f, owner, option in _cell.native_units(tmp_path)
@@ -2282,7 +2283,6 @@ def test_the_build_compiles_what_the_manifests_name(tmp_path):
         ("common/hip/matmul/matmul.cu", "common/hip/matmul", "ck"),
         ("common/hip/matmul/instances/a.cu", "common/hip/matmul", "ck"),
         ("common/hip/matmul/instances/b.cu", "common/hip/matmul", "ck"),
-        ("kernels/gemm/gfx950/exact_4096/src/launch.cu", "gemm/gfx950/exact_4096", None),
     ]
     assert [d.relative_to(tmp_path).as_posix() for d in _cell.native_include_dirs(tmp_path)] == [
         "common/hip/matmul"
@@ -2302,17 +2302,23 @@ def test_the_build_compiles_what_the_manifests_name(tmp_path):
 @pytest.mark.parametrize(
     "sources, message",
     [
-        (["src/launch.h"], "is not a compile unit"),
-        (["src/missing.cu"], "not found"),
-        (["launch.cu"], "must be under src/"),
-        ("src/launch.cu", "must be a nonempty list"),
+        (["launch.h"], "is not a compile unit"),
+        (["missing.cu"], "not found"),
+        ("launch.cu", "must be a nonempty list"),
         ([], "must be a nonempty list"),
     ],
 )
 def test_sources_that_the_build_could_not_compile_are_errors(tmp_path, sources, message):
-    make_cell(tmp_path, files={"src/launch.cu": "", "src/launch.h": ""}, sources=sources)
+    make_component(tmp_path, "hip/lib", files={"launch.cu": "", "launch.h": ""}, sources=sources)
     errors = kernels.check(tmp_path)
     assert len(errors) == 1 and message in errors[0], errors
+
+
+def test_a_cell_has_no_sources(tmp_path):
+    """What the package's library compiles is a component; a Cell is compiled by its own build alone."""
+    make_cell(tmp_path, files={"src/launch.cu": ""}, sources=["src/launch.cu"])
+    errors = kernels.check(tmp_path)
+    assert len(errors) == 1 and "a Cell is compiled by its own build alone" in errors[0], errors
 
 
 def test_two_components_cannot_hold_a_header_of_one_name(tmp_path):

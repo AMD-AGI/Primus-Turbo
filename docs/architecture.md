@@ -49,27 +49,28 @@ and the build finds them there.
 ```text
 pip install --no-build-isolation .        (-e . for development; python setup.py build_ext --inplace)
    │
-   ├─ libprimus_turbo_kernels.so      every compile unit that a Cell's manifest.yaml or a component's
-   │                                  component.yaml lists under `sources`
+   ├─ libprimus_turbo_kernels.so      every compile unit that a component's component.yaml lists
+   │                                  under `sources`
    ├─ primus_turbo/pytorch/_C*.so     primus_turbo/pytorch/bindings/**, linked against the library
    ├─ primus_turbo/jax/_C*.so         primus_turbo/jax/bindings/**   (PRIMUS_TURBO_FRAMEWORK=JAX)
-   └─ <cell>/_built/<key>/            each native Cell of the target architectures that has a library of
-                                      its own, by the `build:` commands of its manifest
+   └─ <cell>/_built/<key>/            each native Cell of the target architectures, by the `build:`
+                                      commands of its manifest
 ```
 
-- **No source list in `setup.py`.** A Cell or a component joins the build by naming its compile
-  units in its own manifest (`sources: [src/x.cu]`); everything else native in its directory is a
-  header. `python -m primus_turbo.kernels check` refuses a unit that is declared twice and two
-  headers of one name. A new native kernel therefore changes no build file.
+- **No source list in `setup.py`.** A component joins the build by naming its compile units in its
+  `component.yaml` (`sources: [x.cu]`); everything else native in its directory is a header.
+  `python -m primus_turbo.kernels check` refuses a unit that is declared twice, two headers of one
+  name, and `sources` in a Cell's manifest: a Cell is compiled by its own `build:` alone, so no code
+  of a Cell is compiled into the package. A new native kernel therefore changes no build file.
 - **Includes.** A component's headers are included by file name (every component directory is an
-  include directory). A binding names a Cell's header by its path from the repository root.
+  include directory). No binding includes a header of a Cell.
 - **Architectures.** `GPU_ARCHS="gfx942;gfx950"` chooses the targets (default: the GPUs of the
-  machine). A unit under an `<arch>/` directory, or named `*_<arch>.cu`, is compiled only when
-  that architecture is a target.
+  machine). A native Cell under `<arch>/` is built, and a unit named `*_<arch>.cu` compiled, only
+  when that architecture is a target.
 - **Options.** `PRIMUS_TURBO_BUILD_CK=0` leaves out the components that name `option: ck`.
-- **A Cell with a library of its own builds itself, at install.** It says how it is compiled, with its
-  own flags (`build:` in its manifest: commands, or `bash src/build.sh`), and the install runs that for
-  each such Cell of the target architectures, in parallel. A Cell that does not compile fails the
+- **A native Cell builds itself, at install.** It says how it is compiled, with its own flags
+  (`build:` in its manifest: commands, or `bash src/build.sh`), and the install runs that for each
+  native Cell of the target architectures, in parallel. A Cell that does not compile fails the
   install. Nothing compiles a Cell later: a Cell without a build of its current source is not loaded.
   After an edit in a checkout, `python -m primus_turbo.kernels build KERNEL_ID` rebuilds it alone.
 - **Python kernels** (Triton, FlyDSL) are not built: they compile on their first call.

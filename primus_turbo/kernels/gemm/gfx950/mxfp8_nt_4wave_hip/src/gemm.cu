@@ -6,20 +6,13 @@
 
 // MXFP8 GEMM (NT) on the Turbo 256x256x128 4-wave MFMA kernel, with the C signature that
 // src/bind.py binds to the entry of gemm/_harness/gemm_mxfp8.py. The device kernels are in
-// turbo_gemm_mxfp8_kernel.h and their launch is launch.h, which production's extension compiles
-// too.
-//
-// State, for the life of the process: one workspace per (device, stream) for the two preshuffled
-// scale arrays, grown when a call needs more. Calls on one stream run in order, so they can
-// share it; before a workspace is replaced its stream is synchronized.
+// turbo_gemm_mxfp8_kernel.h and their launch is launch.h. No state: the caller passes the workspace
+// of the two preshuffled scale arrays.
 
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <cstdio>
-#include <map>
-#include <mutex>
-#include <utility>
 
 #include "launch.h"
 
@@ -27,7 +20,10 @@
 
 namespace {
 
-constexpr int64_t MAX_DIM = 16384;
+// The kernel reads a and b through buffer descriptors whose size is 32 bits, at 32-bit offsets of
+// up to 256 rows of k bytes from the first row of a tile.
+constexpr int64_t MAX_OPERAND_BYTES = int64_t{1} << 32;
+constexpr int64_t MAX_K             = int64_t{1} << 23;
 
 enum Status : int32_t { OK = 0, BAD_ARGUMENT = 1, OUT_OF_CONTRACT = 2, RUNTIME = 3 };
 
@@ -36,39 +32,6 @@ int32_t fail(Status status, char *error, int64_t error_size, const char *what) {
         std::snprintf(error, static_cast<size_t>(error_size), "%s", what);
     }
     return status;
-}
-
-struct Workspace {
-    void  *memory = nullptr;
-    size_t bytes  = 0;
-};
-
-std::mutex                                       g_mutex;
-std::map<std::pair<int, hipStream_t>, Workspace> g_workspaces; // (device, stream) -> workspace
-
-// The workspace of (current device, stream), at least `bytes` large.
-void *workspace(hipStream_t stream, size_t bytes) {
-    int device = 0;
-    if (hipGetDevice(&device) != hipSuccess) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    Workspace                  &w = g_workspaces[{device, stream}];
-    if (w.bytes < bytes) {
-        if (w.memory != nullptr) {
-            // work enqueued earlier on this stream may still read the old workspace
-            if (hipStreamSynchronize(stream) != hipSuccess || hipFree(w.memory) != hipSuccess) {
-                return nullptr;
-            }
-            w = Workspace{};
-        }
-        void *memory = nullptr;
-        if (hipMalloc(&memory, bytes) != hipSuccess) {
-            return nullptr;
-        }
-        w = Workspace{memory, bytes};
-    }
-    return w.memory;
 }
 
 using primus_turbo::dtype::bfloat16;
@@ -102,44 +65,50 @@ template <typename AType> void launch(const Call &c, int32_t b_format, int32_t o
 
 } // namespace
 
-// NT: a [m, k], b [n, k], out = a @ b^T, a_scale [m, k / 32], b_scale [n, k / 32].
+// NT: a [m, k], b [n, k], out = a @ b^T, a_scale [m, k / 32], b_scale [n, k / 32]. `workspace`:
+// device memory of at least mxfp8_nt_workspace_bytes(m, n, k), free until the work enqueued here
+// has run.
 CELL_EXPORT int32_t gemm_nt(const void *a, const void *b, void *out, const void *a_scale,
                             const void *b_scale, int64_t m, int64_t n, int64_t k, int32_t a_format,
-                            int32_t b_format, int32_t out_precision, void *stream_, char *error,
+                            int32_t b_format, int32_t out_precision, void *workspace,
+                            int64_t workspace_bytes, void *stream_, char *error,
                             int64_t error_size) {
     if (a == nullptr || b == nullptr || out == nullptr || a_scale == nullptr ||
-        b_scale == nullptr) {
+        b_scale == nullptr || workspace == nullptr) {
         return fail(BAD_ARGUMENT, error, error_size,
-                    "a, b, out and the two scales are device buffers");
+                    "a, b, out, the two scales and the workspace are device buffers");
     }
     if ((a_format | b_format | out_precision) & ~1) {
         return fail(BAD_ARGUMENT, error, error_size,
                     "a format is 0 (E4M3) or 1 (E5M2), the output 0 (bf16) or 1 (fp16)");
     }
-    if (m < 16 || n < 16 || k < 384 || m > MAX_DIM || n > MAX_DIM || k > MAX_DIM) {
-        return fail(OUT_OF_CONTRACT, error, error_size,
-                    "m and n are in [16, 16384] and k in [384, 16384]");
+    if (m < 16 || n < 16 || k < 384) {
+        return fail(OUT_OF_CONTRACT, error, error_size, "m and n are at least 16 and k 384");
     }
     if (m % 16 != 0 || n % 16 != 0 || k % 128 != 0) {
         return fail(OUT_OF_CONTRACT, error, error_size,
                     "m and n are multiples of 16 and k a multiple of 128");
     }
-    hipStream_t stream = static_cast<hipStream_t>(stream_);
-    const Call  call{a,
+    if (k >= MAX_K || m * k >= MAX_OPERAND_BYTES || n * k >= MAX_OPERAND_BYTES) {
+        return fail(OUT_OF_CONTRACT, error, error_size,
+                    "k is below 2^23, and m * k and n * k below 2^32");
+    }
+    const size_t needed = primus_turbo::turbo::mxfp8_nt_workspace_bytes(
+        static_cast<int32_t>(m), static_cast<int32_t>(n), static_cast<int32_t>(k));
+    if (workspace_bytes < 0 || static_cast<size_t>(workspace_bytes) < needed) {
+        return fail(BAD_ARGUMENT, error, error_size,
+                    "the workspace holds 4 * (m + n) * k / 32 bytes");
+    }
+    const Call call{a,
                     b,
                     a_scale,
                     b_scale,
                     out,
-                    workspace(stream, primus_turbo::turbo::mxfp8_nt_workspace_bytes(
-                                          static_cast<int32_t>(m), static_cast<int32_t>(n),
-                                          static_cast<int32_t>(k))),
+                    workspace,
                     static_cast<int32_t>(m),
                     static_cast<int32_t>(n),
                     static_cast<int32_t>(k),
-                    stream};
-    if (call.workspace == nullptr) {
-        return fail(RUNTIME, error, error_size, "cannot allocate the scale workspace");
-    }
+                    static_cast<hipStream_t>(stream_)};
     a_format == 0 ? launch<float8_e4m3>(call, b_format, out_precision)
                   : launch<float8_e5m2>(call, b_format, out_precision);
     if (hipGetLastError() != hipSuccess) {

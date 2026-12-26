@@ -24,7 +24,8 @@ __all__ = ["DefaultCell", "Defaults", "cell", "library", "of"]
 class DefaultCell(NamedTuple):
     """The Cell a backend runs for a contract when Cells are not asked for: ``name``, of a Cell of the architecture, or
     ``generic/<name>``. ``any_shape``: also for shapes above the ranges its manifest claims, which are what its tests
-    cover; its entry then refuses what it cannot compute."""
+    cover: no dimension below the lower end of a range, and accepted by its ``supports`` function, if it has one. Its
+    entry then refuses what it cannot compute."""
 
     name: str
     any_shape: bool = False
@@ -37,8 +38,6 @@ class Defaults(NamedTuple):
     cells: Mapping[Tuple[str, str], DefaultCell] = {}
     # contract -> the technologies that compute it right here with a kernel outside Cells
     libraries: Mapping[str, FrozenSet[str]] = {}
-    # contract -> the Cell whose source is also compiled into the package, as TURBO's kernel
-    compiled: Mapping[str, str] = {}
     # contracts with one kernel here: a config's ``default_backend`` does not replace the default, and a call with
     # nothing pinned goes to the Cell without the dispatcher's steps
     single: FrozenSet[str] = frozenset()

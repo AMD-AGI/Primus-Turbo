@@ -88,7 +88,8 @@ On gfx950 the TURBO backend (`gemm/gfx950/mxfp8_nt_4wave_hip`) is faster than th
 recorded shapes. It is not the default because its results are not guaranteed to repeat bit for bit
 between runs; pin it with `PRIMUS_TURBO_GEMM_BACKEND=FP8:TURBO`, or set
 `Float8QuantConfig(default_backend=BackendType.TURBO)`, where that does not matter. An output of 4 GiB
-or more always runs on it, as hipBLASLt does not take one.
+or more runs on it, as hipBLASLt does not take one; neither takes a call in which `M * K` or `N * K` is
+2^32 or more.
 
 ### MXFP6
 

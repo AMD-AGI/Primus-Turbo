@@ -14,6 +14,7 @@ import pytest
 
 from primus_turbo import kernels
 from primus_turbo.common.backend import BackendType
+from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.pytorch.ops.gemm import defaults, fp8
 
 ARCHS = sorted(m.name for m in pkgutil.iter_modules(defaults.__path__))
@@ -42,8 +43,6 @@ def test_every_name_is_a_cell_of_its_architecture_technology_and_contract(arch):
         assert (cell.backend, cell.harness, cell.status) == (technology, contract, "active")
         assert arch in cell.archs
         assert any_shape == default.any_shape
-    for contract, name in here.compiled.items():
-        assert kernels.by_id(f"gemm/{arch}/{name}").harness == contract
     for contract, backend in here.backend.items():
         # a default backend of a Cell's technology has a default Cell to run, or the contract has none of its kernels
         technology = next((t for t, b in TECHNOLOGY.items() if b is backend), None)
@@ -53,8 +52,32 @@ def test_every_name_is_a_cell_of_its_architecture_technology_and_contract(arch):
 
 def test_an_architecture_without_a_file_has_the_common_backends_and_no_cell():
     other = defaults.of("gfx000")
-    assert other.backend == defaults.BACKEND and not other.cells and not other.single and not other.compiled
+    assert other.backend == defaults.BACKEND and not other.cells and not other.single
     assert defaults.cell("gfx000", "triton", "gemm") is None
     assert defaults.library("gfx000", "hipblaslt", "gemm") and not defaults.library(
         "gfx000", "ck", "gemm_mxfp8"
     )
+
+
+def test_a_default_cell_for_any_shape_takes_those_above_its_ranges_that_it_supports():
+    """TURBO's Cell on gfx950 runs above the shapes its manifest claims, not below them nor where its supports function
+    refuses: past the 32-bit offsets of its kernel, or not in blocks of 16."""
+    kernel_id, any_shape = defaults.cell("gfx950", "hip", "gemm_mxfp8")
+    assert any_shape
+
+    def call(m, n, k):
+        return dispatch_cells.Call("gfx950", "NT", "mxfp8_e4m3", (("m", m), ("n", n), ("k", k)))
+
+    assert dispatch_cells._supported(kernel_id, call(4096, 4096, 4096))
+    above = [call(32768, 256, 4096), call(256, 256, 32768), call(65536, 32768, 512), call(65520, 16, 65536)]
+    assert not any(dispatch_cells._supported(kernel_id, c) for c in above)
+    assert all(dispatch_cells._taken_above(kernel_id, c) for c in above)
+    below_or_refused = [
+        call(32768, 256, 256),
+        call(8, 32768, 4096),
+        call(32768, 200, 4096),
+        call(65536, 16, 65536),
+        call(16, 65536, 65536),
+        call(16, 16, 1 << 23),
+    ]
+    assert not any(dispatch_cells._taken_above(kernel_id, c) for c in below_or_refused)

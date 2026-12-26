@@ -107,8 +107,13 @@ The entries after this section are of `main`; the operators of the branch are in
   `REQUIRED_FORMS` for the other forms) for every layout, precision and form it claims; a required shape that a Cell
   does not take is recorded as such. `python -m primus_turbo.kernels evidence` answers per architecture (`-v`: per
   claim).
-- Auto-tune: a native Cell whose build fails is not built again in that process, and one warning says why. The TURBO
-  backend of MXFP8 `gemm_fp8` on gfx950 then runs the kernel compiled into the package, as without auto-tune.
+- Auto-tune: a native Cell whose build fails is not built again in that process, and one warning says why.
+- The TURBO backend of MXFP8 `gemm_fp8` on gfx950 runs the Cell `gemm/gfx950/mxfp8_nt_4wave_hip`, which is its kernel;
+  the copy compiled into the extension and its registered op `turbo_gemm_fp8` are gone. No code of a Cell is compiled
+  into the package: `python -m primus_turbo.kernels check` refuses `sources` in a Cell's manifest. Fixed: TURBO wrote
+  wrong values without an error when m × k or n × k was 2^32 bytes or more, or k 2^23 or more; it refuses those calls,
+  which fall back to hipBLASLt. It now also takes a transposed output, and no longer takes scales that are not
+  contiguous, which it read as if they were.
 - The dense GEMM's dispatch names no architecture and no Cell: what runs when nobody asks for anything else is in
   `primus_turbo/pytorch/ops/gemm/defaults/<arch>.py`, data only, one file per architecture. Making a Cell the default is a
   line there. The TRITON and FLYDSL backends of `gemm` and `gemm_fp8` are their Cells: what they take is what the

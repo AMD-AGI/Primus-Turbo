@@ -66,9 +66,10 @@ evidence`).
    Meta shape function.
 3. Call it as `torch.ops.primus_turbo_cpp_extension.<name>`.
 
-The templates of the CK and hipBLASLt launchers are components (`primus_turbo/common/hip`); a native
-kernel's source lives in its Cell, which lists its compile units under `sources` in its manifest, or
-builds a library of its own (`build:`): the install does both, and `setup.py` has no source list. Rebuild with
+The templates of the CK and hipBLASLt launchers are components (`primus_turbo/common/hip`), whose
+compile units (`sources` in `component.yaml`) the package's library is built from. A native kernel lives in
+its Cell, which builds a library of its own (`build:`) and is called through its entry, never from a binding:
+the install builds both, and `setup.py` has no source list. Rebuild with
 `GPU_ARCHS=<arch> pip install --no-build-isolation -e . -v`.
 
 ## After the change
