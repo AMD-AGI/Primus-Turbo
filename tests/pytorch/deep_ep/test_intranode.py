@@ -41,6 +41,7 @@ from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
     combine_v2_layout,
     dispatch_v2_layout,
 )
+from primus_turbo.pytorch.deep_ep.utils import DeferredRecvCounts
 from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
     _get_backend_instance,
     _resolve_backend_name,
@@ -260,6 +261,42 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
             assert torch.isfinite(combined_x).all(), "the worst-case tail reached the combine"
             assert torch.allclose(combined_x.float(), ref_x, rtol=2e-2, atol=2e-2)
             assert torch.allclose(combined_topk_weights, topk_weights)
+        dist.barrier()
+
+    @unittest.skipUnless(IS_GFX1250, "the FlyDSL runtime (gfx1250) defers the worst-case counts")
+    @skip_if_lt_x_gpu(2)
+    @parametrize("backend", GFX1250_VERSIONS)
+    def test_worst_case_dispatch_defers_the_counts(self, backend: str):
+        """A ``num_worst_tokens`` dispatch returns the per-expert counts as ``DeferredRecvCounts``: empty
+        to code that expects no counts, and after ``wait()`` the counts of the same dispatch without it."""
+        buffer = self._init_process(backend)
+        num_ranks = dist.group.WORLD.size()
+        num_tokens, hidden, num_topk, num_experts = 1024, 1024, 8, 128
+        torch.manual_seed(7 + self.rank)
+        for _ in range(4):
+            x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+            topk_idx = torch.topk(torch.rand((num_tokens, num_experts), device="cuda"), num_topk, dim=-1)[1]
+            topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
+            num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank, _ = buffer.get_dispatch_layout(
+                topk_idx, num_experts
+            )
+            counts = []
+            for num_worst_tokens in (0, num_tokens * num_ranks):
+                recv_x, _, recv_topk_weights, recv_counts, handle, _ = buffer.dispatch(
+                    x,
+                    num_tokens_per_rank=num_tokens_per_rank,
+                    is_token_in_rank=is_token_in_rank,
+                    num_tokens_per_expert=num_tokens_per_expert,
+                    topk_idx=topk_idx,
+                    topk_weights=topk_weights,
+                    num_worst_tokens=num_worst_tokens,
+                )
+                counts.append(recv_counts)
+                buffer.combine(recv_x, handle, topk_weights=recv_topk_weights)
+            counts, deferred = counts
+            assert isinstance(deferred, DeferredRecvCounts), type(deferred)
+            assert len(deferred) == 0 and deferred.numel() == 0
+            assert deferred.wait() == list(counts), (deferred.wait(), counts)
         dist.barrier()
 
     @unittest.skipUnless(IS_GFX1250, "both versions run on gfx1250 only")
