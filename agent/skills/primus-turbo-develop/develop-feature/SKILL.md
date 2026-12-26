@@ -67,8 +67,8 @@ evidence`).
 3. Call it as `torch.ops.primus_turbo_cpp_extension.<name>`.
 
 The templates of the CK and hipBLASLt launchers are components (`primus_turbo/common/hip`); a native
-kernel's source lives in its Cell, which lists its compile units under `sources` in its manifest: the
-build compiles what the manifests list, and `setup.py` has no source list. Rebuild with
+kernel's source lives in its Cell, which lists its compile units under `sources` in its manifest, or
+builds a library of its own (`build:`): the install does both, and `setup.py` has no source list. Rebuild with
 `GPU_ARCHS=<arch> pip install --no-build-isolation -e . -v`.
 
 ## After the change

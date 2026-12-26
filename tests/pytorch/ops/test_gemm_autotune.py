@@ -21,7 +21,6 @@ import pytest
 import torch
 
 import primus_turbo.pytorch as turbo
-from primus_turbo import kernels
 from primus_turbo.kernels import _build
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels import _tune_store as tune_store
@@ -41,8 +40,6 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("the GEMM Cells are validated for gfx950", allow_module_level=True)
 HIPBLASLT_CELL, HIPKITTENS = "gemm/gfx950/general_hipblaslt", "gemm/gfx950/bf16_nt_hipkittens"
 TRITON = "gemm/gfx950/bf16_persistent_triton"
-if _build.hipcc() is None and _build.built(kernels.by_id(HIPBLASLT_CELL)) is None:
-    pytest.skip("needs hipcc to build the native Cells, or a shipped build", allow_module_level=True)
 BF16 = PrecisionType.BF16_FP16_FP32
 _CHECKOUT = Path(__file__).resolve().parents[3]
 

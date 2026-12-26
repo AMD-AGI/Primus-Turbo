@@ -22,8 +22,9 @@ bench KERNEL_ID [--record]               the Cell's benchmark: every shape of it
                                          and timed beside its baselines; --record appends to results.jsonl.
                                          It and run --bench wait for other benchmarks on the GPU (--wait
                                          SECONDS) and refuse a GPU in use (--allow-busy)
-build [KERNEL_ID ...] [--force]          compile the native code of the named Cells (default: every
-                                         Cell with a build step) into the build cache
+build [KERNEL_ID ...]                    compile the native code of the named Cells (default: every
+                                         Cell with a build step) into <cell>/_built, as installing the
+                                         package does: after an edit of a native Cell in a checkout
 """
 
 import argparse
@@ -51,8 +52,7 @@ def _build_command(args) -> int:
     failed = 0
     for cell in cells:
         try:
-            into = cell.path / _build.PREBUILT if args.into_package else None
-            print(f"{cell.kernel_id}: {_build.build(cell, force=args.force, into=into)}")
+            print(f"{cell.kernel_id}: {_build.build(cell)}")
         except _build.BuildError as e:
             failed += 1
             print(e, file=sys.stderr)
@@ -272,12 +272,6 @@ def main(argv=None) -> int:
     showing.add_argument("-v", "--verbose", action="store_true", help="every claim, however many")
     building = commands.add_parser("build", help="compile the native code of Cells")
     building.add_argument("kernel_id", nargs="*")
-    building.add_argument(
-        "--force", action="store_true", help="build again and use that build; the one before stays on disk"
-    )
-    building.add_argument(
-        "--into-package", action="store_true", help="write to <cell>/_built, to ship the build"
-    )
     for name, what in (("explain", "which configuration a shape runs"), ("run", "check and time one shape")):
         one = commands.add_parser(name, help=what)
         one.add_argument("kernel_id")

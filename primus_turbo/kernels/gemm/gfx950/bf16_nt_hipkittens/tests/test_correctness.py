@@ -8,9 +8,10 @@
 
     pytest --import-mode=importlib primus_turbo/kernels/gemm/gfx950/bf16_nt_hipkittens
 
-Needs one gfx950 GPU and torch, and either a shipped build of the Cell or hipcc and the
-3rdparty/hipkittens submodule (the library is then built on first use); skipped with the reason
-otherwise.
+Needs one gfx950 GPU and torch; skipped with the reason otherwise. The Cell's library is built
+with the package; after an edit, in a checkout:
+
+    python -m primus_turbo.kernels build gemm/gfx950/bf16_nt_hipkittens
 """
 
 import ctypes
@@ -31,11 +32,6 @@ from primus_turbo.kernels.gemm._harness import gemm as harness  # noqa: E402
 
 KERNEL = "gemm/gfx950/bf16_nt_hipkittens"
 CELL = kernels.by_id(KERNEL)
-_HEADERS = CELL.root.parent / "3rdparty" / "hipkittens" / "include" / "cdna4" / "includes.cuh"
-if _build.built(CELL) is None and (_build.hipcc() is None or not _HEADERS.is_file()):
-    pytest.skip(
-        "needs a build of the Cell, or hipcc and the 3rdparty/hipkittens submodule", allow_module_level=True
-    )
 
 LAYOUT, PRECISION = "NT", "bf16"
 gemm_nt = kernels.entry(KERNEL)

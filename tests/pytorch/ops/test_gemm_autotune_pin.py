@@ -182,14 +182,14 @@ def test_a_call_its_cells_do_not_take_is_refused_with_the_reason(ran, backend, k
 
 
 @gfx950
-def test_a_cell_that_cannot_be_built_here_is_named_as_the_reason(ran, monkeypatch):
+def test_a_cell_that_is_not_built_is_named_as_the_reason(ran, monkeypatch):
     from primus_turbo import kernels
 
     monkeypatch.setattr(kernels, "available", lambda cell: False)
     dispatch_cells.set_kernel_cells(None)  # forget the candidates found so far
     pin(BackendType.HIPKITTENS)
     said = refused(ValueError, *operands(), trans_b=True)
-    assert f"{HIPKITTENS}: its native code is not built and cannot be built here" in said
+    assert f"{HIPKITTENS}: its native code is not built for its current source" in said
     assert ran == []
 
 

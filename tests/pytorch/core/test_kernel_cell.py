@@ -10,8 +10,6 @@ temporary directory; none of them is a kernel."""
 
 import json
 import os
-import select
-import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -266,6 +264,10 @@ def test_unreadable_manifests_are_rejected(tmp_path):
 def test_a_cell_holds_real_files_only(tmp_path):
     path = make_cell(tmp_path)
     other = make_cell(tmp_path, "gemm/gfx950/other")
+    built = path / "_built" / "0123456789abcdef"
+    built.mkdir(parents=True)
+    (built / "libentry.so").symlink_to(other / "src" / "entry.py")
+    kernels.load(path, tmp_path)  # what its build wrote is not the Cell's own
     (path / "src" / "shared.py").symlink_to(other / "src" / "entry.py")
     with pytest.raises(CellError, match="symlink src/shared.py"):
         kernels.load(path, tmp_path)
@@ -1610,7 +1612,6 @@ def test_the_cells_of_the_repository_are_valid():
 
 # ---- several layouts, the build tool -----------------------------------------------------------
 
-import primus_turbo.common.envs as envs  # noqa: E402
 from primus_turbo.kernels import BuildError, _build  # noqa: E402
 
 LAYOUT_ENTRIES = {
@@ -1657,55 +1658,40 @@ def _native_cell(root, build, name="built", **changes):
     return kernels.load(make_cell(root, f"gemm/gfx950/{name}", files=files, **changes), root)
 
 
-@pytest.fixture
-def cache(tmp_path, monkeypatch):
-    monkeypatch.setenv(_build.CACHE_ENV, str(tmp_path / "cache"))
-    envs.reset_cache(_build.CACHE_ENV)
-    yield tmp_path / "cache"
-    envs.reset_cache(_build.CACHE_ENV)
-
-
-def test_build_runs_in_the_cell_and_is_cached_by_source(tmp_path, cache):
+def test_build_runs_in_the_cell_and_publishes_into_it(tmp_path):
     counter = tmp_path / "runs"
     cell = _native_cell(
         tmp_path, [f"echo run >> {counter}", 'cp src/k.c "$OUT/copy.c"', 'echo "$ARCH_FLAGS" > "$OUT/arch"']
     )
-    assert _build.built(cell) is None
+    assert _build.built(cell) is None and not kernels.available(cell)
     out = _build.build(cell)
-    assert out.is_relative_to(cache / "gemm" / "gfx950" / "built") and _build.built(cell) == out
+    assert out == cell.path / _build.PREBUILT / _build.build_key(cell) and _build.built(cell) == out
+    assert kernels.available(cell)
     assert (out / "copy.c").read_text() == "int answer(void) { return 42; }\n"
     assert (out / "arch").read_text().strip() == "--offload-arch=gfx950"
     info = json.loads((out / _build.INFO).read_text())
     assert info["kernel"] == "gemm/gfx950/built" and info["source"] == _build.source_hash(cell)
-    assert _build.build(cell) == out and counter.read_text().count("run") == 1  # cached
-    forced = _build.build(cell, force=True)  # another directory, and the current build from now on
-    assert forced != out and forced.parent == out.parent and counter.read_text().count("run") == 2
-    assert _build.build(cell) == forced == _build.built(cell) and counter.read_text().count("run") == 2
+    assert _build.build(cell) == out and counter.read_text().count("run") == 1  # one build per key
+    assert _cell.check(tmp_path) == []  # the build is not a stray file of the Cell
     (cell.path / "src" / "k.c").write_text("int answer(void) { return 43; }\n")
-    again = _build.build(cell)  # the source changed: another build, the old one untouched
-    assert again != out and (out / "copy.c").read_text() != (again / "copy.c").read_text()
+    assert _build.built(cell) is None and not kernels.available(cell)  # nothing builds it on the way
+    again = _build.build(cell)
+    assert again != out and counter.read_text().count("run") == 2
+    assert list((cell.path / _build.PREBUILT).iterdir()) == [again]  # the build of the other key is removed
 
 
-def test_a_failed_build_reports_the_log_and_publishes_nothing(tmp_path, cache):
+def test_a_failed_build_reports_the_log_and_publishes_nothing(tmp_path):
     cell = _native_cell(tmp_path, ["echo compiling", "echo the-error-text >&2; exit 3", "echo never"])
     with pytest.raises(BuildError, match="exit 3") as error:
         _build.build(cell)
     assert "the-error-text" in str(error.value) and "never" not in str(error.value).split("$ echo never")[-1]
     assert _build.built(cell) is None
-    assert not any((cache / "gemm" / "gfx950" / "built").iterdir())  # no partial directory is left
+    assert not any((cell.path / _build.PREBUILT).iterdir())  # no partial directory is left
     with pytest.raises(BuildError, match="no build step"):
         _build.build(kernels.load(make_cell(tmp_path, "gemm/gfx950/python_only"), tmp_path))
 
 
-def test_a_build_shipped_in_the_package_is_used_before_the_cache(tmp_path, cache):
-    cell = _native_cell(tmp_path, 'touch "$OUT/libk.so"')
-    shipped = _build.build(cell, into=cell.path / _build.PREBUILT)
-    assert shipped.parent == cell.path / _build.PREBUILT and _build.built(cell) == shipped
-    assert not cache.exists()
-    assert _cell.check(tmp_path) == []  # the shipped build is not a stray file of the Cell
-
-
-def test_the_build_command_builds_cells_and_reports_failures(tmp_path, cache, capsys):
+def test_the_build_command_builds_cells_and_reports_failures(tmp_path, capsys):
     _native_cell(tmp_path, 'touch "$OUT/libk.so"', name="good")
     _native_cell(tmp_path, "exit 1", name="bad")
     make_cell(tmp_path, "gemm/gfx950/python_only")
@@ -1715,8 +1701,12 @@ def test_the_build_command_builds_cells_and_reports_failures(tmp_path, cache, ca
     assert "1 built, 1 failed" in capsys.readouterr().out
 
 
-def test_a_native_entry_is_built_and_loaded(tmp_path, cache):
+def test_a_native_entry_is_loaded_from_its_build_and_never_built_on_the_way(tmp_path):
     cell = _native_cell(tmp_path, f'{_compiler()} -shared -fPIC src/k.c -o "$OUT/libk.so"')
+    with pytest.raises(BuildError, match="python -m primus_turbo.kernels build gemm/gfx950/built"):
+        _build.library(cell, "libk.so")
+    assert _build.built(cell) is None
+    _build.build(cell)
     library = _build.library(cell, "libk.so")
     assert library.answer() == 42 and _build.library(cell, "libk.so") is library
     with pytest.raises(BuildError, match="not a file of its build output"):
@@ -1725,6 +1715,16 @@ def test_a_native_entry_is_built_and_loaded(tmp_path, cache):
         _build.entry(cell, "other")
     with pytest.raises(BuildError, match="src/bind.py"):  # the Cell binds its own C function
         _build.entry(cell)
+
+
+def test_a_process_keeps_the_library_it_loaded_and_loads_the_next_build(tmp_path):
+    cell = _native_cell(tmp_path, f'{_compiler()} -shared -fPIC src/k.c -o "$OUT/libk.so"')
+    first = _build.build(cell)
+    loaded = _build.library(cell, "libk.so")
+    (cell.path / "src" / "k.c").write_text("int answer(void) { return 43; }\n")
+    _build.build(cell)
+    assert not first.exists()  # the files of the first build are removed, not what was loaded from them
+    assert _build.library(cell, "libk.so").answer() == 43 and loaded.answer() == 42
 
 
 def test_importing_the_tools_imports_no_framework():
@@ -1738,16 +1738,19 @@ def test_importing_the_tools_imports_no_framework():
     assert out.stdout.split() == ["False", "False"], out.stderr[-500:]
 
 
-def test_a_shipped_build_is_found_whatever_the_compiler(tmp_path, cache, monkeypatch):
+def test_a_build_is_found_whatever_the_compiler(tmp_path, monkeypatch):
     cell = _native_cell(tmp_path, 'touch "$OUT/libk.so"')
-    shipped = _build.build(cell, into=cell.path / _build.PREBUILT)
+    out = _build.build(cell)
     monkeypatch.setattr(_build, "toolchain", lambda: "another compiler, or none")
-    assert _build.built(cell) == shipped  # an installed package runs where it was not built
+    monkeypatch.setattr(_build, "hipcc", lambda: None)
+    assert _build.built(cell) == out and kernels.available(
+        cell
+    )  # an installed package runs where it was not built
     (cell.path / "src" / "k.c").write_text("int answer(void) { return 43; }\n")
     assert _build.built(cell) is None  # but never for another source
 
 
-def test_the_build_key_covers_what_comes_from_outside_the_cell(tmp_path, cache, monkeypatch):
+def test_the_build_key_covers_what_comes_from_outside_the_cell(tmp_path, monkeypatch):
     root = tmp_path / "primus_turbo"
     root.mkdir()
     headers = tmp_path / "3rdparty" / "lib" / "include"
@@ -1778,21 +1781,20 @@ def test_the_build_key_covers_what_comes_from_outside_the_cell(tmp_path, cache, 
         assert key not in keys
         keys.add(key)
 
-    shipped = _build.build(cell, into=path / _build.PREBUILT)
-    assert _build.built(cell) == shipped
+    assert _build.built(cell) == first
     (headers / "k.h").write_text("#define K 2\n")
     changed()
-    assert _build.built(cell) is None  # neither the shipped nor the cached build is of these headers
+    assert _build.built(cell) is None  # the build is not of these headers
     (rocm / ".info" / "version").write_text("10.2.0\n")
     changed()
     monkeypatch.setenv("HIPCC_COMPILE_FLAGS_APPEND", "-O1")
     changed()
-    # without the third-party sources (an installed package) the shipped build is the one there is
+    # without the third-party sources (an installed package) the build is the one there is
     (headers / "k.h").unlink()
     assert _build.third_party(cell) == {"lib/include": None}
-    assert _build.built(cell) == shipped and kernels.available(cell)
+    assert _build.built(cell) == first and kernels.available(cell)
     _build.shutil.rmtree(path / _build.PREBUILT)
-    monkeypatch.setenv("HIPCC", sys.executable)  # some compiler, but nothing to compile
+    monkeypatch.setenv("HIPCC", sys.executable)  # a compiler makes no Cell available
     assert not kernels.available(cell)
     assert kernels.available(kernels.load(make_cell(root, "gemm/gfx950/python_only"), root))
 
@@ -1817,294 +1819,61 @@ def _cell_with_header(tmp_path, build, monkeypatch):
     return kernels.load(path, tmp_path / "primus_turbo"), header
 
 
-def test_an_edited_third_party_header_is_another_build_in_the_same_process(tmp_path, cache, monkeypatch):
-    """What a long-lived process sees: no restart, no force and no cache cleared by hand."""
+def test_an_edited_third_party_header_needs_another_build(tmp_path, monkeypatch):
+    """What a long-lived process sees: no restart and nothing cleared by hand, and no build on the way."""
     runs = tmp_path / "runs"
     command = f'{_compiler()} -shared -fPIC -I"$THIRD_PARTY/lib/include" src/k.c -o "$OUT/libk.so"'
     cell, header = _cell_with_header(tmp_path, [command, f"echo run >> {runs}"], monkeypatch)
     first, key = _build.build(cell), _build.build_key(cell)
     assert _build.library(cell, "libk.so").answer() == 1
     assert _build.build_key(cell) == key and _build.build(cell) == first == _build.built(cell)
-    assert runs.read_text().count("run") == 1  # nothing changed: the cached build
+    assert runs.read_text().count("run") == 1  # nothing changed: the same build
 
     stat = header.stat()
     header.write_text("#define K 2\n")
     os.utime(header, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # the content counts, not size or time
-    assert _build.build_key(cell) != key and _build.built(cell) is None
-    assert _build.library(cell, "libk.so").answer() == 2  # an ordinary build, on demand
+    edited = _build.build_key(cell)
+    assert edited != key and _build.built(cell) is None
+    with pytest.raises(BuildError, match="not built for its current source"):
+        _build.library(cell, "libk.so")
     second = _build.build(cell)
     assert second != first and _build.built(cell) == second and runs.read_text().count("run") == 2
-
-    header.write_text("#define K 1\n")  # the old content again is the old build
-    assert _build.build_key(cell) == key and _build.build(cell) == first
-    assert _build.library(cell, "libk.so").answer() == 1 and runs.read_text().count("run") == 2
+    assert _build.library(cell, "libk.so").answer() == 2
     (header.parent / "more.h").write_text("")  # a file that appears, and one that goes
     more = _build.build_key(cell)
     (header.parent / "more.h").rename(header.parent / "other.h")
-    assert len({key, more, _build.build_key(cell)}) == 3
+    assert len({edited, more, _build.build_key(cell)}) == 3
 
 
-def test_a_third_party_file_that_a_build_names_counts_like_a_directory(tmp_path, cache, monkeypatch):
+def test_a_third_party_file_that_a_build_names_counts_like_a_directory(tmp_path, monkeypatch):
     cell, header = _cell_with_header(
         tmp_path, 'cp "$THIRD_PARTY/lib/include/k.h" "$OUT/libk.so"', monkeypatch
     )
     first = _build.build(cell)
     assert set(_build.third_party(cell)) == {"lib/include/k.h"} and kernels.available(cell)
+    content = (first / "libk.so").read_text()
     header.write_text("#define K 2\n")
-    assert (_build.build(cell) / "libk.so").read_text() == "#define K 2\n" != (first / "libk.so").read_text()
+    assert (_build.build(cell) / "libk.so").read_text() == "#define K 2\n" != content
     header.unlink()
     assert _build.third_party(cell) == {"lib/include/k.h": None}
 
 
-def test_a_build_reads_the_third_party_sources_once(tmp_path, cache, monkeypatch):
+def test_a_build_reads_the_third_party_sources_once(tmp_path, monkeypatch):
     """The key, the search and the metadata are of one reading, also when the sources change meanwhile."""
     edit = 'cd "$THIRD_PARTY/lib/include"; echo "#define K 2" > k.h; touch "$OUT/libk.so"'
     cell, header = _cell_with_header(tmp_path, edit, monkeypatch)
     before, key = _build.third_party(cell), _build.build_key(cell)
     read, tree_hash = [], _build._tree_hash
     monkeypatch.setattr(_build, "_tree_hash", lambda d: (read.append(d), tree_hash(d))[1])
-    for force in (False, True):
-        header.write_text("#define K 1\n")
-        read.clear()
-        out = _build.build(cell, force=force)
-        assert read == [header.parent]
-        info = json.loads((out / _build.INFO).read_text())
-        assert info["key"] == key and info["external"]["third_party"] == before
-        assert _build.built(cell) is None  # the header is another one by now
+    out = _build.build(cell)
+    assert read == [header.parent]
+    info = json.loads((out / _build.INFO).read_text())
+    assert info["key"] == key and info["external"]["third_party"] == before
+    assert _build.built(cell) is None  # the header is another one by now
     for query in (_build.built, _build.available, _build.build_key):
         read.clear()
         query(cell)
         assert read == [header.parent], query
-
-
-# ---- the build tool: what a reader of a build sees while another one is made ----
-
-
-def _versioned_cell(tmp_path, name="built", before="true"):
-    """A Cell whose library answers with the number in the file ``version``. The build key does not know
-    that file, so builds of one key can be told apart. ``before`` is a command that runs first."""
-    version, runs = tmp_path / f"{name}.version", tmp_path / f"{name}.runs"
-    version.write_text("1")
-    compiled = f'{_compiler()} -shared -fPIC -DVERSION="$(cat {version})" src/k.c -o "$OUT/libk.so"'
-    cell = _native_cell(tmp_path, [f"echo run >> {runs}", before, compiled], name=name)
-    (cell.path / "src" / "k.c").write_text("int answer(void) { return VERSION; }\n")
-    return cell, version, lambda: runs.read_text().count("run")
-
-
-class _Gate:
-    """A point in a build command where the test decides what happens next, while the file ``slow``
-    exists. The command says that it is there and waits; both ways are pipes, so nothing here depends
-    on how long anything takes."""
-
-    def __init__(self, directory):
-        here, go, self.slow = (directory / name for name in ("gate.here", "gate.go", "slow"))
-        self.fds = []
-        for fifo in (here, go):
-            os.mkfifo(fifo)
-            self.fds.append(os.open(fifo, os.O_RDWR | os.O_NONBLOCK))  # both ends: opening never waits
-        wait = f"echo here > {here}; read -r answer < {go}; test $answer = go"
-        self.command = f"if [ -e {self.slow} ]; then {wait}; fi"
-
-    def reached(self):
-        assert select.select([self.fds[0]], [], [], 120)[0], "the build did not reach the gate"
-        os.read(self.fds[0], 64)
-
-    def answer(self, word="go"):
-        os.write(self.fds[1], f"{word}\n".encode())
-
-
-@pytest.fixture
-def gate(tmp_path):
-    gate = _Gate(tmp_path)
-    yield gate
-    for fd in gate.fds:
-        os.close(fd)
-
-
-class _Process:
-    """Another Python process with the Cells of ``root``, which runs one line of code when it is told to
-    and returns what that line prints."""
-
-    PROGRAM = """
-import ctypes, fcntl, json, sys
-from pathlib import Path
-from primus_turbo import kernels
-from primus_turbo.kernels import _build
-
-def cell(name):
-    return kernels.load(Path(sys.argv[1]) / "kernels/gemm/gfx950" / name, Path(sys.argv[1]))
-
-flock = fcntl.flock
-def announced(fd, operation):  # says when it has to wait for the lock
-    try:
-        flock(fd, operation | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print('"waiting"', flush=True)
-        flock(fd, operation)
-fcntl.flock = announced
-
-for line in sys.stdin:
-    try:
-        exec("result = " + line)
-    except Exception as e:
-        result = f"{type(e).__name__}"
-    print(json.dumps(result, default=str), flush=True)
-"""
-
-    def __init__(self, root):
-        self.process = subprocess.Popen(
-            [sys.executable, "-c", self.PROGRAM, str(root)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            cwd=Path(primus_turbo.__file__).parents[1],
-            start_new_session=True,  # to kill it with the commands it started
-        )
-
-    def tell(self, line):
-        self.process.stdin.write(line + "\n")
-        self.process.stdin.flush()
-
-    def hear(self):
-        assert select.select([self.process.stdout], [], [], 120)[0], "no answer from the process"
-        return json.loads(self.process.stdout.readline())
-
-    def ask(self, line):
-        self.tell(line)
-        return self.hear()
-
-    def kill(self):
-        os.killpg(self.process.pid, signal.SIGKILL)
-        self.process.wait(timeout=120)
-
-
-@pytest.fixture
-def process(tmp_path, cache):
-    """Start processes that share the Cells and the cache of the test."""
-    started = []
-
-    def start():
-        started.append(_Process(tmp_path))
-        return started[-1]
-
-    yield start
-    for one in started:
-        if one.process.poll() is None:
-            one.kill()
-        one.process.stdin.close()
-        one.process.stdout.close()
-
-
-ANSWER = '_build.library(cell("built"), "libk.so").answer()'
-
-
-def test_a_reader_keeps_its_build_and_a_new_query_gets_the_forced_one(tmp_path, cache, process):
-    cell, version, runs = _versioned_cell(tmp_path)
-    reader, user = process(), process()
-    old = Path(reader.ask('_build.build(cell("built"))'))  # has the path, and has loaded nothing
-    assert user.ask(ANSWER) == 1  # has loaded it
-    version.write_text("2")
-    new = _build.build(cell, force=True)
-    assert new != old and _build.built(cell) == new and runs() == 2
-    assert reader.ask(f'ctypes.CDLL("{old}/libk.so").answer()') == 1  # loaded only now
-    assert reader.ask(ANSWER) == 2 and user.ask(ANSWER) == 2  # a query after the switch, in every process
-    assert process().ask(ANSWER) == 2 and runs() == 2
-
-
-def test_a_process_loads_each_forced_build_and_keeps_what_it_had(tmp_path, cache):
-    cell, version, runs = _versioned_cell(tmp_path)
-    libraries = [_build.library(cell, "libk.so")]
-    for number in ("2", "3"):
-        version.write_text(number)
-        _build.build(cell, force=True)
-        libraries.append(_build.library(cell, "libk.so"))
-        assert _build.library(cell, "libk.so") is libraries[-1]  # loaded once
-    assert [library.answer() for library in libraries] == [1, 2, 3] and runs() == 3
-
-
-def test_during_a_forced_build_the_build_before_is_the_current_one(tmp_path, cache, process, gate):
-    cell, version, runs = _versioned_cell(tmp_path, before=gate.command)
-    first = _build.build(cell)
-    gate.slow.touch()
-    version.write_text("2")
-    builder = process()
-    builder.tell('_build.build(cell("built"), force=True)')
-    gate.reached()
-    assert _build.built(cell) == first == _build.build(cell)  # and an ordinary build does not wait for it
-    assert _build.library(cell, "libk.so").answer() == 1
-    gate.answer()
-    forced = Path(builder.hear())
-    assert _build.built(cell) == forced != first
-    assert _build.library(cell, "libk.so").answer() == 2 and runs() == 2
-
-
-@pytest.mark.parametrize("ends", ["fails", "is killed"])
-@pytest.mark.parametrize("place", ["cache", "package"])
-def test_a_forced_build_that_does_not_finish_changes_nothing(tmp_path, cache, process, gate, ends, place):
-    cell, version, runs = _versioned_cell(tmp_path, before=gate.command)
-    first = _build.build(cell, into=cell.path / _build.PREBUILT if place == "package" else None)
-    assert _build.library(cell, "libk.so").answer() == 1
-    gate.slow.touch()
-    version.write_text("2")
-    builder = process()
-    builder.tell('_build.build(cell("built"), force=True)')
-    gate.reached()
-    if ends == "fails":
-        gate.answer("stop")
-        assert builder.hear() == "BuildError"
-    else:
-        builder.kill()  # no chance to clean up: what it wrote stays, and is nobody's build
-    gate.slow.unlink()
-    assert _build.build(cell) == _build.built(cell) == first and runs() == 2  # a cache hit
-    assert _build.library(cell, "libk.so").answer() == 1 and process().ask(ANSWER) == 1
-    after = _build.build(cell, force=True)  # and nothing is in the way of the next one
-    assert _build.built(cell) == after != first and process().ask(ANSWER) == 2
-
-
-def test_a_forced_build_is_the_current_one_where_the_package_ships_one(tmp_path, cache, process):
-    cell, version, runs = _versioned_cell(tmp_path)
-    shipped = _build.build(cell, into=cell.path / _build.PREBUILT)
-    assert _build.library(cell, "libk.so").answer() == 1 and _build.build(cell) == shipped and runs() == 1
-    version.write_text("2")
-    forced = _build.build(cell, force=True)
-    assert forced.is_relative_to(cache) and _build.built(cell) == forced == _build.build(cell) and runs() == 2
-    assert _build.library(cell, "libk.so").answer() == 2 and process().ask(ANSWER) == 2 and runs() == 2
-    # the last forced build counts, wherever it was put
-    version.write_text("3")
-    packaged = _build.build(cell, force=True, into=cell.path / _build.PREBUILT)
-    assert packaged.parent == shipped.parent and _build.built(cell) == packaged and runs() == 3
-    assert _build.build(cell, into=cell.path / _build.PREBUILT) == packaged  # what a package would ship
-    assert _build.library(cell, "libk.so").answer() == 3 and process().ask(ANSWER) == 3
-    # a forced build is of its source: after an edit there is no build again
-    (cell.path / "src" / "k.c").write_text("int answer(void) { return 10 * VERSION; }\n")
-    assert _build.built(cell) is None and _build.library(cell, "libk.so").answer() == 30
-
-
-def test_two_processes_that_need_one_build_make_it_once(tmp_path, cache, process, gate):
-    gate.slow.touch()
-    cell, version, runs = _versioned_cell(tmp_path, before=gate.command)
-    first, second = process(), process()
-    first.tell('_build.build(cell("built"))')
-    gate.reached()
-    second.tell('_build.build(cell("built"))')
-    assert second.hear() == "waiting"
-    gate.answer()
-    assert first.hear() == second.hear() == str(_build.built(cell)) and runs() == 1
-
-
-def test_a_build_waits_for_no_other_cell_and_no_other_key(tmp_path, cache, process, gate):
-    cell, _, _ = _versioned_cell(tmp_path, before=gate.command)
-    _versioned_cell(tmp_path, name="other")
-    gate.slow.touch()
-    slow, quick = process(), process()
-    slow.tell('_build.build(cell("built"))')
-    gate.reached()
-    gate.slow.unlink()
-    assert quick.ask('_build.library(cell("other"), "libk.so").answer()') == 1
-    (cell.path / "src" / "k.c").write_text("int answer(void) { return 10 * VERSION; }\n")
-    assert quick.ask(ANSWER) == 10  # the same Cell, from another source
-    gate.answer()
-    assert Path(slow.hear()).is_dir()
 
 
 def passing(cell, claim=None):

@@ -301,6 +301,7 @@ def validate(manifest, path, root=PACKAGE_ROOT):
             for n in dirnames + filenames
             if os.path.islink(os.path.join(dirpath, n))
         ]
+        dirnames[:] = [d for d in dirnames if d != "_built"]
     errors += _entry_errors(manifest, path) + _build_errors(manifest)
     errors += _sources_errors(manifest, path, "Cell", inside="src")
     harness = manifest.get("harness")

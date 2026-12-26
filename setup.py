@@ -123,33 +123,37 @@ def kernel_cell_package_data():
 
 
 def build_kernel_cells(offload_arch_list):
-    """With PRIMUS_TURBO_BUILD_KERNEL_CELLS=1, compile the native Kernel Cells of the build's
-    architectures into <cell>/_built, to ship them; the package_data patterns of what was built.
-
-    Off by default: a native Cell otherwise compiles on first use, into the user's cache. A Cell
-    that does not build is reported and left out; it never fails the install.
+    """Compile the native Kernel Cells of the build's architectures, each by the ``build`` commands of
+    its manifest, into <cell>/_built, which the package ships; the package_data patterns of what was
+    built. Nothing compiles a Cell after the install, so a Cell that does not build fails it. The
+    Cells build in parallel (MAX_JOBS of them, else one per CPU); a build of the same key is kept.
     """
-    if os.environ.get("PRIMUS_TURBO_BUILD_KERNEL_CELLS", "0").strip().lower() not in ("1", "true", "on"):
-        return []
-    try:
-        from primus_turbo.kernels import _build, _cell
+    from concurrent.futures import ThreadPoolExecutor
 
-        archs = {flag.split("=", 1)[1] for flag in offload_arch_list if flag.startswith("--offload-arch=")}
-        cells = [c for c in _cell.discover()[0] if _build.steps(c) and set(c.archs) <= archs]
-    except Exception as e:  # noqa: BLE001 -- optional: never fail the install
-        print(f"[Primus-Turbo Setup] WARNING: Kernel Cells not built: {type(e).__name__}: {e}")
+    from primus_turbo.kernels import _build, _cell
+
+    archs = {flag.split("=", 1)[1] for flag in offload_arch_list if flag.startswith("--offload-arch=")}
+    cells = [c for c in _cell.discover()[0] if _build.steps(c) and set(c.archs) <= archs]
+    if not cells:
         return []
-    built = []
-    for cell in cells:
+
+    def build(cell):
         try:
-            out = _build.build(cell, into=cell.path / _build.PREBUILT)
-            print(f"[Primus-Turbo Setup] Kernel Cell {cell.kernel_id}: {out}")
-            built.append(f"{out.relative_to(cell.root).as_posix()}/*")  # not an earlier build beside it
-        except Exception as e:  # noqa: BLE001 -- optional: never fail the install
-            print(
-                f"[Primus-Turbo Setup] WARNING: Kernel Cell {cell.kernel_id} not built: {type(e).__name__}: {e}"
-            )
-    return built
+            return _build.build(cell), None
+        except _build.BuildError as e:
+            return None, e
+
+    workers = min(len(cells), int(os.getenv("MAX_JOBS") or os.cpu_count() or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(build, cells))
+    failed = [str(error) for _, error in results if error is not None]
+    if failed:
+        raise RuntimeError("[Primus-Turbo Setup] Kernel Cells do not build:\n\n" + "\n\n".join(failed))
+    patterns = []
+    for cell, (out, _) in zip(cells, results):
+        print(f"[Primus-Turbo Setup] Kernel Cell {cell.kernel_id}: {out}")
+        patterns.append(f"{out.relative_to(cell.root).as_posix()}/*")
+    return patterns
 
 
 def native_include_dirs():
