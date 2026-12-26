@@ -722,6 +722,202 @@ __launch_bounds__(kNumThreads, 4) __global__
     }
 }
 
+// gfx1250 register-resident forms (hidden_int4 == kNumThreads * kPacks, no scaling factors): a
+// block owns one token and holds its packs (permute) or fp32 partial sums (unpermute) in registers.
+// Each wave loads up to warpSize of the token's row indices with one vector load and reads them one
+// at a time with readlane, so every row index is wave-uniform (scalar) and no store or load waits
+// on it. Before the first wait, a block issues every load that does not need num_dispatched_tokens:
+// the count, the token's routed-row count and row indices, its packs (permute) and probs columns.
+template <int kNumThreads, int kPacks, typename prob_t>
+__launch_bounds__(kNumThreads) __global__
+    void permute_kernel_reg(const int4 *tokens, int4 *permuted_tokens, const prob_t *probs,
+                            prob_t *permuted_probs, const int *row_id_map,
+                            const int *num_dispatched_tokens_ptr, int max_num_dispatched_tokens,
+                            int pad_multiple, int num_local_experts, int probs_stride) {
+    constexpr int hidden_int4 = kNumThreads * kPacks;
+    const int     tid         = static_cast<int>(threadIdx.x);
+    const int     lane        = tid % warpSize;
+    const int     token_id    = static_cast<int>(blockIdx.x);
+    const int     E           = num_local_experts;
+    const int     row_stride  = 2 * E + 1;
+    const int4    zero4       = make_int4(0, 0, 0, 0);
+
+    // Padding tokens (token_id >= num_dispatched_tokens) use the rows stored after all
+    // max_num_dispatched_tokens token rows; the token's own row is loaded first and replaced for
+    // them.
+    const int *row               = row_id_map + static_cast<int64_t>(token_id) * row_stride;
+    const int  actual_dispatched = *num_dispatched_tokens_ptr;
+    int        n_routed          = row[2 * E];
+    int        dst0              = lane < row_stride ? row[lane] : 0;
+    const int  col0              = (probs != nullptr && lane < E) ? row[E + lane] : 0;
+    int4       v[kPacks];
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p)
+        v[p] = token_id < max_num_dispatched_tokens
+                   ? __ldg(tokens + static_cast<int64_t>(token_id) * hidden_int4 + p * kNumThreads +
+                           tid)
+                   : zero4;
+    if (token_id >= actual_dispatched + pad_multiple)
+        return;
+    const bool is_padding_token = token_id >= actual_dispatched;
+    if (is_padding_token) {
+        row = row_id_map +
+              static_cast<int64_t>(max_num_dispatched_tokens + (token_id - actual_dispatched)) *
+                  row_stride;
+        n_routed = row[2 * E];
+        dst0     = lane < row_stride ? row[lane] : 0;
+#pragma unroll
+        for (int p = 0; p < kPacks; ++p)
+            v[p] = zero4;
+    }
+    // wave 0's lanes load the routed probs now and write them after the rows
+    prob_t prob0{};
+    if (probs != nullptr && !is_padding_token && tid < warpSize && lane < n_routed)
+        prob0 = probs[token_id * probs_stride + col0];
+
+    for (int base = 0; base < n_routed; base += warpSize) {
+        const int dsts = base == 0 ? dst0 : (base + lane < n_routed ? row[base + lane] : 0);
+        const int cnt  = min(static_cast<int>(warpSize), n_routed - base);
+        for (int i = 0; i < cnt; ++i) {
+            const int     dst_row = __builtin_amdgcn_readlane(dsts, i);
+            const bool    live    = dst_row > 0;
+            const int64_t r       = live ? dst_row - 1 : -dst_row - 1;
+            int4         *out     = permuted_tokens + r * hidden_int4 + tid;
+#pragma unroll
+            for (int p = 0; p < kPacks; ++p)
+                st_nt_int4(out + p * kNumThreads, live ? v[p] : zero4);
+        }
+    }
+
+    if (probs != nullptr && tid < warpSize) {
+        for (int idx = lane; idx < n_routed; idx += warpSize) {
+            const int dst_row = idx < warpSize ? dst0 : row[idx];
+            prob_t    pv      = prob0;
+            if (idx >= warpSize)
+                pv = is_padding_token ? prob_t{0} : probs[token_id * probs_stride + row[E + idx]];
+            permuted_probs[dst_row > 0 ? dst_row - 1 : -dst_row - 1] = dst_row > 0 ? pv : prob_t{0};
+        }
+    }
+}
+
+// kInFlight source rows are loaded before they are summed; the sum runs over the token's rows in
+// row_id_map order, as unpermute_kernel's.
+template <int kNumThreads, int kPacks, int kInFlight, typename dtype_t, typename prob_t>
+__launch_bounds__(kNumThreads) __global__
+    void unpermute_kernel_reg(const int4 *permuted_tokens, int4 *tokens,
+                              const prob_t *permuted_probs, prob_t *probs, const int *row_id_map,
+                              const int *num_dispatched_tokens_ptr, int num_local_experts,
+                              int probs_stride) {
+    constexpr int num_eles_per_pack = sizeof(int4) / sizeof(dtype_t);
+    constexpr int hidden_int4       = kNumThreads * kPacks;
+    const int     tid               = static_cast<int>(threadIdx.x);
+    const int     lane              = tid % warpSize;
+    const int     token_id          = static_cast<int>(blockIdx.x);
+    const int     E                 = num_local_experts;
+    const int     row_stride        = 2 * E + 1;
+
+    const int *row      = row_id_map + static_cast<int64_t>(token_id) * row_stride;
+    const int  actual   = *num_dispatched_tokens_ptr;
+    const int  n_routed = row[2 * E];
+    const int  src0     = lane < row_stride ? row[lane] : 0;
+    if (token_id >= actual)
+        return;
+
+    float acc[kPacks][num_eles_per_pack];
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p)
+#pragma unroll
+        for (int k = 0; k < num_eles_per_pack; ++k)
+            acc[p][k] = 0.0f;
+
+    for (int base = 0; base < n_routed; base += warpSize) {
+        const int srcs = base == 0 ? src0 : (base + lane < n_routed ? row[base + lane] : 0);
+        const int cnt  = min(static_cast<int>(warpSize), n_routed - base);
+        for (int i0 = 0; i0 < cnt; i0 += kInFlight) {
+            int4 pk[kInFlight][kPacks];
+#pragma unroll
+            for (int u = 0; u < kInFlight; ++u) {
+                const int s = __builtin_amdgcn_readlane(srcs, min(i0 + u, cnt - 1));
+                if (i0 + u < cnt && s > 0) {
+                    const int4 *src =
+                        permuted_tokens + static_cast<int64_t>(s - 1) * hidden_int4 + tid;
+#pragma unroll
+                    for (int p = 0; p < kPacks; ++p)
+                        pk[u][p] = __ldg(src + p * kNumThreads);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < kInFlight; ++u) {
+                const int s = __builtin_amdgcn_readlane(srcs, min(i0 + u, cnt - 1));
+                if (i0 + u < cnt && s > 0) {
+#pragma unroll
+                    for (int p = 0; p < kPacks; ++p) {
+                        const dtype_t *e = reinterpret_cast<const dtype_t *>(&pk[u][p]);
+#pragma unroll
+                        for (int k = 0; k < num_eles_per_pack; ++k)
+                            acc[p][k] += static_cast<float>(e[k]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int p = 0; p < kPacks; ++p) {
+        int4     out_pack;
+        dtype_t *outp = reinterpret_cast<dtype_t *>(&out_pack);
+#pragma unroll
+        for (int k = 0; k < num_eles_per_pack; ++k)
+            outp[k] = static_cast<dtype_t>(acc[p][k]);
+        st_nt_int4(tokens + static_cast<int64_t>(token_id) * hidden_int4 + p * kNumThreads + tid,
+                   out_pack);
+    }
+
+    if (probs != nullptr && permuted_probs != nullptr) {
+        for (int p_j = tid; p_j < probs_stride; p_j += kNumThreads)
+            probs[token_id * probs_stride + p_j] = prob_t{0};
+        for (int idx = tid; idx < n_routed; idx += kNumThreads) {
+            const int s = row[idx];
+            if (s > 0) {
+                const int probs_col                        = row[E + idx];
+                probs[token_id * probs_stride + probs_col] = permuted_probs[s - 1];
+            }
+        }
+    }
+}
+
+// Block widths of the register forms on gfx1250 (measured at hidden 4096, 64 local experts, top-8):
+// permute 64 threads, unpermute 128 threads with 2 source rows in flight.
+constexpr int kPermuteRegThreads   = 64;
+constexpr int kUnpermuteRegThreads = 128;
+constexpr int kUnpermuteInFlight   = 2;
+
+// Packs per thread of a register form for this width on this GPU, 0 when it does not apply.
+static inline int reg_form_packs(int hidden_int4, int threads) {
+    if (!is_gfx1250() || hidden_int4 % threads != 0)
+        return 0;
+    const int packs = hidden_int4 / threads;
+    return (packs == 1 || packs == 2 || packs == 4 || packs == 8) ? packs : 0;
+}
+
+#define DISPATCH_REG_PACKS(packs, LAUNCH)                                                          \
+    do {                                                                                           \
+        switch (packs) {                                                                           \
+        case 1:                                                                                    \
+            LAUNCH(1);                                                                             \
+            break;                                                                                 \
+        case 2:                                                                                    \
+            LAUNCH(2);                                                                             \
+            break;                                                                                 \
+        case 4:                                                                                    \
+            LAUNCH(4);                                                                             \
+            break;                                                                                 \
+        case 8:                                                                                    \
+            LAUNCH(8);                                                                             \
+            break;                                                                                 \
+        }                                                                                          \
+    } while (0)
+
 template <typename dtype_t, typename prob_t, typename scalar_t>
 void permute_impl(const dtype_t *tokens, dtype_t *permuted_tokens, const scalar_t *scaling_factor,
                   scalar_t *permuted_scaling_factor, const prob_t *probs, prob_t *permuted_probs,
@@ -762,7 +958,20 @@ void permute_impl(const dtype_t *tokens, dtype_t *permuted_tokens, const scalar_
         }                                                                                          \
     } while (0)
 
-    DISPATCH_PERMUTE_UNPERMUTE(hidden_size, LAUNCH_PERMUTE);
+    const int reg_packs =
+        scaling_factor == nullptr ? reg_form_packs(hidden_int4, kPermuteRegThreads) : 0;
+    if (reg_packs > 0) {
+#define LAUNCH_PERMUTE_REG(P)                                                                      \
+    permute_kernel_reg<kPermuteRegThreads, (P), prob_t>                                            \
+        <<<num_dispatched_max, kPermuteRegThreads, /*shmem=*/0, stream>>>(                         \
+            tokens_int4, permuted_tokens_int4, probs, permuted_probs, row_id_map,                  \
+            num_dispatched_tokens_ptr, num_dispatched_max - pad_multiple, pad_multiple,            \
+            num_local_experts, effective_probs_stride)
+        DISPATCH_REG_PACKS(reg_packs, LAUNCH_PERMUTE_REG);
+#undef LAUNCH_PERMUTE_REG
+    } else {
+        DISPATCH_PERMUTE_UNPERMUTE(hidden_size, LAUNCH_PERMUTE);
+    }
 
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 #undef LAUNCH_PERMUTE
@@ -828,7 +1037,18 @@ void unpermute_impl(const dtype_t *permuted_tokens, dtype_t *tokens, const prob_
         }                                                                                          \
     } while (0)
 
-        DISPATCH_PERMUTE_UNPERMUTE(hidden_size, LAUNCH_UNPERMUTE);
+        const int reg_packs = reg_form_packs(hidden_int4, kUnpermuteRegThreads);
+        if (reg_packs > 0) {
+#define LAUNCH_UNPERMUTE_REG(P)                                                                    \
+    unpermute_kernel_reg<kUnpermuteRegThreads, (P), kUnpermuteInFlight, dtype_t, prob_t>           \
+        <<<num_dispatched_max, kUnpermuteRegThreads, /*shmem=*/0, stream>>>(                       \
+            permuted_tokens_int4, tokens_int4, permuted_probs, probs, row_id_map,                  \
+            num_dispatched_tokens_ptr, num_local_experts, effective_probs_stride)
+            DISPATCH_REG_PACKS(reg_packs, LAUNCH_UNPERMUTE_REG);
+#undef LAUNCH_UNPERMUTE_REG
+        } else {
+            DISPATCH_PERMUTE_UNPERMUTE(hidden_size, LAUNCH_UNPERMUTE);
+        }
 #undef LAUNCH_UNPERMUTE
 #undef LAUNCH_UNPERMUTE_NC
     }
