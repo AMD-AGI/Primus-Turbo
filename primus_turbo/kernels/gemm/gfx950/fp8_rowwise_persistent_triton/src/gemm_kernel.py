@@ -11,8 +11,8 @@
 
 """Persistent Triton FP8 GEMM with one scale per output row and column, every layout, launch configuration for gfx950.
 
-Migrated from ``primus_turbo/triton/gemm/gemm_fp8_kernel.py`` (see ``provenance`` in the manifest); the tile selection
-and compiler knob helpers it uses are the component triton/gemm_host. The device
+Migrated from ``primus_turbo/triton/gemm/gemm_fp8_kernel.py`` (see ``provenance`` in the manifest); its tile selection
+is its own copy (origami_select.py), and the compiler knob helpers are the component triton/gemm_host. The device
 kernel has one change: edge tiles (M or N not whole tiles) claim no contiguity they do
 not have and are masked by their own indices, as in the bf16 kernel. ``launch`` is the gfx950 branch of the launcher that
 was there.
@@ -25,7 +25,8 @@ import triton
 import triton.language as tl
 
 from primus_turbo.common.triton.gemm_host.knobs import scoped_amd_knobs
-from primus_turbo.common.triton.gemm_host.origami_select import (
+
+from .origami_select import (
     origama_compute_sk_grid,
     origama_hardware_info,
     origama_select_params,

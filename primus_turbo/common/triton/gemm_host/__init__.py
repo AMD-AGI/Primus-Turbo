@@ -4,4 +4,4 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The component common/triton/grouped_rows; see component.yaml."""
+"""The component common/triton/gemm_host; see component.yaml."""

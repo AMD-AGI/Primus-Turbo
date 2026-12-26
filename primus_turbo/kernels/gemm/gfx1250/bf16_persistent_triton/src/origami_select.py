@@ -7,10 +7,9 @@
 """
 Origami analytical GEMM config selection utilities.
 
-Migrated from ``primus_turbo/triton/utils/origami.py`` (see ``provenance`` in ``component.yaml``). It ranks
-the tiles of a GEMM by origami's analytical model; whether a kernel takes the answer, and the rest of its launch
-configuration, are decided in its Kernel Cell. Changed: ``is_gfx950`` comes from ``arch.py``, and the fallback
-warning uses ``warnings`` instead of the package logger.
+Migrated from ``primus_turbo/triton/utils/origami.py`` (see ``provenance`` in the manifest): tile selection is
+part of this Cell's algorithm, so the Cell keeps its own copy. Changed: ``is_gfx950`` comes from the component
+triton/gemm_host, and the fallback warning uses ``warnings`` instead of the package logger.
 
 The optional ``origami`` dependency is imported lazily; when it is unavailable the
 selector returns ``None`` and a lightweight fallback hardware descriptor is used so
@@ -28,7 +27,7 @@ from typing import Any
 
 import torch
 
-from .arch import is_gfx950
+from primus_turbo.common.triton.gemm_host.arch import is_gfx950
 
 try:
     import origami
