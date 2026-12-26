@@ -251,6 +251,18 @@ class _DeepEPLikeBackend:
     ) -> None:
         """``num_tokens`` / ``num_topk`` describe the dispatch about to run (0 when unknown, e.g. for
         combine); backends whose buffer holds whole batches are sized from the largest seen."""
+        # Every dispatch and combine calls this: arguments it already sized the current buffer for, with
+        # the same config object and SM count, need no second look.
+        key = (group, hidden_bytes, num_tokens, num_topk)
+        checked = self.__dict__.get("_checked_init")
+        if (
+            checked is not None
+            and checked[0] is self._buffer
+            and checked[1] is config
+            and checked[2].num_sms == config.num_sms
+            and key in checked[3]
+        ):
+            return
         mod = self._get_module()
         BufferClass = mod.Buffer
 
@@ -317,6 +329,10 @@ class _DeepEPLikeBackend:
                 )
                 num_nvl_bytes = max(num_nvl_bytes, num_token_bytes)
             self._buffer = BufferClass(group, num_nvl_bytes, num_rdma_bytes, **buf_kwargs)
+        checked = self.__dict__.get("_checked_init")
+        if checked is None or checked[0] is not self._buffer or checked[1] is not config:
+            checked = self._checked_init = (self._buffer, config, BufferClass, set())
+        checked[3].add(key)
 
     # ----- helpers ------------------------------------------------------
 

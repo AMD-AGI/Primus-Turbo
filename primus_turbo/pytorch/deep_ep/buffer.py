@@ -73,6 +73,19 @@ class _NoCppRuntime:
         )
 
 
+_CONFIGS: dict = {}
+
+
+def _cached_config(make, num_ranks: int, backend: Optional[str]) -> Config:
+    """``make(num_ranks, backend)``, once per arguments, ``Buffer.num_sms`` (the configs carry it) and GPU
+    architecture (the configs follow it, see ``get_rocm_arch``)."""
+    key = (make, num_ranks, backend, Buffer.num_sms, rocm_arch())
+    config = _CONFIGS.get(key)
+    if config is None:
+        config = _CONFIGS[key] = make(num_ranks, backend)
+    return config
+
+
 class Buffer:
     """
     The core expert-parallel (EP) communication buffers for Mixture of Experts (MoE) model, which supports:
@@ -363,6 +376,18 @@ class Buffer:
 
     @staticmethod
     def get_dispatch_config(num_ranks: int, backend: Optional[str] = None) -> Config:
+        """A recommended dispatch config (see ``_get_dispatch_config``), made once per arguments and SM count:
+        every dispatch asks for it. Treat it as read-only."""
+        return _cached_config(Buffer._get_dispatch_config, num_ranks, backend)
+
+    @staticmethod
+    def get_combine_config(num_ranks: int, backend: Optional[str] = None) -> Config:
+        """A recommended combine config (see ``_get_combine_config``), made once per arguments and SM count:
+        every dispatch and combine asks for it. Treat it as read-only."""
+        return _cached_config(Buffer._get_combine_config, num_ranks, backend)
+
+    @staticmethod
+    def _get_dispatch_config(num_ranks: int, backend: Optional[str] = None) -> Config:
         """
         Get a recommended dispatch config.
 
@@ -393,7 +418,7 @@ class Buffer:
         return config_map[num_ranks]
 
     @staticmethod
-    def get_combine_config(num_ranks: int, backend: Optional[str] = None) -> Config:
+    def _get_combine_config(num_ranks: int, backend: Optional[str] = None) -> Config:
         """
         Get a recommended combine config.
 
