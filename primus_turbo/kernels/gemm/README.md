@@ -65,9 +65,8 @@ A Cell is timed for a call, by itself, when
 
 1. its manifest has the GPU's architecture, `pytorch`, the call's harness, layout and precision, and is active;
 2. `shapes` covers the call and `supports` agrees;
-3. it has a passing correctness record of that layout and precision for its present code;
-4. its native code, if any, is built or can be built here.
+3. its native code, if any, is built or can be built here.
 
-The fastest candidate runs. If yours does not, pin it (`PRIMUS_TURBO_GEMM_BACKEND=BF16:<kernel ID>`, or `FP8:`): it runs
-without a record, or the error says why it cannot take the call. Making it the default is a change of
+Its `results.jsonl` is not read: that is your data, for review. The fastest candidate runs. If yours does not, pin it
+(`PRIMUS_TURBO_GEMM_BACKEND=BF16:<kernel ID>`, or `FP8:`): it runs, or the error says why it cannot take the call. Making it the default is a change of
 [`pytorch/ops/gemm/defaults/<arch>.py`](../../pytorch/ops/gemm/defaults/__init__.py), in a PR of its own.

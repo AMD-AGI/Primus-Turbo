@@ -169,7 +169,7 @@ def test_a_pinned_cell_that_cannot_be_loaded_raises(monkeypatch, timings):
 
 
 def test_auto_tune_alone_times_the_cells_and_keeps_the_winner(timings):
-    """Without PRIMUS_TURBO_KERNEL_CELLS: the Cells with current evidence compete with hipBLASLt."""
+    """Without PRIMUS_TURBO_KERNEL_CELLS: the Cells that take the call compete with hipBLASLt."""
     GlobalBackendManager.set_auto_tune(True)
     a, b = operands(512, 1024, 256)
     close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
@@ -331,7 +331,7 @@ def two_triton_cells(monkeypatch):
         dispatch_cells, "source_fingerprint", lambda k: "fake" if k in fake else fingerprint(k)
     )
     automatic = dispatch_cells._automatic
-    monkeypatch.setattr(dispatch_cells, "_automatic", lambda k, claim: k in fake or automatic(k, claim))
+    monkeypatch.setattr(dispatch_cells, "_automatic", lambda k: k in fake or automatic(k))
 
     times = {"legacy/hipblaslt": 0.30, TRITON: 0.40, WIDE: 0.20, NARROW: 0.10}
     timed = []

@@ -25,15 +25,15 @@ after that contradicts its own contract: this is an error (``RuntimeError``), ne
 another kernel, so a timing or a report is always of the implementation it names.
 
 ``PRIMUS_TURBO_KERNEL_CELLS`` (or :func:`set_kernel_cells`) makes Cells candidates of the first two
-modes: ``1`` for every Cell that can be loaded here, for the calls whose layout, precision and form have
-their correctness on record for its current source, or a comma-separated list of kernel IDs, which are
+modes: ``1`` for every Cell that can be loaded here, or a comma-separated list of kernel IDs, which are
 taken as named. While it is off (the default) a backend is its existing kernel or its default Cell and
 nothing else, outside auto-tune: auto-tune takes those Cells without the switch, and leaves them out only
-when the switch says ``0`` or the code ``set_kernel_cells(False)`` (:func:`tune_selection`).
+when the switch says ``0`` or the code ``set_kernel_cells(False)`` (:func:`tune_selection`). A Cell's
+``results.jsonl`` is its own data: the dispatch does not read it.
 
 An operator joins with a :class:`Cells`, which says how a call of its dispatcher reads in the words of a harness,
 and a dispatcher derived from :class:`CellDispatcher`. Neither names a Cell or an architecture: a new Cell joins by
-its manifest and its records, whatever its technology.
+its manifest, whatever its technology.
 """
 
 import functools
@@ -89,7 +89,7 @@ def set_kernel_cells(cells: Union[None, bool, Iterable[str]]) -> None:
 
 def tune_selection() -> Union[None, bool, Tuple[str, ...]]:
     """The Cells auto-tune times: those of :func:`kernel_cells` when the switch is set, and every Cell
-    with current correctness evidence that can be loaded here (``True``) when it is not. ``None`` only
+    that can be loaded here (``True``) when it is not. ``None`` only
     when the switch turns them off explicitly (``PRIMUS_TURBO_KERNEL_CELLS=0``, ``set_kernel_cells(False)``)."""
     if _setting is _UNSET and envs.PRIMUS_TURBO_KERNEL_CELLS is None:
         return True
@@ -128,14 +128,6 @@ class Call(NamedTuple):
     harness: Optional[str] = (
         None  # whose words these are, where the operator has several; None: ``Cells.harness``
     )
-
-    @property
-    def claim(self) -> tuple:
-        """The key of this call in the evidence of a Cell."""
-        from primus_turbo.kernels import _cell as cells
-
-        name = cells.form_name(self.form)
-        return (self.layout, self.precision, name) if name else (self.layout, self.precision)
 
     def words(self) -> dict:
         shape = {"layout": self.layout, "precision": self.precision, **dict(self.shape), **dict(self.form)}
@@ -200,23 +192,19 @@ def _usable(cell, arch: str) -> bool:
 
 
 @functools.lru_cache(maxsize=None)
-def _lacks(kernel_id: str, claim: tuple, arch: str) -> Optional[str]:
-    """Why a Cell is a candidate for the calls of a claim only when it is named, or None for one that is without:
-    their correctness on this architecture is on record for the source it has now, and it can be loaded here."""
+def _lacks(kernel_id: str) -> Optional[str]:
+    """Why a Cell is a candidate only when it is named, or None for one that is without: its native code, if any, is
+    built or can be built here."""
     from primus_turbo import kernels
-    from primus_turbo.kernels import _records as records
 
-    cell = _cell(kernel_id)
-    if not records.validated(cell, claim, arch):
-        return f"no passing correctness record for {' '.join(claim)} on {arch} with its current source"
-    if not kernels.available(cell):
+    if not kernels.available(_cell(kernel_id)):
         return "its native code is not built and cannot be built here"
     return None
 
 
-def _automatic(kernel_id: str, call: Call) -> bool:
-    """Whether a Cell may be a candidate for a call without being named."""
-    reason = _lacks(kernel_id, call.claim, call.arch)
+def _automatic(kernel_id: str) -> bool:
+    """Whether a Cell may be a candidate without being named."""
+    reason = _lacks(kernel_id)
     if reason is not None:
         logger.warning(f"Kernel Cell {kernel_id} is not a candidate: {reason}.", once=True)
     return reason is None
@@ -428,7 +416,7 @@ class Cells:
 
     def candidates(self, selection, backend: str, calls: Tuple[Call, ...]) -> Iterator[str]:
         """Kernel IDs of the Cells of a technology that take a call, in the backend's order. Those that are not named
-        need correctness evidence for it, and have to load."""
+        have to load."""
         if selection is None or not calls:
             return
         harness, arch = self.harness_of(calls[0]), calls[0].arch
@@ -436,7 +424,7 @@ class Cells:
             call = self.wording(kernel_id, calls)
             if call is None:
                 continue
-            if selection is not True or (_automatic(kernel_id, call) and _loads(kernel_id, call.layout)):
+            if selection is not True or (_automatic(kernel_id) and _loads(kernel_id, call.layout)):
                 yield kernel_id
 
     def _competing(self, selection, backend: str, calls: Tuple[Call, ...]) -> List[str]:
@@ -490,8 +478,8 @@ class Cells:
         default: Optional[Callable[[str], Optional[str]]] = None,
     ) -> Type[KernelBackend]:
         """The backend of one technology: its Cells in a fixed order, then what it runs while Cells are off, which is
-        an ``existing`` kernel outside Cells, or the Cell that :meth:`default_cell` or ``default(arch)`` names. A
-        default Cell is a decision of the operator, so it needs no evidence to run."""
+        an ``existing`` kernel outside Cells, or the Cell that :meth:`default_cell` or ``default(arch)`` names, a
+        decision of the operator."""
         cells = self
         own_defaults = type(self).default_cell is not Cells.default_cell and existing is None
         backend_technology, existing_backend = technology, existing
@@ -661,7 +649,7 @@ class Cells:
             reason = self.refusal(cell.kernel_id, **kwargs)
             if reason is None:
                 call = self.wording(cell.kernel_id, self.calls(**kwargs))
-                reason = _lacks(cell.kernel_id, call.claim, call.arch) if selection is True else None
+                reason = _lacks(cell.kernel_id) if selection is True else None
                 error = None if reason else _load(cell.kernel_id, call.layout)[1]
                 reason = reason or (
                     f"it cannot be loaded: {type(error).__name__}: {error}" if error else None

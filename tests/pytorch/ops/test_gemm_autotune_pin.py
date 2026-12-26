@@ -182,16 +182,14 @@ def test_a_call_its_cells_do_not_take_is_refused_with_the_reason(ran, backend, k
 
 
 @gfx950
-def test_a_cell_without_evidence_is_named_as_the_reason(ran, monkeypatch):
-    from primus_turbo.kernels import _records
+def test_a_cell_that_cannot_be_built_here_is_named_as_the_reason(ran, monkeypatch):
+    from primus_turbo import kernels
 
-    monkeypatch.setattr(_records, "validated", lambda cell, claim=None, arch=None: False)
+    monkeypatch.setattr(kernels, "available", lambda cell: False)
     dispatch_cells.set_kernel_cells(None)  # forget the candidates found so far
     pin(BackendType.HIPKITTENS)
     said = refused(ValueError, *operands(), trans_b=True)
-    assert (
-        f"{HIPKITTENS}: no passing correctness record for NT bf16 on gfx950 with its current source" in said
-    )
+    assert f"{HIPKITTENS}: its native code is not built and cannot be built here" in said
     assert ran == []
 
 

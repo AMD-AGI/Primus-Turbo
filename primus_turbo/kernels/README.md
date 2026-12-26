@@ -58,7 +58,8 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    and timed with its baselines in one run, by the one driver ([`_bench.py`](_bench.py)): a
    `bench.py` holds shapes and baselines, not a loop. Records count for the code they were made
    from, never for another Cell; after a change of code, record again. Comments, docstrings and the
-   manifest's description, owner and status are not code.
+   manifest's description, owner and status are not code. They are for review: the dispatch does
+   not read them, and auto-tune times the Cells on the machine that runs the call.
 7. **One harness per contract, for all teams.** The Cells of one signature call the same harness,
    so nobody defines alone what correct means or how time is measured. It holds the signature,
    layouts, precisions, reference, bounds and timing; a native Cell binds its C functions to that

@@ -202,8 +202,8 @@ GlobalBackendManager.set_auto_tune(True)        # or PRIMUS_TURBO_AUTO_TUNE=1
 
 The first call of each signature times every implementation that takes it, each by itself:
 hipBLASLt (`legacy/hipblaslt`), the Triton kernel, and every kernel of
-[the list below](#kernels-you-can-pin) that has a passing correctness record for its current source
-and can be loaded here, shape-specialized ones included. No other setting is needed;
+[the list below](#kernels-you-can-pin) that can be loaded here, shape-specialized ones included. The
+`results.jsonl` of a kernel is its author's data and is not read. No other setting is needed;
 `PRIMUS_TURBO_KERNEL_CELLS=0` or `set_kernel_cells(False)` leaves those kernels out. The fastest
 runs. Its kernel ID is kept in the process and written to a file, where a later process with the
 same Primus-Turbo commit, GPU model and libraries finds it without timing anything:
@@ -248,6 +248,9 @@ for row in dispatch_report():
   `out` is written once, by the winner.
 - **The directory**: `PRIMUS_TURBO_AUTOTUNE_CACHE=<dir>` puts the files elsewhere,
   `PRIMUS_TURBO_AUTOTUNE_CACHE=off` keeps them in memory only. The files can be deleted at any time.
+- **Timing again**: `PRIMUS_TURBO_AUTOTUNE_FORCE=1` does not use a record tuned before the process
+  started. Of the ranks of a job, the first to meet a signature times it and replaces the record, and
+  the others read that one: each signature is timed once per run.
 
 ## Limits and known problems
 

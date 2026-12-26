@@ -56,7 +56,7 @@ A Cell of a contract that a `Cells` words needs no change here.
 
 **Taking a Cell into production** is a PR of its own: the backend points at the Cell's entry, the
 code it replaces is deleted in the same PR, the operator's tests pass on the GPU, and old and new
-are timed in one run. A Cell enters only with current evidence (`python -m primus_turbo.kernels
+are timed in one run. The PR shows the Cell's current evidence (`python -m primus_turbo.kernels
 evidence`).
 
 ## Bindings and launchers (rebuild)

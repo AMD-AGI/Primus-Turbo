@@ -24,6 +24,7 @@ import primus_turbo
 from primus_turbo import kernels
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels import _records as records
+from primus_turbo.kernels._cell import form_name
 from primus_turbo.kernels.grouped_gemm import dispatch
 from primus_turbo.kernels.grouped_gemm.dispatch_cells import VARIABLE_K
 from primus_turbo.pytorch.core.backend import (
@@ -109,7 +110,7 @@ def _calls(trans_c=False, num_cu=None, **into):
 
 
 def _said(calls):
-    return [(dict(c.shape)["m"], dict(c.shape)["n"], c.claim[2] if len(c.claim) > 2 else "") for c in calls]
+    return [(dict(c.shape)["m"], dict(c.shape)["n"], form_name(c.form)) for c in calls]
 
 
 def test_the_wordings_of_a_call():
@@ -219,15 +220,12 @@ def test_auto_tune_times_the_cell_and_keeps_the_winner_on_disk(timings, trans_c)
     assert timings == [] and [(r["kernel"], r["tune"]) for r in rows()] == [(record["winner"], {"disk": 1})]
 
 
-def test_the_evidence_is_that_of_the_form_of_the_call(monkeypatch):
-    """A Cell whose transposed calls are not on record stays a candidate for the others."""
-    real = records.validated
-    monkeypatch.setattr(
-        records, "validated", lambda cell, claim, arch: claim[2:] == () and real(cell, claim, arch)
-    )
-    dispatch_cells.set_kernel_cells(None)  # what is known of the records
-    for trans_c, want in ((False, (CELL,)), (True, ())):
-        assert tuple(VARIABLE_K.candidates(True, "flydsl", _calls(trans_c))) == want
+def test_a_cell_competes_in_each_form_it_takes_whatever_is_on_record(monkeypatch):
+    """Its records are the Cell's own data: the dispatch does not read them."""
+    monkeypatch.setattr(records, "evidence", lambda *a, **k: pytest.fail("the dispatch read the records"))
+    dispatch_cells.set_kernel_cells(None)
+    for trans_c in (False, True):
+        assert tuple(VARIABLE_K.candidates(True, "flydsl", _calls(trans_c))) == (CELL,)
 
 
 def test_who_may_store(monkeypatch):

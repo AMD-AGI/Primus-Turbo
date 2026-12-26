@@ -130,7 +130,7 @@ and `PRIMUS_TURBO_DISPATCH_REPORT` says so. The dense GEMM is followed the same 
 Cells, in [`pytorch/ops/gemm/README.md`](../primus_turbo/pytorch/ops/gemm/README.md).
 
 **How Cells are chosen is written once**, in [`_dispatch_cells.py`](../primus_turbo/kernels/_dispatch_cells.py):
-which Cells compete, on what evidence, a pin by kernel ID, the reason for a refusal, the winners on disk. An
+which Cells compete, a pin by kernel ID, the reason for a refusal, the winners on disk. An
 operator adds a `Cells` that says how one of its calls reads in the words of the harness, and names no Cell
 there. The dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the variable-K grouped GEMM (bf16, fp16) are on it: a new
 Cell of theirs joins auto-tune by its directory alone. The other operators still name their Cells in `dispatch*.py`.
@@ -182,7 +182,7 @@ operands are stored differently (blocked MXFP8 on gfx1250).
 What a caller may ask of one product beside the shape is a **form** of the call: add to `out` or replace it, an
 fp32 `out`, a transposed one, a limit on the CUs. The harness lists the forms with the default first (`TAKES`), a
 Cell has one entry for all of them and says in its manifest which it runs (`takes`), and each has its own
-correctness records. So no caller knows a Cell's argument names, and a form that nobody checked is not chosen.
+correctness records. So no caller knows a Cell's argument names, and a form a Cell does not name is not chosen.
 The bf16 variable-K harness has this; MXFP8 variable-K still accumulates through a second entry, judged by
 `check_accumulate`.
 
@@ -253,11 +253,11 @@ pinned by its ID.
   and a bug found in one Cell becomes a case every Cell of that signature runs.
 - **Benchmarks are data.** Shapes and baselines are the author's decision; the loop, the checks and
   the record format are not, so results of different Cells read the same.
-- **Evidence is tied to what runs.** A record counts only for the hash of the source, components and
-  harness it was made with; after a change `evidence` shows what has to be measured again. The hash is of
-  the code: a comment, a docstring, a description in a manifest, or a component's compile unit that the
-  Cell does not build is not in it, so text can be edited without a GPU and no kernel leaves automatic
-  selection over it.
+- **Records are the Cell's own data, tied to what runs.** A record counts only for the hash of the source,
+  components and harness it was made with; after a change `evidence` shows what has to be measured again.
+  The hash is of the code: a comment, a docstring, a description in a manifest, or a component's compile
+  unit that the Cell does not build is not in it, so text can be edited without a GPU. The dispatch does not
+  read them: auto-tune times the Cells that take a call on the machine that runs it.
 - **One measurement at a time on a GPU.** Agents that share a machine all see every GPU. The benchmark and
   auto-tune take a lease on the GPU they time on ([`_gpu_lease.py`](../primus_turbo/kernels/_gpu_lease.py)),
   so they wait for each other instead of timing each other.

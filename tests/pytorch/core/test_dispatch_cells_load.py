@@ -58,7 +58,7 @@ def build(monkeypatch):
     monkeypatch.setattr(dispatch_cells, "_of_backend", lambda *a: (CELL,) if a[3] == "hip" else ())
     monkeypatch.setattr(dispatch_cells, "_technologies", lambda *a: ("hip",))
     monkeypatch.setattr(dispatch_cells, "_supported", lambda kernel_id, call: True)
-    monkeypatch.setattr(dispatch_cells, "_automatic", lambda kernel_id, call: True)
+    monkeypatch.setattr(dispatch_cells, "_automatic", lambda kernel_id: True)
     dispatch_cells.set_kernel_cells(True)
     yield state, asked
     dispatch_cells.set_kernel_cells(None)

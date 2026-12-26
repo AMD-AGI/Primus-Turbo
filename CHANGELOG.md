@@ -160,6 +160,10 @@ The entries after this section are of `main`; the operators of the branch are in
   the harness functions `request` and `supported` are gone. A native Cell binds its C functions to the entry itself,
   in its own `src/bind.py` (`bind(function, name)`); `bind_native` and `NATIVE_SIGNATURE` of the harnesses are gone.
   Every Cell's records are of its previous code and are made again.
+- The dispatch no longer reads the Cells' records: auto-tune times every Cell that takes a call and can be loaded here,
+  a new one by its directory alone. `results.jsonl` and `python -m primus_turbo.kernels evidence` are the author's
+  data, for review. `PRIMUS_TURBO_AUTOTUNE_FORCE=1` times every signature again once per run instead of using the
+  winner on disk.
 
 ### New features
 

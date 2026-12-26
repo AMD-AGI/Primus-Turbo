@@ -2107,6 +2107,18 @@ def test_a_build_waits_for_no_other_cell_and_no_other_key(tmp_path, cache, proce
     assert Path(slow.hear()).is_dir()
 
 
+def passing(cell, claim=None):
+    """Whether a claim of a Cell, or without one every claim, has passing evidence on each of its architectures."""
+    try:
+        for arch in cell.archs:
+            states = _records.evidence(cell, arch)
+            if (states.get(claim) != "pass") if claim is not None else (set(states.values()) != {"pass"}):
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def test_evidence_is_the_validation_of_the_current_source_and_harness(tmp_path, capsys):
     from primus_turbo.kernels import _records as records
 
@@ -2126,32 +2138,32 @@ def test_evidence_is_the_validation_of_the_current_source_and_harness(tmp_path, 
     def states():
         return [records.evidence(cell)["NT", p] for p in ("bf16", "fp16")]
 
-    assert states() == ["missing", "missing"] and not records.validated(cell)
+    assert states() == ["missing", "missing"] and not passing(cell)
     record("bf16")
     record("fp16", kind="bench")  # a benchmark is no correctness evidence
-    assert states() == ["pass", "missing"] and not records.validated(cell)
+    assert states() == ["pass", "missing"] and not passing(cell)
     record("fp16")
-    assert states() == ["pass", "pass"] and records.validated(cell)
+    assert states() == ["pass", "pass"] and passing(cell)
     assert main(["--root", str(tmp_path), "evidence"]) == 0
     record("bf16", "fail", m=1)
-    assert states() == ["fail", "pass"] and not records.validated(cell)
+    assert states() == ["fail", "pass"] and not passing(cell)
     record("bf16", "pass", m=1)  # the latest record of a shape is the one that counts
-    assert records.validated(cell)
+    assert passing(cell)
     for file in (path / "src/entry.py", harness, harness.parent / "_shared.py"):
         file.write_text(file.read_text() + "# a remark\n")
-        assert records.validated(cell), file
+        assert passing(cell), file
         file.write_text(file.read_text() + "CHANGED = 1\n")
-        assert states() == ["stale", "stale"] and not records.validated(cell), file
+        assert states() == ["stale", "stale"] and not passing(cell), file
         record("bf16"), record("fp16")
-        assert records.validated(cell)
+        assert passing(cell)
     (path / "tests/test_correctness.py").write_text("# not the implementation\n")
-    assert records.validated(cell)
+    assert passing(cell)
     record("bf16", m=2), record("fp16", m=2)
     records.append(path, "validate", kernel_id, {"m": 3}, {"status": "fail"}, {"arch": "gfx942"}, layout="NT")
-    assert records.validated(cell)  # a record of another architecture says nothing about this one
+    assert passing(cell)  # a record of another architecture says nothing about this one
     capsys.readouterr()
     (path / "results.jsonl").write_text("{not json\n")
-    assert not records.validated(cell)
+    assert not passing(cell)
     assert main(["--root", str(tmp_path), "evidence", kernel_id]) == 1
     assert "LACKING" in capsys.readouterr().out
 
@@ -2216,12 +2228,12 @@ def test_the_evidence_of_one_form_says_nothing_about_another(tmp_path):
 
     record("pass")
     assert _records.evidence(cell) == {plain: "pass", adding: "missing"}
-    assert _records.validated(cell, plain) and not _records.validated(cell, adding)
-    assert not _records.validated(cell) and not _records.validated(cell, ("NN", "bf16"))
+    assert passing(cell, plain) and not passing(cell, adding)
+    assert not passing(cell) and not passing(cell, ("NN", "bf16"))
     record("fail", form="write=add")
-    assert _records.evidence(cell) == {plain: "pass", adding: "fail"} and _records.validated(cell, plain)
+    assert _records.evidence(cell) == {plain: "pass", adding: "fail"} and passing(cell, plain)
     record("pass", form="write=add")
-    assert _records.validated(cell)
+    assert passing(cell)
     assert kernels.check(tmp_path) == []
 
 
@@ -2238,9 +2250,9 @@ def test_evidence_includes_every_shape_the_harness_requires(tmp_path):
         )
 
     record(4)
-    assert _records.evidence(cell) == {("NT", "bf16"): "partial"} and not _records.validated(cell)
+    assert _records.evidence(cell) == {("NT", "bf16"): "partial"} and not passing(cell)
     record(8, _records.UNSUPPORTED)
-    assert _records.evidence(cell) == {("NT", "bf16"): "pass"} and _records.validated(cell)
+    assert _records.evidence(cell) == {("NT", "bf16"): "pass"} and passing(cell)
     record(4, _records.UNSUPPORTED)  # a claim with no shape that ran is not evidence
     assert _records.evidence(cell) == {("NT", "bf16"): "partial"}
 
@@ -2279,10 +2291,10 @@ def test_the_benchmark_checks_and_records_every_form(tmp_path, capsys, monkeypat
     assert run() is False
     trans_c, add, both = {"trans_c": True}, {"write": "add"}, {"write": "add", "trans_c": True}
     assert asked == [(4, {}), (8, trans_c), (1, trans_c), (8, add), (8, both)]
-    assert set(_records.evidence(cell).values()) == {"pass"} and _records.validated(cell)
+    assert set(_records.evidence(cell).values()) == {"pass"} and passing(cell)
     bad = both
     assert run() is True and "write=add trans_c: FAILED" in capsys.readouterr().out
-    assert not _records.validated(cell, ("NT", "bf16", "write=add trans_c"))
+    assert not passing(cell, ("NT", "bf16", "write=add trans_c"))
     bad, harness.REQUIRED_FORMS = None, ()
     assert run() is True and "takes no required shape in this form" in capsys.readouterr().out
 

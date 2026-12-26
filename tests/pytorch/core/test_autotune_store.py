@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 import torch
 
+import primus_turbo.common.envs as envs
 from primus_turbo.kernels import _dispatch
 from primus_turbo.kernels import _tune_store as tune_store
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend
@@ -234,6 +235,29 @@ def test_off_reads_and_writes_nothing(monkeypatch, tmp_path):
     new_process()
     assert tune(1)[1] == "fresh"
     assert not (tmp_path / "cache").exists()
+
+
+def tuned_by_an_earlier_run():
+    data = json.loads(file_of().read_text())
+    for record in data["records"].values():
+        record["tuned_at"] = "2026-01-01T00:00:00Z"
+    file_of().write_text(json.dumps(data))
+
+
+def test_force_times_again_what_an_earlier_run_tuned_and_the_run_then_reads_it(monkeypatch):
+    tune(1)
+    tuned_by_an_earlier_run()
+    new_process()
+    assert tune(1) == (NARROW.kernel_id(), "disk", 0)
+    monkeypatch.setenv("PRIMUS_TURBO_AUTOTUNE_FORCE", "1")
+    envs.reset_cache()
+    new_process()
+    fakes.TIMES[WIDE.kernel_id()] = 0.5
+    assert tune(1) == (WIDE.kernel_id(), "fresh", 6)
+    assert next(iter(records().values()))["winner"] == WIDE.kernel_id()
+    new_process()  # another process of this run
+    assert tune(1) == (WIDE.kernel_id(), "disk", 0)
+    assert not tune_store.tuned_this_run({}) and not tune_store.tuned_this_run({"tuned_at": "yesterday"})
 
 
 def test_the_default_directory_is_under_the_primus_turbo_cache(monkeypatch, tmp_path):
@@ -611,6 +635,15 @@ def test_processes_that_tune_different_calls_keep_both_records(tmp_path):
     results = wait([run_tuner(tmp_path, "one", 1, 0.3), run_tuner(tmp_path, "two", 4096, 0.3)])
     assert [r["how"] for r in results] == ["fresh", "fresh"]
     assert {json.loads(k)["x"] for k in records()} == {1, 4096}
+
+
+def test_with_force_the_processes_of_a_run_time_a_call_once(tmp_path, monkeypatch):
+    tune(1)
+    tuned_by_an_earlier_run()
+    monkeypatch.setenv("PRIMUS_TURBO_AUTOTUNE_FORCE", "1")
+    results = wait([run_tuner(tmp_path, f"p{i}", 1, 0.3) for i in range(4)])
+    assert sorted(r["how"] for r in results) == ["disk", "disk", "disk", "fresh"]
+    assert sum(r["profiled"] for r in results) == 6
 
 
 def test_a_process_killed_while_it_tunes_does_not_block_the_next(tmp_path):

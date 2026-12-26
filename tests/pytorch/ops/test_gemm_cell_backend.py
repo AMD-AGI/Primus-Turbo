@@ -59,9 +59,7 @@ def only_the_cells_of_this_file(monkeypatch):
     monkeypatch.setattr(
         dispatch_cells,
         "_automatic",
-        lambda kernel_id, claim: (
-            kernel_id in (HIPBLASLT, HIPKITTENS, TRITON, FLYDSL) and real(kernel_id, claim)
-        ),
+        lambda kernel_id: kernel_id in (HIPBLASLT, HIPKITTENS, TRITON, FLYDSL) and real(kernel_id),
     )
 
 
@@ -396,14 +394,15 @@ def test_a_kernel_id_pins_one_cell():
     assert not out.any() and kernels_run() == {TRITON: 2}
 
 
-def test_cells_need_current_correctness_evidence_unless_named(monkeypatch):
+def test_cells_compete_without_records_when_they_can_be_built_here(monkeypatch):
     from primus_turbo.kernels import _records as records
 
-    real = records.validated
-    monkeypatch.setattr(
-        records, "validated", lambda cell, *claim: cell.kernel_id != HIPBLASLT and real(cell, *claim)
-    )
+    monkeypatch.setattr(records, "evidence", lambda *a, **k: pytest.fail("the dispatch read the records"))
     a, b = operands(512, 258, 256, "NT", torch.bfloat16)
+    cells(True)
+    assert HIPBLASLT in names(GEMMKernelDispatcher._tune_candidates(**kw(a, b)))
+    real = kernels.available
+    monkeypatch.setattr(kernels, "available", lambda cell: cell.kernel_id != HIPBLASLT and real(cell))
     cells(True)
     assert HIPBLASLT not in names(GEMMKernelDispatcher._tune_candidates(**kw(a, b)))
     turbo.ops.gemm(a, b, False, True, torch.bfloat16)

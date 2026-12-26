@@ -234,19 +234,6 @@ def form_names(cell):
     return [form_name(not_default(form, known)) for form in forms(cell)]
 
 
-def validated(cell, claim=None, arch=None):
-    """Whether a claim of a Cell, or without one every claim, has passing correctness evidence for its current
-    source on an architecture, or without one on each of the Cell's."""
-    try:
-        for one in [arch] if arch else cell.archs:
-            states = evidence(cell, one)
-            if (states.get(claim) != "pass") if claim is not None else (set(states.values()) != {"pass"}):
-                return False
-        return True
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):  # a damaged file is no evidence
-        return False
-
-
 def _commit(cell_dir):
     try:
         out = subprocess.run(

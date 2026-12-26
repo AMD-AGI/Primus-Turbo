@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_GROUPED_GEMM_BACKEND: str | None = None
     PRIMUS_TURBO_AUTO_TUNE: bool = False
     PRIMUS_TURBO_AUTOTUNE_CACHE: str | None = None
+    PRIMUS_TURBO_AUTOTUNE_FORCE: bool = False
     PRIMUS_TURBO_KERNEL_CACHE: str | None = None
     PRIMUS_TURBO_KERNEL_CELLS: str | None = None
     PRIMUS_TURBO_GPU_LOCKS: str | None = None
@@ -154,6 +155,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Unset: "$PRIMUS_TURBO_CACHE/autotune" (~/.cache/primus_turbo/autotune). "0" or "off": nothing
     # is read or written, and every process tunes for itself. Read at the first tuning.
     "PRIMUS_TURBO_AUTOTUNE_CACHE": lambda: os.getenv("PRIMUS_TURBO_AUTOTUNE_CACHE") or None,
+    # "1" times every signature again once per run instead of running the winner in
+    # PRIMUS_TURBO_AUTOTUNE_CACHE: a record tuned before this process started is not used, and the new
+    # winner replaces it. Of the processes of a run that share the directory, the first to miss a
+    # signature times it and the others read its result. Not the FlyDSL kernel-level tuners nor the
+    # hipBLASLt grouped GEMM tuning (PRIMUS_TURBO_HB_GG_TUNE_CACHE). Read at the first tuning.
+    "PRIMUS_TURBO_AUTOTUNE_FORCE": lambda: os.getenv("PRIMUS_TURBO_AUTOTUNE_FORCE", "0") == "1",
     # ================== Dispatch diagnostics ==================
     # A file path: record which backend every dispatcher picked for every input shape, and why
     # (user, autotune, default or fallback), log each new choice at INFO, and write the report
@@ -246,8 +253,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # auto-tune candidate of its own, with a backend pinned too, and without auto-tune every backend
     # runs its existing kernel. "0": no Cell, in auto-tune neither. "1": also without auto-tune
     # a backend (HIPBLASLT, TRITON, FLYDSL, HIPKITTENS) runs the Cells of its technology before its
-    # existing kernel. In both, only Cells with a passing correctness record for their current source that
-    # can be loaded here. A comma-separated list of kernel IDs: only those Cells, as named. One Cell
+    # existing kernel. In both, only Cells that can be loaded here; their results.jsonl is not read. A
+    # comma-separated list of kernel IDs: only those Cells, as named. One Cell
     # is pinned with its kernel ID in PRIMUS_TURBO_GEMM_BACKEND ("BF16:<kernel id>") or
     # PRIMUS_TURBO_GROUPED_GEMM_BACKEND, which needs no switch and never falls back to another kernel.
     # So far for the dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the bf16 / fp16 weight gradient of the

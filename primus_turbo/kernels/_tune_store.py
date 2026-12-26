@@ -31,6 +31,11 @@ the new content is written to a temporary file in the same directory and renamed
 reader sees the old file or the new one, never a part. The locks are ``flock`` locks: the system
 drops them when their process ends, however it ends, and a lock that is not granted within its
 time is given up on (the process then tunes, or skips the write, without it).
+
+Timing again. With ``PRIMUS_TURBO_AUTOTUNE_FORCE=1`` a record is used only if it was tuned after
+this process started (:func:`tuned_this_run`). The first process of a run to miss a signature
+times it and replaces the record under the signature's lock, and the others of the run read that
+one: each signature is timed once per run.
 """
 
 import contextlib
@@ -45,13 +50,23 @@ import re
 import subprocess
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import primus_turbo.common.envs as envs
 from primus_turbo.common.logger import logger
 
-__all__ = ["SCHEMA", "TuneStore", "cache_root", "device_profile", "runtime_profile", "turbo_commit"]
+__all__ = [
+    "SCHEMA",
+    "TUNED_AT",
+    "TuneStore",
+    "cache_root",
+    "device_profile",
+    "runtime_profile",
+    "tuned_this_run",
+    "turbo_commit",
+]
 
 # Version of the file format. A file of another version is not read; one of an older version is
 # replaced at the next write, one of a newer version is left as it is.
@@ -60,6 +75,22 @@ SCHEMA = 1
 SIGNATURE_LOCK_TIMEOUT_S = 900.0
 FILE_LOCK_TIMEOUT_S = 60.0
 _OFF = ("0", "off", "false", "no", "none")
+# The ``tuned_at`` of a record, in UTC, to the second.
+TUNED_AT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _process_start() -> float:
+    """When this process started, in seconds since the epoch: from ``/proc`` on Linux, else now."""
+    try:
+        with open("/proc/stat", encoding="ascii") as f:
+            boot = next(float(line.split()[1]) for line in f if line.startswith("btime "))
+        after_name = Path("/proc/self/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+        return boot + int(after_name[19]) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, StopIteration, IndexError):
+        return time.time()
+
+
+_STARTED = _process_start()
 
 
 def _short_hash(value: Any, length: int = 12) -> str:
@@ -79,6 +110,15 @@ def cache_root() -> Optional[Path]:
     if value is None:
         return Path(envs.PRIMUS_TURBO_CACHE).expanduser() / "autotune"
     return Path(value).expanduser()
+
+
+def tuned_this_run(record: dict) -> bool:
+    """Whether a record was tuned after this process started, to the second of its ``tuned_at``."""
+    try:
+        tuned = datetime.strptime(record["tuned_at"], TUNED_AT).replace(tzinfo=timezone.utc)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return tuned.timestamp() >= int(_STARTED)
 
 
 @functools.lru_cache(maxsize=None)

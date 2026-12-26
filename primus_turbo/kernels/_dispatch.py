@@ -577,6 +577,13 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         record = cls._store.lookup(path, record_key)
         if record is None:
             return None
+        if envs.PRIMUS_TURBO_AUTOTUNE_FORCE and not tune_store.tuned_this_run(record):
+            logger.info(
+                f"Auto-tune: PRIMUS_TURBO_AUTOTUNE_FORCE=1, so the records of {path} tuned before this run "
+                "are timed again.",
+                once=True,
+            )
+            return None
         winner, why = cls._resolve(record, kwargs, restrict)
         if winner is None:
             logger.warning(
@@ -660,7 +667,7 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
                 "passes": 2 * cls._tune_rounds,
                 "statistic": "median of the passes, ms per call",
             },
-            "tuned_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "tuned_at": datetime.now(timezone.utc).strftime(tune_store.TUNED_AT),
         }
         _, device = tune_store.device_profile(cls._device_index(kwargs))
         _, runtime = tune_store.runtime_profile()
