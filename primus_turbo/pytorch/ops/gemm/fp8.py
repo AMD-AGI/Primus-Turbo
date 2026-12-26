@@ -19,7 +19,6 @@ import torch
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of, build_ck
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, float8_e5m2
-from primus_turbo.common.mxfp8 import mx1250_operands_ok, mx1250_out_ok
 from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
 from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, dtype_name
@@ -125,10 +124,12 @@ class _GEMMFP8Cells(GEMMCells):
         granularity,
         inplace_add_to_out=False,
         out=None,
+        may_store=False,
         **kwargs,
     ) -> Tuple[Call, ...]:
         """None for a call no harness has words for: operands off the GPU, a format, a transposition, scales or an
-        output that no harness names, and accumulation where the contract has none."""
+        output that no harness names, and accumulation where the contract has none. An accumulation that may store
+        (``dispatch.gemm_fp8_add``) is worded with ``out`` replaced first, for the Cells that take that."""
         # Every call of the GEMM passes here: written for the time of the host (one read of each tensor attribute).
         device = a.get_device()
         if device < 0 or a.ndim != 2 or b.ndim != 2:
@@ -169,7 +170,7 @@ class _GEMMFP8Cells(GEMMCells):
         if (
             harness == "gemm_mxfp8" and sa.ndim == 4
         ):  # the packed scales of block16 (common/operand_format/mx.py)
-            if layout != "NT" or not mx1250_operands_ok(a, sa, b, sb):
+            if layout != "NT" or not mx.is_block16(a, sa, b, sb):
                 return ()
             if inplace_add_to_out and out.data_ptr() % mx.ALIGNMENT:
                 return ()
@@ -185,7 +186,14 @@ class _GEMMFP8Cells(GEMMCells):
                 if not same or scale.dtype != want or not scale.is_contiguous():
                     return ()
         shape = (("m", m), ("n", n), ("k", k))
-        return (_new(Call, (arch_of(device), layout, precision, shape, contiguous, form, (), harness)),)
+        call = _new(Call, (arch_of(device), layout, precision, shape, contiguous, form, (), harness))
+        if not may_store:
+            return (call,)
+        stored = tuple(field for field in form if field != ("write", "add"))
+        return (
+            _new(Call, (arch_of(device), layout, precision, shape, contiguous, stored, (), harness)),
+            call,
+        )
 
     def why_no_call(
         self,
@@ -253,8 +261,10 @@ class _GEMMFP8Cells(GEMMCells):
             sb = sb if sb.ndim == 1 else sb.view(-1)
         if not inplace_add_to_out:
             out = torch.empty((m, n), dtype=out_dtype, device=a.device)
+            entry(a, sa, b, sb, out, **form)
+            return out
         entry(a, sa, b, sb, out, **form)
-        return out
+        return "write" not in form  # an accumulation worded with out replaced stored the product
 
 
 CELLS = _GEMMFP8Cells()
@@ -468,26 +478,6 @@ class GEMMFP8CKBackend(KernelBackend):
         )
 
 
-def block16_takes(a, a_scale_inv, b, b_scale_inv, out_dtype, inplace_add_to_out, out) -> bool:
-    """Whether the operands and the output are those of an NT MXFP8 GEMM in ``block16``: :meth:`_GEMMFP8Cells.calls`
-    for the caller that knows the rest (``dispatch.gemm_mxfp8_direct``)."""
-    if a.dim() != 2 or b.dim() != 2:
-        return False
-    shape = (a.shape[0], b.shape[0])
-    ok = mx1250_operands_ok(a, a_scale_inv, b, b_scale_inv)
-    return ok and mx1250_out_ok(shape, out_dtype, inplace_add_to_out, out)
-
-
-def block16_run(entry, a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, store=False) -> torch.Tensor:
-    """A Cell's MXFP8 GEMM into a new tensor, or added to ``out``; ``store``: replacing what is in ``out``, by the
-    accumulating kernel's config without the read, so it leaves the bits of an add into a cleared ``out``."""
-    write = "add" if out is not None and not store else "overwrite"
-    if out is None:
-        out = torch.empty((a.shape[0], b.shape[0]), dtype=out_dtype, device=a.device)
-    entry(a, a_scale_inv, b, b_scale_inv, out, operand_format=mx.BLOCK16, write=write)
-    return out
-
-
 class GEMMFP8KernelDispatcher(CellDispatcher):
     """The FP8 GEMM. Auto-tune times every implementation that takes a call, the Kernel Cells of its harness included,
     keeps the winner in this process, and with a backend pinned times that backend's implementations alone."""
@@ -511,4 +501,5 @@ class GEMMFP8KernelDispatcher(CellDispatcher):
         # The scales of one granularity come in more than one layout (gfx1250's are 4-D).
         scales = tuple(kwargs[s].ndim for s in ("a_scale_inv", "b_scale_inv") if s in kwargs)
         key = (m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity, scales)
-        return key + tune_key(a, b, **kwargs)
+        # a call that may store is worded differently (``_GEMMFP8Cells.calls``)
+        return key + tune_key(a, b, **kwargs) + (kwargs.get("may_store", False),)

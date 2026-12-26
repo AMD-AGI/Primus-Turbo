@@ -311,11 +311,6 @@ def _entry(kernel_id: str, layout: str) -> Callable:
     return entry
 
 
-def cell_entry(kernel_id: str, layout: str) -> Callable:
-    """The entry of a Cell, loaded once per process: for a caller that has made the dispatcher's choice itself."""
-    return _entry(kernel_id, layout)
-
-
 def _loads(kernel_id: str, layout: str) -> bool:
     """Whether a Cell can compete: one that does not load is left out, with one warning."""
     error = _load(kernel_id, layout)[1]
