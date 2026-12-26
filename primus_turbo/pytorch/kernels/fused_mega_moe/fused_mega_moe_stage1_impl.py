@@ -27,14 +27,18 @@ def fused_mega_moe_stage1_forward_impl(
     group,
     topk_idx: torch.Tensor,
     topk_weights: torch.Tensor,
+    prologue=None,
 ):
-    """dispatch + grouped L1 GEMM (nt). Returns ``(l1_out, dispatch_weights, handle)``."""
+    """dispatch + grouped L1 GEMM (nt). Returns ``(l1_out, dispatch_weights, handle)``. ``prologue`` (gfx1250): the
+    dispatch prologue launched ahead by ``fused_mega_moe_dispatch_prologue``."""
     if is_gfx1250():
         from primus_turbo.pytorch.kernels.fused_mega_moe import (
             fused_mega_moe_gfx1250_impl as gfx1250,
         )
 
-        return gfx1250.stage1_forward(x, w1, group, topk_idx, topk_weights)
+        return gfx1250.stage1_forward(x, w1, group, topk_idx, topk_weights, prologue=prologue)
+    if prologue is not None:
+        raise NotImplementedError("a dispatch prologue launched ahead needs gfx1250")
     handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_weights)
     l1_out, _, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(x, w1, group, handle=handle, layout="nt")
     return l1_out, dispatch_weights, handle
