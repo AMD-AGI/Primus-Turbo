@@ -153,8 +153,12 @@ class DelayedScalingSnapshot:
     Both directions are device copies on the current stream of each buffer's device and read nothing back, so the
     snapshot and the restore wait for nothing on the host. The stream is what orders them with the casts: a cast kernel
     raises the amax inside the launch, so a restore enqueued after the casts, on the stream that launched them, lands after
-    their last atomic, and a snapshot enqueued before them holds the values from before. Work on another stream has to be
-    ordered before ``restore()`` by whoever launched it.
+    their last atomic, and a snapshot enqueued before them holds the values from before. Both directions: make the snapshot
+    and restore on the stream that runs the training ``step()`` and the casts. From another stream, the snapshot can run
+    before that step's update and ``amax.zero_()`` and hold stale values, and the next forward can read the scales before
+    the restore lands; order them with ``wait_stream`` (``side.wait_stream(train)`` before the snapshot,
+    ``train.wait_stream(side)`` after the restore). Work on another stream inside the block has to be ordered before
+    ``restore()`` by whoever launched it.
 
     The readiness poll: ``step()`` starts a copy of the "usable" flags to the host and the next ``step()`` reads it to
     ready the operands that got their first scale (``DelayedScaling._read_ready``). A poll that an evaluation's own
@@ -231,7 +235,10 @@ def preserve_delayed_scaling(recipe: DelayedScaling) -> Iterator[DelayedScalingS
     snapshot can ``restore()`` again inside the block.
 
     Under ``torch.compile`` an evaluation that readies an operand (a ``step()`` inside the block) recompiles the casts once
-    for the new flags, and the restore brings the old flags back: the graph of the training step is the one it was.
+    for the new flags, and the restore brings the old flags back: the training step runs the graph it ran before.
+
+    With ``amax_reduction_group``, a ``recipe.step()`` inside the block is a collective, as in training: every rank of the
+    group must call it the same number of times. The snapshot and the restore communicate nothing.
 
     Raises ``RuntimeError`` on entry if the recipe has states that were not packed yet (call ``recipe.step()`` once first),
     and on exit if the block changed the recipe's states.

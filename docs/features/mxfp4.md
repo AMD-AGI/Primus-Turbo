@@ -255,8 +255,15 @@ with preserve_delayed_scaling(recipe):     # snapshot
   backward that holds a view still sees the restored values), each state's ready flags, and for a `make_forward_state`
   state its mask of unused slots. The copies are device copies on the current stream and read nothing back, so neither the
   snapshot nor the restore waits for the host. Order matters on the stream: the fused cast raises the amax in its own launch, and
-  a restore enqueued after it on the same stream lands after its last atomic. Work launched on another stream has to be
-  ordered before the block ends by whoever launched it.
+  a restore enqueued after it on the same stream lands after its last atomic. The snapshot goes on the current stream at entry
+  and the restore on the current stream at exit, so enter and leave the block on the stream that runs the training `step()` and
+  the casts. Two things go wrong from another stream: the snapshot can run before the training step's update and its
+  `amax.zero_()` and then holds stale values, and the next forward can read the scales before the restore lands. If the block has
+  to run on another stream, order it: `side.wait_stream(train)` before entering and `train.wait_stream(side)` after leaving. Work
+  launched on a stream other than the current one inside the block has to be ordered before the block ends by whoever launched it.
+- With `amax_reduction_group`, a `recipe.step()` inside the block is a collective, as it is in training: every rank of the group
+  must call it the same number of times (one per batch), which a different number of evaluation batches per rank breaks. The
+  snapshot and the restore themselves communicate nothing.
 - It does not leave a readiness poll pending that the evaluation started: `step()` starts a host copy of the "usable" flags and
   the next `step()` reads it to ready the operands that got their first scale, so a poll from an evaluation's `step()` left in
   place would ready an operand whose scale the restore put back to 1. The poll that was pending at entry (the training step's)
