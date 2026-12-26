@@ -245,10 +245,9 @@ calls are the components `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm` and
 `common/hip/ck_grouped_gemm`, which the front end binds as the HIPBLASLT and CK backends. AITER is a
 Python package that a backend imports.
 
-Five gfx950 Cells of the dense GEMM wrap the same components (`fp8_*_ck`, `*_hipblaslt`) in a library
-that they build themselves (`build:` in the manifest), so those components are compiled twice. Those
-library calls therefore have two launch paths on gfx950: the backend of the public operator, and the
-Cell, which measures the call and can be pinned by its ID.
+A library call is not a Cell, so each is compiled once and has one launch path: its backend.
+Auto-tune times it beside the Cells under the kernel ID of that backend (`legacy/hipblaslt`,
+`legacy/ck`).
 
 ## Why it is built this way
 

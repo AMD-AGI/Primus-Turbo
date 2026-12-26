@@ -29,7 +29,7 @@ if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
 if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("the GEMM Cells are validated for gfx950", allow_module_level=True)
-HIPBLASLT_CELL, HIPKITTENS = "gemm/gfx950/general_hipblaslt", "gemm/gfx950/bf16_nt_hipkittens"
+HIPKITTENS = "gemm/gfx950/bf16_nt_hipkittens"
 TRITON = "gemm/gfx950/bf16_persistent_triton"
 BF16 = PrecisionType.BF16_FP16_FP32
 M, N, K = 512, 1024, 256
@@ -124,12 +124,11 @@ def test_by_default_hipblaslt_runs_all_three_gemms(ran):
     assert reported() == {("legacy/hipblaslt", "default", None): 3}
 
 
-@pytest.mark.parametrize("kernel", [HIPBLASLT_CELL, TRITON])
-def test_a_pinned_cell_runs_all_three_gemms(ran, kernel):
-    GlobalBackendManager.set_gemm_backend(kernel=kernel, precision=BF16)
+def test_a_pinned_cell_runs_all_three_gemms(ran):
+    GlobalBackendManager.set_gemm_backend(kernel=TRITON, precision=BF16)
     step()
-    assert ran == [(kernel, False)] * 3
-    assert reported() == {(kernel, "user", None): 3}
+    assert ran == [(TRITON, False)] * 3
+    assert reported() == {(TRITON, "user", None): 3}
 
 
 def test_a_pinned_cell_without_a_backward_says_so_there(ran):
@@ -147,7 +146,7 @@ def test_auto_tune_measures_once_then_remembers(ran):
     step()  # nothing is known: every candidate is timed, and the fastest runs once more, for the caller
     first = reported()
     assert {(source, how) for _, source, how in first} == {("autotune", "fresh")} and sum(first.values()) == 3
-    assert {"legacy/hipblaslt", HIPBLASLT_CELL, HIPKITTENS, TRITON} <= {k for k, timed in ran if timed}
+    assert {"legacy/hipblaslt", HIPKITTENS, TRITON} <= {k for k, timed in ran if timed}
     winners = for_the_caller(ran)
     assert winners == calls_by_kernel(first)
 
@@ -164,8 +163,8 @@ def test_auto_tune_measures_once_then_remembers(ran):
 
 def test_a_pinned_backend_is_tuned_within_and_reported_as_the_users(ran):
     GlobalBackendManager.set_auto_tune(True)
-    GlobalBackendManager.set_gemm_backend(BackendType.HIPBLASLT, BF16)
+    GlobalBackendManager.set_gemm_backend(BackendType.TRITON, BF16)
     step()
-    assert {kernel for kernel, _ in ran} == {"legacy/hipblaslt", HIPBLASLT_CELL}
+    assert {kernel for kernel, _ in ran} == {TRITON}
     assert {source for _, source, _ in reported()} == {"user"}
     assert for_the_caller(ran) == calls_by_kernel(reported())

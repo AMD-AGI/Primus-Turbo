@@ -102,6 +102,7 @@ technology = cell.backend.upper()
 if technology in BackendType.__members__:
     GlobalBackendManager.set_gemm_backend(BackendType[technology], PrecisionType.BF16_FP16_FP32)
     seen["backend pinned"] = call(128, n=512)
+    seen["backend pinned, other m"] = call(256, n=512)
 GlobalBackendManager.reset()
 GlobalBackendManager.set_gemm_backend(kernel=NEW, precision=PrecisionType.BF16_FP16_FP32)
 seen["pinned"], seen["pinned, other m"] = call(128), refused(256)
@@ -149,6 +150,7 @@ def _files(root):
     [
         ("host", "triton"),
         ("host", "hip"),  # no backend of the bf16 GEMM is registered for it: the Cell needs none
+        ("host", "hipblaslt"),  # a backend with a kernel of its own, which serves what the Cell does not take
         pytest.param(
             "gpu", "triton", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
         ),
@@ -188,8 +190,14 @@ def test_a_cell_for_one_shape_joins_by_its_directory_alone(tmp_path, where, tech
     assert new in seen["slower"]["timed"] and chosen["slower"][0] == "legacy/hipblaslt"
     if "backend pinned" in seen:  # its backend pinned: against that backend's other kernels alone
         others = set(seen["backend pinned"]["timed"]) - {new}
-        assert others and all(name.endswith(f"_{technology}") for name in others)
+        assert others and all(
+            name.endswith(f"_{technology}") or name == f"legacy/{technology}" for name in others
+        )
         assert chosen["backend pinned"][:2] == (new, "user")
+        # a shape the Cell does not take: another kernel of that backend
+        other_m = seen["backend pinned, other m"]
+        assert (other_m["backend"], other_m["source"]) == (technology.upper(), "user")
+        assert new not in other_m["timed"] and other_m["kernel"] in others
     # pinned: it, or an error that says why not
     assert chosen["pinned"][:2] == (new, "user") and seen["pinned"]["timed"] == []
     assert f"The pinned Kernel Cell {new} cannot handle this call: m=256" in seen["pinned, other m"]
