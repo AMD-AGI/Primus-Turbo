@@ -9,20 +9,19 @@ layout: NT
 shapes:
   - {m: [16, 16384], n: [16, 16384], k: [384, 16384]}
 contract: >-
-  gemm_nt, a C function with the C signature of src/bind.py, for the
-  entry of gemm/_harness/gemm_mxfp8.py: a [m, k]
-  and b [n, k] are dense row-major FP8 device buffers, each E4M3 or E5M2, a_scale [m, k / 32] and b_scale
-  [n, k / 32] dense row-major E8M0 device buffers, out a preallocated bf16 or fp16 [m, n] that
-  overlaps no input; out = the product of the dequantized operands, accumulated in fp32, every
-  element overwritten. m and n are multiples of 16, k a multiple of 128 and at least 384, all at
-  most 16384. The work (two scale preshuffles and the GEMM) is enqueued on the given stream of
-  the calling thread's current device and not synchronized. A nonzero status, with nothing
-  written, for a null buffer or an unknown format (1), a shape outside the above (2), or a failed allocation or
-  launch (3). Bound for PyTorch by src/bind.py, which refuses tensors that are not contiguous,
-  not 2-D, of other dtypes, on different devices, or of shapes that do not agree. State for
-  the life of the process: one workspace per (device, stream) for the preshuffled scales,
-  4 * (m + n) * k / 32 bytes of the largest call; growing it synchronizes the stream. Validated
-  on gfx950 only.
+  gemm_nt, a C function with the C signature of src/bind.py, for the entry of
+  gemm/_harness/gemm_mxfp8.py: a [m, k] and b [n, k] are dense row-major FP8 device buffers, each
+  E4M3 or E5M2, a_scale [m, k / 32] and b_scale [n, k / 32] dense row-major E8M0 device buffers,
+  out a preallocated bf16 or fp16 [m, n] that overlaps no input; out = the product of the
+  dequantized operands, accumulated in fp32, every element overwritten. m and n are multiples of
+  16, k a multiple of 128 and at least 384, all at most 16384. The work (two scale preshuffles and
+  the GEMM) is enqueued on the given stream of the calling thread's current device and not
+  synchronized. A nonzero status, with nothing written, for a null buffer or an unknown format
+  (1), a shape outside the above (2), or a failed allocation or launch (3). Bound for PyTorch by
+  src/bind.py, which refuses tensors that are not contiguous, not 2-D, of other dtypes, on
+  different devices, or of shapes that do not agree. State for the life of the process: one
+  workspace per (device, stream) for the preshuffled scales, 4 * (m + n) * k / 32 bytes of the
+  largest call; growing it synchronizes the stream. Validated on gfx950 only.
 entry: libgemm_mxfp8_hip.so:gemm_nt
 takes:
   out: [bf16, fp16]

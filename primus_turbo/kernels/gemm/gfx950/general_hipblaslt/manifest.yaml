@@ -8,19 +8,18 @@ layout: [NT, NN, TN]
 shapes:
   - {m: [1, 16384], n: [1, 16384], k: [1, 16384]}
 contract: >-
-  Three C functions with the C signature of src/bind.py, for the
-  entry of gemm/_harness/gemm.py, one per layout:
-  gemm_nt (a [m, k], b [n, k], out = a @ b.T), gemm_nn (a [m, k], b [k, n], out = a @ b) and
-  gemm_tn (a [k, m], b [k, n], out = a.T @ b). a, b and out are dense row-major device buffers
-  of one precision (bf16, fp16 or fp32), out [m, n] preallocated and overlapping neither operand;
-  accumulated in fp32 by hipBLASLt, every element of out overwritten. The work is enqueued on the
-  given stream of the calling thread's current device and not synchronized. A nonzero status,
-  with nothing written, for a null buffer, an unknown precision (1), m, n or k outside
-  [1, 16384] (2), or a hipBLASLt failure (3). Bound for PyTorch by src/bind.py, which refuses
-  tensors that are not contiguous, not 2-D, of another or of mixed dtypes, on different devices,
-  or of shapes that do not agree. State for the life of the process: one hipBLASLt handle per
-  device and one 64 MiB workspace per (device, stream). The process must already have loaded the
-  ROCm runtime (importing torch does). Validated on gfx950 only.
+  Three C functions with the C signature of src/bind.py, for the entry of gemm/_harness/gemm.py,
+  one per layout: gemm_nt (a [m, k], b [n, k], out = a @ b.T), gemm_nn (a [m, k], b [k, n], out =
+  a @ b) and gemm_tn (a [k, m], b [k, n], out = a.T @ b). a, b and out are dense row-major device
+  buffers of one precision (bf16, fp16 or fp32), out [m, n] preallocated and overlapping neither
+  operand; accumulated in fp32 by hipBLASLt, every element of out overwritten. The work is
+  enqueued on the given stream of the calling thread's current device and not synchronized. A
+  nonzero status, with nothing written, for a null buffer, an unknown precision (1), m, n or k
+  outside [1, 16384] (2), or a hipBLASLt failure (3). Bound for PyTorch by src/bind.py, which
+  refuses tensors that are not contiguous, not 2-D, of another or of mixed dtypes, on different
+  devices, or of shapes that do not agree. State for the life of the process: one hipBLASLt handle
+  per device and one 64 MiB workspace per (device, stream). The process must already have loaded
+  the ROCm runtime (importing torch does). Validated on gfx950 only.
 entry:
   nt: libgemm_hipblaslt.so:gemm_nt
   nn: libgemm_hipblaslt.so:gemm_nn
