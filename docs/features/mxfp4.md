@@ -223,7 +223,9 @@ recipe.step()  # once per optimizer step
   `step()`, its scale formula and its keep-previous rule are unchanged.
 - Plain contiguous `bfloat16` operands `a [M, K]` and `b [N, K]` (`trans_b=True`), a `bfloat16` output, gfx950, `N` and
   `K` multiples of 256, any `M` of at least 1 (padded inside). No `fuse_bgrad_accum_pattern`, no `QuantizedTensor`
-  operand. The call is a `torch.compile` graph break.
+  operand. Under `torch.compile` the call is traced into the caller's graph (no graph break, `fullgraph=True` holds):
+  the state's scales and amaxes are graph inputs and the casts raise the amaxes in place; an operand turning ready is
+  one recompile, as for any delayed-scaling call.
 - Each operand is cast and packed by one op, `quantize_fp8_mxfp4_h16_dual_impl(x, scale, amax, pack_col)`: with the
   stored scale (a ready operand) one FlyDSL kernel reads it once and writes the FP8 row pack and the MXFP4 column
   pack, and the abs-max is folded into `amax`; an operand that is not ready casts with its own scale and

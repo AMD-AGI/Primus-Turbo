@@ -1066,7 +1066,9 @@ class FP8GemmTensorMXFP4BwdFunction(torch.autograd.Function):
 
     Saved for the backward: the two column packs (the weight's for the data gradient, the activation's for the weight
     gradient), each made only for the gradient that reads it (``ctx.needs_input_grad``), and none without a backward.
-    No scale is saved, so a recipe ``step()`` between a forward and its backward changes nothing the backward reads.
+    No scale is saved, so a recipe ``step()`` between a forward and its backward changes nothing the backward reads. Every
+    kernel the function reaches is a registered op with a fake, and the state's tensors are plain arguments, so Dynamo traces
+    it into the caller's graph (``torch.compile(fullgraph=True)``); an operand turning ready is a recompile.
     """
 
     @staticmethod
@@ -1138,13 +1140,11 @@ class FP8GemmTensorMXFP4BwdFunction(torch.autograd.Function):
         )
 
 
-@torch._dynamo.disable(
-    recursive=True,
-    reason=(
-        "the FP8 forward with an MXFP4 backward launches the FlyDSL column packer from inside its "
-        "autograd.Function.forward, which Dynamo cannot trace; the call is a graph break"
-    ),
-)
+@torch.compiler.assume_constant_result  # traced by the MXFP4-backward route; the answer is fixed per device
+def _is_gfx950_operand_device(device: torch.device) -> bool:
+    return is_gfx950_device(device)
+
+
 def _gemm_fp8_mxfp4_h16(
     a: Union[torch.Tensor, QuantizedTensor, QuantizedTensorPair],
     b: Union[torch.Tensor, QuantizedTensor, QuantizedTensorPair],
@@ -1200,7 +1200,7 @@ def _gemm_fp8_mxfp4_h16(
         )
     if out_dtype is not None and out_dtype != torch.bfloat16:
         raise ValueError(f"the MXFP4 backward (E2M1_X2) has a bf16 output, got out_dtype={out_dtype}")
-    if not is_gfx950_device(a.device):  # the FlyDSL packers and the MXFP4 backward GEMMs
+    if not _is_gfx950_operand_device(a.device):  # the FlyDSL packers and the MXFP4 backward GEMMs
         raise RuntimeError(
             "the MXFP4 backward (Float8QuantConfig dgrad_format / wgrad_format = E2M1_X2) requires a gfx950 device "
             f"(the FlyDSL kernels), got {a.device}."
@@ -1303,12 +1303,12 @@ def gemm_fp8(
     forward GEMM is FlyDSL unless ``config.default_backend`` names another backend. A call whose operand is not yet ready
     casts it dynamically and records its amax, as a DELAYED call does.
 
-    torch.compile: a TENSORWISE call without an MXFP4 backward, and an MX_BLOCKWISE call off gfx1250 with bf16 / fp16
+    torch.compile: a TENSORWISE call (with an MXFP4 backward too), and an MX_BLOCKWISE call off gfx1250 with bf16 / fp16
     operands and output, on plain tensors and without ``fuse_bgrad_accum_pattern``, is traced
     into the caller's graph, the MX_BLOCKWISE one with an MXFP4 backward too unless it rounds stochastically. Every
     other call (other granularities, gfx1250 MX, MX on other operand or output dtypes,
     ``QuantizedTensor`` / ``QuantizedTensorPair`` inputs, fused gradient accumulation, an MXFP4
-    backward with stochastic rounding, a TENSORWISE call with an MXFP4 backward) runs outside it, as a graph break. A
+    backward with stochastic rounding) runs outside it, as a graph break. A
     DELAYED call is traced with its state's tensors as graph inputs; its operands turning ready is a recompile,
     normally one, at the first recipe step.
 
