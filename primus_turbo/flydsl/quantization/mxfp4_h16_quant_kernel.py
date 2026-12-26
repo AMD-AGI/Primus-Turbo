@@ -6635,12 +6635,17 @@ def flydsl_quant_fp8_mxfp4_dual_delayed(
 # `flydsl_quant_fp8_mxfp4_dual` leaves one abs-max partial per thread (or per wave) and the caller folds them
 # into its amax and turns the scale it gave into a `scale_inv` with three more launches (``partials.amax()``,
 # ``torch.maximum(amax, ., out=amax)``, ``torch.reciprocal(scale)``) and a 0.8-3 M float scratch. This variant
-# folds all of it into the one launch, as the HIP cast of `quantize_fp8` does (a per-block max and one atomic
-# max on the amax, thread 0 writing ``scale_inv``): every block reduces its abs-max (`_block_max_i32_p`) and
-# one thread raises ``AMAX[0]`` with a signed atomic max on the abs bit patterns (non-negative as int32; a NaN
-# is above Inf, so it propagates like ``torch.maximum``) unless a load of ``AMAX[0]`` already sees as much, and
-# block 0, thread 0 writes ``1 / scale``. The cast,
-# the column pack and their bytes are `flydsl_quant_fp8_mxfp4_dual`'s, untouched.
+# folds all of it into the one launch, with the layout of the HIP cast of `quantize_fp8` (a per-block max and
+# one atomic max on the amax, thread 0 writing ``scale_inv``): every block reduces its abs-max
+# (`_block_max_i32_p`) and one thread raises ``AMAX[0]`` with an atomic max on the abs bit patterns, unless a
+# load of ``AMAX[0]`` already sees as much, and block 0, thread 0 writes ``1 / scale``. The max is SIGNED
+# (``v_max_i32`` and ``atomic_smax``), where the HIP cast's is unsigned (`quant_block_atomic_amax`). The two
+# agree whenever ``AMAX[0]`` holds a bit pattern with the sign bit clear, +0 or any non-negative float, which
+# is every value the recipe writes: `DelayedScaling.step()` zeroes it, and the casts write abs bits. For those
+# patterns the int order is the float order, and a NaN lies above Inf, so it propagates like
+# ``torch.maximum``. A start with the sign bit set, a -0.0 or a negative float, is raised by this launch (it
+# is below every abs pattern as an int32), where the HIP cast would leave it. The cast, the column pack and
+# their bytes are `flydsl_quant_fp8_mxfp4_dual`'s, untouched.
 def _build_fp8_dual_fold_kernel(col_locality=False, xcd_remap=False, record=True):
     _DualSS = _make_dual_struct(False)
     mode = "fold" if record else "fold_off"
@@ -6801,7 +6806,10 @@ def quant_fp8_mxfp4_dual_amax_fold(x_bf16, fp4_dtype, fp8_dtype, scale_t, amax_t
     ``scale_t`` is a one-element f32 device tensor holding the cast multiplier (``448 / amax`` of a delayed scale), as
     for `flydsl_quant_fp8_mxfp4_dual`. ``amax_t`` is a one-element f32 device tensor (a 0-d view of a delayed-scaling state's
     flat buffer is one) that the launch raises to the abs-max of ``x_bf16`` with an atomic max, and never lowers; None takes no
-    amax. ``scale_inv`` is the 0-d f32 ``1 / scale_t``, written by the launch. Equivalent to, and bit-exact against::
+    amax. ``amax_t`` must start at +0 or at a non-negative value, as ``DelayedScaling.step()`` leaves it: the max is signed on
+    the abs bit patterns, so a NaN or an Inf in ``x_bf16`` reaches it, and, unlike the unsigned max of the HIP cast of
+    ``quantize_fp8``, a start with the sign bit set (-0.0, a negative float) is raised too. ``scale_inv`` is the 0-d f32
+    ``1 / scale_t``, written by the launch. Equivalent to, and bit-exact against::
 
         q, col, col_s, partials = flydsl_quant_fp8_mxfp4_dual(x, fp4, fp8, scale_t)
         torch.maximum(amax_t, partials.amax(), out=amax_t)

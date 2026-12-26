@@ -17,19 +17,22 @@ FP8 row pack, which the forward GEMM reads, and as its MXFP4 column pack on the 
 holds a ``DelayedScalingState`` hands it ``scale`` and ``amax`` as they are and no scale is kept in the op:
 
   - ``scale`` given (a ready operand): the cast multiplies by ``scale``. With ``pack_col`` one FlyDSL kernel reads ``x`` once and
-    writes the row pack and the column pack; in the same launch each block raises ``amax`` with one atomic max (on the abs bit
-    patterns, so a NaN or an Inf lands in it) and one thread writes ``scale_inv = 1 / scale``, as the HIP cast of ``quantize_fp8``
-    does (``quant_fp8_mxfp4_dual_amax_fold``). Without ``pack_col`` it is ``quantize_fp8`` TENSORWISE with ``amax_out``, as
+    writes the row pack and the column pack; in the same launch each block raises ``amax`` with one atomic max (signed, on the
+    abs bit patterns, so a NaN or an Inf lands in it) and one thread writes ``scale_inv = 1 / scale``, with the layout of the HIP
+    cast of ``quantize_fp8`` (``quant_fp8_mxfp4_dual_amax_fold``). Without ``pack_col`` it is ``quantize_fp8`` TENSORWISE with ``amax_out``, as
     ``gemm_fp8`` casts an operand that needs no column pack.
   - ``scale`` None (an operand that is not ready, or a state that belongs to no recipe): the tensor's own scale, as the dynamic
     ``gemm_fp8`` finds it (``1 / (448 / amax)``); the row pack is that cast and the column pack is
     ``flydsl_quant_mxfp4_h16_col``: today's bits, from two kernels.
   - ``amax`` given: raised to the abs-max of ``x`` (before scaling) in every case, as the cast of ``quantize_fp8`` does; the
-    buffer is never lowered, and its owner resets it to +0 (``DelayedScaling.step()``). None records nothing.
+    buffer is never lowered, and its owner resets it to +0 (``DelayedScaling.step()``). It must start at +0 or above: the fused
+    launch takes a signed max on the abs bit patterns, where the HIP cast takes an unsigned one, so the two differ only for a
+    start with the sign bit set (the fused launch raises it, the HIP cast leaves it). None records nothing.
 
 The FP8 codes of the fused path are the codes ``quantize_fp8(x, scale=scale)`` gives (the same multiply, the same saturation
-to +-448, the same conversion), and the column pack does not depend on the scale: it is the bytes of
-``flydsl_quant_mxfp4_h16_col(x)``. Only ``amax`` is written. The packers load when the op first runs: importing this module
+to +-448, the same conversion) for every element but a NaN: both casts saturate a NaN, the HIP one to +448 (0x7e) and the FlyDSL
+one to -448 (0xfe). That NaN reaches ``amax`` either way, and ``DelayedScaling.step()`` keeps the previous scale for a non-finite
+amax. The column pack does not depend on the scale: it is the bytes of ``flydsl_quant_mxfp4_h16_col(x)``. Only ``amax`` is written. The packers load when the op first runs: importing this module
 loads no FlyDSL kernel, and no environment variable selects one.
 """
 
