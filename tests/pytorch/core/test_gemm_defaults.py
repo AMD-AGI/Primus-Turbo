@@ -20,7 +20,7 @@ from primus_turbo.pytorch.ops.gemm import defaults, fp8
 ARCHS = sorted(m.name for m in pkgutil.iter_modules(defaults.__path__))
 CONTRACTS = {"gemm", *fp8.CONTRACT.values(), "gemm_mxfp4", "gemm_mxfp6"}
 # the backends of a technology: what a default Cell's technology must be for its backend to run it
-TECHNOLOGY = {"triton": BackendType.TRITON, "flydsl": BackendType.FLYDSL}
+TECHNOLOGY = {"triton": BackendType.TRITON, "flydsl": BackendType.FLYDSL, "hip": BackendType.TURBO}
 
 
 def test_there_is_a_file_for_every_architecture_with_cells():
