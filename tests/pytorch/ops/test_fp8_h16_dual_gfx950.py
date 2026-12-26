@@ -119,8 +119,9 @@ def test_the_folded_launch_equals_the_partials_and_the_three_launches_it_replace
     x = _data("outlier", r, c, seed=21)
     scale = _scale_of(_data("gauss", r, c, seed=22, amp=0.8))
     top = float(x.float().abs().amax())
-    # the blocks race for the amax: launch each case four times
-    starts = [v for v in (0.0, top / 2, top * 4) for _ in range(4)]
+    # the blocks race for the amax: launch each case four times. The max is signed on the abs bit patterns, so a start with the sign bit
+    # set (-0.0, a negative float) is raised to the abs-max like a lower non-negative one (an unsigned max would leave it)
+    starts = [v for v in (0.0, top / 2, top * 4, -0.0, -top) for _ in range(4)]
     for start in starts:
         amax_a = torch.full((), start, device="cuda")
         amax_b = amax_a.clone()
@@ -136,8 +137,30 @@ def test_the_folded_launch_equals_the_partials_and_the_three_launches_it_replace
         assert si.shape == () and torch.equal(si, torch.reciprocal(scale).reshape(())), "scale_inv"
         if record:
             assert torch.equal(amax_a, amax_b) and float(amax_a) == max(start, top), "amax"
-        else:
-            assert float(amax_a) == start, "no amax given: the buffer must not move"
+        # no amax given: ``amax_a`` is not passed, so nothing is asserted on it. The launch is then handed ``scale_inv`` itself as its
+        # stand-in amax argument, and a stray atomic max would overwrite it: the ``scale_inv`` assertion above covers that.
+
+
+def test_a_16384_x_3072_launch_finds_a_maximum_planted_in_the_last_block_from_a_zero_amax_every_time():
+    """At 16384 x 3072 thousands of blocks race for one amax that starts at 0 as it does after ``step()``, and the
+    only element above everything else is the last one (negative, so the abs bits matter), cast with the scale of the data without
+    it: eight launches, each checked for the amax, ``scale_inv`` and the codes of the planted element and of its neighbour."""
+    from primus_turbo.flydsl.quantization import mxfp4_h16_quant_kernel as h16
+
+    r, c = 16384, 3072
+    x = _data("gauss", r, c, seed=31)
+    scale = _scale_of(x)
+    x[r - 1, c - 1] = -40.0  # about seven times the bulk's abs-max, and exactly representable in bf16
+    assert float(x.float().abs().amax()) == 40.0
+    for launch in range(8):
+        amax = torch.zeros((), device="cuda")
+        q, si, _, _ = h16.quant_fp8_mxfp4_dual_amax_fold(x, float4_e2m1fn_x2, float8_e4m3, scale, amax)
+        assert float(amax) == 40.0, f"launch {launch}: amax {float(amax)}"
+        assert torch.equal(si, torch.reciprocal(scale).reshape(())), f"launch {launch}: scale_inv"
+        # the planted element saturates to -448, its neighbour does not
+        want = _predicted_codes(x[r - 1 : r, c - 2 : c], scale)
+        got = _u8(q)[r - 1 : r, c - 2 : c]
+        assert torch.equal(got, want), f"launch {launch}: codes of the last two elements"
 
 
 def test_the_amax_is_raised_never_lowered_and_nan_and_inf_land_in_it():
@@ -263,12 +286,21 @@ def test_without_a_column_pack_it_is_the_cast_alone(scale_given):
 
 
 def _reachable_scales():
-    """Every scale ``DelayedScaling`` can hold: ``fl32(448 / amax)`` for each bf16 ``amax`` at or above 1e-12 (21,491 values;
-    the update clamps a smaller amax to 1e-12), and the initial 1.0. No denormal among them (about 1.3e-36 to 4.5e14)."""
+    """Every scale ``DelayedScaling`` can hold: ``fl32(448 / amax)`` for each bf16 ``amax`` at or above 1e-12 (21,491 values), the
+    scale of any smaller positive amax (the update clamps it to ``fl32(1e-12)``, so ``fl32(448 / fl32(1e-12))``, about 4.48e14), and
+    the initial 1.0. No denormal among them (about 1.3e-36 to 4.5e14)."""
     amax = (torch.arange(0x0080, 0x7F80, dtype=torch.int32) << 16).view(torch.float32)
     amax = amax[amax >= 1e-12]
-    scales = torch.cat([torch.tensor(FP8_MAX, dtype=torch.float32) / amax, torch.ones(1)])
     assert amax.numel() == 21491
+    floor = torch.tensor(1e-12, dtype=torch.float32)  # the clamp of DelayedScaling._update, in float32
+    scales = torch.cat(
+        [
+            torch.tensor(FP8_MAX, dtype=torch.float32) / amax,
+            (torch.tensor(FP8_MAX) / floor).reshape(1),
+            torch.ones(1),
+        ]
+    )
+    assert scales.numel() == 21491 + 2 and not bool(torch.isin(scales[21491], scales[:21491]))
     return scales
 
 
