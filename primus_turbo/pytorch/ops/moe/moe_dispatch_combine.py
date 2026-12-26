@@ -8,6 +8,7 @@ from typing import List, Tuple, Union
 
 import torch
 
+from primus_turbo.pytorch.deep_ep.utils import DeferredRecvCounts
 from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
     moe_combine_impl,
     moe_dispatch_impl,
@@ -51,7 +52,8 @@ class MoEDispatch(torch.autograd.Function):
         ctx.async_finish = async_finish
         ctx.allocate_on_comm_stream = allocate_on_comm_stream
 
-        tokens_per_expert = torch.tensor(tokens_per_expert)
+        if not isinstance(tokens_per_expert, DeferredRecvCounts):
+            tokens_per_expert = torch.tensor(tokens_per_expert)
 
         return (recv_x, recv_token_indices, recv_token_probs, tokens_per_expert, handle)
 

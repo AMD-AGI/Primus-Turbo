@@ -15,6 +15,7 @@ import primus_turbo.common.envs as envs
 import primus_turbo.pytorch as turbo
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.deep_ep import Config, V2SdmaConfig
+from primus_turbo.pytorch.deep_ep.utils import DeferredRecvCounts
 from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
     clear_backend_instances,
     set_buffer_global_config,
@@ -327,7 +328,10 @@ class DeepEPTokenDispatcher(TokenDispatcher):
     def _post_dispatch(self, hidden_states, dispatched_probs, quantize_dtype=None):
         """``quantize_dtype`` (FP8): return the permuted tokens as a grouped tensorwise
         ``QuantizedTensor`` (see ``moe_permute``); the experts must accept it."""
-        # Empty when num_worst_tokens > 0; DeepEP skips the host count then.
+        # Empty when num_worst_tokens > 0; DeepEP skips the host count then. The FlyDSL runtime still
+        # copies the counts to the host behind its notify: waiting for them leaves the dispatch queued.
+        if isinstance(self.tokens_per_expert, DeferredRecvCounts) and self.permute_max_token_num <= 0:
+            self.tokens_per_expert = torch.tensor(self.tokens_per_expert.wait(), dtype=torch.int64)
         if self.tokens_per_expert.numel() > 0:
             if self.pad_multiple > 0:
                 # moe_permute rounds each expert's count up to pad_multiple.

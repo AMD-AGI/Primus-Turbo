@@ -62,11 +62,15 @@ from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
 )
 from primus_turbo.flydsl.deep_ep.launch_cache import run_launcher
 from primus_turbo.flydsl.deep_ep.layout_kernel import get_dispatch_layout_flydsl
-from primus_turbo.flydsl.deep_ep.notify_kernel import launch_cached_notify_dispatch, launch_notify_dispatch
+from primus_turbo.flydsl.deep_ep.notify_kernel import (
+    launch_cached_notify_dispatch,
+    launch_notify_dispatch,
+)
 from primus_turbo.flydsl.deep_ep.sdma import MAX_COPY_BYTES as SDMA_MAX_COPY_BYTES
 from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
 from ._compat import NUM_MAX_NVL_PEERS, EventHandle
+from .utils import DeferredRecvCounts
 from .v2_sdma import V2SdmaConfig, checked_v2_sdma_config, kfd_node, v2_sdma_queues
 
 NUM_MAX_LOCAL_EXPERTS = 1024
@@ -423,6 +427,14 @@ class FlyDSLIntranodeRuntime:
                     # no CPU sync: allocate the worst case
                     num_recv_tokens = num_worst_tokens
                     _check(topk_idx is not None, "num_worst_tokens needs top-k")
+                    # the per-expert counts still go to the host, ordered behind the notify only, so a
+                    # caller can size what follows the dispatch without waiting for the dispatch itself
+                    host_counts = torch.empty(num_local_experts, dtype=torch.int32, pin_memory=True)
+                    with torch.cuda.stream(launch_stream):
+                        host_counts.copy_(recv_counters[1:], non_blocking=True)
+                    counts_ready = torch.cuda.Event()
+                    counts_ready.record(launch_stream)
+                    num_recv_tokens_per_expert_list = DeferredRecvCounts(host_counts, counts_ready)
                 else:
                     # the one D2H of the dispatch, like the C++ path's mapped counters
                     host_counters = self.host_counters[: recv_counters.numel()]
