@@ -36,7 +36,8 @@ What the implementations of a precision are, and what each of them takes, is in 
 one call from end to end.
 """
 
-from typing import Any, Dict, Optional, Tuple, Type
+import functools
+from typing import Any, Dict, Optional, Type
 
 import torch
 
@@ -44,9 +45,10 @@ import primus_turbo.common.envs as envs
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity
-from primus_turbo.common.mxfp8 import mx1250_only_flydsl, mx1250_out_ok
+from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.kernels._dispatch import AutoKernelDispatcher, Choice, DispatchSource, _record_dispatch
+from primus_turbo.kernels._cell import OPERAND_FORMAT, CellError
+from primus_turbo.kernels._dispatch import AutoKernelDispatcher
 from primus_turbo.pytorch.ops.gemm import defaults, fp4, fp6, fp8
 from primus_turbo.pytorch.ops.gemm.bf16 import GEMMKernelDispatcher
 from primus_turbo.pytorch.ops.gemm.fp4 import GEMMFP4KernelDispatcher
@@ -63,7 +65,7 @@ __all__ = [
     "gemm_fp6_into",
     "gemm_fp8",
     "gemm_fp8_add",
-    "gemm_mxfp8_direct",
+    "mxfp8_operand_format",
 ]
 
 
@@ -199,66 +201,86 @@ def gemm_fp8_add(
     granularity: ScalingGranularity,
     out: torch.Tensor,
     preferred: Optional[BackendType] = None,
-) -> None:
+    may_store: bool = False,
+) -> bool:
     """``out += op(a) @ op(b)`` (transposed when ``trans_c``) in one kernel, its epilogue at beta=1.
 
     hipBLASLt, the tensorwise Triton Cell and gfx1250's MXFP8 Cell accumulate. Another backend does not take the
-    call: pinned, it raises, and auto-tune leaves it out."""
+    call: pinned, it raises, and auto-tune leaves it out.
+
+    ``may_store``: ``out`` holds nothing the caller needs, so a Cell that also takes the call with ``out`` replaced
+    may store the product instead, which saves reading ``out``. Returns whether it did: ``True`` says that every
+    element of ``out`` was replaced, ``False`` that the product was added to what was there."""
     request = dict(
         a=a, a_scale_inv=a_scale_inv, trans_a=trans_a, b=b, b_scale_inv=b_scale_inv, trans_b=trans_b
     )
     request.update(out_dtype=out_dtype, trans_c=trans_c, granularity=granularity)
     request.update(inplace_add_to_out=True, out=out)
+    if may_store:
+        request["may_store"] = True
     default = _default(fp8.contract_of(granularity), a, preferred)
-    _run(GEMMFP8KernelDispatcher, default, PrecisionType.FP8, request)
+    return _run(GEMMFP8KernelDispatcher, default, PrecisionType.FP8, request) is True
+
+
+# ---- what the front ends ask before they quantize: the MXFP8 GEMM of a GPU ----
+
+
+def _mxfp8_takes(arch: str) -> Optional[Dict[str, list]]:
+    """The ``takes`` of the Cell that the MXFP8 GEMM runs on ``arch`` for what the user set (:func:`_cell_takes`)."""
+    pinned = GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)
+    return _cell_takes(arch, getattr(pinned, "backend", None), getattr(pinned, "kernel", None))
+
+
+@functools.lru_cache(maxsize=None)
+def _cell_takes(
+    arch: str, backend: Optional[BackendType], kernel: Optional[str]
+) -> Optional[Dict[str, list]]:
+    """The ``takes`` of the Cell that the MXFP8 GEMM runs on ``arch``: the pinned ``kernel``, else the Cell of the
+    pinned ``backend``, else of the default one (``defaults/<arch>.py``); None where that backend runs no Cell for it
+    (a library). Kept per answer: manifests and defaults do not change in a process, and front ends ask at every
+    call."""
+    if kernel is not None:
+        try:
+            cell = dispatch_cells.cell_of(kernel)
+        except CellError:  # the dispatcher says so when the call runs
+            return None
+        return cell.takes if cell.harness == "gemm_mxfp8" else None
+    if backend is None:
+        backend = defaults.of(arch).backend["gemm_mxfp8"]
+    entry = GEMMFP8KernelDispatcher._backends.get(backend)
+    found = None if entry is None else defaults.cell(arch, entry.impl.technology, "gemm_mxfp8")
+    return None if found is None else dispatch_cells.cell_of(found[0]).takes
+
+
+@torch.compiler.assume_constant_result
+def mxfp8_operand_format(device_index: int) -> str:
+    """How the MXFP8 GEMM of a GPU reads its operands (``common/operand_format/mx.py``), so that a front end
+    quantizes into it: the ``operand_format`` of the Cell it runs (:func:`_mxfp8_takes`), the first where it reads
+    several, else ``row_major``, which the libraries read. A compiled graph keeps the answer it was traced with."""
+    takes = _mxfp8_takes(arch_of(device_index))
+    return mx.ROW_MAJOR if takes is None else takes.get(OPERAND_FORMAT, [mx.ROW_MAJOR])[0]
 
 
 def adds_mx_into(out: torch.Tensor) -> bool:
-    """Whether gfx1250's MXFP8 GEMM adds into ``out`` in its epilogue: a bf16 or fp32 tensor, contiguous and 16-byte
-    aligned, with the Cell's backend the one that runs (no other pinned) and no auto-tune asked for this
-    operator."""
-    pinned = GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)
-    return mx1250_only_flydsl(pinned) and mx1250_out_ok(out.shape, None, True, out)
+    """Whether the MXFP8 GEMM of the GPU of ``out`` (the current GPU for a tensor on the host) adds a product into it
+    in its epilogue, for what the user set: the ``takes`` of the Cell it runs (:func:`_mxfp8_takes`) name
+    ``write: add`` and the dtype of ``out``, and ``out`` is contiguous and, for a Cell that reads ``block16``, aligned
+    as that format has it. False where a library runs it."""
+    if not out.is_contiguous():
+        return False
+    takes = _mxfp8_takes(arch_of(out.device.index))
+    if takes is None:
+        return False
+    if "add" not in takes.get("write", ()) or _OUT.get(out.dtype) not in takes.get("out", ("bf16",)):
+        return False
+    return mx.BLOCK16 not in takes.get(OPERAND_FORMAT, ()) or out.data_ptr() % mx.ALIGNMENT == 0
 
 
-def gemm_mxfp8_direct(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    out_dtype: torch.dtype,
-    out: Optional[torch.Tensor] = None,
-    may_store: bool = False,
-) -> Optional[Tuple[torch.Tensor, bool]]:
-    """The MXFP8 GEMM (NT, operands in ``block16``) without the steps of :func:`_run`, where they could only end at the
-    default: on an architecture where one Cell is all there is for it (``Defaults.single``), with nothing pinned, no
-    auto-tune, and operands that Cell takes; ``None`` otherwise. The call is recorded as the dispatcher's.
-
-    Returns the result, a new tensor or ``out`` with the product added, and whether ``out`` was replaced instead,
-    which ``may_store`` allows."""
-    arch = arch_of(a.device.index)
-    here = defaults.of(arch)
-    if "gemm_mxfp8" not in here.single:
-        return None
-    pinned = GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)
-    if pinned is not None and (pinned.backend is not None or pinned.auto_tune or pinned.kernel is not None):
-        return None
-    if GlobalBackendManager.auto_tune_enabled():
-        return None
-    accumulate = out is not None
-    if not fp8.block16_takes(a, a_scale_inv, b, b_scale_inv, out_dtype, accumulate, out):
-        return None
-    backend = here.backend["gemm_mxfp8"]
-    kernel_id, _ = defaults.cell(
-        arch, GEMMFP8KernelDispatcher._backends[backend].impl.technology, "gemm_mxfp8"
-    )
-    entry = dispatch_cells.cell_entry(kernel_id, "NT")
-    choice = Choice(fp8.CELLS.cell_backend(kernel_id), backend._name_, DispatchSource.DEFAULT, kernel_id)
-    request = dict(a=a, b=b, trans_a=False, trans_b=True, trans_c=False, out_dtype=out_dtype)
-    request.update(granularity=ScalingGranularity.MX_BLOCKWISE)
-    _record_dispatch(GEMMFP8KernelDispatcher, choice, request)
-    stored = accumulate and may_store
-    return fp8.block16_run(entry, a, a_scale_inv, b, b_scale_inv, out_dtype, out, store=stored), stored
+_OUT = {
+    torch.bfloat16: "bf16",
+    torch.float16: "fp16",
+    torch.float32: "fp32",
+}  # the names of the harness's out
 
 
 # ---- MXFP6 ----

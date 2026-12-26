@@ -225,12 +225,13 @@ def test_the_mxfp4_support_check_of_the_new_path_raises(monkeypatch):
         gemm_fp8(x0, w0, trans_b=True, out_dtype=x0.dtype, config=_mx8_fp4_bwd())
 
 
-def test_gfx1250_raises_not_implemented(monkeypatch):
-    """gfx1250 has MXFP8 but no MXFP4 quantizer: the new path refuses (faked on gfx950; there is no gfx1250 CI)."""
+def test_block16_gemm_raises_not_implemented(monkeypatch):
+    """Where the MXFP8 GEMM reads ``block16`` operands (gfx1250's FlyDSL Cell), the new path refuses: it quantizes
+    the forward's operands row-major (faked on gfx950)."""
     require_mxfp8()
-    monkeypatch.setattr(_gemm_fp8_module, "is_gfx1250", lambda: True)
+    monkeypatch.setattr(_gemm_fp8_module.dispatch, "mxfp8_operand_format", lambda device_index: "block16")
     x0, w0, _ = _inputs(256, 256, 256)
-    with pytest.raises(NotImplementedError, match="gfx1250"):
+    with pytest.raises(NotImplementedError, match="reads block16"):
         gemm_fp8(x0, w0, trans_b=True, out_dtype=x0.dtype, config=_mx8_fp4_bwd())
 
 
@@ -877,8 +878,8 @@ def test_aligned_tokens_are_not_copied(monkeypatch):
 def _require_traced():
     require_mxfp4()
     require_mxfp8()
-    if _gemm_fp8_module.is_gfx1250():
-        pytest.skip("gfx1250 has no MXFP4 backward")
+    if _gemm_fp8_module.dispatch.mxfp8_operand_format(torch.cuda.current_device()) != "row_major":
+        pytest.skip("the MXFP4 backward needs an MXFP8 GEMM that reads row-major operands")
 
 
 @pytest.mark.parametrize(
