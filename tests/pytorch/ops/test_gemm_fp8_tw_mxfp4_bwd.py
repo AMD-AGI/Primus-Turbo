@@ -492,12 +492,24 @@ def test_no_grad_and_no_requires_grad_save_and_run_no_backward(host_gfx950, monk
     assert ops.named("col") == [] and ops.named("bwd") == []
 
 
-def test_float8_linear_does_not_take_the_new_combination():
-    """``Float8Linear`` makes plain states and evaluates with a DYNAMIC replace of its config, which this config refuses."""
+def test_float8_linear_refuses_the_new_combination_and_points_to_gemm_fp8():
+    """``Float8Linear`` makes plain states and evaluates with a DYNAMIC copy of its config, which this config refuses: it
+    says so and names the way to run the combination, in the constructor, ``from_float`` and a config assignment."""
     from primus_turbo.pytorch.modules import Float8Linear
 
-    with pytest.raises(ValueError, match="needs strategy=DELAYED"):
+    match = "does not take a TENSORWISE config with an E2M1_X2.*make_forward_state"
+    with pytest.raises(ValueError, match=match):
         Float8Linear(512, 256, config=H16, delayed_scaling=DelayedScaling(), device="cpu")
+    with pytest.raises(ValueError, match=match):  # also without the recipe the DELAYED config asks for
+        Float8Linear(512, 256, config=H16, device="cpu")
+    linear = torch.nn.Linear(512, 256, device="cpu")
+    with pytest.raises(ValueError, match=match):
+        Float8Linear.from_float(linear, config=H16, delayed_scaling=DelayedScaling())
+    assert type(linear) is torch.nn.Linear  # validated before the class changed
+    plain = Float8Linear(512, 256, device="cpu")
+    with pytest.raises(ValueError, match=match):
+        plain.config = H16
+    assert plain.config.granularity == ScalingGranularity.TENSORWISE and plain.scaling_state is None
 
 
 # ── GPU (gfx950) ──────────────────────────────────────────────────────────────────────────────────────────────
