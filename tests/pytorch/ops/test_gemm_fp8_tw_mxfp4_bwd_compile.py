@@ -15,6 +15,7 @@ to the abs-max in place). The compiled call is then compared with the eager one 
 kernels themselves, compiled by Inductor on a gfx950 GPU, are in ``test_fp8_h16_dual_gfx950.py``.
 """
 
+import contextlib
 import dataclasses
 import importlib
 import re
@@ -81,32 +82,64 @@ def _cpu_bwd(grad_out, w_col, w_col_s, x_col, x_col_s, want_dgrad=True, want_wgr
     return grad_x, grad_w
 
 
+_CPU_STAND_INS = (
+    ("primus_turbo::quantize_fp8_mxfp4_h16_dual_impl", _cpu_dual),
+    ("primus_turbo::gemm_fp8_impl", _cpu_gemm),
+    ("primus_turbo::gemm_mxfp4_h16_bwd_impl", _cpu_bwd),
+)
+
+
+def _has_cpu_kernel(qualname):
+    return torch._C._dispatch_has_kernel_for_dispatch_key(qualname, "CPU")
+
+
+@contextlib.contextmanager
+def _cpu_stand_ins():
+    """A CPU kernel for each of the three ops, for the length of the block, and the real CPU dispatch back after it.
+
+    The ops are ``torch.library.custom_op`` ops: ``torch.library.register_kernel`` would ignore ``lib=`` for them (it goes to
+    ``CustomOpDef.register_kernel``) and nothing would remove the stand-in when the library is destroyed, so it leaks into the
+    rest of the pytest session. ``torch.library.impl`` with a dispatch key puts the kernel in ``lib``, and ``lib._destroy()``
+    takes it out again."""
+    before = {name: _has_cpu_kernel(name) for name, _ in _CPU_STAND_INS}
+    lib = torch.library.Library("primus_turbo", "FRAGMENT")
+    try:
+        for name, fn in _CPU_STAND_INS:
+            torch.library.impl(name, "CPU", fn, lib=lib)
+        yield
+    finally:
+        lib._destroy()
+        left = [name for name, _ in _CPU_STAND_INS if _has_cpu_kernel(name) != before[name]]
+        assert not left, f"the CPU stand-in kernels of {left} are still registered after the fixture"
+
+
 @pytest.fixture
 def cpu_kernels(monkeypatch):
     """The three ops get a CPU kernel for the length of a test; the route is gfx950-only, so the device check is pretended."""
     monkeypatch.setattr(fp8_ops, "is_gfx950_device", lambda device: True)
-    lib = torch.library.Library("primus_turbo", "FRAGMENT")
-    torch.library.register_kernel("primus_turbo::quantize_fp8_mxfp4_h16_dual_impl", "cpu", _cpu_dual, lib=lib)
-    torch.library.register_kernel("primus_turbo::gemm_fp8_impl", "cpu", _cpu_gemm, lib=lib)
-    torch.library.register_kernel("primus_turbo::gemm_mxfp4_h16_bwd_impl", "cpu", _cpu_bwd, lib=lib)
-    yield
-    lib._destroy()
+    with _cpu_stand_ins():
+        yield
 
 
-def _inputs(step, requires_grad=True):
+def _inputs(step, requires_grad=True, m=M, x_grad=None, w_grad=None):
+    """``x_grad`` and ``w_grad`` set ``requires_grad`` of one operand each (default: ``requires_grad`` for both)."""
     g = torch.Generator().manual_seed(step)
-    x = (torch.randn(M, K, generator=g) * (1 + step)).to(BF16).requires_grad_(requires_grad)
-    w = (torch.randn(N, K, generator=g) * 0.05).to(BF16).requires_grad_(requires_grad)
-    return x, w, torch.randn(M, N, generator=g).to(BF16)
+    x = (torch.randn(m, K, generator=g) * (1 + step)).to(BF16)
+    w = (torch.randn(N, K, generator=g) * 0.05).to(BF16)
+    x.requires_grad_(requires_grad if x_grad is None else x_grad)
+    w.requires_grad_(requires_grad if w_grad is None else w_grad)
+    return x, w, torch.randn(m, N, generator=g).to(BF16)
 
 
-def _run(fn, steps=3, **kwargs):
-    """``steps`` forward + backward + ``recipe.step()`` calls; returns what each produced and the state's buffers."""
+def _run(fn, steps=3, ms=(M,), **kwargs):
+    """``steps`` forward + backward + ``recipe.step()`` calls; returns what each produced and the state's buffers.
+
+    ``ms`` are the row counts of the inputs, used in turn (step ``i`` takes ``ms[i % len(ms)]``)."""
     recipe = DelayedScaling()
     state = make_forward_state(recipe, H16, torch.device("cpu"))
     seen = []
     for step in range(steps):
-        x, w, g = _inputs(step, **kwargs)
+        x, w, g = _inputs(step, m=ms[step % len(ms)], **kwargs)
         out = fn(x, w, trans_b=True, config=H16, scaling_state=state)
         if x.requires_grad or w.requires_grad:
             out.backward(g)
@@ -194,6 +227,30 @@ def test_no_grad_and_a_frozen_weight_compile_and_equal_eager(cpu_kernels):
     _equal(eager, compiled)
 
 
+@pytest.mark.parametrize("grads", [(True, False), (False, True)], ids=["x_only", "w_only"])
+def test_a_gradient_for_one_operand_only_compiles_and_equals_eager(cpu_kernels, grads):
+    """``ctx.needs_input_grad`` in the forward decides which MXFP4 column pack the backward gets; under compile it is answered
+    from the inputs' ``requires_grad`` and guarded on, so each mix must trace and run as the eager call does."""
+    x_grad, w_grad = grads
+    eager, _ = _run(fp8_ops.gemm_fp8, x_grad=x_grad, w_grad=w_grad)
+    torch._dynamo.reset()
+    compiled, _ = _run(
+        torch.compile(fp8_ops.gemm_fp8, backend="aot_eager", fullgraph=True), x_grad=x_grad, w_grad=w_grad
+    )
+    _equal(eager, compiled)
+    for out, gx, gw in (item for item in eager if isinstance(item, tuple)):
+        assert (gx is not None) == x_grad and (gw is not None) == w_grad
+
+
+def test_two_row_counts_on_one_compiled_function_equal_eager(cpu_kernels):
+    """A second M on the compiled ``gemm_fp8`` (automatic dynamic shapes): one function, steps alternating between two M."""
+    ms = (M, 420)
+    eager, _ = _run(fp8_ops.gemm_fp8, steps=4, ms=ms)
+    torch._dynamo.reset()
+    compiled, _ = _run(torch.compile(fp8_ops.gemm_fp8, backend="aot_eager", fullgraph=True), steps=4, ms=ms)
+    _equal(eager, compiled)
+
+
 def test_a_state_that_belongs_to_no_recipe_compiles_and_casts_dynamically(cpu_kernels):
     import copy
 
@@ -214,6 +271,27 @@ def test_the_dual_op_mutates_only_its_amax_argument():
     schema = str(torch.ops.primus_turbo.quantize_fp8_mxfp4_h16_dual_impl.default._schema)
     assert re.search(r"Tensor\(a\d*!\)\? amax", schema), schema
     assert schema.count("!") == 1, schema  # nothing else is written in place
+
+
+def test_the_cpu_stand_ins_are_gone_and_the_real_cpu_dispatch_is_back_after_the_fixture():
+    """The stand-ins of ``cpu_kernels`` must not outlive it: the ops are CUDA-only, so a CPU call refuses before and after."""
+    x = torch.zeros(128, 256, dtype=BF16)
+
+    def refuses():
+        with pytest.raises(NotImplementedError):
+            torch.ops.primus_turbo.quantize_fp8_mxfp4_h16_dual_impl(x, None, None, True)
+
+    names = [name for name, _ in _CPU_STAND_INS]
+    assert not any(_has_cpu_kernel(name) for name in names)
+    refuses()
+    with _cpu_stand_ins():
+        assert all(_has_cpu_kernel(name) for name in names)
+        torch.ops.primus_turbo.quantize_fp8_mxfp4_h16_dual_impl(x, None, None, True)  # the stand-in runs
+    assert not any(_has_cpu_kernel(name) for name in names)
+    refuses()
+    with _cpu_stand_ins():  # and a second round registers again without error
+        assert all(_has_cpu_kernel(name) for name in names)
+    assert not any(_has_cpu_kernel(name) for name in names)
 
 
 def test_every_refusal_of_the_route_still_comes_first_under_compile(cpu_kernels):
