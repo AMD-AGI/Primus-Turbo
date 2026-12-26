@@ -13,8 +13,10 @@ The op casts an operand to FP8 with a delayed scale and packs its MXFP4 H16 colu
     amax, with an amax buffer that is already higher, NaN and Inf;
   - the paths that are not fused: no scale (the tensor's own), no column pack, no amax;
   - against the convention of the FlyDSL dual quantizer's own delayed update (``scale_inv = amax * fl(1/448)``, which
-    ``DelayedScaling``'s ``448 / amax`` is not always bit-equal to): the column pack is bitwise the same, and the FP8 codes differ
-    only where the two cast multipliers differ, and then only to the adjacent code;
+    ``DelayedScaling``'s ``448 / amax`` is not always bit-equal to): the column pack is bitwise the same, and each convention's
+    FP8 codes are exactly ``(x * m)`` saturated to +-448 and rounded to E4M3 for its own float32 multiplier ``m``. The two sets
+    of codes then differ only where the multipliers do and only to the adjacent code; at an amax of 168 (``448 / 168`` is not
+    exact, and many inputs land on a rounding tie) a few of every hundred codes flip;
   - a scale far below the data saturates to +-448 and never produces a NaN code;
   - the whole route, compiled with Inductor (``fullgraph=True``) against eager, bit for bit, over steps that turn the state ready.
 """
@@ -47,7 +49,7 @@ fp8_ops = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
 
 BF16 = torch.bfloat16
 F4 = Format.E2M1_X2
-FP8_MAX = 448.0
+FP8_MAX = float(torch.finfo(float8_e4m3).max)
 H16 = Float8QuantConfig(strategy=ScalingStrategy.DELAYED, dgrad_format=F4, wgrad_format=F4)
 TW = ScalingGranularity.TENSORWISE
 SHAPES = [(256, 1024), (512, 3072), (2048, 3072)]
@@ -128,17 +130,59 @@ def test_the_amax_is_raised_never_lowered_and_nan_and_inf_land_in_it():
         assert torch.equal(amax_a, amax_b) or (torch.isnan(amax_a) and torch.isnan(amax_b))
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "-inf"])
+def test_a_nan_or_inf_in_x_gives_the_same_outputs_as_the_two_kernel_route(bad):
+    """The codes, ``scale_inv``, column pack, its scales and the amax with one non-finite element: the fused op against the
+    existing cast (HIP, ``fmin``/``fmax`` saturation) and column packer. A NaN or Inf must reach the amax so that ``step()``
+    refuses it; the codes of the NaN's own block are checked here too."""
+    r, c = 512, 1024
+    x = _data("gauss", r, c, seed=14)
+    scale = _scale_of(x)
+    x[7, 11] = bad
+    amax_a, amax_b = torch.zeros((), device="cuda"), torch.zeros((), device="cuda")
+    got = quantize_fp8_mxfp4_h16_dual_impl(x, scale, amax_a, True)
+    ref = _two_kernel_route(x, scale, amax_b)
+    assert torch.equal(_u8(got[0]), _u8(ref[0])), "FP8 codes"
+    assert torch.equal(got[1], ref[1]), "scale_inv"
+    assert torch.equal(got[2], ref[2]), "MXFP4 column pack"
+    assert torch.equal(got[3], ref[3]), "MXFP4 column scales"
+    assert torch.equal(amax_a, amax_b) or (torch.isnan(amax_a) and torch.isnan(amax_b)), "amax"
+    assert not bool(torch.isfinite(amax_a)), "the amax must carry the NaN / Inf"
+
+
 def test_the_amax_is_one_view_of_a_state_buffer_and_only_that_view_changes():
-    """A state's ``amax[i]`` is a 0-d view of one flat buffer: the op writes through it and touches no neighbour."""
+    """After ``recipe.step()`` a state's ``scale[i]`` and ``amax[i]`` are 0-d views into the recipe's flat buffers, one 16-byte row
+    each; the op writes through the amax view of slot 1 (16 bytes into the buffer) and touches no neighbour or padding."""
     recipe = DelayedScaling()
     state = make_forward_state(recipe, H16, "cuda")
+    state.amax[0].fill_(2.0)
+    state.amax[1].fill_(3.0)
+    recipe.step()  # packs the state: the tensors become views; the amaxes are turned into scales and zeroed
+    assert state._ready == (True, True, True)
+    for view in (state.amax[1], state.scale[1]):
+        assert view.storage_offset() == 4 and view.numel() == 1 and view.untyped_storage().nbytes() == 48
+    assert state.amax[1].untyped_storage().data_ptr() == state.amax[0].untyped_storage().data_ptr()
     x = _data("gauss", 256, 1024, seed=4)
-    state.scale[0].fill_(7.0)
-    before = [a.clone() for a in state.amax]
-    quantize_fp8_mxfp4_h16_dual_impl(x, state.scale[0], state.amax[0], True)
-    assert float(state.amax[0]) == float(x.float().abs().amax())
-    assert all(torch.equal(a, b) for a, b in zip(state.amax[1:], before[1:]))
-    assert float(state.scale[0]) == 7.0
+    top = float(x.float().abs().amax())
+    state.amax[0].fill_(0.5)  # sentinels in the neighbours of slot 1
+    state.amax[2].fill_(0.25)
+
+    def rows():  # the first three rows of each flat buffer, padding included
+        return [torch.as_strided(v, (12,), (1,), 0).clone() for v in (state.amax[0], state.scale[0])]
+
+    amax_rows, scale_rows = rows()
+    assert float(amax_rows[4]) == 0.0 and float(scale_rows[4]) == float(
+        torch.tensor(FP8_MAX) / 3
+    )  # slot 1 before the call
+    quantize_fp8_mxfp4_h16_dual_impl(x, state.scale[1], state.amax[1], True)
+    amax_after, scale_after = rows()
+    expected = amax_rows.clone()
+    expected[4] = top
+    assert torch.equal(amax_after, expected), (
+        "only amax[1] may change (not its neighbours or the row padding)"
+    )
+    assert torch.equal(scale_after, scale_rows), "the scale buffer is only read"
+    assert float(state.amax[1]) == top
 
 
 # ── the paths that are not fused ──────────────────────────────────────────────────────────────────────────────
@@ -176,14 +220,37 @@ def test_without_a_column_pack_it_is_the_cast_alone(scale_given):
     assert float(amax_a) == float(x.float().abs().amax())
 
 
-def test_the_scale_inv_is_the_reciprocal_the_cast_kernel_writes_for_many_scales():
-    x = _data("gauss", 256, 1024, seed=7)
-    g = torch.Generator(device="cuda").manual_seed(0)
-    for s in (torch.rand(64, device="cuda", generator=g) * 600 + 0.01).tolist() + [448.0, 1.0, 3.3333333]:
-        scale = torch.tensor(s, device="cuda", dtype=torch.float32)
-        _, si, _, _ = quantize_fp8_mxfp4_h16_dual_impl(x, scale, None, True)
-        _, rsi = quantize_fp8(x, float8_e4m3, TW, scale=scale)
-        assert torch.equal(si, rsi), s
+def _reachable_scales():
+    """Every scale ``DelayedScaling`` can hold: ``fl32(448 / amax)`` for each bf16 ``amax`` at or above 1e-12 (21,491 values;
+    the update clamps a smaller amax to 1e-12), and the initial 1.0. No denormal among them (about 1.3e-36 to 4.5e14)."""
+    amax = (torch.arange(0x0080, 0x7F80, dtype=torch.int32) << 16).view(torch.float32)
+    amax = amax[amax >= 1e-12]
+    scales = torch.cat([torch.tensor(FP8_MAX, dtype=torch.float32) / amax, torch.ones(1)])
+    assert amax.numel() == 21491
+    return scales
+
+
+def test_the_scale_inv_is_the_reciprocal_the_cast_kernel_writes_for_every_reachable_scale():
+    """``scale_inv`` of the op against the host's IEEE ``1 / scale`` and against the cast kernel's (``quantize_fp8``), for each of
+    the scales a state can hold, without an amax and with one."""
+    scales = _reachable_scales()
+    gpu = scales.cuda()
+    x = _data("gauss", 128, 256, seed=7)
+    amax = torch.zeros((), device="cuda")
+    got, ref, got_amax = [], [], []
+    for i in range(gpu.numel()):
+        scale = gpu[i]
+        got.append(quantize_fp8_mxfp4_h16_dual_impl(x, scale, None, True)[1])
+        got_amax.append(quantize_fp8_mxfp4_h16_dual_impl(x, scale, amax, True)[1])
+        ref.append(quantize_fp8(x, float8_e4m3, TW, scale=scale)[1])
+    host = torch.reciprocal(scales)
+    got, got_amax, ref = torch.stack(got).cpu(), torch.stack(got_amax).cpu(), torch.stack(ref).cpu()
+    for name, t in (("op without amax", got), ("op with amax", got_amax), ("cast kernel", ref)):
+        bad = (t.view(torch.int32) != host.view(torch.int32)).nonzero().flatten()
+        assert bad.numel() == 0, (
+            f"{name}: scale_inv differs from the IEEE 1 / scale for scales {scales[bad[:5]].tolist()}"
+        )
+    assert float(amax) == float(x.float().abs().amax())
 
 
 # ── against the convention of the FlyDSL delayed update ───────────────────────────────────────────────────────
@@ -205,15 +272,18 @@ def _native_scale_inv(amax):
     return (torch.clamp(amax.float().cpu(), min=1e-12) * inv448).to("cuda")
 
 
-@pytest.mark.parametrize("kind", ["gauss", "heavy", "outlier"])
-@pytest.mark.parametrize("amp", [1.0, 0.37, 11.3])
-def test_against_the_flydsl_delayed_convention_the_column_pack_is_bitwise_the_codes_differ_only_where_the_scales_do(
-    kind, amp
-):
+def _predicted_codes(x, m):
+    """The E4M3 codes (uint8) of ``x`` cast with the float32 multiplier ``m``: the product, saturated to +-448, rounded to nearest."""
+    return _u8((x.float() * m).clamp(-FP8_MAX, FP8_MAX).to(float8_e4m3))
+
+
+def _both_conventions(x):
+    """Cast ``x`` with ``DelayedScaling``'s scale through the fused op, and with the FlyDSL dual quantizer's own delayed
+    convention; check that each convention's codes are the exact prediction of its own float32 multiplier, that the column pack is
+    bitwise the same, and that the two sets of codes differ only where the multipliers do and then only to the adjacent code.
+    Returns ``(q, nq, scale, mult_native)``."""
     from primus_turbo.flydsl.quantization import mxfp4_h16_quant_kernel as h16
 
-    r, c = 2048, 3072
-    x = _data(kind, r, c, seed=11, amp=amp)
     amax = x.float().abs().amax()
     scale = (torch.tensor(FP8_MAX, device="cuda") / amax.clamp(min=1e-12)).reshape(
         ()
@@ -227,19 +297,51 @@ def test_against_the_flydsl_delayed_convention_the_column_pack_is_bitwise_the_co
     )
     # the MXFP4 column pack does not depend on the FP8 scale: bitwise native's
     assert torch.equal(col, ncol.view(torch.uint8)) and torch.equal(col_s, ncol_s.view(torch.uint8))
+    # each convention's codes are exactly what its own multiplier gives: the flips are a prediction, not a bound
+    assert torch.equal(_u8(q), _predicted_codes(x, scale)), (
+        "DelayedScaling's codes differ from (x * scale) -> E4M3"
+    )
+    assert torch.equal(_u8(nq), _predicted_codes(x, mult_native)), (
+        "the native codes differ from (x / scale_inv) -> E4M3"
+    )
     differ = _u8(q) != _u8(nq)
     if bool(scale == mult_native):
         assert not bool(differ.any()), "equal cast multipliers must give equal codes"
-    # differing codes are neighbours, and rare
     assert bool(_adjacent(_u8(q), _u8(nq)).all())
-    assert int(differ.sum()) <= r * c * 1e-4
+    return q, nq, scale, mult_native
+
+
+@pytest.mark.parametrize("kind", ["gauss", "heavy", "outlier"])
+@pytest.mark.parametrize("amp", [1.0, 0.37, 11.3])
+def test_against_the_flydsl_delayed_convention_the_column_pack_is_bitwise_and_the_codes_are_the_prediction_of_each_multiplier(
+    kind, amp, record_property
+):
+    r, c = 2048, 3072
+    x = _data(kind, r, c, seed=11, amp=amp)
+    q, nq, scale, mult_native = _both_conventions(x)
+    # INFO, not a gate: how many codes the conventions disagree on (about 1e-5 off the tie classes of amax, up to a few 1e-2 in them)
+    record_property("flipped_fraction", float((_u8(q) != _u8(nq)).sum()) / (r * c))
+    record_property("multipliers_equal", bool(scale == mult_native))
+
+
+def test_at_an_amax_of_168_about_three_percent_of_the_codes_flip_all_to_the_adjacent_code():
+    """448 / 168 = 8/3 is not exact: the cast multiplier of DelayedScaling (``fl(448 / 168)``) is a hair above 8/3 and the native
+    one (``1 / (168 * fl(1/448))``) a hair below, and a bf16 input whose mantissa is 3 * {46, ..., 84} times 2^e then lands
+    exactly on an E4M3 tie, which the first rounds to even and the second always toward zero: one input in 32 for a uniform
+    mantissa, and about the same on a normal bulk (the CPU model of the review gave 1 in 30)."""
+    r, c = 2048, 3072
+    x = _data("gauss", r, c, seed=13)
+    x[0, 0] = 168.0  # exactly representable in bf16; the abs-max of x
+    assert float(x.float().abs().amax()) == 168.0
+    q, nq, scale, mult_native = _both_conventions(x)
+    assert not bool(scale == mult_native), "the two conventions' multipliers must differ at an amax of 168"
+    frac = float((_u8(q) != _u8(nq)).sum()) / (r * c)
+    assert 0.025 < frac < 0.04, f"flipped fraction {frac:.4f}, expected about 0.033"
 
 
 def test_a_cast_multiplier_that_differs_changes_at_most_the_adjacent_code():
     """Hand-picked abs-max values, found on the host, whose two conventions give different float32 multipliers (and some that
     give equal ones): the codes must follow, and the neighbour rule must hold with outliers that put values on rounding ties."""
-    from primus_turbo.flydsl.quantization import mxfp4_h16_quant_kernel as h16
-
     amaxes = torch.arange(0x3F80, 0x4100, 3, dtype=torch.int32)
     amaxes = (amaxes << 16).view(torch.float32)  # bf16 values in [1, 2.01]
     inv448 = torch.tensor(1.0, dtype=torch.float32) / torch.tensor(448.0, dtype=torch.float32)
@@ -256,19 +358,8 @@ def test_a_cast_multiplier_that_differs_changes_at_most_the_adjacent_code():
         x = (torch.rand(512, 1024, device="cuda", generator=g) * 2 - 1) * a
         x[0, 0] = a  # the abs-max is exactly a
         x = x.to(BF16)
-        amax = x.float().abs().amax()
-        sc = (torch.tensor(FP8_MAX, device="cuda") / amax).reshape(())
-        sin = _native_scale_inv(amax).reshape(())
-        q, _, _, _ = quantize_fp8_mxfp4_h16_dual_impl(x, sc, None, True)
-        nq, _, _, _ = h16.flydsl_quant_fp8_mxfp4_dual_delayed(
-            x, float4_e2m1fn_x2, float8_e4m3, sin.reshape(1)
-        )
-        same_mult = bool(sc == torch.tensor(1.0, device="cuda") / sin)
-        diff = _u8(q) != _u8(nq)
-        n_checked[same_mult] += 1
-        assert bool(_adjacent(_u8(q), _u8(nq)).all())
-        if same_mult:
-            assert not bool(diff.any())
+        _, _, sc, mult = _both_conventions(x)
+        n_checked[bool(sc == mult)] += 1
     assert n_checked[True] and n_checked[False]
 
 
