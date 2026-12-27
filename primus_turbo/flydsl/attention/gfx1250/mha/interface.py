@@ -96,7 +96,7 @@ def unsupported_reason(q_shape, k_shape, v_shape, dtype, causal, window_left=-1)
         return f"causal needs seqlen_q a multiple of {SEQLEN_Q_MULTIPLE}, got {sq}"
     if causal and skv % SEQLEN_KV_MULTIPLE:
         return f"causal needs seqlen_kv a multiple of {SEQLEN_KV_MULTIPLE}, got {skv}"
-    # Full attention takes any lengths: the backward runs on them padded (_padded_bwd).
+    # Full attention takes any lengths: the backward kernels take the tails (TAIL).
     sq, skv = _round_up(sq, SEQLEN_Q_MULTIPLE), _round_up(skv, SEQLEN_KV_MULTIPLE)
     nbytes = 2 * d * max(b * sq * hq, b * skv * hkv)
     if nbytes > MAX_TENSOR_BYTES:
@@ -211,10 +211,12 @@ _TARGET_WGS = 2048
 _TARGET_WGS_HD96 = 512
 
 
-def _split(wgs, cap, d):
+def _split(wgs, cap, d, tail_part_bytes=0):
+    """The split-K count. ``tail_part_bytes``: the fp32 partial of one split under TAIL, whose
+    dropped stores need every buffer under 2 GiB (flash_attn_bwd_kernel.DROP_BYTE)."""
     target = _TARGET_WGS_HD96 if d == 96 else _TARGET_WGS
     nsp = 1
-    while wgs * nsp < target and nsp < cap:
+    while wgs * nsp < target and nsp < cap and 2 * nsp * tail_part_bytes < _bwd.DROP_BYTE:
         nsp *= 2
     return nsp
 
@@ -264,7 +266,7 @@ def _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream):
     g = hq // hkv
     n_rows = b * sq * hq
     delta = torch.empty((b, hq, sq), device=q.device, dtype=torch.float32)
-    _launch("delta", _bwd.launch_delta, (do, o, delta, sq, hq, n_rows, n_rows // _bwd.ROWS_DELTA, d, stream))
+    _launch("delta", _bwd.launch_delta, (do, o, delta, sq, hq, n_rows, -(-n_rows // _bwd.ROWS_DELTA), d, stream))
     # fp32 dQ accumulator in the kernel's WMMA C-fragment order (k_dq_cvt de-swizzles it)
     dqa = torch.zeros((b, hq, sq, d), device=q.device, dtype=torch.float32)
     nblk = skv // _fused.W4_BKV
@@ -344,33 +346,6 @@ def _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream):
     return dq, dk, dv
 
 
-def _padded_bwd(do, q, k, v, o, lse, softmax_scale, deterministic):
-    """The backward of full attention at lengths off the kernels' multiples: run on q / do / o /
-    lse zero-padded to a multiple of SEQLEN_Q_MULTIPLE queries and k / v to one of
-    SEQLEN_KV_MULTIPLE keys, then cut the gradients back. Exact: a padded query has dO = 0 and
-    O = 0, so delta = 0 and dS = P * (dP - delta) = 0 on its row, and it adds nothing to dK / dV;
-    a padded key has K = V = 0, so it adds nothing to dQ (dS * K), and its own dK / dV are cut.
-    The lse of the real rows is the forward's, which masked the padded keys out."""
-    sq, skv = q.shape[1], k.shape[1]
-    pq, pk = _round_up(sq, SEQLEN_Q_MULTIPLE) - sq, _round_up(skv, SEQLEN_KV_MULTIPLE) - skv
-
-    def pad(t, n):  # [B, S, H, D] -> [B, S + n, H, D]
-        return torch.nn.functional.pad(t, (0, 0, 0, 0, 0, n)) if n else t
-
-    dq, dk, dv = flash_attn_bwd(
-        pad(do, pq),
-        pad(q, pq),
-        pad(k, pk),
-        pad(v, pk),
-        pad(o, pq),
-        torch.nn.functional.pad(lse, (0, pq)) if pq else lse,
-        softmax_scale,
-        causal=False,
-        deterministic=deterministic,
-    )
-    return dq[:, :sq], dk[:, :skv], dv[:, :skv]
-
-
 def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, deterministic=False, window_left=-1):
     """Returns (dq, dk, dv) in q/k/v's dtype and layout; dk/dv have Hkv heads.
 
@@ -395,8 +370,9 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     _check(q, k, v, causal, do=do, o=o, lse=lse, window_left=window_left)
     b, sq, hq, d = q.shape
     skv, hkv = k.shape[1], k.shape[2]
-    if sq % SEQLEN_Q_MULTIPLE or skv % SEQLEN_KV_MULTIPLE:
-        return _padded_bwd(do, q, k, v, o, lse, softmax_scale, deterministic)
+    # full attention off the multiples (unsupported_reason leaves them to non-causal calls): the
+    # kernels run the last q / kv tiles past the sequence and drop what lands outside it
+    tail = int(bool(sq % SEQLEN_Q_MULTIPLE or skv % SEQLEN_KV_MULTIPLE))
     wl = _window(window_left, skv)
     win = int(wl >= 0)
     lse = lse.contiguous()
@@ -412,13 +388,16 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     n_rows = b * sq * hq
 
     delta = torch.empty((b, hq, sq), device=q.device, dtype=torch.float32)
-    _launch("delta", _bwd.launch_delta, (do, o, delta, sq, hq, n_rows, n_rows // _bwd.ROWS_DELTA, d, stream))
+    _launch("delta", _bwd.launch_delta, (do, o, delta, sq, hq, n_rows, -(-n_rows // _bwd.ROWS_DELTA), d, stream))
 
     # Split-K over the dQ kv loop when the dQ grid ((Sq/BLOCK_Q)*Hq*B workgroups, one wave32
     # each) is too small to fill the machine twice; k_redsp_q folds the partials in a fixed
     # order. The unsplit case takes k_dqg. The dQ chain's buffers are allocated before the
     # fork, on the caller's stream.
-    nsp_q = _split(sq // _bwd.BLOCK_Q * hq * b, _NSP_Q_CAP, d)
+    nq_blk, nq_grp = -(-sq // _bwd.BLOCK_Q), -(-sq // _bwd.DQ_BQW)
+    nkv_blk, nkv_step = -(-skv // _bwd.BLOCK_KV), -(-skv // _bwd.KV_STEP)
+    nqt = -(-sq // 32) * 2  # 16-row query tiles, in the pairs k_dkdv streams
+    nsp_q = _split(nq_blk * hq * b, _NSP_Q_CAP, d, b * sq * hq * d * 4 if tail else 0)
     dq = torch.empty((b, sq, hq, d), device=q.device, dtype=q.dtype)
     dqp = torch.empty((nsp_q, b, sq, hq, d), device=q.device, dtype=torch.float32) if nsp_q > 1 else None
 
@@ -430,7 +409,7 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     # dK/dV chain, on the caller's stream. Split-K over k_dkdv's q loop when its grid
     # ((Skv/BLOCK_KV)*Hkv*B workgroups) is too small to fill the machine twice; k_redsp
     # folds the partials in a fixed order, so the result stays deterministic.
-    nsp = _split(skv // _bwd.BLOCK_KV * hkv * b, _NSP_KV_CAP, d)
+    nsp = _split(nkv_blk * hkv * b, _NSP_KV_CAP, d, b * skv * hkv * d * 4 if tail else 0)
     dk = torch.empty((b, skv, hkv, d), device=k.device, dtype=k.dtype)
     dv = torch.empty_like(dk)
     if nsp == 1:
@@ -452,15 +431,16 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
                 hq,
                 hkv,
                 g,
-                sq // 16,
+                nqt,
                 skv - sq,
                 cz,
-                skv // _bwd.BLOCK_KV,
+                nkv_blk,
                 hkv,
                 b,
                 wl,
                 d,
                 win,
+                tail,
                 stream,
             ),
         )
@@ -485,10 +465,10 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
                 hq,
                 hkv,
                 g,
-                sq // 16,
+                nqt,
                 skv - sq,
                 cz,
-                skv // _bwd.BLOCK_KV,
+                nkv_blk,
                 hkv,
                 b,
                 nsp,
@@ -496,6 +476,7 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
                 wl,
                 d,
                 win,
+                tail,
                 stream,
             ),
         )
@@ -526,15 +507,16 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
                 hq,
                 hkv,
                 g,
-                skv // _bwd.KV_STEP,
+                nkv_step,
                 skv - sq,
                 cz,
-                sq // _bwd.DQ_BQW,
+                nq_grp,
                 hq,
                 b,
                 wl,
                 d,
                 win,
+                tail,
                 side,
             ),
         )
@@ -556,10 +538,10 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
                 hq,
                 hkv,
                 g,
-                skv // _bwd.KV_STEP,
+                nkv_step,
                 skv - sq,
                 cz,
-                sq // _bwd.BLOCK_Q,
+                nq_blk,
                 hq,
                 b,
                 nsp_q,
@@ -567,6 +549,7 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
                 wl,
                 d,
                 win,
+                tail,
                 side,
             ),
         )

@@ -1004,12 +1004,12 @@ def test_fused_backward_launch_plan(monkeypatch, shape, causal, deterministic, w
     )
     if chain is None:
         assert not {"dkdv_fused", "dkdv_fused_sp", "dq_cvt"} & {name for name, _, _ in launches}
-        # the dK/dV and the dQ launch end in (wl, head dim, window mode, stream)
-        tail = (max(window_left, 0), d, int(window_left >= 0))
+        # the dK/dV and the dQ launch end in (wl, head dim, window mode, tail mode, stream)
+        ends = (max(window_left, 0), d, int(window_left >= 0), 0)
         kernels = [(exe, args) for name, exe, args in launches if name in ("dkdv", "dkdv_sp", "dqg", "dq_sp")]
         assert len(kernels) == 2
         for exe, args in kernels:
-            assert args[-4:-1] == tail and utils._constexpr_values(exe, args) == tail[1:]
+            assert args[-5:-1] == ends and utils._constexpr_values(exe, args) == ends[1:]
     else:
         assert [(name, args[-1].name) for name, _, args in launches] == [(name, "caller") for name in chain]
     # the forward gets the same effective window: none for one that covers every key
@@ -1155,12 +1155,15 @@ def test_matches_reference_at_head_dim_96(shape, causal):
         ((3, 176, 176, 16, 16), 96),
         ((1, 100, 100, 16, 16), 96),
         ((1, 1000, 1000, 16, 16), 96),
+        ((4, 2000, 1999, 16, 16), 96),
     ],
-    ids=["one_query", "both_tails", "gqa4_sq_gt_skv", "window_176", "window_100", "frame_1000"],
+    ids=["one_query", "both_tails", "gqa4_sq_gt_skv", "window_176", "window_100", "frame_1000", "large_grid"],
 )
 def test_matches_reference_at_any_length_without_causal(shape, d):
     """Full attention off the 64 / 32 multiples: the forward masks the kv tail and drops the q
-    tail itself, the backward runs on zero-padded tensors and cuts the gradients back."""
+    tail itself; the backward kernels (TAIL) run the last tiles past the sequence and drop what
+    lands outside it, on the split-K (small grids) and the unsplit k_dkdv / k_dqg (large_grid)
+    paths, with batches whose tails border the next batch's rows."""
     q, k, v, dout = _inputs(*shape, d=d)
     _check(_run(q, k, v, dout, False), _reference(q, k, v, dout, False))
 
