@@ -72,7 +72,7 @@ from flydsl._mlir.dialects import llvm as llvm_dialect
 from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.rocdl import tdm_ops
 
-from .flash_attn_utils import LOG2E, WAVE_SIZE, create_llvm_ptr
+from .flash_attn_utils import LOG2E, WAVE_SIZE, create_llvm_ptr, load_tile_entry
 
 HEAD_DIMS = (64, 96, 128)  # head dims the kernels are built for (qk == v)
 NKV = 2  # 16-row kv sub-tiles per k_dkdv workgroup
@@ -317,9 +317,11 @@ def _dkdv_impl(
     B_,
     nsp,
     wl,
+    TAB,
     HD,
     WIN,
     TAIL,
+    VARLEN,
 ):
     """One wave owns a BLOCK_KV-row kv tile of one kv head and streams every (q head, q pair).
 
@@ -341,28 +343,40 @@ def _dkdv_impl(
     bat = fx.Int32(fx.block_idx.z)  # batch
     row = lane % 16
     half = lane // 16
+    # Tensor-wide sizes (the extents) before VARLEN narrows Sq / Skv to one segment.
+    SqT, SkvT = Sq, Skv
+    if const_expr(VARLEN):
+        # one packed sequence (B_ = 1, Sq = Skv = T): grid.y walks the tile table, whose entry
+        # is this tile's segment and kv tile; the masks, loops and TDM extents below then see
+        # the segment as the whole sequence (TAIL drops what lands past its end)
+        seg0, seg_len, bid = load_tile_entry(TAB, bid)
+        q_row0 = kv_row0 = seg0
+        Sq = Skv = seg_len
+        nqt = (seg_len + 31) // 32 * 2
+    else:
+        q_row0, kv_row0 = bat * Sq, bat * Skv
     kv0 = bid * BLOCK_KV
 
     # Every buffer descriptor carries the tensor's TRUE byte extent, so the hardware bound
     # check makes any over-read return 0 instead of reading past the allocation. A clamp
     # that ever hit a live access would wreck accuracy, so it cannot hide a real bug.
     # Q and dO take no descriptor: the TDM reads them (_tdm_qdo).
-    nkv_b = B_ * Skv * Hkv * (D * 2)  # k / v   bf16 [B, Skv, Hkv, D]
-    nl_b = B_ * Hq * Sq * 4  # lse / delta fp32 [B, Hq, Sq]
+    nkv_b = B_ * SkvT * Hkv * (D * 2)  # k / v   bf16 [B, Skv, Hkv, D]
+    nl_b = B_ * Hq * SqT * 4  # lse / delta fp32 [B, Hq, Sq]
     # dK/dV are stored as bf16 directly (the fp32 accumulator rounded once), saving the
     # extra full-tensor pass and launch a host-side fp32 -> bf16 conversion would cost.
-    ndkv_b = B_ * Skv * Hkv * (D * 2)  # dk / dv bf16 [B, Skv, Hkv, D]
+    ndkv_b = B_ * SkvT * Hkv * (D * 2)  # dk / dv bf16 [B, Skv, Hkv, D]
     g_k = _bv(K, nkv_b, fx.BFloat16, 8)
     g_v = _bv(V, nkv_b, fx.BFloat16, 8)
     g_lse = _bv(LSE, nl_b, fx.Float32)
     g_del = _bv(DEL, nl_b, fx.Float32)
     if PARTIAL:
-        _np_b = nsp * B_ * Skv * Hkv * (D * 4)  # [nsp, B, Skv, Hkv, D] fp32
+        _np_b = nsp * B_ * SkvT * Hkv * (D * 4)  # [nsp, B, Skv, Hkv, D] fp32
         g_dv = _bv(DV_, _np_b, fx.Float32)
         g_dk = _bv(DK, _np_b, fx.Float32)
 
     rs_kv = Hkv * DV8  # vec8 tiles between consecutive kv rows
-    base_kv = bat * Skv * rs_kv + hkv * DV8
+    base_kv = kv_row0 * rs_kv + hkv * DV8
 
     # LDS: the Q/dO ring at offset 0 and the P/dS tiles a power of two up, so the output GEMM's
     # A reads (P, dS) and B reads (dO, Q) differ in one address bit whatever the physical LDS
@@ -398,7 +412,7 @@ def _dkdv_impl(
         qh = hkv * G + gh
         q0 = qt * 32
         out = []
-        base_l = (bat * Hq + qh) * Sq
+        base_l = (bat * Hq + qh) * SqT + (q_row0 if const_expr(VARLEN) else 0)  # VARLEN: bat 0
         if const_expr(split_offset):
             sb = fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, ((base_l + q0) * 4).ir_value()))
             for hh in range_constexpr(2):
@@ -431,7 +445,7 @@ def _dkdv_impl(
     def _tdm_qdo(qt, gh, stage_off):
         qh = hkv * G + gh
         q0 = qt * 32
-        off = (fx.Int64(bat * Sq + q0) * fx.Int64(Hq) + fx.Int64(qh)) * fx.Int64(D)
+        off = (fx.Int64(q_row0 + q0) * fx.Int64(Hq) + fx.Int64(qh)) * fx.Int64(D)
         valid = Sq - q0
         for src, lb in ((DO, _lds0 + stage_off), (Q, _lds0 + stage_off + 32 * X_ROW_B)):
             for c0, w in _tdm_pieces(D):
@@ -819,7 +833,7 @@ def _dkdv_impl(
         if const_expr(WIN):
             _tk = (sp == nsp - 1).select(ntailp, fx.Int32(0))
             out = qloop_mask(list(out)[:NST] + _z2, G * _tk, qp_start + nqp_eff)
-        base_o = ((sp * B_ + bat) * Skv * Hkv) * D + hkv * D
+        base_o = ((sp * B_ * SkvT + kv_row0) * Hkv) * D + hkv * D
     else:
         out = qloop_mask(init + _z2, G * nmaskp, qp_start)
         _pc0 = _clampqt(qp_start + nmaskp)
@@ -930,9 +944,11 @@ def k_dkdv(
     causal: fx.Int32,
     B_: fx.Int32,
     wl: fx.Int32,
+    TAB: fx.Tensor,
     HD: fx.Constexpr[int],
     WIN: fx.Constexpr[int],
     TAIL: fx.Constexpr[int],
+    VARLEN: fx.Constexpr[int],
 ):
     _dkdv_impl(
         False,
@@ -956,9 +972,11 @@ def k_dkdv(
         B_,
         fx.Int32(1),
         wl,
+        TAB,
         HD,
         WIN,
         TAIL,
+        VARLEN,
     )
 
 
@@ -984,9 +1002,11 @@ def k_dkdv_sp(
     B_: fx.Int32,
     nsp: fx.Int32,
     wl: fx.Int32,
+    TAB: fx.Tensor,
     HD: fx.Constexpr[int],
     WIN: fx.Constexpr[int],
     TAIL: fx.Constexpr[int],
+    VARLEN: fx.Constexpr[int],
 ):
     _dkdv_impl(
         True,
@@ -1010,9 +1030,11 @@ def k_dkdv_sp(
         B_,
         nsp,
         wl,
+        TAB,
         HD,
         WIN,
         TAIL,
+        VARLEN,
     )
 
 
@@ -1039,13 +1061,15 @@ def launch_dkdv(
     nhkv: fx.Int32,
     nb: fx.Int32,
     wl: fx.Int32,
+    tab,
     hd: fx.Constexpr[int],
     win: fx.Constexpr[int],
     tail: fx.Constexpr[int],
+    varlen: fx.Constexpr[int],
     stream: fx.Stream,
 ):
     _at(k_dkdv, hd)(
-        Q, K, V, DO, LSE, DEL, DV_, DK, scale, Sq, Skv, Hq, Hkv, G, nqt, cshift, causal, nb, wl, hd, win, tail
+        Q, K, V, DO, LSE, DEL, DV_, DK, scale, Sq, Skv, Hq, Hkv, G, nqt, cshift, causal, nb, wl, tab, hd, win, tail, varlen
     ).launch(grid=(nhkv, nblk, nb), block=(32, 1, 1), stream=stream)
 
 
@@ -1074,15 +1098,17 @@ def launch_dkdv_sp(
     nsp: fx.Int32,
     nxs: fx.Int32,
     wl: fx.Int32,
+    tab,
     hd: fx.Constexpr[int],
     win: fx.Constexpr[int],
     tail: fx.Constexpr[int],
+    varlen: fx.Constexpr[int],
     stream: fx.Stream,
 ):
     # nxs = nhkv * nsp, computed on the host: grid.x carries the split index in its low
     # digits so the kv tile stays on grid.y.
     _at(k_dkdv_sp, hd)(
-        Q, K, V, DO, LSE, DEL, DV_, DK, scale, Sq, Skv, Hq, Hkv, G, nqt, cshift, causal, nb, nsp, wl, hd, win, tail
+        Q, K, V, DO, LSE, DEL, DV_, DK, scale, Sq, Skv, Hq, Hkv, G, nqt, cshift, causal, nb, nsp, wl, tab, hd, win, tail, varlen
     ).launch(grid=(nxs, nblk, nb), block=(32, 1, 1), stream=stream)
 
 
@@ -1100,7 +1126,7 @@ NQ = BLOCK_Q // 16
 # writing its own fp32 [nsp, B, Sq, Hq, D] workspace slice, folded by k_redsp_q. Grids that
 # fill the machine take k_dqg instead.
 def _dq_sp_impl(
-    Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, B_, nsp, wl, HD, WIN, TAIL
+    Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, B_, nsp, wl, TAB, HD, WIN, TAIL, VARLEN
 ):
     """One wave owns BLOCK_Q queries of one q head and one split of the 32-key blocks.
 
@@ -1128,8 +1154,18 @@ def _dq_sp_impl(
     _bx = _fx // nsp
     sp = _fx - _bx * nsp
     qh = (Hq % _nx == 0).select((_bx % _nx) * (Hq // _nx) + _bx // _nx, _bx)
-    bid = (Sq + (BLOCK_Q - 1)) // BLOCK_Q - 1 - fx.Int32(fx.block_idx.y)  # query tile, descending
     bat = fx.Int32(fx.block_idx.z)  # batch
+    SqT, SkvT = Sq, Skv  # tensor-wide sizes (the extents), before VARLEN narrows them
+    if const_expr(VARLEN):
+        # one packed sequence: grid.y walks the tile table (segment, query tile); the segment
+        # is the whole sequence to the masks, loops and TDM extents below (TAIL drops the rest)
+        seg0, seg_len, bid = load_tile_entry(TAB, fx.Int32(fx.block_idx.y))
+        q_row0 = kv_row0 = seg0
+        Sq = Skv = seg_len
+        nkvt = (seg_len + (KV_STEP - 1)) // KV_STEP
+    else:
+        bid = (Sq + (BLOCK_Q - 1)) // BLOCK_Q - 1 - fx.Int32(fx.block_idx.y)  # query tile, descending
+        q_row0, kv_row0 = bat * Sq, bat * Skv
     row = lane % 16
     half = lane // 16
     q0 = bid * BLOCK_Q
@@ -1148,15 +1184,15 @@ def _dq_sp_impl(
     # silently drops every dQ write.
     g_dq = _bv(
         DQ,
-        (nsp.to(fx.Int64) * B_.to(fx.Int64) * Sq.to(fx.Int64) * Hq.to(fx.Int64) * fx.Int64(D * 4)),
+        (nsp.to(fx.Int64) * B_.to(fx.Int64) * SqT.to(fx.Int64) * Hq.to(fx.Int64) * fx.Int64(D * 4)),
         fx.Float32,
     )
 
     rs_q = Hq * DV8
     rs_kv = Hkv * DV8
-    base_q = bat * Sq * rs_q + qh * DV8
-    base_kv = bat * Skv * rs_kv + hkv * DV8
-    base_l = (bat * Hq + qh) * Sq
+    base_q = q_row0 * rs_q + qh * DV8
+    base_kv = kv_row0 * rs_kv + hkv * DV8
+    base_l = (bat * Hq + qh) * SqT + (q_row0 if const_expr(VARLEN) else 0)  # VARLEN: bat 0
 
     smem = fx.SharedAllocator().allocate(KV_STEP * X_ROW_B)
     lds_k = fx.Int32(fx.ptrtoint(smem.peek().ptr))
@@ -1384,7 +1420,7 @@ def _dq_sp_impl(
         out = init
     out = kvloop_full(out + [fx.as_ir_value(v) for v in _ldkv(_pf * KV_STEP)], _cnt, le + _off)
     out = kvloop_mask(list(out)[: NQ * NDO], _mk, nfull)
-    base_o = ((sp * B_ + bat) * Sq * Hq) * D + qh * D
+    base_o = ((sp * B_ * SqT + q_row0) * Hq) * D + qh * D
     for qh_ in range_constexpr(NQ):
         for dtile in range_constexpr(NDO):
             ov = fx.Vector(out[qh_ * NDO + dtile])
@@ -1417,12 +1453,14 @@ def k_dq_sp(
     B_: fx.Int32,
     nsp: fx.Int32,
     wl: fx.Int32,
+    TAB: fx.Tensor,
     HD: fx.Constexpr[int],
     WIN: fx.Constexpr[int],
     TAIL: fx.Constexpr[int],
+    VARLEN: fx.Constexpr[int],
 ):
     _dq_sp_impl(
-        Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, B_, nsp, wl, HD, WIN, TAIL
+        Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, B_, nsp, wl, TAB, HD, WIN, TAIL, VARLEN
     )
 
 
@@ -1450,14 +1488,16 @@ def launch_dq_sp(
     nsp: fx.Int32,
     nxq: fx.Int32,
     wl: fx.Int32,
+    tab,
     hd: fx.Constexpr[int],
     win: fx.Constexpr[int],
     tail: fx.Constexpr[int],
+    varlen: fx.Constexpr[int],
     stream: fx.Stream,
 ):
     # nxq = nhq * nsp, computed on the host -- same shape as launch_dkdv_sp's nxs.
     _at(k_dq_sp, hd)(
-        Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, nb, nsp, wl, hd, win, tail
+        Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, nb, nsp, wl, tab, hd, win, tail, varlen
     ).launch(grid=(nxq, nblk, nb), block=(32, 1, 1), stream=stream)
 
 
@@ -1474,7 +1514,7 @@ def launch_dq_sp(
 DQ_BQW = 64  # queries per k_dqg wave
 
 
-def _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, wl, HD, WIN, TAIL):
+def _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, wl, TAB, HD, WIN, TAIL, VARLEN):
     """grid = (Hq, Sq/DQ_BQW, B); the q head is XCD-remapped and the query tile walked
     descending, as in k_dq_sp."""
     D, DV8, NDT, NDO, _, X_ROW_B = dims(HD)
@@ -1485,11 +1525,21 @@ def _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshif
     _nx = fx.Int32(8)
     _gx = fx.Int32(fx.block_idx.x)
     qh = (Hq % _nx == 0).select((_gx % _nx) * (Hq // _nx) + _gx // _nx, _gx)
-    if const_expr(TAIL):  # ceil(Sq / DQ_BQW) query tiles: the last one runs past Sq
-        bid = (Sq + (DQ_BQW - 1)) // DQ_BQW - 1 - fx.Int32(fx.block_idx.y)  # descending
-    else:
-        bid = Sq // DQ_BQW - 1 - fx.Int32(fx.block_idx.y)  # descending
     bat = fx.Int32(fx.block_idx.z)
+    SqT, SkvT = Sq, Skv  # tensor-wide sizes (the extents), before VARLEN narrows them
+    if const_expr(VARLEN):
+        # one packed sequence: grid.y walks the tile table (segment, query tile); the segment
+        # is the whole sequence to the masks, loops and TDM extents below (TAIL drops the rest)
+        seg0, seg_len, bid = load_tile_entry(TAB, fx.Int32(fx.block_idx.y))
+        q_row0 = kv_row0 = seg0
+        Sq = Skv = seg_len
+        nkvt = (seg_len + (KV_STEP - 1)) // KV_STEP
+    else:
+        if const_expr(TAIL):  # ceil(Sq / DQ_BQW) query tiles: the last one runs past Sq
+            bid = (Sq + (DQ_BQW - 1)) // DQ_BQW - 1 - fx.Int32(fx.block_idx.y)  # descending
+        else:
+            bid = Sq // DQ_BQW - 1 - fx.Int32(fx.block_idx.y)  # descending
+        q_row0, kv_row0 = bat * Sq, bat * Skv
     row = lane % 16
     half = lane // 16
     q0 = bid * DQ_BQW
@@ -1504,8 +1554,8 @@ def _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshif
     g_dq = _bv(DQ, 1 << 30, fx.BFloat16)
 
     rs_q = Hq * DV8
-    base_q = bat * Sq * rs_q + qh * DV8
-    base_l = (bat * Hq + qh) * Sq
+    base_q = q_row0 * rs_q + qh * DV8
+    base_l = (bat * Hq + qh) * SqT + (q_row0 if const_expr(VARLEN) else 0)  # VARLEN: bat 0
 
     smem = fx.SharedAllocator().allocate(TDM_DEPTH * KV_B)
     _lds0 = fx.Int32(fx.ptrtoint(smem.peek().ptr))
@@ -1550,7 +1600,7 @@ def _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshif
         """K, then V, tile [kv0p, kv0p+32) x [0, D) of (bat, hkv) into stage_off / +32 rows, in
         the padded X_ROW_B image. Origin element ((bat*Skv + kv0p)*Hkv + hkv)*D, row stride
         Hkv*D, outer extent Skv - kv0p >= 32 (every issued kv0p <= (nkvt-1)*32)."""
-        off = (fx.Int64(bat * Skv + kv0p) * fx.Int64(Hkv) + fx.Int64(hkv)) * fx.Int64(D)
+        off = (fx.Int64(kv_row0 + kv0p) * fx.Int64(Hkv) + fx.Int64(hkv)) * fx.Int64(D)
         valid = Skv - kv0p
         for src, lb in ((K, _lds0 + stage_off), (V, _lds0 + stage_off + KV_STEP * X_ROW_B)):
             for c0, w in _tdm_pieces(D):
@@ -1817,7 +1867,7 @@ def _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshif
     # Retire the last two (clamped, never read) prefetches before the wave ends: the
     # workgroup's LDS must not be written after it is released.
     tdm_ops.tensor_wait(0)
-    base_o = bat * Sq * Hq * D + qh * D
+    base_o = q_row0 * Hq * D + qh * D
     for qh_ in range_constexpr(NQW):
         for dtile in range_constexpr(NDO):
             ov = fx.Vector(out[qh_ * NDO + dtile])
@@ -1849,13 +1899,15 @@ def k_dqg(
     cshift: fx.Int32,
     causal: fx.Int32,
     wl: fx.Int32,
+    TAB: fx.Tensor,
     HD: fx.Constexpr[int],
     WIN: fx.Constexpr[int],
     TAIL: fx.Constexpr[int],
+    VARLEN: fx.Constexpr[int],
 ):
     # O is not read (delta comes from k_delta_bshd); it stays in the argument list, which is
     # part of the tuned kernel's ABI.
-    _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, wl, HD, WIN, TAIL)
+    _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, wl, TAB, HD, WIN, TAIL, VARLEN)
 
 
 @flyc.jit
@@ -1881,14 +1933,16 @@ def launch_dqg(
     nhq: fx.Int32,
     nb: fx.Int32,
     wl: fx.Int32,
+    tab,
     hd: fx.Constexpr[int],
     win: fx.Constexpr[int],
     tail: fx.Constexpr[int],
+    varlen: fx.Constexpr[int],
     stream: fx.Stream,
 ):
     # grid = (Hq q heads, Sq / DQ_BQW query tiles, B)
     _at(k_dqg, hd)(
-        Q, K, V, DO, O, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, wl, hd, win, tail
+        Q, K, V, DO, O, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshift, causal, wl, tab, hd, win, tail, varlen
     ).launch(grid=(nhq, nblk, nb), block=(32, 1, 1), stream=stream)
 
 

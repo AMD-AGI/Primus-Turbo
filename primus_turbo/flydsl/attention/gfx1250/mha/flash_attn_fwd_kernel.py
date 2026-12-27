@@ -76,7 +76,7 @@ from .flash_attn_fwd_utils import (
     QManager16bV2,
     VManager16bV2,
 )
-from .flash_attn_utils import LOG2E, WAVE_SIZE, _run_compiled
+from .flash_attn_utils import LOG2E, WAVE_SIZE, _run_compiled, load_tile_entry
 
 # ============================================================================
 # Constants
@@ -225,7 +225,7 @@ def _lpt_block_id(axis):
     return rem // gy
 
 
-def _packed_tile_indices(gqa_ratio, block_m, warp_idx, lane_idx):
+def _packed_tile_indices(gqa_ratio, block_m, warp_idx, lane_idx, block_x=None):
     """Map this lane's rows in the packed ``(seq, q_head_in_group)`` tile to global
     indices; returns ``(kv_head, q_head_idx, seq_idx)`` where ``kv_head`` is a
     scalar ``fx.Int32`` (shared) and ``q_head_idx`` / ``seq_idx`` are length-R
@@ -241,7 +241,9 @@ def _packed_tile_indices(gqa_ratio, block_m, warp_idx, lane_idx):
     at ``warp_row0 + qt*WMMA_M``.
     """
     kv_head = _lpt_block_id("y")
-    warp_row0 = _lpt_block_id("x") * block_m + warp_idx * (WMMA_ROW_PER_WAVE * WMMA_M)
+    if block_x is None:
+        block_x = _lpt_block_id("x")
+    warp_row0 = block_x * block_m + warp_idx * (WMMA_ROW_PER_WAVE * WMMA_M)
     q_head_idx = []
     seq_idx = []
     for qt in range(WMMA_ROW_PER_WAVE):
@@ -660,6 +662,7 @@ def _core_attention(
     warp_idx,  # runtime fx.Int32 wave index
     warp_type,  # compile-time WarpType (LO_WARP / HI_WARP)
     lds_base,  # LDS base (fx.Int32), allocated once by the caller (_alloc_lds)
+    block_x=None,  # this WG's q tile (fx.Int32); None: the (LPT-remapped) block id x
 ):
     """Attention of one workgroup's packed q rows over one batch's kv sequence.
 
@@ -681,7 +684,9 @@ def _core_attention(
         dh = warp_idx // fx.Int32(tiling.num_row_waves)
     else:
         row_w, dh = warp_idx, None
-    kv_head, q_head_idx, seq_idx = _packed_tile_indices(gqa_ratio, block_m, row_w, lane_idx)
+    if block_x is None:
+        block_x = _lpt_block_id("x")
+    kv_head, q_head_idx, seq_idx = _packed_tile_indices(gqa_ratio, block_m, row_w, lane_idx, block_x)
 
     # K/V staging: N_KV_PP ping-pong slots ([K.pp0|V.pp0][K.pp1|V.pp1]), each K and V block
     # floored at tiling.min_kv_blk_bytes. O reuses a non-current slot; Q time-shares slot 1,
@@ -728,7 +733,7 @@ def _core_attention(
         q_start=q_start,
         q_len=q_len,
         kv_head=kv_head,
-        block_x=_lpt_block_id("x"),
+        block_x=block_x,
         warp_idx=row_w,
         lane_idx=lane_idx,
         ptr_lds=q_lds_base,
@@ -738,7 +743,6 @@ def _core_attention(
     # r//gqa_ratio; under causal a query at seq s attends kv <= s + causal_off
     # (causal_off = kv_len - q_len, plus window_right), so kv_len_wg clips to the WG's max
     # query's limit and no tile fully past the diagonal runs. Non-causal: all kv (kv_len).
-    block_x = _lpt_block_id("x")
     causal_off = kv_len - q_len
     if causal:
         wg_max_seq = (block_x * fx.Int32(block_m) + fx.Int32(block_m - 1)) // fx.Int32(gqa_ratio)
@@ -1311,6 +1315,166 @@ def _launcher(tiling: Tiling, causal: bool, gqa_ratio: int, head_dim: int, windo
     _launch.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2}
     _launch.compile_hints["waves_per_eu"] = 2
     return _launch
+
+
+@functools.cache
+def _varlen_launcher(tiling: Tiling, gqa_ratio: int, head_dim: int):
+    """The ``flyc.jit`` launcher of the varlen forward (full attention within segments of one
+    packed sequence): one workgroup per row of a tile table (interface._tiles), which gives its
+    segment's start and length and its q tile in the segment. q / o [1, T, Hq, D], k / v
+    [1, T, Hkv, D], lse [1, Hq, T]."""
+    assert head_dim in HEAD_DIMS, f"head_dim must be one of {HEAD_DIMS}, got {head_dim}"
+
+    @flyc.kernel(name=tiling.kernel_name + "_varlen", known_block_size=[tiling.block_size, 1, 1])
+    def k_flash_attn_fwd_varlen(
+        ptr_O: fx.Tensor,
+        ptr_Q: fx.Tensor,
+        ptr_K: fx.Tensor,
+        ptr_V: fx.Tensor,
+        ptr_LSE: fx.Tensor,
+        ptr_TAB: fx.Tensor,
+        softmax_scale: fx.Float32,
+        stride_q_seq: fx.Int32,
+        stride_k_seq: fx.Int32,
+        stride_v_seq: fx.Int32,
+        stride_o_seq: fx.Int32,
+        stride_q_head: fx.Int32,
+        stride_k_head: fx.Int32,
+        stride_v_head: fx.Int32,
+        stride_o_head: fx.Int32,
+        stride_lse_seq: fx.Int32,
+        stride_lse_head: fx.Int32,
+        lse_elems: fx.Int32,
+    ):
+        # the entry through the same remap as the kv head (_packed_tile_indices): one triple
+        seg0, seg_len, tile = load_tile_entry(ptr_TAB, _lpt_block_id("x"))
+        core_kw = {
+            "tiling": tiling,
+            "causal": False,
+            "windowed": False,
+            "gqa_ratio": gqa_ratio,
+            "head_dim": head_dim,
+            "ptr_O": ptr_O,
+            "ptr_Q": ptr_Q,
+            "ptr_K": ptr_K,
+            "ptr_V": ptr_V,
+            "ptr_LSE": ptr_LSE,
+            "softmax_scale": softmax_scale,
+            "stride_q_seq": stride_q_seq,
+            "stride_k_seq": stride_k_seq,
+            "stride_v_seq": stride_v_seq,
+            "stride_o_seq": stride_o_seq,
+            "stride_q_head": stride_q_head,
+            "stride_k_head": stride_k_head,
+            "stride_v_head": stride_v_head,
+            "stride_o_head": stride_o_head,
+            "stride_lse_seq": stride_lse_seq,
+            "stride_lse_head": stride_lse_head,
+            # the segment's LSE rows: seq s of the segment at seg0 + s (seq stride 1)
+            "lse_base_elems": seg0 * stride_lse_seq,
+            "lse_num_records_bytes": fx.Int64(lse_elems) * fx.Int64(4),
+            "q_start": seg0,
+            "q_len": seg_len,
+            "kv_start": seg0,
+            "kv_len": seg_len,
+            "window_right": fx.Int32(0),
+            "window_left": fx.Int32(0),
+            "block_x": tile,
+        }
+        lds_base = _alloc_lds(tiling.lds_bytes)
+        warp_idx = _warp_id()
+        if _is_lo_warp(tiling, warp_idx):
+            _core_attention(warp_idx=warp_idx, warp_type=WarpType.LO_WARP, lds_base=lds_base, **core_kw)
+        else:
+            _core_attention(warp_idx=warp_idx, warp_type=WarpType.HI_WARP, lds_base=lds_base, **core_kw)
+
+    @flyc.jit
+    def _launch(
+        ptr_O: fx.Tensor,
+        ptr_Q: fx.Tensor,
+        ptr_K: fx.Tensor,
+        ptr_V: fx.Tensor,
+        ptr_LSE: fx.Tensor,
+        ptr_TAB: fx.Tensor,
+        softmax_scale: fx.Float32,
+        stride_q_seq: fx.Int32,
+        stride_k_seq: fx.Int32,
+        stride_v_seq: fx.Int32,
+        stride_o_seq: fx.Int32,
+        stride_q_head: fx.Int32,
+        stride_k_head: fx.Int32,
+        stride_v_head: fx.Int32,
+        stride_o_head: fx.Int32,
+        stride_lse_seq: fx.Int32,
+        stride_lse_head: fx.Int32,
+        lse_elems: fx.Int32,
+        n_entries: fx.Int32,
+        num_heads_kv: fx.Int32,
+        stream: fx.Stream,
+    ):
+        k_flash_attn_fwd_varlen(
+            ptr_O,
+            ptr_Q,
+            ptr_K,
+            ptr_V,
+            ptr_LSE,
+            ptr_TAB,
+            softmax_scale,
+            stride_q_seq,
+            stride_k_seq,
+            stride_v_seq,
+            stride_o_seq,
+            stride_q_head,
+            stride_k_head,
+            stride_v_head,
+            stride_o_head,
+            stride_lse_seq,
+            stride_lse_head,
+            lse_elems,
+        ).launch(
+            grid=(fx.Index(n_entries), fx.Index(num_heads_kv), fx.Index(1)),
+            block=(tiling.block_size, 1, 1),
+            stream=stream,
+        )
+
+    _launch.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2}
+    _launch.compile_hints["waves_per_eu"] = 2
+    return _launch
+
+
+def flash_attn_varlen_fwd(q, k, v, table, tiling=DEFAULT, *, softmax_scale):
+    """Returns (o [T, Hq, D] bf16, lse [Hq, T] fp32, natural log): full attention within each
+    segment of the packed q [T, Hq, D] / k, v [T, Hkv, D]. ``table``: the int32 [n, 3] tile
+    table of ``tiling.block_m``-row q tiles (interface._tiles)."""
+    total, nheads_q, head_dim = q.shape
+    nheads_k = k.shape[1]
+    out = torch.empty_like(q)
+    lse = torch.empty((nheads_q, total), dtype=torch.float32, device=q.device)
+    _run_compiled(
+        _varlen_launcher(tiling, nheads_q // nheads_k, head_dim),
+        out,
+        q,
+        k,
+        v,
+        lse,
+        table,
+        float(softmax_scale),
+        q.stride(0),
+        k.stride(0),
+        v.stride(0),
+        out.stride(0),
+        q.stride(1),
+        k.stride(1),
+        v.stride(1),
+        out.stride(1),
+        lse.stride(1),
+        lse.stride(0),
+        lse.numel(),
+        table.shape[0],
+        nheads_k,
+        torch.cuda.current_stream(),
+    )
+    return out, lse
 
 
 def flash_attn_fwd(q, k, v, tiling=DEFAULT, *, softmax_scale, causal, window_left=-1):

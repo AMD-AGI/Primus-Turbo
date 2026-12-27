@@ -346,7 +346,93 @@ def _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream):
     return dq, dk, dv
 
 
-def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, deterministic=False, window_left=-1):
+_TILE_TABLES = {}
+
+
+def _tiles(segments, rows, device, group=1):
+    """The tile table of ``segments`` (a list of ints, the packed sequence's boundaries from 0
+    to T): int32 [n, 3], one row (segment start, segment length, tile) per ``rows``-row tile of
+    every non-empty segment, the segment's ``length * group`` packed rows split into tiles.
+    Cached per (segments, rows, group, device): every layer of one segmentation shares it."""
+    key = (tuple(segments), rows, group, device)
+    table = _TILE_TABLES.get(key)
+    if table is None:
+        entries = [
+            (a, e - a, t) for a, e in zip(segments[:-1], segments[1:]) if e > a for t in range(-(-(e - a) * group // rows))
+        ]
+        table = torch.tensor(entries, dtype=torch.int32).reshape(-1, 3).to(device)
+        if len(_TILE_TABLES) >= 64:
+            _TILE_TABLES.clear()
+        _TILE_TABLES[key] = table
+    return table
+
+
+def varlen_unsupported_reason(q_shape, k_shape, v_shape, dtype, segments) -> Optional[str]:
+    """Why the varlen kernels cannot run full attention within ``segments`` of a packed
+    q [T, Hq, D] / k, v [T, Hkv, D], or None. ``segments``: the boundaries, ints from 0 to T,
+    non-decreasing."""
+    if len(q_shape) != 3 or len(k_shape) != 3:
+        return f"varlen q and k must be 3-D [T, H, D], got q {tuple(q_shape)} / k {tuple(k_shape)}"
+    total = q_shape[0]
+    if tuple(k_shape[:1]) != (total,):
+        return f"varlen q and k must have one length T, got {q_shape[0]} / {k_shape[0]}"
+    segments = list(segments)
+    if not segments or segments[0] != 0 or segments[-1] != total or any(e < a for a, e in zip(segments, segments[1:])):
+        return f"segments must run from 0 to T = {total}, non-decreasing"
+    if len(segments) < 2 or total == 0:
+        return "varlen needs at least one token"
+    shape = lambda t: (1, t[0], t[1], t[2])  # noqa: E731
+    reason = unsupported_reason(shape(q_shape), shape(k_shape), shape(v_shape), dtype, False)
+    if reason is not None:
+        return reason
+    if -(-total // _bwd.BLOCK_KV) + len(segments) > MAX_GRID_YZ:
+        return f"varlen tiles must be under 65536 (16-bit launch grid), got T {total}"
+    return None
+
+
+def flash_attn_varlen_fwd(q, k, v, segments, softmax_scale=None):
+    """Full attention within each segment of a packed sequence: q [T, Hq, D], k / v [T, Hkv, D]
+    bf16 contiguous, ``segments`` the boundaries (ints, 0 .. T). Returns (o [T, Hq, D],
+    lse [Hq, T] fp32 natural log): one launch for every segment."""
+    reason = varlen_unsupported_reason(q.shape, k.shape, v.shape, q.dtype, segments)
+    if reason is not None:
+        raise ValueError(reason)
+    _check(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), False)
+    total, hq, d = q.shape
+    hkv = k.shape[1]
+    g = hq // hkv
+    if softmax_scale is None:
+        softmax_scale = 1.0 / math.sqrt(d)
+    tiling = _fwd.HD64 if d == 64 else _fwd.DEFAULT
+    if _tiles(segments, tiling.block_m, q.device, g).shape[0] * hkv < _num_cu(q.device):
+        tiling = _fwd.SMALL_GRID
+    table = _tiles(segments, tiling.block_m, q.device, g)
+    return _fwd.flash_attn_varlen_fwd(q, k, v, table, tiling, softmax_scale=float(softmax_scale))
+
+
+def flash_attn_varlen_bwd(do, q, k, v, o, lse, segments, softmax_scale=None):
+    """The backward of flash_attn_varlen_fwd: (dq, dk, dv) as q / k / v. Deterministic."""
+    reason = varlen_unsupported_reason(q.shape, k.shape, v.shape, q.dtype, segments)
+    if reason is not None:
+        raise ValueError(reason)
+    dq, dk, dv = flash_attn_bwd(
+        do.contiguous().unsqueeze(0),
+        q.unsqueeze(0),
+        k.unsqueeze(0),
+        v.unsqueeze(0),
+        o.unsqueeze(0),
+        lse.unsqueeze(0),
+        softmax_scale,
+        causal=False,
+        deterministic=True,
+        segments=list(segments),
+    )
+    return dq[0], dk[0], dv[0]
+
+
+def flash_attn_bwd(
+    do, q, k, v, o, lse, softmax_scale=None, causal=True, deterministic=False, window_left=-1, *, segments=None
+):
     """Returns (dq, dk, dv) in q/k/v's dtype and layout; dk/dv have Hkv heads.
 
     Unless ``deterministic``, a causal call of head dim 128 without a window, with Sq a
@@ -373,6 +459,15 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     # full attention off the multiples (unsupported_reason leaves them to non-causal calls): the
     # kernels run the last q / kv tiles past the sequence and drop what lands outside it
     tail = int(bool(sq % SEQLEN_Q_MULTIPLE or skv % SEQLEN_KV_MULTIPLE))
+    # segments (flash_attn_varlen_bwd): full attention within segments of one packed sequence;
+    # each workgroup reads its segment and tile from a tile table (grid.y walks it)
+    varlen = int(segments is not None)
+    if varlen:
+        tab_kv = _tiles(segments, _bwd.BLOCK_KV, q.device)
+        tab_q = _tiles(segments, _bwd.BLOCK_Q, q.device)  # == DQ_BQW: k_dq_sp and k_dqg alike
+        tail = 1
+    else:
+        tab_kv = tab_q = lse  # not read (varlen 0)
     wl = _window(window_left, skv)
     win = int(wl >= 0)
     lse = lse.contiguous()
@@ -396,6 +491,9 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     # fork, on the caller's stream.
     nq_blk, nq_grp = -(-sq // _bwd.BLOCK_Q), -(-sq // _bwd.DQ_BQW)
     nkv_blk, nkv_step = -(-skv // _bwd.BLOCK_KV), -(-skv // _bwd.KV_STEP)
+    if varlen:
+        nq_blk = nq_grp = tab_q.shape[0]
+        nkv_blk = tab_kv.shape[0]
     nqt = -(-sq // 32) * 2  # 16-row query tiles, in the pairs k_dkdv streams
     nsp_q = _split(nq_blk * hq * b, _NSP_Q_CAP, d, b * sq * hq * d * 4 if tail else 0)
     dq = torch.empty((b, sq, hq, d), device=q.device, dtype=q.dtype)
@@ -438,9 +536,11 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
                 hkv,
                 b,
                 wl,
+                tab_kv,
                 d,
                 win,
                 tail,
+                varlen,
                 stream,
             ),
         )
@@ -474,9 +574,11 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
                 nsp,
                 hkv * nsp,
                 wl,
+                tab_kv,
                 d,
                 win,
                 tail,
+                varlen,
                 stream,
             ),
         )
@@ -514,9 +616,11 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
                 hq,
                 b,
                 wl,
+                tab_q,
                 d,
                 win,
                 tail,
+                varlen,
                 side,
             ),
         )
@@ -547,9 +651,11 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
                 nsp_q,
                 hq * nsp_q,
                 wl,
+                tab_q,
                 d,
                 win,
                 tail,
+                varlen,
                 side,
             ),
         )

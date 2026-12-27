@@ -169,3 +169,26 @@ def flash_attn_flydsl_gfx1250_backward_impl(
         bool(deterministic),
         int(window_left),
     )
+
+
+def flydsl_gfx1250_varlen_unsupported_reason(q, k, v, segments) -> Optional[str]:
+    """Why the gfx1250 varlen kernels cannot run full attention within ``segments`` (ints, the
+    boundaries from 0 to T) of packed [T, h, d] q / k / v, or None; never raises."""
+    reason = _unavailable_reason()
+    if reason is not None:
+        return reason
+    return _INTERFACE.varlen_unsupported_reason(q.shape, k.shape, v.shape, q.dtype, segments)
+
+
+def flash_attn_flydsl_gfx1250_varlen_forward_impl(q, k, v, segments, softmax_scale=None):
+    """Full attention within each segment of packed [T, h, d] q / k / v in one launch: returns
+    (out [T, hq, d] contiguous, lse [hq, T] fp32 natural log)."""
+    q, k, v = (t.contiguous() for t in (q, k, v))
+    return _interface().flash_attn_varlen_fwd(q, k, v, list(segments), _scale(softmax_scale, q.shape[-1]))
+
+
+def flash_attn_flydsl_gfx1250_varlen_backward_impl(dout, q, k, v, out, lse, segments, softmax_scale=None):
+    """(dq, dk, dv) of flash_attn_flydsl_gfx1250_varlen_forward_impl; deterministic."""
+    return _interface().flash_attn_varlen_bwd(
+        dout.contiguous(), q, k, v, out, lse, list(segments), _scale(softmax_scale, q.shape[-1])
+    )

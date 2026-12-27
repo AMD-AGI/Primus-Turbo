@@ -1004,12 +1004,14 @@ def test_fused_backward_launch_plan(monkeypatch, shape, causal, deterministic, w
     )
     if chain is None:
         assert not {"dkdv_fused", "dkdv_fused_sp", "dq_cvt"} & {name for name, _, _ in launches}
-        # the dK/dV and the dQ launch end in (wl, head dim, window mode, tail mode, stream)
-        ends = (max(window_left, 0), d, int(window_left >= 0), 0)
+        # the dK/dV and the dQ launch end in (wl, tile table, head dim, window / tail / varlen
+        # mode, stream)
+        ends = (d, int(window_left >= 0), 0, 0)
         kernels = [(exe, args) for name, exe, args in launches if name in ("dkdv", "dkdv_sp", "dqg", "dq_sp")]
         assert len(kernels) == 2
         for exe, args in kernels:
-            assert args[-5:-1] == ends and utils._constexpr_values(exe, args) == ends[1:]
+            assert args[-7] == max(window_left, 0) and args[-5:-1] == ends
+            assert utils._constexpr_values(exe, args) == ends
     else:
         assert [(name, args[-1].name) for name, _, args in launches] == [(name, "caller") for name in chain]
     # the forward gets the same effective window: none for one that covers every key
@@ -1178,6 +1180,55 @@ def test_padded_keys_stay_finite_when_every_score_is_very_negative():
     q = (4.0 + q.float()).to(q.dtype)
     k = (-4.0 + k.float()).to(k.dtype)
     _check(_run(q, k, v, dout, False), _reference(q, k, v, dout, False), min_db=25.0)
+
+
+@needs_gfx1250
+@pytest.mark.parametrize(
+    ("lengths", "hq", "hkv", "d"),
+    [
+        ((100, 1, 17, 0, 176, 1024), 16, 16, 96),
+        ((1024, 1024, 256, 704, 704, 176), 16, 16, 96),
+        ((300, 45, 77), 8, 2, 128),
+        ((64, 33, 200), 4, 4, 64),
+    ],
+    ids=["mixed_with_empty", "window_layer_54x72", "gqa4_d128", "d64"],
+)
+def test_varlen_matches_reference_per_segment(lengths, hq, hkv, d):
+    """flash_attn_varlen_fwd / _bwd: full attention within each segment of one packed
+    sequence (one launch per kernel for every segment, tiles from a tile table), against the
+    fp32 reference run segment by segment; lse is [Hq, T]."""
+    from primus_turbo.flydsl.attention.gfx1250.mha import interface
+
+    segments = [0]
+    for n in lengths:
+        segments.append(segments[-1] + n)
+    total = segments[-1]
+    q, k, v, dout = (t[0] for t in _inputs(1, total, total, hq, hkv, d=d))
+    qc, kc, vc = (t.to("cuda").requires_grad_() for t in (q, k, v))
+
+    class Varlen(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, q, k, v):
+            o, lse = interface.flash_attn_varlen_fwd(q, k, v, segments)
+            ctx.save_for_backward(q, k, v, o, lse)
+            ctx.mark_non_differentiable(lse)
+            return o, lse
+
+        @staticmethod
+        def backward(ctx, do, dlse):
+            return interface.flash_attn_varlen_bwd(do, *ctx.saved_tensors, segments)
+
+    out, lse = Varlen.apply(qc, kc, vc)
+    out.backward(dout.to("cuda"))
+    ref = [[] for _ in range(5)]
+    for a, e in zip(segments[:-1], segments[1:]):
+        if e == a:
+            continue
+        r = _reference(*(t[None, a:e] for t in (q, k, v, dout)), False)
+        for lst, x in zip(ref, r):
+            lst.append(x[0])  # lse [Hq, len], the others [len, H, D]
+    ref_out, ref_lse, ref_dq, ref_dk, ref_dv = (torch.cat(x, dim=1 if i == 1 else 0) for i, x in enumerate(ref))
+    _check((out, lse, qc.grad, kc.grad, vc.grad), (ref_out, ref_lse, ref_dq, ref_dk, ref_dv))
 
 
 @needs_gfx1250
