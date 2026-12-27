@@ -110,10 +110,8 @@ def test_launch(n, config, dtype, accumulate):
         out.copy_(old)
         launch(*blocked, out, accumulate, CONFIGS[config])
         torch.cuda.synchronize()
-        # (an fp32 out: the scaled dot products of the hardware round, see the contract)
-        checks, metrics = _groups.compare(
-            zip(out, want), _groups.TOLERANCE["bf16" if dtype == BF16 else "fp16"]
-        )
+        tolerance = _groups.TOLERANCE["bf16"] if dtype == BF16 else harness.FP32_TOLERANCE
+        checks, metrics = _groups.compare(zip(out, want), tolerance)
         assert all(checks.values()), (checks, metrics)
         out.fill_(float("nan"))
         assert torch.isnan(buffer).all(), "a store outside out"

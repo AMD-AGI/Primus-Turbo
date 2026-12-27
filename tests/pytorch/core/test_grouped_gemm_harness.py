@@ -131,6 +131,14 @@ def test_mxfp8_accepts_a_correct_kernel(precision):
             assert result["status"] == "pass" and result["observations"]["bitwise_repeatable"], (form, result)
 
 
+def test_an_fp32_out_of_mxfp8_variable_k_is_not_rounded_to_bf16():
+    def through_bf16(a, sa, b, sb, offs, out):
+        _slices(out, [p.to(torch.bfloat16) for p in mxvk.reference(a, sa, b, sb, offs)])
+
+    result = mxvk.check(through_bf16, VK_SHAPE, form={"out": "fp32"})
+    assert result["status"] == "fail" and not result["checks"]["elementwise_bound"], result
+
+
 def test_mxfp8_operands_are_stored_as_their_format_defines():
     for harness, shape in ((mx, SHAPE), (mxvk, VK_SHAPE)):
         operands = harness.inputs(shape, split="ragged")

@@ -30,8 +30,9 @@ The forms of a call are ``TAKES``, the default of each field first; how a Cell d
                     ``add``: ``out = round(out + fp32 product)``, rounded once, a group without columns adds nothing
 ``out``             its dtype. Not an argument: the entry sees the tensor
 
-An fp32 ``out`` is held to the bounds of fp16: the scaled dot products of the hardware round, so the sum is not
-accurate to fp32. The reference is computed from the row-major operands. Every check runs all splits of ``_groups.py``,
+An fp32 ``out`` is held to the relative bound and the signal-to-noise ratio of fp16, and to an absolute bound of 1/256
+of its group's rms: the scaled dot products of the hardware round, so the sum is not accurate to fp32, and over a
+billion elements a few err by up to 1/500 of the rms. The reference is computed from the row-major operands. Every check runs all splits of ``_groups.py``,
 in units of 128 columns, and ``ragged`` once more with 128 columns past the last group, which hold NaN; ``block16``
 operands once more without the storage their quantizers allocate after them. The evidence of every Cell includes the
 shapes of ``REQUIRED`` in the first form it takes, and those of ``REQUIRED_FORMS`` in the others, as far as the Cell
@@ -68,6 +69,7 @@ PROTOCOL = {
 }
 K_STEP = 128
 N_STEP = {"block16": 16}  # n is a multiple of it in a format
+FP32_TOLERANCE = {"rtol": 1 / 1024, "atol_rms_fraction": 1 / 256, "min_snr_db": 58.0}
 
 
 def _check(shape, layout, precision, operand_format="row_major"):
@@ -146,7 +148,7 @@ def arguments(form=None):
 
 
 def _tolerance(out_precision):
-    return _groups.TOLERANCE["fp16" if out_precision == "fp32" else out_precision]
+    return FP32_TOLERANCE if out_precision == "fp32" else _groups.TOLERANCE[out_precision]
 
 
 def check(fn, shape, layout="NT", precision="mxfp8_e4m3", form=None, seed=20261224, device=None):
