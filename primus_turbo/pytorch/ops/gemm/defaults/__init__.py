@@ -9,7 +9,8 @@ data only. This is the one place of the dispatch that names an architecture or a
 
 A Cell becomes a candidate of auto-tune, and can be pinned, by its directory alone. It becomes what a backend runs by
 default only by a line here, in a PR of its own. The fields are those of :class:`Defaults`; their keys are contracts:
-the names of the harnesses in ``kernels/gemm/_harness``, and ``gemm_mxfp4`` and ``gemm_mxfp6``, which have none.
+the names of the harnesses in ``kernels/gemm/_harness``, and those that have none: ``gemm_mxfp4`` (raw E8M0 scales),
+``gemm_mxfp4_preshuffled`` (scales and ``b`` already in AITER's layout) and ``gemm_mxfp6``.
 """
 
 import functools
@@ -54,6 +55,11 @@ BACKEND: Dict[str, BackendType] = {
     # The Turbo HIP Cell of gfx950 is faster on most shapes but does not repeat bit for bit, so it runs only where it
     # is asked for.
     "gemm_mxfp8": BackendType.HIPBLASLT,
+    "gemm_mxfp4": BackendType.HIPBLASLT,
+    # AITER's layout, which hipBLASLt refuses
+    "gemm_mxfp4_preshuffled": BackendType.AITER,
+    # AITER has the only MXFP6 GEMM
+    "gemm_mxfp6": BackendType.AITER,
 }
 _FP8 = frozenset({"hipblaslt", "ck"})
 LIBRARIES: Dict[str, FrozenSet[str]] = {

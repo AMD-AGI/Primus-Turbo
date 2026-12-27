@@ -48,9 +48,9 @@ __all__ = ["float8_e4m3", "float8_e5m2"]
 class Float8QuantConfig(metaclass=OpaqueBaseMeta):
     """FP8 quantization settings.
 
-    ``default_backend`` (opt-in, ``None`` keeps each GEMM's built-in default): the backend
-    ``gemm_fp8`` tries first for every GEMM it runs, forward and backward, in place of the
-    one hard-coded per stage. It is a default, not a pin: a backend set with
+    ``default_backend`` (opt-in, ``None`` keeps each GEMM's default, that of
+    ``pytorch/ops/gemm/defaults/<arch>.py``): the backend ``gemm_fp8`` tries first for every
+    GEMM it runs, forward and backward, in place of that default. It is a default, not a pin: a backend set with
     ``set_gemm_backend()`` / ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still
     takes precedence, and a shape the backend cannot run falls back to another one as any
     default does (an error under ``PRIMUS_TURBO_STRICT_DISPATCH=1``). Only the dense FP8
@@ -162,8 +162,8 @@ MXFP4_DEFAULT_BACKENDS = (BackendType.AITER, BackendType.HIPBLASLT)
 class Float4QuantConfig(metaclass=OpaqueBaseMeta):
     """MXFP4 quantization settings.
 
-    ``default_backend`` (opt-in, ``None`` keeps ``gemm_fp4``'s built-in default: AITER when
-    ``use_preshuffle`` is set, otherwise HIPBLASLT): the backend ``gemm_fp4`` tries first for
+    ``default_backend`` (opt-in, ``None`` keeps the default of ``pytorch/ops/gemm/defaults/<arch>.py``:
+    AITER when ``use_preshuffle`` is set, otherwise HIPBLASLT): the backend ``gemm_fp4`` tries first for
     every GEMM it runs, forward and backward. It is a default, not a pin: a backend set with
     ``set_gemm_backend()`` / ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still takes
     precedence, and a shape the backend cannot run falls back to another one as any default

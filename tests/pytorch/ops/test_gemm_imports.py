@@ -90,7 +90,6 @@ def test_the_function_and_the_package_whatever_is_imported_first(first):
 def test_the_kernels_side_does_not_load_the_pytorch_front_end():
     """What the grouped GEMM, JAX and the harnesses share with the dense GEMM is below ``primus_turbo.pytorch``."""
     modules = [
-        "common.aiter_gemm",
         "common.mxfp8",
         "kernels._dispatch",
         "kernels._dispatch_cells",

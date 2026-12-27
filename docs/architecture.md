@@ -244,7 +244,8 @@ Times of different protocols are not compared; a harness names its protocol in e
 Every kernel of Primus-Turbo's own is a Cell. hipBLASLt and Composable Kernel are libraries: their
 calls are the components `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm` and
 `common/hip/ck_grouped_gemm`, which the front end binds as the HIPBLASLT and CK backends. AITER is a
-Python package that a backend imports.
+Python package that a backend imports; how the MXFP4 and MXFP6 backends launch it is
+`pytorch/ops/gemm/aiter_gemm.py`, beside them.
 
 A library call is not a Cell, so each is compiled once and has one launch path: its backend.
 Auto-tune times it beside the Cells under the kernel ID of that backend (`legacy/hipblaslt`,

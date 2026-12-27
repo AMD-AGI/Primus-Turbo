@@ -290,13 +290,6 @@ class GEMMFP8HipBLASLtBackend(KernelBackend):
     # (a_dtype, b_dtype, c_dtype)
     SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
 
-    # (trans_a, trans_b, trans_c)
-    SUPPORTED_LAYOUTS = (
-        (False, False, False),
-        (False, True, False),
-        (True, False, False),
-    )
-
     @staticmethod
     def can_handle(
         a: torch.Tensor,
@@ -314,6 +307,9 @@ class GEMMFP8HipBLASLtBackend(KernelBackend):
     ) -> bool:
         supported = True
         supported &= defaults.library(arch_of(a.device.index), "hipblaslt", CONTRACT[granularity])
+        # the binding takes contiguous operands, and NN, NT or TN once trans_c has exchanged them
+        exchanged = (not trans_b, not trans_a) if trans_c else (trans_a, trans_b)
+        supported &= a.is_contiguous() and b.is_contiguous() and exchanged != (True, True)
         if granularity == ScalingGranularity.MX_BLOCKWISE:
             # NT, or the same with the operands exchanged, in whole blocks: the binding refuses the rest
             supported &= not trans_a and trans_b
@@ -334,12 +330,6 @@ class GEMMFP8HipBLASLtBackend(KernelBackend):
                 torch.bfloat16,
                 torch.float16,
             )
-
-        # TODO:
-        # check layout
-        # supported &= (trans_a, trans_b, trans_c) in GEMMFP8HipBLASLtBackend.SUPPORTED_LAYOUTS
-        # TODO:
-        # check shape
 
         return supported
 

@@ -40,7 +40,6 @@ from typing import Dict, Optional
 
 import torch
 
-from primus_turbo.common.aiter_gemm import a6w6_in_range, aiter_gemm_a6w6
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import (
@@ -52,6 +51,7 @@ from primus_turbo.common.low_precision import (
 from primus_turbo.common.mxfp6 import MXFP6_LAYOUTS, mxfp6_pack_layout, mxfp6_pack_sizes
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
 from primus_turbo.pytorch.ops.gemm import defaults
+from primus_turbo.pytorch.ops.gemm.aiter_gemm import a6w6_in_range, aiter_gemm_a6w6
 
 __all__ = ["GEMMFP6KernelDispatcher", "check", "fp4_operands", "mxfp6_fp4_gemm_supported"]
 
@@ -269,7 +269,11 @@ def check(a, a_scale, b, b_scale, m, n, k, out_dtype, granularity, bias, layout,
     if out is not None:
         _check_out(out, m, n, a.device)
     if not _runs_on(a.device):
-        raise RuntimeError(f"MXFP6 GEMM requires gfx950, got {a.device}.")
+        where = arch_of(a.device.index) if a.device.type == "cuda" else a.device.type
+        raise RuntimeError(
+            f"MXFP6 GEMM does not run on {where} ({a.device}): AITER has the only one, and defaults/<arch>.py "
+            "does not list it there."
+        )
     if layout == "fp4":
         _check_fp4(m, n, k)
 
@@ -289,7 +293,7 @@ def fp4_operands(a, a_scale, b, b_scale, m: int, n: int, k: int) -> tuple:
 
 
 class GEMMFP6AITERBackend(KernelBackend):
-    """AITER's A6W6 GEMM (``common/aiter_gemm.py``), for calls that passed :func:`check`: what remains to be asked is
+    """AITER's A6W6 GEMM (``aiter_gemm.py``), for calls that passed :func:`check`: what remains to be asked is
     whether its kernels can address them."""
 
     @staticmethod
