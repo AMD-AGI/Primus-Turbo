@@ -11,6 +11,10 @@ import pytest
 import torch
 
 from primus_turbo.common.device import is_gfx1250
+from primus_turbo.kernels.gemm import dispatch
+from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
+from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
+from primus_turbo.kernels.gemm import dispatch_fp8 as fp8
 from primus_turbo.kernels.grouped_gemm import dispatch as dispatch_grouped
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
 from primus_turbo.pytorch.core.backend import (
@@ -25,7 +29,6 @@ from primus_turbo.pytorch.core.low_precision import (
     float8_e4m3,
 )
 from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8
-from primus_turbo.kernels.gemm import dispatch, dispatch_fp4 as fp4, dispatch_fp6 as fp6, dispatch_fp8 as fp8
 
 BF16 = torch.bfloat16
 TENSORWISE, ROWWISE = ScalingGranularity.TENSORWISE, ScalingGranularity.ROWWISE

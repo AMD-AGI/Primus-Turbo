@@ -19,6 +19,7 @@ import torch
 import torch._dynamo.testing
 
 import primus_turbo.common.envs as _envs
+from primus_turbo.kernels.gemm.dispatch_fp4 import GEMMFP4KernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -39,7 +40,6 @@ from primus_turbo.pytorch.core.low_precision import (
 )
 from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensor
 from primus_turbo.pytorch.ops import gemm_fp4, gemm_fp8
-from primus_turbo.kernels.gemm.dispatch_fp4 import GEMMFP4KernelDispatcher
 from primus_turbo.pytorch.ops.grouped_gemm_fp8 import grouped_gemm_fp8
 from primus_turbo.pytorch.ops.quantization import set_sr_seed
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)

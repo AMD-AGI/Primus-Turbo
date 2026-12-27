@@ -74,7 +74,14 @@ def _run(code):
         f"import {_GEMM}.autograd",
         *(
             f"import primus_turbo.kernels.gemm.{name}"
-            for name in ("dispatch", "dispatch_request", "dispatch_bf16", "dispatch_fp8", "dispatch_fp6", "dispatch_fp4")
+            for name in (
+                "dispatch",
+                "dispatch_request",
+                "dispatch_bf16",
+                "dispatch_fp8",
+                "dispatch_fp6",
+                "dispatch_fp4",
+            )
         ),
         "import primus_turbo.pytorch.ops.utils",
         "from primus_turbo.pytorch.ops.gemm_fp8 import gemm_fp8",

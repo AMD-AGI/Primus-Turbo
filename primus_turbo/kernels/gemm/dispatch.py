@@ -49,7 +49,10 @@ from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels._cell import OPERAND_FORMAT, CellError
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher
-from primus_turbo.kernels.gemm import defaults, dispatch_fp4 as fp4, dispatch_fp6 as fp6, dispatch_fp8 as fp8
+from primus_turbo.kernels.gemm import defaults
+from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
+from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
+from primus_turbo.kernels.gemm import dispatch_fp8 as fp8
 from primus_turbo.kernels.gemm.dispatch_bf16 import GEMMKernelDispatcher
 from primus_turbo.kernels.gemm.dispatch_fp4 import GEMMFP4KernelDispatcher
 from primus_turbo.kernels.gemm.dispatch_fp6 import GEMMFP6KernelDispatcher

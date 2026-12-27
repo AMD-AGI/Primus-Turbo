@@ -14,6 +14,12 @@ import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels._dispatch_cells import set_kernel_cells
+from primus_turbo.kernels.gemm.dispatch_bf16 import (
+    _GEMM_BACKENDS,
+    CELLS,
+    GEMMHipBLASLtBackend,
+    GEMMKernelDispatcher,
+)
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -23,12 +29,6 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.ops.gemm import gemm_accum_impl
-from primus_turbo.kernels.gemm.dispatch_bf16 import (
-    _GEMM_BACKENDS,
-    CELLS,
-    GEMMHipBLASLtBackend,
-    GEMMKernelDispatcher,
-)
 from tests.pytorch.test_utils import get_tolerances
 
 if not torch.cuda.is_available():

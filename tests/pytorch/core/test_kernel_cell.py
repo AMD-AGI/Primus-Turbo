@@ -996,7 +996,9 @@ def test_the_defaults_of_an_operator_are_part_of_its_dispatch(tmp_path):
     listed = _cell.package_files(tmp_path)
     assert {"kernels/gemm/defaults/__init__.py", "kernels/gemm/defaults/gfx950.py"} <= set(listed)
 
-    _write(tmp_path, "kernels/gemm/defaults/gfx950.py", "from primus_turbo.pytorch.core.utils import is_gfx950\n")
+    _write(
+        tmp_path, "kernels/gemm/defaults/gfx950.py", "from primus_turbo.pytorch.core.utils import is_gfx950\n"
+    )
     _write(tmp_path, "kernels/gemm/defaults/data.json")
     _write(tmp_path, "kernels/gemm/gfx950/defaults_gfx950.py")
     assert kernels.check(tmp_path) == [

@@ -8,6 +8,8 @@ from typing import Optional, Tuple, Union
 
 import torch
 
+from primus_turbo.kernels.gemm import dispatch
+from primus_turbo.kernels.gemm.dispatch_request import get_gemm_logical_shape
 from primus_turbo.kernels.quantization import dispatch as quantization_dispatch
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
@@ -22,8 +24,6 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensorPair,
     check_quantized_tensor,
 )
-from primus_turbo.kernels.gemm import dispatch
-from primus_turbo.kernels.gemm.dispatch_request import get_gemm_logical_shape
 from primus_turbo.pytorch.ops.quantization import quantize_fp4_with_trans
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 

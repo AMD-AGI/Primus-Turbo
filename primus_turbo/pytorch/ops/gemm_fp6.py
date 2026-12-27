@@ -40,6 +40,8 @@ from typing import Dict, NamedTuple, Optional, Tuple
 import torch
 
 import primus_turbo.common.envs as envs
+from primus_turbo.kernels.gemm import dispatch
+from primus_turbo.kernels.gemm.dispatch_fp6 import mxfp6_fp4_gemm_supported
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_TILE_SIZE,
@@ -48,8 +50,6 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     check_mxfp6_support,
 )
-from primus_turbo.kernels.gemm import dispatch
-from primus_turbo.kernels.gemm.dispatch_fp6 import mxfp6_fp4_gemm_supported
 from primus_turbo.pytorch.ops.quantization_fp6 import quantize_mxfp6_dual
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 
