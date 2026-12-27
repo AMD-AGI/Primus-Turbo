@@ -352,5 +352,22 @@ def test_swiglu_forward_backward_use_cached_launch():
     _check_autotuned([swiglu_kernel._compiled_swiglu, swiglu_kernel._compiled_swiglu_bwd], call)
 
 
+def test_gated_residual_adaln_with_biases_use_cached_launch():
+    require_gfx950("the FlyDSL gated residual + adaLN")
+    leaves = [_bf16(1, s, 3072) for s in (256, 256)] + [_bf16(1, 3072) for _ in range(3)]
+    leaves += [_bf16(1, s, 3072) for s in (128, 128)] + [_bf16(1, 3072) for _ in range(3)]
+    biases = [_bf16(3072), _bf16(3072)]
+    for t in leaves + biases:
+        t.requires_grad_(True)
+
+    def call():
+        outs = gated_residual_adaln(*leaves, 1e-6, *biases)
+        sum(o.sum() for o in outs).backward()
+
+    _check_cached(gated_residual_adaln_kernel._compiled_fwd, call)
+    assert _has_compiled(gated_residual_adaln_kernel._compiled_bwd)
+    assert all(b.grad is not None and b.grad.shape == (3072,) for b in biases)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

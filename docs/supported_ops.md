@@ -106,9 +106,11 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | `rmsnorm_residual` | BF16 / FP16 / FP32 | ✅ | ✅ | ✅ | Fused residual add |
 | `rmsnorm_residual_fp4` | BF16 → MXFP4 | — | ✅ | — | Fused residual add + MXFP4 quantization |
 | `adaln_modulate` | BF16 | — | ✅ | — | DiT adaLN: cat of two token segments + LayerNorm + `(1 + scale)` / `shift` modulation; C % 512, sequence lengths % 128. Eager PyTorch off gfx950 |
-| `gated_residual_adaln` | BF16 | — | ✅ | — | DiT gated residual `x + g * a` + adaLN, both streams of an MMDiT block in one call; C % 1536, sequence lengths % 32. Eager PyTorch off gfx950 |
+| `gated_residual_adaln` | BF16 | — | ✅ | — | DiT gated residual `x + g * a` + adaLN, both streams of an MMDiT block in one call; optional `bias_img` / `bias_txt` (BF16 `[C]`) add an out-projection's bias to `a` in the same pass and return its gradient; C % 1536, sequence lengths % 32. Eager PyTorch off gfx950 |
 | `adaln_modulate_bsh`, `adaln_modulate_bsh_alias`, `ln_gated_residual_bsh` | BF16 activations / FP32 modulation | — | ✅ | — | Wan DiT LayerNorm family on `[B, S, H]`, H ≤ 8192: adaLN modulation (optionally aliasing the input for the residual path) and gated residual + affine LayerNorm (bias optional), each with a single-pass backward; forwards are plain torch ops for Inductor |
 | `ln_modulate` | BF16 / FP16 / FP32 | ✅ | ✅ | — | LayerNorm + `(1 + scale)` / `shift` modulation of one `[S, B, H]` tensor (Megatron layout) with `[B, H]` modulation vectors; scale and shift read in place from a modulation GEMM chunk, single-pass backward, `ln_modulate_backward2` for a two-term gradient. Triton on every arch; rows wider than 8192 take the eager formula |
+| `adaln_modulate_bsh_rows_alias`, `adaln_modulate_bsh_rows_split` | BF16 activations / FP32 modulation | — | ✅ | — | `adaln_modulate_bsh_alias` with a row-chunked backward (`primus_turbo::adaln_ln_bwd_bsh_rows`: a program owns a chunk of consecutive rows of one batch element, dx, dscale and dshift in one pass); the residual alias is returned with the output, optionally as two row ranges (`res_rows`), and `adaln_modulate_bsh_rows_split` returns the modulated stream twice for two consumers, so their gradients and the residual's are added in registers. `[B, S, H]`, H ≤ 8192, forward plain torch ops for Inductor |
+| `gated_bias_residual` | BF16 | — | ✅ | — | `resid + gate * (y + bias)` for the end of a DiT block's MLP or projection on `[B, S, H]`, `y` the bias-free GEMM output; optional `split` returns the text and image parts as two tensors, with the residual as two parts. The backward is one Triton pass (gradients of `y`, `gate` and `bias`); the forward is plain torch ops for Inductor |
 | `swiglu_with_probs`, `geglu_with_probs` | BF16 / FP16 | ✅ | ✅ | ✅ | GLU scaled by routing probability, optional row mask and clamp |
 | `linear_gelu` | BF16 | — | ✅ | — | Linear + bias + tanh GELU, optionally written after a prefix; bias gradient fused into the GELU backward. Unfused GELU off gfx950 and for untiled shapes |
 | `gelu_tanh_backward_bias` | BF16 | — | ✅ | — | tanh-GELU backward and the bias gradient of the preceding linear in one pass (`linear_gelu`'s backward kernel, for a separate linear) |
@@ -222,4 +224,6 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `adaln_modulate`, `gated_residual_adaln` | FLYDSL (gfx950), eager PyTorch otherwise |
 | `adaln_modulate_bsh*`, `ln_gated_residual_bsh` | TRITON (backward) |
 | `ln_modulate` | TRITON |
+| `adaln_modulate_bsh_rows_*` | TRITON (backward) |
+| `gated_bias_residual` | TRITON (backward) |
 | Quantization | TURBO (HIP), TRITON (blockwise), FLYDSL (MXFP8 / MXFP4) |
