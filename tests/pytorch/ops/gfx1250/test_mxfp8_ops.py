@@ -231,10 +231,16 @@ def test_wgrad_first_write_stores(first_write):
 
 
 @on_gfx1250
-@pytest.mark.parametrize("grouped, main_grad_dtype", [(False, torch.bfloat16), (True, torch.float32)])
-def test_wgrad_accum(grouped, main_grad_dtype):
+@pytest.mark.parametrize(
+    "grouped, main_grad_dtype, auto_tune",
+    [(False, torch.bfloat16, False), (True, torch.float32, False), (True, torch.float32, True)],
+)
+def test_wgrad_accum(monkeypatch, grouped, main_grad_dtype, auto_tune):
     """``fuse_bgrad_accum_pattern``: the wgrad added into main_grad in the GEMM epilogue (two micro-batches, on top
-    of an existing gradient) against the returned wgrad added by the caller."""
+    of an existing gradient) against the returned wgrad added by the caller. With auto-tune the candidates are timed
+    on a buffer of their own: main_grad is added into once."""
+    if auto_tune:
+        _pin(monkeypatch, None, grouped=grouped, auto_tune=True)
     if grouped:
         lens = torch.full((4,), 256, device="cuda", dtype=torch.int64)
         rows, shape = 1024, (4, 512, 384)
