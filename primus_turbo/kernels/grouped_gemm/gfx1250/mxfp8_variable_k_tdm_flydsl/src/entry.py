@@ -11,7 +11,7 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""The entries of grouped_gemm/gfx1250/mxfp8_variable_k_tdm_flydsl: checks, configuration, compilation and launch. See
+"""The entry of grouped_gemm/gfx1250/mxfp8_variable_k_tdm_flydsl: checks, configuration, compilation and launch. See
 ``contract`` in the manifest."""
 
 import functools
@@ -19,6 +19,8 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
+
+from primus_turbo.common.operand_format import mx
 
 from .config import (
     SCHED_A1_IN_Q0,
@@ -54,6 +56,7 @@ _NAMES = ("a", "b", "a_scale", "b_scale", "out", "group_offs")
 MAX_DIM = 1 << 24
 MAX_N = 1 << 20
 MAX_G = 512
+WRITES = ("overwrite", "add")
 
 _COMPILED: dict = {}  # (constexprs, GPU) -> compiled launcher
 # Host plans: a call signature -> (launcher, its int arguments, its constexprs with the GPU, the bytes of storage after a and
@@ -196,7 +199,7 @@ def _sig(t: torch.Tensor) -> tuple:
     return t.shape, t.is_contiguous(), t.dtype, t.get_device()
 
 
-def grouped_gemm_variable_k_into(
+def launch(
     a: torch.Tensor,
     a_scale: torch.Tensor,
     b: torch.Tensor,
@@ -206,9 +209,8 @@ def grouped_gemm_variable_k_into(
     accumulate: bool = False,
     config: MXGemmConfig | None = None,
 ) -> None:
-    """``out[g] (+)= a[:, T_g] @ b[:, T_g]^T`` over expert g's columns ``T_g``, into bf16 or fp32; ``accumulate``:
-    ``out[g] = round(out[g] + fp32 result)`` (an empty expert leaves its slice unchanged, or zero without it).
-    ``config`` overrides the static pick of the shape."""
+    """``run`` with ``accumulate`` for ``write="add"``, also into an ``out`` whose row stride is above n, with a
+    ``config`` that overrides the static pick of the shape, which the tests use."""
     dev = a.get_device()
     key = (
         (config, accumulate, dev, a.shape, a.stride(), a.dtype),
@@ -319,19 +321,31 @@ def grouped_gemm_variable_k_into(
         _PLANS[key] = (fn, ints, const, slack)
 
 
-def grouped_gemm_variable_k(
+def run(
     a: torch.Tensor,
     a_scale: torch.Tensor,
     b: torch.Tensor,
     b_scale: torch.Tensor,
     group_offs: torch.Tensor,
     out: torch.Tensor,
+    *,
+    operand_format: str,
+    write: str = "overwrite",
 ) -> None:
-    """The harness's call: a contiguous bfloat16 ``out``, every element of it overwritten."""
-    if out.dtype != torch.bfloat16 or not out.is_contiguous():
+    """``out[g] = a[:, T_g] @ b[:, T_g]^T`` over expert g's columns ``T_g``, of operands in ``block16``
+    (``common/operand_format/mx.py``), into a contiguous bfloat16 or float32 ``out``; ``write="add"``:
+    ``out[g] = round(out[g] + fp32 result)``, an empty expert leaving its slice unchanged. See ``contract`` in the
+    manifest."""
+    if operand_format != mx.BLOCK16 or write not in WRITES:
         raise ValueError(
-            f"out must be a contiguous bfloat16 tensor, not {out.dtype} with strides {out.stride()}"
+            f"operand_format must be {mx.BLOCK16!r} and write one of {list(WRITES)}, not {operand_format!r} and {write!r}"
         )
-    if not out.numel() or not 0 < group_offs.numel() - 1 <= MAX_G or out.shape[-1] > MAX_N:
-        raise ValueError(f"1 to {MAX_G} groups, m >= 1 and n from 1 to {MAX_N}, got out {tuple(out.shape)}")
-    grouped_gemm_variable_k_into(a, a_scale, b, b_scale, group_offs, out)
+    if out.dtype not in (torch.bfloat16, torch.float32) or not out.is_contiguous():
+        raise ValueError(
+            f"out must be a contiguous bfloat16 or float32 tensor, not {out.dtype} with strides {out.stride()}"
+        )
+    if not 0 < group_offs.numel() - 1 <= MAX_G or out.shape[-1] > MAX_N:
+        raise ValueError(
+            f"1 to {MAX_G} groups and n up to {MAX_N}, got {group_offs.numel() - 1} and out {tuple(out.shape)}"
+        )
+    launch(a, a_scale, b, b_scale, group_offs, out, write == "add")

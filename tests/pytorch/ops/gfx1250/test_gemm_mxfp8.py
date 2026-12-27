@@ -61,7 +61,7 @@ def grouped_gemm_mxfp8(a, sa, b, sb, offs, offs_padded, m, out=None, config=None
     """The forward / dgrad Cell into ``out``, a new bf16 tensor unless given."""
     if out is None:
         out = torch.empty((m, b.shape[1]), dtype=BF16, device=a.device)
-    NT.grouped_gemm_nt_into(a, sa, b, sb, offs_padded, offs, out, config)
+    NT.launch(a, sa, b, sb, offs_padded, offs, out, config)
     return out
 
 
@@ -69,7 +69,7 @@ def grouped_gemm_mxfp8_variable_k(a, sa, b, sb, offs, out=None, accumulate=False
     """The wgrad Cell into ``out``, a new bf16 tensor unless given."""
     if out is None:
         out = torch.empty((offs.numel() - 1, a.shape[0], b.shape[0]), dtype=BF16, device=a.device)
-    VK.grouped_gemm_variable_k_into(a, sa, b, sb, offs, out, accumulate, config)
+    VK.launch(a, sa, b, sb, offs, out, accumulate, config)
     return out
 
 

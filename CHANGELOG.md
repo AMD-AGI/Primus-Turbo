@@ -131,6 +131,12 @@ The entries after this section are of `main`; the operators of the branch are in
   call and keeps the winners on disk (`grouped_gemm.json`), a grouped-M Cell can be pinned by its ID, and the report
   names the CK and hipBLASLt kernels `legacy/ck` and `legacy/hipblaslt`. On gfx1250, operands that are not
   contiguous are copied for the Cells instead of going to hipBLASLt. `FLYDSL_CELLS` and `cell_module` are gone.
+- The MXFP8 grouped GEMM has one harness per family, `grouped_gemm_mxfp8` and `grouped_gemm_mxfp8_variable_k`: how
+  the operands are stored (row-major, `block16`, `b_k_blocked`) is a form of the call, as are adding to `out`, its
+  dtype and a limit on the CUs; `grouped_gemm_mxfp8_blocked` and `grouped_gemm_mxfp8_blocked_variable_k` are gone.
+  Each of the four MXFP8 grouped Cells has one entry, `run`, and its manifest lists the forms it takes. On gfx950,
+  `num_cu` > 0 of `grouped_gemm_fp8` in MXFP8 now runs at most `num_cu` persistent workgroups (was one per CU,
+  whatever the value).
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

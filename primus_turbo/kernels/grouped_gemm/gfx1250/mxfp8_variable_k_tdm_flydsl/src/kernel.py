@@ -19,7 +19,7 @@
 (b * sb)[:, T_g]^T`` over expert g's tokens ``T_g = [offs[g], offs[g + 1])``, fp32 accumulation, ``out`` bf16 or fp32,
 optionally ``out += result`` (beta = 1, rounded once).
 
-The operand layout is the harness's (``grouped_gemm/_harness/grouped_gemm_mxfp8_blocked_variable_k.py``): E4M3 in 16x16
+The operand layout is ``block16`` (``common/operand_format/mx.py``): E4M3 in 16x16
 blocks ``[rows/16][T/16][16][16]`` (each block's 256 bytes contiguous: a K step of 16 rows is one 2 KiB TDM row), one
 E8M0 scale byte per 32 tokens packed ``[ceil(rows/32)][T/128][32][4]``; an expert's tokens start at a multiple of 128.
 Rows of ``a`` past M in its last block feed only output rows past M, which are not stored. A half last K step (kpair 2, an

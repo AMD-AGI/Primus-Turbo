@@ -9,25 +9,26 @@ layout: NT
 shapes:
   - {g: [1, 1024], m: [1, 65536], n: [1, 65536], k: [128, 1048576]}
 contract: >-
-  grouped_gemm_nt(a, a_scale, b, b_scale, group_offs, out) -> None, the kernel signature and
-  operand layout of grouped_gemm/_harness/grouped_gemm_mxfp8_variable_k.py: a [m, k] and b [n, k] in
-  FP8 E4M3 or E5M2, each its own; one E8M0 scale per row and 32 elements (float8_e8m0fnu, or its
-  bytes as uint8); int64 group_offs [g + 1], every offset a multiple of 128; out bfloat16, float16
-  or float32 [g, m, n], preallocated. Accumulated in fp32, rounded once, every element of out overwritten; a group
-  without columns gives zeros. An fp32 out is not accurate to fp32: the scaled dot products of the
-  hardware round. k is a multiple of 128. All tensors are contiguous and on
+  run(a, a_scale, b, b_scale, group_offs, out, *, write="overwrite") -> None, the call of
+  grouped_gemm/_harness/grouped_gemm_mxfp8_variable_k.py for operands in row_major: a [m, k] and b [n, k]
+  in FP8 E4M3 or E5M2, each its own; one E8M0 scale per row and 32 elements (float8_e8m0fnu, or its
+  bytes as uint8); int64 group_offs [g + 1], every offset a multiple of 128; out bfloat16, float16 or
+  float32 [g, m, n], preallocated. Accumulated in fp32, rounded once; write="overwrite" overwrites every
+  element of out, a group without columns giving zeros; write="add" adds the product to out, rounded
+  once, and leaves the part of a group without columns alone. An fp32 out is not accurate to fp32: the
+  scaled dot products of the hardware round. k is a multiple of 128. All tensors are contiguous and on
   torch's current device, a and b aligned to 16 bytes and the scales to 4; out overlaps no input.
   max(m rounded up to 64, n rounded up to 256) * k / 8, 256 * k and 256 rows of out are below 2^31.
-  The offsets are read on the GPU and not checked. Enqueued on torch's current stream, not synchronized; the
-  workspace of the repacked scales is kept per (m, n) and stream and grows with k. The first call
-  for a new (g, m, n, formats, out dtype) compiles with FlyDSL, which takes seconds, and races 9
-  configurations where auto-tune is on. Raises ValueError, writing nothing, for anything else, and
-  RuntimeError on a GPU that is not gfx950. The second entry, grouped_gemm_nt_into(..., out,
-  accumulate=False), with accumulate=True adds the product to out, rounded once, and leaves the part
-  of a group without columns alone. It also takes k = 0.
-entry:
-  nt: src/entry.py:grouped_gemm_nt
-  nt_into: src/entry.py:grouped_gemm_nt_into
+  The offsets are read on the GPU and not checked. Enqueued on torch's current stream, not
+  synchronized; the workspace of the repacked scales is kept per (m, n) and stream and grows with k. The
+  first call for a new (g, m, n, formats, out dtype) compiles with FlyDSL, which takes seconds, and
+  races 9 configurations where auto-tune is on; write="add" takes the pick of write="overwrite". Raises
+  ValueError, writing nothing, for anything else, and RuntimeError on a GPU that is not gfx950. It also
+  takes k = 0.
+entry: src/entry.py:run
+takes:
+  write: [overwrite, add]
+  out: [bf16, fp16, fp32]
 supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_correctness.py]

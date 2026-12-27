@@ -23,8 +23,7 @@ if tuple(torch.cuda.get_device_capability()) != (12, 5):
 
 from primus_turbo import kernels  # noqa: E402
 from primus_turbo.kernels.grouped_gemm._harness import _groups  # noqa: E402
-from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm_mxfp8 as plain  # noqa: E402
-from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm_mxfp8_blocked as harness  # noqa: E402
+from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm_mxfp8 as harness  # noqa: E402
 from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src.config import (
     MXGemmConfig as C,
 )  # noqa: E402
@@ -35,11 +34,12 @@ from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src
     MAX_DIM,
     MAX_G,
     MAX_N,
-    grouped_gemm_nt,
-    grouped_gemm_nt_into,
+    launch,
+    run,
 )
 
 BF16, F32 = torch.bfloat16, torch.float32
+BLOCK16 = {"operand_format": "block16"}
 SHAPES = [  # (g, m, n, k)
     # the ends of the claimed range, one dimension at a time
     (1, 1, 32, 128),
@@ -72,9 +72,13 @@ CONFIGS = {
 }
 
 
+def _run(*operands):
+    run(*operands, **BLOCK16)
+
+
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
 def test_matches_the_reference(shape):
-    result = harness.check(grouped_gemm_nt, dict(zip("gmnk", shape)))
+    result = harness.check(run, dict(zip("gmnk", shape)), form=BLOCK16)
     assert result["status"] == "pass", result
 
 
@@ -83,17 +87,17 @@ def test_matches_the_reference(shape):
 @pytest.mark.parametrize(
     "shape", [(6, 3000, 1536, 1152), (6, 3000, 1440, 1024)], ids=["whole_n", "partial_n"]
 )
-def test_into(shape, config, dtype):
-    """The second entry: bf16 and fp32 outputs with a row stride above n and rows past the last group; twice, since a
-    second call of one signature takes a shorter path."""
+def test_launch(shape, config, dtype):
+    """``launch`` under ``run``: bf16 and fp32 outputs with a row stride above n and rows past the last group; twice,
+    since a second call of one signature takes a shorter path."""
     g, m, n, k = shape
-    operands = plain.inputs(dict(zip("gmnk", shape)), split="ragged", seed=5)
-    refs, bounds = plain.reference(*operands), operands[-1].tolist()
-    blocked = harness.arrange(*operands)
+    operands = harness.inputs(dict(zip("gmnk", shape)), split="ragged", seed=5)
+    refs, bounds = harness.reference(*operands), operands[-1].tolist()
+    blocked = harness.stored(operands, "block16")
     for _ in range(2):
         buffer = torch.full((m + 40, n + 24), float("nan"), dtype=dtype, device="cuda")
         out = buffer[1:-1, 8 : 8 + n]
-        grouped_gemm_nt_into(*blocked, out, CONFIGS[config])
+        launch(*blocked, out, CONFIGS[config])
         torch.cuda.synchronize()
         pairs = [(out[lo:hi], r) for lo, hi, r in zip(bounds, bounds[1:], refs)]
         # (an fp32 out: the scaled dot products of the hardware round, see the contract)
@@ -108,12 +112,12 @@ def test_runs_on_every_gpu():
         pytest.skip("needs two visible GPUs")
     for index in (0, 1, 0):
         with torch.cuda.device(index):
-            result = harness.check(grouped_gemm_nt, dict(g=3, m=900, n=544, k=256), device=f"cuda:{index}")
+            result = harness.check(run, dict(g=3, m=900, n=544, k=256), form=BLOCK16, device=f"cuda:{index}")
         assert result["status"] == "pass", result
 
 
 def _operands(g=3, m=600, n=64, k=512):
-    operands = harness.inputs(dict(g=g, m=m, n=n, k=k))
+    operands = harness.stored(harness.inputs(dict(g=g, m=m, n=n, k=k)), "block16")
     return *operands, torch.full((m, n), 7.0, dtype=BF16, device=operands[0].device)
 
 
@@ -127,15 +131,15 @@ def test_captured_in_a_graph(shape):
     """A captured call reads the lengths of the replay, not those of the capture. The second shape is persistent."""
     *operands, offs, offs_out, out = _operands(*shape)
     want = torch.empty_like(out)
-    grouped_gemm_nt(*operands, offs, offs_out, want)
+    _run(*operands, offs, offs_out, want)
     splits = [(offs.clone(), offs_out.clone()), (_reversed(offs), _reversed(offs_out))]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        grouped_gemm_nt(*operands, offs, offs_out, out)
+        _run(*operands, offs, offs_out, out)
     for new, new_out in splits:
         offs.copy_(new)
         offs_out.copy_(new_out)
-        grouped_gemm_nt(*operands, new, new_out, want)
+        _run(*operands, new, new_out, want)
         out.fill_(7.0)
         graph.replay()
         torch.cuda.synchronize()
@@ -144,16 +148,16 @@ def test_captured_in_a_graph(shape):
 
 def test_empty_operands():
     a, a_scale, b, b_scale, offs, offs_out, out = _operands()
-    grouped_gemm_nt_into(a, a_scale, b, b_scale, offs, offs_out, out[:0])
+    _run(a, a_scale, b, b_scale, offs, offs_out, out[:0])
     assert (out == 7.0).all()
-    grouped_gemm_nt_into(a[:, :0], a_scale[:, :0], b[..., :0], b_scale[:, :, :0], offs, offs_out, out)
+    _run(a[:, :0], a_scale[:, :0], b[..., :0], b_scale[:, :, :0], offs, offs_out, out)
     assert (out == 0.0).all()
 
 
 def test_refuses_what_is_outside_the_contract():
     a, sa, b, sb, offs, offs_out, out = good = _operands()
     m, n = out.shape
-    raw = plain.inputs(dict(g=3, m=600, n=64, k=512))
+    raw = harness.inputs(dict(g=3, m=600, n=64, k=512))
     refused = {
         "n that is not a multiple of 32": (
             a,
@@ -202,15 +206,18 @@ def test_refuses_what_is_outside_the_contract():
     }
     for what, operands in refused.items():
         with pytest.raises(ValueError):
-            grouped_gemm_nt(*operands)
+            _run(*operands)
             pytest.fail(f"accepted {what}")
         torch.cuda.synchronize()
         assert (operands[-1] == 7.0).all(), f"wrote to the output of {what}"
+    for operand_format in ("row_major", "b_k_blocked"):
+        with pytest.raises(ValueError, match="operand_format"):
+            run(*good, operand_format=operand_format)
     overlapping = torch.full((m * n,), 7.0, dtype=BF16, device="cuda").as_strided((m, n), (n - 8, 1))
     with pytest.raises(ValueError, match="row stride"):
-        grouped_gemm_nt_into(*good[:-1], overlapping)
+        launch(*good[:-1], overlapping)
     with pytest.raises(ValueError, match="persist=True needs"):
-        grouped_gemm_nt_into(*good, config=C(256, 256, 4, 1, 1, 1, persist=True))
+        launch(*good, config=C(256, 256, 4, 1, 1, 1, persist=True))
     assert (out == 7.0).all()
 
 
@@ -222,15 +229,17 @@ def test_supports_agrees_with_the_kernel():
         (MAX_G + 1, 600, 32, 128),
         (1, 3, MAX_N + 32, 128),
     ):
-        request = kernels.request(cell, dict(g=g, m=m, n=n, k=k))
+        request = kernels.request(cell, dict(g=g, m=m, n=n, k=k), form=BLOCK16)
         try:
-            grouped_gemm_nt(*_operands(g, m, n, k))
+            _run(*_operands(g, m, n, k))
             taken = True
         except ValueError:
             taken = False
         torch.cuda.synchronize()
         assert taken == kernels.accepts(cell, request), request
-    assert not kernels.accepts(cell, kernels.request(cell, dict(g=3, m=600, n=64, k=512), contiguous=False))
+    shape = dict(g=3, m=600, n=64, k=512)
+    assert not kernels.accepts(cell, kernels.request(cell, shape, contiguous=False, form=BLOCK16))
+    assert not kernels.accepts(cell, kernels.request(cell, shape))  # row_major
 
 
 def test_static_choice():

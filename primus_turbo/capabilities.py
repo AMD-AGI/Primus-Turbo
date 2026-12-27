@@ -78,8 +78,8 @@ _FEATURES = {
         ("gfx1250",),
         (
             _Kernel("gemm", "gemm_mxfp8", "flydsl", "mxfp8_e4m3", "NT", _BLOCK16),
-            _Kernel("grouped_gemm", "grouped_gemm_mxfp8_blocked", "flydsl", "mxfp8_e4m3", "NT"),
-            _Kernel("grouped_gemm", "grouped_gemm_mxfp8_blocked_variable_k", "flydsl", "mxfp8_e4m3", "NT"),
+            _Kernel("grouped_gemm", "grouped_gemm_mxfp8", "flydsl", "mxfp8_e4m3", "NT", _BLOCK16),
+            _Kernel("grouped_gemm", "grouped_gemm_mxfp8_variable_k", "flydsl", "mxfp8_e4m3", "NT", _BLOCK16),
             _Functions(
                 "flydsl/quantization", "mxfp8_quant_kernel.py", ("quant_mxfp8", "grouped_quant_mxfp8")
             ),

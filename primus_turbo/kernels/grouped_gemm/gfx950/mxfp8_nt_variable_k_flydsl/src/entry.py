@@ -11,7 +11,7 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""The entries of grouped_gemm/gfx950/mxfp8_nt_variable_k_flydsl: checks, workspace, configuration and launch. See
+"""The entry of grouped_gemm/gfx950/mxfp8_nt_variable_k_flydsl: checks, workspace, configuration and launch. See
 ``contract`` in the manifest."""
 
 import functools
@@ -88,16 +88,21 @@ def _workspace(m, n, steps, device, stream):
     return found[0][:size_a], found[1][:size_b]
 
 
-def grouped_gemm_nt_into(
+def run(
     a: torch.Tensor,
     a_scale: torch.Tensor,
     b: torch.Tensor,
     b_scale: torch.Tensor,
     group_offs: torch.Tensor,
     out: torch.Tensor,
-    accumulate: bool = False,
+    *,
+    write: str = "overwrite",
 ) -> None:
-    """The harness's call; ``accumulate``: ``out = round(out + product)``."""
+    """The harness's call: ``out[i] = (a * a_scale)[:, cols of i] @ (b * b_scale)[:, cols of i].T``; ``write="add"``:
+    ``out = round(out + product)``."""
+    if write not in ("overwrite", "add"):
+        raise ValueError(f"write is overwrite or add, not {write!r}")
+    accumulate = write == "add"
     _check(a, a_scale, b, b_scale, group_offs, out)
     (m, k), n, g = a.shape, b.shape[0], out.shape[0]
     if k == 0:
@@ -142,15 +147,3 @@ def grouped_gemm_nt_into(
     if accumulate:
         entry = TUNER.derived(key, True, entry, lambda e: entry_of(e.config, True, e.tuned))
     TUNER.launch(entry, args)
-
-
-def grouped_gemm_nt(
-    a: torch.Tensor,
-    a_scale: torch.Tensor,
-    b: torch.Tensor,
-    b_scale: torch.Tensor,
-    group_offs: torch.Tensor,
-    out: torch.Tensor,
-) -> None:
-    """The harness's call: ``out[i] = (a * a_scale)[:, cols of i] @ (b * b_scale)[:, cols of i].T``."""
-    grouped_gemm_nt_into(a, a_scale, b, b_scale, group_offs, out)

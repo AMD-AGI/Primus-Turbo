@@ -188,15 +188,13 @@ Cells of the contracts that the feature needs.
 
 A **harness** is one call signature with its reference, tolerances and timing protocol, shared by
 all Cells of that signature, whoever wrote them. Grouped GEMM keeps grouped-M (forward, gradient
-of `a`) and variable-K (gradient of `b`) as separate contracts, and separate ones again where the
-operands are stored differently (blocked MXFP8 on gfx1250).
+of `a`) and variable-K (gradient of `b`) as separate contracts.
 
 What a caller may ask of one product beside the shape is a **form** of the call: add to `out` or replace it, an
-fp32 `out`, a transposed one, a limit on the CUs. The harness lists the forms with the default first (`TAKES`), a
-Cell has one entry for all of them and says in its manifest which it runs (`takes`), and each has its own
-correctness records. So no caller knows a Cell's argument names, and a form a Cell does not name is not chosen.
-The bf16 variable-K harness has this; MXFP8 variable-K still accumulates through a second entry, judged by
-`check_accumulate`.
+fp32 `out`, a transposed one, a limit on the CUs, the order in which MXFP8 operands are stored (`operand_format`).
+The harness lists the forms with the default first (`TAKES`), a Cell has one entry for all of them and says in its
+manifest which it runs (`takes`), and each has its own correctness records. So no caller knows a Cell's argument
+names, and a form a Cell does not name is not chosen.
 
 **Configuration belongs to the Cell.** A Cell with tuned shapes keeps the table and the rule that
 resolves a shape to a row in `src/config.py` and names its `explain` function in the manifest. One
