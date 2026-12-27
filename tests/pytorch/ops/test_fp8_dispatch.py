@@ -5,7 +5,8 @@
 ###############################################################################
 
 """The operators' choice of a kernel for low-precision operands (``kernels/gemm/dispatch.py``, ``dispatch_fp8.py``,
-``dispatch_fp4.py``, ``kernels/grouped_gemm/dispatch_fp8.py``): the defaults per architecture, and what a tuned choice may serve."""
+``dispatch_fp4.py``, ``kernels/grouped_gemm/dispatch_fp8.py``): the defaults per architecture, what a tuned choice may serve,
+and how an MXFP8 grouped call reads in the words of its harnesses."""
 
 import pytest
 import torch
@@ -29,6 +30,8 @@ from primus_turbo.pytorch.core.low_precision import (
     float8_e4m3,
 )
 from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8
+
+needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 BF16 = torch.bfloat16
 TENSORWISE, ROWWISE = ScalingGranularity.TENSORWISE, ScalingGranularity.ROWWISE
@@ -98,7 +101,7 @@ def test_a_choice_for_a_returning_call_does_not_serve_an_accumulating_one():
         assert len(set(keys)) == 4, dispatcher.__name__
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@needs_gpu
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
 def test_auto_tune_keeps_a_fused_gradient(monkeypatch, grouped):
     """A returned weight gradient, then a fused one of the same shape, with auto-tune on and CK the winner of the first:
@@ -139,3 +142,93 @@ def test_auto_tune_keeps_a_fused_gradient(monkeypatch, grouped):
         GlobalBackendManager.reset()
     assert returned.abs().max() > 1
     assert (fused - returned).norm() < 1e-2 * returned.norm()
+
+
+def _mx_grouped(n=32, k=256, block16=False, groups=2, rows=64):
+    """The operands of an MXFP8 grouped-M call on the GPU: ``a`` ``[rows, k]``, ``b`` ``[groups, n, k]``, and their
+    scales row-major or packed (block16, in gfx1250's E4M3)."""
+    dtype = torch.float8_e4m3fn if block16 else float8_e4m3
+    a = torch.zeros(rows, k, dtype=dtype, device="cuda")
+    b = torch.zeros(groups, n, k, dtype=dtype, device="cuda")
+
+    def scales(*lead, rows):
+        tail = (-(-rows // 32), k // 128, 32, 4) if block16 else (rows, k // 32)
+        return torch.zeros(*lead, *tail, dtype=torch.uint8, device="cuda")
+
+    offs = torch.arange(groups + 1, device="cuda") * (rows // groups)
+    call = dict(a=a, b=b, a_scales=scales(rows=rows), b_scales=scales(groups, rows=n), group_lens=offs.diff())
+    call.update(group_offs=offs, trans_a=False, trans_b=True, out_dtype=BF16, granularity=MX, num_cu=None)
+    return call
+
+
+def _said(cells, call):
+    return [(c.arch, c.precision, dict(c.shape), dict(c.form), c.how) for c in cells.calls(**call)]
+
+
+@needs_gpu
+@pytest.mark.gfx1250
+def test_the_wording_of_an_mxfp8_grouped_m_call(arch):
+    """The operand format by the scales and ``b_k_blocked``, the out dtype, and a limit on the CUs as a hint: worded
+    with ``cap_cu`` first and without it for a Cell that does not take it. A call of no format is not worded."""
+    arch("gfx950")
+    cells, call = dispatch_grouped_fp8.GROUPED_M_MX, _mx_grouped()
+    shape = {"g": 2, "m": 64, "n": 32, "k": 256}
+    assert _said(cells, call) == [("gfx950", "mxfp8_e4m3", shape, {}, ())]
+    assert _said(cells, {**call, "b_k_blocked": True}) == [
+        ("gfx950", "mxfp8_e4m3", shape, {"operand_format": "b_k_blocked"}, ())
+    ]
+    assert [f for *_, f, _ in _said(cells, {**call, "out_dtype": torch.float16})] == [{"out": "fp16"}]
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    assert [f for *_, f, _ in _said(cells, {**call, "num_cu": cus // 2})] == [{"cap_cu": True}, {}]
+    assert [f for *_, f, _ in _said(cells, {**call, "num_cu": cus})] == [{}]  # all of them: no limit
+    for change, why in (
+        ({"granularity": TENSORWISE}, "not an MXFP8 call"),
+        ({"out_dtype": torch.float32}, "not bfloat16 or float16"),
+        ({"b_scales": call["b_scales"][:, :16]}, "no format"),
+    ):
+        assert _said(cells, {**call, **change}) == [], change
+        assert why in cells.why_no_call(None, **{**call, **change}), change
+
+
+@needs_gpu
+@pytest.mark.gfx1250
+def test_block16_operands_of_the_grouped_m_call(arch):
+    """Packed scales are block16 where ``n`` is a multiple of 32 (the packed scales of ``b`` hold 32 of its rows)."""
+    if float8_e4m3 is not torch.float8_e4m3fn:
+        pytest.skip("block16 is E4M3FN, which this process's E4M3 is not")
+    arch("gfx1250")
+    cells = dispatch_grouped_fp8.GROUPED_M_MX
+    assert [f for *_, f, _ in _said(cells, _mx_grouped(block16=True))] == [{"operand_format": "block16"}]
+    assert _said(cells, _mx_grouped(n=48, block16=True)) == []
+    assert _said(cells, {**_mx_grouped(block16=True), "b_k_blocked": True}) == []
+
+
+@needs_gpu
+@pytest.mark.gfx1250
+@pytest.mark.parametrize("trans_c", [False, True])
+def test_the_wording_of_an_mxfp8_variable_k_call(arch, trans_c):
+    """The column copies ``a`` ``[m, k]`` and ``b`` ``[n, k]`` (exchanged by ``trans_c``), and the writes: an ``out``
+    that may be replaced and is fp32 is worded as an overwrite first, then as an addition."""
+    arch("gfx950")
+    cells = dispatch_grouped_fp8.VARIABLE_K_MX
+    a, b = (torch.zeros(rows, 512, dtype=float8_e4m3, device="cuda") for rows in (64, 96))
+    sa, sb = (torch.zeros(t.shape[0], 16, dtype=torch.uint8, device="cuda") for t in (a, b))
+    offs = torch.tensor([0, 128, 512], device="cuda")
+    call = dict(a=a, b=b, a_scales=sa, b_scales=sb, group_lens=offs.diff(), group_offs=offs, trans_a=False)
+    call.update(trans_b=False, trans_c=trans_c, out_dtype=BF16, granularity=MX, num_cu=None)
+    m, n = (96, 64) if trans_c else (64, 96)
+    shape = {"g": 2, "m": m, "n": n, "k": 512}
+    assert _said(cells, call) == [("gfx950", "mxfp8_e4m3", shape, {}, ("overwrite",))]
+    fp32, bf16 = torch.zeros(2, m, n, device="cuda"), torch.zeros(2, m, n, dtype=BF16, device="cuda")
+    into = dict(call, inplace_add_to_out=True)
+    added = {"write": "add"}
+    assert [(f, h) for *_, f, h in _said(cells, {**into, "out": bf16, "may_store": True})] == [
+        (added, ("add",))
+    ]
+    assert [(f, h) for *_, f, h in _said(cells, {**into, "out": fp32})] == [
+        ({**added, "out": "fp32"}, ("add",))
+    ]
+    stores = [({"out": "fp32"}, ("overwrite",)), ({**added, "out": "fp32"}, ("add",))]
+    assert [(f, h) for *_, f, h in _said(cells, {**into, "out": fp32, "may_store": True})] == stores
+    assert _said(cells, {**into, "out": fp32[:1]}) == []
+    assert "not a contiguous" in cells.why_no_call(None, **{**into, "out": fp32[:1]})

@@ -456,7 +456,11 @@ class _GroupedMMXCells(GroupedCells):
         """How the operands are stored (``common/operand_format/mx.py``), or None for scales of none of the formats."""
         g, n, k = b.shape
         if a_scales.dim() == 4:
-            return mx.BLOCK16 if not b_k_blocked and mx.is_block16(a, a_scales, b, b_scales, (g,)) else None
+            # (n: the packed scales of b hold 32 of its rows of one group)
+            block16 = (
+                not b_k_blocked and n % mx.SCALE_ROWS == 0 and mx.is_block16(a, a_scales, b, b_scales, (g,))
+            )
+            return mx.BLOCK16 if block16 else None
         if not (_raw_scales(a_scales, (), a.shape[0], k) and _raw_scales(b_scales, (g,), n, k)):
             return None
         return mx.B_K_BLOCKED if b_k_blocked else mx.ROW_MAJOR
@@ -468,7 +472,7 @@ class _GroupedMMXCells(GroupedCells):
             a, b, a_scales, b_scales, group_offs, trans_a, trans_b, out_dtype, granularity
         ) or (
             f"the scales a_scales {tuple(a_scales.shape)} and b_scales {tuple(b_scales.shape)} are of no format of "
-            "common/operand_format/mx.py for these operands"
+            f"common/operand_format/mx.py for these operands, or n is not a multiple of {mx.SCALE_ROWS} for block16"
         )
 
     def run(
