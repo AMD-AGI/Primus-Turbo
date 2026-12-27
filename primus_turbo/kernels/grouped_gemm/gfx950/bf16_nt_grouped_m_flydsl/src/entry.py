@@ -11,8 +11,8 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""The entries of grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl: checks, the table of tiles, compilation and launch. See ``contract`` in
-the manifest."""
+"""``run``, the entry of grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl: checks, the table of tiles, compilation
+and launch. See ``contract`` in the manifest."""
 
 import functools
 
@@ -80,10 +80,11 @@ def tile_table(group_offs, block_m, tiles):
 GROUP_M = 4  # row blocks of a band, see tile_block_mn
 
 
-def grouped_gemm_nt_into(
-    a: torch.Tensor, b: torch.Tensor, group_offs: torch.Tensor, out: torch.Tensor, cap_cu: int = 0
+def run(
+    a: torch.Tensor, b: torch.Tensor, group_offs: torch.Tensor, out: torch.Tensor, *, cap_cu: int = 0
 ) -> None:
-    """The harness's call; ``cap_cu`` > 0 occupies at most that many CUs."""
+    """The harness's call: ``out[rows of i] = a[rows of i] @ b[i].T``; ``cap_cu`` > 0 occupies at most that many
+    CUs."""
     _check(a, b, group_offs, out)
     if out.numel() == 0:
         return
@@ -108,8 +109,3 @@ def grouped_gemm_nt_into(
             _COMPILED[key] = compiled
         return
     compiled(*args)
-
-
-def grouped_gemm_nt(a: torch.Tensor, b: torch.Tensor, group_offs: torch.Tensor, out: torch.Tensor) -> None:
-    """The harness's call: ``out[rows of i] = a[rows of i] @ b[i].T``."""
-    grouped_gemm_nt_into(a, b, group_offs, out)

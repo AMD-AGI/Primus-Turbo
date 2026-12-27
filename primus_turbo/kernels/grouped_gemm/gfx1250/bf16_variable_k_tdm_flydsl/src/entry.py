@@ -100,16 +100,12 @@ def run(
     out: torch.Tensor,
     *,
     write: str = "overwrite",
-    trans_c: bool = False,
-    cap_cu: int = 0,
 ) -> None:
     """The harness's call: ``out[g] = a[rows of g].T @ b[rows of g]``, or added to ``out``, in bf16 or fp16 with fp32
     accumulation, on torch's current stream. ``out`` has the dtype of a and b, or fp32. ``group_lens`` None: the
     groups have no padding rows."""
-    if write not in ("overwrite", "add") or trans_c or cap_cu:
-        raise ValueError(
-            f"write is overwrite or add, without trans_c and cap_cu, got {write}, {trans_c}, {cap_cu}"
-        )
+    if write not in ("overwrite", "add"):
+        raise ValueError(f"write is overwrite or add, got {write}")
     if a.dim() != 2 or b.dim() != 2 or a.shape[0] != b.shape[0]:
         raise ValueError(f"a is [k, m] and b [k, n], got {tuple(a.shape)} and {tuple(b.shape)}")
     if a.dtype not in (torch.bfloat16, torch.float16) or b.dtype != a.dtype:

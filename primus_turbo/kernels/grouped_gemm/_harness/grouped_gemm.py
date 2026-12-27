@@ -6,10 +6,10 @@
 
 """Grouped-M GEMM harness, bf16 / fp16: ``out[rows of i] = a[rows of i] @ op(b[i])`` for ``g`` groups.
 
-The forward and the dgrad of a mixture of experts. Kernel signature (``frameworks: [pytorch]``,
+The forward and the dgrad of a mixture of experts. A Cell has one entry (``frameworks: [pytorch]``,
 ``abi: python``)::
 
-    fn(a, b, group_offs, out) -> None
+    run(a, b, group_offs, out, *, cap_cu=0) -> None
 
 ``a`` is ``[m, k]``; ``b`` holds one weight per group, ``[g, n, k]`` for NT and ``[g, k, n]`` for NN;
 ``out`` ``[m, n]`` is preallocated. All three have the dtype of the precision. ``group_offs`` is
@@ -19,19 +19,37 @@ int64 ``[g + 1]`` on the same GPU, starts at 0 and does not decrease: group ``i`
 unspecified, and the public operator clears them. The lengths are known on the GPU only; a kernel
 does not synchronize to read them. It is enqueued on torch's current stream.
 
+The forms of a call are ``TAKES``, the default of each field first. A Cell lists in ``takes`` of its manifest
+what it runs, refuses the rest with ``ValueError``, has the arguments for what it lists and no others, and is
+checked and recorded form by form:
+
+``cap_cu``   the entry honours ``cap_cu`` > 0: it occupies at most that many CUs (0: no limit)
+
 ``check`` runs every split of ``_groups.py``, and ``ragged`` once more with rows past the last group,
-which hold NaN. The constants below are literals: ``python -m primus_turbo.kernels check`` reads them without
-importing this module.
+which hold NaN. The evidence of every Cell includes the shapes of ``REQUIRED`` in the first form it takes, and
+those of ``REQUIRED_FORMS`` in the others, as far as the Cell takes them. The constants below are literals:
+``python -m primus_turbo.kernels check`` reads them without importing this module, and holds the manifests and
+the entries of the Cells to them.
 """
+
+import functools
 
 from primus_turbo.kernels.grouped_gemm._harness import _groups
 
 FIELDS = ("g", "m", "n", "k")  # groups, rows of all groups together, columns of out, contraction
+OPERANDS = ("a", "b", "group_offs", "out")
 LAYOUTS = {
     "NT": {"a": ("m", "k"), "b": ("g", "n", "k")},  # the forward
     "NN": {"a": ("m", "k"), "b": ("g", "k", "n")},  # the gradient of a
 }
 PRECISIONS = ("bf16", "fp16")
+TAKES = {
+    "cap_cu": (False, True),
+}
+CAP_CU = 32  # the limit a check gives a kernel that honours one
+# (g, m, n, k): whole tiles; m and n that end inside a tile; k much longer than out is wide; many short groups
+REQUIRED = ((8, 4096, 2048, 1024), (5, 3000, 1000, 512), (2, 512, 256, 8192), (64, 4096, 768, 256))
+REQUIRED_FORMS = ((8, 4096, 2048, 1024), (5, 3000, 1000, 512))
 PROTOCOL = {
     "name": "grouped-gemm-latency-v1",
     "warmup_calls": 5,
@@ -77,11 +95,25 @@ def reference(a, b, group_offs, layout="NT"):
     ]
 
 
-def check(fn, shape, layout="NT", precision="bf16", seed=20261224, device=None):
-    """Run ``fn`` on every split and compare it with the reference.
+def form_of(form=None):
+    """``form`` with the default of every field it leaves out."""
+    form = dict(form or {})
+    for field, value in form.items():
+        if field not in TAKES or value not in TAKES[field]:
+            raise ValueError(f"no form {field}={value!r}; the forms are {TAKES}")
+    return {**{field: values[0] for field, values in TAKES.items()}, **form}
+
+
+def arguments(form=None):
+    """The keyword arguments of the entry for a form. None for the default one, which a baseline takes too."""
+    return {"cap_cu": CAP_CU} if form_of(form)["cap_cu"] else {}
+
+
+def check(fn, shape, layout="NT", precision="bf16", form=None, seed=20261224, device=None):
+    """Run ``fn`` in one form on every split and compare it with the reference.
 
     Returns ``{"status": "pass" | "fail", "checks", "failed", "metrics", "observations"}``."""
-    cases = {}
+    fn, cases = functools.partial(fn, **arguments(form)), {}
     runs = [(name, name, 0) for name in _groups.SPLITS]
     if shape["m"] > 1:
         runs.append(("unfilled", "ragged", min(37, shape["m"] // 2)))
@@ -100,7 +132,8 @@ def check(fn, shape, layout="NT", precision="bf16", seed=20261224, device=None):
     return _groups.verdict(cases)
 
 
-def bench(fns, shape, layout="NT", precision="bf16", split="ragged", seed=7, device=None):
-    """Time the kernels ``{name: fn}`` on the same operands in one interleaved run."""
+def bench(fns, shape, layout="NT", precision="bf16", split="ragged", form=None, seed=7, device=None):
+    """Time the kernels ``{name: fn}`` on the same operands, in one form, in one interleaved run."""
     operands = inputs(shape, layout, precision, split, 0, seed, device)
-    return _groups.bench(fns, operands, (shape["m"], shape["n"]), precision, PROTOCOL)
+    calls = {name: functools.partial(fn, **arguments(form)) for name, fn in fns.items()}
+    return _groups.bench(calls, operands, (shape["m"], shape["n"]), precision, PROTOCOL)

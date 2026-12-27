@@ -233,8 +233,6 @@ def test_refuses_what_is_outside_the_contract():
     forms = (
         ({"write": "add"}, partial),
         ({"write": "store"}, good),
-        ({"trans_c": True}, good),
-        ({"cap_cu": 8}, good),
     )
     for form, operands in forms:
         with pytest.raises(ValueError):

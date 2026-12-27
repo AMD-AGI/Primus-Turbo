@@ -31,7 +31,7 @@ from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nn_grouped_m_tdm_flydsl.src 
 from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nn_grouped_m_tdm_flydsl.src.entry import (  # noqa: E402
     MAX_DIM,
     MAX_G,
-    grouped_gemm_nn,
+    run,
 )
 
 LAYOUT = "NN"
@@ -61,13 +61,13 @@ def _id(shape):
 
 @pytest.mark.parametrize("shape", SHAPES, ids=_id)
 def test_matches_the_reference(shape):
-    result = harness.check(grouped_gemm_nn, dict(zip("gmnk", shape)), LAYOUT)
+    result = harness.check(run, dict(zip("gmnk", shape)), LAYOUT)
     assert result["status"] == "pass", result
 
 
 @pytest.mark.parametrize("shape", SHAPES[5:10] + TUNED[:2], ids=_id)
 def test_fp16(shape):
-    result = harness.check(grouped_gemm_nn, dict(zip("gmnk", shape)), LAYOUT, "fp16")
+    result = harness.check(run, dict(zip("gmnk", shape)), LAYOUT, "fp16")
     assert result["status"] == "pass", result
 
 
@@ -76,7 +76,7 @@ def test_measured_sets(shape):
     g, m, n, k = shape
     cfg = config.pick_config(n, k, m // g, g)
     assert cfg != config.Config(*cfg[:5]), "the plain pipeline"
-    result = harness.check(grouped_gemm_nn, dict(zip("gmnk", shape)), LAYOUT)
+    result = harness.check(run, dict(zip("gmnk", shape)), LAYOUT)
     assert result["status"] == "pass", result
 
 
@@ -84,7 +84,7 @@ def test_measured_sets(shape):
 def test_many_experts(g):
     """Above 32 experts the m-tiles are looked up in another way."""
     for n, k in ((6144, 6144), (3072, 3584)):
-        result = harness.check(grouped_gemm_nn, dict(g=g, m=g * 300, n=n, k=k), LAYOUT)
+        result = harness.check(run, dict(g=g, m=g * 300, n=n, k=k), LAYOUT)
         assert result["status"] == "pass", result
 
 
@@ -150,11 +150,11 @@ def _operands(g=3, m=900, n=520, k=1280, dtype=torch.bfloat16, device="cuda"):
 
 def test_operands_that_are_not_aligned():
     a, b, offs, want = _operands()
-    grouped_gemm_nn(a, b, offs, want)
+    run(a, b, offs, want)
     moved = [torch.cat((x.new_zeros(4), x.reshape(-1)))[4:].view(x.shape) for x in (a, b)]
     assert all(x.data_ptr() % 16 == 8 for x in moved)
     out = torch.empty_like(want)
-    grouped_gemm_nn(*moved, offs, out)
+    run(*moved, offs, out)
     assert torch.equal(out, want)
 
 
@@ -162,15 +162,15 @@ def test_captured_in_a_graph():
     """A captured call reads the lengths of the replay, not those of the capture."""
     a, b, offs, out = _operands()
     want = torch.empty_like(out)
-    grouped_gemm_nn(a, b, offs, want)
+    run(a, b, offs, want)
     first = offs.clone()
     other = _groups.offsets(_groups.split("balanced", 900, 3, 0), "cuda")
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        grouped_gemm_nn(a, b, offs, out)
+        run(a, b, offs, out)
     for new in (first, other):
         offs.copy_(new)
-        grouped_gemm_nn(a, b, new, want)
+        run(a, b, new, want)
         out.fill_(7.0)
         graph.replay()
         torch.cuda.synchronize()
@@ -181,9 +181,7 @@ def test_runs_on_every_gpu():
     if torch.cuda.device_count() < 2:
         pytest.skip("needs two visible GPUs")
     for index in (0, 1, 0):  # the current GPU stays 0
-        result = harness.check(
-            grouped_gemm_nn, dict(g=3, m=900, n=520, k=1280), LAYOUT, device=f"cuda:{index}"
-        )
+        result = harness.check(run, dict(g=3, m=900, n=520, k=1280), LAYOUT, device=f"cuda:{index}")
         assert result["status"] == "pass", result
 
 
@@ -211,7 +209,7 @@ def test_refuses_what_is_outside_the_contract():
     }
     for what, operands in refused.items():
         with pytest.raises(ValueError):
-            grouped_gemm_nn(*operands)
+            run(*operands)
             pytest.fail(f"accepted {what}")
         torch.cuda.synchronize()
         assert (operands[-1] == 7.0).all(), f"wrote to the output of {what}"
@@ -231,7 +229,7 @@ def test_supports_agrees_with_the_kernel():
         (1, 3, 1 << 22, 64),
     ):
         try:
-            grouped_gemm_nn(*_operands(g, m, n, k))
+            run(*_operands(g, m, n, k))
             taken = True
         except ValueError:
             taken = False

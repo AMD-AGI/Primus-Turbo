@@ -206,8 +206,6 @@ def test_supports_agrees_with_the_kernel():
         except ValueError:
             taken = False
         assert taken == kernels.accepts(cell, request), request
-    with pytest.raises(ValueError):
-        run(*inputs((3, 256, 48, 512)), torch.empty((3, 256, 48), dtype=BF16, device="cuda"), write="add")
     huge = dict(zip("gmnk", (64, 8192, 8192, 1000)))  # an out of 8 GiB
     assert kernels.accepts(cell, kernels.request(cell, huge))
     assert not kernels.accepts(cell, kernels.request(cell, huge, form={"trans_c": True}))
