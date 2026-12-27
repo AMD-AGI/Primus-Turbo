@@ -21,9 +21,11 @@ query i attends keys [i + (Skv - Sq) - window_left, i + (Skv - Sq)], flash-attn'
 ``window_size=(window_left, 0)``.
 
 The supported range is ``unsupported_reason``'s: head_dim in ``HEAD_DIMS``, Hq / Hkv in
-``GQA_RATIOS``, Sq a multiple of 64 and Skv of 32, no empty dimension, q and k each at most
-1 GiB (``MAX_TENSOR_BYTES``) and within the launch grid (``MAX_GRID_YZ``), Sq <= Skv when
-causal, and a window only with causal. Both entry points raise ValueError outside it.
+``GQA_RATIOS``, no empty dimension, q and k each at most 1 GiB (``MAX_TENSOR_BYTES``) and
+within the launch grid (``MAX_GRID_YZ``), and a window only with causal; causal also needs
+Sq <= Skv, Sq a multiple of 64 and Skv of 32, while full attention takes any lengths (its
+backward runs on them zero-padded to those multiples). Both entry points raise ValueError
+outside it.
 
 Importing this module raises ImportError unless flydsl satisfies
 ``flydsl_version.FLYDSL_REQUIREMENT`` (``>=0.3.4.1,!=0.4.*,<0.6``).
@@ -65,6 +67,10 @@ MAX_TENSOR_BYTES = 1 << 30
 MAX_GRID_YZ = (1 << 16) - 1
 
 
+def _round_up(x, m):
+    return -(-x // m) * m
+
+
 def unsupported_reason(q_shape, k_shape, v_shape, dtype, causal, window_left=-1) -> Optional[str]:
     """Why the gfx1250 kernels cannot run a BSHD problem, or None when they can.
 
@@ -86,10 +92,12 @@ def unsupported_reason(q_shape, k_shape, v_shape, dtype, causal, window_left=-1)
         return f"head_dim must be one of {HEAD_DIMS} (q and k alike), got q {d} / k {dk}"
     if hq % hkv or hq // hkv not in GQA_RATIOS:
         return f"heads_q / heads_kv must be one of {GQA_RATIOS}, got {hq} / {hkv}"
-    if sq % SEQLEN_Q_MULTIPLE:
-        return f"seqlen_q must be a multiple of {SEQLEN_Q_MULTIPLE}, got {sq}"
-    if skv % SEQLEN_KV_MULTIPLE:
-        return f"seqlen_kv must be a multiple of {SEQLEN_KV_MULTIPLE}, got {skv}"
+    if causal and sq % SEQLEN_Q_MULTIPLE:
+        return f"causal needs seqlen_q a multiple of {SEQLEN_Q_MULTIPLE}, got {sq}"
+    if causal and skv % SEQLEN_KV_MULTIPLE:
+        return f"causal needs seqlen_kv a multiple of {SEQLEN_KV_MULTIPLE}, got {skv}"
+    # Full attention takes any lengths: the backward runs on them padded (_padded_bwd).
+    sq, skv = _round_up(sq, SEQLEN_Q_MULTIPLE), _round_up(skv, SEQLEN_KV_MULTIPLE)
     nbytes = 2 * d * max(b * sq * hq, b * skv * hkv)
     if nbytes > MAX_TENSOR_BYTES:
         return f"q and k must each fit in {MAX_TENSOR_BYTES} bytes, got {nbytes}"
@@ -331,6 +339,33 @@ def _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream):
     return dq, dk, dv
 
 
+def _padded_bwd(do, q, k, v, o, lse, softmax_scale, deterministic):
+    """The backward of full attention at lengths off the kernels' multiples: run on q / do / o /
+    lse zero-padded to a multiple of SEQLEN_Q_MULTIPLE queries and k / v to one of
+    SEQLEN_KV_MULTIPLE keys, then cut the gradients back. Exact: a padded query has dO = 0 and
+    O = 0, so delta = 0 and dS = P * (dP - delta) = 0 on its row, and it adds nothing to dK / dV;
+    a padded key has K = V = 0, so it adds nothing to dQ (dS * K), and its own dK / dV are cut.
+    The lse of the real rows is the forward's, which masked the padded keys out."""
+    sq, skv = q.shape[1], k.shape[1]
+    pq, pk = _round_up(sq, SEQLEN_Q_MULTIPLE) - sq, _round_up(skv, SEQLEN_KV_MULTIPLE) - skv
+
+    def pad(t, n):  # [B, S, H, D] -> [B, S + n, H, D]
+        return torch.nn.functional.pad(t, (0, 0, 0, 0, 0, n)) if n else t
+
+    dq, dk, dv = flash_attn_bwd(
+        pad(do, pq),
+        pad(q, pq),
+        pad(k, pk),
+        pad(v, pk),
+        pad(o, pq),
+        torch.nn.functional.pad(lse, (0, pq)) if pq else lse,
+        softmax_scale,
+        causal=False,
+        deterministic=deterministic,
+    )
+    return dq[:, :sq], dk[:, :skv], dv[:, :skv]
+
+
 def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, deterministic=False, window_left=-1):
     """Returns (dq, dk, dv) in q/k/v's dtype and layout; dk/dv have Hkv heads.
 
@@ -355,6 +390,8 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     _check(q, k, v, causal, do=do, o=o, lse=lse, window_left=window_left)
     b, sq, hq, d = q.shape
     skv, hkv = k.shape[1], k.shape[2]
+    if sq % SEQLEN_Q_MULTIPLE or skv % SEQLEN_KV_MULTIPLE:
+        return _padded_bwd(do, q, k, v, o, lse, softmax_scale, deterministic)
     wl = _window(window_left, skv)
     win = int(wl >= 0)
     lse = lse.contiguous()

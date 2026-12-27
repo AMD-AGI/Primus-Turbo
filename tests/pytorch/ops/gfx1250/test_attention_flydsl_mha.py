@@ -1146,6 +1146,26 @@ def test_matches_reference_at_head_dim_96(shape, causal):
 
 
 @needs_gfx1250
+@pytest.mark.parametrize(
+    ("shape", "d"),
+    [
+        ((1, 1, 3, 4, 4), 128),
+        ((2, 45, 77, 4, 4), 64),
+        ((1, 300, 130, 8, 2), 128),
+        ((3, 176, 176, 16, 16), 96),
+        ((1, 100, 100, 16, 16), 96),
+        ((1, 1000, 1000, 16, 16), 96),
+    ],
+    ids=["one_query", "both_tails", "gqa4_sq_gt_skv", "window_176", "window_100", "frame_1000"],
+)
+def test_matches_reference_at_any_length_without_causal(shape, d):
+    """Full attention off the 64 / 32 multiples: the forward masks the kv tail and drops the q
+    tail itself, the backward runs on zero-padded tensors and cuts the gradients back."""
+    q, k, v, dout = _inputs(*shape, d=d)
+    _check(_run(q, k, v, dout, False), _reference(q, k, v, dout, False))
+
+
+@needs_gfx1250
 def test_matches_reference_with_more_queries_than_keys():
     """Non-causal sq > skv, which the gate accepts (causal refuses it: the first sq - skv
     queries would see no key)."""
