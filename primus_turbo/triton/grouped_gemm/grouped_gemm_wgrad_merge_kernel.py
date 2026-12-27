@@ -31,25 +31,41 @@ def _merge_units_kernel(
     BU: tl.constexpr,
     BW: tl.constexpr,
     GP: tl.constexpr,
+    SKIP_ODD: tl.constexpr,
 ):
-    pid, pw = tl.program_id(0), tl.program_id(1)
+    pid = tl.program_id(0)
     nb = tl.cdiv(B, BU)
     a = (pid // nb).to(tl.int64)
     b = (pid % nb) * BU + tl.arange(0, BU)
-    w = pw * BW + tl.arange(0, BW)
-    mb, mw = b < B, w < W
+    mb = b < B
     g = tl.arange(0, GP)
     end = tl.where(g < G, tl.load(ends + g, mask=g < G, other=0), B)
     # the experts whose units end at or before b: b's expert, G for a unit behind the last one
     expert = tl.sum((end[None, :] <= b[:, None]).to(tl.int32), axis=1)
+    if SKIP_ODD:
+        # the odd runs are padding that no merged unit reads: neither read nor written
+        mb = mb & (expert % 2 == 0)
     d = b + tl.load(shifts + expert, mask=mb, other=0)
-    mask = mb[:, None] & mw[None, :]
-    v = tl.load(src + (a * B + b[:, None]) * W + w[None, :], mask=mask)
-    tl.store(dst + (a * Bd + d[:, None]) * W + w[None, :], v, mask=mask)
+    src_row = src + (a * B + b[:, None].to(tl.int64)) * W
+    dst_row = dst + (a * Bd + d[:, None]) * W
+    if SKIP_ODD:
+        # the padded layout's longer search (2G - 1 bounds) is done once per BU units, which then move whole,
+        # BW words at a time (the unpadded merge keeps one program per BU units x BW words, faster there)
+        for w0 in tl.range(0, W, BW):
+            w = w0 + tl.arange(0, BW)
+            mask = mb[:, None] & (w < W)[None, :]
+            tl.store(dst_row + w[None, :], tl.load(src_row + w[None, :], mask=mask), mask=mask)
+    else:
+        w = tl.program_id(1) * BW + tl.arange(0, BW)
+        mask = mb[:, None] & (w < W)[None, :]
+        tl.store(dst_row + w[None, :], tl.load(src_row + w[None, :], mask=mask), mask=mask)
 
 
-def merge_units(dst: torch.Tensor, src: torch.Tensor, ends: torch.Tensor, shifts: torch.Tensor) -> None:
-    """``dst[a, b + shifts[e], :] = src[a, b, :]``, e = the number of ``ends`` at or before b.
+def merge_units(
+    dst: torch.Tensor, src: torch.Tensor, ends: torch.Tensor, shifts: torch.Tensor, skip_odd: bool = False
+) -> None:
+    """``dst[a, b + shifts[e], :] = src[a, b, :]``, e = the number of ``ends`` at or before b; with ``skip_odd``
+    only for even e (the odd runs are left where they are, unread).
 
     ``dst [A, Bd, W]`` / ``src [A, B, W]``: contiguous int64 views; ``ends [G]`` / ``shifts [G + 1]``: contiguous
     int64, on the device.
@@ -59,7 +75,18 @@ def merge_units(dst: torch.Tensor, src: torch.Tensor, ends: torch.Tensor, shifts
         return
     G = ends.numel()
     BW = min(_WORDS, triton.next_power_of_2(W))
-    grid = (A * triton.cdiv(B, _UNITS), triton.cdiv(W, BW))
+    grid = (A * triton.cdiv(B, _UNITS), 1 if skip_odd else triton.cdiv(W, BW))
     _merge_units_kernel[grid](
-        dst, src, ends, shifts, B, dst.shape[1], W, G, BU=_UNITS, BW=BW, GP=triton.next_power_of_2(G)
+        dst,
+        src,
+        ends,
+        shifts,
+        B,
+        dst.shape[1],
+        W,
+        G,
+        BU=_UNITS,
+        BW=BW,
+        GP=triton.next_power_of_2(G),
+        SKIP_ODD=skip_odd,
     )
