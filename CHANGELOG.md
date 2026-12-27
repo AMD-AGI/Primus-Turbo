@@ -153,6 +153,13 @@ The entries after this section are of `main`; the operators of the branch are in
   `adds_mx_into` reads what the variable-K Cell takes, so on gfx1250 a per-op auto-tune request no longer makes the
   grouped wgrad refuse a `main_grad`: the grouped tuner times on a scratch buffer. `primus_turbo/common/mxfp8.py` is
   gone.
+- The grouped GEMMs go to a kernel the way the dense GEMM does, `CellDispatcher.dispatch`: without auto-tune a call is
+  worded and checked against the contracts once per kind, which the grouped dispatch did on every call, and
+  `GlobalBackendManager.reset()` and `set_kernel_cells()` forget what was kept. Where CK and hipBLASLt compute a grouped
+  contract is data, `libraries` in `grouped_gemm/defaults/<arch>.py`, as for the dense GEMM: the grouped dispatch names
+  no architecture. What a pinned or default Cell takes, the operand format it reads and whether it adds into an `out`
+  are answered by one function each for all GEMMs (`CellDispatcher.takes`, `operand_formats`, `adds_into` in
+  `primus_turbo/kernels/_dispatch_cells.py`); the copies of them in the dense and the grouped dispatch are gone.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

@@ -13,6 +13,7 @@ from typing import Optional, Tuple
 
 import torch
 
+from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
 from primus_turbo.kernels._dispatch_cells import Call, Cells, dtype_name
 from primus_turbo.kernels.grouped_gemm import defaults
@@ -41,8 +42,13 @@ def int64(index: torch.Tensor) -> torch.Tensor:
 class GroupedCells(Cells):
     operator = "grouped_gemm"
 
-    def default_cell(self, technology: str, call: Call) -> Optional[Tuple[str, bool]]:
-        return defaults.cell(call.arch, technology, self.harness, call.layout)
+    def default_cell(
+        self, technology: str, arch: str, harness: str, layout: str
+    ) -> Optional[Tuple[str, bool]]:
+        return defaults.cell(arch, technology, harness, layout)
+
+    def default_backend(self, arch: str, harness: str) -> Optional[BackendType]:
+        return defaults.of(arch).backend.get(harness)
 
 
 class _GroupedMCells(GroupedCells):

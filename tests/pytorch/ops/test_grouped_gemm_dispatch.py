@@ -13,9 +13,18 @@ from pathlib import Path
 import pytest
 import torch
 
+from primus_turbo.common.device import arch_of
+from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3
+from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels import discover
-from primus_turbo.kernels.grouped_gemm import defaults, dispatch
-from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.kernels.grouped_gemm import defaults, dispatch, dispatch_fp8
+from primus_turbo.pytorch.core.backend import (
+    BackendType,
+    GlobalBackendManager,
+    PrecisionType,
+    dispatch_report,
+    reset_dispatch_report,
+)
 from primus_turbo.pytorch.ops import grouped_gemm as public_grouped_gemm
 from primus_turbo.pytorch.ops.grouped_gemm import grouped_gemm_variable_k_accum_impl
 
@@ -30,8 +39,9 @@ def arch(monkeypatch):
     """Sets the architecture the dispatch sees, with the CK kernels built."""
 
     def fake(name, ck=True):
-        monkeypatch.setattr(dispatch, "arch_of", lambda index=None: name)
-        monkeypatch.setattr(dispatch, "build_ck", lambda: ck)
+        for module in (dispatch, dispatch_fp8):
+            monkeypatch.setattr(module, "arch_of", lambda index=None: name)
+            monkeypatch.setattr(module, "build_ck", lambda: ck)
 
     return fake
 
@@ -95,6 +105,45 @@ def test_every_default_cell_exists():
             assert any(key[:2] == (backend.name.lower(), contract) for key in here.cells)
 
 
+@pytest.mark.parametrize(
+    "name, ck, work_steal",
+    [("gfx942", True, False), ("gfx950", True, True), ("gfx1250", False, False), ("gfx90a", True, False)],
+)
+def test_where_the_libraries_run(arch, name, ck, work_steal):
+    """Which library computes which call on which architecture is data (``defaults/<arch>.py``): CK has no gfx1250
+    kernels, and its work-stealing ones exist on gfx950 alone. hipBLASLt runs everywhere; an architecture without a file
+    of its own has the common table."""
+    arch(name)
+    a, b, lens, offs = _operands()
+    w = torch.zeros(4, 192, 128, dtype=BF16)
+    m = dict(a=a, b=w, group_lens=lens, group_offs=offs, trans_a=False, trans_b=True, num_cu=None)
+    k = dict(
+        a=a, b=b, group_lens=lens, group_offs=offs, trans_a=True, trans_b=False, trans_c=False, num_cu=None
+    )
+    assert dispatch.GroupedGEMMCKBackend.can_handle(**m) is ck
+    assert dispatch.GroupedGEMMVariableKCKBackend.can_handle(**k) is ck
+    assert dispatch.GroupedGEMMCKBackend.can_handle(**m, schedule="work_steal") is work_steal
+    assert dispatch.GroupedGEMMVariableKCKBackend.can_handle(**k, schedule="work_steal") is work_steal
+    assert dispatch.GroupedGEMMHipblasltBackend.can_handle(**m)
+    assert dispatch.GroupedGEMMVariableKHipblasltBackend.can_handle(**k)
+    assert not dispatch.GroupedGEMMHipblasltBackend.can_handle(**m, schedule="work_steal")
+
+    q = torch.zeros(256, 128, dtype=float8_e4m3)
+    fp8 = dict(a_scales=torch.ones(1), b_scales=torch.ones(1), out_dtype=BF16)
+    fp8.update(granularity=ScalingGranularity.TENSORWISE)
+    fm = {**m, **fp8, "a": q, "b": w.to(float8_e4m3)}
+    fk = {**k, **fp8, "a": q, "b": torch.zeros(256, 192, dtype=float8_e4m3)}
+    assert dispatch_fp8.GroupedGEMMFP8CKBackend.can_handle(**fm) is ck
+    assert dispatch_fp8.GroupedGEMMFP8VariableKCKBackend.can_handle(**fk) is ck
+    assert dispatch_fp8.GroupedGEMMFP8HipblasltBackend.can_handle(**fm)
+    assert dispatch_fp8.GroupedGEMMFP8VariableKHipblasltBackend.can_handle(**fk)
+    want = "CK" if ck else "HIPBLASLT"
+    assert (
+        dispatch_fp8._default(a, "grouped_gemm_mxfp8", "grouped_gemm_fp8", fp8["granularity"]).backend.name
+        == want
+    )
+
+
 @pytest.mark.parametrize("name, prefers", [("gfx942", False), ("gfx950", False), ("gfx1250", True)])
 def test_who_prefers_merged_writes(arch, name, prefers):
     """Merging pays where the kernel that multiplies also reads ``out``; one expert is a dense GEMM, which is
@@ -106,7 +155,8 @@ def test_who_prefers_merged_writes(arch, name, prefers):
 
 def test_a_tuned_choice_serves_only_calls_its_backend_takes():
     """A cached choice runs without ``can_handle``, so what ``can_handle`` looks at is in the key: the CU budget, the
-    schedule, contiguity, and an accumulating call's ``out``, by dtype and alignment."""
+    schedule, contiguity, and an accumulating call's ``out``, by dtype and alignment, and whether it may be replaced,
+    which words the call otherwise."""
     a, b, lens, offs = _operands()
     kw = dict(a=a, b=b, group_lens=lens, group_offs=offs, trans_a=True, trans_b=False, trans_c=True)
     kw.update(num_cu=None)
@@ -120,6 +170,7 @@ def test_a_tuned_choice_serves_only_calls_its_backend_takes():
         key(**kw, inplace_add_to_out=True, out=bucket[:-8].view(4, 192, 128)),
         key(**kw, inplace_add_to_out=True, out=bucket[1:-7].view(4, 192, 128)),
         key(**kw, inplace_add_to_out=True, out=torch.zeros(4, 192, 128, dtype=BF16)),
+        key(**kw, inplace_add_to_out=True, out=bucket[:-8].view(4, 192, 128), may_store=True),
     ]
     assert len(set(keys)) == len(keys)
     assert key(**kw) == keys[0]
@@ -132,7 +183,7 @@ def test_a_tuned_choice_serves_only_calls_its_backend_takes():
 
 def test_auto_tune_writes_a_buffer_of_its_own(monkeypatch):
     """The candidates of an accumulating call are timed on a zeroed copy, on even groups and without the leave to
-    store: the caller's ``out`` is written once, by the winner."""
+    store: the caller's ``out`` is written once, by the winner. The call they time is worded again."""
     monkeypatch.setattr(
         dispatch, "group_offs_from_lens", lambda lens: torch.cat([lens[:1] * 0, lens.cumsum(0)])
     )
@@ -140,11 +191,44 @@ def test_auto_tune_writes_a_buffer_of_its_own(monkeypatch):
     lens = torch.tensor([200, 0, 55, 1])
     out = torch.ones(4, 192, 128)
     timed = dispatch.GroupedGEMMVariableKKernelDispatcher._tuning_inputs(
-        dict(a=a, b=b, group_lens=lens, group_offs=None, out=out, may_store=True)
+        dict(a=a, b=b, group_lens=lens, group_offs=None, out=out, may_store=True, _worded=object())
     )
     assert timed["group_lens"].tolist() == [64] * 4 and timed["group_offs"].tolist() == [0, 64, 128, 192, 256]
     assert timed["out"] is not out and not timed["out"].any() and timed["may_store"] is False
+    assert "_worded" not in timed
     assert out.all()
+
+
+@needs_gpu
+def test_a_call_is_checked_once_per_kind(monkeypatch):
+    """The way of every operator (``CellDispatcher.dispatch``): without auto-tune a call is worded and checked against
+    the Cells' contracts once per kind, and later calls of that kind run what the first was given."""
+    here = arch_of(torch.cuda.current_device())
+    if defaults.cell(here, "flydsl", "grouped_gemm", "NT") is None:
+        pytest.skip("the grouped GEMM runs no Cell by default on this GPU")
+    GlobalBackendManager.reset()
+    dispatch_cells.set_kernel_cells(None)
+    reset_dispatch_report()
+    worded, real = [], dispatch.GROUPED_M.calls
+    monkeypatch.setattr(dispatch.GROUPED_M, "calls", lambda **kw: worded.append(1) or real(**kw))
+    torch.manual_seed(0)
+    a = torch.randn(512, 256, dtype=BF16, device="cuda")
+    w = torch.randn(4, 256, 256, dtype=BF16, device="cuda")
+    lens = torch.tensor([100, 0, 156, 256], dtype=torch.int64, device="cuda")
+    offs = dispatch.group_offs_from_lens(lens)
+    want = torch.cat([a[o : o + n].float() @ w[g].float().T for g, (o, n) in enumerate(zip(offs, lens))])
+    for _ in range(3):
+        torch.testing.assert_close(
+            dispatch.grouped_gemm(a, w, lens, offs, True).float(), want, rtol=2e-2, atol=0.5
+        )
+    assert len(worded) == 1
+    dispatch.grouped_gemm(a, w[:, :128], lens, offs, True)  # another n: another kind
+    assert len(worded) == 2
+    rows = [row for row in dispatch_report() if row["dispatcher"] == "GroupedGEMMKernelDispatcher"]
+    assert sum(row["calls"] for row in rows) == 4  # every call is reported
+    GlobalBackendManager.reset()  # also forgets what was kept
+    assert not dispatch.GroupedGEMMKernelDispatcher._chosen
+    reset_dispatch_report()
 
 
 def test_only_a_pinned_backend_may_store(pin, monkeypatch):

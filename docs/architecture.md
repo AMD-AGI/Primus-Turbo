@@ -37,7 +37,7 @@ Every source file has one owner, and it is changed in its owner's directory:
 | a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
 | source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
 | registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
-| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `kernels/<operator>/dispatch*.py`, with its defaults as data in `kernels/<operator>/defaults/<arch>.py` (the dense and the bf16 grouped GEMM so far) |
+| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `kernels/<operator>/dispatch*.py`, with its defaults as data in `kernels/<operator>/defaults/<arch>.py` (the dense and the grouped GEMM so far) |
 | the public API, autograd, what a gradient is written to | the front end: `pytorch/ops`, `pytorch/modules`, `jax/lax` |
 
 There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,
@@ -142,7 +142,9 @@ Cells, in [`pytorch/ops/gemm/README.md`](../primus_turbo/pytorch/ops/gemm/README
 which Cells compete, a pin by kernel ID, the reason for a refusal, the winners on disk. An
 operator adds a `Cells` that says how one of its calls reads in the words of the harness, and names no Cell
 there. The dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the grouped GEMM (bf16, fp16, MXFP8) are on it: a new
-Cell of theirs joins auto-tune by its directory alone. The other operators still name their Cells in `dispatch*.py`.
+Cell of theirs joins auto-tune by its directory alone. Their calls go one way, `CellDispatcher.dispatch`, which
+without auto-tune checks a call against the contracts once per kind. The other operators still name their Cells in
+`dispatch*.py`.
 
 The two sides of that call divide the work, and neither knows the other's part:
 
