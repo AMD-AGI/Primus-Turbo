@@ -136,7 +136,8 @@ The entries after this section are of `main`; the operators of the branch are in
   dtype and a limit on the CUs; `grouped_gemm_mxfp8_blocked` and `grouped_gemm_mxfp8_blocked_variable_k` are gone.
   Each of the four MXFP8 grouped Cells has one entry, `run`, and its manifest lists the forms it takes. On gfx950,
   `num_cu` > 0 of `grouped_gemm_fp8` in MXFP8 now runs at most `num_cu` persistent workgroups (was one per CU,
-  whatever the value).
+  whatever the value). An fp32 `out` of MXFP8 variable-K is held to an absolute bound of 1/256 of its group's rms
+  (was 1/1024): with many rows to an out, a few elements err by up to 1/500 of it.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8
