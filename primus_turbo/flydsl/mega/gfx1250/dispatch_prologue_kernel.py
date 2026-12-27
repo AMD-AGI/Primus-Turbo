@@ -734,9 +734,21 @@ def _compiled_dispatch_prologue(
     )
 
 
-def dispatch_prologue_flydsl_kernel(symm, topk_idx, topk_weight):
-    """Build the routing tables on ``symm``; returns ``(handle, dispatch_weights)``. The tables are a function of
-    the routing alone (no atomic sets a row's place), so the same inputs give the same pool order in every run."""
+class LaunchedDispatchPrologue(NamedTuple):
+    """A dispatch prologue queued on the stream, before its host step (:func:`finish_dispatch_prologue`): the routing
+    tables it fills, and its pool row count on the way to pinned host memory behind it."""
+
+    symm: object
+    num_tokens: int
+    tables: tuple  # DispatchHandle's first 11 fields, in order
+    host_rows: torch.Tensor
+    rows_ready: torch.cuda.Event
+
+
+def launch_dispatch_prologue(symm, topk_idx, topk_weight) -> LaunchedDispatchPrologue:
+    """Queue the prologue that builds the routing tables on ``symm``, and the copy of its pool row count to the host,
+    without waiting for either. The tables are a function of the routing alone (no atomic sets a row's place), so the
+    same inputs give the same pool order in every run."""
     if topk_idx.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"topk_idx must be int32 or int64, got {topk_idx.dtype}")
     num_tokens, num_topk = topk_idx.shape
@@ -792,25 +804,45 @@ def dispatch_prologue_flydsl_kernel(symm, topk_idx, topk_weight):
         num_max_tokens_per_rank=symm.num_max_tokens_per_rank,
         stream=torch.cuda.current_stream(),
     )
-    # One D2H, like DeepEP's notify: the receive tables below, and every row-indexed tensor the
-    # dispatch, SwiGLU and combine allocate for this call, span the block_m-padded rows actually
-    # dispatched to this rank instead of the worst-case pool. The sync keeps the op out of CUDA graphs.
-    rows = int(num_tokens_per_expert_prefix[-1].item())
-    if rows > num_max_pool_tokens:  # only reachable with repeated experts in topk_idx
-        raise RuntimeError(f"mega MoE dispatch: {rows} pool rows exceed the capacity {num_max_pool_tokens}")
-    # the receive tables and weights live in the shared heap, which the next prologue overwrites
+    # The one D2H, like DeepEP's notify, queued here and waited for in finish_dispatch_prologue
+    host_rows = torch.empty(1, dtype=torch.int64, pin_memory=True)
+    host_rows.copy_(num_tokens_per_expert_prefix[-1:], non_blocking=True)
+    rows_ready = torch.cuda.Event()
+    rows_ready.record()
+    tables = (
+        expert_send_dst_rank,
+        expert_send_count,
+        expert_send_offset,
+        dispatched_token_idx,
+        tile_to_expert,
+        num_tokens_per_expert,
+        num_tokens_per_expert_prefix,
+        num_tile_blocks,
+        combine_recv_dst_rank,
+        combine_recv_start_row,
+        combine_recv_fold_count,
+    )
+    return LaunchedDispatchPrologue(symm, num_tokens, tables, host_rows, rows_ready)
+
+
+def finish_dispatch_prologue(launched: LaunchedDispatchPrologue):
+    """The host step of a launched prologue; returns ``(handle, dispatch_weights)``.
+
+    Waits for the prologue's pool row count (for the prologue only, not the work queued after it): the receive
+    tables below, and every row-indexed tensor the dispatch, SwiGLU and combine allocate for this call, span the
+    block_m-padded rows actually dispatched to this rank instead of the worst-case pool. The wait keeps the op out
+    of CUDA graphs. Nothing may use ``launched.symm``'s heap between the launch and this call: the receive tables
+    and weights live there, and the next prologue overwrites them.
+    """
+    symm = launched.symm
+    launched.rows_ready.synchronize()
+    rows = int(launched.host_rows[0])
+    if rows > symm.num_max_pool_tokens:  # only reachable with repeated experts in topk_idx
+        raise RuntimeError(
+            f"mega MoE dispatch: {rows} pool rows exceed the capacity {symm.num_max_pool_tokens}"
+        )
     handle = DispatchHandle(
-        expert_send_dst_rank=expert_send_dst_rank,
-        expert_send_count=expert_send_count,
-        expert_send_offset=expert_send_offset,
-        dispatched_token_idx=dispatched_token_idx,
-        tile_to_expert=tile_to_expert,
-        num_tokens_per_expert=num_tokens_per_expert,
-        num_tokens_per_expert_prefix=num_tokens_per_expert_prefix,
-        num_tile_blocks=num_tile_blocks,
-        combine_recv_dst_rank=combine_recv_dst_rank,
-        combine_recv_start_row=combine_recv_start_row,
-        combine_recv_fold_count=combine_recv_fold_count,
+        *launched.tables,
         pool_row_to_route=symm.pool_row_to_route[:rows].clone(),
         # BLOCK_M rows past the last real one, which the gather prefetch reads
         pool_row_to_recv_token=symm.pool_row_to_recv_token[: rows + BLOCK_M].clone(),
@@ -819,15 +851,29 @@ def dispatch_prologue_flydsl_kernel(symm, topk_idx, topk_weight):
     return handle, symm.weight_recv_buf[:rows].clone()
 
 
-def run_dispatch_prologue(x, w1, group, topk_idx, topk_weights):
-    """Activate the symm buffer for this shape and run the prologue on it."""
+def dispatch_prologue_flydsl_kernel(symm, topk_idx, topk_weight):
+    """Build the routing tables on ``symm``; returns ``(handle, dispatch_weights)``
+    (:func:`launch_dispatch_prologue`, then :func:`finish_dispatch_prologue`)."""
+    return finish_dispatch_prologue(launch_dispatch_prologue(symm, topk_idx, topk_weight))
+
+
+def launch_run_dispatch_prologue(num_tokens, hidden, w1, group, topk_idx, topk_weights):
+    """Activate the symm buffer for ``num_tokens`` rows of ``hidden`` and launch the prologue on it: the prologue
+    needs the routing and the shapes, not the tokens, so it can run ahead of the work that makes them."""
     num_experts_per_rank = w1.shape[0]
     symm = get_symm_buffer_for_mega_moe(
         group,
         num_experts=num_experts_per_rank * group.size(),
-        num_max_tokens_per_rank=x.shape[0],
+        num_max_tokens_per_rank=num_tokens,
         num_topk=topk_idx.shape[-1],
-        hidden=x.shape[1],
+        hidden=hidden,
         intermediate_hidden=w1.shape[1] // 2,
     )
-    return dispatch_prologue_flydsl_kernel(symm, topk_idx, topk_weights)
+    return launch_dispatch_prologue(symm, topk_idx, topk_weights)
+
+
+def run_dispatch_prologue(x, w1, group, topk_idx, topk_weights):
+    """Activate the symm buffer for this shape and run the prologue on it."""
+    return finish_dispatch_prologue(
+        launch_run_dispatch_prologue(x.shape[0], x.shape[1], w1, group, topk_idx, topk_weights)
+    )
