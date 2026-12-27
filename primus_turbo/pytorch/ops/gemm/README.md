@@ -125,5 +125,5 @@ chosen adds to the real `out` once.
 ```python
 turbo.ops.gemm(x, w, trans_b=True)                          # the function
 from primus_turbo.pytorch.ops.gemm import gemm, autograd    # the function, and a module of the package
-import primus_turbo.pytorch.ops.gemm.autograd as autograd   # AttributeError: goes through the attribute
+import primus_turbo.pytorch.ops.gemm.autograd as autograd   # ImportError: goes through the attribute
 ```
