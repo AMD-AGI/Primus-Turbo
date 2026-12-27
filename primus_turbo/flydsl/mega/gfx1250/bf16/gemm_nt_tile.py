@@ -23,10 +23,13 @@ with two changes Mega needs:
 * **A can be gathered.** In ``gather`` mode the A rows come from a row-index table (pool row ->
   dispatched token). Each wave moves its ``tile_m / num_waves`` rows of the tile with TDM gather
   loads (``tensor_load_to_lds`` gather mode, 16 rows per load with 16-bit indices, 8 with
-  32-bit), the indices read into SGPRs once per tile. An index outside ``[0, a_rows)`` -- the
-  pool's padding rows -- reads one of the tile's own rows instead; the row's output is padding
-  that nothing downstream reads. No other row may be read: one the dispatch is still writing
-  leaves stale lines in the WGP's vector cache, which the tile owning that row then reads. A
+  32-bit), the indices read into SGPRs once per tile. The pool's padding rows (indices outside
+  ``[0, a_rows)``, at the tail of an expert's last block) are not gathered: a load stops at its
+  last real row, their LDS rows are zeroed once and their outputs are 0. Re-reading one of the
+  tile's rows for each of them instead, as before, made the gathered tile ~8% slower than the
+  dense one at ~20% padding. A padding row before a real one reads one of the tile's own rows.
+  No other row may be read: one the dispatch is still writing leaves stale lines in the WGP's
+  vector cache, which the tile owning that row then reads. A
   geometry the gather load cannot take falls back to per-lane ``global_load_async_to_lds_b128``
   copies (16-byte chunks, waited with ``s_wait_asynccnt``). The TDM gather was once seen to
   corrupt neighbouring workgroups' LDS writes now and then (gathers that barely touch memory:
@@ -395,12 +398,34 @@ def nt_gemm_tile(
         fallback = ((first >= zero32) & (first < a_rows)).select(first, zero32)
         my_idx = row_idx_table[row_idx_base + wave * fx.Int32(GATHER_RPW) + lane % fx.Int32(GATHER_RPW)]
         operands_read()
-        my_row = ((my_idx >= zero32) & (my_idx < a_rows)).select(my_idx, fallback)
-        g_rows = [_readlane_i32(my_row, i) for i in range_constexpr(GATHER_RPW)]
+        # a padding row goes over as ~fallback, so one readlane gives both the row and whether it is real
+        my_enc = ((my_idx >= zero32) & (my_idx < a_rows)).select(my_idx, fx.Int32(-1) - fallback)
+        g_enc = [_readlane_i32(my_enc, i) for i in range_constexpr(GATHER_RPW)]
+        g_real = [e >= zero32 for e in g_enc]
+        g_rows = [r.select(e, fx.Int32(-1) - e) for r, e in zip(g_real, g_enc)]
         g_idx = [
             _gather_desc_rows(g_rows[q * GATHER_RPO : (q + 1) * GATHER_RPO], idx_bits)
             for q in range_constexpr(GATHER_RPW // GATHER_RPO)
         ]
+        # A load moves its rows up to its last real one: the pool pads an expert's last block at its tail, so the
+        # padding rows' gathers are skipped (a load with no real row is not issued), and no load repeats a row or
+        # reads one it does not need. Their LDS rows are zeroed once, in both buffers, so the padding outputs are 0:
+        # whatever the LDS held could be NaN, and the backward contracts over the pool rows.
+        g_count = []
+        for q in range_constexpr(GATHER_RPW // GATHER_RPO):
+            c = zero32
+            for i in range_constexpr(GATHER_RPO):
+                c = g_real[q * GATHER_RPO + i].select(fx.Int32(i + 1), c)
+            g_count.append(c)
+        my_count = g_count[0]
+        for q in range_constexpr(1, GATHER_RPW // GATHER_RPO):
+            my_count = (lane >= fx.Int32(q * GATHER_RPO)).select(g_count[q], my_count)
+        if (lane < fx.Int32(GATHER_RPW)) & (lane % fx.Int32(GATHER_RPO) >= my_count):
+            zero16 = Vec.filled(4, 0.0, fx.Float32).bitcast(fx.Int8)
+            my_lds = wave * fx.Int32(GATHER_RPW * LDS_ROW) + lane * fx.Int32(LDS_ROW)
+            for s in range_constexpr(NUM_BUFFERS):
+                for j in range_constexpr(KB // 16):
+                    fx.ptr_store(zero16, base_ptr + (my_lds + fx.Int32(s * PITCH + j * 16)))
         g_lds0 = wave * fx.Int32(GATHER_RPW * LDS_ROW)
     elif const_expr(gather):
         # lane tid copies chunk tid % CH of row tid // CH, and RPI rows further per instruction
@@ -450,11 +475,12 @@ def nt_gemm_tile(
             def _gather_loads():
                 src = a_addr + fx.Int64(kt) * fx.Int64(KB)
                 for q in range_constexpr(GATHER_RPW // GATHER_RPO):
-                    lds = fx.Int32(_bidx(pa)) + g_lds0 + fx.Int32(q * GATHER_RPO * LDS_ROW)
-                    dg0, words = _gather_desc_groups(lds, src, a_rows, tile_k, lda, LDS_PAD, idx_bits)
-                    words[4] = fx.Int32(GATHER_RPO).ir_value()
-                    dg1 = _vector.from_elements(T.vec(8, T.i32), words)
-                    tdm_ops.tensor_load_gather(_GatherDesc(dg0, dg1, *g_idx[q]))
+                    if g_count[q] > zero32:
+                        lds = fx.Int32(_bidx(pa)) + g_lds0 + fx.Int32(q * GATHER_RPO * LDS_ROW)
+                        dg0, words = _gather_desc_groups(lds, src, a_rows, tile_k, lda, LDS_PAD, idx_bits)
+                        words[4] = _raw(g_count[q])
+                        dg1 = _vector.from_elements(T.vec(8, T.i32), words)
+                        tdm_ops.tensor_load_gather(_GatherDesc(dg0, dg1, *g_idx[q]))
 
             if const_expr(prologue):
                 # a dead tile waits on no flag, so it reads no A at all (only the prologue runs for it)
