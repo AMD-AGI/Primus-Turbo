@@ -169,8 +169,8 @@ def merge_padded_rows(
         offs = lens.new_zeros(groups + 1)
         offs[1:] = lens.cumsum(0)
         ends = starts + counts
-        # the units alternate between an expert's rows and the padding behind them (2G - 1 bounds); a padding
-        # row goes to a scratch run of `pad` rows behind the merged ones
+        # the units alternate between an expert's rows and the padding behind them (2G - 1 bounds); the padding
+        # runs (the odd ones) are not moved, and would go to a scratch run of `pad` rows behind the merged ones
         bounds = torch.cat(
             [torch.stack([ends[:, :-1], starts[:, 1:]], dim=2).reshape(k, -1), ends[:, -1:]], dim=1
         )
@@ -193,7 +193,7 @@ def merge_padded_rows(
             )
 
             for i, source in enumerate(words):
-                merge_units(target.view(torch.int64), source, bounds[i], shifts[i])
+                merge_units(target.view(torch.int64), source, bounds[i], shifts[i], skip_odd=True)
         else:
             for i, (s, size) in enumerate(zip(sets, sizes)):
                 row = torch.arange(size, device=first.device)
