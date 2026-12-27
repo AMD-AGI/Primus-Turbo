@@ -564,6 +564,16 @@ class ArchDependentHostTestCase(TestCase):
                 config = pt.deep_ep.Buffer.get_combine_config(num_ranks, backend)
             assert config.num_max_nvl_chunked_send_tokens == send_tokens, (arch, backend, num_ranks)
 
+    def test_configs_are_made_once_per_arch(self):
+        for arch in ("gfx1250", "gfx950"):
+            with self._arch(arch):
+                for get in (pt.deep_ep.Buffer.get_dispatch_config, pt.deep_ep.Buffer.get_combine_config):
+                    assert get(4) is get(4), (arch, get.__name__)
+        with self._arch("gfx1250"):
+            v1_on_gfx1250 = pt.deep_ep.Buffer.get_combine_config(4, "v1")
+        with self._arch("gfx950"):
+            assert pt.deep_ep.Buffer.get_combine_config(4, "v1") is not v1_on_gfx1250
+
     def test_device_arch_must_match_get_rocm_arch(self):
         props = mock.Mock(gcnArchName="gfx942:sramecc+:xnack-")
         with (

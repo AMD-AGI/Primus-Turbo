@@ -260,6 +260,7 @@ class FusedMegaMoEStage1Function(torch.autograd.Function):
         group: ProcessGroup,
         fuse_wgrad_accum_pattern: Optional[str],
         wgrad_accum_fp32: bool = False,
+        prologue=None,
     ):
         with torch.profiler.record_function("fused_mega_moe_stage1_forward"):
             assert x.dim() == 2 and x.is_cuda and x.dtype == torch.bfloat16, (
@@ -269,7 +270,7 @@ class FusedMegaMoEStage1Function(torch.autograd.Function):
             topk_idx = topk_idx.to(torch.int64)
 
             l1_out, dispatch_weights, handle = fused_mega_moe_stage1_forward_impl(
-                x, w1, group, topk_idx, topk_weights
+                x, w1, group, topk_idx, topk_weights, prologue=prologue
             )
 
             ctx.set_materialize_grads(False)
@@ -319,8 +320,17 @@ class FusedMegaMoEStage1Function(torch.autograd.Function):
                     ctx.num_topk,
                     dw1_out=ctx.w1_main_grad,
                 )
-            # grads for (x, topk_idx, topk_weights, w1, group, fuse_wgrad_accum_pattern, wgrad_accum_fp32)
-            return dx, None, grad_topk_weights, _fused_wgrad(dW1, ctx.w1_main_grad, w1), None, None, None
+            # grads for (x, topk_idx, topk_weights, w1, group, fuse_wgrad_accum_pattern, wgrad_accum_fp32, prologue)
+            return (
+                dx,
+                None,
+                grad_topk_weights,
+                _fused_wgrad(dW1, ctx.w1_main_grad, w1),
+                None,
+                None,
+                None,
+                None,
+            )
 
 
 class FusedMegaMoEStage2Function(torch.autograd.Function):
@@ -502,6 +512,31 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
             )
 
 
+def fused_mega_moe_dispatch_prologue(
+    num_tokens: int,
+    hidden: int,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    w1: torch.Tensor,
+    group: ProcessGroup,
+):
+    """Launch the dispatch prologue of :func:`fused_mega_moe_stage1` ahead of it (gfx1250, bf16): it needs the
+    routing and the shapes of stage1's ``x`` ([num_tokens, hidden]), not ``x``. Its host step (the wait for the
+    pool row count) then waits for the prologue only, not for the work queued between the two calls (e.g. the
+    projection and norm that make ``x``), which keeps running. Pass the result as stage1's ``prologue``; nothing
+    else may run a Mega MoE op on the group in between. The outputs are the same as without it."""
+    if not is_gfx1250():
+        raise NotImplementedError("fused_mega_moe_dispatch_prologue needs gfx1250")
+    from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import (
+        launch_run_dispatch_prologue,
+    )
+
+    with torch.no_grad():
+        return launch_run_dispatch_prologue(
+            num_tokens, hidden, w1, group, topk_idx.to(torch.int64), topk_weights
+        )
+
+
 def fused_mega_moe_stage1(
     x: torch.Tensor,
     topk_idx: torch.Tensor,
@@ -510,16 +545,18 @@ def fused_mega_moe_stage1(
     group: ProcessGroup,
     fuse_wgrad_accum_pattern: Optional[str] = None,
     wgrad_accum_fp32: bool = False,
+    prologue=None,
 ):
     """Stage1 gate-up. Returns ``(l1_out, dispatch_weights, handle)`` to feed stage2.
 
     ``dispatch_weights`` and ``handle`` are opaque forward state; pass them straight into
     :func:`fused_mega_moe_stage2`. ``fuse_wgrad_accum_pattern="megatron"`` accumulates dW1 into
     ``w1.main_grad`` (see the module docstring): a bf16 one, or with ``wgrad_accum_fp32`` also an fp32 one
-    (gfx1250, through the generic variable-K grouped GEMM).
+    (gfx1250, through the generic variable-K grouped GEMM). ``prologue``: the
+    :func:`fused_mega_moe_dispatch_prologue` of the same ``topk_idx`` / ``topk_weights``, launched ahead.
     """
     l1_out, dispatch_weights, *handle = FusedMegaMoEStage1Function.apply(
-        x, topk_idx, topk_weights, w1, group, fuse_wgrad_accum_pattern, wgrad_accum_fp32
+        x, topk_idx, topk_weights, w1, group, fuse_wgrad_accum_pattern, wgrad_accum_fp32, prologue
     )
     return l1_out, dispatch_weights, DispatchHandle(*handle)
 
