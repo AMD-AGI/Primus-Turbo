@@ -965,14 +965,13 @@ class QuantizedTensorPair(NamedTuple):
 
 
 def _mxfp8_expert_weight_k_blocked(weight, dest_dtype, quant_config, need_weight_transpose_cache) -> bool:
-    """Whether ``create_quantized_weight`` emits this expert weight K-blocked. Both of its
-    operands are then B of the FlyDSL MXFP8 grouped NT GEMM (gfx950), which contracts over
-    256 and up; the one-launch dual quant that writes the layout takes a 16-bit input. A
-    user-forced grouped GEMM backend other than FlyDSL cannot read the layout."""
-    from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
-    from primus_turbo.pytorch.core.utils import is_gfx950
+    """Whether ``create_quantized_weight`` emits this expert weight K-blocked: the MXFP8 grouped GEMM
+    reads that layout for what the user set (``dispatch_fp8.mxfp8_reads_k_blocked``). Both copies are
+    then B operands of gfx950's FlyDSL MXFP8 grouped NT GEMM, which contracts over 256 and up; the
+    one-launch dual quant that writes the layout takes a 16-bit input."""
+    from primus_turbo.kernels.grouped_gemm import dispatch_fp8
 
-    if not (
+    return (
         need_weight_transpose_cache
         and isinstance(quant_config, Float8QuantConfig)
         and quant_config.granularity == ScalingGranularity.MX_BLOCKWISE
@@ -983,17 +982,30 @@ def _mxfp8_expert_weight_k_blocked(weight, dest_dtype, quant_config, need_weight
         and min(weight.shape[-2:]) > 128
         and weight.shape[-2] % MXFP8_BLOCK_SIZE == 0
         and weight.shape[-1] % MXFP8_BLOCK_SIZE == 0
-        and is_gfx950()
+        and dispatch_fp8.mxfp8_reads_k_blocked(weight.device.index)
+    )
+
+
+def _mxfp8_weight_block16(weight, quant_config) -> bool:
+    """Whether the MXFP8 GEMM that reads this weight, the dense GEMM's for a 2-D one and the grouped GEMM's for a
+    3-D one, reads ``block16`` for what the user set (the dispatch's ``mxfp8_operand_format``)."""
+    if not (
+        isinstance(quant_config, Float8QuantConfig)
+        and quant_config.granularity == ScalingGranularity.MX_BLOCKWISE
+        and weight.dim() in (2, 3)
     ):
         return False
-    user = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
-    return user is None or user.backend in (None, BackendType.FLYDSL)
+    if weight.dim() == 2:
+        from primus_turbo.kernels.gemm import dispatch
+    else:
+        from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch
+    return dispatch.mxfp8_operand_format(weight.device.index) == mx.BLOCK16
 
 
-def _create_mxfp8_weight_gfx1250(weight, dest_dtype, quant_config, need_weight_transpose_cache):
-    """``create_quantized_weight`` for an MXFP8 weight on gfx1250: both copies in gfx1250's MX GEMM layout, the one
-    its MXFP8 ops read, written from one read of the weight (32x32 blocks: W and Wᵀ share their scales).
-    A weight its MX GEMMs do not take raises NotImplementedError."""
+def _create_mxfp8_weight_block16(weight, dest_dtype, quant_config, need_weight_transpose_cache):
+    """``create_quantized_weight`` for an MXFP8 weight that its GEMM reads in ``block16``: both copies in that layout
+    (gfx1250's MX GEMM layout), written from one read of the weight (32x32 blocks: W and Wᵀ share their scales).
+    A weight those MX GEMMs do not take raises NotImplementedError."""
     from primus_turbo.pytorch.ops.quantization import quantize_fp8_with_trans
     from primus_turbo.pytorch.ops.utils import mx1250_recipes
 
@@ -1069,13 +1081,8 @@ def create_quantized_weight(
             QuantizedTensor(col, col_scale, quantized_axis=-2, **meta),
         )
 
-    if (
-        isinstance(quant_config, Float8QuantConfig)
-        and quant_config.granularity == ScalingGranularity.MX_BLOCKWISE
-        and weight.dim() in (2, 3)
-        and is_gfx1250()
-    ):
-        return _create_mxfp8_weight_gfx1250(weight, dest_dtype, quant_config, need_weight_transpose_cache)
+    if _mxfp8_weight_block16(weight, quant_config):
+        return _create_mxfp8_weight_block16(weight, dest_dtype, quant_config, need_weight_transpose_cache)
 
     scale_rounding_mode = (
         quant_config.scale_rounding_mode if isinstance(quant_config, Float4QuantConfig) else 0

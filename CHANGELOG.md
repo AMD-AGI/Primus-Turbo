@@ -98,8 +98,7 @@ The entries after this section are of `main`; the operators of the branch are in
   check`; `python -m primus_turbo.kernels new` writes it.
 - The harness `gemm_mxfp8_blocked` is gone: the MXFP8 Cell of gfx1250 is a Cell of `gemm_mxfp8` that reads its operands
   in `block16` (`operand_format` in its manifest). How MXFP8 operands are stored, the shape of their scales, alignment,
-  packing and unpacking, is defined once, in `primus_turbo/common/operand_format/mx.py`;
-  `primus_turbo.common.mxfp8.mx1250_operands_ok` is its `is_block16`.
+  packing and unpacking, is defined once, in `primus_turbo/common/operand_format/mx.py`.
 - The Triton GEMM Cells share the AMD compiler knob helpers, which each had a copy of (twelve copies), as the
   component `common/triton/gemm_host`. Each keeps its own copy of the origami tile selection and Stream-K grid, which
   are part of its algorithm.
@@ -145,6 +144,15 @@ The entries after this section are of `main`; the operators of the branch are in
   `GroupedGEMMFP8VariableKFlyDSLBackend` are gone. `num_cu` of an MXFP8 `grouped_gemm_fp8` at or above the GPU's CU
   count is no limit, as for bf16 (on gfx950 it ran the persistent grid), and `grouped_gemm_fp8_variable_k_into` with
   `may_store` stores into an fp32 `out` on gfx950 too (no operator asks it to yet).
+- `grouped_gemm_fp8` with MX_BLOCKWISE quantizes into the operand format of the Cells that the MXFP8 grouped GEMMs
+  run (`dispatch_fp8.mxfp8_operand_format`, from their manifests), as `gemm_fp8` does, instead of asking whether the
+  GPU is gfx1250. `create_quantized_weight` stores an MXFP8 weight in `block16` where the GEMM that reads it does, and
+  an expert weight K-blocked where the grouped-M Cell reads `b_k_blocked` (`dispatch_fp8.mxfp8_reads_k_blocked`),
+  instead of asking whether the GPU is gfx1250 or gfx950. A pinned FP8 grouped backend without an MXFP8 Cell is
+  refused by the dispatcher, as any pin that does not take a call, instead of by the front end. The grouped
+  `adds_mx_into` reads what the variable-K Cell takes, so on gfx1250 a per-op auto-tune request no longer makes the
+  grouped wgrad refuse a `main_grad`: the grouped tuner times on a scratch buffer. `primus_turbo/common/mxfp8.py` is
+  gone.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

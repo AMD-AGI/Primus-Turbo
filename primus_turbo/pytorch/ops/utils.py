@@ -12,7 +12,6 @@ import torch
 
 from primus_turbo.kernels.gemm import dispatch as dispatch_gemm
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
-from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScalingRecipe,
@@ -29,12 +28,6 @@ MX_A = MX_B = ScalingRecipe(shuffle_scale=True, shuffle_out=True)
 MX_W = ScalingRecipe(use_2d_block=True, shuffle_scale=True, shuffle_out=True)
 
 
-def _mx1250_choice(grouped: bool):
-    """The FP8 (grouped) GEMM backend choice set for the MXFP8 ops of this kind, or None."""
-    get = GlobalBackendManager.get_grouped_gemm_backend if grouped else GlobalBackendManager.get_gemm_backend
-    return get(PrecisionType.FP8)
-
-
 def mx1250_main_grad_ok(grouped: bool, main_grad) -> bool:
     """Whether gfx1250's MXFP8 wgrad adds into ``main_grad`` in its epilogue: the (grouped) GEMM's answer
     (``adds_mx_into``)."""
@@ -46,17 +39,16 @@ def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu
     """The scaling recipes ``(MX_A, MX_B, MX_W)`` of the MXFP8 op ``who`` on gfx1250: the row and column copies of
     its activation ``a`` / ``a_t``, the copies of its ``weights`` (each followed by its transposed copy or None).
 
+    The front ends ask for them where their MX GEMMs read ``block16`` (the dispatch's ``mxfp8_operand_format``):
     gfx1250's FlyDSL kernels run MXFP8 in that one layout. A call they do not take (format, dtypes, weight shape,
-    ``glu_width``: the fused MLP's I, a pinned backend, a pre-quantized operand in another layout, or, with a
-    ``fuse`` pattern, a ``main_grad`` the wgrad cannot add into) raises NotImplementedError, before any weight is
-    marked.
+    ``glu_width``: the fused MLP's I, a pre-quantized operand in another layout, or, with a ``fuse`` pattern, a
+    ``main_grad`` the wgrad cannot add into) raises NotImplementedError, before any weight is marked.
     """
     from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensor
 
     grouped = weights[0].dim() == 3
-    align, choice = 32 if grouped else 16, _mx1250_choice(grouped)
-    pinned = getattr(choice, "backend", None) not in (None, BackendType.FLYDSL)
-    ok = config.format == Format.E4M3 and out_dtype == torch.bfloat16 and not pinned
+    align = 32 if grouped else 16
+    ok = config.format == Format.E4M3 and out_dtype == torch.bfloat16
     ok = ok and (glu_width is None or glu_width % 128 == 0)
     for t, recipe in ((a, MX_A), (a_t, MX_B), *((w, MX_W) for w in weights)):
         if t is None:
@@ -75,12 +67,11 @@ def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu
             f"{type(t).__name__}{tuple(t.shape)} {getattr(t, 'scaling_recipe', t.dtype)}" for t in operands
         ]
         raise NotImplementedError(
-            f"{who}: MXFP8 on gfx1250 runs on its FlyDSL kernels (no other FP8 GEMM backend pinned), for E4M3 with "
-            f"bf16 operands and a bf16 output, weight dims multiples of {align}"
+            f"{who}: MXFP8 on gfx1250 runs on its FlyDSL kernels, for E4M3 with bf16 operands and a bf16 output, "
+            f"weight dims multiples of {align}"
             f"{'' if glu_width is None else ' (the fused MLP: its intermediate width I of 128)'}, and pre-quantized "
             f"operands in gfx1250's MX GEMM layout (create_quantized_weight's; ops.utils MX_A / MX_B / MX_W). Got "
-            f"format {config.format}, out_dtype {out_dtype}, operands {got}"
-            f"{f', pinned backend {choice.backend.name}' if pinned else ''}."
+            f"format {config.format}, out_dtype {out_dtype}, operands {got}."
         )
     if not adds:
         got = [
@@ -88,9 +79,8 @@ def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu
         ]
         raise NotImplementedError(
             f"{who}: gfx1250's MXFP8 wgrad adds into a main_grad that is bf16 or fp32, contiguous and 16-byte "
-            f"aligned, on its FlyDSL kernels (the grouped GEMM's without a per-op auto-tune request); got (dtype, "
-            f"contiguous, data_ptr % 16) {got}. mx_wgrad_accum_supported tells; without the fuse pattern the wgrad "
-            "is returned."
+            f"aligned, on its FlyDSL kernels; got (dtype, contiguous, data_ptr % 16) {got}. "
+            "mx_wgrad_accum_supported tells; without the fuse pattern the wgrad is returned."
         )
     return MX_A, MX_B, MX_W
 
