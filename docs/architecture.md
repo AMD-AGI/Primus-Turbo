@@ -10,8 +10,6 @@ built, and how it is used. The rest explains the Cell, its tests and its benchma
 primus_turbo/
   pytorch/                          the PyTorch front end
     ops/  modules/                  public operators and layers (turbo.ops.gemm ...), autograd
-    ops/gemm/dispatch.py            which kernel runs a dense GEMM: pins, auto-tune, fallback
-    ops/gemm/defaults/<arch>.py     what runs a dense GEMM when nobody asks: data, one file per architecture
     core/                           the backend settings, quantization configs, gradient ownership
     bindings/                       C++: registers the torch operators, converts their tensors
   jax/                              the JAX front end
@@ -19,7 +17,8 @@ primus_turbo/
     bindings/                       C++: the FFI handlers
   kernels/                          Kernel Cells and the tools that read them
     _dispatch.py, _dispatch_cells.py  how a kernel is chosen, tuned and reported, for every operator
-    grouped_gemm/, quantization/dispatch*.py  the same as ops/gemm/dispatch.py, for these two
+    <operator>/dispatch*.py         which kernel runs a call of the operator: pins, auto-tune, fallback
+    <operator>/defaults/<arch>.py   what runs a call when nobody asks: data, one file per architecture
     <operator>/_harness/            what correct means and how time is measured, per call signature
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
@@ -38,7 +37,7 @@ Every source file has one owner, and it is changed in its owner's directory:
 | a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
 | source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
 | registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
-| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `pytorch/ops/gemm/dispatch.py` for the dense GEMM, with its defaults in `pytorch/ops/gemm/defaults/<arch>.py`; `kernels/<operator>/dispatch*.py` for the others |
+| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `kernels/<operator>/dispatch*.py`, with its defaults as data in `kernels/<operator>/defaults/<arch>.py` (the dense GEMM so far) |
 | the public API, autograd, what a gradient is written to | the front end: `pytorch/ops`, `pytorch/modules`, `jax/lax` |
 
 There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,
@@ -161,6 +160,9 @@ the layout an operand is quantized in by architecture (`mx1250_recipes` in `pyto
 pre-quantized weights carry that layout in the public API. The quantizers follow the same split: `kernels/quantization/dispatch.py`
 chooses among the kernels in `common/*/quantization`, which are components and not Cells.
 
+The JAX grouped GEMM (`jax/lax/grouped_gemm_flydsl.py`) is not migrated to this split: it launches the gfx950
+grouped GEMM Cells itself, through their `src/kernel.py` and `src/entry.py`, instead of asking the operator.
+
 The entry a backend calls is the entry its Cell's tests check and its benchmark times: there is no
 second implementation behind the public operator. A backend never passes a call it accepted to
 another kernel; what a kernel cannot take, it refuses.
@@ -245,7 +247,7 @@ Every kernel of Primus-Turbo's own is a Cell. hipBLASLt and Composable Kernel ar
 calls are the components `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm` and
 `common/hip/ck_grouped_gemm`, which the front end binds as the HIPBLASLT and CK backends. AITER is a
 Python package that a backend imports; how the MXFP4 and MXFP6 backends launch it is
-`pytorch/ops/gemm/aiter_gemm.py`, beside them.
+`kernels/gemm/dispatch_aiter.py`, beside them.
 
 A library call is not a Cell, so each is compiled once and has one launch path: its backend.
 Auto-tune times it beside the Cells under the kernel ID of that backend (`legacy/hipblaslt`,

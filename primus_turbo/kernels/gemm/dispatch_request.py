@@ -13,7 +13,7 @@ import torch
 
 from primus_turbo.common.device import arch_of
 from primus_turbo.kernels._dispatch_cells import Call, Cells, aligned
-from primus_turbo.pytorch.ops.gemm import defaults
+from primus_turbo.kernels.gemm import defaults
 
 __all__ = ["LAYOUT", "GEMMCells", "get_gemm_logical_shape", "tune_key"]
 

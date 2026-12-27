@@ -4,16 +4,16 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The dense GEMM of PyTorch: :func:`gemm`, and how every dense GEMM call, of any precision, finds its kernel.
+"""The dense GEMM of PyTorch: :func:`gemm`.
 
-``autograd.py`` has the bf16 / fp16 / fp32 operator. ``dispatch.py`` chooses the kernel of a call; read it first.
-``bf16.py``, ``fp8.py``, ``fp6.py`` and ``fp4.py`` say what the implementations of a precision are. The FP8, FP6 and FP4
-operators, with their quantization, are ``ops/gemm_fp8.py``, ``gemm_fp6.py`` and ``gemm_fp4.py``.
+``autograd.py`` has the bf16 / fp16 / fp32 operator. The FP8, FP6 and FP4 operators, with their quantization, are
+``ops/gemm_fp8.py``, ``gemm_fp6.py`` and ``gemm_fp4.py``. Which kernel runs a call, of any precision, is the operator's
+dispatch, ``primus_turbo/kernels/gemm/dispatch.py``.
 
 ``primus_turbo.pytorch.ops.gemm`` is this package to an import statement and the function to attribute access
 (``turbo.ops.gemm(...)``), because ``ops/__init__.py`` exports the function under the package's name. So take a module
-of it with ``from primus_turbo.pytorch.ops.gemm import dispatch``, not ``import primus_turbo.pytorch.ops.gemm.dispatch
-as dispatch``, which goes through the attribute.
+of it with ``from primus_turbo.pytorch.ops.gemm import autograd``, not ``import primus_turbo.pytorch.ops.gemm.autograd
+as autograd``, which goes through the attribute.
 """
 
 from primus_turbo.pytorch.ops.gemm.autograd import (

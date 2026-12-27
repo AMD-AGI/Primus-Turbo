@@ -31,8 +31,7 @@ The entries after this section are of `main`; the operators of the branch are in
   `normalize_arch` and `device_arch` are in `primus_turbo.common.device`. `pyyaml` is a dependency of
   the package.
 - `primus_turbo/pytorch/kernels/` is gone. Which kernel runs a call is decided in
-  `primus_turbo/pytorch/ops/gemm/dispatch.py` for the dense GEMM and in
-  `primus_turbo/kernels/<operator>/dispatch*.py` for the others; `primus_turbo/pytorch/ops` keeps the operators, their
+  `primus_turbo/kernels/<operator>/dispatch*.py`; `primus_turbo/pytorch/ops` keeps the operators, their
   autograd and the registered ops, and `primus_turbo.pytorch.core.backend` the settings. The paths of
   `primus_turbo.pytorch.ops`, `.modules` and `.core` are unchanged; code that imported the internal modules
   changes as follows:
@@ -42,14 +41,14 @@ The entries after this section are of `main`; the operators of the branch are in
   | `gemm.gemm_impl`: `gemm_impl` | `primus_turbo.pytorch.ops.gemm` |
   | `gemm.gemm_fp8_impl`: `gemm_fp8_impl`, `gemm_fp8_accum_impl` | `primus_turbo.pytorch.ops.gemm_fp8`; `default_backend` is a `BackendType` value or `None` for the operator's default |
   | `gemm.gemm_fp4_impl`: `gemm_fp4_impl`, `gemm_fp4_accum_impl` | `primus_turbo.pytorch.ops.gemm_fp4`, likewise |
-  | `gemm.gemm_fp4_impl`: `_gemm_fp4_impl_eager` | `primus_turbo.pytorch.ops.gemm.dispatch.gemm_fp4` |
+  | `gemm.gemm_fp4_impl`: `_gemm_fp4_impl_eager` | `primus_turbo.kernels.gemm.dispatch.gemm_fp4` |
   | `gemm.gemm_fp6_impl`: `gemm_fp6_impl`, `gemm_fp6_out_impl`, `mxfp6_linear_plan` | `primus_turbo.pytorch.ops.gemm_fp6` |
   | `grouped_gemm.grouped_gemm_impl`, `grouped_gemm_fp8_impl`: the registered ops | `primus_turbo.pytorch.ops.grouped_gemm`, `grouped_gemm_fp8` |
   | `grouped_gemm.grouped_gemm_utils`: `group_offs_from_lens` | `primus_turbo.kernels.grouped_gemm.dispatch` |
   | `quantization.quantization_impl`: `*_impl` | `primus_turbo.pytorch.ops.quantization` |
   | `quantization.quantization_fp6_impl`: the packers | `primus_turbo.pytorch.ops.quantization_fp6` |
   | `quantization.quantization_fp6_impl`: sizes, layouts, `check_mxfp6_support` | `primus_turbo.common.mxfp6` |
-  | the backends and dispatchers of any of them | dense GEMM: `primus_turbo.pytorch.ops.gemm` (`bf16`, `fp8`, `fp6`, `fp4`); else `primus_turbo.kernels.<operator>.dispatch*` |
+  | the backends and dispatchers of any of them | `primus_turbo.kernels.<operator>.dispatch*`; dense GEMM: `primus_turbo.kernels.gemm` (`dispatch_bf16`, `dispatch_fp8`, `dispatch_fp6`, `dispatch_fp4`) |
 
   The schemas of the registered FP8, FP4 and grouped ops changed: clear the Inductor cache after updating.
 - Fixed: with auto-tune on, an FP8 weight gradient added into `main_grad` could run on the backend tuned
@@ -76,7 +75,7 @@ The entries after this section are of `main`; the operators of the branch are in
   error says why a Cell does not take a call. The code is one for both operators,
   `primus_turbo.kernels._dispatch_cells`: `set_kernel_cells` is there.
 - `primus_turbo.pytorch.ops.gemm` is a package; the function `gemm` and every import from that path are as they
-  were. `primus_turbo/kernels/gemm/` holds kernels and their harnesses only.
+  were. Its dispatch is in `primus_turbo/kernels/gemm/`, beside the kernels, as every operator's is.
 - Kernel Cells of FP8 and MXFP8 compete in `gemm_fp8` as those of bf16 do in `gemm`: auto-tune times each that takes
   the call, one is pinned with `PRIMUS_TURBO_GEMM_BACKEND=FP8:<kernel id>`, and `dispatch_report()` names the kernel
   of every dense GEMM. Without a setting `gemm_fp8` runs what it ran.
@@ -116,7 +115,7 @@ The entries after this section are of `main`; the operators of the branch are in
   which fall back to hipBLASLt. It now also takes a transposed output, and no longer takes scales that are not
   contiguous, which it read as if they were.
 - The dense GEMM's dispatch names no architecture and no Cell: what runs when nobody asks for anything else is in
-  `primus_turbo/pytorch/ops/gemm/defaults/<arch>.py`, data only, one file per architecture. Making a Cell the default is a
+  `primus_turbo/kernels/gemm/defaults/<arch>.py`, data only, one file per architecture. Making a Cell the default is a
   line there. The TRITON and FLYDSL backends of `gemm` and `gemm_fp8` are their Cells: what they take is what the
   Cells' manifests say. They now also take what those Cells always computed and the backends refused: adding into
   `out` and an fp32 or other 16-bit `out` (bf16 TRITON), and an fp32 `out` of the per-tensor FP8 GEMM; on gfx1250 the MXFP8
@@ -172,7 +171,7 @@ The entries after this section are of `main`; the operators of the branch are in
 - The defaults of the MXFP4 and MXFP6 GEMMs are data in `defaults/<arch>.py` too: hipBLASLt for raw MXFP4 operands
   (`gemm_mxfp4`), AITER for those already in its layout (`gemm_mxfp4_preshuffled`) and for MXFP6 (`gemm_mxfp6`). What
   runs is unchanged. AITER's launch moved from `primus_turbo/common/aiter_gemm.py` to
-  `primus_turbo/pytorch/ops/gemm/aiter_gemm.py`, beside the two backends that use it.
+  `primus_turbo/kernels/gemm/dispatch_aiter.py`, beside the two backends that use it.
 - Fixed: the hipBLASLt backend of `gemm_fp8` took calls its binding refuses: TT, NN with a transposed output, and
   operands that are not contiguous. They raised at run time, and now another backend runs them.
 - `gemm_fp8` with MX_BLOCKWISE quantizes into the operand format of the Cell that the MXFP8 GEMM runs

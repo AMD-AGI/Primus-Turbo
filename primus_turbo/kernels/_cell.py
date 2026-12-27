@@ -35,8 +35,10 @@ RESULTS = "results.jsonl"
 # precisions of a contract as literal constants, and the Cells that implement it are held to them.
 HARNESS = "_harness"
 # The operator's dispatch, kernels/<operator>/dispatch.py and dispatch_<what>.py: which kernel runs a call. The
-# front ends call it, so it imports none of them.
+# front ends call it, so it imports none of them. What it runs on an architecture when nobody asks for anything else
+# is data beside it, kernels/<operator>/defaults/<arch>.py, held to the same rule.
 _DISPATCH = re.compile(r"dispatch(_[a-z0-9]+)*\.py")
+DEFAULTS = "defaults"
 FRONT_ENDS = ("pytorch", "jax")
 # What a harness may import besides the modules beside it, the standard library and the names
 # primus_turbo.kernels offers; and what would hide an import from harness_modules.
@@ -653,13 +655,14 @@ def native_include_dirs(root=PACKAGE_ROOT):
 
 def package_files(root=PACKAGE_ROOT):
     """What a package of ``root`` must carry besides its Python packages, relative to ``root``: the
-    files of the Cells (their directories are not packages), the operators' dispatch and harnesses, and
+    files of the Cells (their directories are not packages), the operators' dispatch, defaults and harnesses, and
     what a component holds besides modules. File by file, because a build writes beside the sources: what hipify
     generates (``x_hip.h``, ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
     root = Path(root)
     files = [root / KERNELS / "README.md", root / COMMON / "README.md"]
     files += sorted((root / KERNELS).glob("*/README.md"))
     files += sorted((root / KERNELS).glob("*/dispatch*.py"))
+    files += sorted((root / KERNELS).glob(f"*/{DEFAULTS}/*.py"))
     files += sorted((root / KERNELS).glob(f"*/{HARNESS}/*.py"))
     for manifest in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
         files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
@@ -847,10 +850,10 @@ def layout_errors(root=PACKAGE_ROOT):
         errors += stray(op_dir, [f for f in files if f != FAMILY_README and not _DISPATCH.fullmatch(f)])
         for arch in arch_dirs:
             arch_dir = op_dir / arch
-            if arch == HARNESS:
+            if arch in (HARNESS, DEFAULTS):
                 dirs, files = _children(arch_dir)
                 errors += [
-                    f"{arch_dir.relative_to(root).as_posix()}/{name}: {HARNESS}/ holds Python modules only"
+                    f"{arch_dir.relative_to(root).as_posix()}/{name}: {arch}/ holds Python modules only"
                     for name in dirs + [f for f in files if not f.endswith(".py")]
                 ]
                 continue
@@ -882,13 +885,17 @@ def naming_errors(root=PACKAGE_ROOT):
     """Names under ``kernels/`` and ``common/`` that say an architecture in a way nothing else reads. The
     build takes a compile unit for one architecture only by a directory that is the gfx ID or by an ID
     that is a whole part of the file name (``x_gfx950.cu``), so any other spelling is compiled for
-    every architecture. A Python module of one architecture goes in a directory named after it."""
+    every architecture. A Python module of one architecture goes in a directory named after it, except an operator's
+    defaults for one (``kernels/<operator>/defaults/<arch>.py``): data that its dispatch reads, never compiled."""
     errors = []
     for tree in (KERNELS, COMMON):
         for dirpath, dirnames, filenames in os.walk(Path(root) / tree):
             dirnames[:] = sorted(d for d in dirnames if not _ignored(d) and d != "_built")
             where = Path(dirpath).relative_to(root).as_posix()
+            defaults = Path(dirpath).name == DEFAULTS and Path(dirpath).parent.parent == Path(root) / KERNELS
             for name in [*dirnames, *sorted(f for f in filenames if not _ignored(f))]:
+                if defaults and name.endswith(".py") and _ARCH.fullmatch(name[:-3]):
+                    continue
                 parts = re.split(r"[_.]", name)
                 if any(_PRODUCT.fullmatch(part) for part in parts):
                     errors.append(f"{where}/{name}: name an architecture by its gfx ID, not by a product")
@@ -1253,6 +1260,7 @@ def dispatch_import_errors(root):
     training step does with the result to the front end that calls it."""
     base, errors = Path(root) / KERNELS, []
     files = [f for f in sorted(base.glob("*/*.py")) if _DISPATCH.fullmatch(f.name)]
+    files += sorted(base.glob(f"*/{DEFAULTS}/*.py"))
     for file in [*sorted(base.glob("_dispatch*.py")), *files]:
         label = file.relative_to(root).as_posix()
         found, error = _file_imports(file)

@@ -32,7 +32,7 @@ common_deps:
 description: >-
   The persistent Triton GEMM of BackendType.TRITON on gfx950, with its launch configuration, origami
   tile selection and compiler knobs. In production: the TRITON backend of turbo.ops.gemm
-  (primus_turbo/pytorch/ops/gemm/bf16.py) runs this Cell for every call on gfx950. Imports from the
+  (primus_turbo/kernels/gemm/dispatch_bf16.py) runs this Cell for every call on gfx950. Imports from the
   rest of primus_turbo only the component triton/gemm_host. Needs triton; uses origami when it is
   installed.
 provenance:

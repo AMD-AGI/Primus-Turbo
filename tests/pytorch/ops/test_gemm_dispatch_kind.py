@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``pytorch/ops/gemm/dispatch.py``: without auto-tune a call is checked against the Cells' contracts once per kind (the
+"""``kernels/gemm/dispatch.py``: without auto-tune a call is checked against the Cells' contracts once per kind (the
 dispatcher's ``make_key``). Later calls of that kind run what the first was given; a refusal of the Cell has the call
-checked again. Needs a GPU whose TRITON backend runs a Cell (``ops/gemm/defaults``)."""
+checked again. Needs a GPU whose TRITON backend runs a Cell (``kernels/gemm/defaults``)."""
 
 import pytest
 import torch
@@ -14,8 +14,9 @@ import torch
 from primus_turbo.common.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.device import arch_of
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
+from primus_turbo.kernels.gemm import defaults, dispatch
+from primus_turbo.kernels.gemm import dispatch_bf16 as bf16
 from primus_turbo.pytorch.core.backend import dispatch_report, reset_dispatch_report
-from primus_turbo.pytorch.ops.gemm import bf16, defaults, dispatch
 
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)

@@ -987,6 +987,30 @@ def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, import
     ]
 
 
+def test_the_defaults_of_an_operator_are_part_of_its_dispatch(tmp_path):
+    make_cell(tmp_path)
+    source = "from primus_turbo.kernels.gemm.defaults import Defaults\n"
+    for name in ("kernels/gemm/defaults/__init__.py", "kernels/gemm/defaults/gfx950.py"):
+        _write(tmp_path, name, source)
+    assert kernels.check(tmp_path) == []
+    listed = _cell.package_files(tmp_path)
+    assert {"kernels/gemm/defaults/__init__.py", "kernels/gemm/defaults/gfx950.py"} <= set(listed)
+
+    _write(
+        tmp_path, "kernels/gemm/defaults/gfx950.py", "from primus_turbo.pytorch.core.utils import is_gfx950\n"
+    )
+    _write(tmp_path, "kernels/gemm/defaults/data.json")
+    _write(tmp_path, "kernels/gemm/gfx950/defaults_gfx950.py")
+    assert kernels.check(tmp_path) == [
+        "kernels/gemm/defaults/data.json: defaults/ holds Python modules only",
+        "kernels/gemm/gfx950/defaults_gfx950.py: not inside a Cell (a Cell is kernels/<operator>/<arch>/<cell>/)",
+        "kernels/gemm/gfx950/defaults_gfx950.py: the code of one architecture goes in a directory that is "
+        "exactly its gfx ID",
+        "kernels/gemm/defaults/gfx950.py: imports primus_turbo.pytorch.core.utils: an operator's dispatch imports "
+        "no front end",
+    ]
+
+
 def test_a_function_the_manifest_names_must_be_in_its_file(tmp_path):
     source = "class K:\n    def run(self): pass\n\n\ndef supports(request): return True\n"
     make_cell(

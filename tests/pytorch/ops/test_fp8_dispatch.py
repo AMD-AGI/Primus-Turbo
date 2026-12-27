@@ -4,13 +4,17 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The operators' choice of a kernel for low-precision operands (``ops/gemm/dispatch.py``, ``fp8.py``, ``fp4.py``,
-``kernels/grouped_gemm/dispatch_fp8.py``): the defaults per architecture, and what a tuned choice may serve."""
+"""The operators' choice of a kernel for low-precision operands (``kernels/gemm/dispatch.py``, ``dispatch_fp8.py``,
+``dispatch_fp4.py``, ``kernels/grouped_gemm/dispatch_fp8.py``): the defaults per architecture, and what a tuned choice may serve."""
 
 import pytest
 import torch
 
 from primus_turbo.common.device import is_gfx1250
+from primus_turbo.kernels.gemm import dispatch
+from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
+from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
+from primus_turbo.kernels.gemm import dispatch_fp8 as fp8
 from primus_turbo.kernels.grouped_gemm import dispatch as dispatch_grouped
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
 from primus_turbo.pytorch.core.backend import (
@@ -25,7 +29,6 @@ from primus_turbo.pytorch.core.low_precision import (
     float8_e4m3,
 )
 from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8
-from primus_turbo.pytorch.ops.gemm import dispatch, fp4, fp6, fp8
 
 BF16 = torch.bfloat16
 TENSORWISE, ROWWISE = ScalingGranularity.TENSORWISE, ScalingGranularity.ROWWISE
@@ -51,7 +54,7 @@ def arch(monkeypatch):
 @pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])
 def test_the_default_backends(arch, name):
     """The dense GEMM's default follows the scales, and a config may name another one; gfx1250's MXFP8 GEMMs have one
-    kernel (``ops/gemm/defaults``). The grouped GEMM's is CK where it runs and accumulates nothing."""
+    kernel (``kernels/gemm/defaults``). The grouped GEMM's is CK where it runs and accumulates nothing."""
     arch(name)
     a = torch.zeros(1)
     dense = {g: dispatch._default(fp8.CONTRACT[g], a).name for g in ScalingGranularity}

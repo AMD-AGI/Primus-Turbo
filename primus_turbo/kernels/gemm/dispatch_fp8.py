@@ -22,8 +22,8 @@ from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, f
 from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
 from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, dtype_name
-from primus_turbo.pytorch.ops.gemm import defaults
-from primus_turbo.pytorch.ops.gemm.request import (
+from primus_turbo.kernels.gemm import defaults
+from primus_turbo.kernels.gemm.dispatch_request import (
     LAYOUT,
     GEMMCells,
     get_gemm_logical_shape,
@@ -483,7 +483,7 @@ class GEMMFP8KernelDispatcher(CellDispatcher):
     keeps the winner in this process, and with a backend pinned times that backend's implementations alone."""
 
     _cells = CELLS
-    # Each backend offers the Kernel Cells of its technology before its own kernel, as in bf16.py. TURBO is the
+    # Each backend offers the Kernel Cells of its technology before its own kernel, as in dispatch_bf16.py. TURBO is the
     # hand-tuned HIP Cells, and like TRITON and FLYDSL it is Cells only.
     _backends = {
         BackendType.TURBO: BackendEntry(CELLS.backend("hip")),

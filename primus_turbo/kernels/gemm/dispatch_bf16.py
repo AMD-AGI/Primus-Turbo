@@ -17,7 +17,7 @@ from primus_turbo.common.device import arch_of
 from primus_turbo.kernels import _tune_store as tune_store
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
 from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, aligned, dtype_name
-from primus_turbo.pytorch.ops.gemm.request import (
+from primus_turbo.kernels.gemm.dispatch_request import (
     LAYOUT,
     GEMMCells,
     get_gemm_logical_shape,

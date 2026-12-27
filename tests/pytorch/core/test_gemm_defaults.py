@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``primus_turbo/pytorch/ops/gemm/defaults``: what runs a dense GEMM on each architecture when nobody asks for anything
+"""``primus_turbo/kernels/gemm/defaults``: what runs a dense GEMM on each architecture when nobody asks for anything
 else. Every name in it is a Cell that is there, of its architecture (or generic and listing it), its technology and its
 contract. Host-only."""
 
@@ -15,7 +15,9 @@ import pytest
 from primus_turbo import kernels
 from primus_turbo.common.backend import BackendType
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.pytorch.ops.gemm import defaults, fp4, fp8
+from primus_turbo.kernels.gemm import defaults
+from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
+from primus_turbo.kernels.gemm import dispatch_fp8 as fp8
 
 ARCHS = sorted(m.name for m in pkgutil.iter_modules(defaults.__path__))
 CONTRACTS = {"gemm", *fp8.CONTRACT.values(), fp4.contract_of(False), fp4.contract_of(True), "gemm_mxfp6"}

@@ -13,8 +13,9 @@ runs a call. With the rows of group g, ``R(g) = group_offs[g] : group_offs[g] + 
 
 Each resolves the call to one implementation (the one the user pinned, the one auto-tune finds, the default,
 or the first that takes the call), records it (``PRIMUS_TURBO_DISPATCH_REPORT``) and runs it. One expert is a
-dense GEMM, which the front end sends to that operator before it comes here. The caller says what is computed and
-into which tensor; it knows no backend, no Cell and no architecture.
+dense GEMM: it goes to that operator's dispatch (``primus_turbo/kernels/gemm/dispatch.py``), with its settings, and
+never to the grouped kernels. The caller says what is computed and into which tensor; it knows no backend, no Cell
+and no architecture.
 """
 
 import contextlib
@@ -41,6 +42,7 @@ from primus_turbo.kernels._dispatch import (
     written_buffer_key,
 )
 from primus_turbo.kernels._dispatch_cells import CellDispatcher, cell_of, kernel_cells
+from primus_turbo.kernels.gemm import dispatch as dense
 from primus_turbo.kernels.grouped_gemm.dispatch_cells import VARIABLE_K, cap_cu, int64, signature
 
 __all__ = [
@@ -656,6 +658,11 @@ def grouped_gemm(
 ) -> torch.Tensor:
     """``out[R(g)] = a[R(g)] @ op(b[g])``: ``a`` ``[M, K]``, ``b`` ``[G, N, K]`` when ``trans_b``, else
     ``[G, K, N]``; ``out`` ``[M, N]``, zero in the rows past the last group."""
+    if group_lens.numel() == 1:
+        w = b.squeeze(0)
+        if a.size(0) == 0:  # no row routed to the expert: hipBLASLt finds no algorithm for an M=0 GEMM
+            return a.new_zeros(0, w.size(0) if trans_b else w.size(1))
+        return dense.gemm(a, False, w, trans_b, a.dtype)
     out = GroupedGEMMKernelDispatcher.dispatch(
         _default(a, schedule),
         _pinned(),
@@ -682,6 +689,11 @@ def grouped_gemm_variable_k(
 ) -> torch.Tensor:
     """``out[g] = a[R(g)].T @ b[R(g)]``, each transposed when ``trans_c``: ``a`` ``[K, M]`` and ``b`` ``[K, N]``
     over the same rows; ``out`` ``[G, M, N]``, zero for a group without rows."""
+    if group_lens.numel() == 1:
+        if a.size(0) == 0:
+            m, n = (b.size(1), a.size(1)) if trans_c else (a.size(1), b.size(1))
+            return a.new_zeros(1, m, n)
+        return dense.gemm(a, True, b, False, a.dtype, trans_c).unsqueeze(0)
     return GroupedGEMMVariableKKernelDispatcher.dispatch(
         _default(a, schedule),
         _pinned(VARIABLE_K.harness),
@@ -714,6 +726,10 @@ def grouped_gemm_variable_k_into(
     reading ``out``. Returns whether it did: ``True`` says that every element of ``out`` was replaced, ``False``
     that the product was added to what was there. Only a pinned kernel, or a pinned backend that has no choice, is
     allowed to store: another choice can change between the writes of one ``out``."""
+    if group_lens.numel() == 1:
+        if a.size(0):
+            dense.gemm_add(a, True, b, False, a.dtype, trans_c, out.squeeze(0))
+        return False
     pinned = _pinned(VARIABLE_K.harness)
     return GroupedGEMMVariableKKernelDispatcher.dispatch(
         _default(a, schedule, accumulate=True),

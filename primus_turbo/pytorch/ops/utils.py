@@ -10,6 +10,7 @@ from typing import Optional
 
 import torch
 
+from primus_turbo.kernels.gemm import dispatch as dispatch_gemm
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.pytorch.core.low_precision import (
@@ -19,7 +20,6 @@ from primus_turbo.pytorch.core.low_precision import (
     float8_e5m2,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
-from primus_turbo.pytorch.ops.gemm import dispatch as dispatch_gemm
 
 # gfx1250's MX GEMM layout, the one its FlyDSL MXFP8 GEMMs read and its quantizers write for these recipes: packed
 # E8M0 scales and codes in 16x16 blocks for every operand. The names say which operand a copy feeds: an A operand
