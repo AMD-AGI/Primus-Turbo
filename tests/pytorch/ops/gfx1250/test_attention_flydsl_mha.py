@@ -1166,6 +1166,18 @@ def test_matches_reference_at_any_length_without_causal(shape, d):
 
 
 @needs_gfx1250
+def test_padded_keys_stay_finite_when_every_score_is_very_negative():
+    """Every real score about -157 +- 6, far below the 0 of a zero-padded key: the backward
+    clamps the softmax exponent at 0, so the padded keys' P stays <= 1 and dQ finite (unclamped,
+    exp(0 - lse) overflows and dS * K = inf * 0 is NaN). dQ = sum_j dS_ij K_j with sum_j dS_ij = 0
+    cancels the keys' common -4 against their unit noise, which bf16 dS resolves to about 28 dB."""
+    q, k, v, dout = _inputs(1, 100, 100, 4, 4, d=96)
+    q = (4.0 + q.float()).to(q.dtype)
+    k = (-4.0 + k.float()).to(k.dtype)
+    _check(_run(q, k, v, dout, False), _reference(q, k, v, dout, False), min_db=25.0)
+
+
+@needs_gfx1250
 def test_matches_reference_with_more_queries_than_keys():
     """Non-causal sq > skv, which the gate accepts (causal refuses it: the first sq - skv
     queries would see no key)."""

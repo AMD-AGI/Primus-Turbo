@@ -69,7 +69,7 @@ require_flydsl()
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as llvm_dialect
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import arith, const_expr, range_constexpr, rocdl
 from flydsl.expr.rocdl import tdm_ops
 
 from .flash_attn_utils import LOG2E, WAVE_SIZE, create_llvm_ptr
@@ -182,6 +182,14 @@ def _stv(vals, buf, tile, dt):
 def _exp2(x):
     # UNSTABLE(gfx1250): raw rocdl.exp2 is a bare v_exp_f32; fx.math.exp2 adds denorm range scaling.
     return fx.Float32(fx.rocdl.exp2(fx.Float32.ir_type, x.ir_value()))
+
+
+def _exp2_p(x):
+    """P = exp2(x) of an exponent x = (s - lse) * LOG2E, clamped at 0: P <= 1 for every key a
+    query attends (s <= lse), and stays so for a zero-padded key of full attention at lengths
+    off the multiples (interface._padded_bwd), whose score 0 can exceed a query's lse: unclamped
+    its P overflows to inf, and dS * K = inf * 0 turns dQ into NaN."""
+    return _exp2(fx.Float32(arith.minnumf(x, fx.Float32(0.0))))
 
 
 def _wmma(a, b, c, reuse_a=False):
@@ -575,7 +583,7 @@ def _dkdv_impl(
                         masked = [(kvb + si < q_lo).select(fx.Float32(NEG), masked[si]) for si in range(8)]
                 else:
                     masked = [sv[si] * scale for si in range(8)]
-                pf = [_exp2((masked[si] - lse_q) * LOG2E) for si in range(8)]
+                pf = [_exp2_p((masked[si] - lse_q) * LOG2E) for si in range(8)]
                 p_l = [x.to(fx.BFloat16) for x in pf]
                 ds_l = [(pf[si] * (pv_[si] - del_q) * scale).to(fx.BFloat16) for si in range(8)]
                 off = (hh * 16 + row) * S_ROW_B + kh * 32 + half * 16
@@ -1225,7 +1233,7 @@ def _dq_sp_impl(
                         ]
                 else:
                     masked = [sv[si] * scale for si in range(8)]
-                pf = [_exp2((masked[si] - lse_q[qh_]) * LOG2E) for si in range(8)]
+                pf = [_exp2_p((masked[si] - lse_q[qh_]) * LOG2E) for si in range(8)]
                 ds_halves[qh_].append(
                     [(pf[si] * (pv_[si] - del_q[qh_]) * scale).to(fx.BFloat16) for si in range(8)]
                 )
@@ -1561,7 +1569,7 @@ def _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshif
                 tt = [
                     (kv0 + kt * 16 + half * 8 + si < q_lo).select(fx.Float32(NEG), tt[si]) for si in range(8)
                 ]
-        pf = [_exp2(tt[si]) for si in range(8)]
+        pf = [_exp2_p(tt[si]) for si in range(8)]
         return [(pf[si] * fx.Float32(fx.fma(pv_[si], scale, _ndq[qh_]))).to(fx.BFloat16) for si in range(8)]
 
     def _sgb(n_wmma):
