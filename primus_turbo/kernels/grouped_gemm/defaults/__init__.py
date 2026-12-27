@@ -4,13 +4,14 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""What runs a bf16 / fp16 grouped GEMM on each architecture when nobody asks for anything else: one small file per
-architecture, data only. This is the one place of the grouped dispatch that names an architecture or a Kernel Cell.
+"""What runs a grouped GEMM on each architecture when nobody asks for anything else: one small file per architecture,
+data only. This is the one place of the grouped dispatch that names an architecture or a Kernel Cell.
 
 A Cell becomes a candidate of auto-tune, and can be pinned, by its directory alone. It becomes what a backend runs by
 default only by a line here, in a PR of its own. The fields are those of :class:`Defaults`; their contracts are the
-names of the harnesses in ``kernels/grouped_gemm/_harness``: ``grouped_gemm`` (layouts NT and NN) and
-``grouped_gemm_variable_k`` (TN).
+names of the harnesses in ``kernels/grouped_gemm/_harness``: ``grouped_gemm`` (layouts NT and NN),
+``grouped_gemm_variable_k`` (TN), ``grouped_gemm_mxfp8`` and ``grouped_gemm_mxfp8_variable_k`` (NT). The grouped GEMM
+of FP8 operands scaled per tensor or per row has no harness: CK and hipBLASLt run it.
 """
 
 import functools
@@ -34,7 +35,7 @@ class DefaultCell(NamedTuple):
 
 class Defaults(NamedTuple):
     # contract -> the backend that runs it when nothing is pinned and auto-tune is off; without one, the library's:
-    # CK where it is built and takes the call, else hipBLASLt
+    # CK where it is built and takes the call, else hipBLASLt (neither runs MXFP8)
     backend: Mapping[str, BackendType] = {}
     # (technology, contract, layout) -> what the backend of that technology runs
     cells: Mapping[Tuple[str, str, str], DefaultCell] = {}

@@ -5,9 +5,9 @@
 ###############################################################################
 
 """The grouped GEMM, bf16 / fp16, in the words of its harnesses (``_harness/grouped_gemm.py``,
-``_harness/grouped_gemm_variable_k.py``), for its Kernel Cells; which one a backend runs by default is in
-``defaults/``. How Cells are selected, timed, pinned and run is the same for every operator:
-``primus_turbo/kernels/_dispatch_cells.py``."""
+``_harness/grouped_gemm_variable_k.py``), for its Kernel Cells; the MXFP8 one is worded in ``dispatch_fp8.py``. Which
+Cell a backend runs by default is in ``defaults/``. How Cells are selected, timed, pinned and run is the same for every
+operator: ``primus_turbo/kernels/_dispatch_cells.py``."""
 
 from typing import Optional, Tuple
 
@@ -17,7 +17,7 @@ from primus_turbo.common.device import arch_of
 from primus_turbo.kernels._dispatch_cells import Call, Cells, dtype_name
 from primus_turbo.kernels.grouped_gemm import defaults
 
-__all__ = ["GROUPED_M", "VARIABLE_K", "cap_cu", "grouped_m_signature", "signature"]
+__all__ = ["GROUPED_M", "VARIABLE_K", "GroupedCells", "cap_cu", "grouped_m_signature", "int64", "signature"]
 
 _PRECISION = {torch.bfloat16: "bf16", torch.float16: "fp16"}
 _OUT_ALIGNMENT = 16  # bytes, of an ``out`` the caller gives (the harness's contract)
@@ -38,14 +38,14 @@ def int64(index: torch.Tensor) -> torch.Tensor:
     return index.to(torch.int64).contiguous()
 
 
-class _GroupedCells(Cells):
+class GroupedCells(Cells):
     operator = "grouped_gemm"
 
     def default_cell(self, technology: str, call: Call) -> Optional[Tuple[str, bool]]:
         return defaults.cell(call.arch, technology, self.harness, call.layout)
 
 
-class _GroupedMCells(_GroupedCells):
+class _GroupedMCells(GroupedCells):
     harness = "grouped_gemm"
 
     def calls(
@@ -114,7 +114,7 @@ def grouped_m_signature(restrict, a, b, trans_a, trans_b, num_cu, schedule="stat
     }
 
 
-class _VariableKCells(_GroupedCells):
+class _VariableKCells(GroupedCells):
     harness = "grouped_gemm_variable_k"
 
     def calls(

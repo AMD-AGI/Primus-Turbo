@@ -83,6 +83,8 @@ def test_every_default_cell_exists():
             ("grouped_gemm", "NT"),
             ("grouped_gemm", "NN"),
             ("grouped_gemm_variable_k", "TN"),
+            ("grouped_gemm_mxfp8", "NT"),
+            ("grouped_gemm_mxfp8_variable_k", "NT"),
         }
         for technology, contract, layout in here.cells:
             kernel_id, _ = defaults.cell(arch_name, technology, contract, layout)

@@ -54,7 +54,8 @@ def arch(monkeypatch):
 @pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])
 def test_the_default_backends(arch, name):
     """The dense GEMM's default follows the scales, and a config may name another one; gfx1250's MXFP8 GEMMs have one
-    kernel (``kernels/gemm/defaults``). The grouped GEMM's is CK where it runs and accumulates nothing."""
+    kernel (``kernels/gemm/defaults``). The grouped GEMM's is CK where it runs and accumulates nothing, and for MXFP8
+    that of ``kernels/grouped_gemm/defaults``: FlyDSL's Cells where an architecture has them."""
     arch(name)
     a = torch.zeros(1)
     dense = {g: dispatch._default(fp8.CONTRACT[g], a).name for g in ScalingGranularity}
@@ -67,9 +68,12 @@ def test_the_default_backends(arch, name):
     assert fp8.prefers_nt() is (name != "gfx942")
 
     grouped = lambda *args: dispatch_grouped_fp8._default(a, *args).backend.name  # noqa: E731
+    m, k = dispatch_grouped_fp8.GROUPED_M_MX.harness, dispatch_grouped_fp8.VARIABLE_K_MX.harness
     library = "HIPBLASLT" if name == "gfx1250" else "CK"
-    assert [grouped(TENSORWISE), grouped(ROWWISE), grouped(TENSORWISE, True)] == [library] * 2 + ["HIPBLASLT"]
-    assert grouped(MX) == grouped(MX, True) == "FLYDSL"
+    assert [grouped(m, TENSORWISE), grouped(m, ROWWISE)] == [library] * 2
+    assert grouped(k, TENSORWISE, True) == "HIPBLASLT"
+    mx = ["CK", "HIPBLASLT"] if name == "gfx942" else ["FLYDSL"] * 2
+    assert [grouped(m, MX), grouped(k, MX, True)] == mx
 
 
 def test_a_choice_for_a_returning_call_does_not_serve_an_accumulating_one():

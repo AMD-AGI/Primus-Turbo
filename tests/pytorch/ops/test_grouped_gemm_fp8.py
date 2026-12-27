@@ -1084,9 +1084,9 @@ def _check_grouped_gemm_fp8_det(
     )
 
 
-# Grouped MXFP8 FlyDSL NT on both grids: num_cu=None launches one workgroup per tile, any
-# num_cu > 0 the persistent grid. The persistent cells run more repeats since a K-loop tail race
-# there shows up in only a few percent of runs.
+# Grouped MXFP8 FlyDSL NT on both grids: num_cu=None launches one workgroup per tile, a num_cu
+# below the GPU's CUs the persistent grid of that many. The persistent cells run more repeats since
+# a K-loop tail race there shows up in only a few percent of runs.
 DET_MX_SHAPES = [(8, 4096, 6144, 4096)]
 DET_MX_PERSISTENT_REPEATS = 32
 
@@ -1099,7 +1099,7 @@ def test_det_grouped_gemm_fp8_mx(request, det_seed, B, M, N, K, fmt, persistent)
     require_gfx950("FlyDSL MXFP8 grouped GEMM")
     require_mxfp8()
     GlobalBackendManager.set_grouped_gemm_backend(BackendType.FLYDSL)
-    num_cu = torch.cuda.get_device_properties("cuda").multi_processor_count if persistent else None
+    num_cu = torch.cuda.get_device_properties("cuda").multi_processor_count // 2 if persistent else None
     _check_grouped_gemm_fp8_det(
         request.node.nodeid,
         det_seed,
