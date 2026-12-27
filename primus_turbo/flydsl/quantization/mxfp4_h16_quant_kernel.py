@@ -43,7 +43,14 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 
 from primus_turbo.flydsl.utils import buffer_ops
 from primus_turbo.flydsl.utils.gemm_helper_stock import xcd_remap_pid, xcd_remap_pid_blocked
-from primus_turbo.flydsl.utils.prims import _DPP_QUAD_SWAP1, _dpp_add_f32, _row16_sum_f32, atomic_add
+from primus_turbo.flydsl.utils.prims import (
+    _DPP_QUAD_SWAP1,
+    _dpp_add_f32,
+    _row16_sum_f32,
+    atomic_add,
+    atomic_max,
+    ld,
+)
 
 _OOB = 0x7FFFFFFF  # word offset past any SRD -> buffer_load returns 0 / buffer_store dropped
 
@@ -6032,6 +6039,7 @@ def _emit_fp8_dual_body(
     XOFF=None,
     XSTR=None,
     gelu=False,
+    SIOUT=None,
 ):
     """`_emit_dual_bias_body`'s geometry with two substitutions and nothing else changed:
 
@@ -6054,8 +6062,18 @@ def _emit_fp8_dual_body(
     columns ``XOFF:XOFF+C`` of shared ``[R, XPAD]`` outputs. ``gelu`` applies tanh-GELU to the
     loaded bf16 and rounds back to bf16 before the LDS store, so the row cast, the col pack and
     the amax all see the same values a materialised ``gelu(x)`` would have given them.
+
+    ``amax_mode="fold"`` / ``"fold_off"`` (`_build_fp8_dual_fold_kernel`): the amax is folded into
+    the launch. ``AMAXP`` is then the caller's own one-element amax and the body leaves nothing in it:
+    ``"fold"`` reduces the block's abs-max with `_block_max_i32_p` and RETURNS it (lane 63 of wave 0 holds
+    it), for the kernel to raise ``AMAXP[0]`` with one atomic signed max on the abs bit patterns, which for
+    non-negative floats and for NaN / Inf orders like ``torch.maximum`` over the floats; ``"fold_off"`` has
+    no amax at all. With ``SIOUT`` (a one-element f32), thread 0 of block 0 writes ``1 / scale``, the
+    ``scale_inv`` of a cast by ``scale``: nothing then needs the host or a second launch to produce it.
     """
     IRI = fx.Int32.ir_type
+    fold = amax_mode in _FOLD_MODES
+    bid0 = bid
     ncblk = C // _TC
     xpad = XPAD if legpack else C
     xstr = xpad if XSTR is None else XSTR
@@ -6086,6 +6104,12 @@ def _emit_fp8_dual_body(
     if invert_scale:
         # `SCALE` holds the delayed `scale_inv` (amax/448) instead of the forward scale.
         scale = fx.Float32(1.0) / fx.Float32(scale)
+    if SIOUT is not None:
+        # The `scale_inv` of a cast by `scale`: the correctly rounded float32 `1 / scale`, as `torch.reciprocal` and the
+        # HIP cast kernel give it, written by block 0, thread 0 only (every other thread's offset is past the SRD).
+        siosrc = _srd_at(SIOUT, arith.index(0), 4, fx.Int32(4))
+        _sioff = arith.select(bid0 + tid == 0, fx.Int32(0), fx.Int32(_OOB))
+        buffer_ops.buffer_store(fx.Float32(1.0) / fx.Float32(scale), siosrc, _sioff)
 
     rsrc = _srd_at(X, r0i * arith.index_cast(T.index, xstr >> 1), 4, _TR * (xstr >> 1) * 4)
     # FP8 is one byte per element, so a row is `C >> 2` i32 words, where the MXFP4 row pack at two
@@ -6098,8 +6122,9 @@ def _emit_fp8_dual_body(
     # after the col phase has freed the LDS tile (256x fewer). `amax_mode` is a compile-time Python
     # str, so this plain call resolves at trace time -- see `_amax_per_block` below for the single
     # source of truth on this mapping.
-    _NAP = _amax_per_block(amax_mode)
-    absrc = _srd_at(AMAXP, arith.index_cast(T.index, bid * _NAP), 4, fx.Int32(_NAP * 4))
+    if not fold:
+        _NAP = _amax_per_block(amax_mode)
+        absrc = _srd_at(AMAXP, arith.index_cast(T.index, bid * _NAP), 4, fx.Int32(_NAP * 4))
 
     for chunk in range_constexpr(_NLOAD):
         tw = chunk * (BLK * 4) + tid * 4
@@ -6194,6 +6219,10 @@ def _emit_fp8_dual_body(
         _bm = _block_max_i32_p(lds.buf.ptr, tid, amax_acc, BLK)
         _boff = arith.select(tid == 63, fx.Int32(0), fx.Int32(_OOB))
         buffer_ops.buffer_store(Vec.from_elements([_bm], fx.Int32).bitcast(fx.Float32)[0], absrc, _boff)
+    if amax_mode == "fold":
+        # Same scratch and barrier as "block"; the caller's kernel raises the caller's amax with the result.
+        fx.barrier()
+        return _block_max_i32_p(lds.buf.ptr, tid, amax_acc, BLK)
 
 
 def _build_fp8_dual_kernel(col_locality=False, xcd_remap=False, invert_scale=False, amax_mode="thread"):
@@ -6262,6 +6291,11 @@ def _build_fp8_dual_launch(col_locality=False, xcd_remap=False, invert_scale=Fal
 _FP8_DUAL_LAUNCH = {}
 _FP8_DUAL_COMPILED = {}
 _FP8_DUAL_PLAN = {}
+
+
+#: ``amax_mode`` values of `_build_fp8_dual_fold_kernel`: the amax is raised in the caller's own buffer by the launch ("fold"),
+#: or not taken at all ("fold_off"); neither leaves partials.
+_FOLD_MODES = ("fold", "fold_off")
 
 
 def _amax_per_block(amax_mode):
@@ -6595,6 +6629,201 @@ def flydsl_quant_fp8_mxfp4_dual_delayed(
         plan = _make_fp8_dual_delayed_plan(R, C, fp4_dtype, fp8_dtype, scale_rounding_mode, key[-1])
         _FP8_DUAL_DELAYED_PLAN[key] = plan
     return plan(x_bf16, prev_scale_inv)
+
+
+# ---- Dual quant that raises the caller's amax in place and writes the scale_inv ---------------------
+# `flydsl_quant_fp8_mxfp4_dual` leaves one abs-max partial per thread (or per wave) and the caller folds them
+# into its amax and turns the scale it gave into a `scale_inv` with three more launches (``partials.amax()``,
+# ``torch.maximum(amax, ., out=amax)``, ``torch.reciprocal(scale)``) and a 0.8-3 M float scratch. This variant
+# folds all of it into the one launch, with the layout of the HIP cast of `quantize_fp8` (a per-block max and
+# one atomic max on the amax, thread 0 writing ``scale_inv``): every block reduces its abs-max
+# (`_block_max_i32_p`) and one thread raises ``AMAX[0]`` with an atomic max on the abs bit patterns, unless a
+# load of ``AMAX[0]`` already sees as much, and block 0, thread 0 writes ``1 / scale``. The max is SIGNED
+# (``v_max_i32`` and ``atomic_smax``), where the HIP cast's is unsigned (`quant_block_atomic_amax`). The two
+# agree whenever ``AMAX[0]`` holds a bit pattern with the sign bit clear, +0 or any non-negative float, which
+# is every value the recipe writes: `DelayedScaling.step()` zeroes it, and the casts write abs bits. For those
+# patterns the int order is the float order, and a NaN lies above Inf, so it propagates like
+# ``torch.maximum``. A start with the sign bit set, a -0.0 or a negative float, is raised by this launch (it
+# is below every abs pattern as an int32), where the HIP cast would leave it. The cast, the column pack and
+# their bytes are `flydsl_quant_fp8_mxfp4_dual`'s, untouched.
+def _build_fp8_dual_fold_kernel(col_locality=False, xcd_remap=False, record=True):
+    _DualSS = _make_dual_struct(False)
+    mode = "fold" if record else "fold_off"
+
+    @flyc.kernel(known_block_size=[BLK, 1, 1])
+    def _fp8_dual_fold_kernel(
+        X: fx.Tensor,
+        ROW_OUT: fx.Tensor,
+        COL_OUT: fx.Tensor,
+        COL_SC: fx.Tensor,
+        AMAX: fx.Tensor,
+        SIOUT: fx.Tensor,
+        SCALE: fx.Tensor,
+        R: fx.Int32,
+        C: fx.Int32,
+        SCALE_ROUNDING_BIAS: fx.Int32,
+    ):
+        lds = fx.SharedAllocator().allocate(_DualSS).peek()
+        tid = fx.thread_idx.x
+        block_max = _emit_fp8_dual_body(
+            lds,
+            tid,
+            X,
+            ROW_OUT,
+            COL_OUT,
+            COL_SC,
+            AMAX,
+            SCALE,
+            R,
+            C,
+            fx.block_idx.x,
+            SCALE_ROUNDING_BIAS,
+            col_locality=col_locality,
+            xcd_remap=xcd_remap,
+            amax_mode=mode,
+            SIOUT=SIOUT,
+        )
+        if const_expr(record):
+            if tid == fx.Int32(63):
+                base = arith.index_cast(T.i64, buffer_ops.extract_base_index(AMAX))
+                # Agent-scope atomics on one address are served one after the other at the memory side, so a launch
+                # whose blocks all end together (a small operand: every block resident at once) would queue one per
+                # block. The amax only ever rises, so a block that is not above what an agent-scope load sees (a
+                # stale value is a lower bound) has nothing to add and sends no atomic.
+                seen = ld(base, fx.Int32(0), scope="agent", order="relaxed", dtype=fx.T.i32)
+                if block_max > fx.Int32(seen):
+                    atomic_max(base, fx.Int32(0), block_max, scope="agent")
+
+    return _fp8_dual_fold_kernel
+
+
+def _build_fp8_dual_fold_launch(col_locality=False, xcd_remap=False, record=True):
+    kern = _build_fp8_dual_fold_kernel(col_locality, xcd_remap, record)
+
+    @flyc.jit
+    def _fp8_dual_fold_launch(
+        X,
+        ROW_OUT,
+        COL_OUT,
+        COL_SC,
+        AMAX,
+        SIOUT,
+        SCALE,
+        R: fx.Int32,
+        C: fx.Int32,
+        SCALE_ROUNDING_BIAS: fx.Int32,
+        grid_x: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kern(X, ROW_OUT, COL_OUT, COL_SC, AMAX, SIOUT, SCALE, R, C, SCALE_ROUNDING_BIAS).launch(
+            grid=(grid_x, 1, 1), block=(BLK, 1, 1), stream=stream
+        )
+
+    return _fp8_dual_fold_launch
+
+
+_FP8_DUAL_FOLD_LAUNCH = {}
+_FP8_DUAL_FOLD_COMPILED = {}
+_FP8_DUAL_FOLD_PLAN = {}
+
+
+def get_fp8_dual_fold_cast(R, C, record=True):
+    """(compiled_fn, grid_x) for the folded FP8+MXFP4 dual at (R, C); ``record=False`` is the variant with no amax at all.
+    Callers must check `fp8_dual_eligible` first, as for `get_fp8_dual_cast`."""
+    col_locality, xcd_remap = _pick_block_order(R, C, True, True, False, False)
+    lk = (col_locality, xcd_remap, bool(record))
+    raw = _FP8_DUAL_FOLD_LAUNCH.get(lk)
+    if raw is None:
+        raw = _build_fp8_dual_fold_launch(*lk)
+        _FP8_DUAL_FOLD_LAUNCH[lk] = raw
+    key = (int(R), int(C), bool(record))
+    ent = _FP8_DUAL_FOLD_COMPILED.get(key)
+    if ent is None:
+        import torch
+
+        grid_x = (R // _TR) * (C // _TC)
+        fn = flyc.compile(
+            raw,
+            *_static_layout(
+                torch.zeros((R, C // 2), dtype=torch.int32, device="cuda"),
+                torch.zeros((R, C // 4), dtype=torch.int32, device="cuda"),
+                torch.zeros((C, R // 8), dtype=torch.int32, device="cuda"),
+                torch.zeros((C, R // 32), dtype=torch.uint8, device="cuda"),
+                torch.zeros((1,), dtype=torch.float32, device="cuda"),
+                torch.zeros((1,), dtype=torch.float32, device="cuda"),
+                torch.zeros((1,), dtype=torch.float32, device="cuda"),
+            ),
+            R,
+            C,
+            1 << 21,
+            grid_x,
+            torch.cuda.current_stream(),
+        )
+        ent = (fn, grid_x)
+        _FP8_DUAL_FOLD_COMPILED[key] = ent
+    return ent
+
+
+def _make_fp8_dual_fold_plan(R, C, fp4_dtype, fp8_dtype, scale_rounding_mode, record):
+    """Closure over the shapes, dtypes, compiled fn, grid and raw-stream lookup, as `_make_fp8_dual_plan`."""
+    import torch
+
+    fn, grid_x = get_fp8_dual_fold_cast(R, C, record)
+    ro_shape = (R, C)
+    co_shape = (C, R // 2)
+    cs_shape = (C, R // 32)
+    bias = _mxfp4_scale_rounding_bias(scale_rounding_mode)
+    e8m0 = torch.float8_e8m0fnu
+    raw_stream = torch._C._cuda_getCurrentRawStream
+
+    def _plan(x_bf16, scale_t, amax_t):
+        ro = x_bf16.new_empty(ro_shape, dtype=fp8_dtype)
+        co = x_bf16.new_empty(co_shape, dtype=fp4_dtype)
+        cs = x_bf16.new_empty(cs_shape, dtype=e8m0)
+        si = x_bf16.new_empty((), dtype=torch.float32)
+        fn(
+            x_bf16,
+            ro,
+            co,
+            cs,
+            amax_t if record else si,
+            si,
+            scale_t,
+            R,
+            C,
+            bias,
+            grid_x,
+            raw_stream(x_bf16.device.index),
+        )
+        return ro, si, co, cs
+
+    return _plan
+
+
+def quant_fp8_mxfp4_dual_amax_fold(x_bf16, fp4_dtype, fp8_dtype, scale_t, amax_t=None, scale_rounding_mode=0):
+    """One read of ``x_bf16`` -> (fp8 row pack, scale_inv, mxfp4 col pack, col scales), the amax raised in place.
+
+    ``scale_t`` is a one-element f32 device tensor holding the cast multiplier (``448 / amax`` of a delayed scale), as
+    for `flydsl_quant_fp8_mxfp4_dual`. ``amax_t`` is a one-element f32 device tensor (a 0-d view of a delayed-scaling state's
+    flat buffer is one) that the launch raises to the abs-max of ``x_bf16`` with an atomic max, and never lowers; None takes no
+    amax. ``amax_t`` must start at +0 or at a non-negative value, as ``DelayedScaling.step()`` leaves it: the max is signed on
+    the abs bit patterns, so a NaN or an Inf in ``x_bf16`` reaches it, and, unlike the unsigned max of the HIP cast of
+    ``quantize_fp8``, a start with the sign bit set (-0.0, a negative float) is raised too. ``scale_inv`` is the 0-d f32
+    ``1 / scale_t``, written by the launch. Equivalent to, and bit-exact against::
+
+        q, col, col_s, partials = flydsl_quant_fp8_mxfp4_dual(x, fp4, fp8, scale_t)
+        torch.maximum(amax_t, partials.amax(), out=amax_t)
+        scale_inv = torch.reciprocal(scale_t).reshape(())
+
+    Requires `fp8_dual_eligible(R, C)`, like `flydsl_quant_fp8_mxfp4_dual`."""
+    R, C = x_bf16.shape
+    record = amax_t is not None
+    key = (int(R), int(C), fp4_dtype, fp8_dtype, int(scale_rounding_mode), record)
+    plan = _FP8_DUAL_FOLD_PLAN.get(key)
+    if plan is None:
+        plan = _make_fp8_dual_fold_plan(R, C, fp4_dtype, fp8_dtype, scale_rounding_mode, record)
+        _FP8_DUAL_FOLD_PLAN[key] = plan
+    return plan(x_bf16, scale_t, amax_t)
 
 
 # ---- Delayed-scale dual quant of cat(legs), optionally GELU'd per leg ---------------------- The

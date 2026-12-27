@@ -125,11 +125,11 @@ c = turbo.ops.gemm_fp8(a, b, trans_b=True, config=config)  # a [M, K], b [N, K]
 
 | Field | Default | Meaning |
 |---|---|---|
-| `dgrad_format`, `wgrad_format` | `None` | `None`: the backward runs in the forward's format. `Format.E2M1_X2`: MXFP4, with the recipe of the forward's granularity; only `MX_BLOCKWISE` has one for now. Both must be equal, and `format=HYBRID` is refused (its E5M2 gradients would be ignored). |
+| `dgrad_format`, `wgrad_format` | `None` | `None`: the backward runs in the forward's format. `Format.E2M1_X2`: MXFP4, with the recipe of the forward's granularity; only `MX_BLOCKWISE` and `TENSORWISE` with `DELAYED` scaling (below) have one for now. Both must be equal, and `format=HYBRID` is refused (its E5M2 gradients would be ignored). |
 | `fp4_backward` | `None` | The `Float4QuantConfig` of the MXFP4 backward: gradient stochastic rounding, scale rounding, preshuffle and `default_backend`. Only with an `E2M1_X2` backward format. |
 
-The MXFP4 recipe follows the forward granularity, and only `MX_BLOCKWISE` has one for now. There the
-backward is `gemm_fp4`'s own: the same recipes (RHT on the activation's columns, 2-D weight blocks, the
+The MXFP4 recipe follows the forward granularity, and only `MX_BLOCKWISE` and `TENSORWISE` (next section) have one for now. With
+`MX_BLOCKWISE` the backward is `gemm_fp4`'s own: the same recipes (RHT on the activation's columns, 2-D weight blocks, the
 gradient's stochastic rounding) and the same kernels, so the gradients are `gemm_fp4`'s bytes. The forward
 quantizes each operand once into an MXFP8 row copy for the GEMM and an MXFP4 column copy, and only the
 MXFP4 copies are kept for backward. The op raises where MXFP4 is not supported instead of falling back to an
@@ -193,6 +193,44 @@ Constraints of this mode:
   `fuse_bgrad_accum_pattern="megatron"`, a weight with `requires_grad=False` that carries `main_grad` is still
   flagged `grad_added_to_main_grad` in forward, but its `main_grad` is no longer accumulated into (it was
   before, in `gemm_fp4`).
+
+### FP8 forward with an MXFP4 backward (delayed scaling)
+
+`gemm_fp8` can also keep a tensorwise E4M3 forward whose scales are kept from earlier steps
+([delayed scaling](../examples.md#32-fp8-gemm)) and run the two backward GEMMs in MXFP4. The recipe is `h16_all`:
+the output gradient, the weight and the activation are each rotated with the 16-point Hadamard along their
+contraction axis and quantized per 32 values with E8M0 scales (round to nearest), and the two GEMMs are FlyDSL
+kernels:
+
+```python
+from primus_turbo.pytorch.core import DelayedScaling, make_forward_state
+
+config = Float8QuantConfig(
+    granularity=ScalingGranularity.TENSORWISE, strategy=ScalingStrategy.DELAYED,
+    dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2,
+)
+recipe = DelayedScaling()
+state = make_forward_state(recipe, config, device)  # input and weight scale; no output-gradient slot
+c = turbo.ops.gemm_fp8(a, b, trans_b=True, config=config, scaling_state=state)  # a [M, K], b [N, K]
+recipe.step()  # once per optimizer step
+```
+
+- Only this combination is accepted: `TENSORWISE`, `DELAYED`, `format=E4M3`, and `fp4_backward` of `None` or
+  `Float4QuantConfig()` (the recipe has no knobs). `TENSORWISE` with `DYNAMIC` scaling and an `E2M1_X2` backward is
+  refused.
+- The state comes from `make_forward_state`: no output gradient is cast in FP8, so the output-gradient slot of
+  `recipe.make_state`'s state would never turn ready and keep a host read-back in every `recipe.step()`. The recipe's
+  `step()`, its scale formula and its keep-previous rule are unchanged.
+- Plain contiguous `bfloat16` operands `a [M, K]` and `b [N, K]` (`trans_b=True`), a `bfloat16` output, gfx950, `N` and
+  `K` multiples of 256, any `M` of at least 1 (padded inside). No `fuse_bgrad_accum_pattern`, no `QuantizedTensor`
+  operand. Under `torch.compile` the call is traced into the caller's graph (no graph break, `fullgraph=True` holds):
+  the state's scales and amaxes are graph inputs and the casts raise the amaxes in place; an operand turning ready is
+  one recompile, as for any delayed-scaling call.
+- Each operand is cast and packed by one op, `quantize_fp8_mxfp4_h16_dual_impl(x, scale, amax, pack_col)`: with the
+  stored scale (a ready operand) one FlyDSL kernel reads it once and writes the FP8 row pack and the MXFP4 column
+  pack, and the abs-max is folded into `amax`; an operand that is not ready casts with its own scale and
+  records its amax beside the cast.
+- Only the dense `gemm_fp8` reads the fields; `grouped_gemm_fp8` and `grouped_mlp_fp8` raise `ValueError`, as above.
 
 ### Gradient accumulation into `main_grad`
 

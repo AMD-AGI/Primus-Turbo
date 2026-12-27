@@ -88,6 +88,15 @@ class Float8Linear(torch.nn.Linear):
         self._set_config(config, recipe if config.strategy == ScalingStrategy.DELAYED else None)
 
     def _set_config(self, config: Float8QuantConfig, delayed_scaling: Optional[DelayedScaling]) -> None:
+        if config.granularity == ScalingGranularity.TENSORWISE and config.mxfp4_backward():
+            raise ValueError(
+                "Float8Linear does not take a TENSORWISE config with an E2M1_X2 dgrad_format / wgrad_format (the FP8 "
+                "forward with an MXFP4 H16 backward): it makes a plain DelayedScalingState, which also holds an "
+                "output-gradient slot that this backward never records, and it evaluates with a DYNAMIC copy of the "
+                "config, which Float8QuantConfig refuses (a TENSORWISE MXFP4 backward needs DELAYED). Call gemm_fp8 "
+                "with a ForwardDelayedScalingState instead "
+                "(primus_turbo.pytorch.core.make_forward_state(recipe, config, device) as scaling_state)."
+            )
         delayed = config.strategy == ScalingStrategy.DELAYED
         if delayed != (delayed_scaling is not None):
             raise ValueError(

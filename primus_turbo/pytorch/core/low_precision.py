@@ -257,9 +257,13 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
     mirror of :class:`Float6QuantConfig`'s fields): ``Format.E2M1_X2`` runs ``gemm_fp8``'s backward
     GEMMs in MXFP4 while the forward keeps its own format. Only on gfx950, and both fields must be
     equal for now. The MXFP4 recipe follows the forward granularity: with ``MX_BLOCKWISE`` (an
-    MXFP8 forward) it is ``gemm_fp4``'s own backward (same recipes, same kernels); other
-    granularities have no MXFP4 recipe yet and raise ``ValueError``. ``fp4_backward`` configures
-    it: the :class:`Float4QuantConfig` a user passes to ``gemm_fp4`` (gradient stochastic rounding,
+    MXFP8 forward) it is ``gemm_fp4``'s own backward (same recipes, same kernels); with
+    ``TENSORWISE`` it is the "h16_all" recipe, and only for an ``E4M3`` forward with
+    ``strategy=DELAYED``: all four backward operands are rotated with the 16-point Hadamard along
+    their contraction axis, quantized per 32 values with E8M0 scales, round to nearest. That recipe
+    has no knobs, so its ``fp4_backward`` is ``None`` or ``Float4QuantConfig()``. Other granularities
+    have no MXFP4 recipe yet and raise ``ValueError``. ``fp4_backward`` configures
+    the ``MX_BLOCKWISE`` recipe: the :class:`Float4QuantConfig` a user passes to ``gemm_fp4`` (gradient stochastic rounding,
     scale rounding, preshuffle, ``default_backend``). ``None`` means ``Float4QuantConfig()``; it is accepted only together
     with an ``E2M1_X2`` backward format. ``format=Format.HYBRID`` (E5M2 gradients) is refused with
     an MXFP4 backward: the gradients are MXFP4, so the E5M2 part would be silently ignored.
@@ -273,7 +277,10 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
     kept from earlier steps instead of measuring each operand first. The scales live in a
     ``DelayedScalingState`` passed to ``gemm_fp8`` (or held by ``Float8Linear``), and a
     ``DelayedScaling`` recipe updates them once per optimizer step. Dense GEMMs only, like
-    ``default_backend``.
+    ``default_backend``. With an MXFP4 backward no output gradient is cast in FP8, so the state is a
+    :class:`~primus_turbo.pytorch.core.delayed_scaling_forward.ForwardDelayedScalingState`
+    (``make_forward_state``), which holds the input and the weight scale only; ``Float8Linear``
+    makes plain states and does not take this combination.
     """
 
     format: Format = Format.E4M3
@@ -306,11 +313,13 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
         if self.fp4_backward is not None and not isinstance(self.fp4_backward, Float4QuantConfig):
             raise ValueError(f"fp4_backward must be a Float4QuantConfig or None, got {self.fp4_backward!r}")
         if self.mxfp4_backward():
-            if self.granularity != ScalingGranularity.MX_BLOCKWISE:
+            if self.granularity == ScalingGranularity.TENSORWISE:
+                self._check_tensorwise_mxfp4_backward()
+            elif self.granularity != ScalingGranularity.MX_BLOCKWISE:
                 raise ValueError(
                     "an E2M1_X2 dgrad_format / wgrad_format takes its MXFP4 recipe from the forward "
-                    "granularity, and only MX_BLOCKWISE (gemm_fp4's recipe) has one for now, got "
-                    f"{self.granularity!r}"
+                    "granularity, and only MX_BLOCKWISE (gemm_fp4's recipe) and TENSORWISE with "
+                    f"strategy=DELAYED (the H16 recipe) have one for now, got {self.granularity!r}"
                 )
             if self.format == Format.HYBRID:
                 raise ValueError(
@@ -336,6 +345,27 @@ class Float8QuantConfig(metaclass=_OpaqueMeta):
             mx_support_scale_dtype = ScaleDtype.E8M0
             assert self.scale_dtype == mx_support_scale_dtype, (
                 f"scale_dtype should be {mx_support_scale_dtype} when granularity is MX_BLOCKWISE"
+            )
+
+    def _check_tensorwise_mxfp4_backward(self) -> None:
+        """The one TENSORWISE forward with an MXFP4 backward Turbo has: an E4M3 forward whose scales are kept in a
+        ``ForwardDelayedScalingState`` (``DELAYED``), and the backward of the "h16_all" recipe, which has no knobs."""
+        if self.strategy != ScalingStrategy.DELAYED:
+            raise ValueError(
+                "an E2M1_X2 dgrad_format / wgrad_format with TENSORWISE granularity needs strategy=DELAYED (the FP8 "
+                "forward keeps its scales in a ForwardDelayedScalingState); with DYNAMIC scaling use MX_BLOCKWISE "
+                f"(gemm_fp4's recipe), got strategy={self.strategy!r}"
+            )
+        if self.format != Format.E4M3:
+            raise ValueError(
+                "an E2M1_X2 dgrad_format / wgrad_format with TENSORWISE granularity needs format=E4M3 "
+                f"(HYBRID and E5M2 are not available), got {self.format!r}"
+            )
+        if self.fp4_backward is not None and self.fp4_backward != Float4QuantConfig():
+            raise ValueError(
+                "an E2M1_X2 dgrad_format / wgrad_format with TENSORWISE granularity runs the H16 recipe, which has "
+                "no knobs: fp4_backward must be None or Float4QuantConfig(), got "
+                f"{self.fp4_backward!r}"
             )
 
     def tensorwise_scaling(self) -> bool:

@@ -12,6 +12,11 @@ from primus_turbo.pytorch.core.backend import (
     BackendType,
 )
 from primus_turbo.pytorch.core.delayed_scaling import DelayedScalingState
+from primus_turbo.pytorch.core.delayed_scaling_forward import (
+    FORWARD_OPERANDS,
+    ForwardDelayedScalingState,
+    forward_cast_args,
+)
 from primus_turbo.pytorch.core.low_precision import (
     Float4QuantConfig,
     Float8QuantConfig,
@@ -26,12 +31,21 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensorPair,
     check_quantized_tensor,
 )
-from primus_turbo.pytorch.core.utils import is_gfx942, is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx942, is_gfx950_device, is_gfx1250
 from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import FP4_GEMM_MAX_OUT_BYTES
 from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import (
     gemm_fp8_accum_impl,
     gemm_fp8_impl,
     mx1250_gemm_direct,
+)
+from primus_turbo.pytorch.kernels.gemm.gemm_mxfp4_h16_bwd_impl import (
+    _pad_rows,
+    _padded_rows,
+    gemm_mxfp4_h16_bwd_impl,
+)
+from primus_turbo.pytorch.kernels.quantization.quantization_fp8_h16_impl import (
+    fp8_h16_operands_error,
+    quantize_fp8_mxfp4_h16_dual_impl,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp8_impl
 from primus_turbo.pytorch.ops.gemm_fp4 import _FP4_RECIPES, _fp4_mx_backward
@@ -1038,6 +1052,169 @@ class FP8GemmMXFunction(torch.autograd.Function):
         )
 
 
+class FP8GemmTensorMXFP4BwdFunction(torch.autograd.Function):
+    """``out = x @ w.T``: a tensorwise FP8 forward (E4M3, one scale per operand) and an MXFP4 backward on the 16-point
+    Hadamard (the "h16_all" recipe: the output gradient, the weight and the activation, each rotated along its contraction
+    axis, 1x32 blocks, E8M0 scales, round to nearest).
+
+    Each operand is cast and packed by ``quantize_fp8_mxfp4_h16_dual_impl`` with the input or the weight slot of a
+    ``ForwardDelayedScalingState``, as ``FP8GemmTensorFunction`` casts its own: with the stored scale once the operand is
+    ready (one fused FP8 row pack and MXFP4 column pack), measuring its own amax until then, recording the amax of what it
+    casts for the recipe's next ``step()``. The output-gradient slot of the state is not read: the backward casts no gradient
+    in FP8. M is zero-padded to 256 rows before the casts and the output is sliced back, so the padded rows cost no amax and
+    the activation's column pack covers them as zeros.
+
+    Saved for the backward: the two column packs (the weight's for the data gradient, the activation's for the weight
+    gradient), each made only for the gradient that reads it (``ctx.needs_input_grad``), and none without a backward.
+    No scale is saved, so a recipe ``step()`` between a forward and its backward changes nothing the backward reads. Every
+    kernel the function reaches is a registered op with a fake, and the state's tensors are plain arguments, so Dynamo traces
+    it into the caller's graph (``torch.compile(fullgraph=True)``); an operand turning ready is a recompile.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        config: Float8QuantConfig,
+        scale_x: Optional[torch.Tensor],
+        scale_w: Optional[torch.Tensor],
+        amax_x: Optional[torch.Tensor],
+        amax_w: Optional[torch.Tensor],
+        ready_x: bool,
+        ready_w: bool,
+        want_grad: bool,
+    ):
+        m = x.shape[0]
+        mp = _padded_rows(m)
+        x = _pad_rows(x.contiguous(), mp)
+        w = w.contiguous()
+        # the weight's column pack feeds the data gradient and the activation's the weight gradient
+        pack_w = want_grad and ctx.needs_input_grad[0]
+        pack_x = want_grad and ctx.needs_input_grad[1]
+        # a ready operand casts with the state's scale; one that is not casts with its own and records its amax beside it
+        x_fp8, x_scale_inv, x_col, x_col_s = quantize_fp8_mxfp4_h16_dual_impl(
+            x, scale_x if ready_x else None, amax_x, pack_x
+        )
+        w_fp8, w_scale_inv, w_col, w_col_s = quantize_fp8_mxfp4_h16_dual_impl(
+            w, scale_w if ready_w else None, amax_w, pack_w
+        )
+        out = gemm_fp8_impl(
+            x_fp8,
+            x_scale_inv,
+            False,
+            w_fp8,
+            w_scale_inv,
+            True,
+            torch.bfloat16,
+            False,
+            granularity=ScalingGranularity.TENSORWISE.value,
+            default_backend=_stage_backend(config, BackendType.FLYDSL),
+        )
+        if mp != m:
+            out = out[:m]
+        if want_grad:
+            ctx.save_for_backward(w_col, w_col_s, x_col, x_col_s)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        w_col, w_col_s, x_col, x_col_s = ctx.saved_tensors
+        want_dgrad, want_wgrad = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        # the one conversion, here where its cost is visible: the incoming gradient may be an expanded or non-bf16 view
+        grad_out = grad_out.to(torch.bfloat16).contiguous()
+        grad_x, grad_w = gemm_mxfp4_h16_bwd_impl(
+            grad_out, w_col, w_col_s, x_col, x_col_s, want_dgrad, want_wgrad
+        )
+        return (
+            grad_x if want_dgrad else None,  # x
+            grad_w if want_wgrad else None,  # w
+            None,  # config
+            None,  # scale_x
+            None,  # scale_w
+            None,  # amax_x
+            None,  # amax_w
+            None,  # ready_x
+            None,  # ready_w
+            None,  # want_grad
+        )
+
+
+@torch.compiler.assume_constant_result  # traced by the MXFP4-backward route; the answer is fixed per device
+def _is_gfx950_operand_device(device: torch.device) -> bool:
+    return is_gfx950_device(device)
+
+
+def _gemm_fp8_mxfp4_h16(
+    a: Union[torch.Tensor, QuantizedTensor, QuantizedTensorPair],
+    b: Union[torch.Tensor, QuantizedTensor, QuantizedTensorPair],
+    trans_a: bool,
+    trans_b: bool,
+    out_dtype: Union[torch.dtype, None],
+    config: Float8QuantConfig,
+    fuse_bgrad_accum_pattern: Union[None, str],
+    scaling_state: Optional[DelayedScalingState],
+) -> torch.Tensor:
+    """``gemm_fp8`` for a ``TENSORWISE`` config with an MXFP4 backward (``dgrad_format`` / ``wgrad_format`` = ``E2M1_X2``,
+    ``DELAYED``, E4M3: all of that is validated by ``Float8QuantConfig``): ``a [M, K] @ b [N, K].T`` on
+    ``FP8GemmTensorMXFP4BwdFunction``. Every refusal names the argument or the config field and comes before anything is
+    packed."""
+    if scaling_state is None:
+        raise ValueError(
+            "gemm_fp8 takes a scaling_state with a ScalingStrategy.DELAYED config and only then, "
+            f"got strategy={config.strategy} and scaling_state=None"
+        )
+    if not isinstance(scaling_state, ForwardDelayedScalingState):
+        raise TypeError(
+            "gemm_fp8 with an MXFP4 backward (Float8QuantConfig dgrad_format / wgrad_format = E2M1_X2) takes a "
+            "ForwardDelayedScalingState (primus_turbo.pytorch.core.make_forward_state(recipe, config, device)) as "
+            "scaling_state: the state of DelayedScaling.make_state also holds an output-gradient slot that this "
+            f"GEMM never records, got {type(scaling_state).__name__}"
+        )
+    if scaling_state.format != config.format:
+        raise ValueError(
+            f"scaling_state was made for format {scaling_state.format}, but the config's format is {config.format}"
+        )
+    if scaling_state.operands != FORWARD_OPERANDS:
+        raise ValueError(
+            "gemm_fp8 with an MXFP4 backward casts the input and the weight with scaling_state, which was made for "
+            f"operands={scaling_state.operands}; an input-only state is for a weight that carries its own scale"
+        )
+    if isinstance(a, (QuantizedTensor, QuantizedTensorPair)) or isinstance(
+        b, (QuantizedTensor, QuantizedTensorPair)
+    ):
+        raise ValueError(
+            "the MXFP4 backward (Float8QuantConfig dgrad_format / wgrad_format = E2M1_X2) takes plain bf16 tensors: "
+            "pre-quantized operands are not supported"
+        )
+    if trans_a or not trans_b:
+        raise ValueError(
+            "the MXFP4 backward (Float8QuantConfig dgrad_format / wgrad_format = E2M1_X2) takes a [M, K] by a [N, K] "
+            f"weight: needs trans_a=False and trans_b=True, got trans_a={trans_a}, trans_b={trans_b}."
+        )
+    if fuse_bgrad_accum_pattern is not None:
+        raise ValueError(
+            f"fuse_bgrad_accum_pattern={fuse_bgrad_accum_pattern!r} is not supported with an MXFP4 backward "
+            "(Float8QuantConfig dgrad_format / wgrad_format = E2M1_X2): its weight gradient is returned, not "
+            "accumulated into main_grad."
+        )
+    if out_dtype is not None and out_dtype != torch.bfloat16:
+        raise ValueError(f"the MXFP4 backward (E2M1_X2) has a bf16 output, got out_dtype={out_dtype}")
+    if not _is_gfx950_operand_device(a.device):  # the FlyDSL packers and the MXFP4 backward GEMMs
+        raise RuntimeError(
+            "the MXFP4 backward (Float8QuantConfig dgrad_format / wgrad_format = E2M1_X2) requires a gfx950 device "
+            f"(the FlyDSL kernels), got {a.device}."
+        )
+    if scaling_state.device != a.device:
+        raise ValueError(f"scaling_state is on {scaling_state.device} but the operands are on {a.device}")
+    err = fp8_h16_operands_error(a, b)
+    if err is not None:
+        raise ValueError(f"FP8 forward with an MXFP4 backward (Float8QuantConfig E2M1_X2 backward): {err}")
+
+    want_grad = torch.is_grad_enabled() and (a.requires_grad or b.requires_grad)
+    return FP8GemmTensorMXFP4BwdFunction.apply(a, b, config, *forward_cast_args(scaling_state), want_grad)
+
+
 def gemm_fp8(
     a: Union[torch.Tensor, QuantizedTensor, QuantizedTensorPair],
     b: Union[torch.Tensor, QuantizedTensor, QuantizedTensorPair],
@@ -1070,7 +1247,10 @@ def gemm_fp8(
             ``ScalingStrategy.DELAYED`` config and rejected otherwise, made for the config's
             format. Its scales cast ``a``, ``b`` and the output gradient once each is ready
             (the casts are dynamic until then), and the casts record their amaxes in it for
-            the recipe's next ``step()``. ``a`` and ``b`` must be plain tensors.
+            the recipe's next ``step()``. ``a`` and ``b`` must be plain tensors. With an MXFP4
+            backward the output gradient is not cast in FP8 and the state must be a
+            ``ForwardDelayedScalingState`` (``make_forward_state``), which holds the input
+            and the weight scale only.
 
     Returns:
         torch.Tensor: Output matrix with shape (M, N)
@@ -1086,11 +1266,11 @@ def gemm_fp8(
         - E5M2
 
     MXFP4 backward (``config.dgrad_format == config.wgrad_format == Format.E2M1_X2``, gfx950): the
-    MXFP4 recipe follows the forward granularity, and only MX_BLOCKWISE has one for now. There the forward
-    stays MXFP8, and dgrad / wgrad run as ``gemm_fp4``'s MXFP4 GEMMs with its recipes
+    MXFP4 recipe follows the forward granularity, and only MX_BLOCKWISE and TENSORWISE (below) have one for now.
+    With MX_BLOCKWISE the forward stays MXFP8, and dgrad / wgrad run as ``gemm_fp4``'s MXFP4 GEMMs with its recipes
     (16-point RHT on the wgrad columns, 2-D weight blocks, optional gradient stochastic rounding),
     configured by ``config.fp4_backward``. Only the MXFP4 column copies are saved for backward.
-    Constraints of this mode: operands are plain, contiguous bfloat16 / float16 tensors (not ``QuantizedTensor``,
+    Constraints of the MX_BLOCKWISE mode: operands are plain, contiguous bfloat16 / float16 tensors (not ``QuantizedTensor``,
     and no float32 as the all-MXFP8 path takes; a non-contiguous operand raises from the
     quantizer (``ValueError`` here, ``AssertionError`` in ``gemm_fp4``) and is not copied, unlike in the
     all-MXFP8 path), N a multiple of 32
@@ -1113,13 +1293,23 @@ def gemm_fp8(
     ``fuse_bgrad_accum_pattern="megatron"`` a weight that has ``requires_grad=False`` is still flagged
     ``grad_added_to_main_grad`` in forward, and its ``main_grad`` is no longer accumulated into.
 
-    torch.compile: a TENSORWISE call, and an MX_BLOCKWISE call off gfx1250 with bf16 / fp16
+    MXFP4 backward on a TENSORWISE forward (``Float8QuantConfig`` allows it with ``ScalingStrategy.DELAYED``, E4M3 and the
+    default ``fp4_backward`` only): the forward is a tensorwise E4M3 GEMM cast with the scales of a
+    ``ForwardDelayedScalingState`` (``scaling_state=``, made with ``primus_turbo.pytorch.core.make_forward_state``), and
+    the backward is the "h16_all" recipe: the output gradient, the weight and the activation each rotated with the
+    16-point Hadamard along their contraction axis, 1x32 blocks, E8M0 scales, round to nearest, in two FlyDSL MXFP4 GEMMs.
+    Plain bf16 ``a [M, K]`` by ``b [N, K]`` (``trans_a=False``, ``trans_b=True``), a bf16 output, gfx950, N and K
+    multiples of 256 and any M of at least 1 (zero-padded to 256 rows inside), no ``fuse_bgrad_accum_pattern``. The
+    forward GEMM is FlyDSL unless ``config.default_backend`` names another backend. A call whose operand is not yet ready
+    casts it dynamically and records its amax, as a DELAYED call does.
+
+    torch.compile: a TENSORWISE call (with an MXFP4 backward too), and an MX_BLOCKWISE call off gfx1250 with bf16 / fp16
     operands and output, on plain tensors and without ``fuse_bgrad_accum_pattern``, is traced
-    into the caller's graph, with an MXFP4 backward too unless it rounds stochastically. Every
+    into the caller's graph, the MX_BLOCKWISE one with an MXFP4 backward too unless it rounds stochastically. Every
     other call (other granularities, gfx1250 MX, MX on other operand or output dtypes,
     ``QuantizedTensor`` / ``QuantizedTensorPair`` inputs, fused gradient accumulation, an MXFP4
-    backward with stochastic rounding) runs outside it, as a graph break. A DELAYED call is
-    traced with its state's tensors as graph inputs; its operands turning ready is a recompile,
+    backward with stochastic rounding) runs outside it, as a graph break. A
+    DELAYED call is traced with its state's tensors as graph inputs; its operands turning ready is a recompile,
     normally one, at the first recipe step.
 
     Example::
@@ -1139,6 +1329,13 @@ def gemm_fp8(
     """
     if config is None:
         config = Float8QuantConfig()
+    if config.mxfp4_backward() and config.granularity == ScalingGranularity.TENSORWISE:
+        # The one TENSORWISE forward with an MXFP4 backward (``Float8QuantConfig`` allows it with DELAYED scaling only):
+        # its own function and state, not the all-FP8 ``FP8GemmTensorFunction`` below, whose backward would cast the
+        # output gradient in FP8.
+        return _gemm_fp8_mxfp4_h16(
+            a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern, scaling_state
+        )
     plain_operands = not isinstance(a, (QuantizedTensor, QuantizedTensorPair)) and not isinstance(
         b, (QuantizedTensor, QuantizedTensorPair)
     )
