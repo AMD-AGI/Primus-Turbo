@@ -331,9 +331,15 @@ def unshuffle_mxfp8(x: torch.Tensor, scale_inv: torch.Tensor, recipe: Optional[S
 _MXFP8_DUAL_FLYDSL_OUT_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
+def flydsl_dual_runs() -> bool:
+    """Whether the FlyDSL dual quantizes (``flydsl_mxfp8_dual``, ``flydsl_mxfp4_dual``) run on this host's GPU: on
+    CDNA4, not on gfx1250. True on a host without a GPU, where a traced call may come from."""
+    return not (torch.cuda.is_available() and is_gfx1250())
+
+
 def check_flydsl_mxfp8_dual(x, out_dtype):
     """Raises ``ValueError`` for operands ``flydsl_mxfp8_dual`` does not take. Also answers for fake and meta tensors."""
-    if torch.cuda.is_available() and is_gfx1250():  # a traced call may come from a host without a GPU
+    if not flydsl_dual_runs():
         raise ValueError(
             "quantize_mxfp8_dual_flydsl_impl: the FlyDSL dual quantize runs on CDNA4, not gfx1250"
         )
@@ -543,7 +549,7 @@ def mxfp4_dual_extents(R, C):
 
 def check_flydsl_mxfp4_dual(x, out_dtype):
     """Raises ``ValueError`` for operands ``flydsl_mxfp4_dual`` does not take. Also answers for fake and meta tensors."""
-    if torch.cuda.is_available() and is_gfx1250():  # a traced call may come from a host without a GPU
+    if not flydsl_dual_runs():
         raise ValueError(
             "quantize_mxfp4_dual_flydsl_impl: the FlyDSL dual quantize runs on CDNA4, not gfx1250"
         )

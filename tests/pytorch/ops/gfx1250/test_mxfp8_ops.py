@@ -162,9 +162,9 @@ def test_cached_weight():
 
 
 @on_gfx1250
-def test_direct_path(monkeypatch):
-    """An eager MX linear calls the FlyDSL GEMM directly (no torch.library custom op, no dispatcher) and records it
-    as a dispatch; a pinned FP8 GEMM backend goes through the dispatcher. The same bits either way."""
+def test_custom_ops_and_dispatcher(monkeypatch):
+    """An eager MX linear runs its three GEMMs through the custom ops and the dispatcher, which records gfx1250's
+    MXFP8 Cell as the default, the accumulating wgrad included; a pinned FP8 GEMM backend runs the same bits."""
     x, w, dy = _dense_data(512, 1536, 1024)
 
     def run(fuse=None):
@@ -180,8 +180,9 @@ def test_direct_path(monkeypatch):
         real = getattr(gemm_fp8_mod, name)
         monkeypatch.setattr(gemm_fp8_mod, name, lambda *a, real=real, **k: calls.append(1) or real(*a, **k))
     reset_dispatch_report()
-    direct = run() + run("megatron")
-    assert not calls, "the eager MX linear went through the custom ops"
+    default = run() + run("megatron")
+    assert len(calls) == 6, "fwd, dgrad and wgrad through the custom ops, twice"
+    # FlyDSL as the ops' default backend, the accumulating wgrad included: not a fallback from another one
     assert dispatch_report() == [
         {
             "dispatcher": "GEMMFP8KernelDispatcher",
@@ -193,15 +194,37 @@ def test_direct_path(monkeypatch):
     ]
     GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, PrecisionType.FP8)
     pinned = run() + run("megatron")
-    assert len(calls) == 6, "a pinned backend goes through the dispatcher (fwd, dgrad, wgrad; twice)"
-    GlobalBackendManager.reset()
-    monkeypatch.setattr(gemm_fp8_mod, "mx1250_gemm_direct", lambda *a, **k: None)
-    reset_dispatch_report()
-    dispatched = run() + run("megatron")
-    # FlyDSL as the ops' default backend, the accumulating wgrad included: not a fallback from another one
-    assert {(row["backend"], row["source"]) for row in dispatch_report()} == {("FLYDSL", "default")}
-    for a, b, c in zip(direct, pinned, dispatched):
-        assert torch.equal(a, b) and torch.equal(a, c)
+    for a, b in zip(default, pinned):
+        assert torch.equal(a, b)
+
+
+@on_gfx1250
+def test_wgrad_first_write_stores(first_write):
+    """After the consumer's ``begin_step`` the fused wgrad's first write replaces an fp32 main_grad, whatever it
+    held, with the bits of an add into zeros, and is logged as a first-write slice; the next one accumulates.
+    Without a consumer every write accumulates."""
+    x, w, dy = _dense_data(512, 768, 384)
+
+    def write(main_grad):
+        wg = torch.nn.Parameter(w.clone())
+        wg.main_grad, wg.grad_added_to_main_grad = main_grad, False
+        kw = dict(trans_b=True, out_dtype=BF16, config=MX, fuse_bgrad_accum_pattern="megatron")
+        gemm_fp8(x, wg, **kw).backward(dy)
+
+    once = torch.zeros(w.shape, dtype=torch.float32, device="cuda")
+    write(once)
+    twice = once.clone()
+    write(twice)
+    main_grad = torch.full_like(once, float("nan"))
+    write(main_grad)  # no consumer: added to the NaNs
+    assert main_grad.isnan().all()
+    first_write.begin_step()
+    write(main_grad)
+    assert torch.equal(main_grad, once)
+    write(main_grad)
+    assert torch.equal(main_grad, twice)
+    first_write.begin_step()
+    assert (main_grad.data_ptr(), main_grad.numel(), main_grad.dtype) in first_write.first_write_slices()
 
 
 # ------------------------------------------------------------------------------------ wgrad into main_grad (beta=1)
@@ -465,6 +488,13 @@ def test_gfx1250_view_refused(arch):
         ("gfx1250", False, None, dict(offset=1), False),  # not 16-byte aligned
         ("gfx1250", False, dict(backend=BackendType.FLYDSL), {}, True),
         ("gfx1250", False, dict(backend=BackendType.TRITON), {}, False),  # no other backend adds there
+        (
+            "gfx1250",
+            False,
+            dict(backend=None, auto_tune=True),
+            {},
+            True,
+        ),  # the dense tuner times on a scratch out
         ("gfx1250", True, dict(backend=None, auto_tune=True), {}, False),  # the tuner would add, many times
         ("gfx950", False, None, {}, False),  # answered for gfx1250 only
     ],
@@ -529,25 +559,51 @@ def test_gfx1250_backends_take_mx(arch):
         assert len(raw) == len(layout) and sum(r != q for r, q in zip(raw, layout)) == 1, (name, raw, layout)
 
 
-def test_direct_path_bumps_version(arch, monkeypatch):
-    """The direct kernel call's write into ``out`` is one mutation to autograd, as the custom op's is."""
-    arch("gfx1250")
-    outs = []
-    entries = []
+@pytest.mark.parametrize(
+    "name, choice, want",
+    [
+        ("gfx1250", None, "block16"),
+        ("gfx1250", dict(backend=BackendType.FLYDSL, auto_tune=True), "block16"),
+        ("gfx1250", dict(backend=BackendType.TRITON), "row_major"),  # no Cell of it runs MXFP8 there
+        ("gfx1250", dict(kernel="gemm/gfx1250/mxfp8_nt_tdm_flydsl"), "block16"),
+        ("gfx1250", dict(kernel="gemm/gfx1250/fp8_tensorwise_persistent_triton"), "row_major"),  # not MXFP8
+        ("gfx950", None, "row_major"),  # hipBLASLt
+        ("gfx950", dict(backend=BackendType.TURBO), "row_major"),  # its Cell's manifest names no other format
+    ],
+)
+def test_mxfp8_operand_format(arch, monkeypatch, name, choice, want):
+    """What a front end quantizes MXFP8 operands into: the operand format of the Cell that the GEMM runs for what
+    the user set, row-major where a library runs it."""
+    arch(name)
+    if choice is not None:
+        choice = BackendChoice(**choice)
+        monkeypatch.setattr(
+            GlobalBackendManager, "get_gemm_backend", classmethod(lambda cls, precision: choice)
+        )
+    assert gemm_dispatch.mxfp8_operand_format(0) == want
 
-    def entry(kernel_id, layout):
-        entries.append(kernel_id)
-        return lambda a, sa, b, sb, out, **form: outs.append(out)
 
-    monkeypatch.setattr(dispatch_cells, "cell_entry", entry)
-    operands = _mx_operands(torch.float8_e4m3fn, packed=True)
-    buffer = torch.zeros(64 * 32)
-    main_grad = buffer.view(64, 32)
-    assert gemm_fp8_mod.mx1250_gemm_direct(*operands, BF16) is outs[0] and buffer._version == 0
-    assert (tuple(outs[0].shape), outs[0].dtype) == ((64, 32), BF16)
-    assert gemm_fp8_mod.mx1250_gemm_direct(*operands, BF16, main_grad) is main_grad
-    assert (main_grad._version, buffer._version) == (1, 1)
-    assert set(entries) == {"gemm/gfx1250/mxfp8_nt_tdm_flydsl"}  # the Cell that defaults/gfx1250.py names
+@on_gfx1250
+def test_a_call_that_may_store_is_worded_with_out_replaced(monkeypatch):
+    """``gemm_fp8_add(may_store=True)`` runs the Cell with ``out`` replaced, the harness's default write, and says
+    so; the next accumulation of the same kind is worded with ``write="add"`` again (the kinds the dispatcher keeps
+    its choices by tell the two apart)."""
+    monkeypatch.setattr(gemm_fp8_kernels.GEMMFP8KernelDispatcher, "_chosen", {})
+    ran = []
+    monkeypatch.setattr(
+        dispatch_cells,
+        "_entry",
+        lambda kernel_id, layout: lambda *operands, **form: ran.append((kernel_id, form)),
+    )
+    a, sa, b, sb = _mx_operands(torch.float8_e4m3fn, packed=True)
+    main_grad, mx = torch.zeros(64, 32, device="cuda"), ScalingGranularity.MX_BLOCKWISE
+
+    def add(**kw):
+        return gemm_dispatch.gemm_fp8_add(a, sa, False, b, sb, True, BF16, False, mx, main_grad, **kw)
+
+    assert [add(may_store=True), add(), add(may_store=True), add()] == [True, False, True, False]
+    kernel, stored = "gemm/gfx1250/mxfp8_nt_tdm_flydsl", {"operand_format": "block16"}
+    assert ran == [(kernel, stored), (kernel, {**stored, "write": "add"})] * 2
 
 
 class _Recorder:
@@ -622,15 +678,11 @@ def test_gfx1250_ops_refuse_up_front(arch, monkeypatch):
             call()
 
     dense = dict(trans_b=True, out_dtype=BF16, config=MX, fuse_bgrad_accum_pattern="megatron")
-    # a main_grad at an element offset into a flat gradient buffer (data_ptr % 16 = 4); then an aligned one under a
-    # per-op auto-tune request, whose tuner would run the accumulation on main_grad
-    for offset in (1, 0):
-        p = _param(*w.shape, offset=offset)
-        with pytest.raises(NotImplementedError, match="main_grad that is bf16 or fp32"):
-            gemm_fp8(x, p, **dense)
-        assert not p.grad_added_to_main_grad, "the weight was marked before the check"
-        for grouped in (False, True):
-            _pin(monkeypatch, None, grouped, auto_tune=True)
+    # a main_grad at an element offset into a flat gradient buffer (data_ptr % 16 = 4)
+    p = _param(*w.shape, offset=1)
+    with pytest.raises(NotImplementedError, match="main_grad that is bf16 or fp32"):
+        gemm_fp8(x, p, **dense)
+    assert not p.grad_added_to_main_grad, "the weight was marked before the check"
 
 
 def test_other_archs_keep_upstream_path(arch, monkeypatch):
@@ -644,7 +696,6 @@ def test_other_archs_keep_upstream_path(arch, monkeypatch):
         gemm_fp8_mod,
         {"quantize_mxfp8_impl": 4},
         gemm_fp8_impl=lambda *a, **k: _empty(64, 64),
-        mx1250_gemm_direct=_never("the gfx1250 direct path ran"),
     )
     square = _empty(64, 64).requires_grad_(), _empty(64, 64).requires_grad_()
     gemm_fp8(*square, trans_b=True, out_dtype=BF16, config=MX).backward(_empty(64, 64))
