@@ -31,8 +31,8 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     ScalingStrategy,
 )
-from primus_turbo.pytorch.ops.gemm import aiter_gemm, defaults, dispatch, fp6
-from primus_turbo.pytorch.ops.gemm.fp6 import _validate_blobs
+from primus_turbo.kernels.gemm import dispatch_aiter as aiter_gemm, defaults, dispatch, dispatch_fp6 as fp6
+from primus_turbo.kernels.gemm.dispatch_fp6 import _validate_blobs
 from primus_turbo.pytorch.ops.gemm_fp6 import _gemm_fp6_out, gemm_fp6, gemm_fp6_impl, gemm_fp6_out_impl
 from primus_turbo.pytorch.ops.quantization_fp6 import (
     quantize_mxfp6_col,

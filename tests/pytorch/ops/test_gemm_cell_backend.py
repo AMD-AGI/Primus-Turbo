@@ -23,7 +23,7 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.ops.gemm import gemm_accum_impl
-from primus_turbo.pytorch.ops.gemm.bf16 import (
+from primus_turbo.kernels.gemm.dispatch_bf16 import (
     _GEMM_BACKENDS,
     CELLS,
     GEMMHipBLASLtBackend,

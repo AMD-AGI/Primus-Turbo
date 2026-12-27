@@ -19,7 +19,7 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.core.low_precision import Float4QuantConfig
-from primus_turbo.pytorch.ops.gemm import dispatch, fp4
+from primus_turbo.kernels.gemm import dispatch, dispatch_fp4 as fp4
 from primus_turbo.pytorch.ops.gemm_fp4 import _config_backend, _preferred, gemm_fp4
 from tests.pytorch.ops.determinism_helper import require_mxfp4
 

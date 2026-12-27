@@ -25,7 +25,7 @@ from primus_turbo.pytorch.core.low_precision import (
     float8_e4m3,
 )
 from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8
-from primus_turbo.pytorch.ops.gemm import dispatch, fp4, fp6, fp8
+from primus_turbo.kernels.gemm import dispatch, dispatch_fp4 as fp4, dispatch_fp6 as fp6, dispatch_fp8 as fp8
 
 BF16 = torch.bfloat16
 TENSORWISE, ROWWISE = ScalingGranularity.TENSORWISE, ScalingGranularity.ROWWISE

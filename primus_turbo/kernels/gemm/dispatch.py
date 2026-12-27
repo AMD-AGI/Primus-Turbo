@@ -8,12 +8,12 @@
 
 ::
 
-    turbo.ops.gemm(a, b, ...)                 autograd.py          what is computed, forward and backward
-      torch op primus_turbo::gemm_impl        autograd.py          one node of a compiled graph
-        dispatch.gemm(...)                    this file            the call as a request: its arguments by name
+    turbo.ops.gemm(a, b, ...)                 pytorch/ops/gemm/autograd.py   what is computed, forward and backward
+      torch op primus_turbo::gemm_impl        pytorch/ops/gemm/autograd.py   one node of a compiled graph
+        dispatch.gemm(...)                    this file                      the call as a request: its arguments by name
           _run(dispatcher, default, precision, request)
-            dispatcher.choose(...)            -> Choice            which implementation, and why
-            dispatcher.run(choice, request)                        records it, then executes it
+            dispatcher.choose(...)            -> Choice                      which implementation, and why
+            dispatcher.run(choice, request)                                  records it, then executes it
 
 :func:`_run` is the one way from a call to a kernel, for every precision. Without auto-tune, a call is checked against
 the contracts of the Cells once per kind (the dispatcher's ``make_key``): later calls of that kind run what the first
@@ -32,8 +32,8 @@ The ``Choice`` has the implementation (``impl``), its ``backend``, its ``kernel`
 report names is what ran.
 
 What the implementations of a precision are, and what each of them takes, is in the file of the precision:
-``bf16.py`` (bf16, fp16, fp32), ``fp8.py`` (FP8, MXFP8), ``fp6.py`` (MXFP6) and ``fp4.py`` (MXFP4). ``README.md`` follows
-one call from end to end.
+``dispatch_bf16.py`` (bf16, fp16, fp32), ``dispatch_fp8.py`` (FP8, MXFP8), ``dispatch_fp6.py`` (MXFP6) and
+``dispatch_fp4.py`` (MXFP4). ``pytorch/ops/gemm/README.md`` follows one call from end to end.
 """
 
 import functools
@@ -49,11 +49,11 @@ from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels._cell import OPERAND_FORMAT, CellError
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher
-from primus_turbo.pytorch.ops.gemm import defaults, fp4, fp6, fp8
-from primus_turbo.pytorch.ops.gemm.bf16 import GEMMKernelDispatcher
-from primus_turbo.pytorch.ops.gemm.fp4 import GEMMFP4KernelDispatcher
-from primus_turbo.pytorch.ops.gemm.fp6 import GEMMFP6KernelDispatcher
-from primus_turbo.pytorch.ops.gemm.fp8 import GEMMFP8KernelDispatcher
+from primus_turbo.kernels.gemm import defaults, dispatch_fp4 as fp4, dispatch_fp6 as fp6, dispatch_fp8 as fp8
+from primus_turbo.kernels.gemm.dispatch_bf16 import GEMMKernelDispatcher
+from primus_turbo.kernels.gemm.dispatch_fp4 import GEMMFP4KernelDispatcher
+from primus_turbo.kernels.gemm.dispatch_fp6 import GEMMFP6KernelDispatcher
+from primus_turbo.kernels.gemm.dispatch_fp8 import GEMMFP8KernelDispatcher
 
 __all__ = [
     "adds_mx_into",

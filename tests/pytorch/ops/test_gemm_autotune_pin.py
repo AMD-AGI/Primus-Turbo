@@ -26,9 +26,9 @@ from primus_turbo.pytorch.core.backend import (
     dispatch_report,
     reset_dispatch_report,
 )
-from primus_turbo.pytorch.ops.gemm import bf16 as dispatch
+from primus_turbo.kernels.gemm import dispatch_bf16 as dispatch
 from primus_turbo.pytorch.ops.gemm import gemm_accum_impl
-from primus_turbo.pytorch.ops.gemm.bf16 import CELLS
+from primus_turbo.kernels.gemm.dispatch_bf16 import CELLS
 
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)

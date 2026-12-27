@@ -23,9 +23,9 @@ from primus_turbo.kernels._dispatch import (
     TuneCache,
     written_buffer_key,
 )
-from primus_turbo.pytorch.ops.gemm import defaults
-from primus_turbo.pytorch.ops.gemm.aiter_gemm import aiter_gemm_a4w4
-from primus_turbo.pytorch.ops.gemm.request import get_gemm_logical_shape
+from primus_turbo.kernels.gemm import defaults
+from primus_turbo.kernels.gemm.dispatch_aiter import aiter_gemm_a4w4
+from primus_turbo.kernels.gemm.dispatch_request import get_gemm_logical_shape
 
 __all__ = ["FP4_GEMM_MAX_OUT_BYTES", "GEMMFP4KernelDispatcher", "contract_of", "fp4_gemm_out_fits"]
 

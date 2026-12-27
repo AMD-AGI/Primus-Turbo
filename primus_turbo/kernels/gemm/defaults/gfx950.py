@@ -6,7 +6,7 @@
 
 """The defaults of the dense GEMM on gfx950."""
 
-from primus_turbo.pytorch.ops.gemm.defaults import (
+from primus_turbo.kernels.gemm.defaults import (
     BACKEND,
     LIBRARIES,
     DefaultCell,

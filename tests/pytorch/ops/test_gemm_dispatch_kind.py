@@ -15,7 +15,7 @@ from primus_turbo.common.backend import BackendType, GlobalBackendManager, Preci
 from primus_turbo.common.device import arch_of
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.pytorch.core.backend import dispatch_report, reset_dispatch_report
-from primus_turbo.pytorch.ops.gemm import bf16, defaults, dispatch
+from primus_turbo.kernels.gemm import dispatch_bf16 as bf16, defaults, dispatch
 
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)

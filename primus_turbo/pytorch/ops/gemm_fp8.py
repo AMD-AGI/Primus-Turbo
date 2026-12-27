@@ -24,10 +24,10 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensorPair,
     check_quantized_tensor,
 )
-from primus_turbo.pytorch.ops.gemm import dispatch
-from primus_turbo.pytorch.ops.gemm.fp4 import FP4_GEMM_MAX_OUT_BYTES
-from primus_turbo.pytorch.ops.gemm.fp8 import prefers_nt
-from primus_turbo.pytorch.ops.gemm.request import get_gemm_logical_shape
+from primus_turbo.kernels.gemm import dispatch
+from primus_turbo.kernels.gemm.dispatch_fp4 import FP4_GEMM_MAX_OUT_BYTES
+from primus_turbo.kernels.gemm.dispatch_fp8 import prefers_nt
+from primus_turbo.kernels.gemm.dispatch_request import get_gemm_logical_shape
 from primus_turbo.pytorch.ops.gemm_fp4 import _FP4_RECIPES, _config_backend, _fp4_mx_backward, _preferred
 from primus_turbo.pytorch.ops.quantization import (
     quantize_fp8,

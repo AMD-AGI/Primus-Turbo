@@ -28,7 +28,7 @@ from primus_turbo.pytorch.core.backend import (
     reset_dispatch_report,
 )
 from primus_turbo.pytorch.ops.gemm import gemm_accum_impl
-from primus_turbo.pytorch.ops.gemm.bf16 import GEMMKernelDispatcher
+from primus_turbo.kernels.gemm.dispatch_bf16 import GEMMKernelDispatcher
 
 if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
     pytest.skip("needs two GPUs", allow_module_level=True)

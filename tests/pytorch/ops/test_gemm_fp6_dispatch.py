@@ -29,9 +29,9 @@ from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScalingGranularity,
 )
-from primus_turbo.pytorch.ops.gemm import aiter_gemm, defaults, fp6
-from primus_turbo.pytorch.ops.gemm.dispatch import gemm_fp6, gemm_fp6_into
-from primus_turbo.pytorch.ops.gemm.fp6 import GEMMFP6AITERBackend, GEMMFP6KernelDispatcher
+from primus_turbo.kernels.gemm import dispatch_aiter as aiter_gemm, defaults, dispatch_fp6 as fp6
+from primus_turbo.kernels.gemm.dispatch import gemm_fp6, gemm_fp6_into
+from primus_turbo.kernels.gemm.dispatch_fp6 import GEMMFP6AITERBackend, GEMMFP6KernelDispatcher
 from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6_impl, gemm_fp6_out_impl
 
 MX = ScalingGranularity.MX_BLOCKWISE

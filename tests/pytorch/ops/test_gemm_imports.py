@@ -33,8 +33,8 @@ import importlib, pickle
 import primus_turbo.pytorch as turbo
 from primus_turbo.pytorch.ops import gemm as from_ops
 from primus_turbo.pytorch.ops.gemm import GemmFunction, gemm, gemm_accum_impl, gemm_impl, gemm_impl_meta
-from primus_turbo.pytorch.ops.gemm import dispatch
-from primus_turbo.pytorch.ops.gemm.bf16 import GEMMKernelDispatcher
+from primus_turbo.kernels.gemm import dispatch
+from primus_turbo.kernels.gemm.dispatch_bf16 import GEMMKernelDispatcher
 import primus_turbo.pytorch.ops.gemm as by_attribute
 
 assert isinstance(gemm, types.FunctionType) and gemm.__name__ == "gemm"
@@ -42,7 +42,7 @@ assert gemm is from_ops is turbo.ops.gemm is by_attribute
 assert pickle.loads(pickle.dumps(gemm)) is gemm
 package = sys.modules["primus_turbo.pytorch.ops.gemm"]
 assert importlib.import_module("primus_turbo.pytorch.ops.gemm") is package
-assert package.gemm is gemm and package.dispatch is dispatch and isinstance(dispatch, types.ModuleType)
+assert package.gemm is gemm and package.autograd.dispatch is dispatch and isinstance(dispatch, types.ModuleType)
 assert all(isinstance(getattr(turbo.ops, name), types.FunctionType) for name in ("gemm_fp8", "gemm_fp6", "gemm_fp4"))
 schema = torch.ops.primus_turbo.gemm_impl.default._schema
 assert str(schema) == (
@@ -70,10 +70,11 @@ def _run(code):
         f"import {_GEMM}",
         f"from {_GEMM} import gemm",
         f"from {_GEMM} import *",
-        f"from {_GEMM} import dispatch",
+        f"from {_GEMM} import autograd",
+        f"import {_GEMM}.autograd",
         *(
-            f"import {_GEMM}.{name}"
-            for name in ("autograd", "dispatch", "request", "bf16", "fp8", "fp6", "fp4")
+            f"import primus_turbo.kernels.gemm.{name}"
+            for name in ("dispatch", "dispatch_request", "dispatch_bf16", "dispatch_fp8", "dispatch_fp6", "dispatch_fp4")
         ),
         "import primus_turbo.pytorch.ops.utils",
         "from primus_turbo.pytorch.ops.gemm_fp8 import gemm_fp8",
@@ -88,12 +89,14 @@ def test_the_function_and_the_package_whatever_is_imported_first(first):
 
 
 def test_the_kernels_side_does_not_load_the_pytorch_front_end():
-    """What the grouped GEMM, JAX and the harnesses share with the dense GEMM is below ``primus_turbo.pytorch``."""
+    """The operators' dispatch, and what JAX and the harnesses share with them, are below ``primus_turbo.pytorch``."""
     modules = [
         "common.mxfp8",
         "kernels._dispatch",
         "kernels._dispatch_cells",
         "kernels.gemm._harness.gemm",
+        "kernels.gemm.dispatch",
+        "kernels.gemm.dispatch_aiter",
         "kernels.grouped_gemm._harness",
         "kernels.grouped_gemm.dispatch",
         "kernels.grouped_gemm.dispatch_fp8",
@@ -103,6 +106,6 @@ def test_the_kernels_side_does_not_load_the_pytorch_front_end():
     assert _run(f"{_GFX950}\n{imports}\n{loaded}").strip() == "[]"
 
 
-def test_the_old_modules_are_gone():
-    left = sorted(p.name for p in (_ROOT / "primus_turbo" / "kernels" / "gemm").iterdir())
-    assert not [name for name in left if name.startswith("dispatch")]
+def test_the_front_end_package_holds_the_operator_only():
+    left = sorted(p.name for p in (_ROOT / "primus_turbo" / "pytorch" / "ops" / "gemm").glob("*.py"))
+    assert left == ["__init__.py", "autograd.py"]

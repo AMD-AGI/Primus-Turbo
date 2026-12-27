@@ -31,7 +31,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
 )
 from primus_turbo.pytorch.core.utils import is_gfx950
-from primus_turbo.pytorch.ops.gemm import defaults, dispatch, fp4, fp6
+from primus_turbo.kernels.gemm import defaults, dispatch, dispatch_fp4 as fp4, dispatch_fp6 as fp6
 from primus_turbo.pytorch.ops.gemm_fp6 import (
     _gemm_fp6_out,
     gemm_fp6_impl,
