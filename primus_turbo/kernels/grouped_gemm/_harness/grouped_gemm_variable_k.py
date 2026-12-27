@@ -19,7 +19,8 @@ group and is known on the GPU only. ``out`` is preallocated, contiguous and star
 bytes. Enqueued on torch's current stream, not synchronized.
 
 The forms of a call are ``TAKES``, the default of each field first. A Cell lists in ``takes`` of its manifest
-what it runs, refuses the rest with ``ValueError``, and is checked and recorded form by form:
+what it runs, refuses the rest with ``ValueError``, has the arguments for what it lists and no others, and is
+checked and recorded form by form:
 
 ``write``    ``overwrite``: every element of ``out`` is replaced, a group without rows gives zeros;
              ``add``: ``out = round(out + fp32 product)``, rounded once, a group without rows adds nothing
@@ -31,7 +32,10 @@ what it runs, refuses the rest with ``ValueError``, and is checked and recorded 
 What a form allows for some shapes only is the Cell's ``supports``, whose request names the form.
 
 Every check runs all splits of ``_groups.py``, and ``ragged`` once more with padding rows that hold NaN.
-The constants below are literals: ``python -m primus_turbo.kernels check`` reads them.
+The evidence of every Cell includes the shapes of ``REQUIRED`` in the first form it takes, and those of
+``REQUIRED_FORMS`` in the others, as far as the Cell takes them. The constants below are literals:
+``python -m primus_turbo.kernels check`` reads them, and holds the manifests and the entries of the Cells
+to them.
 """
 
 import functools
@@ -39,6 +43,7 @@ import functools
 from primus_turbo.kernels.grouped_gemm._harness import _groups
 
 FIELDS = ("g", "m", "n", "k")  # groups, rows and columns of one group's out, rows of a and b
+OPERANDS = ("a", "b", "group_offs", "group_lens", "out")
 LAYOUTS = {
     "TN": {"a": ("k", "m"), "b": ("k", "n")},
 }
@@ -50,6 +55,9 @@ TAKES = {
     "cap_cu": (False, True),
 }
 CAP_CU = 32  # the limit a check gives a kernel that honours one
+# (g, m, n, k): whole tiles; m and n inside a tile; a long contraction into a small out; many short groups
+REQUIRED = ((8, 2048, 1024, 4096), (5, 1000, 776, 3000), (4, 256, 256, 65536), (32, 4096, 2048, 512))
+REQUIRED_FORMS = ((8, 2048, 1024, 4096), (5, 1000, 776, 3000))
 PROTOCOL = {
     "name": "grouped-gemm-latency-v1",
     "warmup_calls": 5,

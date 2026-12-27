@@ -26,10 +26,7 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
 
 from primus_turbo import kernels  # noqa: E402
 from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm as harness  # noqa: E402
-from primus_turbo.kernels.grouped_gemm.gfx950.bf16_nn_grouped_m_flydsl.src.entry import (  # noqa: E402
-    grouped_gemm_nn,
-    grouped_gemm_nn_into,
-)
+from primus_turbo.kernels.grouped_gemm.gfx950.bf16_nn_grouped_m_flydsl.src.entry import run  # noqa: E402
 
 BF16 = torch.bfloat16
 G_HI, M_HI, N_HI, K_HI = 1024, 4194304, 65536, 16384  # the claimed range; from 1, n from 2, k from 128
@@ -70,33 +67,33 @@ def inputs(shape, **kwargs):
 
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
 def test_matches_the_reference(shape):
-    assert_right(grouped_gemm_nn, shape)
+    assert_right(run, shape)
 
 
 @pytest.mark.parametrize("n", (600, 512 + 40, 512 + 100, 768))
 def test_fp16(n):
-    assert_right(grouped_gemm_nn, (6, 1500, n, 896), "fp16")
+    assert_right(run, (6, 1500, n, 896), "fp16")
 
 
 @pytest.mark.parametrize("precision", harness.PRECISIONS)
 @pytest.mark.parametrize("cap_cu", (1, 32, 100000))
 def test_capped_to_some_cus(cap_cu, precision):
     """Persistent workgroups, one of them that computes everything, and more than the GPU has CUs."""
-    fn = functools.partial(grouped_gemm_nn_into, cap_cu=cap_cu)
+    fn = functools.partial(run, cap_cu=cap_cu)
     for n in (256, 300, 360, 600):
         assert_right(fn, (5, 1900, n, 256), precision)
 
 
 def test_large_weights():
     """One group's b above 24 MiB, where the order of the tiles changes."""
-    assert_right(grouped_gemm_nn, (3, 3000, 4096, 4096))
+    assert_right(run, (3, 3000, 4096, 4096))
 
 
 def test_repeats_bit_for_bit():
     operands = inputs((8, 5000, 1000, 1024), split="skewed")
     outs = [torch.zeros((5000, 1000), dtype=BF16, device="cuda") for _ in range(4)]
     for out in outs:
-        grouped_gemm_nn(*operands, out)
+        run(*operands, out)
     for out in outs[1:]:
         assert torch.equal(out.view(torch.int16), outs[0].view(torch.int16))
 
@@ -104,9 +101,9 @@ def test_repeats_bit_for_bit():
 def test_no_rows():
     a, b, offs = inputs((3, 60, 48, 256))
     offs = torch.zeros_like(offs)
-    grouped_gemm_nn(a[:0], b, offs, torch.empty((0, 48), dtype=BF16, device="cuda"))
+    run(a[:0], b, offs, torch.empty((0, 48), dtype=BF16, device="cuda"))
     out = torch.full((60, 48), 7.0, dtype=BF16, device="cuda")
-    grouped_gemm_nn(a, b, offs, out)  # rows that no group covers
+    run(a, b, offs, out)  # rows that no group covers
     torch.cuda.synchronize()
     assert (out == 7.0).all()
 
@@ -114,12 +111,12 @@ def test_no_rows():
 def test_operands_aligned_to_4_bytes():
     a, b, offs = inputs((3, 700, 600, 256))
     want, got = (torch.zeros((700, 600), dtype=BF16, device="cuda") for _ in range(2))
-    grouped_gemm_nn(a, b, offs, want)
+    run(a, b, offs, want)
     moved = []
     for x in (a, b):
         room = torch.zeros(x.numel() + 2, dtype=BF16, device="cuda")
         moved.append(room[2:].view(x.shape).copy_(x))
-    grouped_gemm_nn(*moved, offs, got)
+    run(*moved, offs, got)
     assert torch.equal(got, want)
 
 
@@ -127,11 +124,11 @@ def test_replays_in_a_graph():
     """A captured call reads the offsets again at each replay: the groups may be cut differently."""
     operands, others = (inputs((8, 3000, 600, 512), split=split) for split in ("ragged", "skewed"))
     got, want = (torch.zeros((3000, 600), dtype=BF16, device="cuda") for _ in range(2))
-    grouped_gemm_nn(*operands, got)  # compiles, which a capture cannot
+    run(*operands, got)  # compiles, which a capture cannot
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        grouped_gemm_nn(*operands, got)
-    grouped_gemm_nn(*others, want)
+        run(*operands, got)
+    run(*others, want)
     for tensor, other in zip(operands, others):
         tensor.copy_(other)
     got.zero_()
@@ -145,7 +142,7 @@ def test_runs_on_every_gpu():
         pytest.skip("needs two visible GPUs")
     for index in (0, 1, 0):
         with torch.cuda.device(index):
-            assert_right(grouped_gemm_nn, (3, 300, 520, 256), device=f"cuda:{index}")
+            assert_right(run, (3, 300, 520, 256), device=f"cuda:{index}")
 
 
 def test_refuses_what_is_outside_the_contract():
@@ -176,7 +173,7 @@ def test_refuses_what_is_outside_the_contract():
     refused["an odd n"] = (a, odd, offs, torch.full((256, 47), 7.0, dtype=BF16, device="cuda"))
     for what, operands in refused.items():
         with pytest.raises(ValueError):
-            grouped_gemm_nn(*operands)
+            run(*operands)
             pytest.fail(f"accepted {what}")
         torch.cuda.synchronize()
         assert (operands[-1] == 7.0).all(), f"wrote to the output of {what}"
@@ -187,7 +184,7 @@ def test_supports_agrees_with_the_kernel():
     for shape in ((3, 256, 48, 256), (1, 1, 2, 128), (3, 256, 48, 160), (3, 256, 47, 128)):
         request = kernels.request(cell, dict(zip("gmnk", shape)), "NN")
         try:
-            grouped_gemm_nn(*inputs(shape), torch.empty(shape[1:3], dtype=BF16, device="cuda"))
+            run(*inputs(shape), torch.empty(shape[1:3], dtype=BF16, device="cuda"))
             taken = True
         except ValueError:
             taken = False

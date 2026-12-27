@@ -43,8 +43,9 @@ contract, and names it with `harness` (by default `grouped_gemm`). What decides 
 What they have in common is in `_groups.py`: the splits of the rows that every check runs (balanced, ragged,
 skewed, empty groups, a single group), the guarded output, the verdict per group, the timing protocol.
 
-**Forms.** The variable-K harness of bf16 / fp16 defines the forms of a call in `TAKES`: `write` (overwrite or
-add), `out` (the dtype of the operands or fp32), `trans_c`, `cap_cu`. A Cell has one entry, `run`, and lists what
+**Forms.** The harnesses of bf16 / fp16 define the forms of a call in `TAKES`: grouped-M `cap_cu`; variable-K
+`write` (overwrite or add), `out` (the dtype of the operands or fp32), `trans_c`, `cap_cu`. A Cell has one entry,
+`run`, with the arguments its harness lists for the forms it takes (`OPERANDS`, then those), and lists what
 it takes beside the default under `takes` in its manifest; `bench` checks every form it lists on `FORM_SHAPES` of
 its `bench.py`, and with `--record` the evidence of each is on its own. A condition on the shape in some form is
 the Cell's `supports`, whose request names the form. The dispatch ([`dispatch_cells.py`](dispatch_cells.py)) tries

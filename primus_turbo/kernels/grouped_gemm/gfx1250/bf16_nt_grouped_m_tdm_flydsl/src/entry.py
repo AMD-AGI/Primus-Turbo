@@ -11,7 +11,7 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""``grouped_gemm_nt``, the entry of grouped_gemm/gfx1250/bf16_nt_grouped_m_tdm_flydsl: checks, configuration, compilation and
+"""``run``, the entry of grouped_gemm/gfx1250/bf16_nt_grouped_m_tdm_flydsl: checks, configuration, compilation and
 launch. See ``contract`` in the manifest."""
 
 import functools
@@ -102,7 +102,7 @@ def takes(m: int, n: int, k: int, g: int) -> bool:
     return _refusal(m, n, k, g) is None
 
 
-def grouped_gemm_nt(a: torch.Tensor, b: torch.Tensor, group_offs: torch.Tensor, out: torch.Tensor) -> None:
+def run(a: torch.Tensor, b: torch.Tensor, group_offs: torch.Tensor, out: torch.Tensor) -> None:
     """``out[rows of g] = a[rows of g] @ b[g].T`` in bf16 or fp16 (fp32 accumulation) on torch's current stream."""
     if a.dim() != 2 or b.dim() != 3 or b.shape[2] != a.shape[1]:
         raise ValueError(f"a is [m, k] and b [g, n, k], got {tuple(a.shape)} and {tuple(b.shape)}")

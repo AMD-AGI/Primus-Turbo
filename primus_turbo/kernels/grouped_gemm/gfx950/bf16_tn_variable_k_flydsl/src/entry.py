@@ -76,14 +76,11 @@ def run(
     group_lens: torch.Tensor,
     out: torch.Tensor,
     *,
-    write: str = "overwrite",
     trans_c: bool = False,
     cap_cu: int = 0,
 ) -> None:
     """The harness's call: ``out[i] = a[rows of i].T @ b[rows of i]``. ``trans_c``: ``out`` is [g, n, m], each
     product transposed; ``cap_cu`` > 0 occupies at most that many CUs."""
-    if write != "overwrite":
-        raise ValueError(f"this kernel overwrites out, it does not {write}")
     _check(a, b, group_offs, group_lens, out, trans_c)
     m, n, g = a.shape[1], b.shape[1], group_lens.numel()
     if a.shape[0] == 0:

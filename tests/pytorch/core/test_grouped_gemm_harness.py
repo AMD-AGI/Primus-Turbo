@@ -39,7 +39,7 @@ def _slices(out, products, add=False):
 
 
 def _gm(layout="NT"):
-    return lambda a, b, offs, out: _rows(out, offs, gm.reference(a, b, offs, layout))
+    return lambda a, b, offs, out, cap_cu=0: _rows(out, offs, gm.reference(a, b, offs, layout))
 
 
 def _mx(*args):
@@ -73,8 +73,18 @@ def test_splits(name, g):
 @pytest.mark.parametrize("layout", gm.LAYOUTS)
 @pytest.mark.parametrize("precision", gm.PRECISIONS)
 def test_grouped_m_accepts_a_correct_kernel(layout, precision):
-    result = gm.check(_gm(layout), SHAPE, layout, precision)
-    assert result["status"] == "pass" and result["observations"]["bitwise_repeatable"], result
+    for values in itertools.product(*gm.TAKES.values()):
+        result = gm.check(_gm(layout), SHAPE, layout, precision, form=dict(zip(gm.TAKES, values)))
+        assert result["status"] == "pass" and result["observations"]["bitwise_repeatable"], (values, result)
+
+
+def test_the_entry_of_a_grouped_m_cell_is_told_the_form():
+    """Nothing for the default one, so a baseline that knows no forms is called as before."""
+    assert gm.arguments() == gm.arguments({"cap_cu": False}) == {}
+    assert gm.arguments({"cap_cu": True}) == {"cap_cu": gm.CAP_CU}
+    for unknown in ({"write": "add"}, {"cap_cu": 8}):
+        with pytest.raises(ValueError, match="no form"):
+            gm.arguments(unknown)
 
 
 @pytest.mark.parametrize("precision", vk.PRECISIONS)
@@ -143,6 +153,7 @@ COMMON = {
 }
 HARNESSES = {
     "grouped_m": (gm.check, _gm(), SHAPE),
+    "grouped_m_capped": (functools.partial(gm.check, form={"cap_cu": True}), _gm(), SHAPE),
     "variable_k": (vk.check, _vk, VK_SHAPE),
     "variable_k_add": (functools.partial(vk.check, form={"write": "add"}), _vk, VK_SHAPE),
     "variable_k_transposed": (functools.partial(vk.check, form={"trans_c": True}), _vk, VK_SHAPE),

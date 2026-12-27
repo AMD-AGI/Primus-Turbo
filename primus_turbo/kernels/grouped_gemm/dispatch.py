@@ -480,16 +480,12 @@ class GroupedGEMMFlyDSLBackend(KernelBackend):
         schedule: str = "static",
         **kwargs,
     ) -> torch.Tensor:
-        layout = "NT" if trans_b else "NN"
-        entry = cell_module(_flydsl_cell(a, layout), "entry")
-        offs = int64(group_offs)
+        entry = cell_module(_flydsl_cell(a, "NT" if trans_b else "NN"), "entry")
         out = torch.empty((a.shape[0], b.shape[1] if trans_b else b.shape[2]), dtype=a.dtype, device=a.device)
-        if arch_of(a.device.index) == "gfx950":
-            run = entry.grouped_gemm_nt_into if trans_b else entry.grouped_gemm_nn_into
-            run(a.contiguous(), b.contiguous(), offs, out, cap_cu=cap_cu(num_cu, a.device))
-        elif a.shape[0]:
-            run = entry.grouped_gemm_nt if trans_b else entry.grouped_gemm_nn
-            run(a, b, offs, out)
+        if a.shape[0]:
+            limit = cap_cu(num_cu, a.device)
+            more = {"cap_cu": limit} if limit else {}
+            entry.run(a.contiguous(), b.contiguous(), int64(group_offs), out, **more)
         return out
 
 

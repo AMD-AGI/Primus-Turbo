@@ -127,7 +127,7 @@ gemm_nt(a, w, out_fp32, write="add")                  # a form the manifest list
 | public operator, autograd | `primus_turbo/pytorch/ops/grouped_gemm.py` |
 | the operator's entry, and its default backend | `grouped_gemm` and `_default` in `primus_turbo/kernels/grouped_gemm/dispatch.py` |
 | the backend that takes the call | `GroupedGEMMFlyDSLBackend` in the same file; its table `FLYDSL_CELLS` names the Cell of each architecture |
-| the Cell it runs | `grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`, entry `src/entry.py:grouped_gemm_nt_into` |
+| the Cell it runs | `grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`, entry `src/entry.py:run` |
 | the kernel and the shapes it takes | the Cell's `src/kernel.py` and `src/supports.py` |
 | its tests | the Cell's `tests/test_correctness.py`: `python -m primus_turbo.kernels test grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl` |
 | its benchmark | the Cell's `benchmark/bench.py`: `python -m primus_turbo.kernels bench grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl` |
