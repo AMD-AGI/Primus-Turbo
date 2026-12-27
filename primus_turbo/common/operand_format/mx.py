@@ -18,12 +18,16 @@ An operand is FP8 codes ``[rows, k]`` with one E8M0 scale per row and ``MX_BLOCK
                the elements ``128 t + 32 j`` to ``128 t + 32 j + 31``. The codes start at a multiple of
                ``ALIGNMENT`` bytes; their storage holds the whole last block, whose rows past ``rows`` mean nothing,
                and ``SLACK`` more bytes that a kernel may read and does not rely on.
+``b_k_blocked``  the operands of a grouped GEMM whose weights come as gfx950's quantizer of expert weights writes
+               them (``quant_mxfp8_raw_batched(..., kblk=True)``): ``a`` and every scale as in ``row_major``; the
+               codes of ``b``, one ``[rows, k]`` per group, each stored ``[k / 128, rows, 128]``, ``k`` a multiple
+               of ``K_STEP``.
 
 The quantizers of gfx1250 (``common/flydsl/quantization/gfx1250``) allocate what they write themselves, with the same
 ``SLACK``; a test holds them to this module. Importing it imports no framework.
 """
 
-ROW_MAJOR, BLOCK16 = "row_major", "block16"
+ROW_MAJOR, BLOCK16, B_K_BLOCKED = "row_major", "block16", "b_k_blocked"
 
 MX_BLOCK = 32  # elements along k that share a scale
 K_STEP = 128  # k of a packed operand is a multiple of it
@@ -88,6 +92,25 @@ def unpack_scales(scales, rows: int):
     groups, steps, _, per_step = scales.shape
     plain = scales.view(torch.uint8).transpose(1, 2).reshape(groups * SCALE_ROWS, steps * per_step)
     return plain[:rows].contiguous().view(scales.dtype)
+
+
+def pack_k_blocked(codes):
+    """Row-major codes ``[*groups, rows, k]`` with each ``[rows, k]`` stored ``[k / 128, rows, 128]``, as ``b`` of
+    ``b_k_blocked`` has them: a contiguous tensor of the same shape and dtype."""
+    import torch
+
+    *groups, rows, k = codes.shape
+    blocks = codes.view(torch.uint8).view(*groups, rows, k // K_STEP, K_STEP).transpose(-3, -2)
+    return blocks.contiguous().view(*groups, rows, k).view(codes.dtype)
+
+
+def unpack_k_blocked(codes):
+    """The codes ``[*groups, rows, k]`` of ``b`` of ``b_k_blocked`` in row-major order."""
+    import torch
+
+    *groups, rows, k = codes.shape
+    blocks = codes.view(torch.uint8).view(*groups, k // K_STEP, rows, K_STEP).transpose(-3, -2)
+    return blocks.reshape(*groups, rows, k).view(codes.dtype)
 
 
 def is_block16(a, a_scale, b, b_scale, batch: tuple = ()) -> bool:
