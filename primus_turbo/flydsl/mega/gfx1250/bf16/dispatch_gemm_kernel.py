@@ -83,7 +83,8 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
 from primus_turbo.flydsl.utils.buffer_ops import create_buffer_resource_from_addr
 
 _DISPATCH_TDM = envs.PRIMUS_TURBO_MEGA_DISPATCH_TDM
-_XCD_BAND = envs.PRIMUS_TURBO_MEGA_XCD_BAND
+# GEMM tiles each XCD takes per XCD round (the grouped GEMM's xcd_band).
+_XCD_BAND = 16
 
 
 def _addr(p):
