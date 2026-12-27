@@ -53,6 +53,16 @@ the wordings of a call in turn: a Cell without `trans_c` gets the operands excha
 where it may gets the call as an addition. MXFP8 variable-K has not moved yet: there, accumulating into `out` is a
 second entry, judged by `check_accumulate`.
 
+## Which Cell runs a call
+
+The dispatch words a call of bf16 / fp16 in the terms of its harness ([`dispatch_cells.py`](dispatch_cells.py));
+how Cells are then chosen, timed and pinned is the same for every operator
+([`_dispatch_cells.py`](../_dispatch_cells.py)). A Cell is a candidate of auto-tune, and can be pinned
+(`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`), by its directory alone; its `results.jsonl` is not read.
+What a backend runs when nobody asks for anything else is in [`defaults/<arch>.py`](defaults/__init__.py), data
+only: making a Cell the default is a line there, in a PR of its own. MXFP8 has not moved yet: its dispatch is
+`dispatch_fp8.py`.
+
 ## Configurations
 
 A Cell with tuned shapes keeps its table and the rule that resolves a shape to a row in

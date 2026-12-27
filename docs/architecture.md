@@ -37,7 +37,7 @@ Every source file has one owner, and it is changed in its owner's directory:
 | a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
 | source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
 | registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
-| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `kernels/<operator>/dispatch*.py`, with its defaults as data in `kernels/<operator>/defaults/<arch>.py` (the dense GEMM so far) |
+| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `kernels/<operator>/dispatch*.py`, with its defaults as data in `kernels/<operator>/defaults/<arch>.py` (the dense and the bf16 grouped GEMM so far) |
 | the public API, autograd, what a gradient is written to | the front end: `pytorch/ops`, `pytorch/modules`, `jax/lax` |
 
 There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,
@@ -126,7 +126,8 @@ gemm_nt(a, w, out_fp32, write="add")                  # a form the manifest list
 |---|---|
 | public operator, autograd | `primus_turbo/pytorch/ops/grouped_gemm.py` |
 | the operator's entry, and its default backend | `grouped_gemm` and `_default` in `primus_turbo/kernels/grouped_gemm/dispatch.py` |
-| the backend that takes the call | `GroupedGEMMFlyDSLBackend` in the same file; its table `FLYDSL_CELLS` names the Cell of each architecture |
+| the call in the words of the harness | `GROUPED_M` in `primus_turbo/kernels/grouped_gemm/dispatch_cells.py` |
+| the Cell the FlyDSL backend runs by default | `primus_turbo/kernels/grouped_gemm/defaults/gfx950.py`, data only |
 | the Cell it runs | `grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`, entry `src/entry.py:run` |
 | the kernel and the shapes it takes | the Cell's `src/kernel.py` and `src/supports.py` |
 | its tests | the Cell's `tests/test_correctness.py`: `python -m primus_turbo.kernels test grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl` |

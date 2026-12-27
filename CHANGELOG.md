@@ -125,6 +125,12 @@ The entries after this section are of `main`; the operators of the branch are in
   backend. Without auto-tune a call is checked against the contracts once per kind (the dispatcher's `make_key`): later
   calls of that kind run what the first was given, a refusal of the Cell has the call checked again, and
   `GlobalBackendManager.reset()` and `set_kernel_cells()` forget what was kept. The time per call is that of before.
+- The bf16 / fp16 grouped GEMM's dispatch names no architecture and no Cell either: its defaults are data in
+  `primus_turbo/kernels/grouped_gemm/defaults/<arch>.py`, and the FLYDSL backend of the forward and the gradient of
+  `a` is its Cells, like that of the gradient of the weights. Its auto-tune times every grouped-M Cell that takes a
+  call and keeps the winners on disk (`grouped_gemm.json`), a grouped-M Cell can be pinned by its ID, and the report
+  names the CK and hipBLASLt kernels `legacy/ck` and `legacy/hipblaslt`. On gfx1250, operands that are not
+  contiguous are copied for the Cells instead of going to hipBLASLt. `FLYDSL_CELLS` and `cell_module` are gone.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

@@ -19,8 +19,6 @@ and no architecture.
 """
 
 import contextlib
-import functools
-import importlib
 
 import torch
 
@@ -43,7 +41,13 @@ from primus_turbo.kernels._dispatch import (
 )
 from primus_turbo.kernels._dispatch_cells import CellDispatcher, cell_of, kernel_cells
 from primus_turbo.kernels.gemm import dispatch as dense
-from primus_turbo.kernels.grouped_gemm.dispatch_cells import VARIABLE_K, cap_cu, int64, signature
+from primus_turbo.kernels.grouped_gemm import defaults
+from primus_turbo.kernels.grouped_gemm.dispatch_cells import (
+    GROUPED_M,
+    VARIABLE_K,
+    grouped_m_signature,
+    signature,
+)
 
 __all__ = [
     "group_offs_from_lens",
@@ -55,32 +59,16 @@ __all__ = [
 
 # ---- which kernel by default ----
 
-# The Kernel Cells of the FLYDSL backend, by architecture and layout. To put another Cell into production, name
-# it here; for NT and NN, when its entry takes other arguments, the call in the backend below changes with it.
-FLYDSL_CELLS = {
-    "gfx950": {
-        "NT": "grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl",
-        "NN": "grouped_gemm/gfx950/bf16_nn_grouped_m_flydsl",
-        "TN": "grouped_gemm/gfx950/bf16_tn_variable_k_flydsl",
-    },
-    "gfx1250": {
-        "NT": "grouped_gemm/gfx1250/bf16_nt_grouped_m_tdm_flydsl",
-        "NN": "grouped_gemm/gfx1250/bf16_nn_grouped_m_tdm_flydsl",
-        "TN": "grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl",
-    },
-}
 
-
-def _default(a: torch.Tensor, schedule: str, accumulate: bool = False) -> BackendChoice:
-    """The default backend: the FlyDSL Cells where the architecture has them, CK elsewhere. An accumulating call is
-    hipBLASLt's where the architecture's Cell does not accumulate, and ``schedule="work_steal"`` is CK's alone. A
-    call the default does not take falls back to the first backend that does."""
+def _default(a: torch.Tensor, schedule: str, contract: str, accumulate: bool = False) -> BackendChoice:
+    """The default backend of a contract on the GPU of ``a`` (``defaults/``), else the library's. An accumulating
+    call is the library's where the default backend's Cell does not accumulate, and ``schedule="work_steal"`` is CK's
+    alone. A call the default does not take falls back to the first backend that does."""
     arch = arch_of(a.device.index)
+    backend = defaults.of(arch).backend.get(contract)
     if schedule == "work_steal":
         backend = BackendType.CK
-    elif arch in FLYDSL_CELLS and (not accumulate or _default_adds(arch)):
-        backend = BackendType.FLYDSL
-    else:
+    elif backend is None or (accumulate and not _default_adds(arch)):
         backend = library_default(arch, accumulate)
     return BackendChoice(backend=backend)
 
@@ -92,9 +80,10 @@ def library_default(arch: str, accumulate: bool) -> BackendType:
 
 
 def _default_adds(arch: str) -> bool:
-    """Whether the default variable-K Cell of an architecture adds to ``out`` in its epilogue."""
-    kernel_id = FLYDSL_CELLS.get(arch, {}).get("TN")
-    return kernel_id is not None and "add" in cell_of(kernel_id).takes.get("write", ())
+    """Whether the default variable-K kernel of an architecture is a Cell that adds to ``out`` in its epilogue."""
+    backend = defaults.of(arch).backend.get(VARIABLE_K.harness)
+    found = None if backend is None else defaults.cell(arch, backend.name.lower(), VARIABLE_K.harness, "TN")
+    return found is not None and "add" in cell_of(found[0]).takes.get("write", ())
 
 
 def prefers_merged_writes(group_lens: torch.Tensor) -> bool:
@@ -146,6 +135,10 @@ def _num_cus(device: torch.device) -> int:
 
 
 class GroupedGEMMCKBackend(KernelBackend):
+    @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/ck"
+
     @staticmethod
     def can_handle(
         a: torch.Tensor,
@@ -315,6 +308,10 @@ HIPBLASLT_WAITS = True
 
 class GroupedGEMMHipblasltBackend(KernelBackend):
     @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/hipblaslt"
+
+    @staticmethod
     def can_handle(
         a: torch.Tensor,
         b: torch.Tensor,
@@ -411,88 +408,9 @@ class GroupedGEMMVariableKHipblasltBackend(KernelBackend):
         return False if inplace_add_to_out else out
 
 
-@functools.lru_cache(maxsize=None)
-def cell_module(kernel_id: str, module: str):
-    """``src/<module>.py`` of a Cell, imported at the first call. By its path: a manifest is not needed to run a Cell
-    (nor PyYAML)."""
-    return importlib.import_module(f"primus_turbo.kernels.{kernel_id.replace('/', '.')}.src.{module}")
-
-
-def _flydsl_cell(a: torch.Tensor, layout: str) -> str | None:
-    return FLYDSL_CELLS.get(arch_of(a.device.index), {}).get(layout)
-
-
-class GroupedGEMMFlyDSLBackend(KernelBackend):
-    """The grouped-M GEMM on the FlyDSL Kernel Cells of ``FLYDSL_CELLS``: NT (``b`` ``[G, N, K]``, the forward) and
-    NN (``b`` ``[G, K, N]``, the gradient of ``a``).
-
-    Tiles are cut per expert rather than on a global row-block grid, so neither the token count nor the per-expert
-    run lengths have to land on the tile boundary. The Cells of the two architectures (MFMA / wave64 / SRD on
-    gfx950, WMMA / wave32 / TDM on gfx1250) share the operand contract and nothing below that."""
-
-    @staticmethod
-    def kernel_id(a: torch.Tensor, trans_b: bool, **kwargs) -> str | None:
-        return _flydsl_cell(a, "NT" if trans_b else "NN")
-
-    @staticmethod
-    def can_handle(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        num_cu: int | None,
-        schedule: str = "static",
-        **kwargs,
-    ) -> bool:
-        cell = _flydsl_cell(a, "NT" if trans_b else "NN")
-        supported = cell is not None
-        # No work-stealing variant, and the grid is sized from the tile count, so a CU budget
-        # could only be ignored -- better to decline than to accept and not honour it.
-        supported &= schedule in _NON_WS_SUPPORTED_SCHEDULES
-        supported &= a.dim() == 2 and b.dim() == 3
-        # Both 16-bit float formats: same pipeline, the matrix instruction picks bf16 vs f16. Mixed
-        # operand types have none, so the pair has to agree.
-        supported &= a.dtype in _COMMON_SUPPORTED_DTYPES and b.dtype == a.dtype
-        supported &= not trans_a
-        if not supported:
-            return False
-        g, n, k = b.shape if trans_b else (b.shape[0], b.shape[2], b.shape[1])
-        if arch_of(a.device.index) == "gfx950":
-            # K in whole steps of 64, at least two, and, for NN, an even N.
-            return a.shape[1] >= 128 and cell_module(cell, "supports").fits(n, a.shape[1])
-        # gfx1250: the Cells have no CU budget, and TDM reads whole tiles straight out of the operands, so a
-        # non-contiguous view would be read as if it were packed. The rest (the multiples of K and, for NN, of N,
-        # and the shortest K) follows the tile the Cell picks for the shape: it is asked.
-        supported &= cap_cu(num_cu, a.device) == 0 and a.is_contiguous() and b.is_contiguous()
-        return supported and a.shape[1] == k and cell_module(cell, "entry").takes(max(1, a.shape[0]), n, k, g)
-
-    @staticmethod
-    def execute(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        num_cu: int | None,
-        schedule: str = "static",
-        **kwargs,
-    ) -> torch.Tensor:
-        entry = cell_module(_flydsl_cell(a, "NT" if trans_b else "NN"), "entry")
-        out = torch.empty((a.shape[0], b.shape[1] if trans_b else b.shape[2]), dtype=a.dtype, device=a.device)
-        if a.shape[0]:
-            limit = cap_cu(num_cu, a.device)
-            more = {"cap_cu": limit} if limit else {}
-            entry.run(a.contiguous(), b.contiguous(), int64(group_offs), out, **more)
-        return out
-
-
-# The variable-K GEMM on the Kernel Cells of its harness (``dispatch_cells.py``): by default the one of ``FLYDSL_CELLS``.
-GroupedGEMMVariableKFlyDSLBackend = VARIABLE_K.backend(
-    "flydsl", default=lambda arch: FLYDSL_CELLS.get(arch, {}).get("TN")
-)
+# The FlyDSL Kernel Cells of each harness (``dispatch_cells.py``); by default the one ``defaults/`` names.
+GroupedGEMMFlyDSLBackend = GROUPED_M.backend("flydsl")
+GroupedGEMMVariableKFlyDSLBackend = VARIABLE_K.backend("flydsl")
 
 
 # ---- the dispatchers ----
@@ -547,10 +465,14 @@ class GroupedDispatcher(AutoKernelDispatcher):
             return super().profile(backend, **kwargs)
 
 
-class GroupedGEMMKernelDispatcher(GroupedDispatcher):
+class GroupedGEMMKernelDispatcher(CellDispatcher, GroupedDispatcher):
+    _cells = GROUPED_M
+    _store = tune_store.TuneStore("grouped_gemm")
     _backends = {
-        BackendType.CK: BackendEntry(GroupedGEMMCKBackend),
-        BackendType.HIPBLASLT: BackendEntry(GroupedGEMMHipblasltBackend, autotune=False),
+        BackendType.CK: BackendEntry(GROUPED_M.backend("ck", GroupedGEMMCKBackend)),
+        BackendType.HIPBLASLT: BackendEntry(
+            GROUPED_M.backend("hipblaslt", GroupedGEMMHipblasltBackend), autotune=False
+        ),
         BackendType.FLYDSL: BackendEntry(GroupedGEMMFlyDSLBackend),
     }
     _cache = TuneCache(1024)
@@ -563,6 +485,10 @@ class GroupedGEMMKernelDispatcher(GroupedDispatcher):
         k = a.shape[0] if trans_a else a.shape[1]
         key = (bs, m, n, k, a.dtype, b.dtype, a.dtype, trans_a, trans_b, False)
         return (*key, *_conditions(a, b, num_cu, schedule))
+
+    @classmethod
+    def _signature(cls, kwargs, restrict):
+        return grouped_m_signature(restrict, **kwargs)
 
 
 class GroupedGEMMVariableKKernelDispatcher(CellDispatcher, GroupedDispatcher):
@@ -616,7 +542,7 @@ def _conditions(a, b, num_cu, schedule) -> tuple:
 # ---- the calls ----
 
 
-def _pinned(harness: str = "grouped_gemm") -> BackendChoice | None:
+def _pinned(harness: str) -> BackendChoice | None:
     """What the user pinned for the calls of a harness. The grouped-M and the variable-K GEMM share the setting, and no
     Cell runs both: a pinned Cell is that of the calls of its own harness, and the others go on as if nothing was."""
     pinned = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.BF16_FP16_FP32)
@@ -660,8 +586,8 @@ def grouped_gemm(
             return a.new_zeros(0, w.size(0) if trans_b else w.size(1))
         return dense.gemm(a, False, w, trans_b, a.dtype)
     out = GroupedGEMMKernelDispatcher.dispatch(
-        _default(a, schedule),
-        _pinned(),
+        _default(a, schedule, GROUPED_M.harness),
+        _pinned(GROUPED_M.harness),
         a=a,
         b=b,
         group_lens=group_lens,
@@ -691,7 +617,7 @@ def grouped_gemm_variable_k(
             return a.new_zeros(1, m, n)
         return dense.gemm(a, True, b, False, a.dtype, trans_c).unsqueeze(0)
     return GroupedGEMMVariableKKernelDispatcher.dispatch(
-        _default(a, schedule),
+        _default(a, schedule, VARIABLE_K.harness),
         _pinned(VARIABLE_K.harness),
         a=a,
         b=b,
@@ -728,7 +654,7 @@ def grouped_gemm_variable_k_into(
         return False
     pinned = _pinned(VARIABLE_K.harness)
     return GroupedGEMMVariableKKernelDispatcher.dispatch(
-        _default(a, schedule, accumulate=True),
+        _default(a, schedule, VARIABLE_K.harness, accumulate=True),
         pinned,
         a=a,
         b=b,

@@ -229,8 +229,9 @@ def test_make_graphed_callables_warms_up_and_captures_a_training_step(favour):
 
 
 @pytest.mark.parametrize("dispatcher", [GEMMFP8KernelDispatcher, GroupedGEMMKernelDispatcher])
-def test_a_captured_call_of_another_gemm_runs_the_winner_of_its_warm_up(favour, dispatcher):
+def test_a_captured_call_of_another_gemm_runs_the_winner_of_its_warm_up(favour, monkeypatch, dispatcher):
     """Every candidate wins once."""
+    monkeypatch.setenv("PRIMUS_TURBO_AUTOTUNE_CACHE", "off")  # each round times them all again
     group_lens = torch.tensor([100, 156, 200, 56], device="cuda")
     group_offs = torch.cat([group_lens.new_zeros(1), group_lens.cumsum(0)])
 
