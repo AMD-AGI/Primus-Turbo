@@ -51,6 +51,20 @@ def test_scales_in_groups_of_32_rows_and_4_k_blocks():
     assert mx.scale_shape(ROWS, K) == (ROWS, K // 32)
 
 
+def test_the_codes_of_k_blocked_weights_in_128_wide_blocks_of_k():
+    groups, rows, k = 2, ROWS, K
+    codes = torch.stack([_codes(rows, k) + g for g in range(groups)])
+    packed = mx.pack_k_blocked(codes.view(torch.float8_e5m2))
+    assert packed.shape == (groups, rows, k) and packed.dtype == torch.float8_e5m2 and packed.is_contiguous()
+    storage = packed.view(torch.uint8).reshape(-1)
+    for g in range(groups):
+        for r in range(rows):
+            for c in range(k):
+                at = g * rows * k + (c // 128) * rows * 128 + r * 128 + c % 128
+                assert int(storage[at]) == int(codes[g, r, c]), (g, r, c)
+    assert torch.equal(mx.unpack_k_blocked(packed).view(torch.uint8), codes)
+
+
 def test_a_call_in_block16():
     a = mx.pack_codes(_codes(ROWS, K).view(torch.float8_e4m3fn))
     b = mx.pack_codes(_codes(48, K).view(torch.float8_e4m3fn))

@@ -10,6 +10,7 @@ from typing import Any, Callable, NamedTuple, Optional, Tuple, Union
 
 import torch
 
+from primus_turbo.common.operand_format import mx
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
     MXFP4_PADDING_ALIGN_SIZE,
@@ -548,14 +549,12 @@ class QuantizedTensor(torch.Tensor):
     @property
     def k_blocked(self) -> bool:
         """``qdata`` keeps its [..., rows, cols] shape, but each [rows, cols] slab is stored
-        [cols / 128, rows, 128]. Only the FlyDSL MXFP8 grouped GEMM reads it this way."""
+        [cols / 128, rows, 128]: ``b`` of ``b_k_blocked`` (``common/operand_format/mx.py``). Only the FlyDSL
+        MXFP8 grouped GEMM reads it this way."""
         return self._k_blocked
 
     def _row_major_data(self) -> torch.Tensor:
-        if not self._k_blocked:
-            return self._data
-        *lead, rows, cols = self._data.shape
-        return self._data.view(*lead, cols // 128, rows, 128).transpose(-3, -2).reshape(*lead, rows, cols)
+        return mx.unpack_k_blocked(self._data) if self._k_blocked else self._data
 
     @torch.no_grad()
     def _grouped_dequantize(self) -> torch.Tensor:
