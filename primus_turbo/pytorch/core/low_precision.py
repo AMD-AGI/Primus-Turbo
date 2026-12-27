@@ -429,6 +429,45 @@ MXFP6_OPERAND_LAYOUTS = ("auto", "aiter", "tilescale")
 # The backends ``gemm_fp6`` registers: ``Float6QuantConfig.default_backend`` is one of them (another backend would plan
 # a layout and then always take the warned fallback).
 MXFP6_DEFAULT_BACKENDS = (BackendType.FLYDSL, BackendType.AITER, BackendType.FLYDSL_HYBRID)
+# Float6QuantConfig.fprop_weight_format values: the format of the weight in the forward GEMM. E2M3 (MXFP6, the default:
+# the A6W6 forward) or E2M1_X2 (MXFP4: the A6W4 forward, an E2M3 activation by an E2M1 weight).
+MXFP6_FPROP_WEIGHT_FORMATS = (Format.E2M3, Format.E2M1_X2)
+
+
+def mxfp6_fprop_is_a6w4(config: "Float6QuantConfig") -> bool:
+    """Whether ``config`` names the A6W4 forward (``fprop_weight_format=E2M1_X2``), after checking the fields that
+    recipe constrains: ``ValueError`` naming the field for a combination Turbo has no kernel for. Called by
+    ``Float6QuantConfig.__post_init__`` and again where a plan or an op is made (``mxfp6_linear_plan``,
+    ``mxfp6_a6w4_plan``): a config is a plain dataclass, and a field set after its construction is refused where it is
+    used. A function of the config's fields, so ``torch.compile`` traces it as it traces the plan.
+
+    A6W4 needs an MXFP4 backward (``dgrad_format == wgrad_format == E2M1_X2``: the recipe's backward is MXFP4 on the same
+    16-point Hadamard), the one operand layout its kernels write (``operand_layout="auto"``) and the FlyDSL kernels
+    (``default_backend`` ``None`` or ``FLYDSL``). The default, ``E2M3``, constrains nothing."""
+    weight_format = config.fprop_weight_format
+    if weight_format not in MXFP6_FPROP_WEIGHT_FORMATS:
+        raise ValueError(
+            f"Float6QuantConfig fprop_weight_format must be E2M3 or E2M1_X2, got {weight_format}"
+        )
+    if weight_format == Format.E2M3:
+        return False
+    for name in ("dgrad_format", "wgrad_format"):
+        if getattr(config, name) != Format.E2M1_X2:
+            raise ValueError(
+                f"Float6QuantConfig {name} must be E2M1_X2 for the A6W4 forward (fprop_weight_format=E2M1_X2), "
+                f"whose backward is MXFP4, got {getattr(config, name)}"
+            )
+    if config.operand_layout != "auto":
+        raise ValueError(
+            "Float6QuantConfig operand_layout must be 'auto' for the A6W4 forward (fprop_weight_format=E2M1_X2): its "
+            f"kernels read the one layout their packers write, got {config.operand_layout!r}"
+        )
+    if config.default_backend not in (None, BackendType.FLYDSL):
+        raise ValueError(
+            "Float6QuantConfig default_backend must be None or FLYDSL for the A6W4 forward "
+            f"(fprop_weight_format=E2M1_X2): its GEMMs are FlyDSL kernels, got {config.default_backend!r}"
+        )
+    return True
 
 
 @dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument
@@ -447,6 +486,24 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     the forward stays MXFP6. A backward GEMM whose shape the FlyDSL MXFP4 GEMM tiles narrower than 256 x 256 runs in
     MXFP6 instead, with a one-time warning. Only the FLYDSL MXFP4 GEMM reads those directions: with the MXFP4 GEMM
     backend set explicitly to another backend (e.g. ``PRIMUS_TURBO_GEMM_BACKEND=fp4:hipblaslt``), ``E2M1_X2`` raises.
+
+    ``fprop_weight_format``: the format of the weight in the forward GEMM (``MXFP6_FPROP_WEIGHT_FORMATS``). ``E2M3``
+    (the default) is the A6W6 forward. ``E2M1_X2`` is the A6W4 forward: an E2M3 activation (``format``) by an E2M1 weight,
+    both rotated with the 16-point Hadamard along K (the rotation cancels in the product) and scaled per 1x32 block, and
+    an MXFP4 backward on the same rotation. The Hadamard size is part of the recipe, not a field. A6W4 requires
+    ``dgrad_format == wgrad_format == E2M1_X2``, ``operand_layout="auto"`` and ``default_backend`` ``None`` or
+    ``FLYDSL``; any other combination raises ``ValueError`` naming the field, when the config is made and again when
+    ``gemm_fp6`` plans it (there is no fallback to A6W6: it would change the numerics). ``gemm_fp6`` runs it on its own
+    custom ops (``primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl``), for ``a [M, K]`` by a ``[N, K]`` weight
+    (``trans_a=False``, ``trans_b=True``) in bf16 on gfx950 with N a multiple of 256, K of 1024 and any M. The default
+    changes nothing: the A6W6 path, its ops, plans and dispatch report are the ones of a config without the field.
+    ``mlp_fp6`` and ``mlp_proj_fp6`` run it too (their own ops: fc1's GEMM writing the activation's packs from its epilogue,
+    and the out-projection as one GEMM over its whole input width); ``mxfp6_linear_plan`` has no A6W4 forward and raises
+    naming the field, which the ops that run the recipe never reach (they plan with ``mxfp6_a6w4_plan``). The backward GEMMs of
+    A6W4 are FlyDSL kernels, as its forward is: they pin FLYDSL, so the process-wide autotune does not apply to them and
+    an explicit MXFP4 GEMM backend setting for another backend raises in the plan. ``fprop_weight_format`` is
+    experimental: the A6W4 forward serves one training recipe so far (Flux, selected from Primus YAML), and the field
+    and the ops behind it may change.
 
     ``operand_layout``: the byte layout the packers write for each MXFP6 GEMM, and so which kernels can read it
     (``MXFP6_OPERAND_LAYOUTS``). ``"aiter"``: AITER's A6W6 blob, read by every backend. ``"tilescale"``: the
@@ -478,6 +535,7 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
     wgrad_format: Format = Format.E2M3
     operand_layout: str = "auto"
     default_backend: Optional[BackendType] = None
+    fprop_weight_format: Format = Format.E2M3
 
     def __fx_repr__(self) -> Tuple[str, dict]:
         return _quant_config_fx_repr(self)
@@ -514,6 +572,7 @@ class Float6QuantConfig(metaclass=_OpaqueMeta):
                 f"Float6QuantConfig default_backend must be None or one of "
                 f"{[b.name for b in MXFP6_DEFAULT_BACKENDS]}, got {self.default_backend!r}"
             )
+        mxfp6_fprop_is_a6w4(self)
 
     def mxfp6_scaling(self) -> bool:
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0

@@ -142,6 +142,15 @@ std::vector<at::Tensor> quantize_mxfp6_dual(const at::Tensor input, const int64_
                                             const int64_t col_layout);
 std::vector<at::Tensor> quantize_mxfp6_dual_meta(const at::Tensor input, const int64_t row_layout,
                                                  const int64_t col_layout);
+// Dual pack into caller-provided plane buffers: the C0 and C1 planes of the MXFP6 role-B forward
+// codes, the forward scale slab, and the MXFP4 role-B dgrad codes and scale slab, for a [M, N]
+// input of whole 256-row tiles.
+void quantize_mxfp6_dual_out(const at::Tensor input, at::Tensor row_c0, at::Tensor row_c1,
+                             at::Tensor row_scale, at::Tensor col_packed, at::Tensor col_scale,
+                             const int64_t row_layout, const int64_t col_layout);
+void quantize_mxfp6_dual_out_meta(const at::Tensor input, at::Tensor row_c0, at::Tensor row_c1,
+                                  at::Tensor row_scale, at::Tensor col_packed, at::Tensor col_scale,
+                                  const int64_t row_layout, const int64_t col_layout);
 // Dual pack of prologue(input), prologue 0 identity, 1 bias + GELU, 2 bias + GELU backward (the
 // only one reading aux, the incoming gradient). Returns the four blobs, each direction in its
 // layout as for quantize_mxfp6_dual, and the column-sum partials ([mxfp6_col_sum_rows(M), N]
@@ -185,6 +194,18 @@ std::vector<at::Tensor> quantize_mxfp6_qk_norm_rope_bwd_meta(
     const at::Tensor cos, const at::Tensor sin, const at::Tensor wq, const at::Tensor wk,
     const at::Tensor rstd_q, const at::Tensor rstd_k, const bool want_col_sum,
     const int64_t row_layout, const int64_t col_layout, const bool rotary_interleaved);
+// Dual pack of the joined operand [x0 | prologue(x1, aux, bias)]: two launches writing one set of
+// blobs, byte for byte what packing the contiguous matrix would write (tilescale layouts, both
+// widths multiples of 256). Inputs may be row-strided views. Returns the four blobs and the
+// column-sum partials of x1's leg (empty unless want_col_sum).
+std::vector<at::Tensor> quantize_mxfp6_joined_dual(
+    const at::Tensor x0, const at::Tensor x1, const c10::optional<at::Tensor> aux1,
+    const c10::optional<at::Tensor> bias1, const int64_t prologue1, const bool want_col_sum1,
+    const int64_t row_layout, const int64_t col_layout);
+std::vector<at::Tensor> quantize_mxfp6_joined_dual_meta(
+    const at::Tensor x0, const at::Tensor x1, const c10::optional<at::Tensor> aux1,
+    const c10::optional<at::Tensor> bias1, const int64_t prologue1, const bool want_col_sum1,
+    const int64_t row_layout, const int64_t col_layout);
 #endif // BUILD_MXFP6_BACKEND
 
 std::vector<at::Tensor> quantize_mxfp4(const at::Tensor input, const at::ScalarType dest_dtype,

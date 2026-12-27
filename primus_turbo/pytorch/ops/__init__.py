@@ -30,9 +30,13 @@ from .grouped_gemm import *
 from .grouped_gemm_fp4 import *
 from .grouped_gemm_fp8 import *
 from .grouped_mlp_fp4 import grouped_mlp_fp4
+from .linear_act_fp6 import linear_act_fp6
+from .linear_main_grad import linear_main_grad
 from .mlp_fp4 import mlp_fp4
 from .mlp_fp6 import mlp_fp6
+from .mlp_proj_fp6 import mlp_proj_fp6
 from .moe import *
+from .mxfp6_prequant import MXFP6PrequantizedWeight, mxfp6_prequant_payloads, mxfp6_prequant_unsupported
 from .normalization import *
 from .quantization import *
 from .rope import *
