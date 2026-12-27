@@ -525,6 +525,8 @@ def _mx_operands(dtype, packed, k=384, groups=()):
 def test_gfx1250_backends_take_mx(arch):
     """Which backends take an MXFP8 GEMM on gfx1250: FlyDSL alone, and only the operands in its MX GEMM
     layout; no backend takes raw operands."""
+    if float8_e4m3 is not torch.float8_e4m3fn:
+        pytest.skip("gfx1250's E4M3 is not this process's, and the dispatch knows a format by its dtype")
     arch("gfx1250")
     mx, offs = ScalingGranularity.MX_BLOCKWISE, torch.tensor([0, 32, 64])
     keys = {}  # dispatcher -> its tune-cache key per layout
