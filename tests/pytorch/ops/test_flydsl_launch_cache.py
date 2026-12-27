@@ -8,13 +8,13 @@
 the trace bakes in, and no direct ``@flyc.jit`` call on a cache hit.
 
 The FlyDSL-backed GELU, adaLN, flex attention and DiT q/k norm + RoPE backward ops launch through it too:
-calling a ``@flyc.jit``
-function directly re-traces its Python body on every call (about 8-35 ms of host time per op call on
-gfx950), however warm the kernel cache is. Their tests check that each op's launcher has a compiled object after its
-first call and that repeating the call with the same shapes adds none; the autotuned QKV RoPE and SwiGLU
-launchers are checked the same way through ``deep_ep.launch_cache.run_autotuned``."""
+calling a ``@flyc.jit`` function directly re-traces its Python body on every call (about 8-35 ms of host time
+per op call on gfx950), however warm the kernel cache is. Their tests check that each op's launcher has a
+compiled object after its first call and that repeating the call with the same shapes adds none; the autotuned
+QKV RoPE and SwiGLU launchers are checked the same way through ``deep_ep.launch_cache.run_autotuned``."""
 
 import functools
+import inspect
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -305,30 +305,49 @@ def test_dit_qk_norm_rope_backward_uses_cached_launch(direct_calls):
         assert torch.equal(a, b)
 
 
-def test_dit_qk_norm_rope_bwd_launch_hands_its_launcher_to_run_launcher(monkeypatch):
+@pytest.mark.parametrize("nseg", [1, 2])
+def test_dit_qk_norm_rope_bwd_launch_hands_its_launcher_to_run_launcher(monkeypatch, nseg):
     """Any GPU arch will do (the module needs one to import, this test does not use it): the launch is one
-    ``run_launcher`` call with ``_build()``'s launcher and the source tensor, and ``H``, ``NSEG``, ``n_tok0``,
-    ``s_out``, ``eps`` and ``stream`` as keywords."""
+    ``run_launcher`` call with ``_build()``'s launcher and no keywords, so that no launch pays for a signature
+    bind. After the launcher come all of its parameters, in its order: tensors and the stream as the objects
+    passed in, scalars by value and type (``n_tok1`` and ``s_src1`` are 0 for one stream)."""
     seen = []
-    launcher = object()
-    monkeypatch.setattr(dit_qk_norm_rope_kernel, "_build", lambda: launcher)
     monkeypatch.setattr(launch_cache, "run_launcher", lambda *args, **kwargs: seen.append((args, kwargs)))
-    H, D, S = 16, dit_qk_norm_rope_kernel.D, 256
-    z = functools.partial(torch.zeros, dtype=torch.bfloat16)
-    src, w = z(1, S, 3 * H * D), z(D)
-    lay = dict(TS=3 * H * D, HS=3 * D, QO=0, KO=D, VO=2 * D, NB=1, SB=0, segs=[(S, S)])
+    launcher = dit_qk_norm_rope_kernel._build()
+
+    def distinct(n):  # n tensors, no two the same object, so that a swapped pair of arguments is seen
+        return [torch.zeros(1) for _ in range(n)]
+
+    src, dsrc, bias, w = distinct(2), distinct(2), distinct(2), distinct(4)
+    dq, dk, dv, cos, sin, part = distinct(6)
+    stream = object()
+    layout = dict(TS=3, HS=5, QO=7, KO=11, VO=13, NB=17, SB=0, segs=[(256, 19), (512, 23)][:nseg])
     dit_qk_norm_rope_kernel.dit_qk_norm_rope_bwd_launch(
-        [src], [z(1, S, 3 * H * D)], z(1, S, H, D), z(1, S, H, D), z(1, S, H, D), [(w, w)], z(S, D), z(S, D),
-        torch.zeros(dit_qk_norm_rope_kernel.GRID_X, dit_qk_norm_rope_kernel.partial_row_width(H, 1, False)),
-        H=H, s_out=S, eps=1e-6, biases=None, bias_grad=False, layout=lay, cs_row_stride=D, cs_per_batch=False,
-        round_normed=False, stream=None,
+        src[:nseg], dsrc[:nseg], dq, dk, dv, [(w[0], w[1]), (w[2], w[3])][:nseg], cos, sin, part,
+        H=29, s_out=31, eps=1e-6, biases=bias[:nseg], bias_grad=False, layout=layout, cs_row_stride=37,
+        cs_per_batch=True, round_normed=False, stream=stream,
     )  # fmt: skip
     assert len(seen) == 1
     ((args, kwargs),) = seen
-    assert args[0] is launcher and args[1] is src
-    expected = dict(H=H, NSEG=1, n_tok0=S, s_out=S, eps=1e-6)
-    assert {k: kwargs[k] for k in expected} == expected
-    assert kwargs["stream"] is None
+    assert not kwargs, "every argument of the launcher must be positional"
+    assert args[0] is launcher
+    params = list(inspect.signature(launcher.func).parameters)
+    assert len(args) - 1 == len(params)
+    got = dict(zip(params, args[1:]))
+    last = nseg - 1  # one stream repeats its segment in the launcher's second slot
+    objects = dict(
+        SRC0=src[0], SRC1=src[last], DSRC0=dsrc[0], DSRC1=dsrc[last], DQ=dq, DK=dk, DV=dv,
+        WQ0=w[0], WK0=w[1], WQ1=w[2 * last], WK1=w[2 * last + 1], COS=cos, SIN=sin,
+        B0=bias[0], B1=bias[last], PART=part, stream=stream,
+    )  # fmt: skip
+    scalars = dict(
+        H=29, NSEG=nseg, n_tok0=256, s_src0=19, n_tok1=512 * last, s_src1=23 * last, s_out=31, eps=1e-6,
+        add_bias=1, bias_grad=0, TS=3, HS=5, QO=7, KO=11, VO=13, NB=17, SB=0, CSS=37, CSB=1, ROUND=0,
+    )  # fmt: skip
+    assert set(got) == set(objects) | set(scalars)
+    for name, obj in objects.items():
+        assert got[name] is obj, name
+    assert {k: (type(got[k]), got[k]) for k in scalars} == {k: (type(v), v) for k, v in scalars.items()}
 
 
 def test_flex_attention_forward_backward_use_cached_launch():
