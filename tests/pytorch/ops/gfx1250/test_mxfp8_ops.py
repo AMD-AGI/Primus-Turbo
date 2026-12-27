@@ -231,10 +231,16 @@ def test_wgrad_first_write_stores(first_write):
 
 
 @on_gfx1250
-@pytest.mark.parametrize("grouped, main_grad_dtype", [(False, torch.bfloat16), (True, torch.float32)])
-def test_wgrad_accum(grouped, main_grad_dtype):
+@pytest.mark.parametrize(
+    "grouped, main_grad_dtype, auto_tune",
+    [(False, torch.bfloat16, False), (True, torch.float32, False), (True, torch.float32, True)],
+)
+def test_wgrad_accum(monkeypatch, grouped, main_grad_dtype, auto_tune):
     """``fuse_bgrad_accum_pattern``: the wgrad added into main_grad in the GEMM epilogue (two micro-batches, on top
-    of an existing gradient) against the returned wgrad added by the caller."""
+    of an existing gradient) against the returned wgrad added by the caller. With auto-tune the candidates are timed
+    on a buffer of their own: main_grad is added into once."""
+    if auto_tune:
+        _pin(monkeypatch, None, grouped=grouped, auto_tune=True)
     if grouped:
         lens = torch.full((4,), 256, device="cuda", dtype=torch.int64)
         rows, shape = 1024, (4, 512, 384)
@@ -437,12 +443,6 @@ def test_gfx1250_recipes(arch, monkeypatch):
         mx1250_recipes("op", MX, BF16, a, None, unaligned, fuse="megatron")
     with pytest.raises(NotImplementedError, match="intermediate width I of 128"):
         mx1250_recipes("op", MX, BF16, a, None, wg, None, wg, None, glu_width=64)
-    for grouped, weight in ((False, w), (True, wg)):
-        _pin(monkeypatch, BackendType.TRITON, grouped)
-        with pytest.raises(NotImplementedError, match="pinned backend TRITON"):
-            mx1250_recipes("op", MX, BF16, a, None, weight)
-        _pin(monkeypatch, BackendType.FLYDSL, grouped)
-        mx1250_recipes("op", MX, BF16, a, None, weight)
 
 
 @pytest.mark.parametrize(
@@ -495,7 +495,8 @@ def test_gfx1250_view_refused(arch):
             {},
             True,
         ),  # the dense tuner times on a scratch out
-        ("gfx1250", True, dict(backend=None, auto_tune=True), {}, False),  # the tuner would add, many times
+        ("gfx1250", True, dict(backend=None, auto_tune=True), {}, True),  # the grouped tuner too
+        ("gfx1250", True, dict(backend=BackendType.HIPBLASLT), {}, False),  # no MXFP8 Cell of it
         ("gfx950", False, None, {}, False),  # answered for gfx1250 only
     ],
 )
@@ -585,6 +586,58 @@ def test_mxfp8_operand_format(arch, monkeypatch, name, choice, want):
             GlobalBackendManager, "get_gemm_backend", classmethod(lambda cls, precision: choice)
         )
     assert gemm_dispatch.mxfp8_operand_format(0) == want
+
+
+_GROUPED_M_1250 = "grouped_gemm/gfx1250/mxfp8_nt_grouped_m_tdm_flydsl"
+
+
+@pytest.mark.parametrize(
+    "name, choice, want, k_blocked",
+    [
+        ("gfx1250", None, "block16", False),
+        ("gfx1250", dict(backend=BackendType.FLYDSL, auto_tune=True), "block16", False),
+        ("gfx1250", dict(backend=BackendType.HIPBLASLT), "row_major", False),  # no MXFP8 Cell of it
+        ("gfx1250", dict(backend=BackendType.TRITON), "row_major", False),  # no grouped FP8 backend at all
+        ("gfx1250", dict(kernel=_GROUPED_M_1250), "block16", False),
+        # a Cell of the other harness: the grouped-M calls run their default
+        ("gfx1250", dict(kernel="grouped_gemm/gfx1250/mxfp8_variable_k_tdm_flydsl"), "block16", False),
+        # no such Cell: the dispatcher says so when the call runs
+        ("gfx1250", dict(kernel="grouped_gemm/gfx1250/no_such_cell"), "row_major", False),
+        ("gfx950", None, "row_major", True),  # its grouped-M Cell reads b_k_blocked as well
+        ("gfx950", dict(backend=BackendType.CK), "row_major", False),
+        ("gfx950", dict(kernel="grouped_gemm/gfx950/mxfp8_nt_grouped_m_flydsl"), "row_major", True),
+        ("gfx942", None, "row_major", False),  # the libraries
+    ],
+)
+def test_grouped_mxfp8_operand_format(arch, monkeypatch, name, choice, want, k_blocked):
+    """What a front end quantizes the operands of the MXFP8 grouped GEMMs into, and whether it may store an expert
+    weight K-blocked: the manifests of the Cells they run for what the user set, row-major where a library runs."""
+    arch(name)
+    if choice is not None:
+        choice = BackendChoice(**choice)
+        monkeypatch.setattr(
+            GlobalBackendManager, "get_grouped_gemm_backend", classmethod(lambda cls, precision: choice)
+        )
+    assert grouped_dispatch.mxfp8_operand_format(0) == want
+    assert grouped_dispatch.mxfp8_reads_k_blocked(0) is k_blocked
+
+
+def test_grouped_front_end_quantizes_as_its_cells_read(arch, monkeypatch):
+    """grouped_gemm_fp8 asks the MXFP8 grouped GEMMs, not the architecture: on gfx1250 with a pinned backend that has
+    no MXFP8 Cell, the operands are quantized row-major (and that backend refuses the call)."""
+    arch("gfx1250")
+    _pin(monkeypatch, BackendType.HIPBLASLT, grouped=True)
+    lens, offs = torch.tensor([16, 16]), torch.tensor([0, 16, 32])
+    x, dy = _empty(32, 64).requires_grad_(), _empty(32, 64)
+    rec = _Recorder(
+        monkeypatch,
+        grouped_gemm_fp8_mod,
+        _QUANTIZERS,
+        grouped_gemm_fp8_impl=lambda *a, **k: _empty(32, 64),
+        grouped_gemm_fp8_variable_k_impl=lambda *a, **k: _empty(2, 64, 64),
+    )
+    grouped_gemm_fp8(x, _empty(2, 64, 64).requires_grad_(), lens, offs, trans_b=True, config=MX).backward(dy)
+    assert rec.gfx1250() == [False] * 3
 
 
 @on_gfx1250

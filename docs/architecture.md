@@ -156,10 +156,13 @@ The two sides of that call divide the work, and neither knows the other's part:
   (`python -m primus_turbo.kernels check` refuses it).
 
 So a new variable-K Cell changes `kernels/grouped_gemm/` only, and a new rule for merging or owning
-`main_grad` changes `pytorch/ops` only. One exception is left: for MXFP8 on gfx1250 the front end still picks
-the layout an operand is quantized in by architecture (`mx1250_recipes` in `pytorch/ops/utils.py`), because
-pre-quantized weights carry that layout in the public API. The quantizers follow the same split: `kernels/quantization/dispatch.py`
-chooses among the kernels in `common/*/quantization`, which are components and not Cells.
+`main_grad` changes `pytorch/ops` only. MXFP8 operands are quantized before the call, pre-quantized weights in the
+public API included, so the front end asks the operator first which format its Cells read (`mxfp8_operand_format`
+of `kernels/gemm/dispatch.py` and `kernels/grouped_gemm/dispatch_fp8.py`, from their manifests) and quantizes into
+it; the recipes of `block16` are `mx1250_recipes` in `pytorch/ops/utils.py`. One exception is left:
+`mx_wgrad_accum_supported`, which frameworks ask, answers on gfx1250 only. The quantizers follow the same split:
+`kernels/quantization/dispatch.py` chooses among the kernels in `common/*/quantization`, which are components and
+not Cells.
 
 The JAX grouped GEMM (`jax/lax/grouped_gemm_flydsl.py`) is not migrated to this split: it launches the gfx950
 grouped GEMM Cells itself, through their `src/kernel.py` and `src/entry.py`, instead of asking the operator.

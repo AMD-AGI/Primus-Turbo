@@ -63,7 +63,9 @@ operator ([`_dispatch_cells.py`](../_dispatch_cells.py)). A Cell is a candidate 
 (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`, `FP8:<kernel ID>`), by its directory alone; its
 `results.jsonl` is not read. What a backend runs when nobody asks for anything else is in
 [`defaults/<arch>.py`](defaults/__init__.py), data only: making a Cell the default is a line there, in a PR of its
-own.
+own. The front end quantizes MXFP8 operands before the call, so it asks first how the Cells that will run read them:
+`mxfp8_operand_format`, `mxfp8_reads_k_blocked` and `adds_mx_into` of `dispatch_fp8.py` answer from the manifest of
+the Cell that the pin or the default names.
 
 ## Configurations
 

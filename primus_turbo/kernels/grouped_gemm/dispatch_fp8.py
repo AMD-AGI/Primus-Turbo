@@ -18,17 +18,18 @@ the same kernels. An MXFP8 call is worded for the Kernel Cells of its harness (`
 ``defaults/``. Tensorwise and rowwise calls have no harness: CK and hipBLASLt run them.
 """
 
-from typing import Optional, Tuple
+import functools
+from typing import Dict, Optional, Tuple
 
 import torch
 
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.device import arch_of, build_ck
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, float8_e5m2
-from primus_turbo.common.mxfp8 import mx1250_only_flydsl, mx1250_out_ok
 from primus_turbo.common.operand_format import mx
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
 from primus_turbo.kernels import CellError
+from primus_turbo.kernels._cell import OPERAND_FORMAT
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache, written_buffer_key
 from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, cell_of, dtype_name
 from primus_turbo.kernels.grouped_gemm import defaults
@@ -42,6 +43,8 @@ __all__ = [
     "grouped_gemm_fp8",
     "grouped_gemm_fp8_variable_k",
     "grouped_gemm_fp8_variable_k_into",
+    "mxfp8_operand_format",
+    "mxfp8_reads_k_blocked",
 ]
 
 
@@ -786,10 +789,82 @@ def _pinned(harness: str | None = None) -> BackendChoice | None:
         return pinned  # no such Cell: the dispatcher says so
 
 
+# ---- what the front ends ask before they quantize: the MXFP8 grouped GEMMs of a GPU ----
+
+
+def _mxfp8_takes(arch: str, harness: str) -> Optional[Dict[str, list]]:
+    """The ``takes`` of the Cell that the MXFP8 calls of ``harness`` run on ``arch`` for what the user set
+    (:func:`_cell_takes`)."""
+    pinned = _pinned(harness)
+    return _cell_takes(arch, harness, getattr(pinned, "backend", None), getattr(pinned, "kernel", None))
+
+
+@functools.lru_cache(maxsize=None)
+def _cell_takes(
+    arch: str, harness: str, backend: Optional[BackendType], kernel: Optional[str]
+) -> Optional[Dict[str, list]]:
+    """The ``takes`` of the Cell that the MXFP8 calls of ``harness`` run on ``arch``: the pinned ``kernel``, else the
+    Cell of the pinned ``backend``, else of the default one (``defaults/<arch>.py``); None where that backend runs no
+    Cell for them (a library). Kept per answer: manifests and defaults do not change in a process, and front ends ask
+    at every call."""
+    if kernel is not None:
+        try:
+            cell = cell_of(kernel)
+        except CellError:  # the dispatcher says so when the call runs
+            return None
+        return cell.takes if cell.harness == harness else None
+    if backend is None:
+        backend = defaults.of(arch).backend.get(harness)
+    entry = _MX_DISPATCHERS[harness]._backends.get(backend)
+    found = None if entry is None else defaults.cell(arch, entry.impl.technology, harness, "NT")
+    return None if found is None else cell_of(found[0]).takes
+
+
+def _formats(takes: Optional[Dict[str, list]]) -> list:
+    return [mx.ROW_MAJOR] if takes is None else takes.get(OPERAND_FORMAT, [mx.ROW_MAJOR])
+
+
+@torch.compiler.assume_constant_result
+def mxfp8_operand_format(device_index: int) -> str:
+    """How the MXFP8 grouped GEMMs of a GPU read the activations and gradients (``common/operand_format/mx.py``), so
+    that a front end quantizes every operand into it: the first ``operand_format`` of the grouped-M Cell they run for
+    what the user set (:func:`_mxfp8_takes`) where the variable-K Cell reads it too, else ``row_major``, which the
+    libraries read. A compiled graph keeps the answer it was traced with."""
+    arch = arch_of(device_index)
+    first = _formats(_mxfp8_takes(arch, GROUPED_M_MX.harness))[0]
+    return first if first in _formats(_mxfp8_takes(arch, VARIABLE_K_MX.harness)) else mx.ROW_MAJOR
+
+
+def mxfp8_reads_k_blocked(device_index: int) -> bool:
+    """Whether the MXFP8 grouped GEMM of a GPU reads expert weights stored K-blocked (``mx.B_K_BLOCKED``): the
+    grouped-M Cell it runs for what the user set (:func:`_mxfp8_takes`) takes that format. Both copies of a weight
+    are B operands of that GEMM; the variable-K one reads none."""
+    takes = _mxfp8_takes(arch_of(device_index), GROUPED_M_MX.harness)
+    return mx.B_K_BLOCKED in _formats(takes)
+
+
 def adds_mx_into(out: torch.Tensor) -> bool:
-    """The dense GEMM's ``adds_mx_into`` (``kernels/gemm/dispatch.py``) for the grouped GEMM: the same outs, with this operator's
-    settings."""
-    return mx1250_only_flydsl(_pinned()) and mx1250_out_ok(out.shape, None, True, out)
+    """Whether the MXFP8 weight gradient of the GPU of ``out`` (the current GPU for a tensor on the host) adds into it
+    in its epilogue, for what the user set: the ``takes`` of the variable-K Cell it runs (:func:`_mxfp8_takes`) name
+    ``write: add`` and the dtype of ``out``, and ``out`` is contiguous and, for a Cell that reads ``block16``, aligned
+    as that format has it. False where a library runs it. Auto-tune times the candidates on a buffer of its own
+    (``GroupedDispatcher``), so the caller's ``out`` is added into once."""
+    if not out.is_contiguous():
+        return False
+    takes = _mxfp8_takes(arch_of(out.device.index), VARIABLE_K_MX.harness)
+    if takes is None:
+        return False
+    if "add" not in takes.get("write", ()) or _OUT_NAME.get(out.dtype) not in takes.get("out", ("bf16",)):
+        return False
+    return mx.BLOCK16 not in _formats(takes) or out.data_ptr() % mx.ALIGNMENT == 0
+
+
+_MX_DISPATCHERS = {
+    GROUPED_M_MX.harness: GroupedGEMMFP8KernelDispatcher,
+    VARIABLE_K_MX.harness: GroupedGEMMFP8VariableKKernelDispatcher,
+}
+# the names of the harnesses' out
+_OUT_NAME = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
 
 
 def grouped_gemm_fp8(

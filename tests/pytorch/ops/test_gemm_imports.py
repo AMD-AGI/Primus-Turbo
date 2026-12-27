@@ -98,7 +98,6 @@ def test_the_function_and_the_package_whatever_is_imported_first(first):
 def test_the_kernels_side_does_not_load_the_pytorch_front_end():
     """The operators' dispatch, and what JAX and the harnesses share with them, are below ``primus_turbo.pytorch``."""
     modules = [
-        "common.mxfp8",
         "kernels._dispatch",
         "kernels._dispatch_cells",
         "kernels.gemm._harness.gemm",
