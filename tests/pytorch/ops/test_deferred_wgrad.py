@@ -92,8 +92,16 @@ class Case:
             self.needs()
 
 
-def _fp8_op(config_fn):
-    return lambda a, w, **kw: gemm_fp8(a, w, False, True, a.dtype, config_fn(), **kw)
+def _fp8_op(config_fn, delayed: bool = False):
+    """``gemm_fp8`` with ``config_fn()``. ``delayed``: with the delayed-scaling state of a recipe, a new one for every call so that
+    the call without a sink and the call with one of a bitwise comparison start from the same state."""
+
+    def op(a, w, **kw):
+        config = config_fn()
+        state = make_forward_state(DelayedScaling(), config, a.device) if delayed else None
+        return gemm_fp8(a, w, False, True, a.dtype, config, scaling_state=state, **kw)
+
+    return op
 
 
 CASES = {
@@ -102,6 +110,10 @@ CASES = {
         Case("bf16", lambda a, w, **kw: gemm(a, w, trans_b=True, **kw)),
         Case("mxfp8", _fp8_op(mx8_config), needs=require_mxfp8),
         Case("tensorwise", _fp8_op(lambda: Float8QuantConfig())),
+        Case(
+            "tensorwise_delayed",
+            _fp8_op(lambda: Float8QuantConfig(strategy=ScalingStrategy.DELAYED), delayed=True),
+        ),
         Case(
             "rowwise",
             _fp8_op(lambda: Float8QuantConfig(granularity=ScalingGranularity.ROWWISE)),
@@ -445,7 +457,7 @@ def test_compute_after_release_raises():
 # T-6: one weight used three times
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("grad_mode", ["fresh", "fp32_accum"])
-@pytest.mark.parametrize("case_name", ["bf16", "mxfp8", "tensorwise", "mxfp4"])
+@pytest.mark.parametrize("case_name", ["bf16", "mxfp8", "tensorwise", "tensorwise_delayed", "mxfp4"])
 def test_weight_used_three_times(case_name, grad_mode):
     case = CASES[case_name]
     case.skip_unless_supported()
