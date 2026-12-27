@@ -17,11 +17,16 @@ share it**, so the recipes are paired exactly like the dense ``gemm_fp4``:
     wgrad : dB   = gradO_col(rht=T)     @ A_col(rht=T)^T          (contract M_g)
 """
 
+from functools import partial
 from typing import Optional, Union
 
 import torch
 
 from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.deferred_wgrad import (
+    WgradDefer,
+    prepare_wgrad_sink,
+)
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
     Float4QuantConfig,
@@ -116,6 +121,7 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
         config: Float4QuantConfig,
         num_cu: int | None,
         fuse_bgrad_accum_pattern: Union[None, str] = None,
+        defer: Optional[WgradDefer] = None,
     ):
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
@@ -236,6 +242,7 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
         ctx.num_cu = num_cu
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
+        ctx.defer = defer  # set: dW is handed to defer.sink as a task, not computed in backward
         return out
 
     @staticmethod
@@ -291,13 +298,8 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
         grad_a = grad_a[: ctx.total_m]
 
         # --- wgrad: grad_b[g] = gradO_col(rht=T) @ A_col(rht=T)^T, contract M_g -> [G, N, K] ---
-        grad_b = _bgrad_grouped_gemm_fp4_impl_wrapper(
-            grad_out_t_fp4,
-            a_col,
-            grad_out_t_scale,
-            a_col_scale,
-            group_lens_padded_colwise,
-            group_offs_padded_colwise,
+        wgrad = partial(
+            _bgrad_grouped_gemm_fp4_impl_wrapper,
             trans_a=False,
             trans_b=True,
             trans_c=False,
@@ -305,9 +307,20 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
             granularity=ScalingGranularity.MX_BLOCKWISE.value,
             num_cu=ctx.num_cu,
             default_backend=BackendType.FLYDSL.value,
-            inplace_add_to_out=ctx.fuse_bgrad_accum,
-            out=ctx.main_grad,
         )
+        operands = (
+            grad_out_t_fp4,
+            a_col,
+            grad_out_t_scale,
+            a_col_scale,
+            group_lens_padded_colwise,
+            group_offs_padded_colwise,
+        )
+        if ctx.defer is not None:
+            ctx.defer.push(wgrad, operands, f"grouped_gemm_fp4 grad_out{tuple(grad_out.shape)}")
+            grad_b = None
+        else:
+            grad_b = wgrad(*operands, inplace_add_to_out=ctx.fuse_bgrad_accum, out=ctx.main_grad)
 
         return (
             grad_a,
@@ -321,6 +334,7 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
             None,  # config
             None,  # num_cu
             None,  # fuse_bgrad_accum_pattern
+            None,  # defer
         )
 
 
@@ -342,6 +356,8 @@ def grouped_gemm_fp4(
     config: Union[Float4QuantConfig, None] = None,
     num_cu: int | None = None,
     fuse_bgrad_accum_pattern: Union[None, str] = None,
+    *,
+    wgrad_sink=None,
 ) -> torch.Tensor:
     """Grouped GEMM with MXFP4 (E2M1) quantization, supporting autograd.
 
@@ -365,6 +381,14 @@ def grouped_gemm_fp4(
             ``main_grad`` / ``grad_added_to_main_grad``. FlyDSL is the only backend
             with the FP4 accumulate epilogue and its store is 16-bit, so ``main_grad``
             must be in the weight's own dtype. Defaults to None (no fusion).
+        wgrad_sink: Defers the weight gradient (keyword-only). An object with ``push(task)``: backward then
+            computes dX as usual (the stochastic-rounding quantization of grad_out stays there, so the seed
+            stream is unchanged) but, instead of dW, pushes one
+            :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask` for the whole stacked ``b`` and returns
+            no gradient for it; the task's ``compute()`` runs the same variable-K wgrad GEMM later and the
+            caller hands the result to ``b``. ``b`` must be a leaf ``Parameter`` (not a quantized tensor or
+            pair); not combinable with ``fuse_bgrad_accum_pattern``. Defaults to None: the ordinary autograd
+            path, unchanged.
 
     Returns:
         Output [total_m, N].
@@ -396,6 +420,16 @@ def grouped_gemm_fp4(
     assert a_data.ndim == 2, "a must be 2D [total_m, K]"
     assert b_data.ndim == 3, "b must be 3D [G, N, K]"
 
+    defer = None
+    if wgrad_sink is not None:
+        b_data, defer = prepare_wgrad_sink(
+            wgrad_sink,
+            b_data,
+            op="grouped_gemm_fp4",
+            fuse_bgrad_accum_pattern=fuse_bgrad_accum_pattern,
+            quantized_weight=isinstance(b, (QuantizedTensor, QuantizedTensorPair)),
+        )
+
     if config.granularity == ScalingGranularity.MX_BLOCKWISE:
         return FP4GroupedGemmMXFunc.apply(
             a_data,
@@ -409,5 +443,6 @@ def grouped_gemm_fp4(
             config,
             num_cu,
             fuse_bgrad_accum_pattern,
+            defer,
         )
     raise ValueError(f"Unsupported FP4 ScalingGranularity: {config.granularity}")
