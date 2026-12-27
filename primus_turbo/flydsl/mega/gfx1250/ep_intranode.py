@@ -247,12 +247,17 @@ def dispatch_bf16_tile(
             token_buffer_address = sym.map(token_buffer_ptr, dst_rank)
             scale_buffer_address = sym.map(scale_buffer_ptr, dst_rank) if const_expr(mx) else None
 
-            local_count = (token_count - warp_id + fx.Int32(row_stride - 1)) // fx.Int32(row_stride)
+            # a task's rows start on the copy unit its send offset points at, not on unit 0: an expert's task is
+            # shorter than the units of its dst rank, and units in fixed order gave the first ones a row of every
+            # expert in turn while the others idled (each row is a serial round trip to the peer)
+            first_row = warp_id - source_offset % fx.Int32(row_stride)
+            first_row = arith.select(first_row < fx.Int32(0), first_row + fx.Int32(row_stride), first_row)
+            local_count = (token_count - first_row + fx.Int32(row_stride - 1)) // fx.Int32(row_stride)
 
             for i in range(local_count):
                 token_idx = buffer_load(
                     dispatched_token_idx_res,
-                    source_offset + warp_id + i * fx.Int32(row_stride),
+                    source_offset + first_row + i * fx.Int32(row_stride),
                     vec_width=1,
                     dtype=fx.T.i32,
                 )
