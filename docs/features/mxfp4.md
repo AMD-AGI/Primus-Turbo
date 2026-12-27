@@ -232,6 +232,50 @@ recipe.step()  # once per optimizer step
   records its amax beside the cast.
 - Only the dense `gemm_fp8` reads the fields; `grouped_gemm_fp8` and `grouped_mlp_fp8` raise `ValueError`, as above.
 
+#### Evaluating around a recipe: `preserve_delayed_scaling`
+
+A model that evaluates between training steps with the delayed scales (casting with the scales of the last step, and with
+each batch's amax as the next batch's scale if `recipe.step()` is called after every batch) must not leave that evaluation in
+the recipe: its casts raise the training amaxes, and its `step()` calls overwrite the scales. `preserve_delayed_scaling(recipe)`
+(`primus_turbo.pytorch.core`) is a context manager that puts everything back on exit, also if the block raises:
+
+```python
+from primus_turbo.pytorch.core import preserve_delayed_scaling
+
+recipe.step()                              # the training step's update
+with preserve_delayed_scaling(recipe):     # snapshot
+    for batch in eval_batches:
+        model(batch)                       # casts with the scales of the step above, records amaxes
+        recipe.step()                      # optional: the next batch casts with this batch's amax
+# every scale, amax and ready flag, the waiting list, the readiness poll, the step count and the refresh schedule are
+# bit for bit what they were; the next training step() finds what it would have found without the evaluation
+```
+
+- It saves the recipe's two flat buffers (every state's `scale` and `amax` are views of them, so a compiled graph or a
+  backward that holds a view still sees the restored values), each state's ready flags, and for a `make_forward_state`
+  state its mask of unused slots. The copies are device copies on the current stream and read nothing back, so neither the
+  snapshot nor the restore waits for the host. Order matters on the stream: the fused cast raises the amax in its own launch, and
+  a restore enqueued after it on the same stream lands after its last atomic. The snapshot goes on the current stream at entry
+  and the restore on the current stream at exit, so enter and leave the block on the stream that runs the training `step()` and
+  the casts. Two things go wrong from another stream: the snapshot can run before the training step's update and its
+  `amax.zero_()` and then holds stale values, and the next forward can read the scales before the restore lands. If the block has
+  to run on another stream, order it: `side.wait_stream(train)` before entering and `train.wait_stream(side)` after leaving. Work
+  launched on a stream other than the current one inside the block has to be ordered before the block ends by whoever launched it.
+- With `amax_reduction_group`, a `recipe.step()` inside the block is a collective, as it is in training: every rank of the group
+  must call it the same number of times (one per batch), which a different number of evaluation batches per rank breaks. The
+  snapshot and the restore themselves communicate nothing.
+- It does not leave a readiness poll pending that the evaluation started: `step()` starts a host copy of the "usable" flags and
+  the next `step()` reads it to ready the operands that got their first scale, so a poll from an evaluation's `step()` left in
+  place would ready an operand whose scale the restore put back to 1. The poll that was pending at entry (the training step's)
+  is put back, so the next training `step()` reads it as if the evaluation had not run.
+- The recipe must be packed (one `recipe.step()` has run since its states were made) and its states must not change in the
+  block (made, registered, dropped, reset or moved): `RuntimeError` otherwise, and nothing is written back. States that belong
+  to no recipe, such as a deep copy of a model, are not part of it.
+- Under `torch.compile`, an evaluation that readies an operand recompiles the casts for the new flags once; the restore
+  brings the old flags back, so the training step's graph is the one it was.
+- `DelayedScalingSnapshot(recipe)` and its `restore()` are the two halves, for a caller that restores more than once from the
+  same point.
+
 ### Gradient accumulation into `main_grad`
 
 `fuse_bgrad_accum_pattern="megatron"` (`gemm_fp4`, `grouped_gemm_fp4`) and
