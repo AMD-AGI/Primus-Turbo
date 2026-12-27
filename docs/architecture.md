@@ -141,7 +141,7 @@ Cells, in [`pytorch/ops/gemm/README.md`](../primus_turbo/pytorch/ops/gemm/README
 **How Cells are chosen is written once**, in [`_dispatch_cells.py`](../primus_turbo/kernels/_dispatch_cells.py):
 which Cells compete, a pin by kernel ID, the reason for a refusal, the winners on disk. An
 operator adds a `Cells` that says how one of its calls reads in the words of the harness, and names no Cell
-there. The dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the variable-K grouped GEMM (bf16, fp16) are on it: a new
+there. The dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the grouped GEMM (bf16, fp16, MXFP8) are on it: a new
 Cell of theirs joins auto-tune by its directory alone. The other operators still name their Cells in `dispatch*.py`.
 
 The two sides of that call divide the work, and neither knows the other's part:

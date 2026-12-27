@@ -13,20 +13,31 @@ experts: which kernel runs a call. The operands come quantized, as codes and inv
 - :func:`grouped_gemm_fp8_variable_k_into`: the same, added to ``out``, or stored where the caller allows it.
 
 ``kernels/grouped_gemm/dispatch.py`` is the bf16 counterpart. One expert is not special here: its rows run through
-the same kernels.
+the same kernels. An MXFP8 call is worded for the Kernel Cells of its harness (``_harness/grouped_gemm_mxfp8.py``,
+``_harness/grouped_gemm_mxfp8_variable_k.py``), which no other backend runs; which Cell runs it by default is in
+``defaults/``. Tensorwise and rowwise calls have no harness: CK and hipBLASLt run them.
 """
+
+from typing import Optional, Tuple
 
 import torch
 
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
-from primus_turbo.common.device import arch_of, build_ck, is_gfx950, is_gfx1250
+from primus_turbo.common.device import arch_of, build_ck
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, float8_e5m2
-from primus_turbo.common.mxfp8 import mx1250_only_flydsl, mx1250_operands_ok, mx1250_out_ok
+from primus_turbo.common.mxfp8 import mx1250_only_flydsl, mx1250_out_ok
+from primus_turbo.common.operand_format import mx
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
+from primus_turbo.kernels import CellError
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache, written_buffer_key
+from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, cell_of, dtype_name
+from primus_turbo.kernels.grouped_gemm import defaults
 from primus_turbo.kernels.grouped_gemm.dispatch import HIPBLASLT_WAITS, GroupedDispatcher, library_default
+from primus_turbo.kernels.grouped_gemm.dispatch_cells import GroupedCells, cap_cu, int64
 
 __all__ = [
+    "GROUPED_M_MX",
+    "VARIABLE_K_MX",
     "adds_mx_into",
     "grouped_gemm_fp8",
     "grouped_gemm_fp8_variable_k",
@@ -34,11 +45,16 @@ __all__ = [
 ]
 
 
-def _default(a: torch.Tensor, granularity: ScalingGranularity, accumulate: bool = False) -> BackendChoice:
-    """The default backend: the FlyDSL Cells for MXFP8, which no other backend runs, and a library elsewhere."""
+def _default(
+    a: torch.Tensor, contract: str, granularity: ScalingGranularity, accumulate: bool = False
+) -> BackendChoice:
+    """The default backend: for MXFP8, that of its ``contract`` on the GPU of ``a`` (``defaults/``), and the library's
+    elsewhere."""
+    arch = arch_of(a.device.index)
+    backend = None
     if granularity == ScalingGranularity.MX_BLOCKWISE:
-        return BackendChoice(backend=BackendType.FLYDSL)
-    return BackendChoice(backend=library_default(arch_of(a.device.index), accumulate))
+        backend = defaults.of(arch).backend.get(contract)
+    return BackendChoice(backend=backend or library_default(arch, accumulate))
 
 
 _COMMON_SUPPORTED_DTYPES = (
@@ -65,6 +81,10 @@ class GroupedGEMMFP8CKBackend(KernelBackend):
     SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
 
     @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/ck"
+
+    @staticmethod
     def can_handle(
         a: torch.Tensor,
         b: torch.Tensor,
@@ -82,7 +102,7 @@ class GroupedGEMMFP8CKBackend(KernelBackend):
         supported = True
         # check the CK backend was compiled into this build
         supported &= build_ck()
-        supported &= not is_gfx1250()
+        supported &= arch_of(a.device.index) != "gfx1250"
         supported &= a.dim() == 2 and b.dim() == 3
         supported &= (a.dtype, b.dtype, out_dtype) in GroupedGEMMFP8CKBackend.SUPPORTED_DTYPES
         supported &= granularity in GroupedGEMMFP8CKBackend.SUPPORTED_GRANULARITIES
@@ -128,6 +148,10 @@ class GroupedGEMMFP8VariableKCKBackend(KernelBackend):
     SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
 
     @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/ck"
+
+    @staticmethod
     def can_handle(
         a: torch.Tensor,
         b: torch.Tensor,
@@ -149,7 +173,7 @@ class GroupedGEMMFP8VariableKCKBackend(KernelBackend):
         supported &= not inplace_add_to_out
         # check the CK backend was compiled into this build
         supported &= build_ck()
-        supported &= not is_gfx1250()
+        supported &= arch_of(a.device.index) != "gfx1250"
         supported &= a.dim() == 2 and b.dim() == 2
         supported &= (a.dtype, b.dtype, out_dtype) in GroupedGEMMFP8VariableKCKBackend.SUPPORTED_DTYPES
         supported &= granularity in GroupedGEMMFP8VariableKCKBackend.SUPPORTED_GRANULARITIES
@@ -201,6 +225,10 @@ class GroupedGEMMFP8HipblasltBackend(KernelBackend):
     }
 
     SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
+
+    @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/hipblaslt"
 
     @staticmethod
     def can_handle(
@@ -260,6 +288,10 @@ class GroupedGEMMFP8VariableKHipblasltBackend(KernelBackend):
     }
 
     SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
+
+    @staticmethod
+    def kernel_id(**kwargs) -> str:
+        return "legacy/hipblaslt"
 
     @staticmethod
     def can_handle(
@@ -341,126 +373,327 @@ class GroupedGEMMFP8VariableKHipblasltBackend(KernelBackend):
 
 
 def _scale_layout(a_scales, b_scales) -> tuple:
-    """The scales' ranks, for the tune caches' keys: equal shapes and dtypes come in two MX layouts on gfx1250 (raw
-    scales, and the packed rank-4 ones its FlyDSL kernels alone read), and a cached choice runs without
-    ``can_handle``."""
+    """The scales' ranks, for the tune caches' keys: equal shapes and dtypes come in two MX formats (row-major scales,
+    and the rank-4 ones of block16), and a cached choice runs without ``can_handle``."""
     return getattr(a_scales, "ndim", None), getattr(b_scales, "ndim", None)
 
 
-# The Kernel Cells that run the grouped MXFP8 GEMMs on gfx1250: forward and dgrad, wgrad
-_MX1250_NT_CELL = "grouped_gemm/gfx1250/mxfp8_nt_grouped_m_tdm_flydsl"
-_MX1250_VARIABLE_K_CELL = "grouped_gemm/gfx1250/mxfp8_variable_k_tdm_flydsl"
+# ---- an MXFP8 call in the words of its harnesses ----
+
+_FORMAT = {float8_e4m3: "e4m3", float8_e5m2: "e5m2"}
+# (dtype of a, dtype of b) -> the precision as the harnesses name it
+_PRECISION = {
+    (da, db): f"mxfp8_{fa}" + ("" if fa == fb else f"x{fb}")
+    for da, fa in _FORMAT.items()
+    for db, fb in _FORMAT.items()
+}
+_E8M0 = (torch.float8_e8m0fnu, torch.uint8)  # the bytes of the scales
+_OUT = {torch.bfloat16: (), torch.float16: (("out", "fp16"),), torch.float32: (("out", "fp32"),)}
+_NOT_MX = "it is not an MXFP8 call: no harness has words for FP8 scaled per tensor or per row"
 
 
-def _mx1250_grouped_ok(a, a_scales, b, b_scales, group_offs, out_dtype) -> bool:
-    """Whether gfx1250's ``_MX1250_NT_CELL`` takes this fwd / dgrad: ``a [M, K]`` read under
-    ``group_offs``, ``b [G, N, K]``, both in gfx1250's MX GEMM layout (N % 32 == 0 for b's packed scales), a bf16
-    result written tight."""
-    if a.dim() != 2 or b.dim() != 3:
-        return False
-    ok = mx1250_operands_ok(a, a_scales, b, b_scales, (b.shape[0],)) and b.shape[1] % 32 == 0
-    ok = ok and group_offs.dtype == torch.int64
-    return ok and mx1250_out_ok((a.shape[0], b.shape[1]), out_dtype, False, None)
+def _raw_scales(scale: torch.Tensor, lead: tuple, rows: int, k: int) -> bool:
+    """Whether ``scale`` holds the row-major scales of ``[*lead, rows, k]`` codes."""
+    return scale.shape == (*lead, rows, k // mx.MX_BLOCK) and scale.dtype in _E8M0
 
 
-def _mx1250_variable_k_ok(
-    a, a_scales, b, b_scales, trans_c, group_offs, out_dtype, inplace_add_to_out, out
-) -> bool:
-    """Whether gfx1250's ``_MX1250_VARIABLE_K_CELL`` takes this wgrad: ``out[g] (+)= lhs[:, T_g] @
-    rhs[:, T_g]^T`` of the column copies ``[rows, T]`` (``trans_c`` swaps them) in gfx1250's MX GEMM layout, T_g
-    from ``group_offs`` (multiples of 128); a bf16 result, or beta=1 into a bf16 / fp32 ``out``."""
-    lhs, lhs_scales, rhs, rhs_scales = (b, b_scales, a, a_scales) if trans_c else (a, a_scales, b, b_scales)
-    if lhs.dim() != 2 or rhs.dim() != 2:
-        return False
-    ok = mx1250_operands_ok(lhs, lhs_scales, rhs, rhs_scales) and group_offs.dtype == torch.int64
-    shape = (group_offs.numel() - 1, lhs.shape[0], rhs.shape[0])
-    return ok and mx1250_out_ok(shape, out_dtype, inplace_add_to_out, out)
+class _GroupedMMXCells(GroupedCells):
+    harness = "grouped_gemm_mxfp8"
 
-
-class GroupedGEMMFP8FlyDSLBackend(KernelBackend):
-    """The MXFP8 grouped GEMM of the forward and the dgrad (NT, E8M0 scales per 1x32): FlyDSL Kernel Cells on gfx950
-    and gfx1250."""
-
-    SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
-
-    MX950_CELL = "grouped_gemm/gfx950/mxfp8_nt_grouped_m_flydsl"
-
-    @staticmethod
-    def kernel_id(**kwargs) -> str | None:
-        if is_gfx1250():
-            return _MX1250_NT_CELL
-        return GroupedGEMMFP8FlyDSLBackend.MX950_CELL if is_gfx950() else None
-
-    @staticmethod
-    def can_handle(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        a_scales: torch.Tensor,
-        b_scales: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        granularity: ScalingGranularity,
-        num_cu: int | None,
+    def calls(
+        self,
+        a,
+        b,
+        a_scales,
+        b_scales,
+        group_offs,
+        trans_a,
+        trans_b,
+        out_dtype,
+        granularity,
+        num_cu,
+        b_k_blocked=False,
         **kwargs,
-    ) -> bool:
-        if granularity != ScalingGranularity.MX_BLOCKWISE or trans_a or not trans_b:
-            return False
-        if is_gfx1250():
-            return _mx1250_grouped_ok(a, a_scales, b, b_scales, group_offs, out_dtype)
-        supported = is_gfx950() and a.dim() == 2 and b.dim() == 3
-        supported &= (a.dtype, b.dtype, out_dtype) in GroupedGEMMFP8FlyDSLBackend.SUPPORTED_DTYPES
-        supported &= a.shape[1] % 128 == 0 and a.shape[1] >= 256
-        return supported
+    ) -> Tuple[Call, ...]:
+        """NT, ``b`` ``[g, n, k]``, in the format its operands are stored in. A limit on the CUs is a hint: the call is
+        worded with the form ``cap_cu`` first, and without it for a Cell that does not take it."""
+        if self._unsaid(a, b, a_scales, b_scales, group_offs, trans_a, trans_b, out_dtype, granularity):
+            return ()
+        stored = self._format(a, a_scales, b, b_scales, b_k_blocked)
+        if stored is None:
+            return ()
+        g, n, k = b.shape
+        form = (() if stored == mx.ROW_MAJOR else (("operand_format", stored),)) + _OUT[out_dtype]
+        shape = (("g", g), ("m", max(1, a.shape[0])), ("n", n), ("k", k))
+        call = Call(arch_of(a.device.index), "NT", _PRECISION[a.dtype, b.dtype], shape, True, form)
+        if not cap_cu(num_cu, a.device):
+            return (call,)
+        return (call._replace(form=form + (("cap_cu", True),)), call)
 
     @staticmethod
-    def execute(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        a_scales: torch.Tensor,
-        b_scales: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        granularity: ScalingGranularity,
-        num_cu: int | None,
+    def _unsaid(
+        a, b, a_scales, b_scales, group_offs, trans_a, trans_b, out_dtype, granularity
+    ) -> Optional[str]:
+        """What of a call, the scales aside, the harness has no words for."""
+        if granularity != ScalingGranularity.MX_BLOCKWISE:
+            return _NOT_MX
+        if trans_a or not trans_b or a.dim() != 2 or b.dim() != 3 or a.shape[1] != b.shape[2]:
+            return "the operands are not a [m, k] and b [g, n, k]"
+        if not a.is_cuda or any(t.device != a.device for t in (b, a_scales, b_scales, group_offs)):
+            return "the operands, their scales and the offsets are not on one GPU"
+        if (a.dtype, b.dtype) not in _PRECISION:
+            return f"the operands are {dtype_name(a.dtype)} and {dtype_name(b.dtype)}, not E4M3 or E5M2"
+        if out_dtype not in (torch.bfloat16, torch.float16):
+            return f"it writes {dtype_name(out_dtype)}, not bfloat16 or float16"
+        if min(b.shape) < 1 or b.shape[2] % mx.K_STEP:
+            return f"b is {tuple(b.shape)}: n and k are at least 1, and k is a multiple of {mx.K_STEP}"
+        if group_offs.numel() != b.shape[0] + 1:
+            return f"group_offs has {group_offs.numel()} offsets, not one more than the {b.shape[0]} groups"
+        return None
+
+    @staticmethod
+    def _format(a, a_scales, b, b_scales, b_k_blocked) -> Optional[str]:
+        """How the operands are stored (``common/operand_format/mx.py``), or None for scales of none of the formats."""
+        g, n, k = b.shape
+        if a_scales.dim() == 4:
+            # (n: the packed scales of b hold 32 of its rows of one group)
+            block16 = (
+                not b_k_blocked and n % mx.SCALE_ROWS == 0 and mx.is_block16(a, a_scales, b, b_scales, (g,))
+            )
+            return mx.BLOCK16 if block16 else None
+        if not (_raw_scales(a_scales, (), a.shape[0], k) and _raw_scales(b_scales, (g,), n, k)):
+            return None
+        return mx.B_K_BLOCKED if b_k_blocked else mx.ROW_MAJOR
+
+    def why_no_call(
+        self, cell, a, b, a_scales, b_scales, group_offs, trans_a, trans_b, out_dtype, granularity, **kwargs
+    ) -> str:
+        return self._unsaid(
+            a, b, a_scales, b_scales, group_offs, trans_a, trans_b, out_dtype, granularity
+        ) or (
+            f"the scales a_scales {tuple(a_scales.shape)} and b_scales {tuple(b_scales.shape)} are of no format of "
+            f"common/operand_format/mx.py for these operands, or n is not a multiple of {mx.SCALE_ROWS} for block16"
+        )
+
+    def run(
+        self,
+        entry,
+        call,
+        a,
+        b,
+        a_scales,
+        b_scales,
+        group_offs,
+        out_dtype,
+        num_cu,
+        group_offs_out=None,
         **kwargs,
     ):
-        # a is read under group_offs, the result written tight under group_offs_out
-        offs_out = group_offs if kwargs.get("group_offs_out") is None else kwargs["group_offs_out"]
-        out = torch.empty((a.shape[0], b.shape[1]), dtype=out_dtype, device=a.device)
-        if is_gfx1250():
-            from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src.entry import (
-                run,
-            )
-
-            run(a, a_scales, b, b_scales, group_offs, offs_out, out, operand_format="block16")
-            return out
-        from primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_grouped_m_flydsl.src.entry import run
-
-        run(
-            a.contiguous(),
-            a_scales.contiguous(),
-            b.contiguous(),
-            b_scales.contiguous(),
-            group_offs.to(torch.int64),
-            offs_out.to(torch.int64),
-            out,
-            operand_format="b_k_blocked" if kwargs.get("b_k_blocked", False) else "row_major",
-            cap_cu=max(int(num_cu or 0), 0),
-        )
+        """``a`` is read under ``group_offs`` and the result written tight under ``group_offs_out``."""
+        form = dict(call.form)
+        out = torch.empty((a.shape[0], dict(call.shape)["n"]), dtype=out_dtype, device=a.device)
+        if a.shape[0]:
+            more = {"operand_format": form["operand_format"]} if "operand_format" in form else {}
+            if "cap_cu" in form:
+                more["cap_cu"] = cap_cu(num_cu, a.device)
+            offs_out = group_offs if group_offs_out is None else group_offs_out
+            operands = (t.contiguous() for t in (a, a_scales, b, b_scales))
+            entry(*operands, int64(group_offs), int64(offs_out), out, **more)
         return out
 
 
-class GroupedGEMMFP8KernelDispatcher(GroupedDispatcher):
+GROUPED_M_MX = _GroupedMMXCells()
+
+
+class _VariableKMXCells(GroupedCells):
+    harness = "grouped_gemm_mxfp8_variable_k"
+
+    def calls(
+        self,
+        a,
+        b,
+        a_scales,
+        b_scales,
+        group_offs,
+        trans_a,
+        trans_b,
+        trans_c,
+        out_dtype,
+        granularity,
+        inplace_add_to_out=False,
+        out=None,
+        may_store=False,
+        **kwargs,
+    ) -> Tuple[Call, ...]:
+        """The column copies, ``out[g] = a[:, cols of g] @ b[:, cols of g].T`` (NT); a transposed product is that of
+        the operands exchanged. An fp32 ``out`` that may be replaced is overwritten where a Cell can, which saves
+        reading it."""
+        if self._unsaid(
+            a,
+            b,
+            a_scales,
+            b_scales,
+            group_offs,
+            trans_a,
+            trans_b,
+            trans_c,
+            out_dtype,
+            granularity,
+            inplace_add_to_out,
+            out,
+        ):
+            return ()
+        lhs, lhs_scales, rhs, rhs_scales = (
+            (b, b_scales, a, a_scales) if trans_c else (a, a_scales, b, b_scales)
+        )
+        stored = self._format(lhs, lhs_scales, rhs, rhs_scales)
+        if stored is None or (stored == mx.BLOCK16 and inplace_add_to_out and out.data_ptr() % mx.ALIGNMENT):
+            return ()
+        written = out.dtype if inplace_add_to_out else out_dtype
+        writes = ("overwrite",)
+        if inplace_add_to_out:
+            writes = ("overwrite", "add") if may_store and written == torch.float32 else ("add",)
+        stored = () if stored == mx.ROW_MAJOR else (("operand_format", stored),)
+        # (k: the columns, which every Cell takes none of)
+        shape = (("g", group_offs.numel() - 1), ("m", lhs.shape[0]), ("n", rhs.shape[0]))
+        shape += (("k", lhs.shape[1] or mx.K_STEP),)
+        arch, precision = arch_of(a.device.index), _PRECISION[lhs.dtype, rhs.dtype]
+        return tuple(
+            Call(arch, "NT", precision, shape, True, stored + _write(write) + _OUT[written], (write,))
+            for write in writes
+        )
+
+    @staticmethod
+    def _unsaid(
+        a,
+        b,
+        a_scales,
+        b_scales,
+        group_offs,
+        trans_a,
+        trans_b,
+        trans_c,
+        out_dtype,
+        granularity,
+        inplace_add_to_out,
+        out,
+    ):
+        """What of a call, the scales aside, the harness has no words for."""
+        if granularity != ScalingGranularity.MX_BLOCKWISE:
+            return _NOT_MX
+        if trans_a or trans_b or a.dim() != 2 or b.dim() != 2 or a.shape[1] != b.shape[1]:
+            return "the operands are not the column copies a [m, k] and b [n, k] over the same columns"
+        if not a.is_cuda or any(t.device != a.device for t in (b, a_scales, b_scales, group_offs)):
+            return "the operands, their scales and the offsets are not on one GPU"
+        if (a.dtype, b.dtype) not in _PRECISION:
+            return f"the operands are {dtype_name(a.dtype)} and {dtype_name(b.dtype)}, not E4M3 or E5M2"
+        if min(a.shape[0], b.shape[0]) < 1 or a.shape[1] % mx.K_STEP or group_offs.numel() < 2:
+            return f"a is {tuple(a.shape)} and b {tuple(b.shape)}: m and n are at least 1, k a multiple of {mx.K_STEP}"
+        if inplace_add_to_out:
+            g, m, n = (
+                group_offs.numel() - 1,
+                *((b.shape[0], a.shape[0]) if trans_c else (a.shape[0], b.shape[0])),
+            )
+            if out is None or tuple(out.shape) != (g, m, n) or not out.is_contiguous():
+                return f"out is not a contiguous [{g}, {m}, {n}]"
+            out_dtype = out.dtype
+        if out_dtype not in _OUT:
+            return f"it writes {dtype_name(out_dtype)}, not bfloat16, float16 or float32"
+        return None
+
+    @staticmethod
+    def _format(lhs, lhs_scales, rhs, rhs_scales) -> Optional[str]:
+        """How the operands are stored (``common/operand_format/mx.py``), or None for scales of none of the formats."""
+        if lhs_scales.dim() == 4:
+            return mx.BLOCK16 if mx.is_block16(lhs, lhs_scales, rhs, rhs_scales) else None
+        k = lhs.shape[1]
+        raw = _raw_scales(lhs_scales, (), lhs.shape[0], k) and _raw_scales(rhs_scales, (), rhs.shape[0], k)
+        return mx.ROW_MAJOR if raw else None
+
+    def why_no_call(
+        self,
+        cell,
+        a,
+        b,
+        a_scales,
+        b_scales,
+        group_offs,
+        trans_a,
+        trans_b,
+        trans_c,
+        out_dtype,
+        granularity,
+        inplace_add_to_out=False,
+        out=None,
+        **kwargs,
+    ) -> str:
+        unsaid = self._unsaid(
+            a,
+            b,
+            a_scales,
+            b_scales,
+            group_offs,
+            trans_a,
+            trans_b,
+            trans_c,
+            out_dtype,
+            granularity,
+            inplace_add_to_out,
+            out,
+        )
+        return unsaid or (
+            f"the scales a_scales {tuple(a_scales.shape)} and b_scales {tuple(b_scales.shape)} are of no format of "
+            f"common/operand_format/mx.py for these operands, or out does not start at a multiple of {mx.ALIGNMENT} "
+            "bytes for block16"
+        )
+
+    def run(
+        self,
+        entry,
+        call,
+        a,
+        b,
+        a_scales,
+        b_scales,
+        group_offs,
+        trans_c,
+        out_dtype,
+        inplace_add_to_out=False,
+        out=None,
+        **kwargs,
+    ):
+        """The product; or, for a call that is given ``out``, whether ``out`` was replaced and not added to."""
+        (write,) = call.how
+        form = dict(call.form)
+        lhs, lhs_scales, rhs, rhs_scales = (
+            (b, b_scales, a, a_scales) if trans_c else (a, a_scales, b, b_scales)
+        )
+        if not inplace_add_to_out:
+            shape = (group_offs.numel() - 1, lhs.shape[0], rhs.shape[0])
+            out = torch.empty(shape, dtype=out_dtype, device=a.device)
+        more = {"operand_format": form["operand_format"]} if "operand_format" in form else {}
+        if write != "overwrite":
+            more["write"] = write
+        operands = (t.contiguous() for t in (lhs, lhs_scales, rhs, rhs_scales))
+        entry(*operands, int64(group_offs), out, **more)
+        return write == "overwrite" if inplace_add_to_out else out
+
+
+def _write(write: str) -> tuple:
+    return () if write == "overwrite" else (("write", write),)
+
+
+VARIABLE_K_MX = _VariableKMXCells()
+
+
+class GroupedGEMMFP8KernelDispatcher(CellDispatcher, GroupedDispatcher):
+    _cells = GROUPED_M_MX
     _backends = {
-        BackendType.CK: BackendEntry(GroupedGEMMFP8CKBackend),
-        BackendType.HIPBLASLT: BackendEntry(GroupedGEMMFP8HipblasltBackend, autotune=False),
-        BackendType.FLYDSL: BackendEntry(GroupedGEMMFP8FlyDSLBackend),
+        BackendType.CK: BackendEntry(GROUPED_M_MX.backend("ck", GroupedGEMMFP8CKBackend)),
+        BackendType.HIPBLASLT: BackendEntry(
+            GROUPED_M_MX.backend("hipblaslt", GroupedGEMMFP8HipblasltBackend), autotune=False
+        ),
+        BackendType.FLYDSL: BackendEntry(GROUPED_M_MX.backend("flydsl")),
     }
     _cache = TuneCache(1024)
 
@@ -487,115 +720,17 @@ class GroupedGEMMFP8KernelDispatcher(GroupedDispatcher):
         b_k_blocked = kwargs.get("b_k_blocked", False)
         # bs, m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity, b layout, scale layout
         key = (bs, m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, False, granularity, b_k_blocked)
-        return (*key, _scale_layout(a_scales, b_scales))
+        return (*key, _scale_layout(a_scales, b_scales), num_cu)
 
 
-class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
-    """The MXFP8 grouped GEMM of the wgrad: ``C[g] = lhs[:, cols of g] @ rhs[:, cols of g]^T``, the contraction length
-    varying per group. FlyDSL Kernel Cells on gfx950 and gfx1250."""
-
-    SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
-
-    MX950_CELL = "grouped_gemm/gfx950/mxfp8_nt_variable_k_flydsl"
-
-    @staticmethod
-    def kernel_id(**kwargs) -> str | None:
-        if is_gfx1250():
-            return _MX1250_VARIABLE_K_CELL
-        return GroupedGEMMFP8VariableKFlyDSLBackend.MX950_CELL if is_gfx950() else None
-
-    @staticmethod
-    def can_handle(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        a_scales: torch.Tensor,
-        b_scales: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        trans_c: bool,
-        out_dtype: torch.dtype,
-        granularity: ScalingGranularity,
-        num_cu: int | None,
-        inplace_add_to_out: bool = False,
-        out: torch.Tensor | None = None,
-        **kwargs,
-    ) -> bool:
-        if granularity != ScalingGranularity.MX_BLOCKWISE or trans_a or trans_b:
-            return False
-        if is_gfx1250():
-            return _mx1250_variable_k_ok(
-                a, a_scales, b, b_scales, trans_c, group_offs, out_dtype, inplace_add_to_out, out
-            )
-        supported = is_gfx950() and a.dim() == 2 and b.dim() == 2
-        if inplace_add_to_out:
-            supported &= out is not None and out.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        supported &= (a.dtype, b.dtype, out_dtype) in GroupedGEMMFP8VariableKFlyDSLBackend.SUPPORTED_DTYPES
-        supported &= a.shape[1] % 128 == 0
-        return supported
-
-    @staticmethod
-    def execute(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        a_scales: torch.Tensor,
-        b_scales: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        trans_c: bool,
-        out_dtype: torch.dtype,
-        granularity: ScalingGranularity,
-        num_cu: int | None,
-        inplace_add_to_out: bool = False,
-        out: torch.Tensor | None = None,
-        may_store: bool = False,
-        **kwargs,
-    ):
-        # trans_c swaps which operand is lhs (output transpose)
-        lhs, lhs_scales, rhs, rhs_scales = (
-            (b, b_scales, a, a_scales) if trans_c else (a, a_scales, b, b_scales)
-        )
-        if not inplace_add_to_out:
-            shape = (group_offs.numel() - 1, lhs.shape[0], rhs.shape[0])
-            out = torch.empty(shape, dtype=out_dtype, device=lhs.device)
-
-        if is_gfx1250():
-            from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src.entry import (
-                run,
-            )
-
-            operands = (lhs, lhs_scales, rhs, rhs_scales, group_offs)
-            if not inplace_add_to_out:
-                run(*operands, out, operand_format="block16")
-                return out
-            # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's slice
-            # becomes zero) without reading it back; the later ones accumulate.
-            store = may_store and out.dtype == torch.float32
-            run(*operands, out, operand_format="block16", write="overwrite" if store else "add")
-            return store
-
-        from primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_variable_k_flydsl.src.entry import run
-
-        run(
-            lhs.contiguous(),
-            lhs_scales.contiguous(),
-            rhs.contiguous(),
-            rhs_scales.contiguous(),
-            group_offs.to(torch.int64),
-            out,
-            write="add" if inplace_add_to_out else "overwrite",
-        )
-        return False if inplace_add_to_out else out
-
-
-class GroupedGEMMFP8VariableKKernelDispatcher(GroupedDispatcher):
+class GroupedGEMMFP8VariableKKernelDispatcher(CellDispatcher, GroupedDispatcher):
+    _cells = VARIABLE_K_MX
     _backends = {
-        BackendType.CK: BackendEntry(GroupedGEMMFP8VariableKCKBackend),
-        BackendType.HIPBLASLT: BackendEntry(GroupedGEMMFP8VariableKHipblasltBackend),
-        BackendType.FLYDSL: BackendEntry(GroupedGEMMFP8VariableKFlyDSLBackend),
+        BackendType.CK: BackendEntry(VARIABLE_K_MX.backend("ck", GroupedGEMMFP8VariableKCKBackend)),
+        BackendType.HIPBLASLT: BackendEntry(
+            VARIABLE_K_MX.backend("hipblaslt", GroupedGEMMFP8VariableKHipblasltBackend)
+        ),
+        BackendType.FLYDSL: BackendEntry(VARIABLE_K_MX.backend("flydsl")),
     }
     _cache = TuneCache(1024)
 
@@ -621,6 +756,7 @@ class GroupedGEMMFP8VariableKKernelDispatcher(GroupedDispatcher):
         num_cu,
         inplace_add_to_out=False,
         out=None,
+        may_store=False,
         **kwargs,
     ):
         bs = group_lens.shape[0]
@@ -630,14 +766,24 @@ class GroupedGEMMFP8VariableKKernelDispatcher(GroupedDispatcher):
         if trans_c:
             m, n = n, m
         key = (bs, m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity)
-        return (*key, _scale_layout(a_scales, b_scales), written_buffer_key(inplace_add_to_out, out))
+        into = written_buffer_key(inplace_add_to_out, out)
+        return (*key, _scale_layout(a_scales, b_scales), into, bool(inplace_add_to_out and may_store))
 
 
 # ---- the calls ----
 
 
-def _pinned() -> BackendChoice | None:
-    return GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
+def _pinned(harness: str | None = None) -> BackendChoice | None:
+    """What the user pinned for the calls of a harness (``kernels/grouped_gemm/dispatch.py``'s ``_pinned``): a pinned
+    Cell is that of the calls of its own harness, and the others go on as if nothing was. ``harness`` None: the
+    setting itself."""
+    pinned = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
+    if harness is None or pinned is None or pinned.kernel is None:
+        return pinned
+    try:
+        return pinned if cell_of(pinned.kernel).harness == harness else None
+    except CellError:
+        return pinned  # no such Cell: the dispatcher says so
 
 
 def adds_mx_into(out: torch.Tensor) -> bool:
@@ -667,8 +813,8 @@ def grouped_gemm_fp8(
     ``group_offs_out``: where each group starts in ``out``, when ``a`` is padded per group and ``out`` is not (MXFP8).
     ``b_k_blocked``: ``b``'s codes are stored in blocks along K, a layout of gfx950's MXFP8 Cell."""
     out = GroupedGEMMFP8KernelDispatcher.dispatch(
-        _default(a, granularity),
-        _pinned(),
+        _default(a, GROUPED_M_MX.harness, granularity),
+        _pinned(GROUPED_M_MX.harness),
         a=a,
         b=b,
         a_scales=a_scales,
@@ -706,8 +852,8 @@ def grouped_gemm_fp8_variable_k(
     contracts over, as rows (``trans_a``, not ``trans_b``: ``a.T @ b``) or, for MXFP8, as columns (neither:
     ``a @ b.T``)."""
     return GroupedGEMMFP8VariableKKernelDispatcher.dispatch(
-        _default(a, granularity),
-        _pinned(),
+        _default(a, VARIABLE_K_MX.harness, granularity),
+        _pinned(VARIABLE_K_MX.harness),
         a=a,
         b=b,
         a_scales=a_scales,
@@ -743,11 +889,11 @@ def grouped_gemm_fp8_variable_k_into(
 
     ``may_store``: ``out`` holds nothing the caller needs, so a kernel may store the product instead, which saves
     reading ``out``. Returns whether it did: ``True`` says that every element of ``out`` was replaced, ``False``
-    that the product was added to what was there. Only gfx1250's MXFP8 Cell stores, and no other backend takes the
-    layout of its operands, so every write of one ``out`` runs there."""
+    that the product was added to what was there. An MXFP8 Cell stores into an fp32 ``out`` where its harness's
+    ``write`` form says it can; no other backend takes MXFP8 operands, so every write of one ``out`` runs on Cells."""
     return GroupedGEMMFP8VariableKKernelDispatcher.dispatch(
-        _default(a, granularity, accumulate=True),
-        _pinned(),
+        _default(a, VARIABLE_K_MX.harness, granularity, accumulate=True),
+        _pinned(VARIABLE_K_MX.harness),
         a=a,
         b=b,
         a_scales=a_scales,

@@ -138,6 +138,13 @@ The entries after this section are of `main`; the operators of the branch are in
   `num_cu` > 0 of `grouped_gemm_fp8` in MXFP8 now runs at most `num_cu` persistent workgroups (was one per CU,
   whatever the value). An fp32 `out` of MXFP8 variable-K is held to an absolute bound of 1/256 of its group's rms
   (was 1/1024): with many rows to an out, a few elements err by up to 1/500 of it.
+- The MXFP8 grouped GEMM's dispatch names no architecture and no Cell either: the call is worded for its harness in
+  `primus_turbo/kernels/grouped_gemm/dispatch_fp8.py`, and which Cell FLYDSL runs by default on gfx950 and gfx1250
+  is in `defaults/<arch>.py`. Its auto-tune times every MXFP8 Cell that takes a call, and an MXFP8 grouped Cell can
+  be pinned by its ID (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=FP8:<kernel ID>`). `GroupedGEMMFP8FlyDSLBackend` and
+  `GroupedGEMMFP8VariableKFlyDSLBackend` are gone. `num_cu` of an MXFP8 `grouped_gemm_fp8` at or above the GPU's CU
+  count is no limit, as for bf16 (on gfx950 it ran the persistent grid), and `grouped_gemm_fp8_variable_k_into` with
+  `may_store` stores into an fp32 `out` on gfx950 too (no operator asks it to yet).
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

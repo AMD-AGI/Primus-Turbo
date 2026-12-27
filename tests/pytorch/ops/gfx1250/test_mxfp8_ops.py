@@ -528,7 +528,9 @@ def test_gfx1250_backends_take_mx(arch):
     if float8_e4m3 is not torch.float8_e4m3fn:
         pytest.skip("gfx1250's E4M3 is not this process's, and the dispatch knows a format by its dtype")
     arch("gfx1250")
-    mx, offs = ScalingGranularity.MX_BLOCKWISE, torch.tensor([0, 32, 64])
+    # the offsets on the operands' GPU, as the Cells read them
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    mx, offs = ScalingGranularity.MX_BLOCKWISE, torch.tensor([0, 32, 64], device=device)
     keys = {}  # dispatcher -> its tune-cache key per layout
     # raw operands in this process's E4M3 dtype, the layout's in gfx1250's
     for packed, dtype, want in (
