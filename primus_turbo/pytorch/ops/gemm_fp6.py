@@ -76,7 +76,7 @@ def gemm_fp6_impl(
     """``A[M, K] @ B[N, K].T (+ bias[N])`` on packed operands in ``layout``, into a new ``[M, N]`` tensor.
 
     ``layout="aiter"`` runs on AITER's A6W6 GEMM, ``layout="fp4"`` (MXFP4 operands) on Turbo's MXFP4 GEMM; see
-    ``ops/gemm/fp6.py``."""
+    ``kernels/gemm/dispatch_fp6.py``."""
     return dispatch.gemm_fp6(
         a, a_scale, b, b_scale, m, n, k, out_dtype, ScalingGranularity(granularity), bias, layout
     )

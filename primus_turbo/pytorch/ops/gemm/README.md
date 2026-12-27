@@ -4,16 +4,19 @@ How `turbo.ops.gemm(x, w)`, forward and backward, ends in one kernel, and how to
 kernel, see [`kernels/gemm`](../../../kernels/gemm/README.md); to use the operators,
 [`docs/operators/gemm.md`](../../../../docs/operators/gemm.md).
 
+This package is the operator, [`autograd.py`](autograd.py). Which kernel runs a call is the operator's dispatch, in
+[`kernels/gemm/`](../../../kernels/gemm/), which imports no front end:
+
 | File | Holds |
 |---|---|
-| [`dispatch.py`](dispatch.py) | **start here**: one function per kind of call, and `_run`, the one way to a kernel |
-| [`defaults/`](defaults/__init__.py) | what runs when nobody asks for anything else, one file per architecture: the only place of the dispatch that names an architecture or a Cell |
 | [`autograd.py`](autograd.py) | the bf16 / fp16 / fp32 operator: custom ops, their fakes, the gradients |
-| [`request.py`](request.py) | what a call is, in the terms every precision shares: layout, shape, tuning key |
-| [`bf16.py`](bf16.py), [`fp8.py`](fp8.py), [`fp6.py`](fp6.py), [`fp4.py`](fp4.py) | per precision: what a call must satisfy, the backends and what each takes, the dispatcher |
+| [`kernels/gemm/dispatch.py`](../../../kernels/gemm/dispatch.py) | **start here**: one function per kind of call, and `_run`, the one way to a kernel |
+| [`kernels/gemm/defaults/`](../../../kernels/gemm/defaults/__init__.py) | what runs when nobody asks for anything else, one file per architecture: the only place of the dispatch that names an architecture or a Cell |
+| [`kernels/gemm/dispatch_request.py`](../../../kernels/gemm/dispatch_request.py) | what a call is, in the terms every precision shares: layout, shape, tuning key |
+| `kernels/gemm/dispatch_bf16.py`, `dispatch_fp8.py`, `dispatch_fp6.py`, `dispatch_fp4.py` | per precision: what a call must satisfy, the backends and what each takes, the dispatcher |
 
 The FP8, FP6 and FP4 operators, with their quantization, are `../gemm_fp8.py`, `../gemm_fp6.py` and `../gemm_fp4.py`. They
-come in through the same `dispatch.py`.
+come in through the same `dispatch.py`, and so does one group of the grouped GEMM.
 
 ## One call, followed to the end
 
@@ -28,10 +31,10 @@ This is the Python stack when the kernel is entered, without the frames of torch
 ```text
 pytorch/ops/gemm/autograd.py   gemm, GemmFunction.forward     the product to compute, what to save for the backward
 pytorch/ops/gemm/autograd.py   gemm_impl                      the torch op primus_turbo::gemm_impl
-pytorch/ops/gemm/dispatch.py   gemm                           the arguments by name: the request
-pytorch/ops/gemm/dispatch.py   _run                           choose(...) gives a Choice, run(...) executes it
+kernels/gemm/dispatch.py       gemm                           the arguments by name: the request
+kernels/gemm/dispatch.py       _run                           choose(...) gives a Choice, run(...) executes it
 kernels/_dispatch.py           AutoKernelDispatcher.run       records the Choice, then executes its implementation
-pytorch/ops/gemm/bf16.py       GEMMHipBLASLtBackend.execute   the hipBLASLt launcher
+kernels/gemm/dispatch_bf16.py  GEMMHipBLASLtBackend.execute   the hipBLASLt launcher
 ```
 
 With a Kernel Cell chosen, the last line is `kernels/_dispatch_cells.py`, which calls the entry that the Cell's manifest
@@ -68,7 +71,7 @@ A fourth `source`, `fallback`, says that the default did not take the call and a
 ## How the choice is made
 
 `AutoKernelDispatcher.choose` in [`kernels/_dispatch.py`](../../../kernels/_dispatch.py) applies the rules in this order,
-for every precision; the docstring of `dispatch.py` has them in full: the kernel the user pinned, the backend the user
+for every precision; the docstring of `kernels/gemm/dispatch.py` has them in full: the kernel the user pinned, the backend the user
 pinned, auto-tune, the default, any backend that takes the call. A pin is strict: what it cannot run is an error that
 gives the reason, for example
 
@@ -76,25 +79,26 @@ gives the reason, for example
 The pinned Kernel Cell gemm/gfx950/bf16_nt_hipkittens cannot handle this call: it has the layouts ['NT'], the call is NN.
 ```
 
-What this package adds to those rules is small:
+What the dense GEMM's dispatch adds to those rules is small:
 
-- **The defaults** are in `defaults/<arch>.py`, data only: per contract the backend that runs it, the Cell that a backend
+- **The defaults** are in `kernels/gemm/defaults/<arch>.py`, data only: per contract the backend that runs it, the Cell that a backend
   without a kernel of its own runs (TRITON its four Triton Cells, FLYDSL on gfx1250 its two, TURBO on gfx950 its MXFP8
   Cell) and whether it runs it above the shapes its manifest claims (`any_shape`), which libraries compute
   a contract right there, and the contracts with one kernel. bf16, fp16 and fp32 run hipBLASLt. FP8 follows the scales:
   hipBLASLt for one per tensor and for MXFP8, Triton per row and per block. MXFP6 runs AITER; MXFP4 hipBLASLt, or AITER
   for operands already in its layout. gfx1250 has one MXFP8 kernel, a FlyDSL Cell. A new architecture without a file
   has the common backends and no default Cell.
-- **How a call reads in the words of a harness** is `CELLS` in `bf16.py` and `fp8.py`: architecture, layout, precision, shape,
-  and the form (adding into `out`, the dtype of `out`, a transposed `out`, the operand format). Which Cell takes it is
-  their manifests' answer alone, for a default Cell as for any other, so a new one changes no file here. The words are
+- **How a call reads in the words of a harness** is `CELLS` in `dispatch_bf16.py` and `dispatch_fp8.py`: architecture,
+  layout, precision, shape, and the form (adding into `out`, the dtype of `out`, a transposed `out`, the operand format).
+  Which Cell takes it is their manifests' answer alone, for a default Cell as for any other, so a new one changes no
+  file of the dispatch. The words are
   worked out once per call (`_dispatch_cells.Worded`). An accumulation that may replace `out` instead
   (`gemm_fp8_add(may_store=True)`, the first fused wgrad of a step) is worded that way first, for the Cells that take
   it. MXFP6 and MXFP4 have no harness and therefore no Cells.
 - **What a front end asks before it quantizes** is answered from the same manifests: `mxfp8_operand_format`, the
   operand format of the Cell that the MXFP8 GEMM runs (the one it quantizes into), and `adds_mx_into`, whether that
   Cell adds into a given `out`.
-- **What a call must satisfy, whoever runs it**, is checked before the choice (`fp6.check`). **What one backend cannot
+- **What a call must satisfy, whoever runs it**, is checked before the choice (`dispatch_fp6.check`). **What one backend cannot
   do** is its `can_handle`, and its `why_not` for the message. What one Cell cannot do is in that Cell.
 
 How candidates are found, timed and remembered is the same for all operators and written once, in
@@ -120,6 +124,6 @@ chosen adds to the real `out` once.
 
 ```python
 turbo.ops.gemm(x, w, trans_b=True)                          # the function
-from primus_turbo.pytorch.ops.gemm import gemm, dispatch    # the function, and a module of the package
-import primus_turbo.pytorch.ops.gemm.dispatch as dispatch   # AttributeError: goes through the attribute
+from primus_turbo.pytorch.ops.gemm import gemm, autograd    # the function, and a module of the package
+import primus_turbo.pytorch.ops.gemm.autograd as autograd   # AttributeError: goes through the attribute
 ```

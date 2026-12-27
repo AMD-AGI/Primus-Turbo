@@ -645,7 +645,7 @@ def _pinned() -> BackendChoice | None:
 
 
 def adds_mx_into(out: torch.Tensor) -> bool:
-    """The dense GEMM's ``adds_mx_into`` (``pytorch/ops/gemm/dispatch.py``) for the grouped GEMM: the same outs, with this operator's
+    """The dense GEMM's ``adds_mx_into`` (``kernels/gemm/dispatch.py``) for the grouped GEMM: the same outs, with this operator's
     settings."""
     return mx1250_only_flydsl(_pinned()) and mx1250_out_ok(out.shape, None, True, out)
 

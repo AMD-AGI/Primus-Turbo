@@ -81,10 +81,11 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    of the user, auto-tune, the default backend, the fallback. It says what a kernel takes and what it
    did (whether it stored into `out` or added to it). What is differentiated, saved, accumulated or returned
    is not its business, and the code whose business that is names no Cell. A new Cell is a candidate; it
-   becomes the default of its operator only in a change of the dispatch that says so. The dense GEMM's
-   dispatch is in [`pytorch/ops/gemm/`](../pytorch/ops/gemm/README.md); that of grouped GEMM and of the
-   quantizers is in `kernels/<operator>/dispatch*.py`. What is under `kernels/` imports no front end, except
-   a benchmark for its baselines; `check` holds the dispatch files to it.
+   becomes the default of its operator only in a change of the dispatch that says so. Every operator's
+   dispatch is `kernels/<operator>/dispatch*.py`, with its defaults as data in `kernels/<operator>/defaults/`
+   where it has them; one operator may hand a call to another's dispatch (one group of a grouped GEMM is a
+   dense GEMM). What is under `kernels/` imports no front end, except a benchmark for its baselines; `check`
+   holds the dispatch and defaults files to it.
 9. **No hidden work or state.** Importing compiles, allocates and initializes nothing. State between
    calls is an explicit context that the caller creates and releases.
 10. **Isolated PRs.** One Cell per PR: no other Cell, dispatcher, build or public API on the side.

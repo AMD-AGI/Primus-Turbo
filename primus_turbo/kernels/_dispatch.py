@@ -7,8 +7,8 @@
 """How an operator picks the implementation that runs a call: the pinned kernel or backend, else the
 auto-tuned winner, else the default, else the first backend that takes the call. ``choose`` decides it, as a
 :class:`Choice` that also says why; ``run`` records the choice for ``dispatch_report()`` and executes it;
-``dispatch`` does both. The backends of an operator and the rules of its own are beside its front end
-(``primus_turbo/pytorch/ops/gemm/dispatch.py``) or in ``primus_turbo/kernels/<operator>/dispatch*.py``.
+``dispatch`` does both. The backends of an operator and the rules of its own are in
+``primus_turbo/kernels/<operator>/dispatch*.py``.
 
 This module imports torch; ``primus_turbo.kernels`` does not import it."""
 

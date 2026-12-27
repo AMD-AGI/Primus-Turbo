@@ -124,7 +124,7 @@ def test_cells_on_leave_a_backend_without_cells_as_it_was(layout):
 
 @pytest.mark.parametrize("off", [None, False], ids=["unset", "turned off"])
 def test_off_is_the_dispatch_as_it_was(off):
-    """The default: no Cell runs but the ones a backend runs by default (``ops/gemm/defaults``), a wrapped backend
+    """The default: no Cell runs but the ones a backend runs by default (``kernels/gemm/defaults``), a wrapped backend
     handles what the class it wraps handles, and the backend made of Cells alone handles nothing, so it is no default or
     fallback."""
     cells(off)

@@ -39,7 +39,7 @@ description: >-
   gfx1250, with its autotune search space per layout and compiler knobs. One source for the three: on
   gfx950 the search space tuned there (BLOCK_N 64 beside 128, num_stages 3 but for TN), elsewhere the
   one tuned on gfx942, which gfx1250 has always run; it was not tuned for gfx1250. In production: the
-  TRITON backend of turbo.ops.gemm_fp8 (primus_turbo/pytorch/ops/gemm/fp8.py) runs this Cell for
+  TRITON backend of turbo.ops.gemm_fp8 (primus_turbo/kernels/gemm/dispatch_fp8.py) runs this Cell for
   every BLOCKWISE call on those architectures. Imports from the rest of primus_turbo only the
   component triton/gemm_host. Needs triton.
 provenance:

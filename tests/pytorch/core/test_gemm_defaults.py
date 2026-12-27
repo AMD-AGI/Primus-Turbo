@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``primus_turbo/pytorch/ops/gemm/defaults``: what runs a dense GEMM on each architecture when nobody asks for anything
+"""``primus_turbo/kernels/gemm/defaults``: what runs a dense GEMM on each architecture when nobody asks for anything
 else. Every name in it is a Cell that is there, of its architecture (or generic and listing it), its technology and its
 contract. Host-only."""
 

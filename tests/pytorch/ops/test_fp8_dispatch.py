@@ -4,8 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The operators' choice of a kernel for low-precision operands (``ops/gemm/dispatch.py``, ``fp8.py``, ``fp4.py``,
-``kernels/grouped_gemm/dispatch_fp8.py``): the defaults per architecture, and what a tuned choice may serve."""
+"""The operators' choice of a kernel for low-precision operands (``kernels/gemm/dispatch.py``, ``dispatch_fp8.py``,
+``dispatch_fp4.py``, ``kernels/grouped_gemm/dispatch_fp8.py``): the defaults per architecture, and what a tuned choice may serve."""
 
 import pytest
 import torch
@@ -51,7 +51,7 @@ def arch(monkeypatch):
 @pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])
 def test_the_default_backends(arch, name):
     """The dense GEMM's default follows the scales, and a config may name another one; gfx1250's MXFP8 GEMMs have one
-    kernel (``ops/gemm/defaults``). The grouped GEMM's is CK where it runs and accumulates nothing."""
+    kernel (``kernels/gemm/defaults``). The grouped GEMM's is CK where it runs and accumulates nothing."""
     arch(name)
     a = torch.zeros(1)
     dense = {g: dispatch._default(fp8.CONTRACT[g], a).name for g in ScalingGranularity}

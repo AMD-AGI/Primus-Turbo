@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``pytorch/ops/gemm/dispatch.py``: without auto-tune a call is checked against the Cells' contracts once per kind (the
+"""``kernels/gemm/dispatch.py``: without auto-tune a call is checked against the Cells' contracts once per kind (the
 dispatcher's ``make_key``). Later calls of that kind run what the first was given; a refusal of the Cell has the call
-checked again. Needs a GPU whose TRITON backend runs a Cell (``ops/gemm/defaults``)."""
+checked again. Needs a GPU whose TRITON backend runs a Cell (``kernels/gemm/defaults``)."""
 
 import pytest
 import torch
