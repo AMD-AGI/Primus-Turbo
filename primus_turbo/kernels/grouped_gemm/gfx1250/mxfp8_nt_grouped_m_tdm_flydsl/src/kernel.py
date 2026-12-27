@@ -18,7 +18,7 @@
 """MXFP8 grouped-M GEMM mainloop for gfx1250, the routed experts' forward and input gradient: ``out[offs[g] + i] =
 (a * sa)[offs_pad[g] + i] @ (b * sb)[g]^T``, fp32 accumulation, ``out`` bf16 or fp32.
 
-The operand layout is the harness's (``grouped_gemm/_harness/grouped_gemm_mxfp8_blocked.py``): E4M3 in 16x16 blocks
+The operand layout is ``block16`` (``common/operand_format/mx.py``): E4M3 in 16x16 blocks
 ``[rows/16][K/16][16][16]`` (each block's 256 bytes contiguous: a K step of 16 rows is one 2 KiB TDM row), one E8M0
 scale byte per 32 K packed ``[ceil(rows/32)][K/128][32][4]``. Rows of ``a`` past an expert's last one feed only output
 rows that are not stored. A half last K step (kpair 2, K % 256 == 128) loads whole block rows of ``a`` and ``b``, 2048 B

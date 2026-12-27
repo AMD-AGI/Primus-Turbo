@@ -435,16 +435,14 @@ class GroupedGEMMFP8FlyDSLBackend(KernelBackend):
         out = torch.empty((a.shape[0], b.shape[1]), dtype=out_dtype, device=a.device)
         if is_gfx1250():
             from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_tdm_flydsl.src.entry import (
-                grouped_gemm_nt_into,
+                run,
             )
 
-            grouped_gemm_nt_into(a, a_scales, b, b_scales, group_offs, offs_out, out)
+            run(a, a_scales, b, b_scales, group_offs, offs_out, out, operand_format="block16")
             return out
-        from primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_grouped_m_flydsl.src.entry import (
-            grouped_gemm_nt_into,
-        )
+        from primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_grouped_m_flydsl.src.entry import run
 
-        grouped_gemm_nt_into(
+        run(
             a.contiguous(),
             a_scales.contiguous(),
             b.contiguous(),
@@ -452,8 +450,8 @@ class GroupedGEMMFP8FlyDSLBackend(KernelBackend):
             group_offs.to(torch.int64),
             offs_out.to(torch.int64),
             out,
-            num_cu,
-            kwargs.get("b_k_blocked", False),
+            operand_format="b_k_blocked" if kwargs.get("b_k_blocked", False) else "row_major",
+            cap_cu=max(int(num_cu or 0), 0),
         )
         return out
 
@@ -566,31 +564,29 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
 
         if is_gfx1250():
             from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src.entry import (
-                grouped_gemm_variable_k_into,
+                run,
             )
 
             operands = (lhs, lhs_scales, rhs, rhs_scales, group_offs)
             if not inplace_add_to_out:
-                grouped_gemm_variable_k_into(*operands, out)
+                run(*operands, out, operand_format="block16")
                 return out
             # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's slice
             # becomes zero) without reading it back; the later ones accumulate.
             store = may_store and out.dtype == torch.float32
-            grouped_gemm_variable_k_into(*operands, out, accumulate=not store)
+            run(*operands, out, operand_format="block16", write="overwrite" if store else "add")
             return store
 
-        from primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_variable_k_flydsl.src.entry import (
-            grouped_gemm_nt_into,
-        )
+        from primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_variable_k_flydsl.src.entry import run
 
-        grouped_gemm_nt_into(
+        run(
             lhs.contiguous(),
             lhs_scales.contiguous(),
             rhs.contiguous(),
             rhs_scales.contiguous(),
             group_offs.to(torch.int64),
             out,
-            accumulate=inplace_add_to_out,
+            write="add" if inplace_add_to_out else "overwrite",
         )
         return False if inplace_add_to_out else out
 

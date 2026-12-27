@@ -5,7 +5,7 @@
 ###############################################################################
 
 """Correctness of grouped_gemm/gfx950/mxfp8_nt_grouped_m_flydsl against the harness (fp64 reference), for every
-split of the rows it knows, and what the harness has no form for.
+split of the rows it knows, in every form it takes.
 
     pytest --import-mode=importlib primus_turbo/kernels/grouped_gemm/gfx950/mxfp8_nt_grouped_m_flydsl
 
@@ -32,7 +32,7 @@ from primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_grouped_m_flydsl.src impo
     entry,
 )
 
-grouped_gemm_nt, grouped_gemm_nt_into = entry.grouped_gemm_nt, entry.grouped_gemm_nt_into
+run = entry.run
 BF16, FP16 = torch.bfloat16, torch.float16
 G_HI, M_HI, N_HI, K_HI = 256, 4194304, 65536, 32768  # the claimed range; from 1, k from 256
 
@@ -62,39 +62,30 @@ def _shape(g, m, n, k):
 
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
 def test_matches_the_reference(shape):
-    result = harness.check(grouped_gemm_nt, _shape(*shape))
+    result = harness.check(run, _shape(*shape))
     assert result["status"] == "pass", result
 
 
-@pytest.mark.parametrize("out_precision", harness.OUT_PRECISIONS)
+@pytest.mark.parametrize("out", ("bf16", "fp16"))
 @pytest.mark.parametrize("precision", harness.PRECISIONS)
-def test_formats(precision, out_precision):
-    result = harness.check(
-        grouped_gemm_nt, _shape(6, 1500, 600, 896), precision=precision, out_precision=out_precision
-    )
+def test_formats(precision, out):
+    result = harness.check(run, _shape(6, 1500, 600, 896), precision=precision, form={"out": out})
     assert result["status"] == "pass", result
 
 
-def _k_blocked(b):
-    g, n, k = b.shape
-    return b.view(torch.uint8).view(g, n, k // 128, 128).transpose(1, 2).reshape(g, n, k).view(b.dtype)
-
-
-@pytest.mark.parametrize("b_k_blocked", (False, True))
-@pytest.mark.parametrize("num_cu", (-1, 256))
+@pytest.mark.parametrize("cap_cu", (False, True))
+@pytest.mark.parametrize("operand_format", ("row_major", "b_k_blocked"))
 @pytest.mark.parametrize("cfg", config.CONFIGS, ids=lambda c: "-".join(map(str, c)))
-def test_every_configuration(cfg, num_cu, b_k_blocked, monkeypatch):
-    """What the race may pick, with one workgroup per tile and persistent, and with ``b`` K-blocked."""
+def test_every_configuration(cfg, operand_format, cap_cu, monkeypatch):
+    """What the race may pick, with one workgroup per tile and persistent ones under a limit of CUs, and with ``b``
+    K-blocked."""
     monkeypatch.setattr(entry, "CONFIGS", [cfg])
     runtime.clear()
-
-    def fn(a, a_scale, b, b_scale, offs, offs_out, out):
-        b = _k_blocked(b) if b_k_blocked else b
-        grouped_gemm_nt_into(a, a_scale, b, b_scale, offs, offs_out, out, num_cu, b_k_blocked)
-
     try:
         for shape in ((5, 2900, 600, 256), (3, 900, 300, 640)):
-            result = harness.check(fn, _shape(*shape))
+            result = harness.check(
+                run, _shape(*shape), form={"operand_format": operand_format, "cap_cu": cap_cu}
+            )
             assert result["status"] == "pass", result
     finally:
         runtime.clear()  # or later tests run this configuration
@@ -104,7 +95,7 @@ def test_repeats_bit_for_bit():
     operands = harness.inputs(_shape(8, 5000, 1000, 1024), split="skewed")
     outs = [torch.zeros((5000, 1000), dtype=BF16, device="cuda") for _ in range(4)]
     for out in outs:
-        grouped_gemm_nt(*operands, out)
+        run(*operands, out)
     for out in outs[1:]:
         assert torch.equal(out.view(torch.int16), outs[0].view(torch.int16))
 
@@ -112,11 +103,9 @@ def test_repeats_bit_for_bit():
 def test_no_rows():
     a, a_scale, b, b_scale, offs, _ = harness.inputs(_shape(3, 60, 48, 256))
     offs = torch.zeros_like(offs)
-    grouped_gemm_nt(
-        a[:0], a_scale[:0], b, b_scale, offs, offs, torch.empty((0, 48), dtype=BF16, device="cuda")
-    )
+    run(a[:0], a_scale[:0], b, b_scale, offs, offs, torch.empty((0, 48), dtype=BF16, device="cuda"))
     out = torch.full((60, 48), 7.0, dtype=BF16, device="cuda")
-    grouped_gemm_nt(a, a_scale, b, b_scale, offs, offs, out)  # rows of out that no group covers
+    run(a, a_scale, b, b_scale, offs, offs, out)  # rows of out that no group covers
     torch.cuda.synchronize()
     assert (out == 7.0).all()
 
@@ -127,11 +116,11 @@ def test_replays_in_a_graph():
         harness.inputs(_shape(8, 3000, 600, 512), split=split) for split in ("ragged", "skewed")
     )
     got, want = (torch.zeros((3000, 600), dtype=BF16, device="cuda") for _ in range(2))
-    grouped_gemm_nt(*operands, got)  # compiles, which a capture cannot
+    run(*operands, got)  # compiles, which a capture cannot
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        grouped_gemm_nt(*operands, got)
-    grouped_gemm_nt(*others, want)
+        run(*operands, got)
+    run(*others, want)
     for tensor, other in zip(operands, others):
         tensor.copy_(other)
     got.zero_()
@@ -145,7 +134,7 @@ def test_runs_on_every_gpu():
         pytest.skip("needs two visible GPUs")
     for index in (0, 1, 0):
         with torch.cuda.device(index):
-            result = harness.check(grouped_gemm_nt, _shape(3, 300, 520, 256), device=f"cuda:{index}")
+            result = harness.check(run, _shape(3, 300, 520, 256), device=f"cuda:{index}")
         assert result["status"] == "pass", result
 
 
@@ -188,10 +177,15 @@ def test_refuses_what_is_outside_the_contract():
     }
     for what, operands in refused.items():
         with pytest.raises(ValueError):
-            grouped_gemm_nt(*operands)
+            run(*operands)
             pytest.fail(f"accepted {what}")
         torch.cuda.synchronize()
         assert (operands[-1] == 7.0).all(), f"wrote to the output of {what}"
+    for form in ({"operand_format": "block16"}, {"cap_cu": -1}, {"cap_cu": 2.5}):
+        with pytest.raises(ValueError):
+            run(a, a_scale, b, b_scale, offs, offs_out, out, **form)
+            pytest.fail(f"accepted {form}")
+    assert (out == 7.0).all()
 
 
 def test_refuses_what_32_bit_offsets_do_not_reach():
@@ -209,8 +203,9 @@ def test_refuses_what_32_bit_offsets_do_not_reach():
             out = torch.empty((1, n), dtype=BF16, device="cuda")
         except torch.cuda.OutOfMemoryError:
             pytest.skip("needs about 70 GiB of memory")
+        operand_format = "b_k_blocked" if blocked else "row_major"
         with pytest.raises(ValueError, match="too large"):
-            grouped_gemm_nt_into(a, scales[0], b, scales[1], offs, offs, out, b_k_blocked=blocked)
+            run(a, scales[0], b, scales[1], offs, offs, out, operand_format=operand_format)
 
 
 def test_supports_agrees_with_the_kernel():
@@ -219,7 +214,7 @@ def test_supports_agrees_with_the_kernel():
         request = kernels.request(cell, _shape(*shape))
         operands = harness.inputs(_shape(*shape))
         try:
-            grouped_gemm_nt(*operands, torch.empty(shape[1:3], dtype=BF16, device="cuda"))
+            run(*operands, torch.empty(shape[1:3], dtype=BF16, device="cuda"))
             taken = True
         except ValueError:
             taken = False
@@ -227,3 +222,6 @@ def test_supports_agrees_with_the_kernel():
     assert not kernels.accepts(cell, kernels.request(cell, _shape(3, 256, 48, 512), contiguous=False))
     big = _shape(1, 4194304, 48, 32768)  # scales above 2 GiB
     assert not kernels.accepts(cell, kernels.request(cell, big))
+    wide = _shape(1, 1, 65536, 32768)  # a group's b of 2 GiB: in K blocks only
+    assert kernels.accepts(cell, kernels.request(cell, wide))
+    assert not kernels.accepts(cell, kernels.request(cell, wide, form={"operand_format": "b_k_blocked"}))

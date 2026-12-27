@@ -9,26 +9,27 @@ layout: NT
 shapes:
   - {g: [1, 256], m: [1, 4194304], n: [1, 65536], k: [256, 32768]}
 contract: >-
-  grouped_gemm_nt(a, a_scale, b, b_scale, group_offs, group_offs_out, out) -> None, the kernel
-  signature and operand layout of grouped_gemm/_harness/grouped_gemm_mxfp8.py: a [rows, k] and
-  b [g, n, k] in FP8 E4M3 or E5M2, each its own; one E8M0 scale per row and 32 elements
-  (float8_e8m0fnu, or its bytes as uint8); two int64 [g + 1] offset tables; out bfloat16 or float16
-  [m, n], preallocated. Accumulated in fp32, rounded once; every row of out that group_offs_out
-  covers is overwritten, no other row is written. k is a multiple of 128 and at least 256. All tensors are contiguous and on
-  torch's current device, a and b aligned to 16 bytes and the scales to 4; out overlaps no input.
-  The scales of a, with up to 64 more rows per group, and those of b, with n rounded up to 256, are
-  below 2 GiB each. The offsets are read on the GPU and not checked. Enqueued on torch's current
-  stream, not synchronized; the workspace of the repacked scales is kept per shape and stream. The
-  first call for a new (g, n, k, formats, out dtype) compiles with FlyDSL, which takes seconds at g = 32
-  and minutes at g = 1024, the search for the group of a tile being unrolled over g, and races 5
-  configurations where auto-tune is on. Raises ValueError, writing nothing, for
-  anything else, and RuntimeError on a GPU that is not gfx950. The second entry,
-  grouped_gemm_nt_into(..., out, num_cu=-1, b_k_blocked=False), is the same product with what the harness has no form
-  for: num_cu > 0 runs one persistent workgroup per CU, and b_k_blocked takes a b whose groups are
-  stored [k / 128, n, 128] (then n * k is below 2 GiB).
-entry:
-  nt: src/entry.py:grouped_gemm_nt
-  nt_into: src/entry.py:grouped_gemm_nt_into
+  run(a, a_scale, b, b_scale, group_offs, group_offs_out, out, *, operand_format="row_major", cap_cu=0) -> None,
+  the call of grouped_gemm/_harness/grouped_gemm_mxfp8.py for operands in row_major or b_k_blocked
+  (common/operand_format/mx.py): a [rows, k] and b [g, n, k] in FP8 E4M3 or E5M2, each its own; one
+  E8M0 scale per row and 32 elements (float8_e8m0fnu, or its bytes as uint8); two int64 [g + 1] offset
+  tables; out bfloat16 or float16 [m, n], preallocated. Accumulated in fp32, rounded once; every row of out
+  that group_offs_out covers is overwritten, no other row is written. k is a multiple of 128 and at least
+  256. All tensors are contiguous and on torch's current device, a and b aligned to 16 bytes and the
+  scales to 4; out overlaps no input. The scales of a, with up to 64 more rows per group, and those of
+  b, with n rounded up to 256, are below 2 GiB each; in b_k_blocked, n * k is too. The offsets are read on
+  the GPU and not checked. cap_cu > 0 runs at most that many persistent workgroups, which share the
+  tiles, and leaves the other CUs free. Enqueued on torch's current stream, not synchronized; the
+  workspace of the repacked scales is kept per shape and stream. The first call for a new (g, n, k,
+  formats, out dtype, operand_format, persistent or not) compiles with FlyDSL, which takes seconds at
+  g = 32 and minutes at g = 1024, the search for the group of a tile being unrolled over g, and races 5
+  configurations, again for each cap_cu, where auto-tune is on. Raises ValueError, writing nothing, for
+  anything else, and RuntimeError on a GPU that is not gfx950. It also takes empty operands.
+entry: src/entry.py:run
+operand_format: [row_major, b_k_blocked]
+takes:
+  out: [bf16, fp16]
+  cap_cu: true
 supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_correctness.py]
@@ -43,7 +44,7 @@ description: >-
   256 x 256 or 128 x 256 on 2 x 4 waves, two LDS stages per operand half filled two K steps ahead,
   MFMA 16x16x128 with block scales, one workgroup per tile. The scales are repacked by a kernel in
   the same launch. Production: the FLYDSL backend, which is the default, of the MXFP8 grouped GEMM
-  on gfx950, and the GEMM stage of the MXFP8 grouped GLU kernels. Needs flydsl.
+  on gfx950. Needs flydsl.
 provenance:
   kind: migrated
   upstream: Primus-Turbo

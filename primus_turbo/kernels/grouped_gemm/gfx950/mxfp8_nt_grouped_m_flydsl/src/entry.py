@@ -11,7 +11,7 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""The entries of grouped_gemm/gfx950/mxfp8_nt_grouped_m_flydsl: checks, workspace, configuration and launch. See
+"""The entry of grouped_gemm/gfx950/mxfp8_nt_grouped_m_flydsl: checks, workspace, configuration and launch. See
 ``contract`` in the manifest."""
 
 import functools
@@ -107,19 +107,24 @@ def _arguments(a, a_raw, b, b_raw, offs, offs_out, out, n, k, g, grid, stream):
     )
 
 
-def _race_point(rows_pg, b, b_raw, dtype, n, k, g, stream):
+def _race_point(rows_pg, b, b_raw, dtype, n, k, g, cap_cu, stream):
     """Operands of ``g`` groups of ``rows_pg`` rows each. Only their shape matters for the time; ``b`` is the caller's."""
     rows, dev = g * rows_pg, b.device
     a = torch.randint(0, 127, (rows, k), device=dev, dtype=torch.int8)
     out = torch.empty((rows, n), device=dev, dtype=dtype)
     a_scale = torch.randint(120, 128, (rows, k // 32), device=dev, dtype=torch.uint8)
     offs = (torch.arange(0, g + 1, dtype=torch.int64, device=dev) * rows_pg).view(torch.int32)
-    grid = _grid(rows, n, g, MIN_BLOCK_M)
+    grid = _capped(_grid(rows, n, g, MIN_BLOCK_M), cap_cu)
     a_raw = a_scale.view(torch.int32).reshape(-1)
     return Point(_arguments(a, a_raw, b, b_raw, offs, offs, out, n, k, g, grid, stream), out)
 
 
-def grouped_gemm_nt_into(
+def _capped(grid, cap_cu):
+    """The workgroups of a launch under a limit of CUs: persistent ones, which the launcher also limits to the GPU's."""
+    return min(grid, cap_cu) if cap_cu else grid
+
+
+def run(
     a: torch.Tensor,
     a_scale: torch.Tensor,
     b: torch.Tensor,
@@ -127,11 +132,17 @@ def grouped_gemm_nt_into(
     group_offs: torch.Tensor,
     group_offs_out: torch.Tensor,
     out: torch.Tensor,
-    num_cu: int | None = -1,
-    b_k_blocked: bool = False,
+    *,
+    operand_format: str = "row_major",
+    cap_cu: int = 0,
 ) -> None:
-    """The harness's call, with ``num_cu`` > 0 for persistent workgroups, one per CU, and ``b_k_blocked`` for a ``b``
-    whose groups are stored [k / 128, n, 128]."""
+    """The harness's call: ``out[rows of i] = (a * a_scale)[rows of i] @ (b[i] * b_scale[i]).T``. ``b_k_blocked`` takes
+    a ``b`` whose groups are stored [k / 128, n, 128]; ``cap_cu`` > 0 runs at most that many persistent workgroups."""
+    if operand_format not in ("row_major", "b_k_blocked"):
+        raise ValueError(f"operand_format is row_major or b_k_blocked, not {operand_format!r}")
+    if not isinstance(cap_cu, int) or cap_cu < 0:
+        raise ValueError(f"cap_cu is an int from 0 up, not {cap_cu!r}")
+    b_k_blocked = operand_format == "b_k_blocked"
     _check(a, a_scale, b, b_scale, group_offs, group_offs_out, out, b_k_blocked)
     if out.numel() == 0:
         return
@@ -145,12 +156,12 @@ def grouped_gemm_nt_into(
         int(a.dtype == torch.float8_e5m2),
         int(b.dtype == torch.float8_e5m2),
         out.dtype == torch.float16,
-        num_cu is not None and num_cu > 0,
-        bool(b_k_blocked),
+        cap_cu > 0,
+        b_k_blocked,
     )
 
     def arguments(grid):
-        return _arguments(a8, a_raw, b8, b_raw, offs, offs_out, out, n, k, g, grid, stream)
+        return _arguments(a8, a_raw, b8, b_raw, offs, offs_out, out, n, k, g, _capped(grid, cap_cu), stream)
 
     def entry_of(config):
         launch = _LAUNCHES.get((config, static, dev))
@@ -159,14 +170,14 @@ def grouped_gemm_nt_into(
         return Entry(config, launch, tuned=True)
 
     small = rows < SMALL_ROWS * g
-    key = (*static, small, dev)
+    key = (*static, cap_cu, small, dev)
 
     def make():
         if small:
             probe = RealArgs(Point(arguments(_grid(rows, n, g, MIN_BLOCK_M)), out))
         else:
             probe = Synthetic(
-                lambda: [_race_point(r, b8, b_raw, out.dtype, n, k, g, stream) for r in RACE_ROWS]
+                lambda: [_race_point(r, b8, b_raw, out.dtype, n, k, g, cap_cu, stream) for r in RACE_ROWS]
             )
         build = TUNER.build(entry_of)
         space = staged(Refine(lambda _prev: CONFIGS, RACE), base=CONFIGS[0])
@@ -174,16 +185,3 @@ def grouped_gemm_nt_into(
 
     entry = TUNER.entry(key, make)
     TUNER.launch(entry, arguments(_grid(rows, n, g, entry.config.block_m)))
-
-
-def grouped_gemm_nt(
-    a: torch.Tensor,
-    a_scale: torch.Tensor,
-    b: torch.Tensor,
-    b_scale: torch.Tensor,
-    group_offs: torch.Tensor,
-    group_offs_out: torch.Tensor,
-    out: torch.Tensor,
-) -> None:
-    """The harness's call: ``out[rows of i] = (a * a_scale)[rows of i] @ (b[i] * b_scale[i]).T``."""
-    grouped_gemm_nt_into(a, a_scale, b, b_scale, group_offs, group_offs_out, out)

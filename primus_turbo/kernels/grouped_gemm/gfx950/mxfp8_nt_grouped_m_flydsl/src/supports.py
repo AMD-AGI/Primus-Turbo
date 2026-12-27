@@ -17,4 +17,5 @@ def scales_fit(rows_a: int, g: int, n: int, k: int) -> bool:
 
 def supports(request) -> bool:
     g, m, n, k = (request[f] for f in ("g", "m", "n", "k"))
-    return request["contiguous"] and scales_fit(m + 64 * g, g, n, k)
+    blocked_fits = request["operand_format"] != "b_k_blocked" or n * k < LIMIT  # a group's b in its K blocks
+    return request["contiguous"] and scales_fit(m + 64 * g, g, n, k) and blocked_fits

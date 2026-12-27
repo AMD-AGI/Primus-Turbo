@@ -34,24 +34,26 @@ A Cell implements one harness, a module of [`_harness/`](_harness/__init__.py) w
 contract, and names it with `harness` (by default `grouped_gemm`). What decides the module:
 
 - **the family**, as above;
-- **how the operands are stored.** bf16 / fp16 have one form on every architecture. MXFP8 has plain
-  row-major operands with raw scales on gfx950, and blocked operands with packed scales on gfx1250: two
-  harnesses, because no kernel can take both. Neither is converted into the other to share one;
+- **the precision.** MXFP8 operands come with their scales, so its calls have more operands than those of
+  bf16 / fp16;
 - **which offsets there are.** bf16 grouped-M has one table; MXFP8 grouped-M reads padded rows and writes tight
   ones, with a table for each; bf16 variable-K has offsets and true lengths.
 
 What they have in common is in `_groups.py`: the splits of the rows that every check runs (balanced, ragged,
 skewed, empty groups, a single group), the guarded output, the verdict per group, the timing protocol.
 
-**Forms.** The harnesses of bf16 / fp16 define the forms of a call in `TAKES`: grouped-M `cap_cu`; variable-K
-`write` (overwrite or add), `out` (the dtype of the operands or fp32), `trans_c`, `cap_cu`. A Cell has one entry,
+**Forms.** Every harness defines the forms of a call in `TAKES`: bf16 / fp16 grouped-M `cap_cu`; variable-K
+`write` (overwrite or add), `out` (the dtype of the operands or fp32), `trans_c`, `cap_cu`. MXFP8 grouped-M
+`operand_format` (row-major, `block16`, `b_k_blocked`, defined in `common/operand_format/mx.py`), `out`, `cap_cu`;
+variable-K `operand_format` (row-major, `block16`), `write`, `out`. How the operands are stored is a form, not
+another harness: the reference is formed from the row-major operands, which the harness then stores as the form
+says, and a Cell names the formats it reads under `operand_format` in its manifest. A Cell has one entry,
 `run`, with the arguments its harness lists for the forms it takes (`OPERANDS`, then those), and lists what
 it takes beside the default under `takes` in its manifest; `bench` checks every form it lists on `FORM_SHAPES` of
 its `bench.py`, and with `--record` the evidence of each is on its own. A condition on the shape in some form is
 the Cell's `supports`, whose request names the form. The dispatch ([`dispatch_cells.py`](dispatch_cells.py)) tries
 the wordings of a call in turn: a Cell without `trans_c` gets the operands exchanged, one that cannot store
-where it may gets the call as an addition. MXFP8 variable-K has not moved yet: there, accumulating into `out` is a
-second entry, judged by `check_accumulate`.
+where it may gets the call as an addition.
 
 ## Which Cell runs a call
 

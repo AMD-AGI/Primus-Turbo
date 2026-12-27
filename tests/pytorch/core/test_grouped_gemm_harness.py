@@ -13,6 +13,7 @@ import itertools
 import pytest
 import torch
 
+from primus_turbo.common.operand_format import mx as fmt
 from primus_turbo.kernels.grouped_gemm._harness import _groups
 from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm as gm
 from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm_mxfp8 as mx
@@ -42,8 +43,22 @@ def _gm(layout="NT"):
     return lambda a, b, offs, out, cap_cu=0: _rows(out, offs, gm.reference(a, b, offs, layout))
 
 
-def _mx(*args):
-    _rows(args[-1], args[-2], mx.reference(*args[:-1]))
+def _row_major(a, sa, b, sb, operand_format):
+    """The operands of an MXFP8 harness as ``common/operand_format/mx.py`` reads them back."""
+    if operand_format == fmt.B_K_BLOCKED:
+        return a, sa, fmt.unpack_k_blocked(b), sb
+    if operand_format != fmt.BLOCK16:
+        return a, sa, b, sb
+    codes = [fmt.unpack_codes(x.reshape(-1, x.shape[-1])).view(x.shape) for x in (a, b)]
+    scales = [
+        fmt.unpack_scales(s.reshape(-1, *s.shape[-3:]), x[..., 0].numel()).view(*x.shape[:-1], -1)
+        for x, s in ((a, sa), (b, sb))
+    ]
+    return codes[0], scales[0], codes[1], scales[1]
+
+
+def _mx(a, sa, b, sb, offs, offs_out, out, operand_format="row_major", cap_cu=0):
+    _rows(out, offs_out, mx.reference(*_row_major(a, sa, b, sb, operand_format), offs, offs_out))
 
 
 def _vk(*args, write="overwrite", trans_c=False, cap_cu=0):
@@ -51,12 +66,9 @@ def _vk(*args, write="overwrite", trans_c=False, cap_cu=0):
     _slices(args[-1], [p.T for p in products] if trans_c else products, add=write == "add")
 
 
-def _mxvk(*args):
-    _slices(args[-1], mxvk.reference(*args[:-1]))
-
-
-def _mxvk_add(*args):
-    _slices(args[-1], mxvk.reference(*args[:-1]), add=True)
+def _mxvk(a, sa, b, sb, offs, out, operand_format="row_major", write="overwrite"):
+    products = mxvk.reference(*_row_major(a, sa, b, sb, operand_format), offs)
+    _slices(out, products, add=write == "add")
 
 
 @pytest.mark.parametrize("g", [1, 2, 7, 64])
@@ -110,12 +122,55 @@ def test_the_entry_of_a_variable_k_cell_is_told_the_form():
 
 @pytest.mark.parametrize("precision", mx.PRECISIONS)
 def test_mxfp8_accepts_a_correct_kernel(precision):
-    for out_precision in mx.OUT_PRECISIONS:
-        assert mx.check(_mx, SHAPE, precision=precision, out_precision=out_precision)["status"] == "pass"
-    for out_precision in mxvk.OUT_PRECISIONS:
-        kw = dict(precision=precision, out_precision=out_precision)
-        assert mxvk.check(_mxvk, VK_SHAPE, **kw)["status"] == "pass"
-        assert mxvk.check_accumulate(_mxvk_add, VK_SHAPE, **kw)["status"] == "pass"
+    """In every form for one precision, in the default one for the others."""
+    for harness, fn, shape in ((mx, _mx, SHAPE), (mxvk, _mxvk, VK_SHAPE)):
+        every = itertools.product(*harness.TAKES.values()) if precision == "mxfp8_e4m3" else [()]
+        for values in every:
+            form = dict(zip(harness.TAKES, values))
+            result = harness.check(fn, shape, precision=precision, form=form)
+            assert result["status"] == "pass" and result["observations"]["bitwise_repeatable"], (form, result)
+
+
+def test_an_fp32_out_of_mxfp8_variable_k_is_not_rounded_to_bf16():
+    def through_bf16(a, sa, b, sb, offs, out):
+        _slices(out, [p.to(torch.bfloat16) for p in mxvk.reference(a, sa, b, sb, offs)])
+
+    result = mxvk.check(through_bf16, VK_SHAPE, form={"out": "fp32"})
+    assert result["status"] == "fail" and not result["checks"]["elementwise_bound"], result
+
+
+def test_mxfp8_operands_are_stored_as_their_format_defines():
+    for harness, shape in ((mx, SHAPE), (mxvk, VK_SHAPE)):
+        operands = harness.inputs(shape, split="ragged")
+        for operand_format in harness.TAKES["operand_format"]:
+            stored = harness.stored(operands, operand_format)
+            back = _row_major(*stored[:4], operand_format)
+            assert all(torch.equal(x.view(torch.uint8), y.view(torch.uint8)) for x, y in zip(back, operands))
+            assert all(x is y for x, y in zip(stored[4:], operands[4:]))
+        blocked = harness.stored(operands, fmt.BLOCK16, slack=0)
+        assert blocked[0].untyped_storage().nbytes() == -(-blocked[0].shape[0] // 16) * 16 * shape["k"]
+
+
+def test_the_entry_of_an_mxfp8_cell_is_told_the_form():
+    """Nothing for the default one, so a baseline that knows no forms is called as before; the dtype of ``out`` is
+    the tensor's to say."""
+    assert mx.arguments() == mx.arguments({"out": "fp16", "cap_cu": False}) == {}
+    assert mx.arguments({"operand_format": "b_k_blocked", "cap_cu": True}) == {
+        "operand_format": "b_k_blocked",
+        "cap_cu": mx.CAP_CU,
+    }
+    assert mxvk.arguments() == mxvk.arguments({"out": "fp32"}) == {}
+    assert mxvk.arguments({"operand_format": "block16", "write": "add"}) == {
+        "operand_format": "block16",
+        "write": "add",
+    }
+    for harness, unknown in (
+        (mx, {"write": "add"}),
+        (mx, {"cap_cu": 8}),
+        (mxvk, {"operand_format": "b_k_blocked"}),
+    ):
+        with pytest.raises(ValueError, match="no form"):
+            harness.arguments(unknown)
 
 
 def _after(correct, change):
@@ -158,8 +213,15 @@ HARNESSES = {
     "variable_k_add": (functools.partial(vk.check, form={"write": "add"}), _vk, VK_SHAPE),
     "variable_k_transposed": (functools.partial(vk.check, form={"trans_c": True}), _vk, VK_SHAPE),
     "mxfp8": (mx.check, _mx, SHAPE),
+    "mxfp8_block16": (functools.partial(mx.check, form={"operand_format": "block16"}), _mx, SHAPE),
+    "mxfp8_b_k_blocked": (functools.partial(mx.check, form={"operand_format": "b_k_blocked"}), _mx, SHAPE),
     "mxfp8_variable_k": (mxvk.check, _mxvk, VK_SHAPE),
-    "mxfp8_variable_k_add": (mxvk.check_accumulate, _mxvk_add, VK_SHAPE),
+    "mxfp8_variable_k_add": (functools.partial(mxvk.check, form={"write": "add"}), _mxvk, VK_SHAPE),
+    "mxfp8_variable_k_block16": (
+        functools.partial(mxvk.check, form={"operand_format": "block16"}),
+        _mxvk,
+        VK_SHAPE,
+    ),
 }
 
 
@@ -175,6 +237,21 @@ def test_a_wrong_kernel_fails(name, wrong):
 def _equal_offsets(offs):
     g = offs.numel() - 1
     return _groups.offsets(_groups.split("balanced", int(offs[-1]), g), offs.device)
+
+
+def _ignoring_the_form(correct):
+    """A kernel that takes the arguments of a form and does not act on them."""
+    return lambda *args, **form: correct(*args)
+
+
+def _codes_as_row_major(correct):
+    """A kernel that unpacks the scales of ``block16`` and reads its codes as if they were row-major."""
+
+    def fn(a, sa, b, sb, *rest, **form):
+        _, sa, _, sb = _row_major(a, sa, b, sb, fmt.BLOCK16)
+        correct(a, sa, b, sb, *rest)
+
+    return fn
 
 
 def _failed(check, fn, shape):
@@ -216,6 +293,25 @@ def test_what_only_a_grouped_kernel_gets_wrong():
         _mx(a, sa, b, sb, offs_out, offs_out, out)
 
     assert "ragged" in _failed(mx.check, tight_reads, SHAPE)
+
+    def needs_the_slack(correct):  # right only where the quantizer's storage follows the codes
+        def fn(a, sa, b, sb, *rest, **form):
+            correct(a, sa, b, sb, *rest, **form)
+            end = a.storage_offset() + (a.shape[0] + 15) // 16 * 16 * a.shape[1]
+            if a.untyped_storage().nbytes() < end + 2048:
+                rest[-1].mul_(1.03)
+
+        return fn
+
+    for harness, correct, shape in ((mx, _mx, SHAPE), (mxvk, _mxvk, VK_SHAPE)):
+        block16 = functools.partial(harness.check, form={"operand_format": "block16"})
+        assert _failed(block16, needs_the_slack(correct), shape) == {"no_slack"}
+        assert _failed(block16, _codes_as_row_major(correct), shape) >= set(_groups.SPLITS)
+    assert _failed(
+        functools.partial(mx.check, form={"operand_format": "b_k_blocked"}), _ignoring_the_form(_mx), SHAPE
+    )
+    assert _failed(functools.partial(mxvk.check, form={"write": "add"}), _ignoring_the_form(_mxvk), VK_SHAPE)
+    assert _failed(mxvk.check, functools.partial(_mxvk, write="add"), VK_SHAPE)  # adds to what was there
     square = {**VK_SHAPE, "n": VK_SHAPE["m"]}
     for form in (
         {"write": "add"},
@@ -260,6 +356,12 @@ def test_requests_the_harness_does_not_define():
         vk.inputs(VK_SHAPE, precision="fp32")
     with pytest.raises(ValueError):
         mx.inputs({**SHAPE, "k": 100})
+    for harness, shape, n in (
+        (mx, SHAPE, 48),
+        (mxvk, VK_SHAPE, 40),
+    ):  # n of no whole block of the packed scales
+        with pytest.raises(ValueError):
+            harness.check(_mx, {**shape, "n": n}, form={"operand_format": "block16"})
     with pytest.raises(ValueError):
         gm.inputs({"m": 1, "n": 1, "k": 1})
 
@@ -268,11 +370,12 @@ def test_bench_times_every_kernel():
     kernels = {
         gm: (lambda a, b, offs, out: out.zero_(), SHAPE),
         vk: (lambda *args: args[-1].zero_(), VK_SHAPE),
-        mx: (lambda *args: args[-1].zero_(), SHAPE),
-        mxvk: (lambda *args: args[-1].zero_(), VK_SHAPE),
+        mx: (lambda *args, **form: args[-1].zero_(), SHAPE),
+        mxvk: (lambda *args, **form: args[-1].zero_(), VK_SHAPE),
     }
     for harness, (fn, shape) in kernels.items():
-        stats = harness.bench({"x": fn, "y": fn}, shape)
+        form = {"operand_format": "block16"} if harness in (mx, mxvk) else None
+        stats = harness.bench({"x": fn, "y": fn}, shape, form=form)
         assert sorted(stats) == ["x", "y"]
         assert all(
             len(s["samples_ns"]) == harness.PROTOCOL["rounds"] and s["median_ns"] > 0 for s in stats.values()
