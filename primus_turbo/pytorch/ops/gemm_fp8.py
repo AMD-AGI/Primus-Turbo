@@ -1415,9 +1415,10 @@ def gemm_fp8(
             backward the output gradient is not cast in FP8 and the state must be a
             ``ForwardDelayedScalingState`` (``make_forward_state``), which holds the input
             and the weight scale only.
-        wgrad_sink: Defers the weight gradient (keyword-only, every granularity and the MXFP4 backward). An
-            object with ``push(task)``: backward quantizes the output gradient (ROWWISE: along its last axis
-            only) and runs the dX GEMM as usual but, instead of the dW GEMM, pushes a
+        wgrad_sink: Defers the weight gradient (keyword-only; every granularity and the MX_BLOCKWISE MXFP4
+            backward; ``ValueError`` with the tensorwise forward on an MXFP4 backward, whose route returns the
+            gradient the ordinary way). An object with ``push(task)``: backward quantizes the output gradient
+            (ROWWISE: along its last axis only) and runs the dX GEMM as usual but, instead of the dW GEMM, pushes a
             :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask` and returns no gradient for ``b``; the
             task's ``compute()`` runs the same dW call later, with the same operands, and the caller hands the
             result to ``b``. With ROWWISE the task also holds the bf16 output gradient until ``compute()`` or
@@ -1511,6 +1512,12 @@ def gemm_fp8(
         # The one TENSORWISE forward with an MXFP4 backward (``Float8QuantConfig`` allows it with DELAYED scaling only):
         # its own function and state, not the all-FP8 ``FP8GemmTensorFunction`` below, whose backward would cast the
         # output gradient in FP8.
+        if wgrad_sink is not None:
+            raise ValueError(
+                "gemm_fp8: wgrad_sink is not supported with the tensorwise forward on an MXFP4 backward: that "
+                "route returns the weight gradient the ordinary way, so the gradient would not be deferred "
+                "(use an MX_BLOCKWISE config for a deferred MXFP4 backward)"
+            )
         return _gemm_fp8_mxfp4_h16(
             a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern, scaling_state
         )

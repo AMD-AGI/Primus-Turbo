@@ -22,11 +22,14 @@ import torch
 
 from primus_turbo.pytorch.core.backend import GlobalBackendManager
 from primus_turbo.pytorch.core.deferred_wgrad import WgradTask
+from primus_turbo.pytorch.core.delayed_scaling import DelayedScaling
+from primus_turbo.pytorch.core.delayed_scaling_forward import make_forward_state
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     Format,
     ScaleDtype,
     ScalingGranularity,
+    ScalingStrategy,
     float8_e4m3,
 )
 from primus_turbo.pytorch.core.quantized_tensor import QuantizedTensor, QuantizedTensorPair
@@ -334,6 +337,22 @@ def test_refusals_have_no_side_effects(case_name, monkeypatch):
         out.backward(g)
     monkeypatch.undo()
 
+    assert sink.tasks == [], "a refused call pushed a task"
+
+
+def test_the_tensorwise_mxfp4_backward_route_refuses_a_sink():
+    """The tensorwise forward on an MXFP4 backward (``strategy=DELAYED``, E2M1_X2 backward formats) returns the weight gradient
+    the ordinary way, so ``gemm_fp8`` refuses a sink up front instead of silently not deferring. Host test: nothing is quantized
+    or launched."""
+    config = Float8QuantConfig(
+        strategy=ScalingStrategy.DELAYED, dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2
+    )
+    state = make_forward_state(DelayedScaling(), config, torch.device("cpu"))
+    a = torch.randn(256, 512, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.nn.Parameter(torch.randn(384, 512, dtype=torch.bfloat16))
+    sink = ListSink()
+    with pytest.raises(ValueError, match="wgrad_sink.*MXFP4 backward"):
+        gemm_fp8(a, w, False, True, torch.bfloat16, config, scaling_state=state, wgrad_sink=sink)
     assert sink.tasks == [], "a refused call pushed a task"
 
 
