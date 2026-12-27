@@ -65,8 +65,10 @@ from primus_turbo.flydsl.deep_ep.layout_kernel import get_dispatch_layout_flydsl
 from primus_turbo.flydsl.deep_ep.notify_kernel import (
     launch_cached_notify_dispatch,
     launch_notify_dispatch,
+    launch_notify_dispatch_layout,
 )
 from primus_turbo.flydsl.deep_ep.sdma import MAX_COPY_BYTES as SDMA_MAX_COPY_BYTES
+from primus_turbo.flydsl.utils.launch_cache import launch_key, run_compiled
 from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
 from ._compat import NUM_MAX_NVL_PEERS, EventHandle
@@ -76,6 +78,11 @@ from .v2_sdma import V2SdmaConfig, checked_v2_sdma_config, kfd_node, v2_sdma_que
 NUM_MAX_LOCAL_EXPERTS = 1024
 SUPPORTED_NUM_RANKS = (2, 4, 8)
 INTRANODE_BACKENDS = ("v1", "v2")
+
+# FlyDSLIntranodeRuntime._launch: the compiled launches by caller key, and (verify_launch_keys)
+# run_launcher's key of each
+_COMPILED = {}
+_LAUNCH_KEYS = {}
 
 
 def _as_i32(value: int) -> int:
@@ -99,6 +106,14 @@ def get_intranode_backend(backend: Optional[str] = None) -> str:
 def _check(cond: bool, msg: str = "") -> None:
     if not cond:
         raise RuntimeError(f"DeepEP FlyDSL intranode check failed: {msg}")
+
+
+def _layout_key(t: Optional[torch.Tensor]):
+    """What a tensor argument's compile depends on (``launch_cache._arg_key``), None for no tensor."""
+    if t is None:
+        return None
+    stride = t.stride()
+    return t.dtype, len(stride), stride.index(1) if 1 in stride else None
 
 
 class _DispatchArgs(NamedTuple):
@@ -162,6 +177,8 @@ class FlyDSLIntranodeRuntime:
 
     # notify_dispatch fills every column of the rank prefix matrix, not only this rank's
     FULL_RANK_MATRIX = False
+    # _launch checks each caller key against run_launcher's own key (the tests set it)
+    verify_launch_keys = False
 
     def __init__(self, group: dist.ProcessGroup, num_nvl_bytes: int, comm_stream: torch.cuda.Stream) -> None:
         self.group = group
@@ -215,6 +232,22 @@ class FlyDSLIntranodeRuntime:
 
     def _launch_combine(self, args: _CombineArgs, launch_stream: torch.cuda.Stream) -> None:
         raise NotImplementedError
+
+    def _launch(self, key, launcher, *args) -> None:
+        """``run_launcher(launcher, *args)`` with a key the caller builds from what it already holds:
+        ``launcher``, its ``Constexpr`` arguments, and ``_layout_key`` of each tensor whose dtype, rank
+        or unit-stride axis the checks of the call leave open. ``run_launcher`` derives its key from
+        every argument on every call, several microseconds of host time per launch."""
+        if torch.cuda.is_current_stream_capturing():
+            launcher(*args)
+            return
+        if self.verify_launch_keys:
+            generic = launch_key(launcher, args)
+            _check(
+                _LAUNCH_KEYS.setdefault(key, generic) == generic,
+                f"the launch key {key} stands for two compiles of {launcher.func.__name__}",
+            )
+        run_compiled(_COMPILED, key, launcher, *args)
 
     # ── heap ─────────────────────────────────────────────────────────────────
 
@@ -275,6 +308,13 @@ class FlyDSLIntranodeRuntime:
         # allocations follow the launch stream only for allocate_on_comm_stream
         return torch.cuda.stream(launch_stream) if cross_stream_allocation else contextlib.nullcontext()
 
+    @staticmethod
+    def _on_stream(launch_stream, compute_stream):
+        # torch.cuda.stream costs host time even when it switches to the stream already current
+        return (
+            contextlib.nullcontext() if launch_stream == compute_stream else torch.cuda.stream(launch_stream)
+        )
+
     # ── layout ───────────────────────────────────────────────────────────────
 
     def get_dispatch_layout(
@@ -285,9 +325,9 @@ class FlyDSLIntranodeRuntime:
         compute_stream, launch_stream, cross = self._fork(
             previous_event, async_finish, allocate_on_comm_stream
         )
-        with self._alloc_stream(launch_stream, cross), torch.cuda.stream(launch_stream):
+        with self._alloc_stream(launch_stream, cross), self._on_stream(launch_stream, compute_stream):
             num_tokens_per_rank, num_tokens_per_expert, is_token_in_rank = get_dispatch_layout_flydsl(
-                topk_idx, self.num_ranks, num_experts
+                topk_idx, self.num_ranks, num_experts, launch_stream
             )
         event = self._finish(
             compute_stream,
@@ -318,11 +358,20 @@ class FlyDSLIntranodeRuntime:
         previous_event,
         async_finish,
         allocate_on_comm_stream,
+        layout_num_experts: int = 0,
     ):
+        """``layout_num_experts`` (non-cached, with top-k): the notify computes the layout itself from
+        ``topk_idx`` over that many experts and fills ``is_token_in_rank`` (allocated, not read);
+        ``num_tokens_per_rank`` / ``num_tokens_per_expert`` are then None."""
         num_ranks, rank = self.num_ranks, self.rank
         cached_mode = cached_rank_prefix_matrix is not None
         num_channels = self._num_channels(config)
-        if cached_mode:
+        if layout_num_experts:
+            _check(not cached_mode and topk_idx is not None, "the notify's layout needs top-k, non-cached")
+            _check(num_tokens_per_rank is None and num_tokens_per_expert is None)
+            _check(layout_num_experts % num_ranks == 0)
+            _check(layout_num_experts // num_ranks <= NUM_MAX_LOCAL_EXPERTS)
+        elif cached_mode:
             _check(cached_channel_prefix_matrix is not None, "cached mode needs the channel prefix matrix")
             _check(
                 cached_rank_prefix_matrix.dtype == torch.int32
@@ -346,7 +395,10 @@ class FlyDSLIntranodeRuntime:
 
         num_tokens, hidden = x.shape
         hidden_bytes = hidden * x.element_size()
-        num_experts = 0 if cached_mode else num_tokens_per_expert.size(0)
+        if layout_num_experts:
+            num_experts = layout_num_experts
+        else:
+            num_experts = 0 if cached_mode else num_tokens_per_expert.size(0)
         num_local_experts = num_experts // num_ranks
 
         num_topk = 0
@@ -403,26 +455,60 @@ class FlyDSLIntranodeRuntime:
                 _check(
                     num_ranks * (num_ranks + num_local_experts) * 4 <= self.num_nvl_bytes, "buffer too small"
                 )
-                run_launcher(
-                    launch_notify_dispatch,
-                    num_tokens_per_rank,
-                    num_tokens_per_expert,
-                    is_token_in_rank_u8,
-                    channel_prefix_matrix,
-                    rank_prefix_matrix,
-                    recv_counters,
-                    self.buffer_ptrs,
-                    self.barrier_ptrs,
-                    num_tokens,
-                    rank,
-                    num_ranks,
-                    num_experts,
-                    num_channels,
-                    num_memset_int,
-                    expert_alignment,
-                    self.FULL_RANK_MATRIX,
-                    launch_stream,
-                )
+                if layout_num_experts:
+                    _check(num_topk > 0, "the notify's layout needs top-k")
+                    self._launch(
+                        (
+                            launch_notify_dispatch_layout,
+                            num_ranks,
+                            num_experts,
+                            num_topk,
+                            num_channels,
+                            num_memset_int,
+                            expert_alignment,
+                            self.FULL_RANK_MATRIX,
+                            topk_idx.dtype,
+                        ),
+                        launch_notify_dispatch_layout,
+                        topk_idx,
+                        is_token_in_rank_u8,
+                        channel_prefix_matrix,
+                        rank_prefix_matrix,
+                        recv_counters,
+                        self.buffer_ptrs,
+                        self.barrier_ptrs,
+                        num_tokens,
+                        rank,
+                        num_ranks,
+                        num_experts,
+                        num_topk,
+                        num_channels,
+                        num_memset_int,
+                        expert_alignment,
+                        self.FULL_RANK_MATRIX,
+                        launch_stream,
+                    )
+                else:
+                    run_launcher(
+                        launch_notify_dispatch,
+                        num_tokens_per_rank,
+                        num_tokens_per_expert,
+                        is_token_in_rank_u8,
+                        channel_prefix_matrix,
+                        rank_prefix_matrix,
+                        recv_counters,
+                        self.buffer_ptrs,
+                        self.barrier_ptrs,
+                        num_tokens,
+                        rank,
+                        num_ranks,
+                        num_experts,
+                        num_channels,
+                        num_memset_int,
+                        expert_alignment,
+                        self.FULL_RANK_MATRIX,
+                        launch_stream,
+                    )
                 if num_worst_tokens > 0:
                     # no CPU sync: allocate the worst case
                     num_recv_tokens = num_worst_tokens
@@ -430,7 +516,7 @@ class FlyDSLIntranodeRuntime:
                     # the per-expert counts still go to the host, ordered behind the notify only, so a
                     # caller can size what follows the dispatch without waiting for the dispatch itself
                     host_counts = torch.empty(num_local_experts, dtype=torch.int32, pin_memory=True)
-                    with torch.cuda.stream(launch_stream):
+                    with self._on_stream(launch_stream, compute_stream):
                         host_counts.copy_(recv_counters[1:], non_blocking=True)
                     counts_ready = torch.cuda.Event()
                     counts_ready.record(launch_stream)
@@ -438,7 +524,7 @@ class FlyDSLIntranodeRuntime:
                 else:
                     # the one D2H of the dispatch, like the C++ path's mapped counters
                     host_counters = self.host_counters[: recv_counters.numel()]
-                    with torch.cuda.stream(launch_stream):
+                    with self._on_stream(launch_stream, compute_stream):
                         host_counters.copy_(recv_counters, non_blocking=True)
                     self.counters_ready.record(launch_stream)
                     self.counters_ready.synchronize()
@@ -949,7 +1035,24 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         self.combine_needs_barrier = False
         dummy_i32 = args.rank_prefix_matrix
         dummy_f32 = dummy_i32.view(torch.float32)
-        run_launcher(
+        # the other tensors' layouts follow from the checks and these values (a top-k tensor's
+        # unit-stride axis from num_topk, the received scales' from num_scales)
+        key = (
+            launch_dispatch_v2,
+            self.num_ranks,
+            args.num_channels,
+            args.hidden_bytes,
+            args.num_topk,
+            args.num_experts,
+            args.num_scales,
+            args.topk_idx_bytes,
+            self.num_nvl_bytes,
+            self.sdma_config.dispatch_chunk_rows,
+            args.topk_idx is None,
+            _layout_key(args.x_scales),
+        )
+        self._launch(
+            key,
             launch_dispatch_v2,
             args.recv_x.view(torch.uint8),
             args.recv_x_scales if args.recv_x_scales is not None else dummy_i32,
@@ -1010,10 +1113,31 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         grab_base = self.reduce_grabs
         self.reduce_grabs += combine_v2_grabs(num_recv_tokens, num_channels)
         if self.combine_needs_barrier:
-            run_launcher(launch_barrier, self.barrier_ptrs, self.rank, num_ranks, launch_stream)
+            self._launch(
+                (launch_barrier, num_ranks),
+                launch_barrier,
+                self.barrier_ptrs,
+                self.rank,
+                num_ranks,
+                launch_stream,
+            )
         self.combine_needs_barrier = True
         dummy_f32 = args.rank_prefix_matrix.view(torch.float32)
-        run_launcher(
+        key = (
+            launch_combine_v2,
+            num_ranks,
+            num_channels,
+            args.hidden,
+            args.x.dtype,
+            args.num_topk,
+            args.bias_0 is not None,
+            args.bias_1 is not None,
+            self.num_nvl_bytes,
+            chunk_rows,
+            args.topk_weights is None,
+        )
+        self._launch(
+            key,
             launch_combine_v2,
             args.recv_x,
             args.recv_topk_weights if args.recv_topk_weights is not None else dummy_f32,

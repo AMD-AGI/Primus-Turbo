@@ -56,6 +56,9 @@ from tests.pytorch.ref.deep_ep_ref import (
 # FlyDSL intranode DeepEP (primus_turbo/flydsl/deep_ep) runs on gfx1250; the C++ DeepEP is not loaded there.
 pytestmark = pytest.mark.gfx1250
 
+# every launch of the tests checks that the runtime's launch key stands for one compile
+flydsl_intranode.FlyDSLIntranodeRuntime.verify_launch_keys = True
+
 # gfx1250 runs v2 and, for the tests, the FlyDSL port of v1 (the C++ DeepEP is not loaded there);
 # every other GPU runs the C++ v1
 GFX1250_VERSIONS = ["v1", "v2"]
@@ -190,6 +193,86 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
             assert torch.equal(num_tokens_per_rank, ref_per_rank), case
             assert torch.equal(num_tokens_per_expert, ref_per_expert), case
             assert torch.equal(is_token_in_rank, ref_in_rank), case
+
+    @unittest.skipUnless(IS_GFX1250, "the FlyDSL runtime (gfx1250) fuses the layout into its notify")
+    @skip_if_lt_x_gpu(2)
+    @parametrize("backend", GFX1250_VERSIONS)
+    def test_dispatch_computes_the_layout(self, backend: str):
+        """``dispatch(num_experts=...)`` (the layout in the notify kernel) returns what
+        ``get_dispatch_layout`` + ``dispatch`` return, bit for bit."""
+        buffer = self._init_process(backend)
+        assert buffer.fuses_dispatch_layout
+        num_ranks = dist.group.WORLD.size()
+        hidden = 1024
+        torch.manual_seed(42 + self.rank)
+        cases = [
+            (4099, 8, 128, "random"),
+            (4099, 8, 128, "masked"),
+            (1, 8, 128, "random"),
+            (0, 8, 128, "random"),
+            (777, 1, 64, "random"),
+            (777, 9, 256, "masked"),
+            (777, 20, 256, "random"),
+        ]
+        for num_tokens, num_topk, num_experts, routing in cases:
+            scores = torch.randn((num_tokens, num_experts), device="cuda").abs() + 1
+            topk_idx = torch.topk(scores, num_topk, dim=-1, sorted=False)[1]
+            if routing == "masked":
+                topk_idx.masked_fill_(torch.rand(topk_idx.shape, device="cuda") < 0.2, -1)
+            x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+            topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
+            for num_worst_tokens in (0, num_tokens * num_ranks):
+                outputs = []
+                for fused in (False, True):
+                    if fused:
+                        layout = {"num_experts": num_experts}
+                    else:
+                        per_rank, _, per_expert, in_rank, _ = buffer.get_dispatch_layout(
+                            topk_idx, num_experts
+                        )
+                        layout = {
+                            "num_tokens_per_rank": per_rank,
+                            "is_token_in_rank": in_rank,
+                            "num_tokens_per_expert": per_expert,
+                        }
+                    recv_x, recv_topk_idx, recv_topk_weights, counts, handle, _ = buffer.dispatch(
+                        x,
+                        topk_idx=topk_idx,
+                        topk_weights=topk_weights,
+                        num_worst_tokens=num_worst_tokens,
+                        **layout,
+                    )
+                    counts = counts.wait() if isinstance(counts, DeferredRecvCounts) else list(counts)
+                    rank_prefix_matrix, channel_prefix_matrix, recv_channel_prefix_matrix, src_idx, *rest = (
+                        handle
+                    )
+                    # only this rank's column is valid in v1; a worst-case dispatch writes its received rows only
+                    num_recv = int(rank_prefix_matrix[-1, self.rank])
+                    if backend == "v1":
+                        rank_prefix_matrix = rank_prefix_matrix[:, self.rank]
+                    rows = slice(0, num_recv)
+                    outputs.append(
+                        (
+                            counts,
+                            recv_x[rows],
+                            recv_topk_idx[rows],
+                            recv_topk_weights[rows],
+                            src_idx[rows],
+                            rank_prefix_matrix,
+                            channel_prefix_matrix,
+                            recv_channel_prefix_matrix,
+                            *rest,
+                        )
+                    )
+                    buffer.combine(recv_x, handle, topk_weights=recv_topk_weights)
+                torch.cuda.synchronize()
+                case = (num_tokens, num_topk, num_experts, routing, num_worst_tokens)
+                reference, fused_outputs = outputs
+                assert reference[0] == fused_outputs[0], case
+                for i, (a, b) in enumerate(zip(reference[1:], fused_outputs[1:])):
+                    bits = (a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+                    assert a.shape == b.shape and torch.equal(*bits), (case, i)
+        dist.barrier()
 
     @skip_if_lt_x_gpu(2)
     @parametrize("backend", VERSIONS)

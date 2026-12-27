@@ -349,6 +349,12 @@ class _DeepEPLikeBackend:
         """
         return EventOverlapClass(EventHandleClass())
 
+    def _launches_on_current_stream(self) -> bool:
+        """Whether the buffer's kernels run on the caller's current stream (the FlyDSL runtime under
+        ``PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM``): then its events and stream records order nothing, and
+        an ``async_finish`` call only adds their host time."""
+        return getattr(getattr(self._buffer, "intranode_runtime", None), "force_current_stream", False)
+
     # ----- dispatch / combine -------------------------------------------
 
     def dispatch(
@@ -365,10 +371,33 @@ class _DeepEPLikeBackend:
         EventOverlapClass, EventHandleClass = self._get_event_classes()
         buffer = self._buffer
         assert buffer is not None, "init_buffer() must be called before dispatch()"
+        if async_finish and self._launches_on_current_stream():
+            async_finish = allocate_on_comm_stream = False
 
         previous_event = self._new_event(EventOverlapClass, EventHandleClass) if async_finish else None
 
-        if handle is None:
+        if handle is None and getattr(buffer, "fuses_dispatch_layout", False):
+            assert topk_idx is not None
+            assert token_weights is not None
+            # the layout comes out of the dispatch's notify kernel: no get_dispatch_layout launch
+            (
+                recv_x,
+                recv_token_indices,
+                recv_token_probs,
+                tokens_per_expert,
+                handle,
+                after_event,
+            ) = buffer.dispatch(
+                x,
+                topk_idx=topk_idx,
+                topk_weights=token_weights,
+                num_experts=num_experts,
+                previous_event=previous_event,
+                async_finish=async_finish,
+                allocate_on_comm_stream=allocate_on_comm_stream,
+                num_worst_tokens=num_worst_tokens,
+            )
+        elif handle is None:
             assert topk_idx is not None
             assert token_weights is not None
             (
@@ -432,6 +461,8 @@ class _DeepEPLikeBackend:
         EventOverlapClass, EventHandleClass = self._get_event_classes()
         buffer = self._buffer
         assert buffer is not None, "init_buffer() must be called before combine()"
+        if async_finish and self._launches_on_current_stream():
+            async_finish = allocate_on_comm_stream = False
 
         previous_event = self._new_event(EventOverlapClass, EventHandleClass) if async_finish else None
 
