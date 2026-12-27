@@ -163,6 +163,12 @@ These are fwd-only utilities; the `_with_trans` variants also emit the transpose
 | `turbo.ops.zero_ag_gemm`, `zero_gemm_rs`, `zero_a2a_gemm`, `zero_gemm_a2a` (+ `zero_ag_gemm_group`, `zero_gemm_rs_group`) | — | ✅ | ✅ | Zero collective GEMMs: the collective on the SDMA engines (posted by the GPU) overlapped with the Zero GEMM in one op, synchronized per row chunk; vs RCCL then hipBLASLt on MI455X: AG+GEMM 1.37x, GEMM+RS 1.33x, A2A+GEMM 1.68x, GEMM+A2A 1.79x (geomean); BF16, one node, needs `HSA_ENABLE_SDMA=0`; on gfx950 the layer's weight gradient can run inside the op (`wgrad=`). See [Zero: collective GEMMs](./features/zero.md#zero-collective-gemms) |
 | `primus_turbo.pytorch.deep_ep.Buffer` | ✅ | ✅ | ✅ | Intra-node EP buffers, and inter-node on gfx942 / gfx950 (needs rocSHMEM); gfx1250 covers one host. See [DeepEP](./features/deep_ep.md) |
 
+### 2.8 Optimizer
+
+| Op | Precision | gfx942 | gfx950 | gfx1250 | Notes |
+|---|---|:-:|:-:|:-:|---|
+| `flat_adamw_` | FP32 master and moments, BF16 gradient / copy | — | ✅ | — | Fused AdamW step over a flat shard: updates the master and both moments in place and writes the BF16 rounding of the updated master to a second buffer (an all-gather input) in the same pass, 28 bytes per element. Bitwise equal to `torch._fused_adamw_` on the FP32 gradient followed by `.to(torch.bfloat16)`; `step`, `grad_scale` (the gradient is divided by it) and `found_inf` (1 skips the call: nothing is written, the BF16 copy included) are device scalars. Eager, no autograd |
+
 ## 3. Supported modules (PyTorch)
 
 `primus_turbo.pytorch.modules`:

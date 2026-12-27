@@ -38,6 +38,7 @@ from .mlp_proj_fp6 import mlp_proj_fp6
 from .moe import *
 from .mxfp6_prequant import MXFP6PrequantizedWeight, mxfp6_prequant_payloads, mxfp6_prequant_unsupported
 from .normalization import *
+from .optimizer import *
 from .quantization import *
 from .rope import *
 from .utils import mx_wgrad_accum_supported
