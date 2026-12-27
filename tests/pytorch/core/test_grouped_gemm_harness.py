@@ -244,6 +244,16 @@ def _ignoring_the_form(correct):
     return lambda *args, **form: correct(*args)
 
 
+def _codes_as_row_major(correct):
+    """A kernel that unpacks the scales of ``block16`` and reads its codes as if they were row-major."""
+
+    def fn(a, sa, b, sb, *rest, **form):
+        _, sa, _, sb = _row_major(a, sa, b, sb, fmt.BLOCK16)
+        correct(a, sa, b, sb, *rest)
+
+    return fn
+
+
 def _failed(check, fn, shape):
     result = check(fn, shape)
     assert result["status"] == "fail", result
@@ -296,7 +306,7 @@ def test_what_only_a_grouped_kernel_gets_wrong():
     for harness, correct, shape in ((mx, _mx, SHAPE), (mxvk, _mxvk, VK_SHAPE)):
         block16 = functools.partial(harness.check, form={"operand_format": "block16"})
         assert _failed(block16, needs_the_slack(correct), shape) == {"no_slack"}
-        assert _failed(block16, _ignoring_the_form(correct), shape) >= set(_groups.SPLITS)
+        assert _failed(block16, _codes_as_row_major(correct), shape) >= set(_groups.SPLITS)
     assert _failed(
         functools.partial(mx.check, form={"operand_format": "b_k_blocked"}), _ignoring_the_form(_mx), SHAPE
     )
