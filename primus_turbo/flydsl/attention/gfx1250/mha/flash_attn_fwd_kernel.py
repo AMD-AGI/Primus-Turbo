@@ -14,7 +14,7 @@
 # Adapted from aiter (https://github.com/ROCm/aiter, commit 6963ae9d), where it is
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc., under the MIT license.
 
-"""Flash-attention forward kernel for gfx1250 (MI455X): bf16, head_dim 64 or 128, BSHD, GQA.
+"""Flash-attention forward kernel for gfx1250 (MI455X): bf16, head_dim 64, 96 or 128, BSHD, GQA.
 
 Vendored from aiter's gfx1250 FlyDSL prefill forward (github.com/ROCm/aiter, commit
 6963ae9d) and tuned for Primus-Turbo (Llama-3.1-8B GQA training shapes). Written in the
@@ -86,7 +86,7 @@ WMMA_M = 16  # query rows per WMMA tile
 WMMA_N = 16  # kv rows per WMMA tile (the S^T = K Q^T output's kv axis)
 WMMA_K = 32  # WMMA contraction depth (bf16 v_wmma_f32_16x16x32); d-tile width
 WMMA_ROW_PER_WAVE = 2  # 16-row q tiles per row wave: wave i owns rows [32 i, 32 i + 32)
-HEAD_DIMS = (64, 128)  # qk == v head dims the kernel is built for (compile-time per launcher)
+HEAD_DIMS = (64, 96, 128)  # qk == v head dims the kernel is built for (compile-time per launcher)
 N_BLOCK = 64  # kv rows per tile (columns of one QK^T tile)
 N_KV_PP = 2  # K/V LDS ping-pong slots the main loop rotates through
 LDS_BYTES = 320 * 1024  # LDS per workgroup on gfx1250, the only target of these kernels

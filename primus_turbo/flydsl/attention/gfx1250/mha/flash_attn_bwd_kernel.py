@@ -11,7 +11,7 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""gfx1250 (MI455X) FlyDSL flash-attention backward, head_dim 64 or 128, batched and GQA-aware.
+"""gfx1250 (MI455X) FlyDSL flash-attention backward, head_dim 64, 96 or 128, batched and GQA-aware.
 
 Written for Primus-Turbo: a batch/head grid with GQA and bottom-right causal masking, optionally
 with a sliding window on the left (query i attends keys [i + Skv - Sq - wl, i + Skv - Sq]), plus
@@ -74,7 +74,7 @@ from flydsl.expr.rocdl import tdm_ops
 
 from .flash_attn_utils import LOG2E, WAVE_SIZE, create_llvm_ptr
 
-HEAD_DIMS = (64, 128)  # head dims the kernels are built for (qk == v)
+HEAD_DIMS = (64, 96, 128)  # head dims the kernels are built for (qk == v)
 NKV = 2  # 16-row kv sub-tiles per k_dkdv workgroup
 NEG = -3.0e38
 BLOCK_KV = 32  # kv rows one k_dkdv workgroup owns (NKV x 16)
@@ -91,7 +91,7 @@ def dims(hd):
     The pitch is D*2 + 16 B. At D = 128, 256 B = 64 dwords is exactly the full 64-way collision
     stride on gfx1250's 64x4B LDS: every staged row would start on bank 0, so the 16 rows a
     ds_load_tr16_b128 phase touches all collide. 68 dwords gives row*4 mod 64 -- 16 distinct
-    groups; at D = 64, 36 dwords gives the same 16.
+    groups; at D = 64, 36 dwords gives the same 16, and at D = 96, 52 dwords too.
     """
     assert hd in HEAD_DIMS, f"head_dim must be one of {HEAD_DIMS}, got {hd}"
     return hd, hd // 8, hd // 32, hd // 16, 2 * NKV * (hd // 16), hd * 2 + 16
@@ -99,10 +99,25 @@ def dims(hd):
 
 # Stages of the TDM LDS rings. While iteration i computes from stage i % 3, the tile of
 # iteration i+1 sits in the next stage and the tile of iteration i+2 is being written into
-# the one after. A stage is filled by two TDM ops (dO + Q, or K + V) and TDM ops retire in
-# order, so waiting until TDM_IN_FLIGHT ops remain retires exactly the older stage in flight.
+# the one after. A stage is filled by two tiles (dO + Q, or K + V) of one TDM op per column
+# piece (_tdm_pieces) each, and TDM ops retire in order, so waiting until _tdm_in_flight(hd)
+# ops remain retires exactly the older stage in flight.
 TDM_DEPTH = 3
-TDM_IN_FLIGHT = 2 * (TDM_DEPTH - 2)
+
+
+def _tdm_pieces(hd):
+    """The (first column, width) pieces a [rows][hd] bf16 TDM copy is issued as: the TDM
+    pad_interval must be a power of two, so a head dim of 96 goes as 64 + 32 columns."""
+    pieces, c0 = [], 0
+    while c0 < hd:
+        w = 1 << ((hd - c0).bit_length() - 1)
+        pieces.append((c0, w))
+        c0 += w
+    return pieces
+
+
+def _tdm_in_flight(hd):
+    return 2 * len(_tdm_pieces(hd)) * (TDM_DEPTH - 2)
 
 
 def _at(kernel, hd):
@@ -194,7 +209,9 @@ def k_delta_bshd(
 ):
     """delta[b, h, s] = sum_d dO[b, s, h, d] * O[b, s, h, d], fp32, written [B, H, S]."""
     D, DV8 = HD, HD // 8
-    LANES_PER_ROW = DV8  # one vec8 per lane
+    # One vec8 per lane; a row's lanes are a power of two for the shuffle sum, the ones past
+    # DV8 (head dim 96: 12 of 16) load from past the end, which the buffer reads as zeros.
+    LANES_PER_ROW = 1 << (DV8 - 1).bit_length()
     ROWS_PER_PASS = DELTA_THREADS // LANES_PER_ROW
     PASSES_PER_WG = ROWS_DELTA // ROWS_PER_PASS
     tid = fx.Int32(fx.thread_idx.x)
@@ -203,7 +220,12 @@ def k_delta_bshd(
     g_o = _bv(O, n_rows * (D * 2), fx.BFloat16, 8)
     g_delta = _bv(DEL, n_rows * 4, fx.Float32)
 
-    tile = bid * (ROWS_DELTA * DV8) + tid
+    lane_in_row = tid % LANES_PER_ROW
+    row_in_group = tid // LANES_PER_ROW
+    if const_expr(LANES_PER_ROW == DV8):
+        tile = bid * (ROWS_DELTA * DV8) + tid
+    else:
+        tile = (lane_in_row < DV8).select((bid * ROWS_DELTA + row_in_group) * DV8 + lane_in_row, n_rows * DV8)
     do_vecs = [
         _ldv(g_do, tile + u * (ROWS_PER_PASS * DV8), fx.BFloat16, 8).ir_value()
         for u in range_constexpr(PASSES_PER_WG)
@@ -213,8 +235,6 @@ def k_delta_bshd(
         for u in range_constexpr(PASSES_PER_WG)
     ]
 
-    lane_in_row = tid % LANES_PER_ROW
-    row_in_group = tid // LANES_PER_ROW
     for u in range_constexpr(PASSES_PER_WG):
         do8 = fx.Vector(do_vecs[u])
         o8 = fx.Vector(o_vecs[u])
@@ -292,6 +312,7 @@ def _dkdv_impl(
     written once.
     """
     D, DV8, NDT, NDO, NST, X_ROW_B = dims(HD)
+    TDM_IN_FLIGHT = _tdm_in_flight(D)
     lane = fx.Int32(fx.thread_idx.x)
     # kv head on grid.x (fastest-varying, uniform work), kv tile on grid.y.
     if PARTIAL:
@@ -332,9 +353,9 @@ def _dkdv_impl(
     # base. This placement was chosen by measurement: it ran faster than packing the two
     # regions together. The offset is the first power of two past the ring. At head dim 128
     # that is 65536 (70656 B in all: 4 workgroups per CU, as many as its one wave per SIMD
-    # runs anyway); at head dim 64, 32768 (37888 B: the 8 workgroups per CU of two waves per
-    # SIMD -- see _at -- which 65536 would cap at 4).
-    LDS_SEG = 65536 if HD == 128 else 32768
+    # runs anyway), and at head dim 96 too (a 39936 B ring); at head dim 64, 32768 (37888 B:
+    # the 8 workgroups per CU of two waves per SIMD -- see _at -- which 65536 would cap at 4).
+    LDS_SEG = 32768 if HD == 64 else 65536
     smem = fx.SharedAllocator().allocate(LDS_SEG + 2 * 32 * S_ROW_B)
     _lds0 = fx.Int32(fx.ptrtoint(smem.peek().ptr))
     lds_p = _lds0 + LDS_SEG
@@ -397,21 +418,24 @@ def _dkdv_impl(
         off = (fx.Int64(bat * Sq + q0) * fx.Int64(Hq) + fx.Int64(qh)) * fx.Int64(D)
         valid = Sq - q0
         for src, lb in ((DO, _lds0 + stage_off), (Q, _lds0 + stage_off + 32 * X_ROW_B)):
-            g_view = fx.Tensor(
-                fx.make_view(fx.add_offset(fx.get_iter(src), off), fx.make_layout((32, D), (D, 1)))
-            )
-            atom = fx.rocdl.cdna5.make_tdm_atom(
-                g_view,
-                [valid, None],
-                strides=[_q_rs_el, None],
-                num_warps=1,
-                pad_interval=D,
-                pad_amount=X_ROW_EL - D,
-            )
-            l_view = fx.Tensor(
-                fx.make_view(fx.inttoptr(_lds_bf_ty, lb), fx.make_layout((32, D), (X_ROW_EL, 1)))
-            )
-            fx.copy_atom_call(atom, g_view, l_view)
+            for c0, w in _tdm_pieces(D):
+                g_view = fx.Tensor(
+                    fx.make_view(
+                        fx.add_offset(fx.get_iter(src), off + fx.Int64(c0)), fx.make_layout((32, w), (w, 1))
+                    )
+                )
+                atom = fx.rocdl.cdna5.make_tdm_atom(
+                    g_view,
+                    [valid, None],
+                    strides=[_q_rs_el, None],
+                    num_warps=1,
+                    pad_interval=w,
+                    pad_amount=X_ROW_EL - w,
+                )
+                l_view = fx.Tensor(
+                    fx.make_view(fx.inttoptr(_lds_bf_ty, lb + c0 * 2), fx.make_layout((32, w), (X_ROW_EL, 1)))
+                )
+                fx.copy_atom_call(atom, g_view, l_view)
 
     # K and V fragments for this kv tile are invariant over every query and every q head.
     kf = [[gfrag(g_k, base_kv, rs_kv, kv0 + kh * 16, dt) for dt in range(NDT)] for kh in range(NKV)]
@@ -1404,6 +1428,7 @@ def _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshif
     """grid = (Hq, Sq/DQ_BQW, B); the q head is XCD-remapped and the query tile walked
     descending, as in k_dq_sp."""
     D, DV8, NDT, NDO, _, X_ROW_B = dims(HD)
+    TDM_IN_FLIGHT = _tdm_in_flight(D)
     KV_B = 2 * KV_STEP * X_ROW_B  # one ring stage: K [32][X_ROW_B], then V at +32*X_ROW_B
     NQW = DQ_BQW // 16  # 16-row query tiles per wave
     lane = fx.Int32(fx.thread_idx.x)
@@ -1469,21 +1494,26 @@ def _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshif
         off = (fx.Int64(bat * Skv + kv0p) * fx.Int64(Hkv) + fx.Int64(hkv)) * fx.Int64(D)
         valid = Skv - kv0p
         for src, lb in ((K, _lds0 + stage_off), (V, _lds0 + stage_off + KV_STEP * X_ROW_B)):
-            g_view = fx.Tensor(
-                fx.make_view(fx.add_offset(fx.get_iter(src), off), fx.make_layout((KV_STEP, D), (D, 1)))
-            )
-            atom = fx.rocdl.cdna5.make_tdm_atom(
-                g_view,
-                [valid, None],
-                strides=[_kv_rs_el, None],
-                num_warps=1,
-                pad_interval=D,
-                pad_amount=X_ROW_EL - D,
-            )
-            l_view = fx.Tensor(
-                fx.make_view(fx.inttoptr(_lds_bf_ty, lb), fx.make_layout((KV_STEP, D), (X_ROW_EL, 1)))
-            )
-            fx.copy_atom_call(atom, g_view, l_view)
+            for c0, w in _tdm_pieces(D):
+                g_view = fx.Tensor(
+                    fx.make_view(
+                        fx.add_offset(fx.get_iter(src), off + fx.Int64(c0)), fx.make_layout((KV_STEP, w), (w, 1))
+                    )
+                )
+                atom = fx.rocdl.cdna5.make_tdm_atom(
+                    g_view,
+                    [valid, None],
+                    strides=[_kv_rs_el, None],
+                    num_warps=1,
+                    pad_interval=w,
+                    pad_amount=X_ROW_EL - w,
+                )
+                l_view = fx.Tensor(
+                    fx.make_view(
+                        fx.inttoptr(_lds_bf_ty, lb + c0 * 2), fx.make_layout((KV_STEP, w), (X_ROW_EL, 1))
+                    )
+                )
+                fx.copy_atom_call(atom, g_view, l_view)
 
     def _rdkv(stage_off):
         """32 ds_load_b128: entry (kt*NDT + dt)*4 + {0,1,2,3} = K u0, K u1, V u0, V u1 of row
@@ -1600,16 +1630,14 @@ def _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshif
     # softmax/dS VALU interleaved with WMMAs that do not depend on it:
     #   - the kv sub-tile 0 S/dP WMMAs, fenced as their own region;
     #   - the sub-tile 1 S/dP WMMAs in NDT chunks: chunk j = the 2*NQW WMMAs of k-step j plus
-    #     the softmax/dS of (sub-tile 0, query tiles [j*QPC, (j+1)*QPC)), QPC = NQW / NDT
-    #     (1 at head dim 128, 2 at 64);
+    #     the softmax/dS of (sub-tile 0, query tiles [j*NQW // NDT, (j+1)*NQW // NDT)): 1 each
+    #     at head dim 128, 2 at 64, and 1, 1, 2 at 96;
     #   - the DS phase, then the softmax/dS of (sub-tile 1, query tile 0);
     #   - the dQ WMMAs in NQW chunks: chunk j = the NDO WMMAs of query tile j plus the
     #     softmax/dS of (sub-tile 1, query tile j+1).
     # Each chunk ends in sched_barrier(0), and inside it _sgb spreads the chunk's 24 VALU
     # (16 plain, 8 transcendental) over its 8 WMMAs. Operands, accumulators and the WMMA order
     # per accumulator are those of _body_mask; only the VALU placement differs.
-    assert NQW % NDT == 0, "every sub-tile 1 chunk takes the same number of query tiles"
-    QPC = NQW // NDT
 
     def _body_full(acc, pre, kv0, pf_kv0, cur, nxo, ncur):
         rocdl.sched_barrier(0)
@@ -1623,7 +1651,7 @@ def _dqg_impl(Q, K, V, DO, LSE, DEL, DQ, scale, Sq, Skv, Hq, Hkv, G, nkvt, cshif
         s1, p1 = _zeros(), _zeros()
         for dt in range_constexpr(NDT):
             _sdp(pre, 1, dt, s1, p1)
-            for qh_ in range_constexpr(dt * QPC, (dt + 1) * QPC):
+            for qh_ in range_constexpr(dt * NQW // NDT, (dt + 1) * NQW // NDT):
                 ds_halves[qh_].append(_smx(fx.Vector(s0[qh_]), fx.Vector(p0[qh_]), qh_, 0, kv0, False))
             _sgb(2 * NQW)
             rocdl.sched_barrier(0)

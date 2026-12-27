@@ -6,7 +6,7 @@
 
 """FlyDSL flash-attention forward/backward for gfx1250 (MI455X), dense [b, s, h, d] tensors.
 
-bf16, head_dim 64 or 128, GQA (Hq / Hkv of 1, 2, 4, 8 or 16), Sq a multiple of 64 and Skv of
+bf16, head_dim 64, 96 or 128, GQA (Hq / Hkv of 1, 2, 4, 8 or 16), Sq a multiple of 64 and Skv of
 32, q and k each at most 1 GiB, bottom-right causal (optionally with a sliding window on the
 left: flash-attn ``window_size=(window_left, 0)``, query i attends keys
 [i + Skv - Sq - window_left, i + Skv - Sq]) or full attention, no dropout / bias / alibi /

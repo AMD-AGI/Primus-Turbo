@@ -161,7 +161,7 @@ def test_gate_accepts_a_causal_sliding_window(monkeypatch, window_size):
     [
         ((1, 256, 256, 4, 2, 128, torch.float16), {}),
         ((0, 256, 256, 4, 2), {}),
-        ((1, 256, 256, 4, 2, 96), {}),
+        ((1, 256, 256, 4, 2, 80), {}),
         ((1, 256, 256, 4, 2, 256), {}),
         ((1, 256, 256, 6, 4), {}),
         ((1, 256, 256, 28, 4), {}),
@@ -185,7 +185,7 @@ def test_gate_accepts_a_causal_sliding_window(monkeypatch, window_size):
     ids=[
         "fp16",
         "empty_batch",
-        "d96",
+        "d80",
         "d256",
         "hq_not_multiple_of_hkv",
         "gqa_7",
@@ -624,7 +624,7 @@ def test_kernel_modules_import():
 
     for m in ("flash_attn_fwd_kernel", "flash_attn_bwd_kernel"):
         assert f"{_PKG}.{m}" in sys.modules
-    assert interface.HEAD_DIMS == (64, 128)
+    assert interface.HEAD_DIMS == (64, 96, 128)
     assert (interface.SEQLEN_Q_MULTIPLE, interface.SEQLEN_KV_MULTIPLE) == (64, 32)
 
 
@@ -1130,6 +1130,19 @@ def test_matches_reference_at_head_dim_64_and_with_a_sliding_window(shape, d, ca
     window_size = (window_left, 0) if window_left >= 0 else (-1, -1)
     got = _run(q, k, v, dout, causal, window_size=window_size)
     _check(got, _reference(q, k, v, dout, causal, window_left))
+
+
+@needs_gfx1250
+@pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
+@pytest.mark.parametrize(
+    "shape", ["gqa4", "sq_lt_skv", "llama_heads_small_grid", "llama_heads_large_grid", "dkdv_unsplit", "both_unsplit"]
+)
+def test_matches_reference_at_head_dim_96(shape, causal):
+    """Head dim 96, whose rows the backward copies into LDS as 64 + 32 columns (the TDM pad
+    interval is a power of two) and whose delta kernel pads each row's 12 lanes to 16, on both
+    forward tilings and the split-K, grouped and unsplit backward kernels."""
+    q, k, v, dout = _inputs(*_NUMERIC_SHAPES[shape], d=96)
+    _check(_run(q, k, v, dout, causal), _reference(q, k, v, dout, causal))
 
 
 @needs_gfx1250
