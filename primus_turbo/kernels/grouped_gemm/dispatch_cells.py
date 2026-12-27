@@ -4,18 +4,20 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The variable-K grouped GEMM, bf16 / fp16, in the words of its harness (``_harness/grouped_gemm_variable_k.py``),
-for its Kernel Cells. How Cells are selected, timed, pinned and run is the same for every operator:
+"""The grouped GEMM, bf16 / fp16, in the words of its harnesses (``_harness/grouped_gemm.py``,
+``_harness/grouped_gemm_variable_k.py``), for its Kernel Cells; which one a backend runs by default is in
+``defaults/``. How Cells are selected, timed, pinned and run is the same for every operator:
 ``primus_turbo/kernels/_dispatch_cells.py``."""
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
 from primus_turbo.common.device import arch_of
 from primus_turbo.kernels._dispatch_cells import Call, Cells, dtype_name
+from primus_turbo.kernels.grouped_gemm import defaults
 
-__all__ = ["VARIABLE_K", "cap_cu", "signature"]
+__all__ = ["GROUPED_M", "VARIABLE_K", "cap_cu", "grouped_m_signature", "signature"]
 
 _PRECISION = {torch.bfloat16: "bf16", torch.float16: "fp16"}
 _OUT_ALIGNMENT = 16  # bytes, of an ``out`` the caller gives (the harness's contract)
@@ -36,8 +38,84 @@ def int64(index: torch.Tensor) -> torch.Tensor:
     return index.to(torch.int64).contiguous()
 
 
-class _VariableKCells(Cells):
-    operator, harness = "grouped_gemm", "grouped_gemm_variable_k"
+class _GroupedCells(Cells):
+    operator = "grouped_gemm"
+
+    def default_cell(self, technology: str, call: Call) -> Optional[Tuple[str, bool]]:
+        return defaults.cell(call.arch, technology, self.harness, call.layout)
+
+
+class _GroupedMCells(_GroupedCells):
+    harness = "grouped_gemm"
+
+    def calls(
+        self, a, b, group_offs, trans_a, trans_b, num_cu, schedule="static", **kwargs
+    ) -> Tuple[Call, ...]:
+        """One wording: NT for ``b`` ``[g, n, k]``, NN for ``[g, k, n]``, with the form ``cap_cu`` when the CUs are
+        limited. The operands are copied when they are not contiguous, and no Cell is called for ``a`` without rows."""
+        if self._unsaid(a, b, group_offs, trans_a, trans_b, schedule):
+            return ()
+        g, n = b.shape[0], b.shape[1] if trans_b else b.shape[2]
+        shape = (("g", g), ("m", max(1, a.shape[0])), ("n", n), ("k", a.shape[1]))
+        form = (("cap_cu", True),) if cap_cu(num_cu, a.device) else ()
+        return (
+            Call(arch_of(a.device.index), "NT" if trans_b else "NN", _PRECISION[a.dtype], shape, True, form),
+        )
+
+    @staticmethod
+    def _unsaid(a, b, group_offs, trans_a, trans_b, schedule) -> str | None:
+        """What of a call the harness has no words for."""
+        if schedule != "static":
+            return f"it has no schedule {schedule!r}"
+        if trans_a or a.dim() != 2 or b.dim() != 3 or a.shape[1] != b.shape[2 if trans_b else 1]:
+            return f"the operands are not a [m, k] and b {'[g, n, k]' if trans_b else '[g, k, n]'}"
+        if not a.is_cuda or b.device != a.device or group_offs.device != a.device:
+            return "the operands and the offsets are not on one GPU"
+        if a.dtype not in _PRECISION or b.dtype != a.dtype:
+            return f"the operands are {dtype_name(a.dtype)} and {dtype_name(b.dtype)}, not both bf16 or both fp16"
+        if min(b.shape) < 1:
+            return "the product is empty"
+        if group_offs.numel() != b.shape[0] + 1:
+            return f"group_offs has {group_offs.numel()} offsets, not one more than the {b.shape[0]} groups"
+        return None
+
+    def why_no_call(self, cell, a, b, group_offs, trans_a, trans_b, schedule="static", **kwargs) -> str:
+        return self._unsaid(a, b, group_offs, trans_a, trans_b, schedule)
+
+    def run(self, entry, call, a, b, group_offs, num_cu, **kwargs):
+        n = dict(call.shape)["n"]
+        out = torch.empty((a.shape[0], n), dtype=a.dtype, device=a.device)
+        if a.shape[0]:
+            more = {"cap_cu": cap_cu(num_cu, a.device)} if call.form else {}
+            entry(a.contiguous(), b.contiguous(), int64(group_offs), out, **more)
+        return out
+
+
+GROUPED_M = _GroupedMCells()
+
+
+def grouped_m_signature(restrict, a, b, trans_a, trans_b, num_cu, schedule="static", **kwargs) -> dict:
+    """The record key of a grouped-M call in the tuning file. The lengths of the groups are not in it: the candidates
+    are timed on balanced ones."""
+    return {
+        "g": int(b.shape[0]),
+        "m": int(a.shape[0]),
+        "n": int(b.shape[-2] if trans_b else b.shape[-1]),
+        "k": int(a.shape[1]),
+        "a_dtype": dtype_name(a.dtype),
+        "b_dtype": dtype_name(b.dtype),
+        "trans_a": bool(trans_a),
+        "trans_b": bool(trans_b),
+        "contiguous": a.is_contiguous() and b.is_contiguous(),
+        "cap_cu": cap_cu(num_cu, a.device) if a.is_cuda else num_cu,
+        "schedule": schedule,
+        "arch": arch_of(a.device.index) if a.is_cuda else "",
+        "backend": None if restrict is None else restrict.name,
+    }
+
+
+class _VariableKCells(_GroupedCells):
+    harness = "grouped_gemm_variable_k"
 
     def calls(
         self,

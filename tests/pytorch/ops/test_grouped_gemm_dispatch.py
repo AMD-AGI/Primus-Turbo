@@ -8,11 +8,13 @@
 ``kernels/grouped_gemm/dispatch.py``, which knows the kernels: what each asks of the other. The choices are
 checked for every architecture on any host (the architecture is faked); the weight gradients run on the GPU."""
 
+from pathlib import Path
+
 import pytest
 import torch
 
 from primus_turbo.kernels import discover
-from primus_turbo.kernels.grouped_gemm import dispatch
+from primus_turbo.kernels.grouped_gemm import defaults, dispatch
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.pytorch.ops import grouped_gemm as public_grouped_gemm
 from primus_turbo.pytorch.ops.grouped_gemm import grouped_gemm_variable_k_accum_impl
@@ -65,16 +67,30 @@ def _operands(groups=4, rows=256, m=128, n=192, device="cpu"):
 def test_the_default_backend(arch, name, ck, schedule, accumulate, want):
     arch(name, ck)
     a = _operands()[0]
-    assert dispatch._default(a, schedule, accumulate).backend.name == want
+    contracts = ("grouped_gemm_variable_k",) if accumulate else ("grouped_gemm", "grouped_gemm_variable_k")
+    assert {dispatch._default(a, schedule, c, accumulate).backend.name for c in contracts} == {want}
 
 
 def test_every_default_cell_exists():
-    """The table names Cells of its own operator and architecture, each with the manifest that says what it takes."""
-    known = {cell.kernel_id for cell in discover(operator="grouped_gemm")[0]}
-    for arch_name, cells in dispatch.FLYDSL_CELLS.items():
-        assert set(cells) == {"NT", "NN", "TN"}
-        for kernel_id in cells.values():
-            assert kernel_id in known and kernel_id.startswith(f"grouped_gemm/{arch_name}/")
+    """The defaults name Cells of their own operator, architecture, contract, layout and technology, each with the
+    manifest that says what it takes; the default backend of a contract runs one of them."""
+    known = {cell.kernel_id: cell for cell in discover(operator="grouped_gemm")[0]}
+    archs = sorted(p.stem for p in Path(defaults.__file__).parent.glob("gfx*.py"))
+    assert archs == ["gfx1250", "gfx950"]
+    for arch_name in archs:
+        here = defaults.of(arch_name)
+        assert {(c, layout) for _, c, layout in here.cells} == {
+            ("grouped_gemm", "NT"),
+            ("grouped_gemm", "NN"),
+            ("grouped_gemm_variable_k", "TN"),
+        }
+        for technology, contract, layout in here.cells:
+            kernel_id, _ = defaults.cell(arch_name, technology, contract, layout)
+            cell = known[kernel_id]
+            assert arch_name in cell.archs and layout in cell.layouts
+            assert (cell.harness, cell.backend) == (contract, technology)
+        for contract, backend in here.backend.items():
+            assert any(key[:2] == (backend.name.lower(), contract) for key in here.cells)
 
 
 @pytest.mark.parametrize("name, prefers", [("gfx942", False), ("gfx950", False), ("gfx1250", True)])

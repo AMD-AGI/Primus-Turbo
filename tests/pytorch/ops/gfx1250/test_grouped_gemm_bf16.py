@@ -295,8 +295,9 @@ def test_the_pinned_backend_runs_the_cells(flydsl_grouped_gemm, dtype):
 
 def _takes(a, b, trans_b, **kw):
     lens = torch.zeros(b.shape[0], dtype=torch.int64, device="cuda")
-    call = dict(trans_a=False, trans_b=trans_b, num_cu=None, schedule="static")
-    return dispatch.GroupedGEMMFlyDSLBackend.can_handle(a, b, lens, F.pad(lens, (1, 0)), **{**call, **kw})
+    call = dict(a=a, b=b, group_lens=lens, group_offs=F.pad(lens, (1, 0)), trans_a=False, trans_b=trans_b)
+    call.update({"num_cu": None, "schedule": "static", **kw})
+    return dispatch.GroupedGEMMFlyDSLBackend.can_handle(**call)
 
 
 def test_backend_declines_what_the_cells_cannot_run():
@@ -310,7 +311,7 @@ def test_backend_declines_what_the_cells_cannot_run():
     assert _takes(a[:0], nt, True), "no rows: nothing to compute"
     assert not _takes(a, nt, True, num_cu=32) and not _takes(a, nt, True, schedule="work_steal")
     assert _takes(a, nt, True, num_cu=torch.cuda.get_device_properties(0).multi_processor_count)
-    assert not _takes(bf16(4096, 4096)[:, :2048], nt, True), "not contiguous"
+    assert _takes(bf16(4096, 4096)[:, :2048], nt, True), "not contiguous: copied first"
     assert not _takes(a[:, :2040].contiguous(), nt[..., :2040].contiguous(), True), (
         "k is not a multiple of 32"
     )

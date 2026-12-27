@@ -96,11 +96,6 @@ def _refusal(m: int, n: int, k: int, g: int) -> str | None:
     return refusal(n, k, max(1, m // g), g)
 
 
-def takes(m: int, n: int, k: int, g: int) -> bool:
-    """Whether the kernel runs this shape."""
-    return _refusal(m, n, k, g) is None
-
-
 def run(a: torch.Tensor, b: torch.Tensor, group_offs: torch.Tensor, out: torch.Tensor) -> None:
     """``out[rows of g] = a[rows of g] @ b[g]`` in bf16 or fp16 (fp32 accumulation) on torch's current stream."""
     if a.dim() != 2 or b.dim() != 3 or b.shape[1] != a.shape[1]:
