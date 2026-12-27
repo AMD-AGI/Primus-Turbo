@@ -205,11 +205,16 @@ _NSP_KV_CAP = 16
 # 128; at head dim 64 a CU holds 8 of these workgroups and this is one wave: higher targets
 # measured 2-10% slower there.)
 _TARGET_WGS = 2048
+# Head dim 96 (vision towers: full attention over windows and frames of a few thousand tokens,
+# so small grids): a quarter of that. Fewer partials and lighter k_redsp / k_redsp_q folds
+# outweigh the fuller dispatch there (measured 256 .. 4096; 512 the optimum).
+_TARGET_WGS_HD96 = 512
 
 
-def _split(wgs, cap):
+def _split(wgs, cap, d):
+    target = _TARGET_WGS_HD96 if d == 96 else _TARGET_WGS
     nsp = 1
-    while wgs * nsp < _TARGET_WGS and nsp < cap:
+    while wgs * nsp < target and nsp < cap:
         nsp *= 2
     return nsp
 
@@ -413,7 +418,7 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     # each) is too small to fill the machine twice; k_redsp_q folds the partials in a fixed
     # order. The unsplit case takes k_dqg. The dQ chain's buffers are allocated before the
     # fork, on the caller's stream.
-    nsp_q = _split(sq // _bwd.BLOCK_Q * hq * b, _NSP_Q_CAP)
+    nsp_q = _split(sq // _bwd.BLOCK_Q * hq * b, _NSP_Q_CAP, d)
     dq = torch.empty((b, sq, hq, d), device=q.device, dtype=q.dtype)
     dqp = torch.empty((nsp_q, b, sq, hq, d), device=q.device, dtype=torch.float32) if nsp_q > 1 else None
 
@@ -425,7 +430,7 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     # dK/dV chain, on the caller's stream. Split-K over k_dkdv's q loop when its grid
     # ((Skv/BLOCK_KV)*Hkv*B workgroups) is too small to fill the machine twice; k_redsp
     # folds the partials in a fixed order, so the result stays deterministic.
-    nsp = _split(skv // _bwd.BLOCK_KV * hkv * b, _NSP_KV_CAP)
+    nsp = _split(skv // _bwd.BLOCK_KV * hkv * b, _NSP_KV_CAP, d)
     dk = torch.empty((b, skv, hkv, d), device=k.device, dtype=k.dtype)
     dv = torch.empty_like(dk)
     if nsp == 1:
