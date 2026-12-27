@@ -319,11 +319,12 @@ def _check_no_msb_switch_before_operand_reads(path, b_nn):
     assert any(x.startswith("ds_load_tr16") for x in lines) == bool(b_nn), (
         f"{what}: the other layout's kernel"
     )
-    # the scan only means something where the hazard can be: MSB switches, and gathered loads on high VGPRs
+    # the scan only means something where the hazard can be: MSB switches (A is gathered by TDM loads, which take
+    # their descriptors in SGPRs; the row-index loads and the epilogue's stores still name VGPRs)
     assert any(x.startswith("s_set_vgpr_msb") for x in lines), f"{what}: no s_set_vgpr_msb"
-    gathered = [x for x in lines if x.startswith("global_load_async_to_lds_b128")]
-    assert any(max(_vgprs(x.split(None, 1)[1]), default=0) >= 256 for x in gathered), (
-        f"{what}: no gathered load on a VGPR from v256 on, first {gathered[:2]}"
+    assert any(x.startswith("tensor_load_to_lds") for x in lines), f"{what}: no TDM load"
+    assert not any(x.startswith("global_load_async_to_lds") for x in lines), (
+        f"{what}: A gathered by async copies"
     )
     sites = _msb_switches_before_operand_reads(lines)
     assert not sites, f"{what}: {len(sites)} MSB switches before operand reads, first {sites[:2]}"
