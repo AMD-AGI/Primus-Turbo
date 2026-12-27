@@ -1137,7 +1137,8 @@ def test_matches_reference_at_head_dim_64_and_with_a_sliding_window(shape, d, ca
 @needs_gfx1250
 @pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
 @pytest.mark.parametrize(
-    "shape", ["gqa4", "sq_lt_skv", "llama_heads_small_grid", "llama_heads_large_grid", "dkdv_unsplit", "both_unsplit"]
+    "shape",
+    ["gqa4", "sq_lt_skv", "llama_heads_small_grid", "llama_heads_large_grid", "dkdv_unsplit", "both_unsplit"],
 )
 def test_matches_reference_at_head_dim_96(shape, causal):
     """Head dim 96, whose rows the backward copies into LDS as 64 + 32 columns (the TDM pad
@@ -1227,7 +1228,9 @@ def test_varlen_matches_reference_per_segment(lengths, hq, hkv, d):
         r = _reference(*(t[None, a:e] for t in (q, k, v, dout)), False)
         for lst, x in zip(ref, r):
             lst.append(x[0])  # lse [Hq, len], the others [len, H, D]
-    ref_out, ref_lse, ref_dq, ref_dk, ref_dv = (torch.cat(x, dim=1 if i == 1 else 0) for i, x in enumerate(ref))
+    ref_out, ref_lse, ref_dq, ref_dk, ref_dv = (
+        torch.cat(x, dim=1 if i == 1 else 0) for i, x in enumerate(ref)
+    )
     _check((out, lse, qc.grad, kc.grad, vc.grad), (ref_out, ref_lse, ref_dq, ref_dk, ref_dv))
 
 

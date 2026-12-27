@@ -266,7 +266,9 @@ def _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream):
     g = hq // hkv
     n_rows = b * sq * hq
     delta = torch.empty((b, hq, sq), device=q.device, dtype=torch.float32)
-    _launch("delta", _bwd.launch_delta, (do, o, delta, sq, hq, n_rows, -(-n_rows // _bwd.ROWS_DELTA), d, stream))
+    _launch(
+        "delta", _bwd.launch_delta, (do, o, delta, sq, hq, n_rows, -(-n_rows // _bwd.ROWS_DELTA), d, stream)
+    )
     # fp32 dQ accumulator in the kernel's WMMA C-fragment order (k_dq_cvt de-swizzles it)
     dqa = torch.zeros((b, hq, sq, d), device=q.device, dtype=torch.float32)
     nblk = skv // _fused.W4_BKV
@@ -358,7 +360,10 @@ def _tiles(segments, rows, device, group=1):
     table = _TILE_TABLES.get(key)
     if table is None:
         entries = [
-            (a, e - a, t) for a, e in zip(segments[:-1], segments[1:]) if e > a for t in range(-(-(e - a) * group // rows))
+            (a, e - a, t)
+            for a, e in zip(segments[:-1], segments[1:])
+            if e > a
+            for t in range(-(-(e - a) * group // rows))
         ]
         table = torch.tensor(entries, dtype=torch.int32).reshape(-1, 3).to(device)
         if len(_TILE_TABLES) >= 64:
@@ -377,7 +382,12 @@ def varlen_unsupported_reason(q_shape, k_shape, v_shape, dtype, segments) -> Opt
     if tuple(k_shape[:1]) != (total,):
         return f"varlen q and k must have one length T, got {q_shape[0]} / {k_shape[0]}"
     segments = list(segments)
-    if not segments or segments[0] != 0 or segments[-1] != total or any(e < a for a, e in zip(segments, segments[1:])):
+    if (
+        not segments
+        or segments[0] != 0
+        or segments[-1] != total
+        or any(e < a for a, e in zip(segments, segments[1:]))
+    ):
         return f"segments must run from 0 to T = {total}, non-decreasing"
     if len(segments) < 2 or total == 0:
         return "varlen needs at least one token"
@@ -431,7 +441,18 @@ def flash_attn_varlen_bwd(do, q, k, v, o, lse, segments, softmax_scale=None):
 
 
 def flash_attn_bwd(
-    do, q, k, v, o, lse, softmax_scale=None, causal=True, deterministic=False, window_left=-1, *, segments=None
+    do,
+    q,
+    k,
+    v,
+    o,
+    lse,
+    softmax_scale=None,
+    causal=True,
+    deterministic=False,
+    window_left=-1,
+    *,
+    segments=None,
 ):
     """Returns (dq, dk, dv) in q/k/v's dtype and layout; dk/dv have Hkv heads.
 
@@ -483,7 +504,9 @@ def flash_attn_bwd(
     n_rows = b * sq * hq
 
     delta = torch.empty((b, hq, sq), device=q.device, dtype=torch.float32)
-    _launch("delta", _bwd.launch_delta, (do, o, delta, sq, hq, n_rows, -(-n_rows // _bwd.ROWS_DELTA), d, stream))
+    _launch(
+        "delta", _bwd.launch_delta, (do, o, delta, sq, hq, n_rows, -(-n_rows // _bwd.ROWS_DELTA), d, stream)
+    )
 
     # Split-K over the dQ kv loop when the dQ grid ((Sq/BLOCK_Q)*Hq*B workgroups, one wave32
     # each) is too small to fill the machine twice; k_redsp_q folds the partials in a fixed
