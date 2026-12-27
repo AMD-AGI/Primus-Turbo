@@ -138,6 +138,19 @@ def check_gather_rows(a_rows: int, lda: int, tile_m: int, tile_k: int):
     assert a_rows * lda * EB + tile_m * (tile_k * EB + LDS_PAD) < 2**32, "A too big for 32-bit row offsets"
 
 
+def xcd_band_tile(pid, total, band: int, num_xcd: int = 8):
+    """The grouped GEMM's XCD band remap (``_xcd_band_remap``) over a run-time tile count: workgroup ids go to the
+    XCDs round robin, so the ids of one XCD take ``band`` consecutive tiles of every ``band * num_xcd`` and its L2
+    serves their shared A / B rows; the tail past the last whole span keeps its order. ``band`` 0: ``pid``."""
+    if not band:
+        return pid
+    span = fx.Int32(band * num_xcd)
+    n_full = total // span * span
+    r = pid % span
+    remapped = pid // span * span + r % fx.Int32(num_xcd) * fx.Int32(band) + r // fx.Int32(num_xcd)
+    return (pid < n_full).select(remapped, pid)
+
+
 # ── the tile ─────────────────────────────────────────────────────────────────
 
 

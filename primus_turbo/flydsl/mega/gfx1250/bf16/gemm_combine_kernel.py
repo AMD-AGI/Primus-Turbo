@@ -59,6 +59,7 @@ from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile import (
     nt_gemm_tile,
     resolve_lds_cosched,
     tile_geometry,
+    xcd_band_tile,
 )
 from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import DispatchHandle
 from primus_turbo.flydsl.mega.gfx1250.ep_intranode import (
@@ -85,6 +86,7 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
 from primus_turbo.flydsl.utils.buffer_ops import create_buffer_resource_from_addr
 
 _COMBINE_TDM = envs.PRIMUS_TURBO_MEGA_COMBINE_TDM
+_XCD_BAND = envs.PRIMUS_TURBO_MEGA_XCD_BAND
 
 # fold rows per combine work item: two rows for each wave of the default 8-wave workgroup
 _FOLD_CHUNK_ROWS = 16
@@ -154,6 +156,7 @@ def _launch_gemm_combine_nt(
     HAS_POST_NORM: Constexpr[bool] = False,
     POST_NORM_EPS: Constexpr[float] = 0.0,
     COMBINE_TDM: Constexpr[bool] = False,
+    XCD_BAND: Constexpr[int] = 0,
 ):
     block = m_warp * n_warp * WAVE
     # COMBINE_ONLY: the L2 output comes in through ``arg_l2``, computed elsewhere (the MXFP8 Mega's grouped
@@ -290,6 +293,7 @@ def _launch_gemm_combine_nt(
         is_gemm = arith.select(is_combine, fx.Int32(0), fx.Int32(1)) == fx.Int32(1)
         live = is_gemm & (gemm_block_idx < num_tiles_m * fx.Int32(N_BLOCKS_N))
         gemm_block_idx = live.select(gemm_block_idx, fx.Int32(0))
+        gemm_block_idx = xcd_band_tile(gemm_block_idx, num_tiles_m * fx.Int32(N_BLOCKS_N), XCD_BAND)
         block_m = rocdl.readfirstlane(T.i32, gemm_block_idx // fx.Int32(N_BLOCKS_N))
         block_n = rocdl.readfirstlane(T.i32, gemm_block_idx % fx.Int32(N_BLOCKS_N))
         expert = rocdl.readfirstlane(T.i32, _i32_table(arg_tile_to_expert)[block_m])
@@ -731,6 +735,8 @@ def gemm_combine_nt_gfx1250(
         has_post_norm,
         float(post_norm_eps) if has_post_norm else 0.0,
         _COMBINE_TDM and N % (WAVE * 8) == 0 and not has_bias,
+        # lead combine workgroups sit inside the GEMM tiles' ids
+        0 if num_lead_combine else _XCD_BAND,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)

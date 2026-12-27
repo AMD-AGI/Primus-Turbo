@@ -54,6 +54,7 @@ from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile import (
     nt_gemm_tile,
     resolve_lds_cosched,
     tile_geometry,
+    xcd_band_tile,
 )
 from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import DispatchHandle
 from primus_turbo.flydsl.mega.gfx1250.ep_intranode import (
@@ -82,6 +83,7 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
 from primus_turbo.flydsl.utils.buffer_ops import create_buffer_resource_from_addr
 
 _DISPATCH_TDM = envs.PRIMUS_TURBO_MEGA_DISPATCH_TDM
+_XCD_BAND = envs.PRIMUS_TURBO_MEGA_XCD_BAND
 
 
 def _addr(p):
@@ -144,6 +146,7 @@ def _launch_dispatch_gemm_nt(
     POST_NORM: Constexpr[bool] = False,
     HAS_DW: Constexpr[bool] = False,
     DISPATCH_TDM: Constexpr[bool] = False,
+    XCD_BAND: Constexpr[int] = 0,
 ):
     block = m_warp * n_warp * WAVE
     if MX and not DISPATCH_ONLY:
@@ -282,6 +285,8 @@ def _launch_dispatch_gemm_nt(
         real_tiles = rocdl.readfirstlane(T.i32, _i32_table(arg_num_tile_blocks)[fx.Int32(0)])
         live = (pid >= fx.Int32(0)) & (pid < real_tiles * fx.Int32(N_BLOCKS_N))
         pid = live.select(pid, fx.Int32(0))
+        # the comm workgroups are a whole number of XCD rounds, so a tile's XCD is its pid's
+        pid = xcd_band_tile(pid, real_tiles * fx.Int32(N_BLOCKS_N), XCD_BAND)
         num_pid_in_group = fx.Int32(group_m * N_BLOCKS_N)
         first_pid_m = (pid // num_pid_in_group) * fx.Int32(group_m)
         remaining_m = real_tiles - first_pid_m
@@ -726,6 +731,9 @@ def _run(
         post_norm is not None,
         bool(norm.get("has_dw", False)),
         _DISPATCH_TDM,
+        # XCD bands need whole rounds of comm workgroups ahead of the tiles; the post norm's tiles wait for their pool
+        # block's other tiles, which must stay within a window of launch order
+        _XCD_BAND if num_dispatch_cu % 8 == 0 and post_norm is None else 0,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
