@@ -71,12 +71,13 @@ def test_the_default_backends(arch, name):
     assert fp8.prefers_nt() is (name != "gfx942")
 
     grouped = lambda *args: dispatch_grouped_fp8._default(a, *args).backend.name  # noqa: E731
-    m, k = dispatch_grouped_fp8.GROUPED_M_MX.harness, dispatch_grouped_fp8.VARIABLE_K_MX.harness
+    m = dispatch_grouped_fp8.GROUPED_M_MX.harness, dispatch_grouped_fp8.GROUPED_M_LIBRARY
+    k = dispatch_grouped_fp8.VARIABLE_K_MX.harness, dispatch_grouped_fp8.VARIABLE_K_LIBRARY
     library = "HIPBLASLT" if name == "gfx1250" else "CK"
-    assert [grouped(m, TENSORWISE), grouped(m, ROWWISE)] == [library] * 2
-    assert grouped(k, TENSORWISE, True) == "HIPBLASLT"
+    assert [grouped(*m, TENSORWISE), grouped(*m, ROWWISE)] == [library] * 2
+    assert grouped(*k, TENSORWISE, True) == "HIPBLASLT"
     mx = ["CK", "HIPBLASLT"] if name == "gfx942" else ["FLYDSL"] * 2
-    assert [grouped(m, MX), grouped(k, MX, True)] == mx
+    assert [grouped(*m, MX), grouped(*k, MX, True)] == mx
 
 
 def test_a_choice_for_a_returning_call_does_not_serve_an_accumulating_one():

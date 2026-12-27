@@ -10,7 +10,7 @@ This package is the operator, [`autograd.py`](autograd.py). Which kernel runs a 
 | File | Holds |
 |---|---|
 | [`autograd.py`](autograd.py) | the bf16 / fp16 / fp32 operator: custom ops, their fakes, the gradients |
-| [`kernels/gemm/dispatch.py`](../../../kernels/gemm/dispatch.py) | **start here**: one function per kind of call, and `_run`, the one way to a kernel |
+| [`kernels/gemm/dispatch.py`](../../../kernels/gemm/dispatch.py) | **start here**: one function per kind of call, and `_run`, which hands it to the dispatcher of its precision |
 | [`kernels/gemm/defaults/`](../../../kernels/gemm/defaults/__init__.py) | what runs when nobody asks for anything else, one file per architecture: the only place of the dispatch that names an architecture or a Cell |
 | [`kernels/gemm/dispatch_request.py`](../../../kernels/gemm/dispatch_request.py) | what a call is, in the terms every precision shares: layout, shape, tuning key |
 | `kernels/gemm/dispatch_bf16.py`, `dispatch_fp8.py`, `dispatch_fp6.py`, `dispatch_fp4.py` | per precision: what a call must satisfy, the backends and what each takes, the dispatcher |
@@ -32,7 +32,8 @@ This is the Python stack when the kernel is entered, without the frames of torch
 pytorch/ops/gemm/autograd.py   gemm, GemmFunction.forward     the product to compute, what to save for the backward
 pytorch/ops/gemm/autograd.py   gemm_impl                      the torch op primus_turbo::gemm_impl
 kernels/gemm/dispatch.py       gemm                           the arguments by name: the request
-kernels/gemm/dispatch.py       _run                           choose(...) gives a Choice, run(...) executes it
+kernels/gemm/dispatch.py       _run                           the default and the user's pin of the precision
+kernels/_dispatch_cells.py     CellDispatcher.dispatch        choose(...) gives a Choice, run(...) executes it
 kernels/_dispatch.py           AutoKernelDispatcher.run       records the Choice, then executes its implementation
 kernels/gemm/dispatch_bf16.py  GEMMHipBLASLtBackend.execute   the hipBLASLt launcher
 ```
@@ -40,7 +41,7 @@ kernels/gemm/dispatch_bf16.py  GEMMHipBLASLtBackend.execute   the hipBLASLt laun
 With a Kernel Cell chosen, the last line is `kernels/_dispatch_cells.py`, which calls the entry that the Cell's manifest
 names, `kernels/gemm/<arch>/<cell>/src/entry.py`: the function its tests check and its benchmark times.
 
-**Everything about the choice is in the `Choice`** that `choose` returns and `_run` holds in a local variable. Put a
+**Everything about the choice is in the `Choice`** that `choose` returns and `dispatch` holds in a local variable. Put a
 breakpoint there, or read the same fields afterwards:
 
 ```python
@@ -105,8 +106,9 @@ How candidates are found, timed and remembered is the same for all operators and
 [`kernels/_dispatch_cells.py`](../../../kernels/_dispatch_cells.py) and [`_tune_store.py`](../../../kernels/_tune_store.py); what
 a user sees of it is in [`docs/operators/gemm.md`](../../../../docs/operators/gemm.md#auto-tune-of-gemm).
 
-**Without auto-tune a call is checked once per kind.** `_run` keeps the `Choice` of the first call of a kind, and what
-its Cell was given, in the dispatcher's `_chosen`, keyed by the default, the user's pin,
+**Without auto-tune a call is checked once per kind**, in the dense and the grouped GEMMs alike.
+`CellDispatcher.dispatch` keeps the `Choice` of the first call of a kind, and what its Cell was given, in the
+dispatcher's `_chosen`, keyed by the default, the user's pin,
 `PRIMUS_TURBO_STRICT_DISPATCH`, the Cell switch and the dispatcher's `make_key`, which holds everything that decides
 which implementation can run a call. Later calls of that
 kind run it without asking a `can_handle` or a manifest again. A Cell that refuses such a call (`CellRefused`, raised

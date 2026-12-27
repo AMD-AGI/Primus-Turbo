@@ -246,7 +246,6 @@ class GEMMKernelDispatcher(CellDispatcher):
     _cells = CELLS
     _backends = _GEMM_BACKENDS
     _cache = TuneCache(1024)
-    _chosen: dict = {}  # dispatch.py: the choice of each kind of call without auto-tune
     _store = tune_store.TuneStore("gemm")
 
     @classmethod

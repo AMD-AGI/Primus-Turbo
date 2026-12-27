@@ -493,7 +493,6 @@ class GEMMFP8KernelDispatcher(CellDispatcher):
         BackendType.FLYDSL: BackendEntry(CELLS.backend("flydsl")),
     }
     _cache = TuneCache(1024)
-    _chosen: dict = {}  # dispatch.py: the choice of each kind of call without auto-tune
 
     @classmethod
     def make_key(cls, a, b, trans_a, trans_b, trans_c, out_dtype, granularity, **kwargs):

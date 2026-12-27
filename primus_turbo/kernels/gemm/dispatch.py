@@ -12,13 +12,15 @@
       torch op primus_turbo::gemm_impl        pytorch/ops/gemm/autograd.py   one node of a compiled graph
         dispatch.gemm(...)                    this file                      the call as a request: its arguments by name
           _run(dispatcher, default, precision, request)
-            dispatcher.choose(...)            -> Choice                      which implementation, and why
-            dispatcher.run(choice, request)                                  records it, then executes it
+            dispatcher.dispatch(...)                                         the same for every operator
+              dispatcher.choose(...)          -> Choice                      which implementation, and why
+              dispatcher.run(choice, request)                                records it, then executes it
 
 :func:`_run` is the one way from a call to a kernel, for every precision. Without auto-tune, a call is checked against
-the contracts of the Cells once per kind (the dispatcher's ``make_key``): later calls of that kind run what the first
-was given, and only a refusal of the Cell has the call checked again. ``choose`` applies five rules, in this order
-(``AutoKernelDispatcher.choose`` in ``primus_turbo/kernels/_dispatch.py``):
+the contracts of the Cells once per kind (the dispatcher's ``make_key``, ``CellDispatcher.dispatch`` in
+``primus_turbo/kernels/_dispatch_cells.py``): later calls of that kind run what the first was given, and only a refusal
+of the Cell has the call checked again. ``choose`` applies five rules, in this order (``AutoKernelDispatcher.choose`` in
+``primus_turbo/kernels/_dispatch.py``):
 
 1. the kernel the user pinned (``set_gemm_backend(kernel=...)``, ``PRIMUS_TURBO_GEMM_BACKEND="BF16:<kernel id>"``):
    that one, or an error that says why it cannot run the call;
@@ -36,18 +38,14 @@ What the implementations of a precision are, and what each of them takes, is in 
 ``dispatch_fp4.py`` (MXFP4). ``pytorch/ops/gemm/README.md`` follows one call from end to end.
 """
 
-import functools
 from typing import Any, Dict, Optional, Type
 
 import torch
 
-import primus_turbo.common.envs as envs
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity
-from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.kernels._cell import OPERAND_FORMAT, CellError
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher
 from primus_turbo.kernels.gemm import defaults
 from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
@@ -81,44 +79,7 @@ def _run(
     """Choose the implementation of a call and execute it. ``precision``: whose pin applies, as the user set it
     (``set_gemm_backend``, else ``PRIMUS_TURBO_GEMM_BACKEND``)."""
     pinned = GlobalBackendManager.get_gemm_backend(precision)
-    cells = getattr(dispatcher, "_cells", None)
-    if cells is None:
-        return dispatcher.run(dispatcher.choose(BackendChoice(backend=default), pinned, request), request)
-    key = _kind(dispatcher, default, pinned, request)
-    known = None if key is None else dispatcher._chosen.get(key)
-    if known is not None:  # a call of this kind was checked: run what it was given
-        choice, call = known
-        if call is not None:
-            request["_worded"] = dispatch_cells.Worded.known(choice.kernel, call)
-        try:
-            return dispatcher.run(choice, request)
-        except dispatch_cells.CellRefused:  # it differs in what the key does not hold: checked below
-            del dispatcher._chosen[key]
-    # what the call is in the words of the Cells' harness, once for all the steps that ask
-    words = request["_worded"] = dispatch_cells.Worded(cells, request)
-    choice = dispatcher.choose(BackendChoice(backend=default), pinned, request)
-    out = dispatcher.run(choice, request)
-    if key is not None:
-        if len(dispatcher._chosen) >= _KINDS:
-            dispatcher._chosen.clear()
-        dispatcher._chosen[key] = (choice, words.memo.get(choice.kernel))
-    return out
-
-
-_KINDS = 4096  # kinds of call whose choice a dispatcher keeps; a process with more starts again
-
-
-def _kind(dispatcher, default: BackendType, pinned: Optional[BackendChoice], request) -> Optional[tuple]:
-    """What a call's choice is kept by, without auto-tune (which keeps its winners itself): the dispatcher's
-    ``make_key``, which holds what decides which implementation can run a call, and what the user set (a pin, the
-    Cells switched on, ``PRIMUS_TURBO_STRICT_DISPATCH``, which makes a fallback an error)."""
-    if GlobalBackendManager.auto_tune_enabled() or torch.compiler.is_compiling():
-        return None
-    if pinned is not None and pinned.auto_tune:
-        return None
-    user = None if pinned is None else (pinned.backend, pinned.kernel)
-    strict = envs.PRIMUS_TURBO_STRICT_DISPATCH
-    return default, user, strict, dispatch_cells.kernel_cells(), dispatcher.make_key(**request)
+    return dispatcher.dispatch(BackendChoice(backend=default), pinned, **request)
 
 
 # ---- what runs when nobody asks for anything else: defaults/<arch>.py ----
@@ -229,30 +190,10 @@ def gemm_fp8_add(
 
 
 def _mxfp8_takes(arch: str) -> Optional[Dict[str, list]]:
-    """The ``takes`` of the Cell that the MXFP8 GEMM runs on ``arch`` for what the user set (:func:`_cell_takes`)."""
+    """The ``takes`` of the Cell that the MXFP8 GEMM runs on ``arch`` for what the user set
+    (``CellDispatcher.takes``)."""
     pinned = GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)
-    return _cell_takes(arch, getattr(pinned, "backend", None), getattr(pinned, "kernel", None))
-
-
-@functools.lru_cache(maxsize=None)
-def _cell_takes(
-    arch: str, backend: Optional[BackendType], kernel: Optional[str]
-) -> Optional[Dict[str, list]]:
-    """The ``takes`` of the Cell that the MXFP8 GEMM runs on ``arch``: the pinned ``kernel``, else the Cell of the
-    pinned ``backend``, else of the default one (``defaults/<arch>.py``); None where that backend runs no Cell for it
-    (a library). Kept per answer: manifests and defaults do not change in a process, and front ends ask at every
-    call."""
-    if kernel is not None:
-        try:
-            cell = dispatch_cells.cell_of(kernel)
-        except CellError:  # the dispatcher says so when the call runs
-            return None
-        return cell.takes if cell.harness == "gemm_mxfp8" else None
-    if backend is None:
-        backend = defaults.of(arch).backend["gemm_mxfp8"]
-    entry = GEMMFP8KernelDispatcher._backends.get(backend)
-    found = None if entry is None else defaults.cell(arch, entry.impl.technology, "gemm_mxfp8")
-    return None if found is None else dispatch_cells.cell_of(found[0]).takes
+    return GEMMFP8KernelDispatcher.takes(arch, "gemm_mxfp8", "NT", pinned)
 
 
 @torch.compiler.assume_constant_result
@@ -260,30 +201,14 @@ def mxfp8_operand_format(device_index: int) -> str:
     """How the MXFP8 GEMM of a GPU reads its operands (``common/operand_format/mx.py``), so that a front end
     quantizes into it: the ``operand_format`` of the Cell it runs (:func:`_mxfp8_takes`), the first where it reads
     several, else ``row_major``, which the libraries read. A compiled graph keeps the answer it was traced with."""
-    takes = _mxfp8_takes(arch_of(device_index))
-    return mx.ROW_MAJOR if takes is None else takes.get(OPERAND_FORMAT, [mx.ROW_MAJOR])[0]
+    return dispatch_cells.operand_formats(_mxfp8_takes(arch_of(device_index)))[0]
 
 
 def adds_mx_into(out: torch.Tensor) -> bool:
     """Whether the MXFP8 GEMM of the GPU of ``out`` (the current GPU for a tensor on the host) adds a product into it
-    in its epilogue, for what the user set: the ``takes`` of the Cell it runs (:func:`_mxfp8_takes`) name
-    ``write: add`` and the dtype of ``out``, and ``out`` is contiguous and, for a Cell that reads ``block16``, aligned
-    as that format has it. False where a library runs it."""
-    if not out.is_contiguous():
-        return False
-    takes = _mxfp8_takes(arch_of(out.device.index))
-    if takes is None:
-        return False
-    if "add" not in takes.get("write", ()) or _OUT.get(out.dtype) not in takes.get("out", ("bf16",)):
-        return False
-    return mx.BLOCK16 not in takes.get(OPERAND_FORMAT, ()) or out.data_ptr() % mx.ALIGNMENT == 0
-
-
-_OUT = {
-    torch.bfloat16: "bf16",
-    torch.float16: "fp16",
-    torch.float32: "fp32",
-}  # the names of the harness's out
+    in its epilogue, for what the user set: the Cell it runs (:func:`_mxfp8_takes`) adds into ``out``
+    (``_dispatch_cells.adds_into``). False where a library runs it."""
+    return dispatch_cells.adds_into(_mxfp8_takes(arch_of(out.device.index)), out)
 
 
 # ---- MXFP6 ----

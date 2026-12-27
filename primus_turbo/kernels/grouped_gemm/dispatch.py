@@ -69,21 +69,28 @@ def _default(a: torch.Tensor, schedule: str, contract: str, accumulate: bool = F
     if schedule == "work_steal":
         backend = BackendType.CK
     elif backend is None or (accumulate and not _default_adds(arch)):
-        backend = library_default(arch, accumulate)
+        backend = library_default(arch, contract, accumulate)
     return BackendChoice(backend=backend)
 
 
-def library_default(arch: str, accumulate: bool) -> BackendType:
-    """CK where it is built and can run (it has no beta=1 epilogue and no gfx1250 kernels), else hipBLASLt."""
-    ck = build_ck() and arch != "gfx1250" and not accumulate
+def library_default(arch: str, contract: str, accumulate: bool) -> BackendType:
+    """CK where it is built and computes the contract on ``arch`` (``defaults/``) and the call does not accumulate
+    (CK has no beta=1 epilogue), else hipBLASLt."""
+    ck = build_ck() and defaults.library(arch, "ck", contract) and not accumulate
     return BackendType.CK if ck else BackendType.HIPBLASLT
+
+
+def library_runs(a: torch.Tensor, technology: str, contract: str, schedule: str = "static") -> bool:
+    """Whether a library computes the calls of a contract right on the GPU of ``a`` (``defaults/``). CK's
+    work-stealing kernels, for ``schedule="work_steal"``, are contracts of their own."""
+    contract = f"{contract}_work_steal" if schedule == "work_steal" else contract
+    return defaults.library(arch_of(a.device.index), technology, contract)
 
 
 def _default_adds(arch: str) -> bool:
     """Whether the default variable-K kernel of an architecture is a Cell that adds to ``out`` in its epilogue."""
-    backend = defaults.of(arch).backend.get(VARIABLE_K.harness)
-    found = None if backend is None else defaults.cell(arch, backend.name.lower(), VARIABLE_K.harness, "TN")
-    return found is not None and "add" in cell_of(found[0]).takes.get("write", ())
+    takes = GroupedGEMMVariableKKernelDispatcher.takes(arch, VARIABLE_K.harness, "TN")
+    return takes is not None and "add" in takes.get("write", ())
 
 
 def prefers_merged_writes(group_lens: torch.Tensor) -> bool:
@@ -153,17 +160,11 @@ class GroupedGEMMCKBackend(KernelBackend):
     ) -> bool:
         supported = True
         supported &= build_ck()
-        supported &= arch_of(a.device.index) != "gfx1250"
+        supported &= schedule in _WS_SUPPORTED_SCHEDULES
+        supported &= library_runs(a, "ck", GROUPED_M.harness, schedule)
         supported &= a.dim() == 2 and b.dim() == 3
         supported &= a.dtype in _COMMON_SUPPORTED_DTYPES and b.dtype in _COMMON_SUPPORTED_DTYPES
         supported &= not trans_a
-        supported &= schedule in _WS_SUPPORTED_SCHEDULES
-        # The CK WS kernel needs 4 extra bytes of LDS for the atomicAdd
-        # broadcast slot, which fits on gfx950 (MI355X) but overflows
-        # gfx942's 64 KB LDS budget. The device-side WS body is stubbed
-        # out on gfx942, so refuse to dispatch WS to CK on that arch.
-        if schedule == "work_steal" and arch_of(a.device.index) != "gfx950":
-            supported = False
         return supported
 
     @staticmethod
@@ -237,15 +238,11 @@ class GroupedGEMMVariableKCKBackend(KernelBackend):
         # This backend has no beta=1 accumulate epilogue.
         supported &= not inplace_add_to_out
         supported &= build_ck()
-        supported &= arch_of(a.device.index) != "gfx1250"
+        supported &= schedule in _WS_SUPPORTED_SCHEDULES
+        supported &= library_runs(a, "ck", VARIABLE_K.harness, schedule)
         supported &= a.dim() == 2 and b.dim() == 2
         supported &= a.dtype in _COMMON_SUPPORTED_DTYPES and b.dtype in _COMMON_SUPPORTED_DTYPES
         supported &= trans_a and not trans_b
-        supported &= schedule in _WS_SUPPORTED_SCHEDULES
-        # See GroupedGEMMCKBackend.can_handle: the CK WS kernel is
-        # gfx950-only due to LDS budget.
-        if schedule == "work_steal" and arch_of(a.device.index) != "gfx950":
-            supported = False
         return supported
 
     @staticmethod
@@ -324,10 +321,11 @@ class GroupedGEMMHipblasltBackend(KernelBackend):
         **kwargs,
     ) -> bool:
         supported = True
+        supported &= schedule in _NON_WS_SUPPORTED_SCHEDULES
+        supported &= library_runs(a, "hipblaslt", GROUPED_M.harness)
         supported &= a.dim() == 2 and b.dim() == 3
         supported &= a.dtype in _COMMON_SUPPORTED_DTYPES and b.dtype in _COMMON_SUPPORTED_DTYPES
         supported &= not trans_a
-        supported &= schedule in _NON_WS_SUPPORTED_SCHEDULES
         return supported
 
     @staticmethod
@@ -368,10 +366,11 @@ class GroupedGEMMVariableKHipblasltBackend(KernelBackend):
         **kwargs,
     ) -> bool:
         supported = True
+        supported &= schedule in _NON_WS_SUPPORTED_SCHEDULES
+        supported &= library_runs(a, "hipblaslt", VARIABLE_K.harness)
         supported &= a.dim() == 2 and b.dim() == 2
         supported &= a.dtype in _COMMON_SUPPORTED_DTYPES and b.dtype in _COMMON_SUPPORTED_DTYPES
         supported &= trans_a and not trans_b
-        supported &= schedule in _NON_WS_SUPPORTED_SCHEDULES
 
         if inplace_add_to_out:
             supported &= out is not None and out.is_contiguous()
@@ -453,6 +452,7 @@ class GroupedDispatcher(AutoKernelDispatcher):
         lens = _balanced(kwargs["group_lens"], cls._grouped_length(kwargs))
         offs = group_offs_from_lens(lens)
         inputs = {**kwargs, "group_lens": lens, "group_offs": offs}
+        inputs.pop("_worded", None)  # worded again: ``out`` and ``may_store`` may be others than the caller's
         if kwargs.get("group_offs_out") is not None:
             inputs["group_offs_out"] = offs
         if kwargs.get("out") is not None:
@@ -517,6 +517,7 @@ class GroupedGEMMVariableKKernelDispatcher(CellDispatcher, GroupedDispatcher):
         schedule="static",
         inplace_add_to_out=False,
         out=None,
+        may_store=False,
         **kwargs,
     ):
         bs = group_lens.shape[0]
@@ -526,8 +527,9 @@ class GroupedGEMMVariableKKernelDispatcher(CellDispatcher, GroupedDispatcher):
         if trans_c:
             m, n = n, m
         key = (bs, m, n, k, a.dtype, b.dtype, a.dtype, trans_a, trans_b, trans_c)
-        into = written_buffer_key(inplace_add_to_out, out)
-        return (*key, into, *_conditions(a, b, num_cu, schedule))
+        # a call that may store is worded differently (``dispatch_cells._VariableKCells.calls``)
+        into = written_buffer_key(inplace_add_to_out, out), bool(inplace_add_to_out and may_store)
+        return (*key, *into, *_conditions(a, b, num_cu, schedule))
 
     @classmethod
     def _signature(cls, kwargs, restrict):
@@ -542,10 +544,11 @@ def _conditions(a, b, num_cu, schedule) -> tuple:
 # ---- the calls ----
 
 
-def _pinned(harness: str) -> BackendChoice | None:
-    """What the user pinned for the calls of a harness. The grouped-M and the variable-K GEMM share the setting, and no
-    Cell runs both: a pinned Cell is that of the calls of its own harness, and the others go on as if nothing was."""
-    pinned = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.BF16_FP16_FP32)
+def pinned_for(harness: str, precision: PrecisionType = PrecisionType.BF16_FP16_FP32) -> BackendChoice | None:
+    """What the user pinned for the calls of a harness, of the grouped GEMMs of ``precision``. The grouped-M and the
+    variable-K GEMM share the setting, and no Cell runs both: a pinned Cell is that of the calls of its own harness, and
+    the others go on as if nothing was."""
+    pinned = GlobalBackendManager.get_grouped_gemm_backend(precision)
     if pinned is None or pinned.kernel is None:
         return pinned
     try:
@@ -587,7 +590,7 @@ def grouped_gemm(
         return dense.gemm(a, False, w, trans_b, a.dtype)
     out = GroupedGEMMKernelDispatcher.dispatch(
         _default(a, schedule, GROUPED_M.harness),
-        _pinned(GROUPED_M.harness),
+        pinned_for(GROUPED_M.harness),
         a=a,
         b=b,
         group_lens=group_lens,
@@ -618,7 +621,7 @@ def grouped_gemm_variable_k(
         return dense.gemm(a, True, b, False, a.dtype, trans_c).unsqueeze(0)
     return GroupedGEMMVariableKKernelDispatcher.dispatch(
         _default(a, schedule, VARIABLE_K.harness),
-        _pinned(VARIABLE_K.harness),
+        pinned_for(VARIABLE_K.harness),
         a=a,
         b=b,
         group_lens=group_lens,
@@ -652,7 +655,7 @@ def grouped_gemm_variable_k_into(
         if a.size(0):
             dense.gemm_add(a, True, b, False, a.dtype, trans_c, out.squeeze(0))
         return False
-    pinned = _pinned(VARIABLE_K.harness)
+    pinned = pinned_for(VARIABLE_K.harness)
     return GroupedGEMMVariableKKernelDispatcher.dispatch(
         _default(a, schedule, VARIABLE_K.harness, accumulate=True),
         pinned,
