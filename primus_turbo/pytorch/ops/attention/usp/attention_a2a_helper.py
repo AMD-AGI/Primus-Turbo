@@ -10,25 +10,84 @@ from typing import Tuple
 import torch
 
 
+def check_usp_qkv_shapes(q, k, v, ulysses_group):
+    """Validate logical [b, s, h, d] q/k/v for Ulysses attention.
+
+    q and kv may have different sequence lengths (e.g. joint text + image keys),
+    but k and v must agree with each other, and batch / head-dim must match q.
+    """
+    if ulysses_group is None:
+        raise ValueError("flash_attn_usp: ulysses_group must be a process group, got None")
+    for name, x in (("q", q), ("k", k), ("v", v)):
+        if x.dim() != 4:
+            raise ValueError(f"flash_attn_usp: {name} must be 4-D [b, s, h, d], got shape {tuple(x.shape)}")
+    if not (q.dtype == k.dtype == v.dtype):
+        raise ValueError(f"flash_attn_usp: q, k, v must share a dtype, got {q.dtype}, {k.dtype}, {v.dtype}")
+    if not (q.device == k.device == v.device):
+        raise ValueError(
+            f"flash_attn_usp: q, k, v must be on one device, got {q.device}, {k.device}, {v.device}"
+        )
+    if k.shape[:3] != v.shape[:3]:
+        raise ValueError(
+            f"flash_attn_usp: k and v must share batch, sequence and heads, got {tuple(k.shape)} and {tuple(v.shape)}"
+        )
+    if q.shape[0] != k.shape[0]:
+        raise ValueError(f"flash_attn_usp: q and k batch differ: {q.shape[0]} vs {k.shape[0]}")
+    if q.shape[3] != k.shape[3]:
+        raise ValueError(f"flash_attn_usp: q and k head dim differ: {q.shape[3]} vs {k.shape[3]}")
+    if q.shape[2] % k.shape[2] != 0:
+        raise ValueError(f"flash_attn_usp: q heads {q.shape[2]} not a multiple of kv heads {k.shape[2]}")
+
+
+def check_usp_fp8_seqlens(s, s_kv, block_size):
+    """Validate the global q / kv sequence lengths of the FP8 Ulysses path.
+
+    FP8 attention scales q, k and v per block of ``block_size`` tokens after the all-to-all, where
+    every rank holds the full sequence, so each global length (local length times the Ulysses
+    size) must be a multiple of ``block_size``. Raises before any communication.
+    """
+    for name, val in (("q", s), ("kv", s_kv)):
+        if val % block_size != 0:
+            raise ValueError(
+                f"flash_attn_fp8_usp: global {name} sequence length {val} (local length times the "
+                f"Ulysses size) is not divisible by the FP8 block size {block_size}"
+            )
+
+
 class AttentionCPA2AHelper:
     """AttentionCPA2AHelper: a helper to transpose tensor for CP A2A"""
 
-    def __init__(self, b, s, h_q, h_kv, d_qk, d_v, seq_dim, n):
+    def __init__(self, b, s, h_q, h_kv, d_qk, d_v, seq_dim, n, s_kv=None):
+        # ``s`` is the global query sequence length; ``s_kv`` the global key/value
+        # sequence length (defaults to ``s``). Both are the sums of the per-rank
+        # shards, so each must be divisible by ``n``.
         # seq_dim semantics:
         #   0 -> sbhd (input local layout [s/n, b, h, d])
         #   1 -> bshd (input local layout [b, s/n, h, d])
         #   2 -> bhsd (input local layout [b, h, s/n, d])
         assert seq_dim in (0, 1, 2), f"unsupported seq_dim: {seq_dim}"
+        if s_kv is None:
+            s_kv = s
+        for name, val in (("q sequence length", s), ("kv sequence length", s_kv)):
+            if val % n != 0:
+                raise ValueError(f"Ulysses all-to-all: {name} {val} is not divisible by the group size {n}")
+        for name, val in (("q heads", h_q), ("kv heads", h_kv)):
+            if val % n != 0:
+                raise ValueError(
+                    f"Ulysses all-to-all: number of {name} {val} is not divisible by the group size {n}"
+                )
         self.seq_dim = seq_dim
+        self.s_q = s
+        self.s_kv = s_kv
 
-        self.qkv_shape_traits = ((n, b, s, h_q, d_qk), (n, b, s, h_kv, d_qk), (n, b, s, h_kv, d_v))
+        self.qkv_shape_traits = ((n, b, s, h_q, d_qk), (n, b, s_kv, h_kv, d_qk), (n, b, s_kv, h_kv, d_v))
 
         self.o_shape_traits = (n, b, s, h_q, d_v)
 
         self.combine_splits = (
             b * s * h_q * d_qk // n // n,
-            b * s * h_kv * d_qk // n // n,
-            b * s * h_kv * d_v // n // n,
+            b * s_kv * h_kv * d_qk // n // n,
+            b * s_kv * h_kv * d_v // n // n,
         )
 
     def combine_qkv_before_a2a(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -274,8 +333,8 @@ class AttentionCPA2AHelper:
 
 
 @lru_cache
-def get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n):
-    attn_helper = AttentionCPA2AHelper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n)
+def get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n, s_kv=None):
+    attn_helper = AttentionCPA2AHelper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n, s_kv)
     return attn_helper
 
 

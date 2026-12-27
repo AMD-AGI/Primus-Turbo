@@ -27,6 +27,17 @@ from tests.pytorch.test_utils import compute_snr
 # loosen timeout for this test to avoid timeout failures
 common_distributed.TIMEOUT_DEFAULT = 600
 
+# FP8 attention scales q, k and v per block of 64 tokens after the all-to-all (block_scaling_node), so
+# the FP8 path needs every global length to be a multiple of 64.
+FP8_BLOCK = 64
+
+# q != kv (joint text + image keys): both lengths divisible by every Ulysses degree
+test_cases_q_ne_kv = [
+    AttnConfig(seqlen_q=2040, seqlen_kv=2072, num_head_q=16, num_head_kv=16, head_dim_qk=128, head_dim_v=128),
+    AttnConfig(seqlen_q=1024, seqlen_kv=2048, num_head_q=32, num_head_kv=8, head_dim_qk=128, head_dim_v=128),
+    AttnConfig(seqlen_q=2048, seqlen_kv=1024, num_head_q=16, num_head_kv=16, head_dim_qk=192, head_dim_v=128),
+]
+
 test_cases = [
     AttnConfig(seqlen_q=1024, seqlen_kv=1024, num_head_q=64, num_head_kv=8, head_dim_qk=128, head_dim_v=128),
     AttnConfig(seqlen_q=1024, seqlen_kv=1024, num_head_q=16, num_head_kv=16, head_dim_qk=192, head_dim_v=128),
@@ -108,6 +119,58 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
                 ring_degree,
                 device,
                 dtype,
+            )
+        dist.destroy_process_group()
+
+    @skip_if_lt_x_gpu(2)
+    def test_attention_with_cp_q_ne_kv(self):
+        """q and kv sequence lengths differ: Ulysses only (ring group of size 1)."""
+        world_size = self.world_size
+        # the Ulysses degree is the device count: both lengths and both head counts must divide by it
+        configs = [
+            c
+            for c in test_cases_q_ne_kv
+            if all(x % world_size == 0 for x in (c.seqlen_q, c.seqlen_kv, c.num_head_q, c.num_head_kv))
+        ]
+        if not configs:
+            self.skipTest(f"no q != kv config has lengths and head counts divisible by {world_size}")
+        self._init_process()
+        dtype = torch.bfloat16
+        device = torch.device("cuda", self.rank)
+
+        for batch, config, causal, fp8, qkv_format in itertools.product(
+            [2], configs, [True, False], [True, False], ["bshd", "sbhd", "bhsd"]
+        ):
+            if causal and config.seqlen_q > config.seqlen_kv:
+                # Bottom-right causal masking leaves the first q - kv query rows with no key. That
+                # edge case has no single-GPU coverage, so it is not tested here.
+                continue
+            if fp8 and (config.seqlen_q % FP8_BLOCK or config.seqlen_kv % FP8_BLOCK):
+                # The 2040 / 2072 (Nucleus-like) config is not a multiple of 64: bf16 only. The same
+                # limit holds for the single-GPU flash_attn_fp8_func.
+                continue
+            func = pt.ops.flash_attn_fp8_usp_func if fp8 else pt.ops.flash_attn_usp_func
+            self.run_attn_with_cp(func, batch, config, causal, qkv_format, self.world_size, 1, device, dtype)
+        dist.destroy_process_group()
+
+    @skip_if_lt_x_gpu(2)
+    def test_attention_with_cp_q_ne_kv_ring_refused(self):
+        """q != kv with a ring group larger than 1 is refused, not silently wrong."""
+        if self.world_size % 2:
+            self.skipTest("the (2, world_size // 2) ring x Ulysses mesh needs an even device count")
+        self._init_process()
+        device = torch.device("cuda", self.rank)
+        device_mesh = init_device_mesh("cuda", (2, self.world_size // 2), mesh_dim_names=("ring", "ulysses"))
+        q = torch.randn(1, 64, 8, 128, device=device, dtype=torch.bfloat16)
+        k = torch.randn(1, 128, 8, 128, device=device, dtype=torch.bfloat16)
+        with self.assertRaises(NotImplementedError):
+            pt.ops.flash_attn_usp_func(
+                q,
+                k,
+                k.clone(),
+                ulysses_group=device_mesh["ulysses"].get_group(),
+                ring_group=device_mesh["ring"].get_group(),
+                qkv_format="bshd",
             )
         dist.destroy_process_group()
 
