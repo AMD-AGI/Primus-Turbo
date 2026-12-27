@@ -29,7 +29,7 @@ owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
 common_deps:
-  - triton/gemm_host   # origami's tile ranking and the scoped AMD compiler knobs
+  - triton/gemm_host   # the scoped AMD compiler knobs, and the architecture of the GPU
 description: >-
   The persistent Triton FP8 GEMM with one scale per row of BackendType.TRITON on gfx942, with its
   launch configuration, origami tile selection and compiler knobs. In production: the TRITON backend
@@ -46,13 +46,14 @@ provenance:
     - primus_turbo/triton/utils/origami.py
     - primus_turbo/triton/utils/triton_knobs_helper.py
   changes: >-
-    device kernel fixed for edge tiles: where M or N is not a whole number of tiles, indices that
-    wrap around are no longer declared contiguous nor written; the original wrote wrong values to
-    the first rows and columns of such shapes, or read past its operands, and faulted at k = 1;
-    shapes of whole tiles give the same bits as before; the launcher reduced to the gfx942
-    configuration and a given out (trans_c is the caller's); operand checks moved to entry.py and
-    raise ValueError instead of asserting; origami.py and triton_knobs_helper.py are the component
-    triton/gemm_host
+    device kernel fixed for edge tiles: where M or N is not a whole number of tiles, indices that wrap
+    around are no longer declared contiguous nor written; the original wrote wrong values to the first
+    rows and columns of such shapes, or read past its operands, and faulted at k = 1; shapes of whole
+    tiles give the same bits as before; the launcher reduced to the gfx942 configuration and a given
+    out (trans_c is the caller's); operand checks moved to entry.py and raise ValueError instead of
+    asserting; origami.py is copied as src/origami_select.py, with is_gfx950 from the component
+    triton/gemm_host and the package logger replaced by warnings; triton_knobs_helper.py is the
+    component triton/gemm_host
   license: MIT
   acknowledgement: >-
     upstream header: persistent kernels adapted from tritonBLAS (https://github.com/ROCm/tritonBLAS)

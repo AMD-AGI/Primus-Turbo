@@ -101,8 +101,9 @@ The entries after this section are of `main`; the operators of the branch are in
   in `block16` (`operand_format` in its manifest). How MXFP8 operands are stored, the shape of their scales, alignment,
   packing and unpacking, is defined once, in `primus_turbo/common/operand_format/mx.py`;
   `primus_turbo.common.mxfp8.mx1250_operands_ok` is its `is_block16`.
-- The Triton GEMM Cells share the origami tile ranking and the AMD compiler knob helpers, which each had a copy of
-  (nine and twelve copies), as the component `common/triton/gemm_host`.
+- The Triton GEMM Cells share the AMD compiler knob helpers, which each had a copy of (twelve copies), as the
+  component `common/triton/gemm_host`. Each keeps its own copy of the origami tile selection and Stream-K grid, which
+  are part of its algorithm.
 - The evidence of a Cell counts per architecture, and includes the shapes its harness requires (`REQUIRED`, and
   `REQUIRED_FORMS` for the other forms) for every layout, precision and form it claims; a required shape that a Cell
   does not take is recorded as such. `python -m primus_turbo.kernels evidence` answers per architecture (`-v`: per

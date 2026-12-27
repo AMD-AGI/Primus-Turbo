@@ -28,7 +28,7 @@ owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
 common_deps:
-  - triton/gemm_host   # origami's tile ranking and the scoped AMD compiler knobs
+  - triton/gemm_host   # the scoped AMD compiler knobs, and the architecture of the GPU
 description: >-
   The persistent Triton GEMM of BackendType.TRITON on gfx950, with its launch configuration, origami
   tile selection and compiler knobs. In production: the TRITON backend of turbo.ops.gemm
@@ -44,9 +44,11 @@ provenance:
     - primus_turbo/triton/utils/origami.py
     - primus_turbo/triton/utils/triton_knobs_helper.py
   changes: >-
-    device kernel unchanged; the launcher reduced to the gfx950 configuration and a given out
-    (trans_c is the caller's); operand checks moved to entry.py and raise ValueError instead of
-    asserting; origami.py and triton_knobs_helper.py are the component triton/gemm_host
+    device kernel unchanged; the launcher reduced to the gfx950 configuration and a given out (trans_c
+    is the caller's); operand checks moved to entry.py and raise ValueError instead of asserting;
+    origami.py is copied as src/origami_select.py, with is_gfx950 from the component triton/gemm_host
+    and the package logger replaced by warnings; triton_knobs_helper.py is the component
+    triton/gemm_host
   license: MIT
   acknowledgement: >-
     upstream header: persistent kernels adapted from tritonBLAS (https://github.com/ROCm/tritonBLAS)

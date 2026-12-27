@@ -1,15 +1,13 @@
 owner: turbo-core
 description: >-
-  Host-side helpers of the persistent Triton GEMM kernels on AMD GPUs: origami's analytical ranking of
-  tiles, with a descriptor of the GPU of its own where origami is not installed (origami_select.py), the
-  AMD compiler knobs set for a launch and restored after it (knobs.py), and the architecture of the
-  current GPU (arch.py). Host only; needs torch and triton, and uses origami when it is installed. Which
-  tiles and knobs a kernel launches with is decided in its Cell.
+  Host-side helpers of the persistent Triton GEMM kernels on AMD GPUs: the AMD compiler knobs set for a
+  launch and restored after it (knobs.py), and the architecture of the current GPU (arch.py). Host only;
+  needs torch and triton. Which tiles and knobs a kernel launches with is decided in its Cell, which also
+  keeps its own tile selection.
 provenance:
   kind: migrated
   upstream: AMD-AGI/Primus-Turbo
   revision: 28154a2a
   paths:
-    - primus_turbo/triton/utils/origami.py
     - primus_turbo/triton/utils/triton_knobs_helper.py
   license: MIT
