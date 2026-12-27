@@ -276,6 +276,64 @@ with preserve_delayed_scaling(recipe):     # snapshot
 - `DelayedScalingSnapshot(recipe)` and its `restore()` are the two halves, for a caller that restores more than once from the
   same point.
 
+### FP8 forward weight pre-quantized for an FSDP2 all-gather
+
+With the tensorwise FP8 forward and the MXFP4 backward above, `gemm_fp8` packs its weight `[N, K]` twice per step: the FP8
+rows the forward GEMM reads and the MXFP4 column pack the data gradient reads. After an FSDP2 all-gather of the bf16 weight
+every rank packs the whole weight. `primus_turbo.pytorch.ops.fp8_prequant` lets each rank pack only its shard and gather the
+packs instead (about 1.53 bytes per element against 2 for bf16), so the step does `1 / world` of the packing and no bf16 copy
+of the gathered weight exists. The gathered packs are the full weight's packs bit for bit, and `gemm_fp8` takes the gathered
+weight, an `FP8H16PrequantizedWeight`, where it takes the bf16 weight.
+
+- The weight's FP8 scale is the *current* global amax of the weight, not a delayed one: `fp8_weight_amax(shards, group)` gives
+  it for all weights at once (one fused norm and one all-reduce), once per optimizer step, after the step and before the next
+  forward, on every rank at the same point. It is a collective, so it never runs inside a pre-all-gather hook.
+- `FP8H16ShardPacker(n, k, world, dtype, device)(shard, amax[i:i + 1])` returns what a rank contributes: the FP8 rows (flat),
+  the two column payloads `[K, ns/2]` and `[K, ns/32]` (uint8, gathered along dim 1 with `AllGatherInput(dim=1)`) and the 0-d
+  `scale_inv`. `fp8_h16_shard_unsupported(n, k, world)` says whether a shape can be gathered this way (N and K multiples of 256,
+  shards of whole 32-row MX blocks).
+- FSDP2 calls `fsdp_post_all_gather(out=...)` on every gather after the first of a weight: the buffers are the same, re-filled,
+  and the step's scale is a new value, which `weight.refill(scale_inv)` writes in place. A hook that leaves it out uses the first
+  step's scale on every later step.
+- The weight carries its own scale, so the delayed state of the GEMM is made for the input only,
+  `make_forward_state(recipe, config, device, operands=("input",))`: the weight slot of a state that nothing records into would
+  keep the state on the recipe's waiting list. `gemm_fp8` refuses the other combinations (an input-only state with a bf16
+  weight, a full state with a pre-quantized one).
+- A weight whose payloads change during training (a bf16 shard for some steps, then these packs) needs
+  `primus_turbo.pytorch.dist.reset_fsdp2_gather_layout` at the step the format changes.
+- Needs a torch whose FSDP2 has the `AllGatherInput` records (`torch.distributed.fsdp.experimental`), gfx950, N and K multiples
+  of 256. The weight gradient is a dense bf16 `[N, K]` (no `main_grad`); dense `gemm_fp8` only; torch.compile traceable.
+
+```python
+import torch
+from torch.distributed.fsdp.experimental import AllGatherInput
+from primus_turbo.pytorch.ops.fp8_prequant import FP8H16PrequantizedWeight, FP8H16ShardPacker, fp8_weight_amax
+
+
+class FP8ShardWeight(torch.Tensor):  # the framework's wrapper of one fp32 master shard (the usual dispatch plumbing is left out)
+    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
+        n, k = outer_size
+        packer = FP8H16ShardPacker(n, k, mesh.size(), self._tensor.dtype, self._tensor.device)  # keep it between steps
+        # module.amax is amax[i:i + 1] of the last fp8_weight_amax: a call without it raises
+        fp8, col_q, col_s, scale_inv = packer(self._tensor, module.amax)
+        return [fp8, AllGatherInput(col_q, dim=1), AllGatherInput(col_s, dim=1)], (n, k, mesh.size(), scale_inv)
+
+    def fsdp_post_all_gather(self, outputs, metadata, param_dtype, *, out=None):
+        n, k, world, scale_inv = metadata
+        if out is not None:  # FSDP2 re-fills the buffers of the first gather: the planes are in place, the scale is new
+            out.refill(scale_inv)
+            return None
+        weight = FP8H16PrequantizedWeight.gather(*outputs, scale_inv, n, k, world, param_dtype)
+        return weight, tuple(weight.owned_buffers)
+
+
+# after every optimizer step, before the next forward:
+amax = fp8_weight_amax([m.weight.to_local()._tensor for m in fp8_linears], shard_group)
+for i, m in enumerate(fp8_linears):
+    m.amax = amax[i : i + 1]
+# forward: turbo.ops.gemm_fp8(x, m.weight, trans_b=True, config=config, scaling_state=m.state)
+```
+
 ### Gradient accumulation into `main_grad`
 
 `fuse_bgrad_accum_pattern="megatron"` (`gemm_fp4`, `grouped_gemm_fp4`) and
