@@ -4,11 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``python -m primus_turbo.kernels``: every step of working on a Cell. ``test``, ``run`` and ``bench`` use a GPU.
+"""``python -m primus_turbo.kernels``: inspect, build and validate Cells. ``test``, ``run`` and ``bench`` use a GPU.
 
-new OPERATOR/ARCH/CELL --harness H --backend B --owner TEAM
-                                         the files of a new Cell, to fill in
-check                                  the Cell and component contracts; exit 1 on any violation
+check                                    the Cell and component contracts; exit 1 on any violation
 list [--operator O] [--arch A] [--json]  the Cells found, from their manifests
 evidence [KERNEL_ID ...]                 what each Cell has on record for its current source; exit 1
                                          when an active Cell lacks correctness evidence
@@ -32,7 +30,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import _bench, _build, _cell, _new
+from . import _bench, _build, _cell
 
 
 def _shapes_text(cell):
@@ -244,16 +242,6 @@ def _test_command(args) -> int:
     return subprocess.call(command)
 
 
-def _new_command(args) -> int:
-    path = _new.create(
-        args.root, args.kernel_id, args.harness, args.backend, args.owner, args.layout, args.precision
-    )
-    print(f"{path}: fill in every TODO, then")
-    for step in ("check", f"test {args.kernel_id}", f"bench {args.kernel_id} --record", "evidence"):
-        print(f"    python -m primus_turbo.kernels {step}")
-    return 0
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m primus_turbo.kernels", description=__doc__.split("\n")[0]
@@ -295,13 +283,6 @@ def main(argv=None) -> int:
     benching = commands.add_parser("bench", help="the benchmark of a Cell")
     benching.add_argument("kernel_id")
     _bench.add_arguments(benching)
-    making = commands.add_parser("new", help="the files of a new Cell")
-    making.add_argument("kernel_id", metavar="OPERATOR/ARCH/CELL")
-    making.add_argument("--harness", required=True, help="a module of the operator's _harness/")
-    making.add_argument("--backend", required=True, help="flydsl, triton, hip, ...")
-    making.add_argument("--owner", required=True, help="the team that maintains it, for example llm-team")
-    making.add_argument("--layout", help="default: the first of the harness")
-    making.add_argument("--precision", action="append", help="default: the first of the harness")
     argv = sys.argv[1:] if argv is None else list(argv)
     argv, _, pytest_args = (
         (argv[: argv.index("--")], None, argv[argv.index("--") + 1 :]) if "--" in argv else (argv, None, [])
@@ -316,8 +297,6 @@ def main(argv=None) -> int:
             return _run_command(args)
         if args.command == "test":
             return _test_command(args)
-        if args.command == "new":
-            return _new_command(args)
         if args.command == "bench":
             cell = _cell.by_id(args.kernel_id, args.root)
             command = f"python -m primus_turbo.kernels {' '.join(args.argv)}"

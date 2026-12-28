@@ -16,7 +16,8 @@ are properties of a Cell, never directories.
 | Grouped GEMM: one GEMM per expert, grouped-M and variable-K | [`grouped_gemm/`](grouped_gemm/README.md) |
 | Quantization of the operands of both; its kernels are components, not Cells | [`quantization/`](quantization/README.md) |
 
-`python -m primus_turbo.kernels list` prints the Cells.
+Use `python -m primus_turbo.kernels list --operator <operator>` to find a Cell with the same
+contract. Use its manifest, entry, tests and benchmark as examples. Record your own results.
 
 ## Layout and names
 
@@ -98,7 +99,6 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
 ## Commands
 
 ```bash
-python -m primus_turbo.kernels new OPERATOR/ARCH/CELL --harness H --backend B --owner TEAM   # the files of a new Cell
 python -m primus_turbo.kernels check                 # manifests, layout, dependencies; also in pre-commit and CI
 python -m primus_turbo.kernels list [--operator O] [--arch A] [--json]
 python -m primus_turbo.kernels explain KERNEL_ID FIELD=VALUE ...      # which configuration a shape runs
@@ -114,9 +114,8 @@ and neither times on a GPU that something else keeps busy unless `--allow-busy` 
 then shows. Choose the GPU with `HIP_VISIBLE_DEVICES`. In a container, start it with `--ipc=host` or point
 `PRIMUS_TURBO_GPU_LOCKS` at a directory all of them mount; otherwise it does not see the leases of others.
 
-`check`, `list`, `explain`, `evidence` and `new` need no GPU and no build. Manifest fields are
-defined by the schema and validator in [`_cell.py`](_cell.py), which names what is wrong; the
-existing manifests are the examples.
+`check`, `list`, `explain` and `evidence` need no GPU and no build. Manifest fields are
+defined by the schema and validator in [`_cell.py`](_cell.py), which names what is wrong.
 
 ## Where to go next
 

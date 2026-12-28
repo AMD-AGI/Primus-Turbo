@@ -122,7 +122,7 @@ gemm_nt(a, w, out)                                    # the contract is in the C
 gemm_nt(a, w, out_fp32, write="add")                  # a form the manifest lists in takes
 ```
 
-**Work on a kernel.** `python -m primus_turbo.kernels` is the tool: `list`, `new`, `check`,
+**Work on a kernel.** `python -m primus_turbo.kernels` is the tool: `list`, `check`,
 `explain`, `run`, `test`, `bench`, `evidence`. The table is under
 [Working on a kernel](#working-on-a-kernel).
 
@@ -220,7 +220,7 @@ row begins, without a GPU.
 
 | Step | Command | GPU |
 |---|---|:-:|
-| start a Cell | `python -m primus_turbo.kernels new OPERATOR/ARCH/CELL --harness H --backend B --owner TEAM` | no |
+| find a similar Cell | `python -m primus_turbo.kernels list --operator OPERATOR [--arch ARCH]` | no |
 | static contract | `python -m primus_turbo.kernels check` (also pre-commit and CI) | no |
 | which configuration | `python -m primus_turbo.kernels explain KERNEL_ID FIELD=VALUE ...` | no |
 | one shape | `python -m primus_turbo.kernels run KERNEL_ID FIELD=VALUE ... [--bench]` | yes |

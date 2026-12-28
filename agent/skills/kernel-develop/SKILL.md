@@ -73,10 +73,9 @@ Each step is a question to answer before moving on.
    bug in an existing Cell, or tuning your own within its contract: no, change that Cell. Kernels that only work together: one Cell;
    kernels that are independently replaceable: separate Cells. Do not add a shape branch to an
    existing kernel to avoid creating files, and do not generalize beyond what was asked.
-5. **Implement.** `python -m primus_turbo.kernels new <operator>/<arch>/<cell> --harness <h>
-   --backend <b> --owner <team>` writes the manifest, entry, `supports`, test and benchmark of a
-   Cell that passes `check`; fill in every `TODO`, with a Cell of the same technology beside you. Keep the code isolated, do no work at import, keep state in an explicit context, and
-   have the Cell refuse what is outside its domain
+5. **Implement.** Use an existing Cell with the closest contract and technology as a reference
+   for the manifest, entry, tests and benchmark. Keep the code isolated, do no work at import,
+   keep state in an explicit context, and have the Cell refuse what is outside its domain
    ([rules](../../../primus_turbo/kernels/README.md#rules)).
    - `contract` states what the shape ranges cannot: dtypes, strides, alignment, divisibility,
      stream and synchronization, who creates and releases state, what is refused.
@@ -145,9 +144,9 @@ interleaved run; two `results.jsonl` lines from different days are not a compari
 contract, algorithm or technology is a new Cell. Claims may widen with their tests, never narrow
 for callers. Leave Cells with similar code alone.
 
-**A legacy migration** (a kernel from outside this tree, or from an older branch). `new`, the source
-moved under `src/` unchanged, the backend pointed at the Cell's entry, the old file deleted, records
-made on the GPU. What goes wrong:
+**A legacy migration** (a kernel from outside this tree, or from an older branch). Move the source
+unchanged into the Cell's `src/`, point the backend at the Cell's entry, delete the old file and
+record the results on the GPU. What goes wrong:
 callers other than the dispatcher; behaviour the harness has no word for (accumulation, output
 dtype, views); a "same failures as before" that compared counts, not test names; a small-shape cost
 that large shapes hide; and measuring stale code, so print the revision the GPU machine really

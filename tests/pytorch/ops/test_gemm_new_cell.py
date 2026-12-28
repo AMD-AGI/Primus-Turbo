@@ -6,11 +6,10 @@
 
 """A Kernel Cell for one shape joins the dense GEMM by its directory alone, as ``kernels/gemm/README.md`` says.
 
-In a copy of the package, ``python -m primus_turbo.kernels new`` writes a bf16 NT Cell for gfx1250 that takes M = 128
-only. No other file is touched. A process that imports the copy then calls the GEMM. The architecture is the one thing
-made up, where the hardware is asked (``torch.cuda.get_device_properties``), and the timer, so that the test says which
-kernel is the fastest. On the host the choice is made and not run; with a GPU, the public GEMM runs it: the Cell's code
-is plain PyTorch.
+Add a bf16 NT Cell for gfx1250 that takes only M = 128 to a copy of the package. A fresh process imports
+the copy and calls the GEMM. We fake the architecture (``torch.cuda.get_device_properties``) and the timer
+to control which kernel is fastest. On the host we check the choice; on a GPU the public GEMM also runs
+the Cell's PyTorch entry.
 """
 
 import json
@@ -37,8 +36,9 @@ torch.cuda.get_device_properties = lambda device=None: types.SimpleNamespace(**G
 if not ON_GPU:
     torch.cuda.current_device, torch.cuda.device_count = lambda: 0, lambda: 1
     torch.cuda.synchronize = lambda device=None: None
+else:
+    import primus_turbo.pytorch as turbo
 
-import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.common.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.dispatch._select import dispatch_report, reset_dispatch_report
@@ -126,6 +126,25 @@ seen["verdicts"] = verdicts
 print(json.dumps(seen))
 """
 
+_MANIFEST = """\
+operator: gemm
+arch: gfx1250
+backend: {technology}
+precision: bf16
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - m: 128
+    n: [1, 16384]
+    k: [1, 16384]
+contract: run(a, b, out) overwrites out with a @ b.T for m = 128
+entry: src/entry.py:run
+owner: llm-team
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+"""
+
 _ENTRY = '''"""A stand-in for a kernel tuned for M = 128: the product by PyTorch, and a list of the calls it got."""
 
 import torch
@@ -176,13 +195,13 @@ def test_a_cell_for_one_shape_joins_by_its_directory_alone(tmp_path, where, tech
     before = _files(copy)
 
     new = f"gemm/gfx1250/bf16_nt_m128_{technology}"
-    options = ["--harness", "gemm", "--backend", technology, "--owner", "llm-team"]
-    _python(tmp_path, "-m", "primus_turbo.kernels", "new", new, *options)
-    manifest = copy / "kernels" / new / "manifest.yaml"
-    scaffolded, anything = manifest.read_text(), "{m: [1, 16384], n: [1, 16384], k: [1, 16384]}"
-    assert anything in scaffolded
-    manifest.write_text(scaffolded.replace(anything, "{m: [128, 128], n: [1, 16384], k: [1, 16384]}"))
-    (copy / "kernels" / new / "src" / "entry.py").write_text(_ENTRY)
+    cell = copy / "kernels" / new
+    for directory in ("src", "tests", "benchmark"):
+        (cell / directory).mkdir(parents=True)
+    (cell / "manifest.yaml").write_text(_MANIFEST.format(technology=technology))
+    (cell / "src/entry.py").write_text(_ENTRY)
+    (cell / "tests/test_correctness.py").touch()
+    (cell / "benchmark/bench.py").touch()
     assert kernels.check(copy) == []
 
     seen = json.loads(_python(tmp_path, "-c", _CHILD, new, where).strip().splitlines()[-1])
@@ -222,4 +241,4 @@ def test_a_cell_for_one_shape_joins_by_its_directory_alone(tmp_path, where, tech
 
     after = _files(copy)
     assert all(after[p] == t for p, t in before.items())
-    assert {p for p in after if not p.is_relative_to(copy / "kernels" / new)} == set(before)
+    assert {p for p in after if not p.is_relative_to(cell)} == set(before)

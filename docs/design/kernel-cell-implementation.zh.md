@@ -289,7 +289,7 @@ gfx1250 上 11 个（`generic` 的那个 Cell 在三个架构上各算一次）�
 - [`package_files`][package-files]：算子目录不是 Python 包，打包是按文件列的，新目录要列进去。
 - [`dispatch_import_errors`][dispatch-imports]：现在检查“dispatch 不 import 前端”。改成两条：`kernels/` 不 import `dispatch/` 和前端；`dispatch/` 不 import 前端。
   “依赖只从 Ops 指向 Kernels”由此变成机器检查。
-- [`harness_constants`][harness-constants]：五个词汇常量改从 `contracts/<contract>.py` 读。它的调用方有四处：生产入口、`check`、`evidence`、`new`。
+- [`harness_constants`][harness-constants]：五个词汇常量改从 `contracts/<contract>.py` 读。生产入口、`check` 和 `evidence` 共用这些常量。
 - 文档和 skill 里写到这些文件名或“Harness 里的常量”的：`kernels/README.md`、两个算子的 README、`docs/architecture.md`、
   `docs/operators/gemm.md`、`pytorch/ops/gemm/README.md`，以及 `agent/skills/` 下的 `kernel-develop` 和 `primus-turbo-develop`。
 

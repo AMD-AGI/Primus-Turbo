@@ -66,7 +66,6 @@ Both families have forward and backward in PyTorch; grouped GEMM also has JAX bi
 
 ```bash
 python -m primus_turbo.kernels list                       # list registered kernels
-python -m primus_turbo.kernels new grouped_gemm/gfx950/<kernel> --harness grouped_gemm --backend flydsl --owner <team>
 python -m primus_turbo.kernels check                      # manifests, layout, dependencies: no GPU
 python -m primus_turbo.kernels test  <kernel id>          # its tests, against the reference of its harness
 python -m primus_turbo.kernels bench <kernel id> --record # its benchmark, beside its baselines

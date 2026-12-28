@@ -60,10 +60,11 @@ How a call reaches a kernel, and what each directory is for: [docs/architecture.
 | an operator's arguments or autograd | `primus_turbo/pytorch/ops` | the same |
 | what correct means or how time is measured | `primus_turbo/kernels/<operator>/_harness/`, in a PR of its own | [Kernel Cell rules](primus_turbo/kernels/README.md) |
 
-One kind of change per PR, and one Cell per PR. A new Cell edits nothing outside its directory.
+One kind of change per PR, and one Cell per PR. For a new Cell, use an existing Cell with the
+same contract as a reference. Nothing outside the new directory needs to change.
 
 ```bash
-python -m primus_turbo.kernels new <operator>/<arch>/<cell> --harness <h> --backend <b> --owner <team>
+python -m primus_turbo.kernels list --operator <operator>
 python -m primus_turbo.kernels check
 python -m primus_turbo.kernels test  <kernel id>
 python -m primus_turbo.kernels bench <kernel id> --record

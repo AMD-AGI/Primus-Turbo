@@ -49,15 +49,15 @@ MXFP6 and MXFP4 have no harness, so no Cells yet. A new contract is a PR of its 
 
 ## Adding a Cell
 
+Use a Cell of the same harness as a reference. Only the new directory changes: no list, no dispatcher.
+
 ```bash
-python -m primus_turbo.kernels new gemm/<arch>/<cell> --harness <harness> --backend <technology> --owner <team>
 python -m primus_turbo.kernels check                             # manifest, layout, dependencies; no GPU
 python -m primus_turbo.kernels test  gemm/<arch>/<cell>          # against the harness reference
 python -m primus_turbo.kernels bench gemm/<arch>/<cell> --record # against its baselines; writes results.jsonl
 python -m primus_turbo.kernels evidence gemm/<arch>/<cell>       # whether the record counts for the present code
 ```
 
-- `new` writes the files; fill in every `TODO`. Nothing outside the Cell's directory changes: no list, no dispatcher.
 - `shapes` in the manifest is what you tested. What ranges cannot say, such as an alignment or a packing limit, goes in
   `supports`. The entry raises `ValueError` for the rest and never calls another kernel.
 - Test the ends of the claimed ranges and the sizes around each tile. Benchmark the shapes the kernel is for, against

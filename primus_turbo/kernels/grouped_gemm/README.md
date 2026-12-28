@@ -82,10 +82,10 @@ prints the row and the launch configuration; with `m=FIRST:LAST` it prints where
 ## Developing and validating
 
 Start with the [kernel-develop](../../../agent/skills/kernel-develop/SKILL.md) skill and the
-[rules](../README.md#rules). For one Cell, on a GPU of its architecture:
+[rules](../README.md#rules). Use an existing Cell of the same family (grouped-M or variable-K)
+as a reference. To validate the new Cell on its target architecture:
 
 ```bash
-python -m primus_turbo.kernels new grouped_gemm/<arch>/<cell> --harness <harness> --backend <backend> --owner <team>
 python -m primus_turbo.kernels check
 python -m primus_turbo.kernels test  grouped_gemm/<arch>/<cell>
 python -m primus_turbo.kernels run   grouped_gemm/<arch>/<cell> g=32 m=16384 n=6144 k=6144 --bench   # one shape

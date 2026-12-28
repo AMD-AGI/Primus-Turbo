@@ -95,7 +95,7 @@ The entries after this section are of `main`; the operators of the branch are in
   beyond their harness is now in the harnesses, so it is checked and recorded as the rest: the layout TT, adding into
   `out`, an output of another dtype, E5M2 operands and one of each format, and the `[n, m]` output of the blockwise
   FP8 GEMM. A harness that states its `OPERANDS` holds its Cells to that signature in `python -m primus_turbo.kernels
-  check`; `python -m primus_turbo.kernels new` writes it.
+  check`.
 - The harness `gemm_mxfp8_blocked` is gone: the MXFP8 Cell of gfx1250 is a Cell of `gemm_mxfp8` that reads its operands
   in `block16` (`operand_format` in its manifest). How MXFP8 operands are stored, the shape of their scales, alignment,
   packing and unpacking, is defined once, in `primus_turbo/common/operand_format/mx.py`.

@@ -2246,27 +2246,8 @@ def test_what_hipify_writes_beside_a_source_is_not_part_of_the_cell(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# new / test / bench: the commands of a Cell's life
+# test / bench
 # ---------------------------------------------------------------------------
-
-
-def test_new_writes_a_cell_that_passes_the_check(tmp_path, capsys):
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", HARNESS)
-    args = ["--harness", "gemm", "--backend", "flydsl", "--owner", "llm-team"]
-    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/bf16_nt_demo_flydsl", *args]) == 0
-    assert "fill in every TODO" in capsys.readouterr().out
-    assert _cell.check(tmp_path) == []
-    cell = _cell.by_id("gemm/gfx950/bf16_nt_demo_flydsl", tmp_path)
-    assert (cell.layouts, cell.precisions, cell.owner) == (["NT"], ["bf16"], "llm-team")
-    assert sorted(cell.shapes[0]) == ["k", "m", "n"]
-    for name in ("src/entry.py", "src/supports.py", "tests/test_correctness.py", "benchmark/bench.py"):
-        compile((cell.path / name).read_text(), name, "exec")
-    # a second time, another harness, a layout the harness does not have: refused, nothing written
-    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/bf16_nt_demo_flydsl", *args]) == 2
-    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/other", "--harness", "nope", *args[2:]]) == 2
-    assert main(["--root", str(tmp_path), "new", "gemm/gfx950/other", *args, "--layout", "TT"]) == 2
-    assert not (tmp_path / "kernels/gemm/gfx950/other").exists()
-    assert "it has ['gemm']" in capsys.readouterr().err
 
 
 def test_the_test_command_runs_pytest_on_the_named_cells(tmp_path, monkeypatch):
