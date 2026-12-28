@@ -271,7 +271,9 @@ def fused_mega_moe(
     )
 
 
-def _wgrad_accum_ok(w: torch.Tensor, pattern: Optional[str], needs_grad: bool, supported=None, allow_fp32=False) -> bool:
+def _wgrad_accum_ok(
+    w: torch.Tensor, pattern: Optional[str], needs_grad: bool, supported=None, allow_fp32=False
+) -> bool:
     """Whether this op's wgrad can accumulate straight into ``w.main_grad``. ``supported(w)``: whether
     the wgrad kernel can (default: the bf16 gfx1250 variable-K's check)."""
     if pattern is None or not needs_grad or not is_gfx1250():
@@ -308,7 +310,10 @@ def _wgrad_accum_target(segs, pattern: Optional[str], needs_grad, supported=None
     Checked BEFORE ``_setup_fused_grad_accum``, which marks the weight as already accumulated as a
     side effect: marking a weight whose gradient then takes the ordinary path would drop it.
     """
-    if not all(_wgrad_accum_ok(w, pattern, n, supported, allow_fp32 and len(segs) == 1) for w, n in zip(segs, needs_grad)):
+    if not all(
+        _wgrad_accum_ok(w, pattern, n, supported, allow_fp32 and len(segs) == 1)
+        for w, n in zip(segs, needs_grad)
+    ):
         return None
     main_grads = [_setup_fused_grad_accum(w, pattern)[1] for w in segs]
     return main_grads[0] if len(segs) == 1 else main_grads
@@ -366,7 +371,9 @@ class FusedMegaMoEStage1Function(torch.autograd.Function):
                 ctx.num_topk = topk_idx.shape[-1]
                 ctx.topk_idx = topk_idx
                 needs = (ctx.needs_input_grad[3], *ctx.needs_input_grad[8:])
-                ctx.w1_main_grad = _wgrad_accum_target(segs, fuse_wgrad_accum_pattern, needs, allow_fp32=wgrad_accum_fp32)
+                ctx.w1_main_grad = _wgrad_accum_target(
+                    segs, fuse_wgrad_accum_pattern, needs, allow_fp32=wgrad_accum_fp32
+                )
                 ctx.save_for_backward(x, *segs)
             # handle tensors are non-differentiable index/table tensors
             ctx.mark_non_differentiable(*handle)
@@ -641,7 +648,15 @@ def fused_mega_moe_stage1(
     """
     segs = _weight_segments(w1, "w1")
     l1_out, dispatch_weights, *handle = FusedMegaMoEStage1Function.apply(
-        x, topk_idx, topk_weights, segs[0], group, fuse_wgrad_accum_pattern, wgrad_accum_fp32, prologue, *segs[1:]
+        x,
+        topk_idx,
+        topk_weights,
+        segs[0],
+        group,
+        fuse_wgrad_accum_pattern,
+        wgrad_accum_fp32,
+        prologue,
+        *segs[1:],
     )
     return l1_out, dispatch_weights, DispatchHandle(*handle)
 

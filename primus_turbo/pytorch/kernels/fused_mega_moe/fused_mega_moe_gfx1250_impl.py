@@ -313,8 +313,6 @@ def stage1_backward(
     return dx, grad_topk_weights, dW1
 
 
-
-
 # backward launch: rows per tile capped so a tile stays near 4096 elements, programs per CU for the dw partials
 _BWD_TILE_ELEMS = 4096
 _MAX_BWD_ROWS = 4
