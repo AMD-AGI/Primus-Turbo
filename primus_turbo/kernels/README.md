@@ -55,7 +55,8 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
 4. **A fixed contract.** A different contract, algorithm or technology is a new Cell. Claims
    (shapes, precisions) may widen when the tests do; they do not narrow.
 5. **Honest claims.** Claim what the tests cover. `shapes` only preselects candidates; `supports`
-   answers for what ranges cannot say, and the kernel refuses everything else. It never computes a
+   answers for what ranges cannot say (its request names the architecture where it is known, for a generic Cell
+   whose limits differ by architecture), and the kernel refuses everything else. It never computes a
    wrong result and never passes the call to another kernel.
 6. **Its own evidence.** Each Cell is checked against a reference that shares no code with a kernel,
    and timed with its baselines in one run, by the one driver ([`_bench.py`](_bench.py)): a

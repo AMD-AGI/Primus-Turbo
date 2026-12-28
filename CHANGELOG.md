@@ -270,6 +270,24 @@ The entries after this section are of `main`; the operators of the branch are in
   leaves padding between them (the library backend computed such calls wrong); on an architecture other than gfx942,
   gfx950 and gfx1250 no library runs the bf16 grouped GEMM; the kernel IDs are the Cells'. The FP8 grouped libraries
   stay backends until their harnesses exist.
+- The grouped GEMM of FP8 scaled per tensor or per row has harnesses, split by the granularity of the scales as the
+  dense GEMM's are: `grouped_gemm_fp8_tensorwise`, `grouped_gemm_fp8_rowwise` (grouped-M, NT and NN; `out` bf16 or
+  fp16, `cap_cu`) and their `_variable_k` counterparts (TN; `write`, `out` up to fp32, `trans_c`, `cap_cu`), with
+  what they share in `_harness/_fp8.py`. Its libraries are Cells of them: `grouped_gemm/generic/fp8_tensorwise_grouped_m_ck`,
+  `fp8_rowwise_grouped_m_ck`, `fp8_tensorwise_variable_k_ck`, `fp8_rowwise_variable_k_ck` (gfx942, gfx950;
+  `cap_cu`; `requires: [ck]`), `fp8_tensorwise_grouped_m_hipblaslt` and `fp8_tensorwise_variable_k_hipblaslt`
+  (gfx942, gfx950, gfx1250; they synchronize and take no `cap_cu`; the variable-K one adds into `out`, writes fp32,
+  takes `trans_c` and gathers the rows of the groups where `group_offs` leaves padding). The CK and HIPBLASLT backends
+  of `grouped_gemm_fp8` run Cells only; `dispatch/grouped_gemm/_fp8.py` words a call for the harness of its scales
+  (`HARNESS`; `GROUPED_M_FP8` and `VARIABLE_K_FP8` replace `GROUPED_M_MX` and `VARIABLE_K_MX`), and
+  `kernels/grouped_gemm/libraries/` is gone. Behaviour: the kernel IDs are the Cells'; on an architecture other than
+  gfx942, gfx950 and gfx1250 no library runs the FP8 grouped GEMM; on gfx950 CK computed the FP8 grouped GEMM wrong
+  (other values from run to run) unless n and k (grouped-M) or the columns of out (variable-K) are multiples of 128,
+  so its Cells refuse those shapes there (`supports`, and the entry): hipBLASLt runs them per tensor, and a call per
+  row raises instead of returning a wrong result. The request a `supports` function receives names the architecture
+  where it is known (`kernels.request(..., arch=)`), for a generic Cell whose limits differ by architecture. An fp16
+  or fp32 output of these harnesses is held to an absolute bound of 1/256 of its group's rms, as the MXFP8 weight
+  gradient is (hipBLASLt on gfx1250 errs by up to 1/500 of it over a long group).
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

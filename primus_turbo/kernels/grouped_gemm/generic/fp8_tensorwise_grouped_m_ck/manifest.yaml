@@ -1,0 +1,41 @@
+operator: grouped_gemm
+harness: grouped_gemm_fp8_tensorwise
+arch: generic
+archs: [gfx942, gfx950]
+backend: ck
+precision: [fp8_e4m3, fp8_e5m2, fp8_e5m2xe4m3, fp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN]
+shapes:
+  - {g: [1, 1048576], m: [1, 2147483647], n: [1, 2147483647], k: [1, 2147483647]}
+contract: >-
+  run(a, a_scale_inv, b, b_scale_inv, group_offs, out, *, layout, cap_cu=0) -> None, the entry of
+  grouped_gemm/_harness/grouped_gemm_fp8_tensorwise.py: contiguous FP8 a [m, k] and b [g, n, k] (NT) or [g, k, n]
+  (NN), float32 scales of one element each, out [m, n] bfloat16 or float16, on one GPU, group_offs int64 [g + 1].
+  Computed by Composable Kernel through the launcher the package builds at install with PRIMUS_TURBO_BUILD_CK
+  (torch.ops.primus_turbo_cpp_extension.ck_grouped_gemm_fp8), on at most cap_cu CUs when it is above 0; its result,
+  a new tensor, is copied into out. Enqueued on torch's current stream, not synchronized. Raises ValueError, writing
+  nothing, for what is outside this; the shapes CK computes wrong on gfx950 are refused by supports.
+entry: src/entry.py:run
+supports: src/supports.py:supports
+takes:
+  out: [bf16, fp16]
+  cap_cu: [false, true]
+requires: [ck]
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  Composable Kernel's grouped-M GEMM of FP8 operands with per-tensor scales, as a Cell: the CK backend of the
+  grouped GEMM runs it (dispatch/grouped_gemm/policies). It builds nothing: it calls the launcher the package
+  compiles at install, and needs a package built with CK (requires).
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 3dc486f5
+  upstream_paths: [primus_turbo/kernels/grouped_gemm/libraries/ck.py]
+  changes: >-
+    the FP8 library backend of Composable Kernel, scaled per tensor, becomes a Cell of the harness
+    grouped_gemm_fp8_tensorwise: its forms are the manifest's takes, its admission the manifest; the launcher and
+    its arguments are unchanged.

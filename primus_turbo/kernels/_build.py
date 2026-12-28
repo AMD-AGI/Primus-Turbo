@@ -495,11 +495,13 @@ def _words(root, operator, harness):
     return constants or {}
 
 
-def request(cell, shape, layout=None, precision=None, contiguous=True, form=None):
+def request(cell, shape, layout=None, precision=None, contiguous=True, form=None, arch=None):
     """One call without its data, as a Cell's ``supports`` function receives it: the layout, the precision, the shape
     fields, whether the operands are contiguous, and every field of the harness's ``TAKES``, the default for those
-    ``form`` leaves out. ``layout`` and ``precision`` default to the Cell's first. ``ValueError`` for a call that the
-    words of the contract do not describe; what else a harness requires of its inputs, its ``check`` says."""
+    ``form`` leaves out; ``arch``, the architecture of the GPU it runs on, where it is known, for a generic Cell whose
+    limits differ from one architecture to another (a ``supports`` function holds a call without it to all of them).
+    ``layout`` and ``precision`` default to the Cell's first. ``ValueError`` for a call that the words of the contract
+    do not describe; what else a harness requires of its inputs, its ``check`` says."""
     if isinstance(cell, str):
         cell = _cell.by_id(cell)
     words = _words(cell.root, cell.operator, cell.harness)
@@ -518,7 +520,7 @@ def request(cell, shape, layout=None, precision=None, contiguous=True, form=None
             raise ValueError(f"no form {field}={value!r}; the forms are {takes}")
     defaults = {field: values[0] for field, values in takes.items()}
     call = {"layout": layout, "precision": precision, **shape, "contiguous": bool(contiguous)}
-    return {**call, **defaults, **form}
+    return {**call, **defaults, **form, **({"arch": arch} if arch is not None else {})}
 
 
 def accepts(cell, request):

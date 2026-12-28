@@ -6,7 +6,8 @@
 
 """The Kernel Cells of the grouped GEMM, bf16 / fp16: the words of a call are its contract's
 (``contracts/_grouped.py``), and here is how a call runs a Cell and what a tuned winner is remembered by; the MXFP8 one
-is in ``_fp8.py``. Which Cell a backend runs by default is in ``policies/``. How Cells are selected, timed,
+is in ``_fp8.py``. Which Cell a backend runs by default is in ``policies/``; the libraries' kernels are Cells
+too. How Cells are selected, timed,
 pinned and run is the same for every operator: ``primus_turbo/dispatch/_cells.py``."""
 
 from typing import Optional, Tuple
@@ -28,7 +29,6 @@ from primus_turbo.kernels.grouped_gemm.contracts._grouped import (
     grouped_m_meta,
     variable_k_meta,
 )
-from primus_turbo.kernels.grouped_gemm.libraries import computes
 
 __all__ = ["GROUPED_M", "VARIABLE_K", "GroupedCells", "grouped_m_signature", "int64", "signature"]
 
@@ -48,9 +48,6 @@ class GroupedCells(Cells):
 
     def default_backend(self, arch: str, harness: str) -> Optional[BackendType]:
         return policies.of(arch).backend.get(harness)
-
-    def library(self, technology: str, arch: str, harness: str) -> bool:
-        return computes(arch, technology, harness)
 
 
 class _GroupedMCells(GroupedCells):

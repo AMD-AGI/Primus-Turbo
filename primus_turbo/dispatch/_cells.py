@@ -285,7 +285,7 @@ def _supported(kernel_id: str, call: Call) -> bool:
 
     cell = _cell(kernel_id)
     request = kernels.request(
-        cell, dict(call.shape), call.layout, call.precision, call.contiguous, dict(call.form)
+        cell, dict(call.shape), call.layout, call.precision, call.contiguous, dict(call.form), call.arch
     )
     return kernels.accepts(cell, request)
 
@@ -311,7 +311,11 @@ def _taken_above(kernel_id: str, call: Call) -> bool:
     if fn is None:
         return True
     return bool(
-        fn(kernels.request(cell, shape, call.layout, call.precision, call.contiguous, dict(call.form)))
+        fn(
+            kernels.request(
+                cell, shape, call.layout, call.precision, call.contiguous, dict(call.form), call.arch
+            )
+        )
     )
 
 

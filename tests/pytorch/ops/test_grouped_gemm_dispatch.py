@@ -14,15 +14,11 @@ import pytest
 import torch
 
 from primus_turbo.common.device import arch_of
-from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3
 from primus_turbo.dispatch import _cells as dispatch_cells
 from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_fp8
 from primus_turbo.dispatch.grouped_gemm import api as dispatch
 from primus_turbo.dispatch.grouped_gemm import policies
 from primus_turbo.kernels import _build, discover
-from primus_turbo.kernels.grouped_gemm import libraries
-from primus_turbo.kernels.grouped_gemm.libraries import ck as ck_lib
-from primus_turbo.kernels.grouped_gemm.libraries import hipblaslt as hipblaslt_lib
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -41,11 +37,10 @@ needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GP
 
 @pytest.fixture
 def arch(monkeypatch):
-    """Sets the architecture the dispatch and the libraries see, with the CK kernels built (``ck``), for the library
-    backends and for the Cells that require CK."""
+    """Sets the architecture the dispatch sees, with the CK kernels built (``ck``) for the Cells that require CK."""
 
     def fake(name, ck=True):
-        for module in (dispatch, dispatch_fp8, libraries, ck_lib, hipblaslt_lib):
+        for module in (dispatch, dispatch_fp8):
             for attr, value in (("arch_of", lambda index=None: name), ("build_ck", lambda: ck)):
                 if hasattr(module, attr):
                     monkeypatch.setattr(module, attr, value)
@@ -97,9 +92,17 @@ def test_every_default_cell_exists():
     assert archs == ["gfx1250", "gfx942", "gfx950"]
     bf16 = {("grouped_gemm", "NT"), ("grouped_gemm", "NN"), ("grouped_gemm_variable_k", "TN")}
     mxfp8 = {("grouped_gemm_mxfp8", "NT"), ("grouped_gemm_mxfp8_variable_k", "NT")}
+    tensorwise = {
+        (f"grouped_gemm_fp8_tensorwise{k}", layout)
+        for k, layout in (("", "NT"), ("", "NN"), ("_variable_k", "TN"))
+    }
+    rowwise = {
+        (c.replace("tensorwise", "rowwise"), layout) for c, layout in tensorwise
+    }  # CK's alone: no gfx1250
     for arch_name in archs:
         here = policies.of(arch_name)
-        want = bf16 if arch_name == "gfx942" else bf16 | mxfp8  # no MXFP8 GEMM on gfx942
+        want = bf16 | tensorwise
+        want |= rowwise if arch_name == "gfx942" else mxfp8 | (rowwise if arch_name == "gfx950" else set())
         assert {(c, layout) for _, c, layout in here.cells} == want
         for technology, contract, layout in here.cells:
             kernel_id, _ = policies.cell(arch_name, technology, contract, layout)
@@ -114,39 +117,27 @@ def test_every_default_cell_exists():
     "name, ck", [("gfx942", True), ("gfx950", True), ("gfx1250", False), ("gfx90a", True)]
 )
 def test_where_the_libraries_run(arch, name, ck):
-    """Where a library computes the bf16 / fp16 calls is the architectures of its Cells: CK's have no gfx1250, hipBLASLt's
-    list all three; an architecture without them has none. The FP8 calls, libraries still, are data
-    (``kernels/grouped_gemm/libraries``): CK has no gfx1250 kernels, and the common table holds elsewhere."""
+    """Where a library computes a call is the architectures of its Cells: CK's have no gfx1250, hipBLASLt's list
+    all three; an architecture without them has none. The default of FP8 scaled per tensor or per row follows: CK
+    where its Cell loads and the call does not accumulate, else hipBLASLt."""
     arch(name)
     known = name in ("gfx942", "gfx950", "gfx1250")
-    for kernel_id in ("grouped_gemm/generic/bf16_grouped_m_ck", "grouped_gemm/generic/bf16_variable_k_ck"):
-        assert (name in dispatch_cells.cell_of(kernel_id).archs) is (ck and known)
-    for kernel_id in (
-        "grouped_gemm/generic/bf16_grouped_m_hipblaslt",
-        "grouped_gemm/generic/bf16_variable_k_hipblaslt",
-    ):
-        assert (name in dispatch_cells.cell_of(kernel_id).archs) is known
-    a, b, lens, offs = _operands()
-    w = torch.zeros(4, 192, 128, dtype=BF16)
-    m = dict(a=a, b=w, group_lens=lens, group_offs=offs, trans_a=False, trans_b=True, num_cu=None)
-    k = dict(
-        a=a, b=b, group_lens=lens, group_offs=offs, trans_a=True, trans_b=False, trans_c=False, num_cu=None
-    )
-
-    q = torch.zeros(256, 128, dtype=float8_e4m3)
-    fp8 = dict(a_scales=torch.ones(1), b_scales=torch.ones(1), out_dtype=BF16)
-    fp8.update(granularity=ScalingGranularity.TENSORWISE)
-    fm = {**m, **fp8, "a": q, "b": w.to(float8_e4m3)}
-    fk = {**k, **fp8, "a": q, "b": torch.zeros(256, 192, dtype=float8_e4m3)}
-    assert dispatch_fp8.GroupedGEMMFP8CKBackend.can_handle(**fm) is ck
-    assert dispatch_fp8.GroupedGEMMFP8VariableKCKBackend.can_handle(**fk) is ck
-    assert dispatch_fp8.GroupedGEMMFP8HipblasltBackend.can_handle(**fm)
-    assert dispatch_fp8.GroupedGEMMFP8VariableKHipblasltBackend.can_handle(**fk)
-    want = "CK" if ck else "HIPBLASLT"
-    assert (
-        dispatch_fp8._default(a, "grouped_gemm_mxfp8", "grouped_gemm_fp8", fp8["granularity"]).backend.name
-        == want
-    )
+    ck_cells = ["bf16_grouped_m_ck", "bf16_variable_k_ck"]
+    ck_cells += [
+        f"fp8_{s}_{sig}_ck" for s in ("tensorwise", "rowwise") for sig in ("grouped_m", "variable_k")
+    ]
+    for name_ in ck_cells:
+        assert (name in dispatch_cells.cell_of(f"grouped_gemm/generic/{name_}").archs) is (ck and known)
+    hipblaslt_cells = ["bf16_grouped_m_hipblaslt", "bf16_variable_k_hipblaslt"]
+    hipblaslt_cells += ["fp8_tensorwise_grouped_m_hipblaslt", "fp8_tensorwise_variable_k_hipblaslt"]
+    for name_ in hipblaslt_cells:
+        assert (name in dispatch_cells.cell_of(f"grouped_gemm/generic/{name_}").archs) is known
+    a = _operands()[0]
+    want = "CK" if ck and known else "HIPBLASLT"
+    for harness in ("grouped_gemm_fp8_tensorwise", "grouped_gemm_fp8_rowwise"):
+        assert dispatch_fp8._default(a, harness).backend.name == want
+        assert dispatch_fp8._default(a, f"{harness}_variable_k").backend.name == want
+        assert dispatch_fp8._default(a, f"{harness}_variable_k", accumulate=True).backend.name == "HIPBLASLT"
 
 
 @pytest.mark.parametrize("name, prefers", [("gfx942", False), ("gfx950", False), ("gfx1250", True)])

@@ -1,0 +1,40 @@
+operator: grouped_gemm
+harness: grouped_gemm_fp8_tensorwise
+arch: generic
+archs: [gfx942, gfx950, gfx1250]
+backend: hipblaslt
+precision: [fp8_e4m3, fp8_e5m2, fp8_e5m2xe4m3, fp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN]
+shapes:
+  - {g: [1, 1048576], m: [1, 2147483647], n: [1, 2147483647], k: [1, 2147483647]}
+contract: >-
+  run(a, a_scale_inv, b, b_scale_inv, group_offs, out, *, layout) -> None, the entry of
+  grouped_gemm/_harness/grouped_gemm_fp8_tensorwise.py: contiguous FP8 a [m, k] and b [g, n, k] (NT) or [g, k, n]
+  (NN), float32 scales of one element each, out [m, n] bfloat16 or float16, on one GPU, group_offs int64 [g + 1].
+  Computed by hipBLASLt, one GEMM per group, into out, through the launcher the package builds at install
+  (torch.ops.primus_turbo_cpp_extension.hipblaslt_grouped_gemm_fp8). It synchronizes, which the harness otherwise
+  rules out: the launcher reads the group lengths on the host and waits for torch's current stream first, so it
+  cannot be captured in a graph. It runs on every CU: no cap_cu. Raises ValueError, writing nothing, for what is
+  outside this.
+entry: src/entry.py:run
+takes:
+  out: [bf16, fp16]
+requires: [hipblaslt]
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  hipBLASLt's grouped-M GEMM of FP8 operands with per-tensor scales, as a Cell: the HIPBLASLT backend of the grouped
+  GEMM runs it (dispatch/grouped_gemm/policies). It builds nothing: it calls the launcher the package compiles at
+  install, and needs the system's hipBLASLt (requires).
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 3dc486f5
+  upstream_paths: [primus_turbo/kernels/grouped_gemm/libraries/hipblaslt.py]
+  changes: >-
+    the FP8 library backend of hipBLASLt, scaled per tensor, becomes a Cell of the harness
+    grouped_gemm_fp8_tensorwise: its forms are the manifest's takes, its admission the manifest; the launcher and
+    its arguments are unchanged.
