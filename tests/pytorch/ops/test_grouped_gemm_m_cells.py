@@ -46,10 +46,6 @@ def default_cell(layout):
     return found[0]
 
 
-def takes_cap_cu(kernel_id):
-    return True in dispatch_cells.cell_of(kernel_id).takes.get("cap_cu", ())
-
-
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
     monkeypatch.delenv("PRIMUS_TURBO_KERNEL_CELLS", raising=False)
@@ -118,12 +114,13 @@ def _said(trans_b=True, **change):
 
 
 def test_the_wording_of_a_call():
-    """NT or NN by the layout of ``b``, with ``cap_cu`` when the CUs are limited. Operands that are not contiguous are
-    copied first; a call without rows is worded with one, and no Cell is called for it."""
+    """NT or NN by the layout of ``b``; a limit of the CUs is a hint, worded with ``cap_cu`` first and then without.
+    Operands that are not contiguous are copied first; a call without rows is worded with one, and no Cell is called
+    for it."""
     a, b, _, offs = operands()
     assert _said() == [("NT", SHAPE, "", True)]
     assert _said(trans_b=False) == [("NN", SHAPE, "", True)]
-    assert _said(num_cu=32) == [("NT", SHAPE, "cap_cu", True)]
+    assert _said(num_cu=32) == [("NT", SHAPE, "cap_cu", True), ("NT", SHAPE, "", True)]
     every = torch.cuda.get_device_properties(0).multi_processor_count
     assert _said(num_cu=every) == [("NT", SHAPE, "", True)]  # all of them is no limit
     assert _said(a=torch.cat([a, a], dim=1)[:, : SHAPE["k"]]) == [("NT", SHAPE, "", True)]
@@ -146,13 +143,14 @@ def test_the_default_cell_runs_a_call(trans_b):
     assert [(r["source"], r["backend"], r["kernel"]) for r in rows()] == [("default", "FLYDSL", kernel)]
 
 
-def test_a_limit_of_the_cus_goes_to_a_kernel_that_honours_it():
-    """The default Cell where it takes ``cap_cu``, the library otherwise: a limit is never ignored."""
+def test_a_limit_of_the_cus_is_a_hint_to_the_default_cell():
+    """``num_cu`` is a hint: the default Cell runs the call, within the limit where it takes ``cap_cu``, ignoring it
+    where it does not."""
     kernel = default_cell("NT")
     a, b, lens, offs = operands()
     close(dispatch.grouped_gemm(a, b, lens, offs, True, num_cu=32), reference(a, b, offs, True))
     (row,) = rows()
-    assert (row["kernel"] == kernel) is takes_cap_cu(kernel)
+    assert row["kernel"] == kernel
 
 
 def test_operands_without_rows_call_no_kernel():
@@ -178,7 +176,7 @@ def test_a_pinned_cell_runs_the_calls_of_its_harness(timings, trans_b):
     assert timings == []
 
 
-@pytest.mark.parametrize("case", ["layout", "arch", "schedule", "cap_cu"])
+@pytest.mark.parametrize("case", ["layout", "arch", "schedule"])
 def test_a_pinned_cell_that_cannot_run_the_call_raises_with_the_reason(case):
     nt = default_cell("NT")
     other = "gfx950" if ARCH == "gfx1250" else "gfx1250"
@@ -187,10 +185,7 @@ def test_a_pinned_cell_that_cannot_run_the_call_raises_with_the_reason(case):
         "layout": (nt, {"trans_b": False}, "the call is NN"),
         "arch": (elsewhere, {}, f"it is for {other}, this GPU is {ARCH}"),
         "schedule": (nt, {"schedule": "work_steal"}, "it has no schedule 'work_steal'"),
-        "cap_cu": (nt, {"num_cu": 32}, "it does not take cap_cu=True"),
     }[case]
-    if case == "cap_cu" and takes_cap_cu(nt):
-        pytest.skip(f"{nt} takes cap_cu")
     GlobalBackendManager.set_grouped_gemm_backend(kernel=kernel, precision=BF16)
     call = dict(trans_b=True, num_cu=None, schedule="static")
     call.update(change)

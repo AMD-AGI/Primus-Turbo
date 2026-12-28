@@ -255,6 +255,21 @@ The entries after this section are of `main`; the operators of the branch are in
   blockwise always, tensorwise and rowwise at k = 64 on gfx942) or a blockwise `trans_c` (exchanging the operands
   paired the 128x128 scale blocks of b with the rows of the output); hipBLASLt or Triton takes those; a CK call writes
   into `out` with one more copy.
+- The grouped GEMM's bf16 / fp16 libraries are Cells too: `grouped_gemm/generic/bf16_grouped_m_ck` and
+  `bf16_variable_k_ck` (gfx942, gfx950; `cap_cu`; `requires: [ck]`), `bf16_grouped_m_hipblaslt` and
+  `bf16_variable_k_hipblaslt` (gfx942, gfx950, gfx1250; the variable-K one adds into `out`, writes fp32 and takes
+  `trans_c`; `requires: [hipblaslt]`). hipBLASLt's say what they do: they synchronize (the launcher reads the group
+  lengths on the host), which the grouped harnesses allow a library's Cell to say, and they take no `cap_cu` (it runs
+  on every CU). The CK and HIPBLASLT backends of the grouped GEMM run Cells only, by default these
+  (`dispatch/grouped_gemm/policies`: `library_cells`, and a `gfx942.py`); CK is the library default where its Cell
+  loads and the call does not accumulate. Behaviour: the CK work-stealing schedule is dropped, `schedule="work_steal"`
+  raises `ValueError` (every Cell refuses it, with the reason); `num_cu` is a hint, as the public API says: a call
+  with a CU limit is worded with `cap_cu` first and without it after, so a Cell that honours the limit runs it where
+  the backend has one, and another one runs it ignoring the limit (hipBLASLt, or on gfx1250 the default FlyDSL Cell,
+  which ran on hipBLASLt before); hipBLASLt's variable-K Cell gathers the rows of the groups first where `group_offs`
+  leaves padding between them (the library backend computed such calls wrong); on an architecture other than gfx942,
+  gfx950 and gfx1250 no library runs the bf16 grouped GEMM; the kernel IDs are the Cells'. The FP8 grouped libraries
+  stay backends until their harnesses exist.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

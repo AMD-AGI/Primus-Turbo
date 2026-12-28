@@ -383,161 +383,19 @@ def test_grouped_gemm_empty_groups_match_reference(group_lens_list, trans_b, bac
 
 
 # ---------------------------------------------------------------------------
-# Work-stealing tests
+# The work-stealing schedule
 #
-# ``schedule="work_steal"`` enables the work-stealing kernel of the CK backend, the only one that has one. The
-# tests use the public API end-to-end (forward + backward via autograd).
+# CK's work-stealing kernels are not a Kernel Cell: ``schedule="work_steal"`` is refused, by name.
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("B, M, N, K", [(4, 4096, 2048, 1536), (8, 1024, 4096, 7168), (8, 4096, 2048, 1536)])
-@pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("trans_b", [True, False])
-@pytest.mark.parametrize("backend", [BackendType.CK])
-def test_grouped_gemm_schedule_work_steal(B, M, N, K, dtype, trans_b, backend):
-    """``schedule="work_steal"`` on each WS-capable backend matches the static
-    path bit-for-bit for forward and backward (per-tile accumulator order is
-    identical to the static schedule; there is no cross-tile reduction)."""
-    # CK WS is gfx950-only (see GroupedGEMMCKBackend.can_handle): the kernel
-    # body is stubbed out on gfx942 due to the 64 KB LDS budget, and the
-    # backend advertises unsupported so the dispatcher raises. Skip the
-    # combination on non-gfx950 hardware.
-    if backend is BackendType.CK and get_device_compute_capability() != (9, 5):
-        pytest.skip("CK schedule='work_steal' is gfx950-only (LDS budget)")
-
-    seed = 42
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-
-    GlobalBackendManager.set_grouped_gemm_backend(backend)
-    GlobalBackendManager.set_auto_tune(False)
-
-    device = "cuda"
-    group_lens = generate_grouped_gemm_group_lens(B, M, balance=False).to(device)
-
-    b_shape = (B, N, K) if trans_b else (B, K, N)
-    a0 = torch.randn((B * M, K), dtype=torch.float32, device=device).to(dtype)
-    b0 = torch.randn(b_shape, dtype=torch.float32, device=device).to(dtype)
-
-    # Static reference
-    a_ref = a0.clone().requires_grad_(True)
-    b_ref = b0.clone().requires_grad_(True)
-    out_ref = grouped_gemm(a_ref, b_ref, group_lens, trans_b=trans_b, schedule="static")
-    grad_out = torch.randn_like(out_ref)
-    out_ref.backward(grad_out)
-
-    # Work-stealing
-    a_ws = a0.clone().requires_grad_(True)
-    b_ws = b0.clone().requires_grad_(True)
-    out_ws = grouped_gemm(a_ws, b_ws, group_lens, trans_b=trans_b, schedule="work_steal")
-    out_ws.backward(grad_out)
-
-    torch.testing.assert_close(out_ref, out_ws, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(a_ref.grad, a_ws.grad, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(b_ref.grad, b_ws.grad, rtol=0.0, atol=0.0)
-
-    GlobalBackendManager.reset()
-
-
-@pytest.mark.parametrize("backend", [BackendType.CK])
-def test_grouped_gemm_schedule_work_steal_single_group(backend):
-    """Single-group degenerate case (G=1): the dispatcher special-cases this
-    to call non-grouped gemm; ``schedule`` must be accepted (and ignored)
-    in that branch."""
-    GlobalBackendManager.set_grouped_gemm_backend(backend)
-    device = "cuda"
-    torch.manual_seed(0)
-    M, K, N = 1024, 1280, 2560
-    a = torch.randn(M, K, device=device, dtype=torch.bfloat16, requires_grad=True)
-    b = torch.randn(1, N, K, device=device, dtype=torch.bfloat16, requires_grad=True)
-    group_lens = torch.tensor([M], dtype=torch.int64, device=device)
-
-    out_ws = grouped_gemm(a, b, group_lens, trans_b=True, schedule="work_steal")
-    out_ref = a @ b.squeeze(0).t()
-    torch.testing.assert_close(out_ref, out_ws, **get_tolerances(torch.bfloat16))
-    GlobalBackendManager.reset()
-
-
-def test_grouped_gemm_schedule_work_steal_rejects_hipblaslt():
-    """Explicit selection of HIPBLASLT together with ``schedule="work_steal"``
-    must fail at dispatch -- hipblaslt has no WS kernel and advertises only
-    ``"static"`` via ``can_handle``."""
-    GlobalBackendManager.set_grouped_gemm_backend(BackendType.HIPBLASLT)
-    device = "cuda"
-    torch.manual_seed(0)
-    B, M, K, N = 4, 1024, 1280, 2560
-    a = torch.randn(B * M, K, device=device, dtype=torch.bfloat16)
-    b = torch.randn(B, N, K, device=device, dtype=torch.bfloat16)
-    group_lens = torch.full((B,), M, dtype=torch.int64, device=device)
-
-    with pytest.raises(ValueError, match="cannot handle"):
-        grouped_gemm(a, b, group_lens, trans_b=True, schedule="work_steal")
-    GlobalBackendManager.reset()
-
-
-@pytest.mark.parametrize("num_cu", [64, 128, 240, 256])
-def test_grouped_gemm_schedule_work_steal_rejects_num_cu(num_cu):
-    """``schedule="work_steal"`` combined with an explicit ``num_cu`` must
-    raise: the WS heuristic and per-XCD slot layout assume the persistent
-    grid spans every XCD, so partial-grid launches are unsupported at the
-    public op layer."""
-    GlobalBackendManager.set_grouped_gemm_backend(BackendType.CK)
-    device = "cuda"
-    torch.manual_seed(0)
-    B, M, K, N = 4, 1024, 1280, 2560
-    a = torch.randn(B * M, K, device=device, dtype=torch.bfloat16)
-    b = torch.randn(B, N, K, device=device, dtype=torch.bfloat16)
-    group_lens = torch.full((B,), M, dtype=torch.int64, device=device)
-
-    with pytest.raises(ValueError, match="num_cu=None"):
-        grouped_gemm(a, b, group_lens, trans_b=True, num_cu=num_cu, schedule="work_steal")
-    GlobalBackendManager.reset()
-
-
-@pytest.mark.skipif(
-    get_device_compute_capability() != (9, 5),
-    reason="CK WS kernel body is stubbed on non-gfx950 (LDS budget); the "
-    "cpp op would produce a no-op result. See GroupedGEMMCKBackend.can_handle.",
-)
-@pytest.mark.parametrize("num_cu", [4, 6, 7, 8, 16])
-def test_ck_grouped_gemm_op_ws_num_cu_below_num_xcds(num_cu):
-    """Regression: ``num_cu < NUM_XCDS_WS`` (=8) on the CK WS kernel used to
-    silently drop tiles in the gap between ``num_cu * per_xcd`` and
-    ``NUM_XCDS_WS * per_xcd`` (phase 2 starting past where phase 1 actually
-    ended). With the ``active_xcds = min(gridDim.x, NUM_XCDS_WS)`` fix the
-    kernel matches static at any grid size. Mirrors the equivalent Triton
-    regression in ``test_grouped_gemm_triton_kernel_ws_num_cu_below_num_xcds``.
-    (The public API rejects num_cu != None + schedule="work_steal", but the
-    cpp op ``ck_grouped_gemm`` still accepts the combination -- belt-and-
-    braces.)"""
-    from primus_turbo.common.hip.ck_grouped_gemm.work_steal import (
-        approximate_ck_standard_total_tiles,
-        resolve_ck_ws_local_per_xcd,
-    )
-    from primus_turbo.kernels.grouped_gemm.libraries.ck import _get_ck_ws_counter
-
-    device = "cuda"
-    torch.manual_seed(0)
-    B, M, N, K = 4, 1024, 2048, 1408
-    a = torch.randn((B * M, K), dtype=torch.bfloat16, device=device)
-    b = torch.randn((B, N, K), dtype=torch.bfloat16, device=device)
-    group_lens = torch.full((B,), M, dtype=torch.int64, device=device)
-    group_offs = torch.zeros(B + 1, dtype=torch.int64, device=device)
-    group_offs[1:] = torch.cumsum(group_lens, dim=0)
-
-    # Static reference (no WS).
-    out_ref = torch.ops.primus_turbo_cpp_extension.ck_grouped_gemm(
-        a, b, group_lens, group_offs, False, True, num_cu, False, None, 0
-    )
-    # Force a per-XCD-style local_per_xcd so phase 1 actually runs and the
-    # gap bug (pre-fix) would surface.
-    total_tiles = approximate_ck_standard_total_tiles(a.size(0), B, N)
-    local_per_xcd = resolve_ck_ws_local_per_xcd("per-xcd", total_tiles, num_cu, kernel_kind="standard")
-    counter = _get_ck_ws_counter(a.device)
-    out_ws = torch.ops.primus_turbo_cpp_extension.ck_grouped_gemm(
-        a, b, group_lens, group_offs, False, True, num_cu, True, counter, local_per_xcd
-    )
-    torch.testing.assert_close(out_ref, out_ws, rtol=0.0, atol=0.0)
+def test_grouped_gemm_schedule_work_steal_is_refused(trans_b):
+    a = torch.randn((512, 256), dtype=torch.bfloat16, device="cuda")
+    b = torch.randn((2, 384, 256) if trans_b else (2, 256, 384), dtype=torch.bfloat16, device="cuda")
+    group_lens = torch.tensor([200, 312], dtype=torch.int64, device="cuda")
+    with pytest.raises(ValueError, match="work_steal"):
+        grouped_gemm(a, b, group_lens, trans_b=trans_b, schedule="work_steal")
 
 
 # ---------------------------------------------------------------------------
@@ -742,20 +600,6 @@ def test_det_grouped_gemm(request, det_seed, B, M, N, K, dtype, trans_b, backend
     GlobalBackendManager.set_grouped_gemm_backend(backend)
     num_cu = torch.cuda.get_device_properties("cuda").multi_processor_count - reduce_num_cu
     _check_grouped_gemm_det(request.node.nodeid, det_seed, B, M, N, K, dtype, trans_b, num_cu=num_cu)
-
-
-@pytest.mark.parametrize("B, M, N, K", [(4, 4096, 2048, 1536), (8, 1024, 4096, 7168), (8, 512, 2048, 1536)])
-@pytest.mark.parametrize("trans_b", [True, False], ids=["NT", "NN"])
-@pytest.mark.parametrize("backend", [BackendType.CK], ids=["CK"])
-@pytest.mark.deterministic
-def test_det_grouped_gemm_work_steal(request, det_seed, B, M, N, K, trans_b, backend):
-    """The same work_steal configuration, run repeatedly, must reproduce itself."""
-    if backend == BackendType.CK:
-        require_gfx950("CK schedule='work_steal'")
-    GlobalBackendManager.set_grouped_gemm_backend(backend)
-    _check_grouped_gemm_det(
-        request.node.nodeid, det_seed, B, M, N, K, torch.bfloat16, trans_b, schedule="work_steal"
-    )
 
 
 @pytest.mark.parametrize("microbatches", [1, 2], ids=["mb1", "mb2"])

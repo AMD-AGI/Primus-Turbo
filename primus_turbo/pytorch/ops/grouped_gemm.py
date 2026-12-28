@@ -232,19 +232,8 @@ def grouped_gemm(
         trans_b (bool): If True, treat each b[g] as transposed.
         num_cu (int | None): A hint to the kernel to use at most this many CUs; one without such a limit
             ignores it. None = default.
-            Must be None when ``schedule="work_steal"`` -- the work-stealing
-            kernel was designed and tested for full-device launches, and the
-            heuristic / per-XCD slot layout assume the persistent grid spans
-            every XCD. Mixing the two raises ``ValueError``.
-        schedule (str): Persistent-loop scheduling. One of:
-            * ``"static"`` (default): static-stride persistent kernel.
-            * ``"work_steal"``: work-stealing persistent kernel with a kernel-
-              aware heuristic that picks per-XCD / global / hierarchical tile
-              claims based on tensor metadata. Supported by the CK backend on
-              gfx950 only. Internal WS
-              sub-modes are not exposed at this layer; tune via the kernel-
-              level entry points when needed. Requires ``num_cu=None`` (see
-              ``num_cu`` above).
+        schedule (str): Persistent-loop scheduling: ``"static"`` only. ``"work_steal"`` (CK's
+            work-stealing kernels) is not supported: it is not a Kernel Cell, and raises ``ValueError``.
         fuse_bgrad_accum_pattern (str | None): Enables fusing the weight-gradient
             accumulation into the wgrad GEMM epilogue, so backward writes
             ``b.main_grad`` directly instead of returning a gradient the framework
@@ -264,14 +253,6 @@ def grouped_gemm(
         >>> out.shape
         torch.Size([96, 64])
     """
-    if schedule == "work_steal" and num_cu is not None:
-        raise ValueError(
-            f'schedule="work_steal" requires num_cu=None, got num_cu={num_cu}. '
-            "Work-stealing is designed and tested for full-device launches; the "
-            "heuristic and per-XCD slot layout assume the persistent grid spans "
-            'every XCD. Pass num_cu=None, or use schedule="static".'
-        )
-
     tight_offs = group_offs is None
     if tight_offs:
         group_offs = dispatch.group_offs_from_lens(group_lens)

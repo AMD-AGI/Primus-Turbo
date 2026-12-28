@@ -301,7 +301,7 @@ def _takes(a, b, trans_b, **kw):
 
 
 def test_backend_declines_what_the_cells_cannot_run():
-    """Then the dispatcher falls back to hipBLASLt, unless the backend is pinned."""
+    """Then the dispatcher falls back to hipBLASLt's Cell, unless the backend is pinned."""
 
     def bf16(*shape):
         return torch.empty(shape, dtype=torch.bfloat16, device="cuda")
@@ -309,7 +309,8 @@ def test_backend_declines_what_the_cells_cannot_run():
     a, nt, nn = bf16(4096, 2048), bf16(8, 768, 2048), bf16(8, 2048, 768)
     assert _takes(a, nt, True) and _takes(a, nn, False)
     assert _takes(a[:0], nt, True), "no rows: nothing to compute"
-    assert not _takes(a, nt, True, num_cu=32) and not _takes(a, nt, True, schedule="work_steal")
+    # a limit of the CUs is a hint, which these Cells ignore; another schedule is refused
+    assert _takes(a, nt, True, num_cu=32) and not _takes(a, nt, True, schedule="work_steal")
     assert _takes(a, nt, True, num_cu=torch.cuda.get_device_properties(0).multi_processor_count)
     assert _takes(bf16(4096, 4096)[:, :2048], nt, True), "not contiguous: copied first"
     assert not _takes(a[:, :2040].contiguous(), nt[..., :2040].contiguous(), True), (

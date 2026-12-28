@@ -81,16 +81,18 @@ def _grouped_m_unsaid(meta: tuple) -> str | None:
 
 @functools.lru_cache(maxsize=4096)
 def _grouped_m_calls(meta: tuple) -> Tuple[Call, ...]:
-    """One wording of a grouped-M call from its metadata alone: NT for ``b`` ``[g, n, k]``, NN for ``[g, k, n]``, with
-    the form ``cap_cu`` when the CUs are limited. The operands are copied when they are not contiguous, and no Cell is
+    """The wordings of a grouped-M call from its metadata alone: NT for ``b`` ``[g, n, k]``, NN for ``[g, k, n]``. A
+    limit of the CUs is a hint: the call is worded with the form ``cap_cu`` first, for a Cell that honours it, and
+    without it after, for one that does not. The operands are copied when they are not contiguous, and no Cell is
     called for ``a`` without rows."""
     if _grouped_m_unsaid(meta) is not None:
         return ()
     arch, a, b, _, _, trans_b, num_cu, _ = meta
     g, n = b[0][0], b[0][1] if trans_b else b[0][2]
     shape = (("g", g), ("m", max(1, a[0][0])), ("n", n), ("k", a[0][1]))
-    form = (("cap_cu", True),) if cap_cu(num_cu, a[2]) else ()
-    return (Call(arch, "NT" if trans_b else "NN", _PRECISION_BY_NAME[a[1]], shape, True, form),)
+    layout, precision = "NT" if trans_b else "NN", _PRECISION_BY_NAME[a[1]]
+    forms = ((("cap_cu", True),), ()) if cap_cu(num_cu, a[2]) else ((),)
+    return tuple(Call(arch, layout, precision, shape, True, form) for form in forms)
 
 
 def variable_k_meta(
@@ -158,7 +160,8 @@ def _variable_k_unsaid(meta: tuple) -> str | None:
 def _variable_k_calls(meta: tuple) -> Tuple[Call, ...]:
     """The wordings of a variable-K call from its metadata alone. A transposed product is that of the operands
     exchanged, ``(A.T B).T = B.T A``, over the same rows: a Cell that has no transposed store gets it worded that way.
-    An fp32 ``out`` that may be replaced is overwritten where a Cell can, which saves reading it."""
+    An fp32 ``out`` that may be replaced is overwritten where a Cell can, which saves reading it. A limit of the CUs is
+    a hint: every wording with ``cap_cu`` comes before the same without it."""
     if _variable_k_unsaid(meta) is not None:
         return ()
     arch, a, b, lens, _, _, trans_c, num_cu, _, add, out, may_store = meta
@@ -168,18 +171,20 @@ def _variable_k_calls(meta: tuple) -> Tuple[Call, ...]:
     if add:
         writes = ("overwrite", "add") if may_store and out[1] == "float32" else ("add",)
     fp32 = add and out[1] == "float32"
-    cap = cap_cu(num_cu, a[2]) > 0
+    # a limit of the CUs is a hint: worded with cap_cu first, for a Cell that honours it, then without
+    caps = (True, False) if cap_cu(num_cu, a[2]) > 0 else (False,)
     calls = []
-    for write in writes:
-        for exchanged in (False, True) if trans_c else (False,):
-            m, n = (b[0][1], a[0][1]) if exchanged else (a[0][1], b[0][1])
-            form = (
-                ("write", write if write != "overwrite" else None),
-                ("out", "fp32" if fp32 else None),
-                ("trans_c", True if trans_c and not exchanged else None),
-                ("cap_cu", True if cap else None),
-            )
-            form = tuple(pair for pair in form if pair[1] is not None)
-            shape = (("g", g), ("m", m), ("n", n), ("k", k))
-            calls.append(Call(arch, "TN", precision, shape, True, form, (write, exchanged)))
+    for cap in caps:
+        for write in writes:
+            for exchanged in (False, True) if trans_c else (False,):
+                m, n = (b[0][1], a[0][1]) if exchanged else (a[0][1], b[0][1])
+                form = (
+                    ("write", write if write != "overwrite" else None),
+                    ("out", "fp32" if fp32 else None),
+                    ("trans_c", True if trans_c and not exchanged else None),
+                    ("cap_cu", True if cap else None),
+                )
+                form = tuple(pair for pair in form if pair[1] is not None)
+                shape = (("g", g), ("m", m), ("n", n), ("k", k))
+                calls.append(Call(arch, "TN", precision, shape, True, form, (write, exchanged)))
     return tuple(calls)

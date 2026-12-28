@@ -19,7 +19,7 @@ from primus_turbo.dispatch import _cells as dispatch_cells
 from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_fp8
 from primus_turbo.dispatch.grouped_gemm import api as dispatch
 from primus_turbo.dispatch.grouped_gemm import policies
-from primus_turbo.kernels import discover
+from primus_turbo.kernels import _build, discover
 from primus_turbo.kernels.grouped_gemm import libraries
 from primus_turbo.kernels.grouped_gemm.libraries import ck as ck_lib
 from primus_turbo.kernels.grouped_gemm.libraries import hipblaslt as hipblaslt_lib
@@ -41,13 +41,16 @@ needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GP
 
 @pytest.fixture
 def arch(monkeypatch):
-    """Sets the architecture the dispatch and the libraries see, with the CK kernels built."""
+    """Sets the architecture the dispatch and the libraries see, with the CK kernels built (``ck``), for the library
+    backends and for the Cells that require CK."""
 
     def fake(name, ck=True):
         for module in (dispatch, dispatch_fp8, libraries, ck_lib, hipblaslt_lib):
             for attr, value in (("arch_of", lambda index=None: name), ("build_ck", lambda: ck)):
                 if hasattr(module, attr):
                     monkeypatch.setattr(module, attr, value)
+        monkeypatch.setattr(_build, "_installed", lambda library: ck if library == "ck" else True)
+        dispatch_cells._lacks.cache_clear()
 
     return fake
 
@@ -75,7 +78,6 @@ def _operands(groups=4, rows=256, m=128, n=192, device="cpu"):
         ("gfx942", True, "static", True, "HIPBLASLT"),
         ("gfx950", True, "static", False, "FLYDSL"),
         ("gfx950", True, "static", True, "HIPBLASLT"),
-        ("gfx950", True, "work_steal", False, "CK"),
         ("gfx1250", True, "static", False, "FLYDSL"),
         ("gfx1250", True, "static", True, "FLYDSL"),
     ],
@@ -92,16 +94,13 @@ def test_every_default_cell_exists():
     manifest that says what it takes; the default backend of a contract runs one of them."""
     known = {cell.kernel_id: cell for cell in discover(operator="grouped_gemm")[0]}
     archs = sorted(p.stem for p in Path(policies.__file__).parent.glob("gfx*.py"))
-    assert archs == ["gfx1250", "gfx950"]
+    assert archs == ["gfx1250", "gfx942", "gfx950"]
+    bf16 = {("grouped_gemm", "NT"), ("grouped_gemm", "NN"), ("grouped_gemm_variable_k", "TN")}
+    mxfp8 = {("grouped_gemm_mxfp8", "NT"), ("grouped_gemm_mxfp8_variable_k", "NT")}
     for arch_name in archs:
         here = policies.of(arch_name)
-        assert {(c, layout) for _, c, layout in here.cells} == {
-            ("grouped_gemm", "NT"),
-            ("grouped_gemm", "NN"),
-            ("grouped_gemm_variable_k", "TN"),
-            ("grouped_gemm_mxfp8", "NT"),
-            ("grouped_gemm_mxfp8_variable_k", "NT"),
-        }
+        want = bf16 if arch_name == "gfx942" else bf16 | mxfp8  # no MXFP8 GEMM on gfx942
+        assert {(c, layout) for _, c, layout in here.cells} == want
         for technology, contract, layout in here.cells:
             kernel_id, _ = policies.cell(arch_name, technology, contract, layout)
             cell = known[kernel_id]
@@ -112,27 +111,27 @@ def test_every_default_cell_exists():
 
 
 @pytest.mark.parametrize(
-    "name, ck, work_steal",
-    [("gfx942", True, False), ("gfx950", True, True), ("gfx1250", False, False), ("gfx90a", True, False)],
+    "name, ck", [("gfx942", True), ("gfx950", True), ("gfx1250", False), ("gfx90a", True)]
 )
-def test_where_the_libraries_run(arch, name, ck, work_steal):
-    """Which library computes which call on which architecture is data (``kernels/grouped_gemm/libraries``): CK has no gfx1250
-    kernels, and its work-stealing ones exist on gfx950 alone. hipBLASLt runs everywhere; an architecture without a file
-    of its own has the common table."""
+def test_where_the_libraries_run(arch, name, ck):
+    """Where a library computes the bf16 / fp16 calls is the architectures of its Cells: CK's have no gfx1250, hipBLASLt's
+    list all three; an architecture without them has none. The FP8 calls, libraries still, are data
+    (``kernels/grouped_gemm/libraries``): CK has no gfx1250 kernels, and the common table holds elsewhere."""
     arch(name)
+    known = name in ("gfx942", "gfx950", "gfx1250")
+    for kernel_id in ("grouped_gemm/generic/bf16_grouped_m_ck", "grouped_gemm/generic/bf16_variable_k_ck"):
+        assert (name in dispatch_cells.cell_of(kernel_id).archs) is (ck and known)
+    for kernel_id in (
+        "grouped_gemm/generic/bf16_grouped_m_hipblaslt",
+        "grouped_gemm/generic/bf16_variable_k_hipblaslt",
+    ):
+        assert (name in dispatch_cells.cell_of(kernel_id).archs) is known
     a, b, lens, offs = _operands()
     w = torch.zeros(4, 192, 128, dtype=BF16)
     m = dict(a=a, b=w, group_lens=lens, group_offs=offs, trans_a=False, trans_b=True, num_cu=None)
     k = dict(
         a=a, b=b, group_lens=lens, group_offs=offs, trans_a=True, trans_b=False, trans_c=False, num_cu=None
     )
-    assert dispatch.GroupedGEMMCKBackend.can_handle(**m) is ck
-    assert dispatch.GroupedGEMMVariableKCKBackend.can_handle(**k) is ck
-    assert dispatch.GroupedGEMMCKBackend.can_handle(**m, schedule="work_steal") is work_steal
-    assert dispatch.GroupedGEMMVariableKCKBackend.can_handle(**k, schedule="work_steal") is work_steal
-    assert dispatch.GroupedGEMMHipblasltBackend.can_handle(**m)
-    assert dispatch.GroupedGEMMVariableKHipblasltBackend.can_handle(**k)
-    assert not dispatch.GroupedGEMMHipblasltBackend.can_handle(**m, schedule="work_steal")
 
     q = torch.zeros(256, 128, dtype=float8_e4m3)
     fp8 = dict(a_scales=torch.ones(1), b_scales=torch.ones(1), out_dtype=BF16)
