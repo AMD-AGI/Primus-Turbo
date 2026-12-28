@@ -68,7 +68,7 @@ def test_an_architecture_without_a_file_has_the_common_backends_and_no_cell():
     other = policies.of("gfx000")
     assert other.backend == policies.BACKEND and not other.cells and not other.single
     assert policies.cell("gfx000", "triton", "gemm") is None
-    assert libraries.computes("gfx000", "hipblaslt", "gemm_fp8_tensorwise") and not libraries.computes(
+    assert libraries.computes("gfx000", "hipblaslt", "gemm_mxfp4") and not libraries.computes(
         "gfx000", "ck", "gemm_mxfp8"
     )
 

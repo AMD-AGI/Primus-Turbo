@@ -75,10 +75,22 @@ def triton_cells(any_shape: FrozenSet[str] = frozenset()) -> Dict[Tuple[str, str
     }
 
 
-def library_cells() -> Dict[Tuple[str, str], DefaultCell]:
+def library_cells(ck: bool = False) -> Dict[Tuple[str, str], DefaultCell]:
     """What the backends of the libraries run: their Cells, generic ones that list the architectures they compute right
-    on."""
-    return {("hipblaslt", "gemm"): DefaultCell("generic/bf16_hipblaslt")}
+    on; CK's where it runs (``ck``: gfx942, gfx950)."""
+    cells = {
+        ("hipblaslt", "gemm"): DefaultCell("generic/bf16_hipblaslt"),
+        ("hipblaslt", "gemm_fp8_tensorwise"): DefaultCell("generic/fp8_tensorwise_hipblaslt"),
+    }
+    if ck:
+        cells.update(
+            {
+                ("ck", "gemm_fp8_tensorwise"): DefaultCell("generic/fp8_tensorwise_ck"),
+                ("ck", "gemm_fp8_rowwise"): DefaultCell("generic/fp8_rowwise_ck"),
+                ("ck", "gemm_fp8_blockwise"): DefaultCell("generic/fp8_blockwise_ck"),
+            }
+        )
+    return cells
 
 
 @functools.lru_cache(maxsize=None)

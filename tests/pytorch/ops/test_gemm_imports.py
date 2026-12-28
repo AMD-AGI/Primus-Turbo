@@ -97,7 +97,6 @@ def test_the_kernels_side_does_not_load_the_pytorch_front_end():
         "dispatch.gemm.api",
         "kernels.gemm._harness.gemm",
         "kernels.gemm.libraries.aiter",
-        "kernels.gemm.libraries.ck",
         "kernels.gemm.libraries.hipblaslt",
         "kernels.grouped_gemm._harness",
         "kernels.grouped_gemm.libraries.ck",

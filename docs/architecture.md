@@ -268,9 +268,11 @@ MXFP6 kernels are launched), and those of the grouped GEMM in `kernels/grouped_g
 
 A library becomes a Cell like any other kernel: hipBLASLt's bf16 / fp16 / fp32 GEMM is the Cell
 `gemm/generic/bf16_hipblaslt`, which calls the launcher the package builds at install and declares the library it
-needs (`requires: [hipblaslt]`); where the library is missing, the Cell cannot be loaded. The other library calls,
-until they are Cells too, are timed beside the Cells under the kernel ID of their backend (`legacy/hipblaslt`,
-`legacy/ck`).
+needs (`requires: [hipblaslt]`); where the library is missing, the Cell cannot be loaded. So are hipBLASLt's FP8
+GEMMs (`gemm/generic/fp8_tensorwise_hipblaslt`, `gemm/gfx950/mxfp8_hipblaslt`) and CK's
+(`gemm/generic/fp8_{tensorwise,rowwise,blockwise}_ck`, `requires: [ck]`). The library calls that are not Cells yet
+(the grouped GEMM's, MXFP4 and MXFP6) are timed beside the Cells under the kernel ID of their backend
+(`legacy/hipblaslt`, `legacy/ck`, `legacy/aiter`).
 
 A library backend says which forms of the calls of each harness it runs, in the words of a Cell's manifest: the
 `TAKES` of its `KernelBackend` (an `out` it adds into, an fp32 one, a transposed one; a field left out is its first

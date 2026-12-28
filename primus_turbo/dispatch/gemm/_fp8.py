@@ -30,8 +30,6 @@ from primus_turbo.kernels.gemm.contracts._fp8 import (
     contract_of,
     request_meta,
 )
-from primus_turbo.kernels.gemm.libraries.ck import GEMMFP8CKBackend
-from primus_turbo.kernels.gemm.libraries.hipblaslt import GEMMFP8HipBLASLtBackend
 
 __all__ = ["CELLS", "CONTRACT", "GEMMFP8KernelDispatcher", "contract_of", "prefers_nt", "request_meta"]
 
@@ -137,8 +135,8 @@ class GEMMFP8KernelDispatcher(CellDispatcher):
     # hand-tuned HIP Cells, and like TRITON and FLYDSL it is Cells only.
     _backends = {
         BackendType.TURBO: BackendEntry(CELLS.backend("hip")),
-        BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt", GEMMFP8HipBLASLtBackend)),
-        BackendType.CK: BackendEntry(CELLS.backend("ck", GEMMFP8CKBackend)),
+        BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt")),
+        BackendType.CK: BackendEntry(CELLS.backend("ck")),
         BackendType.TRITON: BackendEntry(CELLS.backend("triton")),
         BackendType.FLYDSL: BackendEntry(CELLS.backend("flydsl")),
     }

@@ -1140,21 +1140,33 @@ def test_det_gemm_fp8_mx(request, det_seed, m, n, k, fmt, dtype, backend):
     )
 
 
+_CK_CELLS = {
+    ScalingGranularity.TENSORWISE: "gemm/generic/fp8_tensorwise_ck",
+    ScalingGranularity.ROWWISE: "gemm/generic/fp8_rowwise_ck",
+    ScalingGranularity.BLOCKWISE: "gemm/generic/fp8_blockwise_ck",
+}
+
+
+def _ck_takes(m, n, k, trans_a, trans_b, granularity):
+    """Whether CK's Cell of a granularity takes an FP8 call of this shape and layout (its manifest and supports)."""
+    from primus_turbo import kernels
+
+    cell = kernels.by_id(_CK_CELLS[granularity])
+    layout = ("T" if trans_a else "N") + ("T" if trans_b else "N")
+    if layout not in cell.layouts:
+        return False
+    return kernels.accepts(cell, kernels.request(cell, {"m": m, "n": n, "k": k}, layout, "fp8_e4m3"))
+
+
 @pytest.mark.parametrize("granularity", [ScalingGranularity.TENSORWISE, ScalingGranularity.ROWWISE])
 def test_ck_refuses_the_shapes_it_computes_wrong(dispatch_state, granularity):
     """CK writes wrong values for an N that is no multiple of 8 and, for TN, an M that is none of 4: a pinned CK raises,
     and auto-tune does not choose it."""
     if not build_ck() or is_gfx1250():
         pytest.skip("CK runs neither here nor in this build")
-    from primus_turbo.kernels.gemm.libraries.ck import GEMMFP8CKBackend
 
     def takes(m, n, k, trans_a):
-        # the FP8 format of the GPU: fnuz on gfx942, OCP from gfx950 on
-        a = torch.empty((k, m) if trans_a else (m, k), dtype=float8_e4m3, device="cuda")
-        b = torch.empty((k, n), dtype=float8_e4m3, device="cuda")
-        return GEMMFP8CKBackend.can_handle(
-            a, None, trans_a, b, None, False, torch.bfloat16, False, granularity
-        )
+        return _ck_takes(m, n, k, trans_a, False, granularity)
 
     assert takes(510, 512, 512, False) and takes(508, 512, 512, True)
     assert not takes(512, 508, 512, False) and not takes(512, 508, 512, True)
@@ -1177,14 +1189,7 @@ def test_ck_refuses_tt_and_a_blockwise_n_off_its_blocks():
     is no multiple of 128."""
     if not build_ck() or is_gfx1250():
         pytest.skip("CK runs neither here nor in this build")
-    from primus_turbo.kernels.gemm.libraries.ck import GEMMFP8CKBackend
-
-    def takes(m, n, k, trans_a, trans_b, granularity):
-        a = torch.empty((k, m) if trans_a else (m, k), dtype=float8_e4m3, device="cuda")
-        b = torch.empty((n, k) if trans_b else (k, n), dtype=float8_e4m3, device="cuda")
-        return GEMMFP8CKBackend.can_handle(
-            a, None, trans_a, b, None, trans_b, torch.bfloat16, False, granularity
-        )
+    takes = _ck_takes
 
     for granularity in (
         ScalingGranularity.TENSORWISE,
