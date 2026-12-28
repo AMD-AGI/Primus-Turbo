@@ -7,12 +7,13 @@
 """The defaults of the dense GEMM on gfx1250."""
 
 from primus_turbo.common.backend import BackendType
-from primus_turbo.dispatch.gemm.policies import BACKEND, DefaultCell, Defaults, triton_cells
+from primus_turbo.dispatch.gemm.policies import BACKEND, DefaultCell, Defaults, library_cells, triton_cells
 
 DEFAULTS = Defaults(
     backend={**BACKEND, "gemm_mxfp8": BackendType.FLYDSL},
     cells={
         # the FP8 Cells claim k up to 262144, where their bf16 bound holds, and run above it
+        **library_cells(),
         **triton_cells(
             any_shape=frozenset({"gemm_fp8_tensorwise", "gemm_fp8_rowwise", "gemm_fp8_blockwise"})
         ),

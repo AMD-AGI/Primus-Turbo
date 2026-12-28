@@ -1039,6 +1039,23 @@ def test_the_ops_package_imports_no_front_end(tmp_path, name):
     ]
 
 
+@pytest.mark.parametrize(
+    "requires, error",
+    [
+        (["hipblaslt"], None),
+        (["ck", "hipblaslt"], None),
+        (["cublas"], "requires must be a list of distinct names of ['hipblaslt', 'ck']"),
+        (["ck", "ck"], "requires must be a list of distinct names of ['hipblaslt', 'ck']"),
+        ("ck", "requires must be a list of distinct names of ['hipblaslt', 'ck']"),
+    ],
+)
+def test_a_cell_names_the_libraries_it_calls(tmp_path, requires, error):
+    """``requires``: the libraries outside Primus-Turbo that a Cell calls through the launchers of the package."""
+    make_cell(tmp_path, requires=requires)
+    errors = kernels.check(tmp_path)
+    assert errors == [] if error is None else any(error in e for e in errors), errors
+
+
 def test_an_operator_directory_holds_no_dispatch(tmp_path):
     """Which kernel runs a call is ``primus_turbo/dispatch``'s: an operator directory holds its README, its Cells,
     harnesses, contracts and libraries, and no dispatch or defaults of its own."""

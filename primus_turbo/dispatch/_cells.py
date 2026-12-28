@@ -194,7 +194,11 @@ def _lacks(kernel_id: str) -> Optional[str]:
     built for its current source."""
     from primus_turbo import kernels
 
-    if not kernels.available(_cell(kernel_id)):
+    cell = _cell(kernel_id)
+    missing = kernels.missing(cell)
+    if missing:
+        return f"it calls {', '.join(missing)}, which this installation does not have"
+    if not kernels.available(cell):
         return "its native code is not built for its current source"
     return None
 

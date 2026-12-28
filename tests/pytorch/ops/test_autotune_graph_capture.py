@@ -119,7 +119,7 @@ def candidates(restrict=None):
 def test_a_captured_gemm_runs_the_winner_of_its_warm_up_and_replays_it(favour, monkeypatch):
     """Every implementation that competes for the call wins once, the default included."""
     names = candidates()
-    assert "legacy/hipblaslt" in names
+    assert "gemm/generic/bf16_hipblaslt" in names
     if len(names) == 1:
         pytest.skip("hipBLASLt is the only implementation of this call here")
     GlobalBackendManager.set_auto_tune(True)
@@ -171,7 +171,7 @@ def test_a_capture_without_a_warm_up_runs_the_default(favour):
     timed = favour(GEMMKernelDispatcher)
     reset_dispatch_report()
     replay = captured(dense, a, b)
-    assert rows(GEMMKernelDispatcher) == [("default", "legacy/hipblaslt", None)] and timed == []
+    assert rows(GEMMKernelDispatcher) == [("default", "gemm/generic/bf16_hipblaslt", None)] and timed == []
     x, y = operands(2)
     close(replay(x, y), x.double() @ y.double().T)
 

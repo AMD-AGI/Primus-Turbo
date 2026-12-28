@@ -32,7 +32,6 @@ _AITER = frozenset({"aiter"})
 
 # contract -> the libraries that compute it right, on every architecture whose line below does not say otherwise
 COMMON: Dict[str, FrozenSet[str]] = {
-    "gemm": _HIPBLASLT,
     "gemm_fp8_tensorwise": _HIPBLASLT | _CK,
     "gemm_fp8_rowwise": _CK,
     "gemm_fp8_blockwise": _CK,
@@ -49,7 +48,7 @@ COMPUTES: Dict[str, Mapping[str, FrozenSet[str]]] = {
         "gemm_mxfp4_preshuffled": _AITER,
     },
     # CK does not run there, and hipBLASLt's MXFP8 GEMM is not correct
-    "gfx1250": {"gemm": _HIPBLASLT, "gemm_fp8_tensorwise": _HIPBLASLT, "gemm_mxfp4": _HIPBLASLT},
+    "gfx1250": {"gemm_fp8_tensorwise": _HIPBLASLT, "gemm_mxfp4": _HIPBLASLT},
 }
 
 # an architecture without a line in COMPUTES

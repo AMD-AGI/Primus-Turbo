@@ -4,8 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""hipBLASLt's GEMMs as the dense GEMM runs them: bf16 / fp16 / fp32, FP8 (tensorwise and MXFP8) and MXFP4, one backend
-each. A backend's admission reads the request metadata of its contract where the contract has words
+"""hipBLASLt's GEMMs as the dense GEMM runs them: FP8 (tensorwise and MXFP8) and MXFP4, one backend each (its bf16 /
+fp16 / fp32 GEMM is the Cell gemm/generic/bf16_hipblaslt). A backend's admission reads the request metadata of its contract where the contract has words
 (``kernels/gemm/contracts``), and the forms it runs are its ``TAKES``. Where hipBLASLt computes a contract right is
 :data:`~primus_turbo.kernels.gemm.libraries.COMPUTES`."""
 
@@ -17,61 +17,12 @@ from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity, float4_e2m1fn_x2
 from primus_turbo.kernels._library import KernelBackend
 from primus_turbo.kernels._request import meta_contiguous
-from primus_turbo.kernels.gemm.contracts._dense import request_meta as dense_request_meta
 from primus_turbo.kernels.gemm.contracts._fp4 import contract_of
 from primus_turbo.kernels.gemm.contracts._fp8 import _CONTRACT
 from primus_turbo.kernels.gemm.contracts._fp8 import request_meta as fp8_request_meta
 from primus_turbo.kernels.gemm.libraries import FP8_DTYPES, computes, fp4_gemm_out_fits
 
-__all__ = ["GEMMFP4HipBLASLtBackend", "GEMMFP8HipBLASLtBackend", "GEMMHipBLASLtBackend"]
-
-
-# ---- bf16 / fp16 / fp32 (the harness gemm) ----
-
-_BF16_DTYPES = ("float32", "float16", "bfloat16")
-
-
-@functools.lru_cache(maxsize=4096)
-def _bf16_takes(meta: tuple) -> bool:
-    """Whether hipBLASLt runs a bf16 / fp16 / fp32 call, from its request metadata alone
-    (``contracts._dense.request_meta``)."""
-    _, (a_shape, a_dtype, *_), _, (b_shape, b_dtype, *_), _, out_dtype, _, add, into = meta
-    supported = len(a_shape) == 2 and len(b_shape) == 2
-    supported &= a_dtype in _BF16_DTYPES and a_dtype == b_dtype
-    written = into[1] if add and into is not None else out_dtype
-    supported &= written in (a_dtype, "float32")
-    if add:
-        supported &= into is not None and meta_contiguous(into[0], into[2])
-    return supported
-
-
-class GEMMHipBLASLtBackend(KernelBackend):
-    TAKES = {"gemm": {"write": ["overwrite", "add"], "out": ["same", "fp32"]}}
-
-    @staticmethod
-    def kernel_id(**kwargs) -> str:
-        return "legacy/hipblaslt"
-
-    @staticmethod
-    def can_handle(_meta=None, **kwargs) -> bool:
-        return _bf16_takes(_meta if _meta is not None else dense_request_meta(**kwargs))
-
-    @staticmethod
-    def execute(
-        a: torch.Tensor,
-        trans_a: bool,
-        b: torch.Tensor,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        trans_c: bool,
-        inplace_add_to_out: bool = False,
-        out: torch.Tensor | None = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        beta = 1.0 if inplace_add_to_out else 0.0
-        return torch.ops.primus_turbo_cpp_extension.hipblaslt_gemm(
-            a, b, out_dtype, trans_a, trans_b, trans_c, beta, out
-        )
+__all__ = ["GEMMFP4HipBLASLtBackend", "GEMMFP8HipBLASLtBackend"]
 
 
 # ---- FP8: tensorwise and MXFP8 scales (the harnesses gemm_fp8_tensorwise, gemm_mxfp8) ----

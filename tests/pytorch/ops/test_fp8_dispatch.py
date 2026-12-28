@@ -296,7 +296,7 @@ def test_the_libraries_take_forms_of_their_harnesses():
                         field,
                     )
                 named.add((library, harness))
-    assert len(named) == 10
+    assert len(named) == 9  # the bf16 hipBLASLt GEMM is a Cell (gemm/generic/bf16_hipblaslt)
 
 
 @pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])

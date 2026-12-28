@@ -75,6 +75,12 @@ def triton_cells(any_shape: FrozenSet[str] = frozenset()) -> Dict[Tuple[str, str
     }
 
 
+def library_cells() -> Dict[Tuple[str, str], DefaultCell]:
+    """What the backends of the libraries run: their Cells, generic ones that list the architectures they compute right
+    on."""
+    return {("hipblaslt", "gemm"): DefaultCell("generic/bf16_hipblaslt")}
+
+
 @functools.lru_cache(maxsize=None)
 def of(arch: str) -> Defaults:
     """The defaults of an architecture (``primus_turbo.common.device.arch_of``); without a file of its own it has the

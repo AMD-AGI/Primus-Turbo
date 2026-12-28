@@ -79,7 +79,7 @@ def test_a_call_is_checked_once_per_kind(monkeypatch):
     close(dispatch.gemm(a, False, b, True, torch.bfloat16), a, b)
     assert len(worded) == 3
     triton = policies.cell(arch_of(a.get_device()), "triton", "gemm")[0]
-    assert kernels_run() == {triton: 5, "legacy/hipblaslt": 2}  # every call is reported
+    assert kernels_run() == {triton: 5, "gemm/generic/bf16_hipblaslt": 2}  # every call is reported
 
 
 def test_a_refusal_has_the_call_checked_again(monkeypatch):

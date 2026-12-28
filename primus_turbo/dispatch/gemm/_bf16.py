@@ -24,7 +24,6 @@ from primus_turbo.dispatch._cells import (
 from primus_turbo.dispatch._select import BackendEntry, TuneCache
 from primus_turbo.dispatch.gemm._cells import GEMMCells
 from primus_turbo.kernels.gemm.contracts._dense import _FORMS, _PRECISION, _calls_of, request_meta
-from primus_turbo.kernels.gemm.libraries.hipblaslt import GEMMHipBLASLtBackend
 
 __all__ = ["CELLS", "GEMMKernelDispatcher", "request_meta"]
 
@@ -84,14 +83,12 @@ class _GEMMCells(GEMMCells):
 CELLS = _GEMMCells()
 
 
-# ---- the backends: what each technology runs outside its Cells (libraries/), or for the calls the harness has no
-# words for ----
+# ---- the backends: each runs the Kernel Cells of its technology, hipBLASLt's included ----
 
 _GEMM_BACKENDS = {
-    # Each backend offers the Kernel Cells of its technology before its own kernel (see dispatch/_cells.py). Outside
-    # auto-tune, Cells are off unless PRIMUS_TURBO_KERNEL_CELLS turns them on; a backend then runs the class it wraps, or
-    # without one the Cell that policies/<arch>.py names for it.
-    BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt", GEMMHipBLASLtBackend)),
+    # Outside auto-tune, Cells are off unless PRIMUS_TURBO_KERNEL_CELLS turns them on; a backend then runs the Cell that
+    # policies/<arch>.py names for it (see dispatch/_cells.py).
+    BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt")),
     BackendType.TRITON: BackendEntry(CELLS.backend("triton")),
     BackendType.FLYDSL: BackendEntry(CELLS.backend("flydsl")),
     # Cells only: with neither auto-tune nor the switch it handles nothing. Last: the fallback order above is unchanged.

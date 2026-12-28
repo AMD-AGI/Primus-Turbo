@@ -266,8 +266,10 @@ MXFP6 kernels are launched), and those of the grouped GEMM in `kernels/grouped_g
 `hipblaslt.py`); they import the contracts (`kernels/<operator>/contracts/`) and nothing of the dispatch, which
 `python -m primus_turbo.kernels check` enforces.
 
-A library call is not a Cell, so each is compiled once and has one launch path: its backend.
-Auto-tune times it beside the Cells under the kernel ID of that backend (`legacy/hipblaslt`,
+A library becomes a Cell like any other kernel: hipBLASLt's bf16 / fp16 / fp32 GEMM is the Cell
+`gemm/generic/bf16_hipblaslt`, which calls the launcher the package builds at install and declares the library it
+needs (`requires: [hipblaslt]`); where the library is missing, the Cell cannot be loaded. The other library calls,
+until they are Cells too, are timed beside the Cells under the kernel ID of their backend (`legacy/hipblaslt`,
 `legacy/ck`).
 
 A library backend says which forms of the calls of each harness it runs, in the words of a Cell's manifest: the

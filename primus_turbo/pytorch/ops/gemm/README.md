@@ -38,7 +38,7 @@ dispatch/gemm/api.py           gemm                           the arguments by n
 dispatch/gemm/api.py           _run                           the default and the user's pin of the precision
 dispatch/_cells.py             CellDispatcher.dispatch        choose(...) gives a Choice, run(...) executes it
 dispatch/_select.py            AutoKernelDispatcher.run       records the Choice, then executes its implementation
-kernels/gemm/libraries/hipblaslt.py  GEMMHipBLASLtBackend.execute   the hipBLASLt launcher
+kernels/gemm/generic/bf16_hipblaslt/src/entry.py  run           the hipBLASLt launcher, through the Cell's entry
 ```
 
 With a Kernel Cell chosen, the last line is `dispatch/_cells.py`, which calls the entry that the Cell's manifest
@@ -52,7 +52,7 @@ from primus_turbo.pytorch.core.backend import dispatch_report
 
 y.backward(torch.randn_like(y))
 print(dispatch_report())
-# [{'dispatcher': 'GEMMKernelDispatcher', 'backend': 'HIPBLASLT', 'source': 'default', 'calls': 3, 'kernel': 'legacy/hipblaslt'}]
+# [{'dispatcher': 'GEMMKernelDispatcher', 'backend': 'HIPBLASLT', 'source': 'default', 'calls': 3, 'kernel': 'gemm/generic/bf16_hipblaslt'}]
 ```
 
 Three calls: the forward (NT), the gradient of `x` (NN) and that of `w` (TN) are chosen one by one. `kernel` is the ID of
@@ -60,7 +60,7 @@ a Cell, or `legacy/<backend>` for a kernel that is not one. `source` is why:
 
 | The step is run with | `source` | `kernel` | `tune` |
 |---|---|---|---|
-| nothing set | `default` | `legacy/hipblaslt` | |
+| nothing set | `default` | `gemm/generic/bf16_hipblaslt` | |
 | `set_gemm_backend(kernel="gemm/gfx950/bf16_persistent_triton", precision=...)` | `user` | that Cell | |
 | `set_auto_tune(True)`, a shape for the first time | `autotune` | the fastest, just timed | `{'fresh': 3}` |
 | the same step again | `autotune` | the same | `{'memory': 3}` |

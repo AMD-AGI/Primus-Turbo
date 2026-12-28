@@ -108,7 +108,7 @@ def tuned_records():
 def test_the_default_is_hipblaslt_and_tunes_nothing(timings):
     a, b = operands(512, 1024, 256)
     close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
-    assert [(r["source"], r["kernel"]) for r in rows()] == [("default", "legacy/hipblaslt")]
+    assert [(r["source"], r["kernel"]) for r in rows()] == [("default", "gemm/generic/bf16_hipblaslt")]
     assert timings == [] and tuning_file() is None
 
 
@@ -171,7 +171,7 @@ def test_auto_tune_alone_times_the_cells_and_keeps_the_winner(timings):
     a, b = operands(512, 1024, 256)
     close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
     (record,) = tuned_records().values()
-    assert {"legacy/hipblaslt", HIPKITTENS, TRITON} <= set(record["candidates"])
+    assert {"gemm/generic/bf16_hipblaslt", HIPKITTENS, TRITON} <= set(record["candidates"])
     assert set(timings) == set(record["candidates"]) and record["winner"] in record["times_ms"]
     assert record["signature"]["m"] == 512 and record["signature"]["backend"] is None
     assert json.loads(tuning_file().read_text())["commit"] == tune_store.turbo_commit()
@@ -260,7 +260,10 @@ def test_cells_turned_off_are_not_timed(timings):
     GlobalBackendManager.set_auto_tune(True)
     a, b = operands(512, 1024, 256)
     close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
-    assert set(timings) == {"legacy/hipblaslt", TRITON}  # the Triton backend's own kernel is its Cell
+    assert set(timings) == {
+        "gemm/generic/bf16_hipblaslt",
+        TRITON,
+    }  # the Triton backend's own kernel is its Cell
 
 
 # ---- Cells that specialize, with a timer the test controls ----
@@ -330,7 +333,7 @@ def two_triton_cells(monkeypatch):
     automatic = dispatch_cells._automatic
     monkeypatch.setattr(dispatch_cells, "_automatic", lambda k: k in fake or automatic(k))
 
-    times = {"legacy/hipblaslt": 0.30, TRITON: 0.40, WIDE: 0.20, NARROW: 0.10}
+    times = {"gemm/generic/bf16_hipblaslt": 0.30, TRITON: 0.40, WIDE: 0.20, NARROW: 0.10}
     timed = []
 
     def profile(cls, backend, **kwargs):
@@ -348,23 +351,23 @@ def test_a_specialized_cell_competes_and_the_fastest_wins(two_triton_cells):
     GlobalBackendManager.set_auto_tune(True)
     a, b = operands(512, 1024, 256)
     close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
-    assert set(timed) == {"legacy/hipblaslt", TRITON, WIDE, NARROW}
+    assert set(timed) == {"gemm/generic/bf16_hipblaslt", TRITON, WIDE, NARROW}
     assert rows()[0]["kernel"] == NARROW
 
     # m = 2048 is outside the narrow Cell: it is not timed, and the fastest of the others wins
     timed.clear()
     a, b = operands(2048, 1024, 256)
     close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
-    assert set(timed) == {"legacy/hipblaslt", TRITON, WIDE}
+    assert set(timed) == {"gemm/generic/bf16_hipblaslt", TRITON, WIDE}
     winners = {json.loads(k)["m"]: r["winner"] for k, r in tuned_records().items()}
     assert winners == {512: NARROW, 2048: WIDE}
 
     # the library kernel wins where it is the fastest
-    times["legacy/hipblaslt"] = 0.05
+    times["gemm/generic/bf16_hipblaslt"] = 0.05
     a, b = operands(1024, 1024, 256)
     close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
     winners = {json.loads(k)["m"]: r["winner"] for k, r in tuned_records().items()}
-    assert winners == {512: NARROW, 2048: WIDE, 1024: "legacy/hipblaslt"}
+    assert winners == {512: NARROW, 2048: WIDE, 1024: "gemm/generic/bf16_hipblaslt"}
 
 
 def test_a_record_is_not_used_after_its_candidates_changed(two_triton_cells, monkeypatch):
