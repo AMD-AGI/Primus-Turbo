@@ -78,6 +78,7 @@ OPTIONAL = (
     "layout",
     "build",
     "common_deps",
+    "requires",
     "supports",
     "operand_format",
     "takes",
@@ -88,6 +89,10 @@ OPTIONAL = (
     "parent",
     "provenance",
 )
+# ``requires`` (a Cell): the libraries outside Primus-Turbo that its entry calls through the launchers the package
+# builds at install, ``hipblaslt`` (the system's hipBLASLt) and ``ck`` (Composable Kernel, built with
+# PRIMUS_TURBO_BUILD_CK). A Cell has no build of its own for them: where one is missing, the Cell cannot be loaded.
+LIBRARIES_REQUIRED = ("hipblaslt", "ck")
 COMPONENT_REQUIRED = ("owner", "description")
 COMPONENT_OPTIONAL = ("common_deps", "provenance", "sources", "option")
 # ``sources`` (a component): the compile units that the build of the package compiles into its kernels
@@ -178,6 +183,11 @@ class Cell:
     @property
     def common_deps(self):
         return list(self.manifest.get("common_deps") or [])
+
+    @property
+    def requires(self):
+        """The libraries outside Primus-Turbo that the Cell calls (``LIBRARIES_REQUIRED``)."""
+        return list(self.manifest.get("requires") or [])
 
     @property
     def archs(self):
@@ -324,6 +334,13 @@ def validate(manifest, path, root=PACKAGE_ROOT):
             errors.append(
                 f"{OPERAND_FORMAT} must be a name of the harness's TAKES, or a list of distinct ones"
             )
+    requires = manifest.get("requires", [])
+    if (
+        not _strings(requires)
+        or len(set(requires)) != len(requires)
+        or set(requires) - set(LIBRARIES_REQUIRED)
+    ):
+        errors.append(f"requires must be a list of distinct names of {list(LIBRARIES_REQUIRED)}")
     for key in ("supports", "explain"):
         if key in manifest and _python_ref_error(manifest[key], path):
             errors.append(f"{key} " + _python_ref_error(manifest[key], path))

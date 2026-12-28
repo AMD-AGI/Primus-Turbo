@@ -101,7 +101,7 @@ def refused(m):
 
 seen = {"default": call(128)}
 GlobalBackendManager.set_auto_tune(True)
-TIMES.update({NEW: 1.0, "legacy/hipblaslt": 2.0})
+TIMES.update({NEW: 1.0, "gemm/generic/bf16_hipblaslt": 2.0})
 seen["first"], seen["again"], seen["other m"] = call(128), call(128), call(256)
 D._cache.clear()  # as in the next process
 seen["next process"] = call(128)
@@ -208,15 +208,17 @@ def test_a_cell_for_one_shape_joins_by_its_directory_alone(tmp_path, where, tech
     chosen = {name: (s["kernel"], s["source"], s["tune"]) for name, s in seen.items() if isinstance(s, dict)}
 
     # nobody asked for anything: the default, and nothing is timed
-    assert chosen["default"][:2] == ("legacy/hipblaslt", "default") and seen["default"]["timed"] == []
+    assert (
+        chosen["default"][:2] == ("gemm/generic/bf16_hipblaslt", "default") and seen["default"]["timed"] == []
+    )
     # auto-tune: without a record it is timed for M = 128, wins there, and is remembered in this process and for the next
-    assert {new, "legacy/hipblaslt"} <= set(seen["first"]["timed"])
+    assert {new, "gemm/generic/bf16_hipblaslt"} <= set(seen["first"]["timed"])
     assert chosen["first"][:2] == chosen["again"][:2] == chosen["next process"][:2] == (new, "autotune")
     assert seen["first"]["backend"] == technology.upper()
     assert seen["again"]["timed"] == seen["next process"]["timed"] == []
     # M = 256 is outside its shapes, and being a candidate is not winning
-    assert new not in seen["other m"]["timed"] and chosen["other m"][0] == "legacy/hipblaslt"
-    assert new in seen["slower"]["timed"] and chosen["slower"][0] == "legacy/hipblaslt"
+    assert new not in seen["other m"]["timed"] and chosen["other m"][0] == "gemm/generic/bf16_hipblaslt"
+    assert new in seen["slower"]["timed"] and chosen["slower"][0] == "gemm/generic/bf16_hipblaslt"
     if "backend pinned" in seen:  # its backend pinned: against that backend's other kernels alone
         others = set(seen["backend pinned"]["timed"]) - {new}
         assert others and all(

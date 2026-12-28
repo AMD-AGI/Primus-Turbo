@@ -200,7 +200,7 @@ GlobalBackendManager.set_auto_tune(True)        # or PRIMUS_TURBO_AUTO_TUNE=1
 ```
 
 The first call of each signature times every implementation that takes it, each by itself:
-hipBLASLt (`legacy/hipblaslt`), the Triton kernel, and every kernel of
+hipBLASLt (`gemm/generic/bf16_hipblaslt`), the Triton kernel, and every kernel of
 [the list below](#kernels-you-can-pin) that can be loaded here, shape-specialized ones included. The
 `results.jsonl` of a kernel is its author's data and is not read. No other setting is needed;
 `PRIMUS_TURBO_KERNEL_CELLS=0` or `set_kernel_cells(False)` leaves those kernels out. The fastest

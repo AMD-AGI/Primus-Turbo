@@ -63,7 +63,6 @@ def ran(monkeypatch):
         return call
 
     entry = dispatch_cells._entry
-    library = torch.ops.primus_turbo_cpp_extension
     profile = GEMMKernelDispatcher.profile
 
     def timed_profile(cls, impl, **kwargs):
@@ -78,7 +77,6 @@ def ran(monkeypatch):
         return watched(kernel_id, entry(kernel_id, layout))
 
     monkeypatch.setattr(dispatch_cells, "_entry", watched_entry)
-    monkeypatch.setattr(library, "hipblaslt_gemm", watched("legacy/hipblaslt", library.hipblaslt_gemm))
     monkeypatch.setattr(GEMMKernelDispatcher, "profile", classmethod(timed_profile))
     return entered
 
@@ -120,8 +118,8 @@ def for_the_caller(entered):
 
 def test_by_default_hipblaslt_runs_all_three_gemms(ran):
     step()
-    assert ran == [("legacy/hipblaslt", False)] * 3
-    assert reported() == {("legacy/hipblaslt", "default", None): 3}
+    assert ran == [("gemm/generic/bf16_hipblaslt", False)] * 3
+    assert reported() == {("gemm/generic/bf16_hipblaslt", "default", None): 3}
 
 
 def test_a_pinned_cell_runs_all_three_gemms(ran):
@@ -146,7 +144,7 @@ def test_auto_tune_measures_once_then_remembers(ran):
     step()  # nothing is known: every candidate is timed, and the fastest runs once more, for the caller
     first = reported()
     assert {(source, how) for _, source, how in first} == {("autotune", "fresh")} and sum(first.values()) == 3
-    assert {"legacy/hipblaslt", HIPKITTENS, TRITON} <= {k for k, timed in ran if timed}
+    assert {"gemm/generic/bf16_hipblaslt", HIPKITTENS, TRITON} <= {k for k, timed in ran if timed}
     winners = for_the_caller(ran)
     assert winners == calls_by_kernel(first)
 

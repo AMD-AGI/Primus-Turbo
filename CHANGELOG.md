@@ -235,6 +235,15 @@ The entries after this section are of `main`; the operators of the branch are in
   libraries (no `dispatch*.py`, no `defaults/`), and nothing under `kernels/` (its tools, contracts, libraries)
   imports `primus_turbo.dispatch`; `dispatch/`, contracts and libraries import no front end. A move: what runs is
   unchanged.
+- A library is a Kernel Cell like any other kernel, starting with hipBLASLt's bf16 / fp16 / fp32 GEMM:
+  `gemm/generic/bf16_hipblaslt` (gfx942, gfx950, gfx1250; NT, NN, TN; contiguous operands; `write` overwrite or add,
+  `out` same or fp32) calls the hipBLASLt launcher the package builds at install, and builds nothing of its own. A
+  manifest names the libraries a Cell calls (`requires: [hipblaslt]`, or `ck`); where one is missing
+  (`kernels.missing`), the Cell cannot be loaded and is no candidate, and a pin of it says why. The HIPBLASLT backend
+  of `turbo.ops.gemm` runs this Cell by default (`policies`), and the library backend `GEMMHipBLASLtBackend` is gone:
+  the kernel ID of the default bf16 GEMM is `gemm/generic/bf16_hipblaslt`, no more `legacy/hipblaslt`. Behaviour: a TT
+  call, or one with an operand that is not contiguous, is no longer handed to hipBLASLt (its launcher refused them at
+  run time); another Cell takes it.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

@@ -126,7 +126,7 @@ def test_a_call_runs_on_the_gpu_of_the_operands_whichever_way_it_is_chosen(pin, 
     out = turbo.ops.gemm(a, b, trans_a=layout[0] == "T", trans_b=layout[1] == "T")
     close(out, (a.T if layout[0] == "T" else a).double() @ (b.T if layout[1] == "T" else b).double())
     assert rows() == [
-        ("default", "legacy/hipblaslt", None) if pin == "default" else ("user", kernel, None),
+        ("default", "gemm/generic/bf16_hipblaslt", None) if pin == "default" else ("user", kernel, None),
     ]
     assert torch.cuda.current_device() == 0 and allocations() == 0
 

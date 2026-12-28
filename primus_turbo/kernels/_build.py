@@ -32,6 +32,7 @@ imports no framework.
 """
 
 import ctypes
+import ctypes.util
 import functools
 import hashlib
 import importlib
@@ -221,9 +222,29 @@ def built(cell):
     return _built(_Inputs(cell))
 
 
+def _installed(library):
+    """Whether this installation has a library a Cell calls: hipBLASLt in the ROCm it runs on, CK built into the
+    package (``PRIMUS_TURBO_BUILD_CK``, recorded in ``primus_turbo/_build_info.py``)."""
+    if library == "ck":
+        try:
+            from primus_turbo._build_info import BUILD_CK_BACKEND
+        except ImportError:
+            return False
+        return bool(BUILD_CK_BACKEND)
+    home = rocm_home()
+    found = home is not None and any(Path(home, "lib").glob("libhipblaslt.so*"))
+    return found or ctypes.util.find_library("hipblaslt") is not None
+
+
+def missing(cell):
+    """The libraries a Cell calls (its manifest's ``requires``) that this installation does not have."""
+    return [library for library in getattr(cell, "requires", []) if not _installed(library)]
+
+
 def available(cell):
-    """Whether a Cell can be loaded here: it has no native code, or a build of its current source."""
-    return not steps(cell) or built(cell) is not None
+    """Whether a Cell can be loaded here: it has no native code, or a build of its current source; and the libraries
+    it calls are installed."""
+    return (not steps(cell) or built(cell) is not None) and not missing(cell)
 
 
 def environment(cell, out):
@@ -341,6 +362,11 @@ def entry(cell, layout=None):
     without layouts it names one of several entries."""
     if isinstance(cell, str):
         cell = _cell.by_id(cell)
+    absent = missing(cell)
+    if absent:
+        raise BuildError(
+            f"{cell.kernel_id}: it calls {', '.join(absent)}, which this installation does not have"
+        )
     entries, layouts = cell.entries, {name.lower(): name for name in cell.layouts}
     asked = layout.lower() if layout is not None else next(iter(layouts)) if len(layouts) == 1 else None
     if asked is not None and layouts and asked not in layouts:
