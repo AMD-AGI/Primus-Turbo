@@ -505,6 +505,38 @@ class MegaMoEBalanceGfx1250Test(MultiProcContinuousTest):
         torch.cuda.synchronize()
         dist.barrier()
 
+    @_print_errors
+    @_only_world(2, reason="256 local experts plus slots need EP2")
+    def test_forward_physical_expert_tail(self):
+        """The 256-thread prologue must also build the tables for experts 256 through 259."""
+        torch.cuda.set_device(self.device)
+        from unittest.mock import patch
+
+        from primus_turbo.flydsl.mega.gfx1250 import dispatch_prologue_kernel as prologue
+
+        tuner = prologue._compiled_dispatch_prologue
+        config = prologue.Config(num_cu=prologue._GRID_BLOCKS[0], num_threads=256)
+
+        def launch(**kwargs):
+            return tuner._run_config(config, (), kwargs)
+
+        hidden, inter, local, slots = 512, 512, 256, 4
+        w1, w2 = self._weights(local, hidden, inter, 79)
+        idx, weight = self._overload_routes(512, 8, local * self.world_size, seed=82)
+        x = torch.randn(512, hidden, device=self.device, dtype=torch.bfloat16)
+        cfg = _lend_cfg(layer=471, slots=slots, max_lend=8, min_rows=1)
+        group = dist.group.WORLD
+        with torch.no_grad(), patch.object(prologue, "_compiled_dispatch_prologue", launch):
+            ref = self._logical_ref(x, idx, weight, w1, w2)
+            off = fused_mega_moe(group, x, idx, weight, w1, w2)
+            on = fused_mega_moe(group, x, idx, weight, w1, w2, balance=cfg)
+        heap = self._layer_heap(cfg.layer, local, slots, hidden, inter)
+        if not (heap.views()["slot_expert"] >= 0).any():
+            raise AssertionError("no expert lent")
+        self._check_pair(on, off, ref, "physical expert tail")
+        if self._reduced(int(heap.views()["timeouts"].sum()), dist.ReduceOp.MAX):
+            raise AssertionError("physical expert tail timeouts")
+
     @_only_world(2, reason="forward smoke is EP2")
     def test_forward_smoke(self):
         """One overloaded layer, two steps, two forwards each. The second step pushes again."""
@@ -1198,7 +1230,15 @@ class MegaMoEBalanceGfx1250Test(MultiProcContinuousTest):
         The first rank that helps another is late: it gathers (and so publishes its tickets) 3 s late; an owner
         that has a slot of it must still be waiting 1.5 s after it launched, and its gradients must come out right."""
         torch.cuda.set_device(self.device)
-        heap, leaves, ref = self._gather_pending_step(1030 + self.world_size, 74)
+        heap, leaves, _ = self._gather_pending_step(1030 + self.world_size, 74)
+        gather_balance_grads()
+        self._sync()
+        # Replay with the same weights and a different gradient. The previous ready ticket
+        # is still in memory when the owner starts waiting for the late helper below.
+        batches = self._micro_batches(1, 75)
+        ref = self._reference_step(batches, *(w.detach() for w in leaves))
+        cfg = _lend_cfg(layer=heap.layer, slots=4, max_lend=8, min_rows=1)
+        self._train_step(batches, *leaves, cfg, gather=False)
         local = heap.num_experts // heap.num_ranks
         slot_expert = heap.views()["slot_expert"]
         ranks = torch.arange(heap.num_ranks, device=slot_expert.device)[:, None]

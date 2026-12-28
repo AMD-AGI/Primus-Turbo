@@ -17,7 +17,7 @@ Three small kernels on the caller's stream, no host sync and no group barrier:
   own gradient in fp32 in helper rank order with one rounding at the end, and tells each helper
   (``grad_recv[slot]`` in the helper's heap) that the slot is free.
 
-A ticket is the weight generation plus one, so the zero a fresh heap starts with never counts as ready.
+Each device gather with work has a new positive ticket, even on a replay with the same weights.
 Every wait counts its timeouts in ``timeouts[tag]`` and keeps waiting, like the in-kernel balance waits.
 """
 

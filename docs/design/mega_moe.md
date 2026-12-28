@@ -198,8 +198,8 @@ six GEMM stages of one step:
   - *Gather.* In the backward of the micro-batch marked `gather=True` (or at `gather_balance_grads()`)
     each borrower publishes a grad-ready ticket, each owner waits for it, adds the slot into its
     `main_grad` / `.grad` with one rounding, and writes a received ticket that the borrower's next
-    generation waits for before it overwrites the slot. Tickets are generation numbers and every
-    wait is "at least", so there is no host barrier. A wait that exceeds its timeout prints a message
+    backward waits for before it overwrites the slot. Each nonempty device gather advances the
+    per-layer ticket, including on a replay with the same weights. Every wait is "at least", so there is no host barrier. A wait that exceeds its timeout prints a message
     and increments a counter in the heap, then keeps waiting.
 
 Validated at EP1 / EP2 / EP4 ([#582](https://github.com/AMD-AGI/Primus-Turbo/pull/582)).

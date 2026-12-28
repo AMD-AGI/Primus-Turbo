@@ -161,6 +161,7 @@ class BalanceHeap:
         # Sentinel, so generation 0 still counts as the first call.
         self.planned_gen = -1
         self.push_seq = 0
+        self.gather_seq = 0
         self.call_seq = 0
         # Weight generation whose first backward overwrote the gradient slots; -1 before any.
         self.grad_gen = -1
@@ -397,9 +398,12 @@ def _gather_heap_device(heap: BalanceHeap) -> None:
     # ever wait for "at least", so a generation without them does not hold up the next one.
     if plan is None or plan.any_lent:
         # every micro-batch's wgrad is on this stream by now, so one publish says the slots are complete
-        publish_grad_ready(heap, heap.grad_gen + 1)
+        # A replay can gather twice without changing the weights. Old ready/received flags
+        # must not satisfy the second exchange. All ranks enter here for a nonempty plan.
+        heap.gather_seq += 1
+        publish_grad_ready(heap, heap.gather_seq)
         share = (None, None, None) if heap.direct_share else heap.share
-        gather_grads(heap, heap.grad_gen + 1, _grad_target(heap.w1), _grad_target(heap.w2), *share)
+        gather_grads(heap, heap.gather_seq, _grad_target(heap.w1), _grad_target(heap.w2), *share)
     heap.grads_pending = False
     heap.grad_gen = -1
 
