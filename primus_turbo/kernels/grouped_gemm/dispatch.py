@@ -37,16 +37,17 @@ from primus_turbo.kernels._dispatch import (
     BackendEntry,
     KernelBackend,
     TuneCache,
-    written_buffer_key,
 )
-from primus_turbo.kernels._dispatch_cells import CellDispatcher, cell_of, kernel_cells
+from primus_turbo.kernels._dispatch_cells import CellDispatcher, cell_of, kernel_cells, meta_contiguous
 from primus_turbo.kernels.gemm import dispatch as dense
 from primus_turbo.kernels.grouped_gemm import defaults
 from primus_turbo.kernels.grouped_gemm.dispatch_cells import (
     GROUPED_M,
     VARIABLE_K,
+    grouped_m_meta,
     grouped_m_signature,
     signature,
+    variable_k_meta,
 )
 
 __all__ = [
@@ -87,6 +88,12 @@ def library_runs(a: torch.Tensor, technology: str, contract: str, schedule: str 
     return defaults.library(arch_of(a.device.index), technology, contract)
 
 
+def _runs(device: int, technology: str, contract: str, schedule: str = "static") -> bool:
+    """:func:`library_runs` of the GPU of a call's metadata (-1: the current GPU, as for a tensor on the host)."""
+    contract = f"{contract}_work_steal" if schedule == "work_steal" else contract
+    return defaults.library(arch_of(None if device < 0 else device), technology, contract)
+
+
 def _default_adds(arch: str) -> bool:
     """Whether the default variable-K kernel of an architecture is a Cell that adds to ``out`` in its epilogue."""
     takes = GroupedGEMMVariableKKernelDispatcher.takes(arch, VARIABLE_K.harness, "TN")
@@ -101,7 +108,7 @@ def prefers_merged_writes(group_lens: torch.Tensor) -> bool:
 
 # ---- the backends ----
 
-_COMMON_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
+_COMMON_SUPPORTED_DTYPES = ("float16", "bfloat16")  # as the request metadata names them
 
 # Supported schedule values exposed at the public op layer.
 #   "static"      -- static-stride persistent kernel (default).
@@ -150,22 +157,25 @@ class GroupedGEMMCKBackend(KernelBackend):
 
     @staticmethod
     def can_handle(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        num_cu: int | None,
-        schedule: str = "static",
+        a,
+        b,
+        group_lens,
+        group_offs,
+        trans_a,
+        trans_b,
+        num_cu,
+        schedule="static",
+        _meta=None,
         **kwargs,
     ) -> bool:
-        supported = True
-        supported &= build_ck()
+        if _meta is None:
+            _meta = grouped_m_meta(a, b, group_lens, group_offs, trans_a, trans_b, num_cu, schedule)
+        _, a, b, _, trans_a, _, _, schedule = _meta
+        supported = build_ck()
         supported &= schedule in _WS_SUPPORTED_SCHEDULES
-        supported &= library_runs(a, "ck", GROUPED_M.harness, schedule)
-        supported &= a.dim() == 2 and b.dim() == 3
-        supported &= a.dtype in _COMMON_SUPPORTED_DTYPES and b.dtype in _COMMON_SUPPORTED_DTYPES
+        supported &= _runs(a[2], "ck", GROUPED_M.harness, schedule)
+        supported &= len(a[0]) == 2 and len(b[0]) == 3
+        supported &= a[1] in _COMMON_SUPPORTED_DTYPES and b[1] in _COMMON_SUPPORTED_DTYPES
         supported &= not trans_a
         return supported
 
@@ -226,26 +236,32 @@ class GroupedGEMMVariableKCKBackend(KernelBackend):
 
     @staticmethod
     def can_handle(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        trans_c: bool,
-        num_cu: int | None,
-        schedule: str = "static",
-        inplace_add_to_out: bool = False,
+        a,
+        b,
+        group_lens,
+        group_offs,
+        trans_a,
+        trans_b,
+        trans_c,
+        num_cu,
+        schedule="static",
+        inplace_add_to_out=False,
+        out=None,
+        _meta=None,
         **kwargs,
     ) -> bool:
-        supported = True
+        if _meta is None:
+            _meta = variable_k_meta(
+                a, b, group_lens, trans_a, trans_b, trans_c, num_cu, schedule, inplace_add_to_out, out
+            )
+        _, a, b, _, trans_a, trans_b, _, _, schedule, add, out, _ = _meta
         # This backend has no beta=1 accumulate epilogue.
-        supported &= not inplace_add_to_out
+        supported = not add
         supported &= build_ck()
         supported &= schedule in _WS_SUPPORTED_SCHEDULES
-        supported &= library_runs(a, "ck", VARIABLE_K.harness, schedule)
-        supported &= a.dim() == 2 and b.dim() == 2
-        supported &= a.dtype in _COMMON_SUPPORTED_DTYPES and b.dtype in _COMMON_SUPPORTED_DTYPES
+        supported &= _runs(a[2], "ck", VARIABLE_K.harness, schedule)
+        supported &= len(a[0]) == 2 and len(b[0]) == 2
+        supported &= a[1] in _COMMON_SUPPORTED_DTYPES and b[1] in _COMMON_SUPPORTED_DTYPES
         supported &= trans_a and not trans_b
         return supported
 
@@ -317,21 +333,24 @@ class GroupedGEMMHipblasltBackend(KernelBackend):
 
     @staticmethod
     def can_handle(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        num_cu: int | None,
-        schedule: str = "static",
+        a,
+        b,
+        group_lens,
+        group_offs,
+        trans_a,
+        trans_b,
+        num_cu,
+        schedule="static",
+        _meta=None,
         **kwargs,
     ) -> bool:
-        supported = True
-        supported &= schedule in _NON_WS_SUPPORTED_SCHEDULES
-        supported &= library_runs(a, "hipblaslt", GROUPED_M.harness)
-        supported &= a.dim() == 2 and b.dim() == 3
-        supported &= a.dtype in _COMMON_SUPPORTED_DTYPES and b.dtype in _COMMON_SUPPORTED_DTYPES
+        if _meta is None:
+            _meta = grouped_m_meta(a, b, group_lens, group_offs, trans_a, trans_b, num_cu, schedule)
+        _, a, b, _, trans_a, _, _, schedule = _meta
+        supported = schedule in _NON_WS_SUPPORTED_SCHEDULES
+        supported &= _runs(a[2], "hipblaslt", GROUPED_M.harness)
+        supported &= len(a[0]) == 2 and len(b[0]) == 3
+        supported &= a[1] in _COMMON_SUPPORTED_DTYPES and b[1] in _COMMON_SUPPORTED_DTYPES
         supported &= not trans_a
         return supported
 
@@ -369,30 +388,33 @@ class GroupedGEMMVariableKHipblasltBackend(KernelBackend):
 
     @staticmethod
     def can_handle(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        trans_c: bool,
-        num_cu: int | None,
-        schedule: str = "static",
-        inplace_add_to_out: bool = False,
-        out: torch.Tensor | None = None,
+        a,
+        b,
+        group_lens,
+        group_offs,
+        trans_a,
+        trans_b,
+        trans_c,
+        num_cu,
+        schedule="static",
+        inplace_add_to_out=False,
+        out=None,
+        _meta=None,
         **kwargs,
     ) -> bool:
-        supported = True
-        supported &= schedule in _NON_WS_SUPPORTED_SCHEDULES
-        supported &= library_runs(a, "hipblaslt", VARIABLE_K.harness)
-        supported &= a.dim() == 2 and b.dim() == 2
-        supported &= a.dtype in _COMMON_SUPPORTED_DTYPES and b.dtype in _COMMON_SUPPORTED_DTYPES
+        if _meta is None:
+            _meta = variable_k_meta(
+                a, b, group_lens, trans_a, trans_b, trans_c, num_cu, schedule, inplace_add_to_out, out
+            )
+        _, a, b, _, trans_a, trans_b, _, _, schedule, add, out, _ = _meta
+        supported = schedule in _NON_WS_SUPPORTED_SCHEDULES
+        supported &= _runs(a[2], "hipblaslt", VARIABLE_K.harness)
+        supported &= len(a[0]) == 2 and len(b[0]) == 2
+        supported &= a[1] in _COMMON_SUPPORTED_DTYPES and b[1] in _COMMON_SUPPORTED_DTYPES
         supported &= trans_a and not trans_b
-
-        if inplace_add_to_out:
-            supported &= out is not None and out.is_contiguous()
-            supported &= out is not None and (out.dtype == a.dtype or out.dtype == torch.float32)
-
+        if add:
+            supported &= out is not None and meta_contiguous(out[0], out[2])
+            supported &= out is not None and out[1] in (a[1], "float32")
         return supported
 
     @staticmethod
@@ -495,13 +517,15 @@ class GroupedGEMMKernelDispatcher(CellDispatcher, GroupedDispatcher):
     _cache = TuneCache(1024)
 
     @classmethod
-    def make_key(cls, a, b, group_lens, group_offs, trans_a, trans_b, num_cu, schedule="static", **kwargs):
-        bs = b.shape[0]
-        m = a.shape[1] if trans_a else a.shape[0]
-        n = b.shape[-2] if trans_b else b.shape[-1]
-        k = a.shape[0] if trans_a else a.shape[1]
-        key = (bs, m, n, k, a.dtype, b.dtype, a.dtype, trans_a, trans_b, False)
-        return (*key, *_conditions(a, b, num_cu, schedule))
+    def request_meta(
+        cls, a, b, group_lens, group_offs, trans_a, trans_b, num_cu, schedule="static", **kwargs
+    ):
+        return grouped_m_meta(a, b, group_lens, group_offs, trans_a, trans_b, num_cu, schedule)
+
+    @classmethod
+    def make_key(cls, _meta=None, **kwargs):
+        # The request metadata: the words of a call, the admission of its libraries and its keys read nothing else.
+        return _meta if _meta is not None else cls.request_meta(**kwargs)
 
     @classmethod
     def _signature(cls, kwargs, restrict):
@@ -521,7 +545,7 @@ class GroupedGEMMVariableKKernelDispatcher(CellDispatcher, GroupedDispatcher):
     _cache = TuneCache(1024)
 
     @classmethod
-    def make_key(
+    def request_meta(
         cls,
         a,
         b,
@@ -537,25 +561,18 @@ class GroupedGEMMVariableKKernelDispatcher(CellDispatcher, GroupedDispatcher):
         may_store=False,
         **kwargs,
     ):
-        bs = group_lens.shape[0]
-        m = a.shape[1] if trans_a else a.shape[0]
-        n = b.shape[-2] if trans_b else b.shape[-1]
-        k = a.shape[0] if trans_a else a.shape[1]
-        if trans_c:
-            m, n = n, m
-        key = (bs, m, n, k, a.dtype, b.dtype, a.dtype, trans_a, trans_b, trans_c)
-        # a call that may store is worded differently (``dispatch_cells._VariableKCells.calls``)
-        into = written_buffer_key(inplace_add_to_out, out), bool(inplace_add_to_out and may_store)
-        return (*key, *into, *_conditions(a, b, num_cu, schedule))
+        return variable_k_meta(
+            a, b, group_lens, trans_a, trans_b, trans_c, num_cu, schedule, inplace_add_to_out, out, may_store
+        )
+
+    @classmethod
+    def make_key(cls, _meta=None, **kwargs):
+        # The request metadata: the words of a call, the admission of its libraries and its keys read nothing else.
+        return _meta if _meta is not None else cls.request_meta(**kwargs)
 
     @classmethod
     def _signature(cls, kwargs, restrict):
         return signature(restrict, **kwargs)
-
-
-def _conditions(a, b, num_cu, schedule) -> tuple:
-    """The rest of what a backend's ``can_handle`` looks at: a cached choice runs without asking it again."""
-    return a.is_contiguous() and b.is_contiguous(), num_cu, schedule
 
 
 # ---- the calls ----

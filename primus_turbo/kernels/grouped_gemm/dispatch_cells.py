@@ -9,18 +9,37 @@
 Cell a backend runs by default is in ``defaults/``. How Cells are selected, timed, pinned and run is the same for every
 operator: ``primus_turbo/kernels/_dispatch_cells.py``."""
 
+import functools
 from typing import Optional, Tuple
 
 import torch
 
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
-from primus_turbo.kernels._dispatch_cells import Call, Cells, dtype_name
+from primus_turbo.kernels._dispatch_cells import (
+    Call,
+    Cells,
+    dtype_name,
+    meta_contiguous,
+    shape_meta,
+    tensor_meta,
+)
 from primus_turbo.kernels.grouped_gemm import defaults
 
-__all__ = ["GROUPED_M", "VARIABLE_K", "GroupedCells", "cap_cu", "grouped_m_signature", "int64", "signature"]
+__all__ = [
+    "GROUPED_M",
+    "VARIABLE_K",
+    "GroupedCells",
+    "cap_cu",
+    "grouped_m_meta",
+    "grouped_m_signature",
+    "int64",
+    "signature",
+    "variable_k_meta",
+]
 
 _PRECISION = {torch.bfloat16: "bf16", torch.float16: "fp16"}
+_PRECISION_BY_NAME = {dtype_name(dtype): name for dtype, name in _PRECISION.items()}
 _OUT_ALIGNMENT = 16  # bytes, of an ``out`` the caller gives (the harness's contract)
 
 
@@ -57,39 +76,13 @@ class GroupedCells(Cells):
 class _GroupedMCells(GroupedCells):
     harness = "grouped_gemm"
 
-    def calls(
-        self, a, b, group_offs, trans_a, trans_b, num_cu, schedule="static", **kwargs
-    ) -> Tuple[Call, ...]:
-        """One wording: NT for ``b`` ``[g, n, k]``, NN for ``[g, k, n]``, with the form ``cap_cu`` when the CUs are
-        limited. The operands are copied when they are not contiguous, and no Cell is called for ``a`` without rows."""
-        if self._unsaid(a, b, group_offs, trans_a, trans_b, schedule):
-            return ()
-        g, n = b.shape[0], b.shape[1] if trans_b else b.shape[2]
-        shape = (("g", g), ("m", max(1, a.shape[0])), ("n", n), ("k", a.shape[1]))
-        form = (("cap_cu", True),) if cap_cu(num_cu, a.device) else ()
-        return (
-            Call(arch_of(a.device.index), "NT" if trans_b else "NN", _PRECISION[a.dtype], shape, True, form),
-        )
+    def calls(self, _meta=None, **kwargs) -> Tuple[Call, ...]:
+        """One wording (:func:`_grouped_m_calls`), from the metadata the dispatch worked out (``_meta``), else from the
+        arguments."""
+        return _grouped_m_calls(_meta if _meta is not None else grouped_m_meta(**kwargs))
 
-    @staticmethod
-    def _unsaid(a, b, group_offs, trans_a, trans_b, schedule) -> str | None:
-        """What of a call the harness has no words for."""
-        if schedule != "static":
-            return f"it has no schedule {schedule!r}"
-        if trans_a or a.dim() != 2 or b.dim() != 3 or a.shape[1] != b.shape[2 if trans_b else 1]:
-            return f"the operands are not a [m, k] and b {'[g, n, k]' if trans_b else '[g, k, n]'}"
-        if not a.is_cuda or b.device != a.device or group_offs.device != a.device:
-            return "the operands and the offsets are not on one GPU"
-        if a.dtype not in _PRECISION or b.dtype != a.dtype:
-            return f"the operands are {dtype_name(a.dtype)} and {dtype_name(b.dtype)}, not both bf16 or both fp16"
-        if min(b.shape) < 1:
-            return "the product is empty"
-        if group_offs.numel() != b.shape[0] + 1:
-            return f"group_offs has {group_offs.numel()} offsets, not one more than the {b.shape[0]} groups"
-        return None
-
-    def why_no_call(self, cell, a, b, group_offs, trans_a, trans_b, schedule="static", **kwargs) -> str:
-        return self._unsaid(a, b, group_offs, trans_a, trans_b, schedule)
+    def why_no_call(self, cell, _meta=None, **kwargs) -> str:
+        return _grouped_m_unsaid(_meta if _meta is not None else grouped_m_meta(**kwargs))
 
     def run(self, entry, call, a, b, group_offs, num_cu, **kwargs):
         n = dict(call.shape)["n"]
@@ -101,6 +94,65 @@ class _GroupedMCells(GroupedCells):
 
 
 GROUPED_M = _GroupedMCells()
+
+
+def _numel(shape) -> int:
+    n = 1
+    for size in shape:
+        n *= size
+    return n
+
+
+def grouped_m_meta(
+    a, b, group_lens, group_offs, trans_a, trans_b, num_cu, schedule="static", **kwargs
+) -> tuple:
+    """The request metadata of a grouped-M call: all that its words, the admission of its libraries and its keys read.
+    The operands are copied contiguous before a kernel reads them, so their strides and alignment are not in it
+    (``_dispatch_cells.shape_meta``), nor are the lengths of the groups, which no admission reads."""
+    a_meta = shape_meta(a)
+    device = a_meta[2]
+    return (
+        arch_of(device) if device >= 0 else "",
+        a_meta,
+        shape_meta(b),
+        shape_meta(group_offs),
+        bool(trans_a),
+        bool(trans_b),
+        num_cu,
+        schedule,
+    )
+
+
+def _grouped_m_unsaid(meta: tuple) -> str | None:
+    """What of a grouped-M call the harness has no words for."""
+    _, a, b, offs, trans_a, trans_b, _, schedule = meta
+    if schedule != "static":
+        return f"it has no schedule {schedule!r}"
+    if trans_a or len(a[0]) != 2 or len(b[0]) != 3 or a[0][1] != b[0][2 if trans_b else 1]:
+        return f"the operands are not a [m, k] and b {'[g, n, k]' if trans_b else '[g, k, n]'}"
+    if a[2] < 0 or b[2] != a[2] or offs[2] != a[2]:
+        return "the operands and the offsets are not on one GPU"
+    if a[1] not in _PRECISION_BY_NAME or b[1] != a[1]:
+        return f"the operands are {a[1]} and {b[1]}, not both bf16 or both fp16"
+    if min(b[0]) < 1:
+        return "the product is empty"
+    if _numel(offs[0]) != b[0][0] + 1:
+        return f"group_offs has {_numel(offs[0])} offsets, not one more than the {b[0][0]} groups"
+    return None
+
+
+@functools.lru_cache(maxsize=4096)
+def _grouped_m_calls(meta: tuple) -> Tuple[Call, ...]:
+    """One wording of a grouped-M call from its metadata alone: NT for ``b`` ``[g, n, k]``, NN for ``[g, k, n]``, with
+    the form ``cap_cu`` when the CUs are limited. The operands are copied when they are not contiguous, and no Cell is
+    called for ``a`` without rows."""
+    if _grouped_m_unsaid(meta) is not None:
+        return ()
+    arch, a, b, _, _, trans_b, num_cu, _ = meta
+    g, n = b[0][0], b[0][1] if trans_b else b[0][2]
+    shape = (("g", g), ("m", max(1, a[0][0])), ("n", n), ("k", a[0][1]))
+    form = (("cap_cu", True),) if cap_cu(num_cu, a[2]) else ()
+    return (Call(arch, "NT" if trans_b else "NN", _PRECISION_BY_NAME[a[1]], shape, True, form),)
 
 
 def grouped_m_signature(restrict, a, b, trans_a, trans_b, num_cu, schedule="static", **kwargs) -> dict:
@@ -126,86 +178,13 @@ def grouped_m_signature(restrict, a, b, trans_a, trans_b, num_cu, schedule="stat
 class _VariableKCells(GroupedCells):
     harness = "grouped_gemm_variable_k"
 
-    def calls(
-        self,
-        a,
-        b,
-        group_lens,
-        trans_a,
-        trans_b,
-        trans_c,
-        num_cu,
-        schedule="static",
-        inplace_add_to_out=False,
-        out=None,
-        may_store=False,
-        **kwargs,
-    ) -> Tuple[Call, ...]:
-        """A transposed product is that of the operands exchanged, ``(A.T B).T = B.T A``, over the same rows: a Cell
-        that has no transposed store gets it worded that way. An fp32 ``out`` that may be replaced is
-        overwritten where a Cell can, which saves reading it."""
-        if self._unsaid(a, b, group_lens, trans_a, trans_b, trans_c, schedule, inplace_add_to_out, out):
-            return ()
-        arch, precision = arch_of(a.device.index), _PRECISION[a.dtype]
-        g, k = group_lens.numel(), max(1, a.shape[0])  # (every Cell takes operands without rows)
-        writes = ("overwrite",)
-        if inplace_add_to_out:
-            writes = ("overwrite", "add") if may_store and out.dtype == torch.float32 else ("add",)
-        fp32 = inplace_add_to_out and out.dtype == torch.float32
-        cap = cap_cu(num_cu, a.device) > 0
-        calls = []
-        for write in writes:
-            for exchanged in (False, True) if trans_c else (False,):
-                m, n = (b.shape[1], a.shape[1]) if exchanged else (a.shape[1], b.shape[1])
-                form = (
-                    ("write", write if write != "overwrite" else None),
-                    ("out", "fp32" if fp32 else None),
-                    ("trans_c", True if trans_c and not exchanged else None),
-                    ("cap_cu", True if cap else None),
-                )
-                form = tuple(pair for pair in form if pair[1] is not None)
-                shape = (("g", g), ("m", m), ("n", n), ("k", k))
-                calls.append(Call(arch, "TN", precision, shape, True, form, (write, exchanged)))
-        return tuple(calls)
+    def calls(self, _meta=None, **kwargs) -> Tuple[Call, ...]:
+        """The wordings (:func:`_variable_k_calls`), from the metadata the dispatch worked out (``_meta``), else from the
+        arguments."""
+        return _variable_k_calls(_meta if _meta is not None else variable_k_meta(**kwargs))
 
-    @staticmethod
-    def _unsaid(a, b, group_lens, trans_a, trans_b, trans_c, schedule, inplace_add_to_out, out) -> str | None:
-        """What of a call the harness has no words for."""
-        if schedule != "static":
-            return f"it has no schedule {schedule!r}"
-        if not trans_a or trans_b or a.dim() != 2 or b.dim() != 2 or a.shape[0] != b.shape[0]:
-            return "the operands are not a [k, m] and b [k, n] over the same rows"
-        if not a.is_cuda or not b.is_cuda or a.device != b.device:
-            return "the operands are not on one GPU"
-        if a.dtype not in _PRECISION or b.dtype != a.dtype:
-            return f"the operands are {dtype_name(a.dtype)} and {dtype_name(b.dtype)}, not both bf16 or both fp16"
-        if min(a.shape[1], b.shape[1], group_lens.numel()) < 1:
-            return "the product is empty"
-        if inplace_add_to_out:
-            m, n = (b.shape[1], a.shape[1]) if trans_c else (a.shape[1], b.shape[1])
-            if out is None or tuple(out.shape) != (group_lens.numel(), m, n) or not out.is_contiguous():
-                return f"out is not a contiguous [{group_lens.numel()}, {m}, {n}]"
-            if out.dtype not in (a.dtype, torch.float32):
-                return f"out is {dtype_name(out.dtype)}, not {dtype_name(a.dtype)} or float32"
-            if out.data_ptr() % _OUT_ALIGNMENT:
-                return f"out does not start at a multiple of {_OUT_ALIGNMENT} bytes"
-        return None
-
-    def why_no_call(
-        self,
-        cell,
-        a,
-        b,
-        group_lens,
-        trans_a,
-        trans_b,
-        trans_c,
-        schedule="static",
-        inplace_add_to_out=False,
-        out=None,
-        **kwargs,
-    ) -> str:
-        return self._unsaid(a, b, group_lens, trans_a, trans_b, trans_c, schedule, inplace_add_to_out, out)
+    def why_no_call(self, cell, _meta=None, **kwargs) -> str:
+        return _variable_k_unsaid(_meta if _meta is not None else variable_k_meta(**kwargs))
 
     def run(
         self,
@@ -240,6 +219,98 @@ class _VariableKCells(GroupedCells):
 
 
 VARIABLE_K = _VariableKCells()
+
+
+def variable_k_meta(
+    a,
+    b,
+    group_lens,
+    trans_a,
+    trans_b,
+    trans_c,
+    num_cu,
+    schedule="static",
+    inplace_add_to_out=False,
+    out=None,
+    may_store=False,
+    **kwargs,
+) -> tuple:
+    """The request metadata of a variable-K call: all that its words, the admission of its libraries and its keys read.
+    The operands are copied contiguous before a kernel reads them (``_dispatch_cells.shape_meta``); ``out``, which is
+    written in place, has its strides and alignment (``tensor_meta``). The offsets of the groups are read by no
+    admission and are not in it."""
+    a_meta = shape_meta(a)
+    device = a_meta[2]
+    return (
+        arch_of(device) if device >= 0 else "",
+        a_meta,
+        shape_meta(b),
+        shape_meta(group_lens),
+        bool(trans_a),
+        bool(trans_b),
+        bool(trans_c),
+        num_cu,
+        schedule,
+        bool(inplace_add_to_out),
+        tensor_meta(out) if inplace_add_to_out and out is not None else None,
+        bool(may_store),
+    )
+
+
+def _variable_k_unsaid(meta: tuple) -> str | None:
+    """What of a variable-K call the harness has no words for."""
+    _, a, b, lens, trans_a, trans_b, trans_c, _, schedule, add, out, _ = meta
+    if schedule != "static":
+        return f"it has no schedule {schedule!r}"
+    if not trans_a or trans_b or len(a[0]) != 2 or len(b[0]) != 2 or a[0][0] != b[0][0]:
+        return "the operands are not a [k, m] and b [k, n] over the same rows"
+    if a[2] < 0 or b[2] != a[2]:
+        return "the operands are not on one GPU"
+    if a[1] not in _PRECISION_BY_NAME or b[1] != a[1]:
+        return f"the operands are {a[1]} and {b[1]}, not both bf16 or both fp16"
+    g = _numel(lens[0])
+    if min(a[0][1], b[0][1], g) < 1:
+        return "the product is empty"
+    if add:
+        m, n = (b[0][1], a[0][1]) if trans_c else (a[0][1], b[0][1])
+        if out is None or tuple(out[0]) != (g, m, n) or not meta_contiguous(out[0], out[2]):
+            return f"out is not a contiguous [{g}, {m}, {n}]"
+        if out[1] not in (a[1], "float32"):
+            return f"out is {out[1]}, not {a[1]} or float32"
+        if out[3] < _OUT_ALIGNMENT:
+            return f"out does not start at a multiple of {_OUT_ALIGNMENT} bytes"
+    return None
+
+
+@functools.lru_cache(maxsize=4096)
+def _variable_k_calls(meta: tuple) -> Tuple[Call, ...]:
+    """The wordings of a variable-K call from its metadata alone. A transposed product is that of the operands
+    exchanged, ``(A.T B).T = B.T A``, over the same rows: a Cell that has no transposed store gets it worded that way.
+    An fp32 ``out`` that may be replaced is overwritten where a Cell can, which saves reading it."""
+    if _variable_k_unsaid(meta) is not None:
+        return ()
+    arch, a, b, lens, _, _, trans_c, num_cu, _, add, out, may_store = meta
+    precision = _PRECISION_BY_NAME[a[1]]
+    g, k = _numel(lens[0]), max(1, a[0][0])  # (every Cell takes operands without rows)
+    writes = ("overwrite",)
+    if add:
+        writes = ("overwrite", "add") if may_store and out[1] == "float32" else ("add",)
+    fp32 = add and out[1] == "float32"
+    cap = cap_cu(num_cu, a[2]) > 0
+    calls = []
+    for write in writes:
+        for exchanged in (False, True) if trans_c else (False,):
+            m, n = (b[0][1], a[0][1]) if exchanged else (a[0][1], b[0][1])
+            form = (
+                ("write", write if write != "overwrite" else None),
+                ("out", "fp32" if fp32 else None),
+                ("trans_c", True if trans_c and not exchanged else None),
+                ("cap_cu", True if cap else None),
+            )
+            form = tuple(pair for pair in form if pair[1] is not None)
+            shape = (("g", g), ("m", m), ("n", n), ("k", k))
+            calls.append(Call(arch, "TN", precision, shape, True, form, (write, exchanged)))
+    return tuple(calls)
 
 
 def signature(
