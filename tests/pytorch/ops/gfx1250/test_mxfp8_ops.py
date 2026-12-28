@@ -15,7 +15,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import primus_turbo.kernels.grouped_gemm.dispatch_fp8 as grouped_dispatch
+import primus_turbo.dispatch.grouped_gemm._fp8 as grouped_dispatch
 import primus_turbo.pytorch.core.quantized_tensor as qt_mod
 import primus_turbo.pytorch.ops.utils as ops_utils
 from primus_turbo.dispatch import _cells as dispatch_cells

@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 
 import primus_turbo.pytorch as pt
-from primus_turbo.kernels.grouped_gemm import dispatch
+from primus_turbo.dispatch.grouped_gemm import api as dispatch
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,

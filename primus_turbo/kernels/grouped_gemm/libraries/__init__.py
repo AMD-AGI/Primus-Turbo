@@ -9,7 +9,7 @@
 
 A module holds a library's backends: for each contract it runs, the forms of a call it runs (``KernelBackend.TAKES``),
 its admission (``can_handle``) and its launch. Which library runs a call is the dispatch's choice
-(``kernels/grouped_gemm/dispatch*.py``, ``defaults/``). Nothing here imports the dispatch.
+(``primus_turbo/dispatch/grouped_gemm``). Nothing here imports the dispatch.
 
 The keys of :data:`COMPUTES` are contracts: the names of the harnesses in ``kernels/grouped_gemm/_harness``, those of
 FP8 scaled per tensor or per row, which have none (``grouped_gemm_fp8``, ``grouped_gemm_fp8_variable_k``), and CK's

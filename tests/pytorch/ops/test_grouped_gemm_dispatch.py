@@ -5,7 +5,7 @@
 ###############################################################################
 
 """The line between ``pytorch/ops/grouped_gemm.py``, which knows the training step, and
-``kernels/grouped_gemm/dispatch.py``, which knows the kernels: what each asks of the other. The choices are
+``dispatch/grouped_gemm/api.py``, which knows the kernels: what each asks of the other. The choices are
 checked for every architecture on any host (the architecture is faked); the weight gradients run on the GPU."""
 
 from pathlib import Path
@@ -16,8 +16,11 @@ import torch
 from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3
 from primus_turbo.dispatch import _cells as dispatch_cells
+from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_fp8
+from primus_turbo.dispatch.grouped_gemm import api as dispatch
+from primus_turbo.dispatch.grouped_gemm import policies
 from primus_turbo.kernels import discover
-from primus_turbo.kernels.grouped_gemm import defaults, dispatch, dispatch_fp8, libraries
+from primus_turbo.kernels.grouped_gemm import libraries
 from primus_turbo.kernels.grouped_gemm.libraries import ck as ck_lib
 from primus_turbo.kernels.grouped_gemm.libraries import hipblaslt as hipblaslt_lib
 from primus_turbo.pytorch.core.backend import (
@@ -88,10 +91,10 @@ def test_every_default_cell_exists():
     """The defaults name Cells of their own operator, architecture, contract, layout and technology, each with the
     manifest that says what it takes; the default backend of a contract runs one of them."""
     known = {cell.kernel_id: cell for cell in discover(operator="grouped_gemm")[0]}
-    archs = sorted(p.stem for p in Path(defaults.__file__).parent.glob("gfx*.py"))
+    archs = sorted(p.stem for p in Path(policies.__file__).parent.glob("gfx*.py"))
     assert archs == ["gfx1250", "gfx950"]
     for arch_name in archs:
-        here = defaults.of(arch_name)
+        here = policies.of(arch_name)
         assert {(c, layout) for _, c, layout in here.cells} == {
             ("grouped_gemm", "NT"),
             ("grouped_gemm", "NN"),
@@ -100,7 +103,7 @@ def test_every_default_cell_exists():
             ("grouped_gemm_mxfp8_variable_k", "NT"),
         }
         for technology, contract, layout in here.cells:
-            kernel_id, _ = defaults.cell(arch_name, technology, contract, layout)
+            kernel_id, _ = policies.cell(arch_name, technology, contract, layout)
             cell = known[kernel_id]
             assert arch_name in cell.archs and layout in cell.layouts
             assert (cell.harness, cell.backend) == (contract, technology)
@@ -113,7 +116,7 @@ def test_every_default_cell_exists():
     [("gfx942", True, False), ("gfx950", True, True), ("gfx1250", False, False), ("gfx90a", True, False)],
 )
 def test_where_the_libraries_run(arch, name, ck, work_steal):
-    """Which library computes which call on which architecture is data (``defaults/<arch>.py``): CK has no gfx1250
+    """Which library computes which call on which architecture is data (``kernels/grouped_gemm/libraries``): CK has no gfx1250
     kernels, and its work-stealing ones exist on gfx950 alone. hipBLASLt runs everywhere; an architecture without a file
     of its own has the common table."""
     arch(name)
@@ -207,7 +210,7 @@ def test_a_call_is_checked_once_per_kind(monkeypatch):
     """The way of every operator (``CellDispatcher.dispatch``): without auto-tune a call is worded and checked against
     the Cells' contracts once per kind, and later calls of that kind run what the first was given."""
     here = arch_of(torch.cuda.current_device())
-    if defaults.cell(here, "flydsl", "grouped_gemm", "NT") is None:
+    if policies.cell(here, "flydsl", "grouped_gemm", "NT") is None:
         pytest.skip("the grouped GEMM runs no Cell by default on this GPU")
     GlobalBackendManager.reset()
     dispatch_cells.set_kernel_cells(None)

@@ -85,7 +85,7 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    is not its business, and the code whose business that is names no Cell. A new Cell is a candidate; it
    becomes the default of its operator only in a change of the dispatch that says so. The dispatch is
    `primus_turbo/dispatch/` (`_select.py`, `_cells.py`; the dense GEMM's `gemm/api.py`, with its defaults as data
-   in `gemm/policies/`); the grouped GEMM's is still `kernels/grouped_gemm/dispatch*.py` and `defaults/`. One
+   in `gemm/policies/`; the grouped GEMM's `grouped_gemm/api.py` and `grouped_gemm/policies/`). One
    operator may hand a call to another's dispatch (one group of a grouped GEMM is a dense GEMM). What is under
    `kernels/` imports no front end, except a benchmark for its baselines, and its contracts and libraries import
    nothing of the dispatch; `check` holds them, and the dispatch, to it.

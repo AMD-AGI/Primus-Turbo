@@ -669,7 +669,7 @@ def test_flydsl_declines_an_odd_width_gfx950(trans_a):
     them, so an unpinned call takes another backend and a pinned one raises."""
     if not torch.cuda.is_available() or get_device_compute_capability() != (9, 5):
         pytest.skip("gfx950 only")
-    from primus_turbo.kernels.grouped_gemm import dispatch
+    from primus_turbo.dispatch.grouped_gemm import api as dispatch
 
     lens = torch.tensor([100, 156], device="cuda")
     offs = torch.tensor([0, 100, 256], device="cuda")

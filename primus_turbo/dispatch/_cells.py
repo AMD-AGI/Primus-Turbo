@@ -415,7 +415,7 @@ class Cells:
     ) -> Optional[Tuple[str, bool]]:
         """The Cell that the backend of a technology runs for the calls of a harness and layout on an architecture
         while Cells are off, and whether it does so for shapes above the ranges its manifest claims too; None: it has
-        none. A decision of the operator (its ``policies/<arch>.py``; the grouped GEMM's ``defaults/<arch>.py``)."""
+        none. A decision of the operator (its ``policies/<arch>.py``)."""
         return None
 
     def default_backend(self, arch: str, harness: str) -> Optional[BackendType]:

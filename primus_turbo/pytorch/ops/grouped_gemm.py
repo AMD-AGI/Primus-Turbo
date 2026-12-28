@@ -9,7 +9,7 @@
 This file says what a training step computes: which products, what is saved for the backward, whether the weight
 gradient is returned or written into ``main_grad``, whether it may replace what ``main_grad`` holds, and whether the
 gradients of several micro-batches are made as one. Which kernel computes a product, and whether it stored or added,
-is ``primus_turbo/kernels/grouped_gemm/dispatch.py``'s, one expert included.
+is ``primus_turbo/dispatch/grouped_gemm/api.py``'s, one expert included.
 """
 
 from functools import partial
@@ -17,7 +17,7 @@ from typing import Union
 
 import torch
 
-from primus_turbo.kernels.grouped_gemm import dispatch
+from primus_turbo.dispatch.grouped_gemm import api as dispatch
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 from primus_turbo.pytorch.ops.wgrad_merge import merge_group, merge_grouped_rows

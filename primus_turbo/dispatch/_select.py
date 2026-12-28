@@ -8,7 +8,7 @@
 auto-tuned winner, else the default, else the first backend that takes the call. ``choose`` decides it, as a
 :class:`Choice` that also says why; ``run`` records the choice for ``dispatch_report()`` and executes it;
 ``dispatch`` does both. The backends of an operator and the rules of its own are in
-``primus_turbo/dispatch/<operator>/`` (the grouped GEMM's: ``primus_turbo/kernels/grouped_gemm/dispatch*.py``).
+``primus_turbo/dispatch/<operator>/``.
 
 This module imports torch; ``primus_turbo.kernels`` does not import it."""
 

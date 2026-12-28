@@ -9,8 +9,8 @@ from typing import Optional, Union
 import torch
 
 from primus_turbo.common.operand_format import mx
-from primus_turbo.kernels.grouped_gemm import dispatch_fp8
-from primus_turbo.kernels.grouped_gemm.dispatch import group_offs_from_lens
+from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_fp8
+from primus_turbo.dispatch.grouped_gemm.api import group_offs_from_lens
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,

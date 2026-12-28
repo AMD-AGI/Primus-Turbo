@@ -82,7 +82,7 @@ def _run(code):
         "from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6",
         "from primus_turbo.pytorch.ops.gemm_fp4 import gemm_fp4",
         "from primus_turbo.pytorch.ops.grouped_gemm import grouped_gemm",
-        "from primus_turbo.kernels.grouped_gemm.dispatch_fp8 import *",
+        "from primus_turbo.dispatch.grouped_gemm._fp8 import *",
     ],
 )
 def test_the_function_and_the_package_whatever_is_imported_first(first):
@@ -100,8 +100,10 @@ def test_the_kernels_side_does_not_load_the_pytorch_front_end():
         "kernels.gemm.libraries.ck",
         "kernels.gemm.libraries.hipblaslt",
         "kernels.grouped_gemm._harness",
-        "kernels.grouped_gemm.dispatch",
-        "kernels.grouped_gemm.dispatch_fp8",
+        "kernels.grouped_gemm.libraries.ck",
+        "kernels.grouped_gemm.libraries.hipblaslt",
+        "dispatch.grouped_gemm.api",
+        "dispatch.grouped_gemm._fp8",
     ]
     imports = "\n".join(f"import primus_turbo.{name}" for name in modules)
     loaded = 'print([name for name in sys.modules if name.startswith("primus_turbo.pytorch")])'

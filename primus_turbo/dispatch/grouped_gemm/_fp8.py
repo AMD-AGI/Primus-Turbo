@@ -12,10 +12,10 @@ experts: which kernel runs a call. The operands come quantized, as codes and inv
   the weights;
 - :func:`grouped_gemm_fp8_variable_k_into`: the same, added to ``out``, or stored where the caller allows it.
 
-``kernels/grouped_gemm/dispatch.py`` is the bf16 counterpart. One expert is not special here: its rows run through
+``api.py`` is the bf16 counterpart. One expert is not special here: its rows run through
 the same kernels. An MXFP8 call is worded for the Kernel Cells of its harness (``_harness/grouped_gemm_mxfp8.py``,
 ``_harness/grouped_gemm_mxfp8_variable_k.py``), which no other backend runs; which Cell runs it by default is in
-``defaults/``. Tensorwise and rowwise calls have no harness: CK and hipBLASLt run them.
+``policies/``. Tensorwise and rowwise calls have no harness: CK and hipBLASLt run them.
 """
 
 from typing import Dict, Optional, Tuple
@@ -35,10 +35,10 @@ from primus_turbo.dispatch._cells import (
     operand_formats,
 )
 from primus_turbo.dispatch._select import BackendEntry, TuneCache, written_buffer_key
-from primus_turbo.kernels.grouped_gemm import defaults
+from primus_turbo.dispatch.grouped_gemm import policies
+from primus_turbo.dispatch.grouped_gemm._cells import GroupedCells, int64
+from primus_turbo.dispatch.grouped_gemm.api import GroupedDispatcher, library_default, pinned_for
 from primus_turbo.kernels.grouped_gemm.contracts._grouped import cap_cu
-from primus_turbo.kernels.grouped_gemm.dispatch import GroupedDispatcher, library_default, pinned_for
-from primus_turbo.kernels.grouped_gemm.dispatch_cells import GroupedCells, int64
 from primus_turbo.kernels.grouped_gemm.libraries.ck import (
     GroupedGEMMFP8CKBackend,
     GroupedGEMMFP8VariableKCKBackend,
@@ -67,12 +67,12 @@ GROUPED_M_LIBRARY, VARIABLE_K_LIBRARY = "grouped_gemm_fp8", "grouped_gemm_fp8_va
 def _default(
     a: torch.Tensor, harness: str, library: str, granularity: ScalingGranularity, accumulate: bool = False
 ) -> BackendChoice:
-    """The default backend: for MXFP8, that of its ``harness`` on the GPU of ``a`` (``defaults/``), and the library's
+    """The default backend: for MXFP8, that of its ``harness`` on the GPU of ``a`` (``policies/``), and the library's
     of the contract ``library`` elsewhere."""
     arch = arch_of(a.device.index)
     backend = None
     if granularity == ScalingGranularity.MX_BLOCKWISE:
-        backend = defaults.of(arch).backend.get(harness)
+        backend = policies.of(arch).backend.get(harness)
     return BackendChoice(backend=backend or library_default(arch, library, accumulate))
 
 

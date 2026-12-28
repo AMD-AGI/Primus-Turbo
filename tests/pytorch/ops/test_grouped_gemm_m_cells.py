@@ -4,8 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The Kernel Cells of the grouped-M GEMM in its dispatch (``kernels/grouped_gemm/dispatch_cells.py``): how a call
-reads in the words of the harness, what runs it by default (``kernels/grouped_gemm/defaults/``), and the Cells pinned by
+"""The Kernel Cells of the grouped-M GEMM in its dispatch (``dispatch/grouped_gemm/_cells.py``): how a call
+reads in the words of the harness, what runs it by default (``dispatch/grouped_gemm/policies/``), and the Cells pinned by
 their ID or found by auto-tune. On the GPU of the run: the Cells named are its defaults."""
 
 import json
@@ -17,9 +17,10 @@ import torch
 
 from primus_turbo.common.device import arch_of
 from primus_turbo.dispatch import _cells as dispatch_cells
+from primus_turbo.dispatch.grouped_gemm import api as dispatch
+from primus_turbo.dispatch.grouped_gemm import policies
+from primus_turbo.dispatch.grouped_gemm._cells import GROUPED_M
 from primus_turbo.kernels._cell import form_name
-from primus_turbo.kernels.grouped_gemm import defaults, dispatch
-from primus_turbo.kernels.grouped_gemm.dispatch_cells import GROUPED_M
 from primus_turbo.pytorch.core.backend import (
     GlobalBackendManager,
     PrecisionType,
@@ -39,7 +40,7 @@ SHAPE = {"g": 4, "m": 256, "n": 256, "k": 512}
 
 
 def default_cell(layout):
-    found = defaults.cell(ARCH, "flydsl", "grouped_gemm", layout)
+    found = policies.cell(ARCH, "flydsl", "grouped_gemm", layout)
     if found is None:
         pytest.skip(f"{ARCH} has no default grouped-M Cell")
     return found[0]
@@ -181,7 +182,7 @@ def test_a_pinned_cell_runs_the_calls_of_its_harness(timings, trans_b):
 def test_a_pinned_cell_that_cannot_run_the_call_raises_with_the_reason(case):
     nt = default_cell("NT")
     other = "gfx950" if ARCH == "gfx1250" else "gfx1250"
-    elsewhere = defaults.cell(other, "flydsl", "grouped_gemm", "NT")[0]
+    elsewhere = policies.cell(other, "flydsl", "grouped_gemm", "NT")[0]
     kernel, change, reason = {
         "layout": (nt, {"trans_b": False}, "the call is NN"),
         "arch": (elsewhere, {}, f"it is for {other}, this GPU is {ARCH}"),

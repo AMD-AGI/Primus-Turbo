@@ -51,22 +51,23 @@ says, and a Cell names the formats it reads under `operand_format` in its manife
 `run`, with the arguments its harness lists for the forms it takes (`OPERANDS`, then those), and lists what
 it takes beside the default under `takes` in its manifest; `bench` checks every form it lists on `FORM_SHAPES` of
 its `bench.py`, and with `--record` the evidence of each is on its own. A condition on the shape in some form is
-the Cell's `supports`, whose request names the form. The dispatch ([`dispatch_cells.py`](dispatch_cells.py)) tries
+the Cell's `supports`, whose request names the form. The dispatch ([`dispatch/grouped_gemm/_cells.py`](../../dispatch/grouped_gemm/_cells.py)) tries
 the wordings of a call in turn: a Cell without `trans_c` gets the operands exchanged, one that cannot store
 where it may gets the call as an addition.
 
 ## Which Cell runs a call
 
 The dispatch words a call in the terms of its harness: bf16 / fp16 in [`contracts/_grouped.py`](contracts/_grouped.py),
-MXFP8 in [`dispatch_fp8.py`](dispatch_fp8.py). How Cells are then chosen, timed and pinned is the same for every
+MXFP8 in [`dispatch/grouped_gemm/_fp8.py`](../../dispatch/grouped_gemm/_fp8.py). How Cells are then chosen, timed and pinned is the same for every
 operator ([`dispatch/_cells.py`](../../dispatch/_cells.py)). A Cell is a candidate of auto-tune, and can be pinned
 (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`, `FP8:<kernel ID>`), by its directory alone; its
 `results.jsonl` is not read. What a backend runs when nobody asks for anything else is in
-[`defaults/<arch>.py`](defaults/__init__.py), data only: making a Cell the default is a line there, in a PR of its
-own. Where CK and hipBLASLt compute a contract right is no choice, and is [`libraries/`](libraries/__init__.py)
-(`COMPUTES`; CK's work-stealing kernels are contracts of their own), so the dispatch names no architecture. Without auto-tune a call is worded and checked once per kind, as the
+[`dispatch/grouped_gemm/policies/<arch>.py`](../../dispatch/grouped_gemm/policies/__init__.py), data only: making a
+Cell the default is a line there, in a PR of its own. Where CK and hipBLASLt compute a contract right is no choice, and
+is [`libraries/`](libraries/__init__.py) (`COMPUTES`; CK's work-stealing kernels are contracts of their own), so the
+dispatch names no architecture. Without auto-tune a call is worded and checked once per kind, as the
 dense GEMM's is (`CellDispatcher.dispatch`). The front end quantizes MXFP8 operands before the call, so it asks first how the Cells that will run read them:
-`mxfp8_operand_format`, `mxfp8_reads_k_blocked` and `adds_mx_into` of `dispatch_fp8.py` answer from the manifest of
+`mxfp8_operand_format`, `mxfp8_reads_k_blocked` and `adds_mx_into` of `dispatch/grouped_gemm/_fp8.py` answer from the manifest of
 the Cell that the pin or the default names, or from the `TAKES` of the library that it runs.
 
 ## Configurations

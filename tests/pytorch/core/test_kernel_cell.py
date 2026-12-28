@@ -2206,7 +2206,12 @@ def test_packaging_covers_every_file_of_the_cells_and_components():
             if not skip and not _cell._generated_by_hipify(path) and path not in covered:
                 missing.append(path.relative_to(root).as_posix())
     harnesses = [p for p in root.glob("kernels/*/_harness/*") if p.name != "__pycache__"]
-    dispatch = [*root.glob("kernels/gemm/*.py"), *root.glob("kernels/grouped_gemm/*.py")]
+    # the modules of an operator directory: its contracts and libraries, and a dispatch not yet in primus_turbo/dispatch/
+    dispatch = [
+        *root.glob("kernels/*/contracts/*.py"),
+        *root.glob("kernels/*/libraries/*.py"),
+        *root.glob("kernels/*/*.py"),
+    ]
     assert harnesses and dispatch
     missing += [p.relative_to(root).as_posix() for p in [*harnesses, *dispatch] if p not in covered]
     for component in _cell.component_paths():

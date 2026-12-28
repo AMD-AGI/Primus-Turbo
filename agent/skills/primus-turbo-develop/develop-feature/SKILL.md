@@ -47,8 +47,8 @@ the request to `CellDispatcher.dispatch` (`dispatch/_cells.py`), the one way to 
 (`_bf16.py`, `_fp8.py`, ...) has a `Cells` that words a call for the harness, and the dispatcher with
 its `_backends` and `make_key`; the backends of the libraries, one `KernelBackend` each with `TAKES`, `can_handle` and
 `execute`, are in `kernels/gemm/libraries/` (one module per library), and the words of a call in
-`kernels/gemm/contracts/`, neither of which imports the dispatch. The grouped GEMM's dispatch is still
-`kernels/grouped_gemm/dispatch*.py`, the same way. A dispatch imports no front end. A Cell of a contract that a
+`kernels/gemm/contracts/`, neither of which imports the dispatch. The grouped GEMM's dispatch is
+`dispatch/grouped_gemm/` the same way. A dispatch imports no front end. A Cell of a contract that a
 `Cells` words needs no change here.
 
 - `can_handle` returns `False`, never raises, for what the backend does not take. For a backend
