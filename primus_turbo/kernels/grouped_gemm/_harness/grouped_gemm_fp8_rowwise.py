@@ -32,24 +32,22 @@ in ``grouped_gemm.py``:
 ``check`` runs every split of ``_groups.py``, and ``ragged`` once more with rows past the last group, which hold
 NaN; the reference and its bounds are said in ``_fp8.py``. The evidence of every Cell includes the shapes of
 ``REQUIRED`` in the first form it takes, and those of ``REQUIRED_FORMS`` in the others, as far as the Cell takes
-them. The constants below are literals: ``python -m primus_turbo.kernels check`` reads them without importing this
-module, and holds the manifests and the entries of the Cells to them."""
+them. Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and ``TAKES``, are
+``contracts/grouped_gemm_fp8_rowwise.py``, which ``python -m primus_turbo.kernels check`` holds the manifests and
+the entries of the Cells to; the constants below are literals it reads too.
+"""
 
 import functools
 
 from primus_turbo.kernels.grouped_gemm._harness import _fp8, _groups
+from primus_turbo.kernels.grouped_gemm.contracts.grouped_gemm_fp8_rowwise import (  # noqa: F401  (bench reads them here)
+    FIELDS,
+    LAYOUTS,
+    OPERANDS,
+    PRECISIONS,
+    TAKES,
+)
 
-FIELDS = ("g", "m", "n", "k")  # groups, rows of all groups together, columns of out, contraction
-OPERANDS = ("a", "a_scale_inv", "b", "b_scale_inv", "group_offs", "out")
-LAYOUTS = {
-    "NT": {"a": ("m", "k"), "b": ("g", "n", "k")},  # the forward
-    "NN": {"a": ("m", "k"), "b": ("g", "k", "n")},  # the gradient of a
-}
-PRECISIONS = ("fp8_e4m3", "fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
-TAKES = {
-    "out": ("bf16", "fp16"),
-    "cap_cu": (False, True),
-}
 CAP_CU = 32  # the limit a check gives a kernel that honours one
 # (g, m, n, k): whole tiles; m and n that end inside a tile; k much longer than out is wide; many short groups
 REQUIRED = ((8, 4096, 2048, 1024), (5, 3000, 1000, 512), (2, 512, 256, 8192), (64, 4096, 768, 256))

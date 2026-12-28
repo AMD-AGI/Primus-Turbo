@@ -19,7 +19,9 @@ over its own rows into its own output. One module per signature:
 ``grouped_gemm_mxfp8``                        grouped-M, MXFP8, NT
 ``grouped_gemm_mxfp8_variable_k``             variable-K, MXFP8, NT
 
-The FP8 harnesses are split by the granularity of the scales, as those of the dense GEMM are. How the MXFP8 operands
+The FP8 harnesses are split by the granularity of the scales, as those of the dense GEMM are. Each imports the words of
+its contract (``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS``, ``TAKES``) from
+``kernels/grouped_gemm/contracts/<name>.py``. How the MXFP8 operands
 are stored is a form of the call (``operand_format``), not another signature. ``_groups.py`` holds what the modules
 share: how rows are split into groups, the guarded output, the verdict and the timing; ``_fp8.py`` what the FP8
 ones scaled per tensor or per row share. Each module's docstring is the contract. A harness holds no kernel algorithm and does not decide which Cell runs; the rules for

@@ -36,30 +36,27 @@ and no others, and is checked and recorded form by form:
 ``out``             its dtype. Not an argument: the entry sees the tensor
 ``cap_cu``          the entry honours ``cap_cu`` > 0: it occupies at most that many CUs (0: no limit)
 
-Correctness: the reference is computed from the row-major operands, before they are stored in a format, so neither the
-quantization error nor the format is in it. ``check`` runs every split of ``_groups.py``, the padding rows holding NaN;
-``block16`` operands once more without the storage their quantizers allocate after them. The evidence of every Cell
-includes the shapes of ``REQUIRED`` in the first form it takes, and those of ``REQUIRED_FORMS`` in the others, as far as
-the Cell takes them. The constants below are literals: ``python -m primus_turbo.kernels check`` reads them without
-importing this module, and holds the manifests and the entries of the Cells to them.
+Correctness: the reference is computed from the row-major operands, before they are stored in a format, so neither
+the quantization error nor the format is in it. ``check`` runs every split of ``_groups.py``, the padding rows
+holding NaN; ``block16`` operands once more without the storage their quantizers allocate after them. The evidence
+of every Cell includes the shapes of ``REQUIRED`` in the first form it takes, and those of ``REQUIRED_FORMS`` in the
+others, as far as the Cell takes them. Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and
+``TAKES``, are ``contracts/grouped_gemm_mxfp8.py``, which ``python -m primus_turbo.kernels check`` holds the
+manifests and the entries of the Cells to; the constants below are literals it reads too.
 """
 
 import functools
 
 from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels.grouped_gemm._harness import _groups
+from primus_turbo.kernels.grouped_gemm.contracts.grouped_gemm_mxfp8 import (  # noqa: F401  (bench reads them here)
+    FIELDS,
+    LAYOUTS,
+    OPERANDS,
+    PRECISIONS,
+    TAKES,
+)
 
-FIELDS = ("g", "m", "n", "k")  # groups, rows of out, columns of out, contraction
-OPERANDS = ("a", "a_scale", "b", "b_scale", "group_offs", "group_offs_out", "out")
-LAYOUTS = {
-    "NT": {"a": ("m", "k"), "b": ("g", "n", "k")},
-}
-PRECISIONS = ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp8_e5m2xe4m3", "mxfp8_e4m3xe5m2")
-TAKES = {
-    "operand_format": ("row_major", "block16", "b_k_blocked"),
-    "out": ("bf16", "fp16"),
-    "cap_cu": (False, True),
-}
 CAP_CU = 32  # the limit a check gives a kernel that honours one
 # (g, m, n, k): whole tiles; m and n that end inside a tile; k much longer than out is wide; many short groups
 REQUIRED = ((8, 4096, 2048, 1024), (5, 3000, 1056, 512), (2, 512, 256, 8192), (64, 4096, 768, 256))

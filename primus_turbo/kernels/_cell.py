@@ -37,9 +37,10 @@ HARNESS = "_harness"
 # Which kernel runs a call of an operator is not here: it is the dispatch's, primus_turbo/dispatch/<operator>/, with its
 # defaults as data in policies/<arch>.py. The front ends call it, so it imports none of them; nothing under kernels/
 # imports it.
-# How the dispatch reads a call of an operator, kernels/<operator>/contracts/: its request metadata and its words, one
-# module per signature family; and the libraries' adapters, kernels/<operator>/libraries/. Python modules, held to the
-# rule of the dispatch: no front end.
+# How the dispatch reads a call of an operator, kernels/<operator>/contracts/: the words of each contract, one module of
+# literals per contract named after it (CONTRACT_CONSTANTS), and the code that reads a call in them, its request metadata
+# and its wordings, one private module per signature family; and the libraries not yet Cells, kernels/<operator>/
+# libraries/. Python modules, held to the rule of the dispatch: no front end.
 CONTRACTS = "contracts"
 LIBRARIES = "libraries"
 _OPERATOR_PACKAGES = (HARNESS, CONTRACTS, LIBRARIES)
@@ -47,10 +48,12 @@ FRONT_ENDS = ("pytorch", "jax")
 # What a harness may import besides the modules beside it, the standard library and the names
 # primus_turbo.kernels offers; and what would hide an import from the check.
 HARNESS_FRAMEWORKS = ("torch",)
-# What a harness states about its contract as literals: the shape fields; the operand layouts; the precisions; the
-# positional arguments of an entry, in order; the forms of a call, {field: values}, the default first; the shapes that
-# the evidence of every Cell has to include, for the first form a Cell takes and for each other one.
-HARNESS_CONSTANTS = ("FIELDS", "LAYOUTS", "PRECISIONS", "OPERANDS", "TAKES", "REQUIRED", "REQUIRED_FORMS")
+# The words of a contract, literals of contracts/<contract>.py: the shape fields; the operand layouts; the precisions;
+# the positional arguments of an entry, in order; the forms of a call, {field: values}, the default first.
+CONTRACT_CONSTANTS = ("FIELDS", "LAYOUTS", "PRECISIONS", "OPERANDS", "TAKES")
+# What a harness states for bench as literals: the shapes that the evidence of every Cell has to include, for the first
+# form a Cell takes and for each other one. It imports the words of its contract.
+HARNESS_CONSTANTS = ("REQUIRED", "REQUIRED_FORMS")
 # The one name of a Python entry, and the field of TAKES that a manifest gives as a key of its own.
 ENTRY, OPERAND_FORMAT = "run", "operand_format"
 _IMPORT_MODULES = ("builtins", "importlib", "pkgutil", "runpy", "zipimport")
@@ -1169,6 +1172,11 @@ def harness_path(root, operator, harness):
     return Path(root) / KERNELS / operator / HARNESS / f"{harness}.py"
 
 
+def contract_path(root, operator, contract):
+    """Where the words of the contract ``contract`` of ``operator`` are, whether or not they exist."""
+    return Path(root) / KERNELS / operator / CONTRACTS / f"{contract}.py"
+
+
 def harness_module(operator, harness=None):
     """The module name of a harness, or of the package that holds the harnesses of ``operator``."""
     return ".".join([PACKAGE, KERNELS, operator, HARNESS, *([harness] if harness else [])])
@@ -1179,6 +1187,7 @@ def _harness_imports(path, operator):
     every import a harness must not have. All spellings of the import statement count, wherever they are in the
     file; imports by other means are errors, so nothing the module depends on is left out silently."""
     package, tools, common = harness_module(operator), f"{PACKAGE}.{KERNELS}", f"{PACKAGE}.{COMMON}."
+    contracts = f"{tools}.{operator}.{CONTRACTS}."
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"))
     except (OSError, SyntaxError, ValueError, RecursionError, MemoryError) as e:
@@ -1195,6 +1204,9 @@ def _harness_imports(path, operator):
                 errors.append(f"imports {name}, which is no module of its {HARNESS}/")
         elif name == package:
             errors.append(f"imports the package {package}; import its modules")
+        elif name.startswith(contracts) and len(parts) == 5 and not parts[4].startswith("_"):
+            if not (path.parents[1] / CONTRACTS / f"{parts[4]}.py").is_file():
+                errors.append(f"imports {name}, which is no contract of its {CONTRACTS}/")
         elif name.startswith(common) and _component_of(path.parents[3], parts[2:]):
             components.add(_component_of(path.parents[3], parts[2:]))
         elif parts[0] == PACKAGE:
@@ -1302,64 +1314,128 @@ def dispatch_import_errors(root):
     return errors
 
 
-def harness_constants(root, operator, harness):
-    """``(constants, error)`` of a harness (``harness_path``) under ``root``: the module-level literals of
-    ``HARNESS_CONSTANTS`` it has, read from the source without importing it: ``TAKES`` as ``{field: values}``, the shapes
-    of ``REQUIRED`` and ``REQUIRED_FORMS`` as ``[{field: int}]``, the others as lists of names. ``(None, None)`` when
-    there is no such harness."""
-    path = harness_path(root, operator, harness)
+def _literals(path, root, names, detail=False):
+    """``(found, tree, error)``: the module-level assignments of ``names`` in a source file, as literals, and its syntax
+    tree, read without importing it; ``(None, None, None)`` when there is no such file. ``detail``: a file that cannot
+    be parsed is said as ``import_errors`` says it, which reads it too."""
     if not path.is_file():
-        return None, None
+        return None, None, None
     label = path.relative_to(root).as_posix()
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, SyntaxError, RecursionError, MemoryError) as e:
-        return None, f"{label}: cannot be parsed ({type(e).__name__})"
+        why = f"{type(e).__name__}: {' '.join(str(e).split())}" if detail else type(e).__name__
+        return None, None, f"{label}: cannot be parsed ({why})"
     found = {}
     for node in tree.body:
         for target in node.targets if isinstance(node, ast.Assign) else []:
-            if not isinstance(target, ast.Name) or target.id not in HARNESS_CONSTANTS:
+            if not isinstance(target, ast.Name) or target.id not in names:
                 continue
             try:
                 found[target.id] = ast.literal_eval(node.value)
             except (ValueError, SyntaxError, RecursionError, MemoryError):
-                return None, f"{label}: {target.id} must be a literal"
+                return None, None, f"{label}: {target.id} must be a literal"
+    return found, tree, None
+
+
+def contract_constants(root, operator, contract):
+    """``(constants, error)`` of the words of a contract (``contract_path``) under ``root``: the literals of
+    ``CONTRACT_CONSTANTS``, read from the source without importing it: ``TAKES`` as ``{field: values}``, the others as
+    lists of names. The file holds a docstring and these literals only. ``(None, None)`` when there is no such file."""
+    path = contract_path(root, operator, contract)
+    found, tree, error = _literals(path, root, CONTRACT_CONSTANTS, detail=True)
+    if found is None:
+        return None, error
+    label = path.relative_to(root).as_posix()
+    for i, node in enumerate(tree.body):
+        docstring = (
+            i == 0 and isinstance(node, ast.Expr) and isinstance(getattr(node, "value", None), ast.Constant)
+        )
+        names = (
+            [t.id for t in node.targets if isinstance(t, ast.Name)] if isinstance(node, ast.Assign) else []
+        )
+        if not docstring and not (names and set(names) <= set(CONTRACT_CONSTANTS)):
+            return None, (
+                f"{label}: the words of a contract are a docstring and literals of {list(CONTRACT_CONSTANTS)} only "
+                f"(line {node.lineno})"
+            )
     if "FIELDS" not in found:
-        return None, f"{label}: a harness states the operator's shape fields as a literal FIELDS"
+        return None, f"{label}: a contract states the operator's shape fields as a literal FIELDS"
     for name, value in found.items():
-        listed = isinstance(value, (tuple, list, dict)) and bool(value)
-        if name in ("REQUIRED", "REQUIRED_FORMS"):
-            fields = list(found["FIELDS"])
-            if not listed or not all(
-                isinstance(dims, tuple)
-                and len(dims) == len(fields)
-                and all(type(d) is int and d > 0 for d in dims)
-                for dims in value
-            ):
-                return None, f"{label}: {name} lists shapes, each with a positive integer per field of FIELDS"
-            continue
-        if not listed or not all(isinstance(n, str) for n in value):
+        if not (isinstance(value, (tuple, list, dict)) and value) or not all(
+            isinstance(n, str) for n in value
+        ):
             return None, f"{label}: {name} must be a nonempty literal of names"
         if name == "TAKES" and not (
             isinstance(value, dict) and all(isinstance(v, tuple) and v for v in value.values())
         ):
             return None, f"{label}: TAKES maps each field to a tuple of values, the default first"
-    fields = list(found["FIELDS"])
+    return {
+        n: {f: list(v) for f, v in val.items()} if n == "TAKES" else list(val) for n, val in found.items()
+    }, None
+
+
+def harness_constants(root, operator, harness):
+    """``(constants, error)`` of the contract ``harness`` names: its words (``contract_constants``), and of its harness
+    (``harness_path``), if it has one, the shapes of ``REQUIRED`` and ``REQUIRED_FORMS`` as ``[{field: int}]``. A
+    harness states none of the words itself: it imports them. ``(None, None)`` when the contract has no words."""
+    constants, error = contract_constants(root, operator, harness)
+    if error or constants is None:
+        return constants, error
+    path = harness_path(root, operator, harness)
+    found, _, error = _literals(path, root, (*HARNESS_CONSTANTS, *CONTRACT_CONSTANTS))
+    if error:
+        return None, error
+    if found is None:  # a contract without a harness: its Cells have their own tests, and no bench
+        return constants, None
+    label = path.relative_to(root).as_posix()
+    stated = _stated_words(root, operator, harness, found)
+    if stated:
+        return None, stated
+    fields = constants["FIELDS"]
     for name, value in found.items():
-        if name in ("REQUIRED", "REQUIRED_FORMS"):
-            found[name] = [dict(zip(fields, dims)) for dims in value]
-        else:
-            found[name] = {f: list(v) for f, v in value.items()} if name == "TAKES" else list(value)
-    return found, None
+        if not (isinstance(value, (tuple, list)) and value) or not all(
+            isinstance(dims, tuple)
+            and len(dims) == len(fields)
+            and all(type(d) is int and d > 0 for d in dims)
+            for dims in value
+        ):
+            return None, f"{label}: {name} lists shapes, each with a positive integer per field of FIELDS"
+        constants[name] = [dict(zip(fields, dims)) for dims in value]
+    return constants, None
+
+
+def _stated_words(root, operator, harness, found):
+    """The error of a harness that states words of its contract itself (``found``: its literals), or None."""
+    stated = [name for name in CONTRACT_CONSTANTS if name in found]
+    if not stated:
+        return None
+    label = harness_path(root, operator, harness).relative_to(root).as_posix()
+    where = contract_path(root, operator, harness).relative_to(root).as_posix()
+    return f"{label}: states {stated}, the words of its contract, which are {where}: import them"
+
+
+def contract_errors(root):
+    """What is wrong with the words of every contract (``contracts/<contract>.py``, the modules of ``contracts/`` whose
+    names do not start with an underscore; see ``contract_constants``), and every harness that states them itself."""
+    errors = []
+    for path in sorted(Path(root).glob(f"{KERNELS}/*/{CONTRACTS}/[!_]*.py")):
+        _, error = contract_constants(root, path.parents[1].name, path.stem)
+        errors += [error] if error else []
+    for path in sorted(Path(root).glob(f"{KERNELS}/*/{HARNESS}/[!_]*.py")):
+        found, _, error = _literals(path, root, CONTRACT_CONSTANTS)
+        stated = _stated_words(root, path.parents[1].name, path.stem, found or {})
+        errors += [stated] if stated and not error else []
+    return errors
 
 
 def harness_errors(root, cells):
-    """``(errors, harnesses)``: each Cell whose shape fields, layout or precisions are not the ones
-    of its harness (``harness_path``, by default the one named after its operator), each Cell that
-    names a harness that does not exist; and the ``(operator, harness)`` that exist."""
+    """``(errors, harnesses)``: each Cell whose shape fields, layout, precisions, forms or entry are not the words of
+    its contract (``contract_path``; the field ``harness`` of the manifest names it), each Cell that names a contract
+    without words; and the ``(operator, harness)`` whose words exist. A harness, for bench, is not required."""
     errors, with_harness = [], set()
     for operator, name in sorted({(c.operator, c.harness) for c in cells}):
-        where = harness_path(root, operator, name).relative_to(root).as_posix()
+        where = contract_path(root, operator, name).relative_to(root).as_posix()
         constants, error = harness_constants(root, operator, name)
         if error:
             errors.append(error)
@@ -1391,7 +1467,7 @@ def harness_errors(root, cells):
             if unknown:
                 errors.append(
                     f"{cell.kernel_id}: precision {', '.join(unknown)} is not one {where} defines "
-                    f"({constants['PRECISIONS']}); extend the harness first"
+                    f"({constants['PRECISIONS']}); extend the contract first"
                 )
             found = _form_errors(cell, constants.get("TAKES"), "OPERANDS" in constants)
             errors += [f"{cell.kernel_id}: {e} ({where})" for e in found]
@@ -1489,7 +1565,7 @@ def check(root=PACKAGE_ROOT):
     for cell in cells:
         errors += _symbol_errors(cell) + boundary_errors(cell) + _results_errors(cell)
     harness, with_harness = harness_errors(root, cells)
-    errors += harness_import_errors(root) + dispatch_import_errors(root)
+    errors += contract_errors(root) + harness_import_errors(root) + dispatch_import_errors(root)
     errors += harness + shape_field_errors([c for c in cells if (c.operator, c.harness) not in with_harness])
     components, graph = component_paths(root), {}
     for path in components:

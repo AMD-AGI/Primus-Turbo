@@ -34,25 +34,22 @@ quantization error is not in it. Checks, bounds and timing are those of ``_dense
 bounds of fp16: the scaled dot products of the hardware round, so the sum is not accurate to fp32. ``block16`` operands
 are checked twice, with the storage their quantizers allocate after them and without it, and the rows past ``m`` hold NaN.
 
-The constants below are literals: ``python -m primus_turbo.kernels check`` reads them without
-importing this module, and holds the manifests and the entries of the Cells of this contract to them.
+Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and ``TAKES``, are ``contracts/gemm_mxfp8.py``,
+which ``python -m primus_turbo.kernels check`` holds the manifests and the entries of the Cells to; the constants
+below are literals it reads too.
 """
 
 from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels.gemm._harness import _dense, _fp8
 from primus_turbo.kernels.gemm._harness import gemm as _gemm
+from primus_turbo.kernels.gemm.contracts.gemm_mxfp8 import (  # noqa: F401  (bench reads them here)
+    FIELDS,
+    LAYOUTS,
+    OPERANDS,
+    PRECISIONS,
+    TAKES,
+)
 
-FIELDS = ("m", "n", "k")
-OPERANDS = ("a", "a_scale", "b", "b_scale", "out")
-LAYOUTS = {
-    "NT": {"a": ("m", "k"), "b": ("n", "k")},  # out = a @ b.T, the forward of a linear layer
-}
-PRECISIONS = ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp8_e5m2xe4m3", "mxfp8_e4m3xe5m2")
-TAKES = {
-    "operand_format": ("row_major", "block16"),
-    "write": ("overwrite", "add"),
-    "out": ("bf16", "fp16", "fp32"),
-}
 # (m, n, k): whole tiles; edges in m and n with k an odd multiple of 128; k much longer than the output; k that is no
 # multiple of 128
 REQUIRED = ((256, 512, 1024), (1000, 784, 1152), (128, 256, 8192), (512, 256, 1056))
