@@ -497,7 +497,9 @@ def test_gfx1250_view_refused(arch):
         ),  # the dense tuner times on a scratch out
         ("gfx1250", True, dict(backend=None, auto_tune=True), {}, True),  # the grouped tuner too
         ("gfx1250", True, dict(backend=BackendType.HIPBLASLT), {}, False),  # no MXFP8 Cell of it
-        ("gfx950", False, None, {}, False),  # answered for gfx1250 only
+        ("gfx950", False, None, {}, True),  # hipBLASLt adds there (its TAKES)
+        ("gfx950", True, None, {}, True),  # the variable-K Cell of gfx950 too
+        ("gfx942", False, None, {}, False),  # no MXFP8 GEMM there
     ],
 )
 def test_wgrad_accum_supported(arch, monkeypatch, name, grouped, choice, main_grad, want):
@@ -506,7 +508,7 @@ def test_wgrad_accum_supported(arch, monkeypatch, name, grouped, choice, main_gr
         _pin(monkeypatch, grouped=grouped, **choice)
     weight = _param(*((2, 64, 64) if grouped else (64, 64)), **main_grad)
     assert mx_wgrad_accum_supported(grouped, weight.main_grad) is want
-    if name == "gfx1250" and not main_grad:
+    if want and not main_grad:
         assert not mx_wgrad_accum_supported(grouped, weight.main_grad[..., ::2])  # not contiguous
 
 
