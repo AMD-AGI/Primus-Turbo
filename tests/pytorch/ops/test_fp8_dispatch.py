@@ -21,6 +21,7 @@ from primus_turbo.kernels.gemm import dispatch_bf16 as bf16
 from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
 from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
 from primus_turbo.kernels.gemm import dispatch_fp8 as fp8
+from primus_turbo.kernels.gemm.contracts import _fp8 as fp8_contract
 from primus_turbo.kernels.grouped_gemm import dispatch as dispatch_grouped
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
 from primus_turbo.pytorch.core.backend import (
@@ -49,7 +50,7 @@ def arch(monkeypatch):
     """Sets the architecture the dispatch sees, with the CK kernels built."""
 
     def fake(name):
-        for module in (dispatch, fp8, fp4, fp6, dispatch_grouped, dispatch_grouped_fp8):
+        for module in (dispatch, fp8, fp8_contract, fp4, fp6, dispatch_grouped, dispatch_grouped_fp8):
             for known in ("gfx942", "gfx950", "gfx1250"):
                 if hasattr(module, f"is_{known}"):
                     monkeypatch.setattr(module, f"is_{known}", lambda known=known: known == name)

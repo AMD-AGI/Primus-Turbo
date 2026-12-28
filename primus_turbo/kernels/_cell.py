@@ -39,6 +39,12 @@ HARNESS = "_harness"
 # is data beside it, kernels/<operator>/defaults/<arch>.py, held to the same rule.
 _DISPATCH = re.compile(r"dispatch(_[a-z0-9]+)*\.py")
 DEFAULTS = "defaults"
+# How the dispatch reads a call of an operator, kernels/<operator>/contracts/: its request metadata and its words, one
+# module per signature family; and the libraries' adapters, kernels/<operator>/libraries/. Python modules, held to the
+# rule of the dispatch: no front end.
+CONTRACTS = "contracts"
+LIBRARIES = "libraries"
+_OPERATOR_PACKAGES = (HARNESS, DEFAULTS, CONTRACTS, LIBRARIES)
 FRONT_ENDS = ("pytorch", "jax")
 # What a harness may import besides the modules beside it, the standard library and the names
 # primus_turbo.kernels offers; and what would hide an import from harness_modules.
@@ -655,15 +661,16 @@ def native_include_dirs(root=PACKAGE_ROOT):
 
 def package_files(root=PACKAGE_ROOT):
     """What a package of ``root`` must carry besides its Python packages, relative to ``root``: the
-    files of the Cells (their directories are not packages), the operators' dispatch, defaults and harnesses, and
+    files of the Cells (their directories are not packages), the operators' dispatch, defaults, contracts, libraries and
+    harnesses, and
     what a component holds besides modules. File by file, because a build writes beside the sources: what hipify
     generates (``x_hip.h``, ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
     root = Path(root)
     files = [root / KERNELS / "README.md", root / COMMON / "README.md"]
     files += sorted((root / KERNELS).glob("*/README.md"))
     files += sorted((root / KERNELS).glob("*/dispatch*.py"))
-    files += sorted((root / KERNELS).glob(f"*/{DEFAULTS}/*.py"))
-    files += sorted((root / KERNELS).glob(f"*/{HARNESS}/*.py"))
+    for package in (DEFAULTS, HARNESS, CONTRACTS, LIBRARIES):
+        files += sorted((root / KERNELS).glob(f"*/{package}/*.py"))
     for manifest in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
         files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
     for component in component_paths(root):
@@ -827,7 +834,8 @@ def _has_files(directory):
 
 def layout_errors(root=PACKAGE_ROOT):
     """What is under ``kernels/`` without being in a Cell: a file at the operator or architecture
-    level (an operator has its README.md, its dispatch and its ``_harness/`` of Python modules there), a
+    level (an operator has its README.md, its dispatch and its ``_harness/``, ``defaults/``, ``contracts/`` and
+    ``libraries/`` of Python modules there), a
     directory there that is not named like one, a Cell directory without a manifest, and a manifest inside a Cell. Found by walking the tree, so code cannot avoid the checks by not having
     a manifest. The package's own files directly in ``kernels/`` are not kernels; directories that
     hold nothing but caches are skipped."""
@@ -850,7 +858,7 @@ def layout_errors(root=PACKAGE_ROOT):
         errors += stray(op_dir, [f for f in files if f != FAMILY_README and not _DISPATCH.fullmatch(f)])
         for arch in arch_dirs:
             arch_dir = op_dir / arch
-            if arch in (HARNESS, DEFAULTS):
+            if arch in _OPERATOR_PACKAGES:
                 dirs, files = _children(arch_dir)
                 errors += [
                     f"{arch_dir.relative_to(root).as_posix()}/{name}: {arch}/ holds Python modules only"
@@ -1260,8 +1268,9 @@ def dispatch_import_errors(root):
     training step does with the result to the front end that calls it."""
     base, errors = Path(root) / KERNELS, []
     files = [f for f in sorted(base.glob("*/*.py")) if _DISPATCH.fullmatch(f.name)]
-    files += sorted(base.glob(f"*/{DEFAULTS}/*.py"))
-    for file in [*sorted(base.glob("_dispatch*.py")), *files]:
+    for package in (DEFAULTS, CONTRACTS, LIBRARIES):
+        files += sorted(base.glob(f"*/{package}/*.py"))
+    for file in [*sorted(base.glob("_dispatch*.py")), *sorted(base.glob("_request.py")), *files]:
         label = file.relative_to(root).as_posix()
         found, error = _file_imports(file)
         if error:

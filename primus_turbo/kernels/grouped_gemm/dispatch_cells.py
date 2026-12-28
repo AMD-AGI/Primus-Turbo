@@ -108,7 +108,7 @@ def grouped_m_meta(
 ) -> tuple:
     """The request metadata of a grouped-M call: all that its words, the admission of its libraries and its keys read.
     The operands are copied contiguous before a kernel reads them, so their strides and alignment are not in it
-    (``_dispatch_cells.shape_meta``), nor are the lengths of the groups, which no admission reads."""
+    (``kernels._request.shape_meta``), nor are the lengths of the groups, which no admission reads."""
     a_meta = shape_meta(a)
     device = a_meta[2]
     return (
@@ -236,7 +236,7 @@ def variable_k_meta(
     **kwargs,
 ) -> tuple:
     """The request metadata of a variable-K call: all that its words, the admission of its libraries and its keys read.
-    The operands are copied contiguous before a kernel reads them (``_dispatch_cells.shape_meta``); ``out``, which is
+    The operands are copied contiguous before a kernel reads them (``kernels._request.shape_meta``); ``out``, which is
     written in place, has its strides and alignment (``tensor_meta``). The offsets of the groups are read by no
     admission and are not in it."""
     a_meta = shape_meta(a)

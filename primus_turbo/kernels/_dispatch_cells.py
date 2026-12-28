@@ -40,7 +40,7 @@ without auto-tune checked against the Cells' contracts once per kind of call.
 import functools
 import math
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple, Type, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Type, Union
 
 import torch
 
@@ -52,6 +52,13 @@ from primus_turbo.common.logger import logger
 from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels._cell import OPERAND_FORMAT, CellError
 from primus_turbo.kernels._dispatch import AutoKernelDispatcher, Choice, KernelBackend
+from primus_turbo.kernels._request import (
+    Call,
+    dtype_name,
+    meta_contiguous,
+    shape_meta,
+    tensor_meta,
+)
 
 __all__ = [
     "OUT_NAME",
@@ -122,26 +129,6 @@ def kernel_cells() -> Union[None, bool, Tuple[str, ...]]:
 
 
 # ---- one call, one Cell ----
-
-
-class Call(NamedTuple):
-    """One call as a harness words it. The same product can have several wordings (transposed, or with the operands
-    exchanged); ``how`` tells the operator's ``run`` which one this is."""
-
-    arch: str
-    layout: str
-    precision: str
-    shape: Tuple[Tuple[str, int], ...]
-    contiguous: bool = True
-    form: Tuple[Tuple[str, Union[str, bool]], ...] = ()  # what differs from the harness's default form
-    how: Tuple = ()
-    harness: Optional[str] = (
-        None  # whose words these are, where the operator has several; None: ``Cells.harness``
-    )
-
-    def words(self) -> dict:
-        shape = {"layout": self.layout, "precision": self.precision, **dict(self.shape), **dict(self.form)}
-        return {**shape, "contiguous": self.contiguous}
 
 
 class Worded:
@@ -371,54 +358,6 @@ def source_fingerprint(kernel_id: str) -> Optional[str]:
 def aligned(t: torch.Tensor) -> bool:
     """Whether the data starts at a multiple of 16 elements, on which launch configurations depend."""
     return t.data_ptr() % (16 * t.element_size()) == 0
-
-
-def dtype_name(dtype) -> str:
-    return str(dtype).replace("torch.", "")
-
-
-_DTYPE_NAMES: Dict[Any, str] = {}
-ALIGNMENT_CAP = 256  # bytes: no admission asks for more
-
-
-def tensor_meta(t: torch.Tensor) -> tuple:
-    """What a dispatch reads of a tensor (its request metadata), never its values: shape, dtype name, strides, the
-    alignment of its data (the largest power of two that divides the address, up to :data:`ALIGNMENT_CAP` bytes) and
-    its GPU (-1 on the host)."""
-    name = _DTYPE_NAMES.get(t.dtype)
-    if name is None:
-        name = _DTYPE_NAMES[t.dtype] = dtype_name(t.dtype)
-    ptr = t.data_ptr()
-    return (
-        tuple(t.shape),
-        name,
-        t.stride(),
-        min(ptr & -ptr, ALIGNMENT_CAP) if ptr else ALIGNMENT_CAP,
-        t.get_device(),
-    )
-
-
-def shape_meta(t: torch.Tensor) -> tuple:
-    """The request metadata of a tensor whose strides and alignment no admission reads (an operand the kernels copy
-    contiguous before they read it): shape, dtype name, GPU (-1 on the host) and whether it is contiguous, which the
-    copy costs and which tells a tuned winner apart."""
-    name = _DTYPE_NAMES.get(t.dtype)
-    if name is None:
-        name = _DTYPE_NAMES[t.dtype] = dtype_name(t.dtype)
-    return tuple(t.shape), name, t.get_device(), t.is_contiguous()
-
-
-def meta_contiguous(shape: tuple, stride: tuple) -> bool:
-    """``Tensor.is_contiguous()`` of a tensor's metadata: dimensions of one element have any stride, an empty tensor
-    is contiguous."""
-    if 0 in shape:
-        return True
-    expected = 1
-    for size, step in zip(reversed(shape), reversed(stride)):
-        if size != 1 and step != expected:
-            return False
-        expected *= size
-    return True
 
 
 # the dtype of an out as the harnesses name it

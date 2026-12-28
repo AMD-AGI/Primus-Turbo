@@ -21,6 +21,7 @@ import primus_turbo.pytorch.ops.utils as ops_utils
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels.gemm import dispatch as gemm_dispatch
 from primus_turbo.kernels.gemm import dispatch_fp8 as gemm_fp8_kernels
+from primus_turbo.kernels.gemm.contracts import _fp8 as gemm_fp8_contract
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -382,7 +383,15 @@ def arch(monkeypatch):
     """Fake the arch the op layer sees (its modules' ``is_gfx*``; MXFP8 itself reported as supported)."""
 
     def fake(name):
-        for mod in (ops_utils, qt_mod, gemm_dispatch, gemm_fp8_kernels, grouped_dispatch, *_OPS):
+        for mod in (
+            ops_utils,
+            qt_mod,
+            gemm_dispatch,
+            gemm_fp8_kernels,
+            gemm_fp8_contract,
+            grouped_dispatch,
+            *_OPS,
+        ):
             for query in ("is_gfx942", "is_gfx950", "is_gfx1250"):
                 if hasattr(mod, query):
                     monkeypatch.setattr(mod, query, lambda query=query: query == f"is_{name}")

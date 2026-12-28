@@ -9,17 +9,13 @@ common part, and what a tuned winner is remembered by."""
 
 from typing import Optional, Tuple
 
-import torch
-
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
 from primus_turbo.kernels._dispatch_cells import Cells, aligned
 from primus_turbo.kernels.gemm import defaults
+from primus_turbo.kernels.gemm.contracts._dense import LAYOUT, get_gemm_logical_shape
 
 __all__ = ["LAYOUT", "GEMMCells", "get_gemm_logical_shape", "tune_key"]
-
-# (trans_a, trans_b) -> the layout as the harnesses of the Kernel Cells name it
-LAYOUT = {(False, True): "NT", (False, False): "NN", (True, False): "TN", (True, True): "TT"}
 
 
 class GEMMCells(Cells):
@@ -45,19 +41,6 @@ class GEMMCells(Cells):
                 "fuse_bgrad_accum_pattern); turn the fusion off, or pin a backend"
             )
         return super().why_no_form(field, value)
-
-
-def get_gemm_logical_shape(
-    a: torch.Tensor, b: torch.Tensor, trans_a: bool, trans_b: bool
-) -> tuple[int, int, int]:
-    """``(M, N, K)`` of ``op(a) @ op(b)``."""
-    assert a.ndim == 2 and b.ndim == 2, (
-        f"Expected both a and b to be 2D tensors, but got a.ndim={a.ndim}, b.ndim={b.ndim}"
-    )
-    m, ka = (a.shape[1], a.shape[0]) if trans_a else (a.shape[0], a.shape[1])
-    n, kb = (b.shape[0], b.shape[1]) if trans_b else (b.shape[1], b.shape[0])
-    assert ka == kb, f"GEMM K mismatch: a has K={ka}, b has K={kb}"
-    return m, n, ka
 
 
 def tune_key(a, b, inplace_add_to_out=False, out=None, **kwargs) -> tuple:
