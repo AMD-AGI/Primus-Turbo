@@ -380,7 +380,6 @@ def _push_one_plane(
     extra = nrows % num_chunks
     # A zero-row chunk still enters the loop once and copies nothing, so the counter add stays reached.
     trip = base_rows + (1 if extra else 0) or 1
-    row_words = row_bytes // 4
     for slot in range(slots):
         expert = ld(slot_expert_base, block_dst_rank * fx.Int32(slots) + fx.Int32(slot), dtype=fx.T.i32)
         mine = (expert >= fx.Int32(0)) & (expert // fx.Int32(owned) == fx.Int32(rank))
@@ -394,13 +393,12 @@ def _push_one_plane(
             # One copy warp per row. Every warp calling copy_warp on the same row writes it again.
             mine_row = mine & (fx.Int32(row) < rows_here) & (fx.Int32(row) % fx.Int32(nwarps) == warp)
             if mine_row:
-                at = row0 + fx.Int32(row)
+                # 64-bit row bases: the row offset overflows i32 once a rank's own weight plane passes 8 GiB
+                at = cast(row0 + fx.Int32(row), fx.T.i64)
                 copy_warp(
-                    dst_plane,
-                    src_base,
+                    dst_plane + (fx.Int64(slot) * fx.Int64(nrows) + at) * fx.Int64(row_bytes),
+                    src_base + (cast(local, fx.T.i64) * fx.Int64(nrows) + at) * fx.Int64(row_bytes),
                     row_bytes,
-                    dst_off=(fx.Int32(slot * nrows) + at) * fx.Int32(row_words),
-                    src_off=(local * fx.Int32(nrows) + at) * fx.Int32(row_words),
                     load_cache_modifier=CPOL_DEVICE_STREAM,
                     store_cache_modifier=CPOL_SYSTEM_STREAM,
                 )
