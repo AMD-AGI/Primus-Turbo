@@ -732,6 +732,43 @@ class MegaMoEBalanceGfx1250Test(MultiProcContinuousTest):
         if self._reduced(bad, dist.ReduceOp.MAX):
             raise AssertionError("a helper slot does not match the owner weight")
 
+    @_print_errors
+    @_only_world(2, reason="a rank's own W1 past 2^31 words needs 192 experts per rank, EP2")
+    def test_forward_push_past_8gib(self):
+        """A rank's own W1 of 192 experts at hidden 7168, intermediate 2048 is 10.5 GiB, past 2^31
+        4-byte words. Routing every token to rank 0's last expert lends it; its slot must hold that
+        expert's rows, whose source offset passes 2^31 words. Checks the push only, not the GEMM output."""
+        torch.cuda.set_device(self.device)
+        hidden, inter, local, tokens, topk, slots = 7168, 2048, 192, 512, 8, 4
+        num_experts, group = local * self.world_size, dist.group.WORLD
+        hot = local - 1
+        if (hot * 2 * inter * hidden * 2) // 4 < 2**31:
+            raise AssertionError("the lent expert's W1 rows do not pass 2^31 words")
+        w1, w2 = self._weights(local, hidden, inter, 77)
+        cfg = _lend_cfg(layer=470, slots=slots, max_lend=8, min_rows=1)
+        gen = torch.Generator(device=self.device).manual_seed(4700 + self.rank)
+        x = torch.randn(tokens, hidden, device=self.device, generator=gen).to(torch.bfloat16)
+        score = torch.rand(tokens, num_experts, device=self.device, generator=gen)
+        score[:, hot] = 2.0
+        idx = score.topk(topk, dim=-1).indices.to(torch.int64)
+        weight = torch.full((tokens, topk), 1.0 / topk, device=self.device)
+        heap = self._layer_heap(cfg.layer, local, slots, hidden, inter)
+        heap.views()["w1_slots"].fill_(float("nan"))
+        heap.views()["w2_slots"].fill_(float("nan"))
+        self._sync()
+        with torch.no_grad():
+            fused_mega_moe(group, x, idx, weight, w1, w2, balance=cfg)
+        self._sync()
+        views = heap.views()
+        se = views["slot_expert"]
+        if self._reduced(0.0 if (se == hot).any() else 1.0, dist.ReduceOp.MAX):
+            raise AssertionError(f"the plan did not lend expert {hot}: {se.tolist()}")
+        if self._reduced(int(views["timeouts"].sum()), dist.ReduceOp.MAX) != 0:
+            raise AssertionError("timeouts")
+        self._slots_match(views, se, w1, w2, local, slots)
+        if self.rank == 0:
+            print(f"balance push_past_8gib ok slot_expert={se.tolist()}", flush=True)
+
     @_only_world(2, 4, reason="forward stress is EP2 or EP4")
     def test_forward_stress(self):
         """200 forwards, a late rank every 10, poisoned buffers and NaN slots across steps."""
