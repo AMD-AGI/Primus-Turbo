@@ -59,7 +59,7 @@ where it may gets the call as an addition.
 
 The dispatch words a call in the terms of its harness: bf16 / fp16 in [`dispatch_cells.py`](dispatch_cells.py),
 MXFP8 in [`dispatch_fp8.py`](dispatch_fp8.py). How Cells are then chosen, timed and pinned is the same for every
-operator ([`_dispatch_cells.py`](../_dispatch_cells.py)). A Cell is a candidate of auto-tune, and can be pinned
+operator ([`dispatch/_cells.py`](../../dispatch/_cells.py)). A Cell is a candidate of auto-tune, and can be pinned
 (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`, `FP8:<kernel ID>`), by its directory alone; its
 `results.jsonl` is not read. What a backend runs when nobody asks for anything else is in
 [`defaults/<arch>.py`](defaults/__init__.py), data only: making a Cell the default is a line there, in a PR of its

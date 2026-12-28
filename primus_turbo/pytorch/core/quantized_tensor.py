@@ -996,7 +996,7 @@ def _mxfp8_weight_block16(weight, quant_config) -> bool:
     ):
         return False
     if weight.dim() == 2:
-        from primus_turbo.kernels.gemm import dispatch
+        from primus_turbo.dispatch.gemm import api as dispatch
     else:
         from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch
     return dispatch.mxfp8_operand_format(weight.device.index) == mx.BLOCK16

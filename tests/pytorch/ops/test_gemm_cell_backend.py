@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Kernel Cells in the GEMM dispatch (``kernels/_dispatch_cells.py``): the three selection modes, what
+"""Kernel Cells in the GEMM dispatch (``dispatch/_cells.py``): the three selection modes, what
 auto-tune times and caches, and the kernel the dispatch report names."""
 
 import pytest
@@ -12,9 +12,9 @@ import torch
 
 import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
-from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.kernels._dispatch_cells import set_kernel_cells
-from primus_turbo.kernels.gemm.dispatch_bf16 import _GEMM_BACKENDS, CELLS, GEMMKernelDispatcher
+from primus_turbo.dispatch import _cells as dispatch_cells
+from primus_turbo.dispatch._cells import set_kernel_cells
+from primus_turbo.dispatch.gemm._bf16 import _GEMM_BACKENDS, CELLS, GEMMKernelDispatcher
 from primus_turbo.kernels.gemm.libraries.hipblaslt import GEMMHipBLASLtBackend
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
@@ -120,7 +120,7 @@ def test_cells_on_leave_a_backend_without_cells_as_it_was(layout):
 
 @pytest.mark.parametrize("off", [None, False], ids=["unset", "turned off"])
 def test_off_is_the_dispatch_as_it_was(off):
-    """The default: no Cell runs but the ones a backend runs by default (``kernels/gemm/defaults``), a wrapped backend
+    """The default: no Cell runs but the ones a backend runs by default (``dispatch/gemm/policies``), a wrapped backend
     handles what the class it wraps handles, and the backend made of Cells alone handles nothing, so it is no default or
     fallback."""
     cells(off)
@@ -385,7 +385,7 @@ def test_cells_compete_without_records_when_they_can_be_built_here(monkeypatch):
 
 
 def test_a_kernel_pin_is_refused_by_a_dispatcher_without_cells():
-    from primus_turbo.kernels._dispatch import AutoKernelDispatcher
+    from primus_turbo.dispatch._select import AutoKernelDispatcher
 
     with pytest.raises(ValueError, match="has no Kernel Cells"):
         AutoKernelDispatcher.dispatch(

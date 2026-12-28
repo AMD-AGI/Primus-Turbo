@@ -17,8 +17,8 @@ import time
 
 import torch
 
-from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
+from primus_turbo.dispatch import _tune_store as tune_store
+from primus_turbo.dispatch._select import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
 from primus_turbo.pytorch.core.backend import BackendType
 
 TIMES = {}  # kernel ID -> ms the timer reports

@@ -45,13 +45,13 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tupl
 import torch
 
 import primus_turbo.common.envs as envs
-import primus_turbo.kernels._dispatch as _dispatch
-import primus_turbo.kernels._tune_store as tune_store
+import primus_turbo.dispatch._select as _dispatch
+import primus_turbo.dispatch._tune_store as tune_store
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager
 from primus_turbo.common.logger import logger
 from primus_turbo.common.operand_format import mx
+from primus_turbo.dispatch._select import AutoKernelDispatcher, Choice, KernelBackend
 from primus_turbo.kernels._cell import OPERAND_FORMAT, CellError
-from primus_turbo.kernels._dispatch import AutoKernelDispatcher, Choice, KernelBackend
 from primus_turbo.kernels._request import (
     Call,
     dtype_name,
@@ -415,18 +415,19 @@ class Cells:
     ) -> Optional[Tuple[str, bool]]:
         """The Cell that the backend of a technology runs for the calls of a harness and layout on an architecture
         while Cells are off, and whether it does so for shapes above the ranges its manifest claims too; None: it has
-        none. A decision of the operator (its ``defaults/<arch>.py``)."""
+        none. A decision of the operator (its ``policies/<arch>.py``; the grouped GEMM's ``defaults/<arch>.py``)."""
         return None
 
     def default_backend(self, arch: str, harness: str) -> Optional[BackendType]:
         """The backend that runs the calls of a harness on an architecture when nothing is pinned and auto-tune is off;
-        None: a library's. A decision of the operator (its ``defaults/<arch>.py``)."""
+        None: a library's. A decision of the operator (its ``policies/<arch>.py``; the grouped GEMM's
+        ``defaults/<arch>.py``)."""
         return None
 
     def library(self, technology: str, arch: str, harness: str) -> bool:
         """Whether the backend of a technology computes the calls of a harness right on an architecture with a kernel
-        outside Cells, a library's, in the forms of its ``KernelBackend.TAKES``. A decision of the operator (its
-        ``defaults/<arch>.py``)."""
+        outside Cells, a library's, in the forms of its ``KernelBackend.TAKES``. No decision: what the libraries of the
+        operator say (``kernels/<operator>/libraries``; the grouped GEMM's ``defaults/<arch>.py``)."""
         return False
 
     def library_takes(self, library: Type[KernelBackend], request: dict) -> bool:

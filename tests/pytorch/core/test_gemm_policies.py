@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``primus_turbo/kernels/gemm/defaults``: what runs a dense GEMM on each architecture when nobody asks for anything
+"""``primus_turbo/dispatch/gemm/policies``: what runs a dense GEMM on each architecture when nobody asks for anything
 else. Every name in it is a Cell that is there, of its architecture (or generic and listing it), its technology and its
 contract. Host-only."""
 
@@ -14,12 +14,13 @@ import pytest
 
 from primus_turbo import kernels
 from primus_turbo.common.backend import BackendType
-from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.kernels.gemm import defaults, libraries
-from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
-from primus_turbo.kernels.gemm import dispatch_fp8 as fp8
+from primus_turbo.dispatch import _cells as dispatch_cells
+from primus_turbo.dispatch.gemm import _fp4 as fp4
+from primus_turbo.dispatch.gemm import _fp8 as fp8
+from primus_turbo.dispatch.gemm import policies
+from primus_turbo.kernels.gemm import libraries
 
-ARCHS = sorted(m.name for m in pkgutil.iter_modules(defaults.__path__))
+ARCHS = sorted(m.name for m in pkgutil.iter_modules(policies.__path__))
 CONTRACTS = {"gemm", *fp8.CONTRACT.values(), fp4.contract_of(False), fp4.contract_of(True), "gemm_mxfp6"}
 # the backends of a technology: what a default Cell's technology must be for its backend to run it
 TECHNOLOGY = {"triton": BackendType.TRITON, "flydsl": BackendType.FLYDSL, "hip": BackendType.TURBO}
@@ -32,12 +33,12 @@ def test_there_is_a_file_for_every_architecture_with_cells():
 
 @pytest.mark.parametrize("arch", ARCHS)
 def test_every_name_is_a_cell_of_its_architecture_technology_and_contract(arch):
-    here = defaults.of(arch)
+    here = policies.of(arch)
     assert set(here.backend) <= CONTRACTS and here.single <= set(here.backend)
     assert set(libraries.COMPUTES[arch]) <= CONTRACTS
     assert {"gemm", *fp8.CONTRACT.values()} <= set(here.backend)
     for (technology, contract), default in here.cells.items():
-        kernel_id, any_shape = defaults.cell(arch, technology, contract)
+        kernel_id, any_shape = policies.cell(arch, technology, contract)
         cell = kernels.by_id(kernel_id)
         assert (cell.backend, cell.harness, cell.status) == (technology, contract, "active")
         assert arch in cell.archs
@@ -52,7 +53,7 @@ def test_every_name_is_a_cell_of_its_architecture_technology_and_contract(arch):
 def test_the_mxfp4_and_mxfp6_defaults_are_data_and_compute_their_contract_on_gfx950():
     """hipBLASLt for raw MXFP4 operands, AITER for those in its layout, AITER's MXFP6 GEMM: each listed as computing
     its contract on gfx950 (``kernels/gemm/libraries``), so that the default runs there and no fallback is needed."""
-    here = defaults.of("gfx950")
+    here = policies.of("gfx950")
     for contract, backend in (
         (fp4.contract_of(False), BackendType.HIPBLASLT),
         (fp4.contract_of(True), BackendType.AITER),
@@ -64,9 +65,9 @@ def test_the_mxfp4_and_mxfp6_defaults_are_data_and_compute_their_contract_on_gfx
 
 
 def test_an_architecture_without_a_file_has_the_common_backends_and_no_cell():
-    other = defaults.of("gfx000")
-    assert other.backend == defaults.BACKEND and not other.cells and not other.single
-    assert defaults.cell("gfx000", "triton", "gemm") is None
+    other = policies.of("gfx000")
+    assert other.backend == policies.BACKEND and not other.cells and not other.single
+    assert policies.cell("gfx000", "triton", "gemm") is None
     assert libraries.computes("gfx000", "hipblaslt", "gemm") and not libraries.computes(
         "gfx000", "ck", "gemm_mxfp8"
     )
@@ -75,7 +76,7 @@ def test_an_architecture_without_a_file_has_the_common_backends_and_no_cell():
 def test_a_default_cell_for_any_shape_takes_those_above_its_ranges_that_it_supports():
     """TURBO's Cell on gfx950 runs above the shapes its manifest claims, not below them nor where its supports function
     refuses: past the 32-bit offsets of its kernel, or not in blocks of 16."""
-    kernel_id, any_shape = defaults.cell("gfx950", "hip", "gemm_mxfp8")
+    kernel_id, any_shape = policies.cell("gfx950", "hip", "gemm_mxfp8")
     assert any_shape
 
     def call(m, n, k):

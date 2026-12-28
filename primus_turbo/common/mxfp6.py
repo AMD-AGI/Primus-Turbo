@@ -138,7 +138,7 @@ def mxfp6_data_region(blob: torch.Tensor, rows: int, k: int, *, is_scale: bool =
 # The pack layout a packer wrote, recorded on the blob as an extra, eager-only check. MXFP6 packs are raw
 # uint8 byte buffers, not ``QuantizedTensor`` s, so the counterpart of #536's ``b_k_blocked`` kwarg is the
 # explicit ``layout=`` argument of every MXFP6 impl op, and in the tune key. This attribute adds a check on
-# top (``check`` in ``kernels/gemm/dispatch_fp6.py``): a ``layout`` that does not match the packs is refused by name. It fails open: it is lost on a view, a slice, a clone or a copy, and
+# top (``check`` in ``dispatch/gemm/_fp6.py``): a ``layout`` that does not match the packs is refused by name. It fails open: it is lost on a view, a slice, a clone or a copy, and
 # never exists under torch.compile; a blob without it is judged by its size alone.
 _PACK_LAYOUT_ATTR = "_mxfp6_pack_layout"
 

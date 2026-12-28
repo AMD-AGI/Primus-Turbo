@@ -279,7 +279,7 @@ class GEMMFP4AITERBackend(KernelBackend):
 
 
 class GEMMFP6AITERBackend(KernelBackend):
-    """AITER's A6W6 GEMM (:func:`aiter_gemm_a6w6`), for calls that passed the contract (``dispatch_fp6.check``): what
+    """AITER's A6W6 GEMM (:func:`aiter_gemm_a6w6`), for calls that passed the contract (``dispatch.gemm._fp6.check``): what
     remains to be asked is whether its kernels can address them."""
 
     @staticmethod

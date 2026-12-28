@@ -11,8 +11,8 @@ import dataclasses
 import pytest
 import torch
 
-from primus_turbo.kernels.gemm import dispatch
-from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
+from primus_turbo.dispatch.gemm import _fp4 as fp4
+from primus_turbo.dispatch.gemm import api as dispatch
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,

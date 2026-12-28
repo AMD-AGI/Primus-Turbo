@@ -15,7 +15,7 @@ import torch
 
 from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3
-from primus_turbo.kernels import _dispatch_cells as dispatch_cells
+from primus_turbo.dispatch import _cells as dispatch_cells
 from primus_turbo.kernels import discover
 from primus_turbo.kernels.grouped_gemm import defaults, dispatch, dispatch_fp8
 from primus_turbo.pytorch.core.backend import (

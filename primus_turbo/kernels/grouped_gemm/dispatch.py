@@ -30,16 +30,16 @@ from primus_turbo.common.hip.ck_grouped_gemm.work_steal import (
     resolve_ck_ws_local_per_xcd,
 )
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
-from primus_turbo.kernels import CellError
-from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels._dispatch import (
+from primus_turbo.dispatch import _tune_store as tune_store
+from primus_turbo.dispatch._cells import CellDispatcher, cell_of, kernel_cells, meta_contiguous
+from primus_turbo.dispatch._select import (
     AutoKernelDispatcher,
     BackendEntry,
     KernelBackend,
     TuneCache,
 )
-from primus_turbo.kernels._dispatch_cells import CellDispatcher, cell_of, kernel_cells, meta_contiguous
-from primus_turbo.kernels.gemm import dispatch as dense
+from primus_turbo.dispatch.gemm import api as dense
+from primus_turbo.kernels import CellError
 from primus_turbo.kernels.grouped_gemm import defaults
 from primus_turbo.kernels.grouped_gemm.dispatch_cells import (
     GROUPED_M,

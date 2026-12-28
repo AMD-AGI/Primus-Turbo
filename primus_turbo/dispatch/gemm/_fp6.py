@@ -5,7 +5,7 @@
 ###############################################################################
 
 """The MXFP6 (E2M3) GEMM on packed operands, ``out[M, N] = A[M, K] @ B[N, K].T``: what every call has to satisfy, the
-backend that runs it, and its dispatcher. ``dispatch.py`` chooses (``gemm_fp6``, ``gemm_fp6_into``).
+backend that runs it, and its dispatcher. ``api.py`` chooses (``gemm_fp6``, ``gemm_fp6_into``).
 
 The arguments differ from the other precisions' because both operands are opaque 1-D byte buffers packed by the MXFP6
 packers (``common/mxfp6.py``):
@@ -49,7 +49,7 @@ from primus_turbo.common.low_precision import (
     float4_e2m1fn_x2,
 )
 from primus_turbo.common.mxfp6 import MXFP6_LAYOUTS, mxfp6_pack_layout, mxfp6_pack_sizes
-from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, TuneCache
+from primus_turbo.dispatch._select import AutoKernelDispatcher, BackendEntry, TuneCache
 from primus_turbo.kernels.gemm.libraries import computes
 from primus_turbo.kernels.gemm.libraries.aiter import GEMMFP6AITERBackend
 
@@ -271,7 +271,7 @@ def check(a, a_scale, b, b_scale, m, n, k, out_dtype, granularity, bias, layout,
     if not _runs_on(a.device):
         where = arch_of(a.device.index) if a.device.type == "cuda" else a.device.type
         raise RuntimeError(
-            f"MXFP6 GEMM does not run on {where} ({a.device}): AITER has the only one, and defaults/<arch>.py "
+            f"MXFP6 GEMM does not run on {where} ({a.device}): AITER has the only one, and kernels/gemm/libraries "
             "does not list it there."
         )
     if layout == "fp4":

@@ -4,24 +4,25 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``kernels/gemm/dispatch.py``: without auto-tune a call is checked against the Cells' contracts once per kind (the
+"""``dispatch/gemm/api.py``: without auto-tune a call is checked against the Cells' contracts once per kind (the
 dispatcher's ``make_key``). Later calls of that kind run what the first was given; a refusal of the Cell has the call
 checked again, except for a call into the caller's ``out``, which is checked first and runs at most once. Needs a GPU
-whose TRITON backend runs a Cell (``kernels/gemm/defaults``)."""
+whose TRITON backend runs a Cell (``dispatch/gemm/policies``)."""
 
 import pytest
 import torch
 
 from primus_turbo.common.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.device import arch_of
-from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.kernels.gemm import defaults, dispatch
-from primus_turbo.kernels.gemm import dispatch_bf16 as bf16
+from primus_turbo.dispatch import _cells as dispatch_cells
+from primus_turbo.dispatch.gemm import _bf16 as bf16
+from primus_turbo.dispatch.gemm import api as dispatch
+from primus_turbo.dispatch.gemm import policies
 from primus_turbo.pytorch.core.backend import dispatch_report, reset_dispatch_report
 
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
-if defaults.cell(arch_of(torch.cuda.current_device()), "triton", "gemm") is None:
+if policies.cell(arch_of(torch.cuda.current_device()), "triton", "gemm") is None:
     pytest.skip("the TRITON backend runs no Cell on this GPU", allow_module_level=True)
 
 pytestmark = pytest.mark.gfx1250  # the dispatch is the same on every GPU, and gfx1250's TRITON runs a Cell
@@ -77,7 +78,7 @@ def test_a_call_is_checked_once_per_kind(monkeypatch):
     GlobalBackendManager.set_gemm_backend(BackendType.TRITON, BF16)  # the first kind again: kept
     close(dispatch.gemm(a, False, b, True, torch.bfloat16), a, b)
     assert len(worded) == 3
-    triton = defaults.cell(arch_of(a.get_device()), "triton", "gemm")[0]
+    triton = policies.cell(arch_of(a.get_device()), "triton", "gemm")[0]
     assert kernels_run() == {triton: 5, "legacy/hipblaslt": 2}  # every call is reported
 
 

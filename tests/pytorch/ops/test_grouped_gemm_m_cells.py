@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from primus_turbo.common.device import arch_of
-from primus_turbo.kernels import _dispatch_cells as dispatch_cells
+from primus_turbo.dispatch import _cells as dispatch_cells
 from primus_turbo.kernels._cell import form_name
 from primus_turbo.kernels.grouped_gemm import defaults, dispatch
 from primus_turbo.kernels.grouped_gemm.dispatch_cells import GROUPED_M

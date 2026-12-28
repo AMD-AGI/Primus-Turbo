@@ -204,6 +204,16 @@ The entries after this section are of `main`; the operators of the branch are in
   imports it from there), and MXFP4's `contract_of` in `contracts/_fp4.py`. `python -m primus_turbo.kernels check`
   holds `contracts/`, `libraries/`, `_request.py` and `_library.py` to importing nothing of the choice of a kernel
   (`_dispatch*`, `dispatch*.py`, `defaults/`). A move: what runs is unchanged.
+- The choice of a kernel is a package of its own, `primus_turbo/dispatch/` (Ops), beside `primus_turbo/kernels/`
+  (Kernels), starting with the dense GEMM: `kernels/_dispatch.py`, `_dispatch_cells.py` and `_tune_store.py` are
+  `dispatch/_select.py`, `_cells.py` and `_tune_store.py`; `kernels/gemm/dispatch.py` is `dispatch/gemm/api.py`,
+  `dispatch_request.py`, `dispatch_bf16.py`, `dispatch_fp8.py`, `dispatch_fp4.py` and `dispatch_fp6.py` are
+  `dispatch/gemm/_cells.py`, `_bf16.py`, `_fp8.py`, `_fp4.py` and `_fp6.py`, and `kernels/gemm/defaults/` is
+  `dispatch/gemm/policies/`. The front ends import them from there (`primus_turbo.dispatch._cells.set_kernel_cells`
+  included). The grouped GEMM's dispatch stays in `kernels/grouped_gemm/` until it moves the same way. `python -m
+  primus_turbo.kernels check` holds `dispatch/` to importing no front end, and the contracts and libraries of
+  `kernels/` to importing nothing of it. A move: what runs is unchanged; the auto-tune winners on disk are timed again
+  once, since the file fingerprint of the choice changed.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

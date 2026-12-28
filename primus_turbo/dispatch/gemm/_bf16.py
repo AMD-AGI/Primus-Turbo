@@ -5,7 +5,7 @@
 ###############################################################################
 
 """The bf16 / fp16 / fp32 GEMM: how a call reads in the words of the Kernel Cells' harness, the backends, and the
-dispatcher that has them. ``dispatch.py`` chooses among them. A new Cell needs no change here
+dispatcher that has them. ``api.py`` chooses among them. A new Cell needs no change here
 (``primus_turbo/kernels/gemm/README.md``)."""
 
 from typing import Tuple
@@ -14,16 +14,16 @@ import torch
 
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
-from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels._dispatch import BackendEntry, TuneCache
-from primus_turbo.kernels._dispatch_cells import (
+from primus_turbo.dispatch import _tune_store as tune_store
+from primus_turbo.dispatch._cells import (
     Call,
     CellDispatcher,
     aligned,
     dtype_name,
 )
+from primus_turbo.dispatch._select import BackendEntry, TuneCache
+from primus_turbo.dispatch.gemm._cells import GEMMCells
 from primus_turbo.kernels.gemm.contracts._dense import _FORMS, _PRECISION, _calls_of, request_meta
-from primus_turbo.kernels.gemm.dispatch_request import GEMMCells
 from primus_turbo.kernels.gemm.libraries.hipblaslt import GEMMHipBLASLtBackend
 
 __all__ = ["CELLS", "GEMMKernelDispatcher", "request_meta"]
@@ -88,9 +88,9 @@ CELLS = _GEMMCells()
 # words for ----
 
 _GEMM_BACKENDS = {
-    # Each backend offers the Kernel Cells of its technology before its own kernel (see kernels/_dispatch_cells.py). Outside
+    # Each backend offers the Kernel Cells of its technology before its own kernel (see dispatch/_cells.py). Outside
     # auto-tune, Cells are off unless PRIMUS_TURBO_KERNEL_CELLS turns them on; a backend then runs the class it wraps, or
-    # without one the Cell that defaults/<arch>.py names for it.
+    # without one the Cell that policies/<arch>.py names for it.
     BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt", GEMMHipBLASLtBackend)),
     BackendType.TRITON: BackendEntry(CELLS.backend("triton")),
     BackendType.FLYDSL: BackendEntry(CELLS.backend("flydsl")),

@@ -9,10 +9,10 @@ from typing import Optional, Tuple, Union
 import torch
 
 from primus_turbo.common.operand_format import mx
-from primus_turbo.kernels.gemm import dispatch
-from primus_turbo.kernels.gemm.dispatch_fp4 import FP4_GEMM_MAX_OUT_BYTES
-from primus_turbo.kernels.gemm.dispatch_fp8 import prefers_nt
-from primus_turbo.kernels.gemm.dispatch_request import get_gemm_logical_shape
+from primus_turbo.dispatch.gemm import api as dispatch
+from primus_turbo.dispatch.gemm._cells import get_gemm_logical_shape
+from primus_turbo.dispatch.gemm._fp4 import FP4_GEMM_MAX_OUT_BYTES
+from primus_turbo.dispatch.gemm._fp8 import prefers_nt
 from primus_turbo.kernels.quantization import dispatch as quantization_dispatch
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (

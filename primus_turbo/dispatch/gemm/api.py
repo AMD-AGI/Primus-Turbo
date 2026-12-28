@@ -18,16 +18,16 @@
 
 :func:`_run` is the one way from a call to a kernel, for every precision. Without auto-tune, a call is checked against
 the contracts of the Cells once per kind (the dispatcher's ``make_key``, ``CellDispatcher.dispatch`` in
-``primus_turbo/kernels/_dispatch_cells.py``): later calls of that kind run what the first was given. One that adds into
+``primus_turbo/dispatch/_cells.py``): later calls of that kind run what the first was given. One that adds into
 the caller's ``out`` is checked against that choice first and runs once; another is checked again after a refusal of the
 Cell. ``choose`` applies five rules, in this order (``AutoKernelDispatcher.choose`` in
-``primus_turbo/kernels/_dispatch.py``):
+``primus_turbo/dispatch/_select.py``):
 
 1. the kernel the user pinned (``set_gemm_backend(kernel=...)``, ``PRIMUS_TURBO_GEMM_BACKEND="BF16:<kernel id>"``):
    that one, or an error that says why it cannot run the call;
 2. the backend the user pinned: an implementation of it, or an error;
 3. auto-tune, when it is on: the fastest of the implementations that take the call, measured once and then remembered;
-4. the default, which ``defaults/<arch>.py`` says for each architecture;
+4. the default, which ``policies/<arch>.py`` says for each architecture;
 5. any backend that takes the call, with a warning.
 
 The ``Choice`` has the implementation (``impl``), its ``backend``, its ``kernel`` ID, the rule that chose it
@@ -35,8 +35,7 @@ The ``Choice`` has the implementation (``impl``), its ``backend``, its ``kernel`
 report names is what ran.
 
 What the implementations of a precision are, and what each of them takes, is in the file of the precision:
-``dispatch_bf16.py`` (bf16, fp16, fp32), ``dispatch_fp8.py`` (FP8, MXFP8), ``dispatch_fp6.py`` (MXFP6) and
-``dispatch_fp4.py`` (MXFP4). ``pytorch/ops/gemm/README.md`` follows one call from end to end.
+``_bf16.py`` (bf16, fp16, fp32), ``_fp8.py`` (FP8, MXFP8), ``_fp6.py`` (MXFP6) and ``_fp4.py`` (MXFP4). ``pytorch/ops/gemm/README.md`` follows one call from end to end.
 """
 
 from typing import Any, Dict, Optional, Type
@@ -46,16 +45,16 @@ import torch
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity
-from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.kernels._dispatch import AutoKernelDispatcher
-from primus_turbo.kernels.gemm import defaults
-from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
-from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
-from primus_turbo.kernels.gemm import dispatch_fp8 as fp8
-from primus_turbo.kernels.gemm.dispatch_bf16 import GEMMKernelDispatcher
-from primus_turbo.kernels.gemm.dispatch_fp4 import GEMMFP4KernelDispatcher
-from primus_turbo.kernels.gemm.dispatch_fp6 import GEMMFP6KernelDispatcher
-from primus_turbo.kernels.gemm.dispatch_fp8 import GEMMFP8KernelDispatcher
+from primus_turbo.dispatch import _cells as dispatch_cells
+from primus_turbo.dispatch._select import AutoKernelDispatcher
+from primus_turbo.dispatch.gemm import _fp4 as fp4
+from primus_turbo.dispatch.gemm import _fp6 as fp6
+from primus_turbo.dispatch.gemm import _fp8 as fp8
+from primus_turbo.dispatch.gemm import policies
+from primus_turbo.dispatch.gemm._bf16 import GEMMKernelDispatcher
+from primus_turbo.dispatch.gemm._fp4 import GEMMFP4KernelDispatcher
+from primus_turbo.dispatch.gemm._fp6 import GEMMFP6KernelDispatcher
+from primus_turbo.dispatch.gemm._fp8 import GEMMFP8KernelDispatcher
 
 __all__ = [
     "adds_mx_into",
@@ -83,14 +82,14 @@ def _run(
     return dispatcher.dispatch(BackendChoice(backend=default), pinned, **request)
 
 
-# ---- what runs when nobody asks for anything else: defaults/<arch>.py ----
+# ---- what runs when nobody asks for anything else: policies/<arch>.py ----
 
 
 def _default(contract: str, a: torch.Tensor, preferred: Optional[BackendType] = None) -> BackendType:
     """The caller's ``preferred`` backend (``Float8QuantConfig.default_backend``, ``Float4QuantConfig``'s), else the
     default of the contract on the GPU of ``a``. Where a contract has one kernel (``Defaults.single``) nothing else is
     tried first."""
-    here = defaults.of(arch_of(a.get_device()))
+    here = policies.of(arch_of(a.get_device()))
     if preferred is not None and contract not in here.single:
         return preferred
     return here.backend[contract]

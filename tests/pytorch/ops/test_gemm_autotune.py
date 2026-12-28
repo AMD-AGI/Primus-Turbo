@@ -21,10 +21,10 @@ import pytest
 import torch
 
 import primus_turbo.pytorch as turbo
+from primus_turbo.dispatch import _cells as dispatch_cells
+from primus_turbo.dispatch import _tune_store as tune_store
+from primus_turbo.dispatch.gemm._bf16 import GEMMKernelDispatcher
 from primus_turbo.kernels import _build
-from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels.gemm.dispatch_bf16 import GEMMKernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -188,7 +188,7 @@ def test_auto_tune_alone_times_the_cells_and_keeps_the_winner(timings):
         "import json, torch\n"
         "import primus_turbo.pytorch as turbo\n"
         "from primus_turbo.pytorch.core.backend import GlobalBackendManager, dispatch_report\n"
-        "from primus_turbo.kernels.gemm.dispatch_bf16 import GEMMKernelDispatcher\n"
+        "from primus_turbo.dispatch.gemm._bf16 import GEMMKernelDispatcher\n"
         "timed, profile = [], GEMMKernelDispatcher.profile\n"
         "GEMMKernelDispatcher.profile = classmethod(lambda cls, impl, **kw: (timed.append(1), profile(impl, **kw))[1])\n"
         "GlobalBackendManager.set_auto_tune(True)\n"

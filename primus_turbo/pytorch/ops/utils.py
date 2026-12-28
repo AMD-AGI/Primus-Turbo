@@ -10,7 +10,7 @@ from typing import Optional
 
 import torch
 
-from primus_turbo.kernels.gemm import dispatch as dispatch_gemm
+from primus_turbo.dispatch.gemm import api as dispatch_gemm
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
 from primus_turbo.pytorch.core.low_precision import (
     Format,

@@ -69,7 +69,7 @@ y = turbo.ops.gemm_fp8(x, w, trans_b=True, config=config)
 | `granularity` | `TENSORWISE` (default), `ROWWISE`, `BLOCKWISE`, `MX_BLOCKWISE` (this is MXFP8) |
 | `block_size` | required for `BLOCKWISE` and `MX_BLOCKWISE` |
 | `scale_dtype` | `FP32` (default); `E8M0` for `MX_BLOCKWISE` |
-| `default_backend` | the backend to try first instead of the default of `kernels/gemm/defaults/<arch>.py`. A pin or auto-tune still wins |
+| `default_backend` | the backend to try first instead of the default of `dispatch/gemm/policies/<arch>.py`. A pin or auto-tune still wins |
 
 ### MXFP8
 
@@ -144,7 +144,7 @@ To choose, use an environment variable or code; code wins.
 | let every shape find its fastest kernel, and keep it on disk (`gemm`) | `PRIMUS_TURBO_AUTO_TUNE=1` (every operator), or `PRIMUS_TURBO_GEMM_BACKEND=autotune` | `set_auto_tune(True)`, or `set_gemm_backend(auto_tune=True)` |
 | pin a backend | `PRIMUS_TURBO_GEMM_BACKEND=BF16:TRITON,FP8:CK` | `set_gemm_backend(BackendType.TRITON, PrecisionType.BF16_FP16_FP32)` |
 | pin one kernel (`gemm`, `gemm_fp8`) | `PRIMUS_TURBO_GEMM_BACKEND=BF16:gemm/gfx950/bf16_persistent_triton` | `set_gemm_backend(kernel="gemm/gfx950/bf16_persistent_triton", precision=...)` |
-| let the backends run [these kernels](#kernels-you-can-pin) (`gemm`, `gemm_fp8`; auto-tune times them anyway) | `PRIMUS_TURBO_KERNEL_CELLS=1`, or a list of kernel IDs | `primus_turbo.kernels._dispatch_cells.set_kernel_cells(True)` |
+| let the backends run [these kernels](#kernels-you-can-pin) (`gemm`, `gemm_fp8`; auto-tune times them anyway) | `PRIMUS_TURBO_KERNEL_CELLS=1`, or a list of kernel IDs | `primus_turbo.dispatch._cells.set_kernel_cells(True)` |
 
 ```python
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType, dispatch_report

@@ -7,7 +7,7 @@
 """The defaults of the dense GEMM on gfx1250."""
 
 from primus_turbo.common.backend import BackendType
-from primus_turbo.kernels.gemm.defaults import BACKEND, DefaultCell, Defaults, triton_cells
+from primus_turbo.dispatch.gemm.policies import BACKEND, DefaultCell, Defaults, triton_cells
 
 DEFAULTS = Defaults(
     backend={**BACKEND, "gemm_mxfp8": BackendType.FLYDSL},

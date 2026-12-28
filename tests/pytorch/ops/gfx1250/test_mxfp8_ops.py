@@ -18,9 +18,9 @@ import torch.nn.functional as F
 import primus_turbo.kernels.grouped_gemm.dispatch_fp8 as grouped_dispatch
 import primus_turbo.pytorch.core.quantized_tensor as qt_mod
 import primus_turbo.pytorch.ops.utils as ops_utils
-from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.kernels.gemm import dispatch as gemm_dispatch
-from primus_turbo.kernels.gemm import dispatch_fp8 as gemm_fp8_kernels
+from primus_turbo.dispatch import _cells as dispatch_cells
+from primus_turbo.dispatch.gemm import _fp8 as gemm_fp8_kernels
+from primus_turbo.dispatch.gemm import api as gemm_dispatch
 from primus_turbo.kernels.gemm.contracts import _fp8 as gemm_fp8_contract
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,

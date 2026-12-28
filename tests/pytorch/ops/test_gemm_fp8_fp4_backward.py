@@ -19,7 +19,7 @@ import torch
 import torch._dynamo.testing
 
 import primus_turbo.common.envs as _envs
-from primus_turbo.kernels.gemm.dispatch_fp4 import GEMMFP4KernelDispatcher
+from primus_turbo.dispatch.gemm._fp4 import GEMMFP4KernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,

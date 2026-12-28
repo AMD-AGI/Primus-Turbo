@@ -40,8 +40,8 @@ from typing import Dict, NamedTuple, Optional, Tuple
 import torch
 
 import primus_turbo.common.envs as envs
-from primus_turbo.kernels.gemm import dispatch
-from primus_turbo.kernels.gemm.dispatch_fp6 import mxfp6_fp4_gemm_supported
+from primus_turbo.dispatch.gemm import api as dispatch
+from primus_turbo.dispatch.gemm._fp6 import mxfp6_fp4_gemm_supported
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
     MXFP6_TILE_SIZE,
@@ -76,7 +76,7 @@ def gemm_fp6_impl(
     """``A[M, K] @ B[N, K].T (+ bias[N])`` on packed operands in ``layout``, into a new ``[M, N]`` tensor.
 
     ``layout="aiter"`` runs on AITER's A6W6 GEMM, ``layout="fp4"`` (MXFP4 operands) on Turbo's MXFP4 GEMM; see
-    ``kernels/gemm/dispatch_fp6.py``."""
+    ``dispatch/gemm/_fp6.py``."""
     return dispatch.gemm_fp6(
         a, a_scale, b, b_scale, m, n, k, out_dtype, ScalingGranularity(granularity), bias, layout
     )
