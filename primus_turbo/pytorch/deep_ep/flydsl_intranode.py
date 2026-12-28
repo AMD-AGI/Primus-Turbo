@@ -878,8 +878,8 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         # whose address the kernels find behind the heaps in their pointer table
         self.sdma = None
         self.kernel_ptrs = self.buffer_ptrs
-        if self.sdma_config.enabled:
-            self._init_sdma()
+        # A rank using CUs must still participate: a peer may have requested SDMA.
+        self._init_sdma()
 
     def _init_sdma(self) -> None:
         # every rank has to run the same SDMA kernels, or a receiver waits for flags its peers raise
@@ -887,16 +887,17 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         # (v2_sdma.pools_agreed); an engine is chosen from the KFD nodes of both ends
         device = torch.cuda.current_device()
         node, error = None, None
-        try:
-            _check(TRAITS.sdma_packets, f"DeepEP v2 has no SDMA path on {TRAITS.name}")
-            _check(
-                1 < self.num_ranks <= SDMA_MAX_RANKS,
-                f"DeepEP v2 SDMA takes 2 to {SDMA_MAX_RANKS} ranks (a warp of one block per peer), "
-                f"got {self.num_ranks}",
-            )
-            node = kfd_node(device)
-        except Exception as e:  # any failure travels in the gather, so no rank leaves the collective
-            error = str(e)
+        if self.sdma_config.enabled:
+            try:
+                _check(TRAITS.sdma_packets, f"DeepEP v2 has no SDMA path on {TRAITS.name}")
+                _check(
+                    1 < self.num_ranks <= SDMA_MAX_RANKS,
+                    f"DeepEP v2 SDMA takes 2 to {SDMA_MAX_RANKS} ranks (a warp of one block per peer), "
+                    f"got {self.num_ranks}",
+                )
+                node = kfd_node(device)
+            except Exception as e:  # any failure travels in the gather, so no rank leaves the collective
+                error = str(e)
         ranks = [None] * self.num_ranks
         mine = (node, tuple(self.sdma_config), self.sdma_explicit, error)
         dist.all_gather_object(ranks, mine, group=self.group)
@@ -905,6 +906,8 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             "the DeepEP v2 SDMA settings (Buffer's v2_sdma, as (combine, dispatch) chunk rows) "
             f"differ between ranks: {[config for _, config, _, _ in ranks]}",
         )
+        if not self.sdma_config.enabled:
+            return
         # a config passed on any rank is passed: every rank then raises on a failure, none falls back
         explicit = any(passed for _, _, passed, _ in ranks)
         sdma = None

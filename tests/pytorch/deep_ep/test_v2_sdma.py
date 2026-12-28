@@ -10,6 +10,7 @@ order, and the packet encoding of each architecture. The queue pool is replaced 
 runs."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -99,6 +100,38 @@ def pools(monkeypatch):
     monkeypatch.setattr(v2_sdma, "_module", lambda: stand_in)
     monkeypatch.setattr(v2_sdma, "_POOLS", {})
     return stand_in
+
+
+@pytest.mark.parametrize("peer", [(0, 0), (1024, 512)])
+def test_cu_rank_checks_peer_switches(monkeypatch, peer):
+    """The CU rank must not leave its peer waiting in the setup collective."""
+    from primus_turbo.pytorch.deep_ep import flydsl_intranode as intra
+
+    # Exercise the call site as well as the collective, with no device or KFD.
+    rt = object.__new__(intra.FlyDSLIntranodeV2Runtime)
+    rt.num_nvl_bytes = intra.DATA_OFFSET + 128
+    rt.rank, rt.num_ranks, rt.group = 0, 2, object()
+    rt.symm, rt.buffer_ptrs = Mock(), object()
+    rt.sdma_config, rt.sdma_explicit = v2_sdma.V2SdmaConfig(0, 0), True
+    monkeypatch.setattr(intra.torch, "zeros", Mock())
+    monkeypatch.setattr(intra.torch.cuda, "current_device", lambda: 0)
+    kfd = Mock(side_effect=AssertionError("CU rank must not probe KFD"))
+    monkeypatch.setattr(intra, "kfd_node", kfd)
+
+    def gather(ranks, mine, group):
+        assert group is rt.group
+        ranks[:] = [mine, (None, peer, True, None)]
+
+    collective = Mock(side_effect=gather)
+    monkeypatch.setattr(intra.dist, "all_gather_object", collective)
+    if peer == (0, 0):
+        rt._init_state()
+        assert rt.sdma is None and rt.kernel_ptrs is rt.buffer_ptrs
+    else:
+        with pytest.raises(RuntimeError, match="differ between ranks"):
+            rt._init_state()
+    collective.assert_called_once()
+    kfd.assert_not_called()
 
 
 def test_build_without_queues_raises(monkeypatch):

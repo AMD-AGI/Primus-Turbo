@@ -200,9 +200,9 @@ training-step gain not recorded yet.
   - The queues have one producer at a time: a call from another stream than the last one that used
     them (a second buffer has a comm stream of its own) first waits for that stream, with a warning,
     so such calls do not overlap. Calls come from one host thread at a time.
-  - Every rank passes the same config (the same as the default counts): a buffer whose ranks run
-    different configs raises when it is made, and one that has SDMA on for some ranks and off for
-    others (`V2SdmaConfig(0, 0)` or a default that is off) hangs there.
+  - Every rank must use the same effective config. V2 checks the chunk sizes collectively at
+    buffer creation, even on ranks with both switches off. A mismatch raises on all ranks
+    before any queue is created.
   - Here the way out is `v2_sdma=V2SdmaConfig(0, 0)`.
 
 In the other cases use the all-to-all (RCCL) token dispatcher; in Primus, `use_turbo_deepep: false`.
