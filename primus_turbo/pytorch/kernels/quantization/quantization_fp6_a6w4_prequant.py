@@ -19,7 +19,7 @@ FSDP2 all-gather of the bf16 weight: the forward pack ``a6w4_quant.quant_w_a6w4(
   concatenate a payload along dim 1 (FSDP2's ``AllGatherInput``) gets that K-major layout from the gather itself; otherwise
   :func:`mxfp6_a6w4_gather_regroup` writes it (two copies of the transposed leading dims).
 
-Two payload formats, chosen by ``one_pass_copy_out`` (:class:`A6W4ShardPacker`, :func:`mxfp6_a6w4_shard_unsupported`):
+Three payload formats, chosen by ``one_pass_copy_out`` and ``flat_payloads`` (:class:`A6W4ShardPacker`, :func:`mxfp6_a6w4_shard_unsupported`):
 
 * ``one_pass_copy_out=False`` (the default): bf16 views of the bytes, which is what torch's default copy-out takes without a byte view of
   every output; a ``[K, x]`` bf16 view needs the row bytes even, so the dgrad scale rows (``ns / 32`` bytes) are even only for a shard of a
@@ -27,7 +27,11 @@ Two payload formats, chosen by ``one_pass_copy_out`` (:class:`A6W4ShardPacker`, 
 * ``one_pass_copy_out=True``: uint8 payloads with 2-D scale records of any row length, for a group whose copy-out is
   :class:`~primus_turbo.pytorch.kernels.quantization.quantization_fp6_a6w4_copy_out.A6W4CopyOut` (installed with ``install_a6w4_copy_out``):
   a shard holds whole 32-row MX blocks, so every Flux A6W4 weight splits over 32 ranks. With the dim-1 records on torch's default copy-out
-  these payloads copy out slower than the bf16 ones, so do not build them without the installed function.
+  these payloads copy out slower than the bf16 ones, so do not build them without the installed function;
+* ``flat_payloads=True``: four flat bf16 views of the bytes (the dgrad slabs flat, not 2-D), for a gather that cannot concatenate along dim 1
+  (``col_layout="rank_major"`` of :meth:`MXFP6A6W4PrequantizedWeight.gather`: torch without ``AllGatherInput``). The row-bytes rule of the 2-D
+  bf16 views is gone with the 2-D shape (each flat payload is an even number of bytes for a shard of whole 32-row blocks), so shards of 32
+  rows are enough and torch's default copy-out takes them, with no installed function.
 
 See ``tests/pytorch/ops/test_mxfp6_a6w4_fsdp2_gather.py`` and ``tests/pytorch/ops/test_mxfp6_a6w4_copy_out.py``.
 """
@@ -68,20 +72,21 @@ def _shard_geometry_unsupported(n: int, k: int, world: int) -> Optional[str]:
 
 
 def mxfp6_a6w4_shard_unsupported(
-    n: int, k: int, world: int, *, one_pass_copy_out: bool = False
+    n: int, k: int, world: int, *, one_pass_copy_out: bool = False, flat_payloads: bool = False
 ) -> Optional[str]:
     """Why an ``[n, k]`` weight cannot be pre-quantized in the A6W4 recipe over ``world`` FSDP2 shards, or ``None``: the packers' K rule and
     shards of whole 32-row MX blocks, and for the bf16 payloads (``one_pass_copy_out=False``) a multiple of 64 rows. With
-    ``one_pass_copy_out=True`` (uint8 payloads, for a group that runs :class:`A6W4CopyOut`) 32 rows are enough. This is the one place a
-    framework asks whether a weight takes the pre-quantized gather. Plain arithmetic."""
+    ``one_pass_copy_out=True`` (uint8 payloads, for a group that runs :class:`A6W4CopyOut`) or ``flat_payloads=True`` (flat bf16 payloads of a
+    rank-major gather) 32 rows are enough. This is the one place a framework asks whether a weight takes the pre-quantized gather. Plain
+    arithmetic."""
     reason = _shard_geometry_unsupported(n, k, world)
-    if reason is not None or one_pass_copy_out:
+    if reason is not None or one_pass_copy_out or flat_payloads:
         return reason
     if n % (world * BF16_SHARD_ROWS_MULTIPLE):
         return (
             f"N={n} does not split into {world} shards of a multiple of {BF16_SHARD_ROWS_MULTIPLE} rows (whole 32-row MX blocks whose "
-            "dgrad scale rows are an even number of bytes, as bf16 payloads need; a one-pass copy-out takes uint8 payloads, which need "
-            f"{SHARD_ROWS_MULTIPLE})"
+            "dgrad scale rows are an even number of bytes, as 2-D bf16 payloads need; a one-pass copy-out takes uint8 payloads and a rank-major "
+            f"gather flat bf16 ones (flat_payloads), which need {SHARD_ROWS_MULTIPLE})"
         )
     return None
 
@@ -159,14 +164,31 @@ class A6W4ShardPacker:
     of the bytes (``col_q`` ``[k, ns/4]``, ``col_s`` ``[k, ns/64]``), for a shard of a multiple of 64 rows. ``one_pass_copy_out=True``: uint8
     (``col_q`` ``[k, ns/2]``, ``col_s`` ``[k, ns/32]``), for a shard of a multiple of 32 rows, only for a group whose copy-out is an installed
     :class:`A6W4CopyOut` (with dim-1 records on torch's default function uint8 payloads copy out slower than the bf16 ones).
+    ``flat_payloads=True``: all four payloads flat bf16 views of the bytes, for a shard of a multiple of 32 rows and a rank-major gather
+    (a framework whose all-gather cannot concatenate along dim 1: it stacks the slabs, which ``MXFP6A6W4PrequantizedWeight.gather(...,
+    col_layout="rank_major")`` regroups); not with ``one_pass_copy_out``, whose uint8 records are for the K-major gather.
     :func:`mxfp6_a6w4_shard_unsupported` says which shards each format takes."""
 
-    __slots__ = ("n", "k", "world", "ns", "one_pass_copy_out", "_shape", "_dtype", "_device")
+    __slots__ = ("n", "k", "world", "ns", "one_pass_copy_out", "flat_payloads", "_shape", "_dtype", "_device")
 
     def __init__(
-        self, n: int, k: int, world: int, dtype: torch.dtype, device, *, one_pass_copy_out: bool = False
+        self,
+        n: int,
+        k: int,
+        world: int,
+        dtype: torch.dtype,
+        device,
+        *,
+        one_pass_copy_out: bool = False,
+        flat_payloads: bool = False,
     ) -> None:
-        reason = mxfp6_a6w4_shard_unsupported(n, k, world, one_pass_copy_out=one_pass_copy_out)
+        if one_pass_copy_out and flat_payloads:
+            raise ValueError(
+                "A6W4 pre-quantized gather: one_pass_copy_out (uint8 dim-1 records) and flat_payloads (a rank-major gather) are exclusive"
+            )
+        reason = mxfp6_a6w4_shard_unsupported(
+            n, k, world, one_pass_copy_out=one_pass_copy_out, flat_payloads=flat_payloads
+        )
         if reason is not None:
             raise ValueError(f"A6W4 pre-quantized gather: {reason}")
         if dtype not in (torch.bfloat16, torch.float32):
@@ -179,7 +201,7 @@ class A6W4ShardPacker:
         if device.type != "cuda" or not is_gfx950_device(device):
             raise RuntimeError(f"the A6W4 packers are FlyDSL kernels of gfx950, got {device}")
         self.n, self.k, self.world, self.ns = n, k, world, n // world
-        self.one_pass_copy_out = one_pass_copy_out
+        self.one_pass_copy_out, self.flat_payloads = one_pass_copy_out, flat_payloads
         self._shape = torch.Size((self.ns, k))
         self._dtype, self._device = dtype, device
 
@@ -196,6 +218,8 @@ class A6W4ShardPacker:
         k, ns = self.k, self.ns
         if self.one_pass_copy_out:
             return row_q, row_s, col_q.view(k, ns // 2), col_s.view(k, ns // 32)
+        if self.flat_payloads:
+            return tuple(t.view(torch.bfloat16) for t in (row_q, row_s, col_q, col_s))
         return (
             row_q.view(torch.bfloat16),
             row_s.view(torch.bfloat16),
