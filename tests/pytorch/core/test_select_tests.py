@@ -24,6 +24,10 @@ ENVS = "primus_turbo/common/envs.py"
 CONFTEST = "tests/conftest.py"
 INCLUDE = "csrc/include/primus_turbo"
 BINDINGS = "csrc/pytorch/bindings_pytorch.cpp"
+# An operator with two kernel cells, its default and another, and the code they share.
+CONV = "primus_turbo/kernels/conv"
+DEFAULT, OTHER = f"{CONV}/gfx950/persistent", f"{CONV}/gfx950/narrow"
+SHARED = "primus_turbo/common/device"
 
 TREE = {
     "primus_turbo/__init__.py": "",
@@ -155,6 +159,34 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
     m.impl("quant_fp8", quant_fp8_impl);
 }
 """,
+    "primus_turbo/kernels/_cell.py": "def by_id(name): pass\ndef harness_constants(name): pass\n",
+    f"{CONV}/dispatch.py": """
+from primus_turbo.kernels import _cell
+from primus_turbo.kernels.conv import defaults
+def conv(arch):
+    return defaults.of(arch), _cell.harness_constants("conv")
+""",
+    f"{CONV}/defaults/__init__.py": """
+import importlib
+def of(arch):
+    return importlib.import_module(f"{__name__}.{arch}").DEFAULTS
+""",
+    f"{CONV}/defaults/gfx950.py": 'DEFAULTS = {"triton": "persistent"}\n',
+    f"{CONV}/_harness/conv.py": "TAKES = {}\ndef check(): pass\n",
+    f"{DEFAULT}/manifest.yaml": "entry: src/entry.py:run\n",
+    f"{DEFAULT}/src/entry.py": "from primus_turbo.common.device.prims import fence\ndef run(): fence()\n",
+    f"{OTHER}/manifest.yaml": "entry: lib.so:run\nbuild: bash src/build.sh\n",
+    f"{OTHER}/results.jsonl": "{}\n",
+    f"{OTHER}/src/build.sh": "hipcc src/conv.cu\n",
+    f"{OTHER}/src/conv.cu": '#include "memory.cuh"\nextern "C" int run(int *x) { return load(x); }\n',
+    f"{OTHER}/src/tile.cuh": '#include "vendor/tile.cuh"\n',
+    f"{OTHER}/tests/test_correctness.py": "def test(): pass\n",
+    f"{SHARED}/component.yaml": "owner: core\n",
+    f"{SHARED}/prims.py": "def fence(): pass\n",
+    f"{SHARED}/memory.cuh": "inline int load(int *x) { return x[0]; }\n",
+    "tests/pytorch/test_conv.py": "from primus_turbo.kernels.conv import dispatch\ndef test(): dispatch.conv('')\n",
+    "tests/pytorch/test_pin.py": "from primus_turbo.kernels import _cell\n_cell.by_id('conv/gfx950/narrow')\n",
+    "tests/pytorch/test_race.py": "def test(monkeypatch): monkeypatch.setenv('PRIMUS_TURBO_AUTO_TUNE', '1')\n",
 }
 ALWAYS = {"exports", "sources"}
 
@@ -241,6 +273,26 @@ def edit(name, old, new):
         (edit(f"{INCLUDE}/pack.cuh", "PACK_BITS 4", "PACK_BITS 8"), {"fp4"}),
         (edit(BINDINGS, "quant_fp8(Tensor x)", "quant_fp8(Tensor x, int y)"), {"fp8"}),
         (edit("csrc/kernels/fp4.cu", "namespace turbo {\n", "namespace turbo { // fp4\n"), set()),
+        # A kernel cell: the users of its operator where it is the default, what names it, and what lets all cells run.
+        (edit(f"{DEFAULT}/manifest.yaml", "run", "launch"), {"conv", "race"}),
+        (edit(f"{DEFAULT}/src/entry.py", "fence()", "return fence()"), {"conv", "race"}),
+        (edit(f"{OTHER}/src/build.sh", "hipcc", "hipcc -O3"), {"pin", "race"}),
+        (edit(f"{OTHER}/src/conv.cu", "load(x)", "load(x + 1)"), {"pin", "race"}),
+        (edit(f"{OTHER}/src/tile.cuh", "vendor", "vendor/v2"), {"pin", "race"}),
+        ({f"{CONV}/gfx950/new/{name}": "" for name in ("manifest.yaml", "src/entry.py")}, {"race"}),
+        (
+            {f"{OTHER}/{name}": "" for name in ("results.jsonl", "LICENSE", "tests/test_correctness.py")},
+            set(),
+        ),
+        # What the dispatch imports by a computed name, or reads as text.
+        (edit(f"{CONV}/defaults/gfx950.py", "persistent", "narrow"), {"conv"}),
+        (edit(f"{CONV}/_harness/conv.py", "{}", "{1: 2}"), {"conv"}),
+        (edit(f"{CONV}/_harness/conv.py", "pass", "return 1"), set()),
+        # Code that cells share.
+        (edit(f"{SHARED}/prims.py", "pass", "return 1"), {"conv", "race"}),
+        (edit(f"{SHARED}/prims.py", "def", "print()\ndef"), {"conv", "race"}),
+        (edit(f"{SHARED}/memory.cuh", "x[0]", "x[1]"), {"pin", "race"}),
+        (edit(f"{SHARED}/component.yaml", "core", "llm"), {"conv", "pin", "race"}),
     ],
 )
 def test_runs_the_tests_that_use_the_change(change, files, tests):
@@ -264,6 +316,7 @@ def test_changes_add_up(change):
         {".github/workflows/ci.yaml": ""},
         {"tools/ci/run_pytest.py": ""},
         {"primus_turbo/kernels/gemm/manifest.yaml": ""},
+        edit("primus_turbo/kernels/_cell.py", "pass\ndef", "return 1\ndef"),
         {"csrc/kernels/mla/k_delta.hip": ""},
         edit("csrc/kernels/fp4.cu", "namespace turbo {\n", "#include <hip.h>\nnamespace turbo {\n"),
         edit(CONFTEST, "(config): pass", "(config): return 1"),  # a hook
