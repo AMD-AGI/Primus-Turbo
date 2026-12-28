@@ -11,6 +11,7 @@
 ###############################################################################
 
 import os
+import warnings
 from typing import Callable, List, Optional, Tuple, Union
 
 import torch
@@ -118,6 +119,7 @@ class Buffer:
         explicitly_destroy: bool = False,
         intranode_backend: Optional[str] = None,
         v2_sdma: Optional[V2SdmaConfig] = None,
+        v2_host_copy: bool = False,
     ) -> None:
         """
         Initialize the communication buffer.
@@ -152,6 +154,12 @@ class Buffer:
                 rank passes the same config (ranks whose configs differ raise; a config on only some ranks
                 hangs), and every DeepEP call of the process that uses the queues has to come from one
                 stream.
+            v2_host_copy: `"v2"` only (gfx1250): the host moves the rows to the other ranks with batched
+                copy-engine copies (`hipExtMemcpyBatchAsync`), for the dispatches with worst-case receive
+                (`num_worst_tokens > 0`) and every combine; the kernels only send metadata and reduce. Pays off
+                where the copies overlap other work (e.g. Megatron's a2a overlap schedule). Every rank passes the
+                same value; where it cannot run (another backend, no batched copies in the HIP runtime of
+                every rank) the kernels copy, with a warning.
 
         Note:
             Controlled by ``PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM`` (default ``0``).
@@ -183,6 +191,11 @@ class Buffer:
             raise ValueError(
                 f"v2_sdma takes the intranode backend 'v2', this buffer runs '{self.intranode_backend}'"
             )
+        if v2_host_copy and self.intranode_backend != "v2":
+            warnings.warn(
+                f"v2_host_copy takes the intranode backend 'v2', this buffer runs '{self.intranode_backend}'"
+            )
+            v2_host_copy = False
 
         if use_flydsl:
             # intranode only: the FlyDSL runtime owns the NVL heap, and nothing needs the C++ one
@@ -194,8 +207,10 @@ class Buffer:
             runtime_cls = (
                 FlyDSLIntranodeV2Runtime if self.intranode_backend == "v2" else FlyDSLIntranodeV1Runtime
             )
-            sdma = {} if v2_sdma is None else {"sdma": v2_sdma}
-            self.intranode_runtime = runtime_cls(group, num_nvl_bytes, self._comm_stream, **sdma)
+            v2_kwargs = {} if v2_sdma is None else {"sdma": v2_sdma}
+            if v2_host_copy:
+                v2_kwargs["host_copy"] = True
+            self.intranode_runtime = runtime_cls(group, num_nvl_bytes, self._comm_stream, **v2_kwargs)
             return
 
         self.runtime = _require_deep_ep_cpp("the C++ DeepEP runtime").Buffer(

@@ -24,6 +24,8 @@ and return tuples, so ``Buffer`` can route to either, and owns its own uncached 
 """
 
 import contextlib
+import ctypes
+import warnings
 from typing import NamedTuple, Optional
 
 import torch
@@ -44,12 +46,19 @@ from primus_turbo.flydsl.deep_ep.intranode_v1_kernel import (
 
 # FlyDSLIntranodeV2Runtime and v2_heap_bytes only
 from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
+    COMBINE_DONE_BYTES,
     COMBINE_FLAGS_BYTES,
+    COMBINE_FLAGS_OFFSET,
     DATA_OFFSET,
+    DISPATCH_LANDED_OFFSET,
+    HOST_COPY_CHUNK_ROWS,
+    HOST_COPY_FLAG_WORDS,
     MAX_EPOCH,
     META_BYTES,
     SDMA_MAX_RANKS,
     TAIL_DONE_BIT,
+    TAIL_EPOCH_SHIFT,
+    TAIL_ROWS_MASK,
     combine_v2_grabs,
     combine_v2_layout,
     combine_v2_slot_bytes,
@@ -169,6 +178,59 @@ class _CombineArgs(NamedTuple):
     config: object
 
 
+class _HipMemLocation(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+
+class _HipExtMemcpyAttributes(ctypes.Structure):
+    _fields_ = [
+        ("srcAccessOrder", ctypes.c_int),
+        ("srcLocHint", _HipMemLocation),
+        ("dstLocHint", _HipMemLocation),
+        ("flags", ctypes.c_uint),
+        ("reserved", ctypes.c_uint32 * 8),
+    ]
+
+
+class _HipExtMemcpySignal(ctypes.Structure):
+    _fields_ = [
+        ("addr", ctypes.c_void_p),
+        ("data", ctypes.c_uint64),
+        ("signalOp", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint64 * 5),
+    ]
+
+
+assert ctypes.sizeof(_HipExtMemcpyAttributes) == 56 and ctypes.sizeof(_HipExtMemcpySignal) == 64
+_HIP_MEMCPY_SRC_ACCESS_ORDER_STREAM = 1
+_HIP_MEMCPY_FLAG_EXT_PREFER_CE = 0x100
+_HIP_EXT_MEMCPY_SIGNAL_WRITE = 1
+
+
+def _hip_batch_copy():
+    """``hipExtMemcpyBatchAsync`` of this process's HIP runtime, or None where it has none."""
+    hip = ctypes.CDLL("libamdhip64.so")
+    if not hasattr(hip, "hipExtMemcpyBatchAsync"):
+        return None
+    fn = hip.hipExtMemcpyBatchAsync
+    fn.argtypes = [ctypes.c_void_p] * 6 + [
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    return fn
+
+
+# host copy: the dispatch's rank prefix matrix on the host, by the device tensor's data pointer, with the event of
+# its copy. One map per process: a combine (or a backward dispatch) may run on another runtime than the dispatch
+# that made its handle
+_HOST_RANK_PREFIX = {}
+_HOST_RANK_PREFIX_ENTRIES = 256
+
+
 class FlyDSLIntranodeRuntime:
     """Intranode dispatch / combine on FlyDSL kernels over a symmetric uncached heap: what V1
     (``FlyDSLIntranodeV1Runtime``) and V2 (``FlyDSLIntranodeV2Runtime``) share -- the heap, the
@@ -179,6 +241,8 @@ class FlyDSLIntranodeRuntime:
     FULL_RANK_MATRIX = False
     # _launch checks each caller key against run_launcher's own key (the tests set it)
     verify_launch_keys = False
+    # V2 host copy: the dispatch also copies its rank prefix matrix to the host, behind the notify
+    host_copy = False
 
     def __init__(self, group: dist.ProcessGroup, num_nvl_bytes: int, comm_stream: torch.cuda.Stream) -> None:
         self.group = group
@@ -210,6 +274,19 @@ class FlyDSLIntranodeRuntime:
         self._init_state()
         torch.cuda.synchronize()
         group.barrier()
+
+    def _new_host_rank_prefix(self, num_ranks: int) -> Optional[torch.Tensor]:
+        if not self.host_copy:
+            return None
+        return torch.empty((num_ranks, num_ranks), dtype=torch.int32, pin_memory=True)
+
+    @staticmethod
+    def _remember_rank_prefix(device_matrix, host_matrix, ready) -> None:
+        if host_matrix is None:
+            return
+        _HOST_RANK_PREFIX[device_matrix.data_ptr()] = (host_matrix, ready)
+        while len(_HOST_RANK_PREFIX) > _HOST_RANK_PREFIX_ENTRIES:
+            _HOST_RANK_PREFIX.pop(next(iter(_HOST_RANK_PREFIX)))
 
     # ── what a version sets ──────────────────────────────────────────────────
 
@@ -516,18 +593,29 @@ class FlyDSLIntranodeRuntime:
                     # the per-expert counts still go to the host, ordered behind the notify only, so a
                     # caller can size what follows the dispatch without waiting for the dispatch itself
                     host_counts = torch.empty(num_local_experts, dtype=torch.int32, pin_memory=True)
+                    host_rank_prefix = self._new_host_rank_prefix(num_ranks)
                     with self._on_stream(launch_stream, compute_stream):
                         host_counts.copy_(recv_counters[1:], non_blocking=True)
+                        if host_rank_prefix is not None:
+                            host_rank_prefix.copy_(rank_prefix_matrix, non_blocking=True)
                     counts_ready = torch.cuda.Event()
                     counts_ready.record(launch_stream)
                     num_recv_tokens_per_expert_list = DeferredRecvCounts(host_counts, counts_ready)
+                    self._remember_rank_prefix(rank_prefix_matrix, host_rank_prefix, counts_ready)
                 else:
                     # the one D2H of the dispatch, like the C++ path's mapped counters
                     host_counters = self.host_counters[: recv_counters.numel()]
+                    host_rank_prefix = self._new_host_rank_prefix(num_ranks)
                     with self._on_stream(launch_stream, compute_stream):
                         host_counters.copy_(recv_counters, non_blocking=True)
+                        if host_rank_prefix is not None:
+                            host_rank_prefix.copy_(rank_prefix_matrix, non_blocking=True)
                     self.counters_ready.record(launch_stream)
                     self.counters_ready.synchronize()
+                    if host_rank_prefix is not None:
+                        ready = torch.cuda.Event()
+                        ready.record(launch_stream)
+                        self._remember_rank_prefix(rank_prefix_matrix, host_rank_prefix, ready)
                     num_recv_tokens = int(host_counters[0])
                     num_recv_tokens_per_expert_list = host_counters[1:].tolist()
 
@@ -912,13 +1000,13 @@ def v2_heap_bytes(num_max_tokens_per_rank: int, num_ranks: int, hidden_bytes: in
     )
     dispatch_row = hidden_bytes + dispatch_v2_meta_bytes(num_topk, _V2_TOPK_IDX_BYTES, 0)
     row = max(dispatch_row, combine_v2_slot_bytes(hidden_bytes, num_topk))
-    # a region starts 16-byte aligned (each half has one, or two: the SDMA combine's rows, then their
-    # weights, whether or not the buffer takes SDMA); halves are whole 4 KiB pages
+    # a region starts 16-byte aligned (each half has one, or two: the SDMA / host copy combine's rows, then
+    # their weights, or the host copy dispatch's rows, then their metadata); halves are whole 4 KiB pages
     half = -(-(rows * row + 32) // 4096) * 4096
     num_bytes = DATA_OFFSET + 2 * half
-    assert dispatch_v2_layout(num_bytes, hidden_bytes, num_topk, _V2_TOPK_IDX_BYTES, 0)[1] >= rows
-    for sdma in (False, True):
-        assert combine_v2_layout(num_bytes, hidden_bytes, num_topk, sdma)[1] >= rows
+    for packed in (False, True):
+        assert dispatch_v2_layout(num_bytes, hidden_bytes, num_topk, _V2_TOPK_IDX_BYTES, 0, packed)[1] >= rows
+        assert combine_v2_layout(num_bytes, hidden_bytes, num_topk, packed)[1] >= rows
     return num_bytes
 
 
@@ -928,7 +1016,8 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
     stream indices, and a channel is one block, ``num_sms`` of them). With ``sdma`` (``V2SdmaConfig``) the
     combine's rows to the other ranks move with the SDMA engines (and the dispatch's, if it sets
     ``dispatch_chunk_rows``), and every launch that uses them has to be on one stream
-    (``v2_sdma.V2SdmaQueues.check_stream``)."""
+    (``v2_sdma.V2SdmaQueues.check_stream``). With ``host_copy`` the host moves the rows with batched copy-engine
+    copies (see ``intranode_v2_kernel``): the dispatches with worst-case receive, and every combine."""
 
     FULL_RANK_MATRIX = True
 
@@ -938,6 +1027,7 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         num_nvl_bytes: int,
         comm_stream: torch.cuda.Stream,
         sdma: Optional[V2SdmaConfig] = None,
+        host_copy: bool = False,
     ) -> None:
         # V2 moves rows with TDM, which gfx942 / gfx950 lack; its non-TDM path has never run there
         _check(
@@ -947,6 +1037,22 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         )
         self.sdma_config = checked_v2_sdma_config(sdma)
         super().__init__(group, num_nvl_bytes, comm_stream)
+        self._batch_copy_fn = _hip_batch_copy() if host_copy else None
+        if host_copy:
+            # every rank moves its rows the same way, or a receiver waits for counts its peers raise elsewhere
+            able = [None] * self.num_ranks
+            dist.all_gather_object(able, self._batch_copy_fn is not None, group=self.group)
+            if all(able):
+                self.host_copy = True
+                # rows per source of the worst-case dispatches so far (0: none yet, -1: not all alike)
+                self._worst_stride = 0
+                self._host_ptrs = self.buffer_ptrs.tolist()
+                # the landed counts a dispatch writes when it has no rows (a pinned slot per dispatch epoch)
+                self._landed_ring = torch.zeros(MAX_EPOCH + 1, dtype=torch.int64, pin_memory=True)
+            else:
+                warnings.warn(
+                    "DeepEP v2 host copy needs hipExtMemcpyBatchAsync on every rank; using the kernels' copies"
+                )
 
     def _init_state(self) -> None:
         _check(self.num_nvl_bytes > DATA_OFFSET, f"the V2 heap needs more than {DATA_OFFSET} bytes")
@@ -1013,9 +1119,43 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
         # V2 has no channel queues to reset
         return 0
 
+    def _host_copy_stride(self, args: _DispatchArgs) -> int:
+        """The rows per source when this dispatch moves its rows with host copies (source ``s`` at
+        ``[s * stride, ...)`` on every rank), else 0. A dispatch with worst-case receive takes
+        ``num_worst_tokens // num_ranks``. A cached one (a combine's backward, no top-k) takes it from the
+        dispatches before it: every rank runs the same dispatches, so every rank decides alike when all of them
+        had worst-case receive with one stride and this one receives that many rows."""
+        if not self.host_copy:
+            return 0
+        if args.topk_idx is None:
+            stride = self._worst_stride
+            if stride <= 0 or args.num_recv_tokens != stride * self.num_ranks or args.num_tokens > stride:
+                return 0
+            return stride
+        if args.num_worst_tokens <= 0:
+            self._worst_stride = -1
+            return 0
+        stride = args.num_worst_tokens // self.num_ranks
+        _check(
+            args.num_tokens <= stride,
+            f"DeepEP v2 host copy: {args.num_tokens} tokens > num_worst_tokens / num_ranks = {stride}",
+        )
+        self._worst_stride = stride if self._worst_stride in (0, stride) else -1
+        return stride
+
     def _launch_dispatch(self, args: _DispatchArgs, launch_stream: torch.cuda.Stream) -> None:
-        _, capacity = dispatch_v2_layout(
-            self.num_nvl_bytes, args.hidden_bytes, args.num_topk, args.topk_idx_bytes, args.num_scales
+        stride = self._host_copy_stride(args)
+        host_copy = stride > 0
+        if host_copy:
+            # the kernels and _copy_x take the rows per source from num_worst_tokens
+            args = args._replace(num_worst_tokens=stride * self.num_ranks)
+        layout, capacity = dispatch_v2_layout(
+            self.num_nvl_bytes,
+            args.hidden_bytes,
+            args.num_topk,
+            args.topk_idx_bytes,
+            args.num_scales,
+            host_copy,
         )
         _check(
             args.num_recv_tokens <= capacity,
@@ -1033,6 +1173,12 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             )
         self.dispatch_epoch = self.dispatch_epoch % MAX_EPOCH + 1
         self.combine_needs_barrier = False
+        if host_copy:
+            _check(
+                args.num_worst_tokens <= capacity,
+                f"DeepEP v2 host copy: {args.num_worst_tokens} worst-case rows > the heap's {capacity}",
+            )
+            self._copy_x(args, layout, launch_stream)
         dummy_i32 = args.rank_prefix_matrix
         dummy_f32 = dummy_i32.view(torch.float32)
         # the other tensors' layouts follow from the checks and these values (a top-k tensor's
@@ -1048,6 +1194,7 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.topk_idx_bytes,
             self.num_nvl_bytes,
             self.sdma_config.dispatch_chunk_rows,
+            host_copy,
             args.topk_idx is None,
             _layout_key(args.x_scales),
         )
@@ -1084,14 +1231,24 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.topk_idx_bytes,
             self.num_nvl_bytes,
             self.sdma_config.dispatch_chunk_rows,
+            host_copy,
             launch_stream,
         )
 
     def _launch_combine(self, args: _CombineArgs, launch_stream: torch.cuda.Stream) -> None:
         num_ranks, num_recv_tokens, num_channels = self.num_ranks, args.num_recv_tokens, args.num_channels
         chunk_rows = self.sdma_config.combine_chunk_rows
-        _, capacity = combine_v2_layout(self.num_nvl_bytes, args.hidden_bytes, args.num_topk, chunk_rows > 0)
-        if chunk_rows:
+        host_copy = self.host_copy
+        layout, capacity = combine_v2_layout(
+            self.num_nvl_bytes, args.hidden_bytes, args.num_topk, chunk_rows > 0 or host_copy
+        )
+        if host_copy:
+            _check(
+                num_recv_tokens * num_ranks * 4 * HOST_COPY_FLAG_WORDS
+                <= COMBINE_FLAGS_BYTES - COMBINE_DONE_BYTES,
+                f"DeepEP v2 host copy: a combine of {num_recv_tokens} tokens needs more flag bytes",
+            )
+        elif chunk_rows:
             self.sdma.check_stream(launch_stream)
             # a chunk's rows are one copy of i32 bytes, cut into packets
             _check(
@@ -1122,6 +1279,8 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
                 launch_stream,
             )
         self.combine_needs_barrier = True
+        if host_copy:
+            self._copy_combine(args, layout, launch_stream)
         dummy_f32 = args.rank_prefix_matrix.view(torch.float32)
         key = (
             launch_combine_v2,
@@ -1134,6 +1293,7 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.bias_1 is not None,
             self.num_nvl_bytes,
             chunk_rows,
+            host_copy,
             args.topk_weights is None,
         )
         self._launch(
@@ -1163,5 +1323,119 @@ class FlyDSLIntranodeV2Runtime(FlyDSLIntranodeRuntime):
             args.bias_1 is not None,
             self.num_nvl_bytes,
             chunk_rows,
+            host_copy,
             launch_stream,
         )
+
+    # ── host copy ────────────────────────────────────────────────────────────
+
+    def _batch_copy(self, entries, stream: torch.cuda.Stream, what: str) -> None:
+        """``entries`` of (dst, src, bytes, signal address or 0, signal value) as one hipExtMemcpyBatchAsync on
+        the copy engines, in stream order; a signal writes its 8-byte value once its copy is done."""
+        n = len(entries)
+        if n == 0:
+            return
+        dsts = (ctypes.c_void_p * n)(*[e[0] for e in entries])
+        srcs = (ctypes.c_void_p * n)(*[e[1] for e in entries])
+        sizes = (ctypes.c_size_t * n)(*[e[2] for e in entries])
+        signals = (_HipExtMemcpySignal * n)()
+        for i, e in enumerate(entries):
+            if e[3]:
+                signals[i].addr = e[3]
+                signals[i].data = e[4]
+                signals[i].signalOp = _HIP_EXT_MEMCPY_SIGNAL_WRITE
+        attrs = (_HipExtMemcpyAttributes * 1)()
+        attrs[0].srcAccessOrder = _HIP_MEMCPY_SRC_ACCESS_ORDER_STREAM
+        attrs[0].flags = _HIP_MEMCPY_FLAG_EXT_PREFER_CE
+        attr_idxs = (ctypes.c_size_t * 1)(0)
+        rc = self._batch_copy_fn(
+            dsts,
+            srcs,
+            sizes,
+            None,
+            None,
+            signals if any(e[3] for e in entries) else None,
+            n,
+            attrs,
+            attr_idxs,
+            1,
+            ctypes.c_void_p(stream.cuda_stream),
+        )
+        _check(rc == 0, f"DeepEP v2 host copy: hipExtMemcpyBatchAsync ({what}, {n} copies) failed ({rc})")
+
+    def _copy_x(self, args: _DispatchArgs, layout: dict, stream: torch.cuda.Stream) -> None:
+        """Our whole x into rows ``[rank * stride, ...)`` of every peer's packed rows region, each copy then raising
+        our landed count there to all rows of this dispatch."""
+        stride = args.num_worst_tokens // self.num_ranks
+        landed = (self.dispatch_epoch << TAIL_EPOCH_SHIFT) | TAIL_ROWS_MASK
+        num_bytes = args.num_tokens * args.hidden_bytes
+        entries = []
+        for s in range(self.num_ranks):
+            if s == self.rank:
+                continue
+            peer = self._host_ptrs[s]
+            flag = peer + DISPATCH_LANDED_OFFSET + self.rank * 4 * HOST_COPY_FLAG_WORDS
+            if num_bytes > 0:
+                dst = peer + layout["x"] + self.rank * stride * args.hidden_bytes
+                entries.append((dst, args.x.data_ptr(), num_bytes, flag, landed))
+            else:
+                self._landed_ring[self.dispatch_epoch] = landed
+                entries.append((flag, self._landed_ring.data_ptr() + 8 * self.dispatch_epoch, 8, 0, 0))
+        self._batch_copy(entries, stream, "dispatch")
+
+    def _host_rank_prefix(self, rank_prefix_matrix: torch.Tensor) -> list:
+        entry = _HOST_RANK_PREFIX.get(rank_prefix_matrix.data_ptr())
+        if entry is None:
+            if not getattr(self, "_warned_rank_prefix", False):
+                warnings.warn(
+                    "DeepEP v2 host copy: a combine's rank prefix matrix has no host copy; reading it synchronously"
+                )
+                self._warned_rank_prefix = True
+            return rank_prefix_matrix.cpu().tolist()
+        host_matrix, ready = entry
+        ready.synchronize()
+        return host_matrix.tolist()
+
+    def _copy_combine(self, args: _CombineArgs, layout: dict, stream: torch.cuda.Stream) -> None:
+        """Our rows of x for each peer ``s`` (consecutive: ``rank_prefix[s-1][rank]..rank_prefix[s][rank]``) and
+        their top-k weights into ``s``'s packed combine regions where our rows start there, in blocks of
+        HOST_COPY_CHUNK_ROWS rows: every weights copy first, then every rows copy, which raises its block's
+        first flag to this combine's epoch (stream order puts the weights ahead of any flag)."""
+        rp = self._host_rank_prefix(args.rank_prefix_matrix)
+        me = self.rank
+
+        def prefix(s, r):
+            return 0 if s < 0 else rp[s][r]
+
+        w_bytes = args.num_topk * 4
+        weights, rows = [], []
+        for s in range(self.num_ranks):
+            if s == me:
+                continue
+            begin, end = prefix(s - 1, me), prefix(s, me)
+            base = sum(prefix(s, r) - prefix(s - 1, r) for r in range(me))
+            peer = self._host_ptrs[s]
+            for first in range(begin, end, HOST_COPY_CHUNK_ROWS):
+                count = min(HOST_COPY_CHUNK_ROWS, end - first)
+                slot = base + first - begin
+                if args.topk_weights is not None:
+                    weights.append(
+                        (
+                            peer + layout["topk_weights"] + slot * w_bytes,
+                            args.topk_weights.data_ptr() + first * w_bytes,
+                            count * w_bytes,
+                            0,
+                            0,
+                        )
+                    )
+                rows.append(
+                    (
+                        peer + layout["x"] + slot * args.hidden_bytes,
+                        args.x.data_ptr() + first * args.hidden_bytes,
+                        count * args.hidden_bytes,
+                        peer + COMBINE_FLAGS_OFFSET + slot * 4 * HOST_COPY_FLAG_WORDS,
+                        self.combine_epoch,
+                    )
+                )
+        self._batch_copy(weights, stream, "combine weights")
+        self._batch_copy(rows, stream, "combine rows")
