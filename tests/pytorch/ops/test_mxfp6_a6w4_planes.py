@@ -22,6 +22,9 @@ output, ``grad_x`` and ``grad_w``, eager and under ``torch.compile``.
 """
 
 import importlib
+import re
+import sys
+import types
 
 import pytest
 import torch
@@ -666,6 +669,52 @@ def test_the_plane_reading_forward_names_the_operand(k, wq, sb, match):
     with FakeTensorMode(allow_non_fake_inputs=True):
         with pytest.raises(ValueError, match=match):
             impl.gemm_fp6_a6w4_planes_fwd_impl(_t(8, k), wq, sb, None, False)
+
+
+@pytest.mark.parametrize(
+    "m,n,k,match",
+    [
+        (256, 0, 1024, r"positive multiples of 256 and 1024.*N=0 K=1024"),
+        (256, 256, 0, r"positive multiples of 256 and 1024.*N=256 K=0"),
+        (256, 0, 0, r"positive multiples of 256 and 1024.*N=0 K=0"),
+        (0, 256, 1024, r"M must be positive.*M=0"),
+    ],
+    ids=["N=0", "K=0", "N=0-K=0", "M=0"],
+)
+def test_a_zero_size_is_refused_by_the_plane_reading_forward_before_any_kernel_or_packer_is_loaded(
+    monkeypatch, m, n, k, match
+):
+    """A zero N or K passed the ``%`` checks of the plane-reading forward (0 is a multiple of everything), so a direct call of the op
+    reached the packers and the GEMM. The route refuses it first (``gemm_fp6`` asks the plain forward's check about the weight's
+    shape), but the op can be called on its own. The check refuses both with the plain forward's wording; the op's fake and its body
+    raise the same error, and the tripwires show that no FlyDSL kernel or packer module was reached. A zero M was refused already."""
+
+    class Tripwire(types.ModuleType):
+        def __getattr__(self, name):
+            raise AssertionError(f"{self.__name__}.{name} reached for a zero-sized operand")
+
+    for name in ("primus_turbo.flydsl.gemm", "primus_turbo.flydsl.quantization"):
+        monkeypatch.setitem(sys.modules, name, Tripwire(name))
+    x, wq, sb = _t(m, k), _t(n, k // 2, dtype=torch.uint8), _t(n * k // 32, dtype=torch.uint8)
+    err = impl.a6w4_planes_shape_error(x, wq, sb)
+    assert err is not None and re.search(match, err), err
+    with pytest.raises(ValueError, match=match):
+        impl._check_planes(x, wq, sb)
+    for want_wgrad in (True, False):
+        with pytest.raises(ValueError, match=match):
+            impl._a6w4_fwd_planes(x, wq, sb, None, want_wgrad)
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            with pytest.raises(ValueError, match=match):
+                impl.gemm_fp6_a6w4_planes_fwd_impl(x, wq, sb, None, want_wgrad)
+
+
+@pytest.mark.parametrize("m,n,k", [(1, 256, 1024), (256, 256, 1024), (300, 512, 2048)])
+def test_the_plane_reading_forward_check_still_takes_positive_aligned_sizes(m, n, k):
+    x, wq, sb = _t(m, k), _t(n, k // 2, dtype=torch.uint8), _t(n * k // 32, dtype=torch.uint8)
+    assert impl.a6w4_planes_shape_error(x, wq, sb) is None
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        out, xc, xs = impl.gemm_fp6_a6w4_planes_fwd_impl(x, wq, sb, None, True)
+    assert out.shape == (m, n) and xc.shape[0] == k and xs.shape[0] == k
 
 
 def test_the_plane_reading_ops_have_fakes():
