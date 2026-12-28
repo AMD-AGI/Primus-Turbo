@@ -45,7 +45,7 @@ LIBRARIES = "libraries"
 _OPERATOR_PACKAGES = (HARNESS, CONTRACTS, LIBRARIES)
 FRONT_ENDS = ("pytorch", "jax")
 # What a harness may import besides the modules beside it, the standard library and the names
-# primus_turbo.kernels offers; and what would hide an import from harness_modules.
+# primus_turbo.kernels offers; and what would hide an import from the check.
 HARNESS_FRAMEWORKS = ("torch",)
 # What a harness states about its contract as literals: the shape fields; the operand layouts; the precisions; the
 # positional arguments of an entry, in order; the forms of a call, {field: values}, the default first; the shapes that
@@ -56,7 +56,7 @@ ENTRY, OPERAND_FORMAT = "run", "operand_format"
 _IMPORT_MODULES = ("builtins", "importlib", "pkgutil", "runpy", "zipimport")
 _IMPORT_NAMES = ("__import__", "eval", "exec", "import_module")
 # A line of results.jsonl (written by primus_turbo.kernels._records.append) has these keys.
-RECORD_KEYS = ("kind", "time", "kernel", "source", "commit", "command", "shape", "environment", "result")
+RECORD_KEYS = ("kind", "time", "kernel", "commit", "command", "shape", "environment", "result")
 RECORD_KINDS = ("validate", "bench")
 
 REQUIRED = (
@@ -1233,32 +1233,9 @@ def _harness_imports(path, operator):
     return modules, components, errors
 
 
-def harness_modules(root, operator, harness):
-    """The names of the modules a harness consists of: itself and the ones beside it that it imports,
-    directly or through another. Empty when there is no such harness."""
-    todo, seen = [harness], set()
-    while todo:
-        name = todo.pop()
-        path = harness_path(root, operator, name)
-        if name not in seen and path.is_file():
-            seen.add(name)
-            todo += _harness_imports(path, operator)[0]
-    return seen
-
-
-def harness_components(root, operator, harness):
-    """The components that the modules of a harness import, sorted: definitions it shares with the kernels, such as the
-    order in which an operand is stored."""
-    used = set()
-    for name in harness_modules(root, operator, harness):
-        used |= _harness_imports(harness_path(root, operator, name), operator)[1]
-    return sorted(used)
-
-
 def harness_import_errors(root):
     """The imports no harness may have: of a Cell, of other code of the package than components and the names
-    ``primus_turbo.kernels`` offers, and any that ``harness_modules`` cannot follow. An
-    ``__init__.py`` is a docstring only, because the hash of a harness does not include it."""
+    ``primus_turbo.kernels`` offers, and any that cannot be followed. An ``__init__.py`` is a docstring only."""
     errors = []
     for path in sorted(Path(root).glob(f"{KERNELS}/*/{HARNESS}/*.py")):
         label = path.relative_to(root).as_posix()

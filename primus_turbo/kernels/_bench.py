@@ -14,9 +14,8 @@ Cell is checked on the shapes the harness requires (``REQUIRED``, and ``REQUIRED
 first), a shape it does not take being recorded as that. Then, in its first form, for each layout, precision and
 shape of the ``bench.py`` it is checked against the reference of the harness, the baselines are checked the same
 way (one that is wrong is not a baseline), and all are timed in one interleaved run, by the protocol of the
-harness. ``--record`` appends the validate and the bench records to the Cell's ``results.jsonl``. The run has the
-GPU to itself (``_gpu_lease``): it waits for another measurement on it to end, and does not start on a GPU that
-something else uses.
+harness. ``--record`` appends the validate and the bench records to the Cell's ``results.jsonl``. The run uses the
+current GPU. Choosing it and keeping other work off it during the measurement is up to whoever runs the benchmark.
 
 What a ``bench.py`` defines:
 
@@ -41,7 +40,7 @@ import importlib
 import sys
 from pathlib import Path
 
-from . import _build, _cell, _gpu_lease
+from . import _build, _cell
 
 LIBRARIES = ("flydsl", "triton", "origami")
 
@@ -62,23 +61,8 @@ def _module(cell):
     return importlib.import_module(".".join((cell.module, *path.parts)))
 
 
-def run(
-    cell,
-    record=False,
-    layouts=None,
-    precisions=None,
-    command=None,
-    wait=_gpu_lease.BENCH_WAIT_S,
-    allow_busy=False,
-) -> int:
-    """Run the benchmark of ``cell`` alone on the current GPU; 1 if the Cell failed a correctness check."""
-    import torch
-
-    with _gpu_lease.measuring(torch.cuda.current_device(), wait, allow_busy) as load:
-        return _run(cell, record, layouts, precisions, command, load)
-
-
-def _run(cell, record, layouts, precisions, command, load) -> int:
+def run(cell, record=False, layouts=None, precisions=None, command=None) -> int:
+    """Run the benchmark of ``cell`` on the current GPU; 1 if the Cell failed a correctness check."""
     import torch
 
     import primus_turbo.pytorch  # noqa: F401  the libraries and kernels that baselines call
@@ -86,7 +70,7 @@ def _run(cell, record, layouts, precisions, command, load) -> int:
 
     module = _module(cell)
     harness = importlib.import_module(_cell.harness_module(cell.operator, cell.harness))
-    environment = {**records.environment(libraries=LIBRARIES), "gpu_busy_percent": load}
+    environment = records.environment(libraries=LIBRARIES)
     if environment["arch"] not in cell.archs:
         sys.exit(f"{cell.kernel_id} runs on {', '.join(cell.archs)}; this GPU is {environment['arch']}")
     layouts = layouts or getattr(module, "LAYOUTS", None) or cell.layouts or [None]
@@ -227,24 +211,10 @@ def main(file, argv=None):
     args = parser.parse_args(argv)
     module = ".".join((cell.module, *Path(cell.manifest["benchmarks"][0]).with_suffix("").parts))
     command = " ".join([f"python -m {module}", *(sys.argv[1:] if argv is None else argv)])
-    sys.exit(run(cell, args.record, args.layout, args.precision, command, args.wait, args.allow_busy))
+    sys.exit(run(cell, args.record, args.layout, args.precision, command))
 
 
 def add_arguments(parser):
     parser.add_argument("--record", action="store_true", help="append the results to results.jsonl")
     parser.add_argument("--layout", action="append", help="default: those of the benchmark")
     parser.add_argument("--precision", action="append", help="default: those of the benchmark")
-    add_gpu_arguments(parser)
-
-
-def add_gpu_arguments(parser):
-    parser.add_argument(
-        "--wait",
-        type=float,
-        default=_gpu_lease.BENCH_WAIT_S,
-        metavar="SECONDS",
-        help="how long to wait for another measurement on this GPU to end (default: %(default)g)",
-    )
-    parser.add_argument(
-        "--allow-busy", action="store_true", help="time on a GPU that something else uses; the records say so"
-    )

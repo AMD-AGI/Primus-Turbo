@@ -111,18 +111,16 @@ Each step is a question to answer before moving on.
    checks and times one shape while you iterate.
 7. **Is it faster, and where?** `benchmark/bench.py` is data: the shapes and the baselines. The
    driver (`python -m primus_turbo.kernels bench <kernel id>`) checks the Cell and each baseline
-   against the reference and times them in one interleaved run, on a GPU nothing else uses: it waits
-   for another benchmark on that GPU and refuses a busy one. Then take another GPU
-   (`HIP_VISIBLE_DEVICES`); a record made with `--allow-busy` is no performance evidence. A Cell
+   against the reference and times them in one interleaved run, on the current GPU. Turbo does not
+   keep other work off it: run it on a GPU your environment gives you alone (`HIP_VISIBLE_DEVICES`);
+   a record timed beside other work is no performance evidence. A Cell
    with tuned shapes names an `explain` function, so `explain <kernel id> ...` shows which
    configuration a shape takes. Report every
    shape, regressions included; do not add or drop shapes after seeing results.
 8. **Can someone else reproduce it?** Run `bench <kernel id> --record` on the final source; never
    write a record by hand. Then `python -m primus_turbo.kernels evidence <kernel id>` must say
-   `pass`: any later change of code in `src/`, a component or the harness, or of what the manifest
-   claims, makes it stale ([what counts](../../../primus_turbo/kernels/_records.py)). The records are for
-   review: the dispatch does not read them. Comments, docstrings and the
-   description may still change. Put what
+   `pass`. A record names the commit it was made at; to see the code it measured, check that commit
+   out. The records are for review: the dispatch does not read them. Put what
    another agent could reuse (what worked, under which conditions, and what did not) in the PR
    description. The [knowledge base](../kernel-optimize/knowledge/) is shared: it is updated in a
    PR of its own.
@@ -185,6 +183,6 @@ in that Cell.
   helps: `bf16_persistent_triton`, `bf16_nt_small_m_flydsl`, `bf16_nt_4096x4096x4096_hip`
   ([naming](../../../primus_turbo/kernels/README.md#layout-and-names)).
 - **Several agents at once.** Each takes its own branch, worktree and Cell name. A Cell touches no
-  shared file, so concurrent PRs do not conflict. GPUs may be shared: benchmarks on one GPU queue up by
-  themselves, if every container is started with `--ipc=host` or shares `PRIMUS_TURBO_GPU_LOCKS`. Tests
-  and your own scripts take no lease, so run them on a GPU nobody is timing on.
+  shared file, so concurrent PRs do not conflict. GPUs may be shared, and Turbo does not coordinate
+  them: getting a GPU to yourself for tests and benchmarks is up to the environment you run in (a
+  scheduler, CI, a lock of the machine).

@@ -348,15 +348,15 @@ def _loads(kernel_id: str, layout: str) -> bool:
 
 @functools.lru_cache(maxsize=None)
 def source_fingerprint(kernel_id: str) -> Optional[str]:
-    """The hash of the source a Cell's correctness records are tied to (manifest, ``src/``, the
-    components it uses), or None for an ID that names no Cell. Once per process."""
-    from primus_turbo.kernels import _records as records
+    """The hash of a Cell's source (manifest, ``src/``, the components it uses), or None for an ID that names no
+    Cell. Once per process."""
+    from primus_turbo.kernels import _build
 
     try:
         cell = _cell(kernel_id)
     except Exception:  # noqa: BLE001 -- legacy/<backend> and the like
         return None
-    return records.source_hash(cell.path, cell.root)
+    return _build.source_hash(cell.path, cell.root)
 
 
 def aligned(t: torch.Tensor) -> bool:

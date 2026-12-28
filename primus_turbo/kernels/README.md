@@ -105,14 +105,13 @@ python -m primus_turbo.kernels explain KERNEL_ID FIELD=VALUE ...      # which co
 python -m primus_turbo.kernels run KERNEL_ID FIELD=VALUE ... [--bench]   # one shape: check, and time
 python -m primus_turbo.kernels test [KERNEL_ID ...] [-- PYTEST ARGS]  # the Cells' tests
 python -m primus_turbo.kernels bench KERNEL_ID [--record]             # the Cell's benchmark
-python -m primus_turbo.kernels evidence [KERNEL_ID ...]               # passing records for the current source
+python -m primus_turbo.kernels evidence [KERNEL_ID ...]               # passing records, and their commits
 python -m primus_turbo.kernels build [KERNEL_ID ...]                  # native code, after an edit (install builds it)
 ```
 
-`bench` and `run --bench` hold a lease on the GPU: a second one on the same GPU waits (`--wait SECONDS`),
-and neither times on a GPU that something else keeps busy unless `--allow-busy` says so, which the record
-then shows. Choose the GPU with `HIP_VISIBLE_DEVICES`. In a container, start it with `--ipc=host` or point
-`PRIMUS_TURBO_GPU_LOCKS` at a directory all of them mount; otherwise it does not see the leases of others.
+`bench` and `run --bench` time on the current GPU; choose it with `HIP_VISIBLE_DEVICES`. Turbo does not
+allocate GPUs or keep other work off them: which GPU a run gets, and that nothing else runs on it while it
+measures, is up to whoever runs it.
 
 `check`, `list`, `explain` and `evidence` need no GPU and no build. Manifest fields are
 defined by the schema and validator in [`_cell.py`](_cell.py), which names what is wrong.
@@ -124,5 +123,5 @@ defined by the schema and validator in [`_cell.py`](_cell.py), which names what 
 | write, change or migrate a kernel | [kernel-develop](../../agent/skills/kernel-develop/SKILL.md) |
 | review a kernel PR | [kernel-review](../../agent/skills/kernel-review/SKILL.md) |
 | know what correct means and how time is measured | the operator's `_harness/`, for the GEMM [`gemm/_harness/`](gemm/_harness/__init__.py) |
-| know what a record holds and when it counts | [`_records.py`](_records.py), [`_code.py`](_code.py) |
+| know what a record holds | [`_records.py`](_records.py) |
 | know how the layers fit and why | [architecture](../../docs/architecture.md) |

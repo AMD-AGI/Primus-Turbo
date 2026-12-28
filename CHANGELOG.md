@@ -257,10 +257,6 @@ The entries after this section are of `main`; the operators of the branch are in
   output has 4 GiB or more, which its 32-bit offsets do not reach. The first write of a step into `main_grad`
   (`grad_ownership.begin_step`) stores instead of adding only where the kernel cannot change between two writes: with
   a pinned kernel, or a pinned backend while auto-tune and `PRIMUS_TURBO_KERNEL_CELLS` are off.
-- `python -m primus_turbo.kernels bench` and `run --bench` wait for other benchmarks on the same GPU and
-  refuse a GPU that something else uses (`--wait`, `--allow-busy`). Auto-tune takes the same lease: it waits
-  up to 60 s for a benchmark or the auto-tune of another process on its GPU to end, and what it timed without
-  the lease is used but not saved. `PRIMUS_TURBO_GPU_LOCKS` names the directory of the leases, or `off`.
 - Native Cells are compiled when the package is installed, each by the `build` commands of its manifest, in
   parallel, and ship in it (`<cell>/_built/`); a Cell that does not compile fails the install. Nothing compiles
   a Cell at run time: the machine that runs one needs no `hipcc`, and a Cell without a build of its current

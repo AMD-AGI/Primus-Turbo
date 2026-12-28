@@ -60,9 +60,7 @@ provenance: {kind: migrated, upstream: ..., revision: ..., paths: [...], license
    (`flydsl/prims`, `flydsl/buffer_ops`, `hip/device`, `hip/dtype`).
 2. **Building blocks that several production kernels are compiled from today**
    (`triton/grouped_rows`, the quantizers). They are here because a copy per Cell would be thousands
-   of lines that must stay identical for the kernels to stay correct, and because a record's source
-   hash covers components: a change of code makes the evidence of every Cell that uses one visibly stale.
-   A Cell that wants a different strategy copies the block into its `src/` and diverges; the
+   of lines that must stay identical for the kernels to stay correct. A Cell that wants a different strategy copies the block into its `src/` and diverges; the
    component is not bent to serve it.
 3. **Host-side engines and adapters of external libraries**: the launch cache and autotune engine
    of FlyDSL, the CK and hipBLASLt launch templates.
@@ -116,7 +114,3 @@ once, so it is added or changed in a PR of its own that:
 
 A component update that has not been validated in this way does not enter a production path. An
 incompatible change is better made as a new component, leaving the Cells on the old one untouched.
-A record's source hash covers the components a Cell uses, directly or through another component,
-so a component change makes the earlier records of those Cells visibly stale. Two changes do not: one of
-comments, docstrings or `component.yaml`, and one of a compile unit (`sources`) that the Cell's own build
-does not name.

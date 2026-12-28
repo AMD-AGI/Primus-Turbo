@@ -22,13 +22,12 @@ activation/grad_out cache — that pattern looks fast here but has a ~0 hit rate
 in real training. Gate it with iteration_rules.mdc Rule 11's fresh-tensor
 8-step simulation, not with this script.
 
-It takes the GPU lease of ``python -m primus_turbo.kernels bench``: it waits for
-another measurement on its GPU to end and refuses a GPU that something else
-uses, unless ``--allow-busy`` (times measured so are not the kernel's alone).
+It times on the current GPU. Getting that GPU to itself is up to the
+environment that runs it.
 
 Usage:
     python quick_test_bench.py [--repeats N] [--iters-per-repeat M]
-        [--summary-csv PATH] [--allow-busy]
+        [--summary-csv PATH]
 """
 
 from __future__ import annotations
@@ -53,7 +52,6 @@ if os.environ["PRIMUS_TURBO_GEMM_BACKEND"].startswith("<"):
 import torch  # noqa: E402
 
 import primus_turbo.pytorch as turbo  # noqa: E402
-from primus_turbo.kernels._gpu_lease import measuring  # noqa: E402
 from primus_turbo.pytorch.core.low_precision import (  # noqa: E402
     Float8QuantConfig,
     Format,
@@ -221,7 +219,6 @@ def main() -> int:
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--iters-per-repeat", type=int, default=50)
     ap.add_argument("--summary-csv", type=str, default=None)
-    ap.add_argument("--allow-busy", action="store_true", help="time on a GPU that something else uses")
     args = ap.parse_args()
 
     if not torch.cuda.is_available():
@@ -229,13 +226,12 @@ def main() -> int:
         return 2
 
     rows: List[Dict[str, Any]] = []
-    with measuring(torch.cuda.current_device(), allow_busy=args.allow_busy):
-        for s in SHAPES:
-            try:
-                rows.append(run_one(s, args.repeats, args.iters_per_repeat))
-            except Exception as e:  # noqa: BLE001
-                print(f"{s.get('label', str(s))}: ERROR {e}", file=sys.stderr)
-                rows.append(_failed_row(s, str(e)))
+    for s in SHAPES:
+        try:
+            rows.append(run_one(s, args.repeats, args.iters_per_repeat))
+        except Exception as e:  # noqa: BLE001
+            print(f"{s.get('label', str(s))}: ERROR {e}", file=sys.stderr)
+            rows.append(_failed_row(s, str(e)))
 
     print(f"{'label':<22} {'Check':<5} {'Fwd TFLOPS':>12} {'Bwd TFLOPS':>12}")
     for r in rows:

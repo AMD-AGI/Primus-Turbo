@@ -32,10 +32,6 @@ import torch
 
 import primus_turbo.common.envs as envs
 import primus_turbo.dispatch._tune_store as tune_store
-
-# Not ``from primus_turbo.kernels import``: the FlyDSL launch cache hashes what a kernel imports, and the package
-# reads every Cell by path.
-import primus_turbo.kernels._gpu_lease as _gpu_lease
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager
 from primus_turbo.common.logger import logger
 from primus_turbo.kernels._library import KernelBackend
@@ -580,11 +576,7 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
 
     @classmethod
     def _tune_now(cls, key, kwargs, restrict, path, record_key):
-        def waiting(holder):
-            logger.warning(f"Auto-tune of {cls.__name__} waits for the GPU, which {holder} measures on.")
-
-        with _gpu_lease.lease(cls._input_device(kwargs), _gpu_lease.TUNE_WAIT_S, waiting) as alone:
-            winner, times, failures, cands = cls._race(kwargs, restrict)
+        winner, times, failures, cands = cls._race(kwargs, restrict)
         if winner is None:
             why = (
                 "; ".join(f"{impl.__name__}: {type(e).__name__}: {e}" for impl, e in failures.items())
@@ -593,13 +585,7 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
             logger.warning(f"Auto-tune of {cls.__name__} chose nothing for {key!r}: {why}.", once=True)
             return None, why
         cls._cache.put(key, winner)
-        if alone is False:
-            logger.warning(
-                f"Auto-tune of {cls.__name__} timed {key!r} while another process measured on the GPU: "
-                "the winner is kept for this process only.",
-                once=True,
-            )
-        elif path is not None:
+        if path is not None:
             cls._save(path, record_key, kwargs, restrict, winner, times, failures, cands)
         return winner, "fresh"
 

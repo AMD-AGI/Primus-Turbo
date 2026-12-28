@@ -478,7 +478,6 @@ def test_recorded_results_are_json_lines(tmp_path):
         "kind": "bench",
         "time": "2026-12-22T00:00:00Z",
         "kernel": "gemm/gfx950/exact_4096",
-        "source": "0" * 64,
         "commit": "unknown",
         "command": "bench.py --record",
         "shape": {"m": 4096, "n": 4096, "k": 4096},
@@ -494,9 +493,9 @@ def test_recorded_results_are_json_lines(tmp_path):
     assert lines(record, {**record, "kind": "validate"}) == []
     (path / "results.jsonl").write_text(json.dumps(record) + "\n3.5 ms\n")
     assert kernels.check(tmp_path) == ["gemm/gfx950/exact_4096: results.jsonl line 2 is not a JSON object"]
-    incomplete = {k: v for k, v in record.items() if k not in ("source", "environment")}
+    incomplete = {k: v for k, v in record.items() if k not in ("commit", "environment")}
     assert lines(record, incomplete) == [
-        "gemm/gfx950/exact_4096: results.jsonl line 2 lacks source, environment"
+        "gemm/gfx950/exact_4096: results.jsonl line 2 lacks commit, environment"
     ]
     assert lines({**record, "kind": "guess"}) == [
         "gemm/gfx950/exact_4096: results.jsonl line 1: kind must be one of ['validate', 'bench']"
@@ -607,60 +606,6 @@ def test_a_harness_directory_holds_python_modules_only(tmp_path):
         "kernels/gemm/_harness/data.json: _harness/ holds Python modules only",
         "kernels/gemm/gfx950/_harness: has no manifest.yaml (every directory at this level is a Cell)",
     ]
-
-
-_H = "primus_turbo.kernels.gemm._harness"
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        f"from {_H} import _s",
-        f"from {_H} import _s as s",
-        f"from {_H} import _extra, _s",
-        f"from {_H} import (\n    _extra,\n    _s,\n)",
-        f"from {_H}._s import A",
-        f"import {_H}._s",
-        f"import math, {_H}._s as s",
-        "from . import _s",
-        "from . import _extra, _s as s",
-        "from ._s import A as B",
-        "from .._harness import _s",
-        "from .._harness._s import A",
-        f"def f():\n    from {_H} import _s",
-        "if True:\n    from . import _s",
-        "from . import _via",  # which imports _s, and this module again
-    ],
-)
-def test_the_harness_hash_follows_every_spelling_of_an_import(tmp_path, text):
-    from primus_turbo.kernels import _records as records
-
-    make_cell(tmp_path)
-    files = {
-        "gemm": 'FIELDS = ("m", "n", "k")\n' + text + "\n",
-        "_via": "from . import _s, gemm\n",
-        "_s": "from . import _deep\nA = 1\n",
-        "_deep": "B = 1\n",
-        "_extra": "",
-        "other": 'FIELDS = ("m", "n", "k")\nfrom . import _own\n',
-        "_own": "",
-    }
-    for name, content in files.items():
-        _write(tmp_path, f"kernels/gemm/_harness/{name}.py", content)
-    assert kernels.check(tmp_path) == []
-    cell = kernels.by_id("gemm/gfx950/exact_4096", tmp_path)
-
-    def changes(name):
-        path = f"kernels/gemm/_harness/{name}.py"
-        before = records.harness_hash(cell)
-        _write(tmp_path, path, "# A remark.\n" + files[name] + "# edited\n")
-        assert records.harness_hash(cell) == before  # text is not what the harness does
-        _write(tmp_path, path, files[name] + "EDITED = 1\n")
-        return records.harness_hash(cell) != before
-
-    assert all(changes(name) for name in ("gemm", "_s", "_deep"))
-    assert not changes("other") and not changes("_own")
-    assert changes("_extra") == ("_extra" in text) and changes("_via") == ("_via" in text)
 
 
 @pytest.mark.parametrize(
@@ -1509,24 +1454,18 @@ def test_importing_a_harness_needs_no_gpu_and_no_framework():
     assert result.returncode == 0 and result.stdout.endswith("ok\n"), result.stderr
 
 
-def test_records_are_appended_with_the_hash_of_the_source_they_measured(tmp_path):
+def test_records_are_appended_with_the_commit_they_were_made_at(tmp_path):
     from primus_turbo.kernels import _records as records
 
     path = make_cell(tmp_path)
-    before = records.source_hash(path)
-    assert before == records.source_hash(path) and len(before) == 64
     environment = {"gpu": "a GPU", "arch": "gfx950"}
     shape = {"m": 4096, "n": 4096, "k": 4096}
     first = records.append(path, "validate", "gemm/gfx950/exact_4096", shape, {"status": "pass"}, environment)
-    assert set(records.REQUIRED) <= set(first) and first["source"] == before
-    (path / "tests/test_correctness.py").write_text("# tests are not the implementation\n")
-    (path / "results.jsonl").touch()
-    assert records.source_hash(path) == before
-    (path / "src/entry.py").write_text("def gemm_nt(a, b, out):\n    pass\n")
+    assert set(records.REQUIRED) <= set(first) and first["commit"] == "unknown"  # tmp_path is no checkout
     second = records.append(
         path, "bench", "gemm/gfx950/exact_4096", shape, {"cell": {"median_ns": 5}}, environment, protocol="p"
     )
-    assert second["source"] != before and second["protocol"] == "p"
+    assert second["protocol"] == "p"
     written = [json.loads(line) for line in (path / "results.jsonl").read_text().splitlines()]
     assert written == [first, second]  # appended, the earlier record untouched
     assert kernels.check(tmp_path) == []
@@ -1535,53 +1474,42 @@ def test_records_are_appended_with_the_hash_of_the_source_they_measured(tmp_path
 
 
 def test_the_source_hash_covers_the_components_a_cell_uses(tmp_path):
-    from primus_turbo.kernels import _records as records
-
     plain = make_cell(tmp_path, "gemm/gfx950/plain")
-    without = records.source_hash(plain)
+    without = _build.source_hash(plain)
     make_component(tmp_path, "flydsl/layout", files={"layout.py": "A = 1\n"})
     component = make_component(tmp_path, common_deps=["flydsl/layout"])
     make_component(tmp_path, "flydsl/unused")
-    assert records.source_hash(plain) == without  # a Cell without components is unaffected by them
+    assert _build.source_hash(plain) == without  # a Cell without components is unaffected by them
     path = make_cell(tmp_path, common_deps=["flydsl/buffer_ops"])
-    before = records.source_hash(path)
-    assert before == records.source_hash(path, tmp_path)
+    before = _build.source_hash(path)
+    assert before == _build.source_hash(path, tmp_path)
     (tmp_path / "common/flydsl/unused/buffer_ops.py").write_text("B = 2\n")
-    assert records.source_hash(path) == before
+    assert _build.source_hash(path) == before
     (component / "buffer_ops.py").write_text("def buffer_load():\n    pass\n")
-    direct = records.source_hash(path)
+    direct = _build.source_hash(path)
     assert direct != before
     (tmp_path / "common/flydsl/layout/layout.py").write_text("A = 2\n")  # used through buffer_ops
-    assert records.source_hash(path) not in (before, direct)
-    assert records.source_hash(plain) == without
+    assert _build.source_hash(path) not in (before, direct)
+    assert _build.source_hash(plain) == without
     assert kernels.check(tmp_path) == []
 
 
-def test_the_source_hash_is_of_what_a_cell_runs_and_claims(tmp_path):
-    """The parts of a manifest that describe a Cell are not in the hash, those that declare it are."""
-    from primus_turbo.kernels import _records as records
-
-    def of(**keys):
-        return records.source_hash(make_cell(tmp_path, **{"description": "A Cell.", **keys}))
-
-    before = of()
-    assert of(description="Another text.") == before
-    assert of(owner="another-team") == before
-    assert of(shapes=[{"m": 4096, "n": 4096, "k": [1, 4096]}]) != before
-    assert of(contract="gemm_nt(a, b, out) -> None, another contract") != before
-    path = make_cell(tmp_path, description="A Cell.")
-    (path / "src/LICENSE").write_text("a license\n")
-    (path / "src/README.md").write_text("notes\n")
-    assert records.source_hash(path) == before
-    (path / "src/table.json").write_text("{}\n")
-    assert records.source_hash(path) != before
+def test_the_source_hash_is_of_the_manifest_and_src(tmp_path):
+    """Every byte of them counts; tests and records do not."""
+    path = make_cell(tmp_path)
+    before = _build.source_hash(path)
+    assert before == _build.source_hash(path) and len(before) == 64
+    (path / "tests/test_correctness.py").write_text("# tests are not the implementation\n")
+    (path / "results.jsonl").touch()
+    assert _build.source_hash(path) == before
+    (path / "src/entry.py").write_text((path / "src/entry.py").read_text() + "# a remark\n")
+    assert _build.source_hash(path) != before
+    assert _build.source_hash(make_cell(tmp_path, description="Another text.")) != before
 
 
 def test_a_compile_unit_of_a_component_counts_for_the_cells_that_build_it(tmp_path):
     """``sources`` of a component are built into the package's library. A Cell that includes the headers beside
-    them keeps its records when one changes; a Cell whose build names one, or a unit that names it, does not."""
-    from primus_turbo.kernels import _records as records
-
+    them is not rebuilt when one changes; a Cell whose build names one, or a unit that names it, is."""
     files = {
         "matmul.h": "int matmul();\n",
         "launch.cu": '#include "matmul.h"\n',
@@ -1594,95 +1522,24 @@ def test_a_compile_unit_of_a_component_counts_for_the_cells_that_build_it(tmp_pa
     component = make_component(tmp_path, "hip/lib", files=files, sources=sources)
 
     def cell(name, script):
-        code = {"src/gemm.cu": '#include "matmul.h"\n// not table.cu\n', "src/build.sh": script}
+        code = {"src/gemm.cu": '#include "matmul.h"\n', "src/build.sh": script}
         return make_cell(tmp_path, f"gemm/gfx950/{name}", common_deps=["hip/lib"], files=code)
 
     cells = {
-        "header": cell("header", "# launch.cu is not built here\nhipcc src/gemm.cu\n"),
+        "header": cell("header", "hipcc src/gemm.cu\n"),
         "named": cell("named", 'hipcc src/gemm.cu "$COMMON/hip/lib/factory.cu"\n'),
         "pattern": cell("pattern", 'hipcc src/gemm.cu "$COMMON"/hip/lib/all/*.cu\n'),
     }
 
     def stale_after(file):
-        before = {name: records.source_hash(path) for name, path in cells.items()}
+        before = {name: _build.source_hash(path) for name, path in cells.items()}
         (component / file).write_text((component / file).read_text() + "int more;\n")
-        return {name for name, path in cells.items() if records.source_hash(path) != before[name]}
+        return {name for name, path in cells.items() if _build.source_hash(path) != before[name]}
 
     assert stale_after("matmul.h") == {"header", "named", "pattern"}
     # a pattern may name any of them: the hash does not guess
     assert stale_after("factory.cu") == {"named", "pattern"} == stale_after("deep.cu")
     assert stale_after("all/a.cu") == {"pattern"} == stale_after("launch.cu")
-
-
-SAME = {
-    ".py": [
-        ("x = 1  # one\n", "# a remark\n\nx = 1\n"),
-        ('"""A module."""\nx = 1\n', "x = 1\n"),
-        ("def f(a, b):\n    'Adds.'\n    return a + b\n", "def f(a, b):\n  return a + b\n"),
-        ("x = [1,\n     2]\n", "x = [1, 2]\n"),
-        ("x = 1 + \\\n    2\n", "x = 1 + 2\n"),
-    ],
-    ".cu": [
-        ("int f(int a) { return a + 1; }  // one\n", "/* f */\nint f(int a)\n{\n    return a+1;\n}\n"),
-        ("#define A  1 // one\nint a;\n", "#define A 1\n\n\nint a;\n"),
-        ("#define F(x) \\\n    (x)\n", "#define F(x) (x)\n"),
-        ("int a; // it's\nint b;\n", "int a;\nint b;\n"),
-    ],
-    ".sh": [("#!/bin/bash\n# it's a build\n\nhipcc a.cu\n", "hipcc a.cu\n")],
-}
-DIFFERENT = {
-    ".py": [
-        ("x = 1\n", "x = 2\n"),
-        ("x = '# a'\n", "x = '# b'\n"),
-        ("if a:\n    b()\nc()\n", "if a:\n    b()\n    c()\n"),
-        ("import a\nimport b\n", "import b\nimport a\n"),
-        ("f'{g()}'\n", "\n"),
-        ("x = f'{a}  {b}'\n", "x = f'{a} {b}'\n"),
-        ("x = f'{a}'\n", "x = f'{b}'\n"),
-        ("x = f\"{a['# k']}\"\n", "x = f\"{a['# j']}\"\n"),
-        ("x = 'a'\n'b'\n", "x = 'a' 'b'\n"),
-        ("def f(:\n", "def f(:  # not Python\n"),
-    ],
-    ".cu": [
-        ("int a = b + ++c;\n", "int a = b++ + c;\n"),
-        ('auto s = "// a";\n', 'auto s = "// b";\n'),
-        ('auto s = R"(\n// a\n)";\n', 'auto s = R"(\n// b\n)";\n'),
-        ("#define F(x) x\n", "#define F (x) x\n"),
-        ("#define A 1\nint a;\n", "#define A 1 int a;\n"),
-        ('#include "a.h"\n#include "b.h"\n', '#include "b.h"\n#include "a.h"\n'),
-        ("int a = 1'000; // x\nint b = 'c';\n", "int a = 1'000;\nint b = 'd';\n"),
-    ],
-    ".sh": [
-        ("cat <<E\n# a\nE\n", "cat <<E\n# b\nE\n"),
-        ("echo '\n# a\n'\n", "echo '\n# b\n'\n"),
-        ("a \\\n# b\nc\n", "a \\\nc\n"),
-    ],
-    ".json": [("{}\n", "{ }\n")],
-}
-
-
-def _codes(tmp_path, suffix, texts):
-    from primus_turbo.kernels import _code
-
-    path, codes = tmp_path / f"file{suffix}", []
-    for text in texts:
-        path.write_text(text)
-        codes.append(_code.code(path))
-    return codes
-
-
-@pytest.mark.parametrize("suffix, one, other", [(s, *pair) for s, pairs in SAME.items() for pair in pairs])
-def test_text_for_a_reader_is_not_code(tmp_path, suffix, one, other):
-    one, other = _codes(tmp_path, suffix, (one, other))
-    assert one == other
-
-
-@pytest.mark.parametrize(
-    "suffix, one, other", [(s, *pair) for s, pairs in DIFFERENT.items() for pair in pairs]
-)
-def test_what_may_have_an_effect_is_code(tmp_path, suffix, one, other):
-    one, other = _codes(tmp_path, suffix, (one, other))
-    assert one != other
 
 
 def test_the_cells_of_the_repository_are_valid():
@@ -1750,7 +1607,9 @@ def test_build_runs_in_the_cell_and_publishes_into_it(tmp_path):
     assert (out / "copy.c").read_text() == "int answer(void) { return 42; }\n"
     assert (out / "arch").read_text().strip() == "--offload-arch=gfx950"
     info = json.loads((out / _build.INFO).read_text())
-    assert info["kernel"] == "gemm/gfx950/built" and info["source"] == _build.source_hash(cell)
+    assert info["kernel"] == "gemm/gfx950/built" and info["source"] == _build.source_hash(
+        cell.path, cell.root
+    )
     assert _build.build(cell) == out and counter.read_text().count("run") == 1  # one build per key
     assert _cell.check(tmp_path) == []  # the build is not a stray file of the Cell
     (cell.path / "src" / "k.c").write_text("int answer(void) { return 43; }\n")
@@ -1968,14 +1827,13 @@ def passing(cell, claim=None):
         return False
 
 
-def test_evidence_is_the_validation_of_the_current_source_and_harness(tmp_path, capsys):
+def test_evidence_is_the_latest_validation_of_each_shape(tmp_path, capsys):
     from primus_turbo.kernels import _records as records
 
     harness = tmp_path / "kernels/gemm/_harness/gemm.py"
     harness.parent.mkdir(parents=True)
     text = 'FIELDS = ("m", "n", "k")\nLAYOUTS = {"NT": 0}\nPRECISIONS = ("bf16", "fp16")\n'
-    harness.write_text("from primus_turbo.kernels.gemm._harness import _shared\n" + text)
-    (harness.parent / "_shared.py").write_text("A = 1\n")
+    harness.write_text(text)
     path = make_cell(tmp_path, precision=["bf16", "fp16"])
     cell, kernel_id = kernels.load(path, tmp_path), "gemm/gfx950/exact_4096"
 
@@ -1997,16 +1855,9 @@ def test_evidence_is_the_validation_of_the_current_source_and_harness(tmp_path, 
     record("bf16", "fail", m=1)
     assert states() == ["fail", "pass"] and not passing(cell)
     record("bf16", "pass", m=1)  # the latest record of a shape is the one that counts
-    assert passing(cell)
-    for file in (path / "src/entry.py", harness, harness.parent / "_shared.py"):
-        file.write_text(file.read_text() + "# a remark\n")
-        assert passing(cell), file
-        file.write_text(file.read_text() + "CHANGED = 1\n")
-        assert states() == ["stale", "stale"] and not passing(cell), file
-        record("bf16"), record("fp16")
-        assert passing(cell)
-    (path / "tests/test_correctness.py").write_text("# not the implementation\n")
-    assert passing(cell)
+    assert passing(cell) and records.commits(cell) == ["unknown"]  # tmp_path is no checkout
+    (path / "src/entry.py").write_text((path / "src/entry.py").read_text() + "CHANGED = 1\n")
+    assert passing(cell)  # which code a record measured is its commit's to say
     record("bf16", m=2), record("fp16", m=2)
     records.append(path, "validate", kernel_id, {"m": 3}, {"status": "fail"}, {"arch": "gfx942"}, layout="NT")
     assert passing(cell)  # a record of another architecture says nothing about this one
@@ -2251,15 +2102,13 @@ def test_explain_reports_the_configuration_the_cell_picks(cell):
 
 
 def test_what_hipify_writes_beside_a_source_is_not_part_of_the_cell(tmp_path):
-    from primus_turbo.kernels import _records as records
-
     path = make_cell(tmp_path, files={"src/launch.h": "// h\n", "src/gemm.cu": "// cu\n"})
-    before = records.source_hash(path)
+    before = _build.source_hash(path)
     (path / "src/launch_hip.h").write_text("// generated\n")
     (path / "src/gemm.hip").write_text("// generated\n")
-    assert records.source_hash(path) == before
+    assert _build.source_hash(path) == before
     (path / "src/other_hip.h").write_text("// written by hand: there is no other.h\n")
-    assert records.source_hash(path) != before
+    assert _build.source_hash(path) != before
 
 
 # ---------------------------------------------------------------------------

@@ -171,11 +171,8 @@ def representations(meta) -> Tuple[Call, ...]: ...  # 与原请求等价的表�
 def why_none(meta) -> str: ...                    # representations 为空的原因，用于 pin 的报错
 ```
 
-分成两类文件有两个原因：
-
-- **粒度不同。** 词汇是每个契约一份。合法性检查是每个签名族一份：FP8 的一次调用要先看 scale 粒度才知道属于四个契约里的哪一个，
-  现在的 [`calls`][fp8-calls] 也是四个契约共用一段代码。
-- **证据的失效范围不同。** 见 4.1：Harness 只 import 字面量文件，改合法性检查就不会让记录过期。
+分成两类文件，是因为粒度不同：词汇是每个契约一份。合法性检查是每个签名族一份：FP8 的一次调用要先看 scale 粒度才知道属于四个契约里的哪一个，
+现在的 [`calls`][fp8-calls] 也是四个契约共用一段代码。
 
 `illegal` 和 `representations` 要分开。现在两种情况都表现为 `calls()` 返回空：请求本身不合法（操作数不在同一个 GPU 上、形状对不上），
 和请求合法但没有契约能描述它。前一种应该直接报错，后一种应该继续看库。现状里不合法的请求没有统一的出口：
@@ -259,24 +256,10 @@ POLICY = {
 
 ### 4.1 证据
 
-**把词汇移出 Harness 文件，全部记录会过期一次。** 记录用 Harness 的 hash 绑定，[这个 hash][harness-hash]
-覆盖 Harness 模块的代码。五个常量是代码，搬走之后 9 个 Harness 的 hash 都变，25 个 Cell 的现有记录全部变成 `stale`。
-记录仍然可读，但不再是当前版本，过不了发布门槛。要在三种架构上重录 27 组：gfx942 上 4 个 Cell，gfx950 上 12 个，
-gfx1250 上 11 个（`generic` 的那个 Cell 在三个架构上各算一次）。
-
-**hash 的定义要跟着改。** 它现在覆盖 Harness 模块、它 import 的同目录模块和组件。契约文件要算进去，否则以后改 `TAKES` 不会让记录失效。
-但如果契约文件里还有合法性检查的代码，每次改一行主机端的检查，这个契约的全部 Cell 就要上 GPU 重录。
-3.2 把字面量和代码分成两类文件，Harness 只 import 前者，就是为了避开这一点。
-
-**其他会让记录过期的改动**，建议和上面排在同一轮重录里：
-
-- 取消 `any_shape`：8 个 Cell 放宽 manifest 的 `shapes`，它们的源码 hash 会变。
-- 基准工具改成每种调用形式都计时：只改公共驱动 `_bench.py` 不影响 hash；如果要改 Harness 文件（计时协议写在那里），这个 Harness 的记录会过期。
-
-发布门槛在这一轮之后打开，按架构逐个开：三个架构的 GPU 排期不同，一个架构重录完就打开它的门槛。否则中间的每个 PR 都过不了。
+**记录只写当时的 commit。** 不再用源码或 Harness 的 hash 判断记录是否过期，要核对被测代码就检出那个 commit。
+搬移词汇常量、拆分契约文件这类纯搬移不影响已有记录；改了 Cell、组件或 Harness 的行为，由改动的人重录受影响的 Cell。
 
 **库也要有记录。** 门槛覆盖库之后，每个库在每个架构上、它 `TAKES` 声明的每种调用形式，都要有一组由 Harness 产生的正确性记录。
-这一组记录不依赖 Cell 的源码，库版本变了才过期。
 
 **调优记录会作废一次。** 磁盘上的调优记录带着[选择代码的文件指纹][fingerprint]，文件一搬就全部失效，重新计时即可。它是缓存，不是证据。
 
@@ -295,7 +278,7 @@ gfx1250 上 11 个（`generic` 的那个 Cell 在三个架构上各算一次）�
 
 ## 5. 迁移顺序
 
-在详细设计第 7 节的基础上，把失败边界和请求元数据提到最前，并把建 `dispatch/` 按算子拆开。这里补上每一步是不是纯搬移、会不会让记录过期。纯搬移和行为改动不放在同一个 PR 里。
+在详细设计第 7 节的基础上，把失败边界和请求元数据提到最前，并把建 `dispatch/` 按算子拆开。这里补上每一步是不是纯搬移、要不要重录。纯搬移和行为改动不放在同一个 PR 里。
 
 | 步骤 | 内容 | 纯搬移 | 记录 |
 |---|---|:-:|---|
@@ -303,14 +286,14 @@ gfx1250 上 11 个（`generic` 的那个 Cell 在三个架构上各算一次）�
 | 2 | 请求元数据（3.1）：一个签名族一个 PR，带调试开关；先测开销 | 否 | 不变 |
 | 3 | 建 `kernels/<op>/libraries/`：14 个后端类和 `dispatch_aiter.py` 搬出来，`libraries` 数据和 `TAKES` 跟过去 | 是 | 不变 |
 | 4 | 准入统一：四条路径都走 Kernels 的准入接口；取消 `any_shape`，一个 Cell 一个 PR | 否 | 最多 8 个 Cell 重录 |
-| 5 | 建 `contracts/`：先搬合法性和表示的代码（不动 Harness）；再搬五个词汇常量 | 是 | 搬代码不变；搬常量时全部重录 |
+| 5 | 建 `contracts/`：先搬合法性和表示的代码（不动 Harness）；再搬五个词汇常量 | 是 | 不变 |
 | 6a | 建 `dispatch/`，先迁 dense GEMM：公共调度、调优记录、`api.py`、默认表（改为 `policies/`）搬过去，切换调用方，删掉 `kernels/gemm/dispatch*.py` | 是 | 不变；调优记录作废一次 |
 | 6b | grouped GEMM 同样迁到 `dispatch/`，删掉 `kernels/grouped_gemm/dispatch*.py` | 是 | 不变 |
 | 7 | 发布策略的新格式（3.5）、发布门槛（含库的记录）、有界调优 | 否 | 库补记录 |
 | 8 | 框架绑定（3.4），和 JAX 迁移一起 | 否 | 不变 |
 
 先做第 1 步：它独立、改动小，又关乎正确性（重复累加），验收只要一个先写入再抛错的测试入口。第 2 步其次：它让缓存键和准入结论同源，
-后面的步骤都依赖它。第 4 步和第 5 步后半是让记录过期的两步，排在同一轮里。第 3 步不依赖目录的大搬移，可以和第 2 步并行。
+后面的步骤都依赖它。第 3 步不依赖目录的大搬移，可以和第 2 步并行。
 第 6 步按算子拆成两个 PR，先 dense 后 grouped，缩短和其他改 `dispatch*.py` 的 PR 冲突的窗口；每个 PR 都挑这些文件没有别的 PR 在改的时候。
 Torch Cell 的合入和设为默认（详细设计第 7 节）各自单独成 PR，不混进上面的搬移。
 
@@ -320,7 +303,7 @@ Torch Cell 的合入和设为默认（详细设计第 7 节）各自单独成 PR
 
 | 编号 | 问题 | 选项 | 倾向 | 结论 |
 |---|---|---|---|---|
-| Q1 | 词汇常量什么时候移出 Harness 文件（4.1） | a：等到下一次本来就要全量重录时一起搬。b：现在单独搬，重录 27 组。c：不搬，规定生产代码只读 Harness 文件开头的这五个常量 | a | a。随取消 `any_shape` 的那一轮一起搬，三个架构的 27 组一起重录，门槛按架构打开 |
+| Q1 | 词汇常量什么时候移出 Harness 文件（4.1） | a：等到下一次本来就要全量重录时一起搬。b：现在单独搬，重录 27 组。c：不搬，规定生产代码只读 Harness 文件开头的这五个常量 | a | 记录改为只写 commit 后，搬常量不再需要重录，随第 5 步搬 |
 | Q2 | 契约的字面量和合法性代码，放在同一个文件里还是分开（3.2） | a：分开，Harness 的 hash 只覆盖字面量文件。b：放一起，改合法性检查就重录这个契约的全部 Cell | a | a |
 | Q3 | `dispatch/` 是否从第一天起就不 import torch（3.4） | a：先整体搬到 `dispatch/`，保留对 torch 的依赖；框架绑定和 JAX 迁移一起做。b：搬的同时就把绑定抽出来 | a。现在只有一个使用者，抽象的形状等第二个使用者来定 | a |
 | Q4 | 库在策略、报告和调优记录里叫什么 | a：`library/<name>`。b：沿用 `legacy/<backend>` | a。库是长期的候选，不是遗留物 | a |
@@ -339,7 +322,6 @@ Torch Cell 的合入和设为默认（详细设计第 7 节）各自单独成 PR
 [tuning-inputs]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_dispatch.py#L445-L453
 [profile]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_dispatch.py#L402-L420
 [race]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_dispatch.py#L683-L731
-[harness-hash]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_records.py#L161-L175
 [layout-errors]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_cell.py#L828-L881
 [dispatch-re]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_cell.py#L37-L40
 [package-files]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_cell.py#L656-L680

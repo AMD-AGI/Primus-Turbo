@@ -52,7 +52,7 @@ Combined-step derivation (preferred for fwd+bwd GEMM-class ops) is in [`../verif
 ## Quick validation
 
 **Two tools, separate roles** — do not compare absolute numbers across them (they use different timing engines):
-- **`quick_test_bench.py`** (this folder, copied into the campaign dir) is the **authoritative source for round-to-round per-shape regression gating**. BASELINE (round-1) and every VALIDATE round run THIS script and compare its `--summary-csv` output. It uses a hand-rolled `time.perf_counter` loop, inside the GPU lease of `python -m primus_turbo.kernels bench`: it waits for another measurement on its GPU and refuses a GPU that something else uses. Keep that when adapting it; a run with `--allow-busy` gates nothing.
+- **`quick_test_bench.py`** (this folder, copied into the campaign dir) is the **authoritative source for round-to-round per-shape regression gating**. BASELINE (round-1) and every VALIDATE round run THIS script and compare its `--summary-csv` output. It uses a hand-rolled `time.perf_counter` loop on the current GPU. Turbo does not keep other work off that GPU: run every round on a GPU the environment gives the campaign alone, or the gate compares noise.
 - the **full `bench_<op>_turbo.py`** (see [`../verify-performance/SKILL.md`](../verify-performance/SKILL.md), `torch.utils.benchmark.Timer`) is used only to (i) pick `representative_shapes` from the full shape set and (ii) do final acceptance after the campaign.
 
 Both validation levels run via `quick_test_bench.py`, differing only in `SHAPES`:
@@ -77,6 +77,6 @@ label,B,M,N,K,Check,Forward TFLOPS,Forward TFLOPS_stddev,Backward TFLOPS,Backwar
 
 When the kernel is a Cell (`primus_turbo/kernels/<operator>/<arch>/<cell>/`), its harness judges it, and the campaign changes an existing Cell ([`../../kernel-develop/SKILL.md`](../../kernel-develop/SKILL.md) → "An existing Cell"):
 
-- Every VALIDATE round also runs `python -m primus_turbo.kernels run <kernel id> <field>=<value> ... --bench` on the representative shapes: the harness's reference and tolerances, the Cell timed beside its baselines in one run, under the lease. A round whose `run` fails is rejected, whatever the CSV says.
+- Every VALIDATE round also runs `python -m primus_turbo.kernels run <kernel id> <field>=<value> ... --bench` on the representative shapes: the harness's reference and tolerances, the Cell timed beside its baselines in one run. A round whose `run` fails is rejected, whatever the CSV says.
 - Final acceptance times the base version against the final one in one interleaved run (a worktree at the base commit), not two records of different days; then `python -m primus_turbo.kernels test <kernel id>`, and `bench <kernel id> --record` on the committed final source, so that `evidence <kernel id>` says `pass`.
 - A generic Cell (`<operator>/generic/<cell>`) runs on every architecture its manifest lists in `archs`: a change for one of them is validated, and recorded, on each.

@@ -33,6 +33,7 @@ imports no framework.
 
 import ctypes
 import ctypes.util
+import fnmatch
 import functools
 import hashlib
 import importlib
@@ -107,10 +108,88 @@ def toolchain():
     return _TOOLCHAIN[compiler]
 
 
-def source_hash(cell):
-    from primus_turbo.kernels import _records as records  # no framework is imported by this
+def _generated(path):
+    """Whether hipify wrote ``path`` beside its source (``x_hip.h`` from ``x.h``, ``x.hip`` from ``x.cu``), as a build of
+    a source tree does."""
+    if path.suffix == ".hip":
+        return path.with_suffix(".cu").is_file()
+    return path.stem.endswith("_hip") and path.with_name(path.name.replace("_hip.", ".")).is_file()
 
-    return records.source_hash(cell.path, cell.root)
+
+def _files(directory):
+    """The files under a directory, without those a build wrote."""
+    files = (p for p in Path(directory).rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    return sorted(p for p in files if not _generated(p))
+
+
+def _components(cell_dir, root):
+    """The components a Cell uses, directly or through another component, sorted."""
+    try:
+        todo = list(_cell._yaml(Path(cell_dir) / _cell.MANIFEST).get("common_deps") or [])
+    except (_cell.CellError, AttributeError):
+        return []
+    seen = set()
+    while todo:
+        path = todo.pop()
+        if isinstance(path, str) and path not in seen:
+            seen.add(path)
+            try:
+                todo += _cell.load_component(path, root).get("common_deps") or []
+            except _cell.CellError:
+                pass  # `python -m primus_turbo.kernels check` reports it; the hash covers what exists
+    return sorted(seen)
+
+
+def _component_files(component, root):
+    """``(headers and modules, compile units)`` of a component. The units (``sources`` in its manifest) are
+    built into the package's own library; a Cell gets one only when it names it."""
+    directory = root / _cell.COMMON / component
+    try:
+        named = _cell.unit_files(directory, _cell.load_component(component, root).get("sources") or [])
+    except _cell.CellError:
+        named = []
+    files = [p for p in _files(directory) if p != directory / _cell.COMPONENT]
+    return [p for p in files if p not in named], [p for p in files if p in named]
+
+
+def _names(text, unit):
+    """Whether ``text`` (of a build command, a script, a source) names the compile unit ``unit``, or a
+    pattern it may be one of."""
+    if unit.name.encode() in text:
+        return True
+    globs = re.findall(rb"[^\s\"'/\0]*[*?\[][^\s\"'/\0]*", text)
+    return any(fnmatch.fnmatchcase(unit.name, g.decode("utf-8", "replace")) for g in globs if b"." in g)
+
+
+def source_hash(cell_dir, root=None):
+    """sha256 over the bytes of the files a Cell is built and run from: its ``manifest.yaml``, every file under its
+    ``src/``, and the files of the common components it uses, directly or through another component. A compile unit
+    of a component counts only for a Cell that builds it. ``root`` is the package directory that holds ``kernels/``
+    and ``common/``; by default the one this Cell is in."""
+    cell_dir = Path(cell_dir)
+    root = Path(root) if root is not None else cell_dir.resolve().parents[3]
+    parts = {_cell.MANIFEST: (cell_dir / _cell.MANIFEST).read_bytes()}
+    parts.update((p.relative_to(cell_dir).as_posix(), p.read_bytes()) for p in _files(cell_dir / "src"))
+    units = {}
+
+    def name(path):
+        return f"{_cell.COMMON}/{path.relative_to(root / _cell.COMMON).as_posix()}"
+
+    for component in _components(cell_dir, root):
+        files, compiled = _component_files(component, root)
+        parts.update((name(p), p.read_bytes()) for p in files)
+        units.update((p, p.read_bytes()) for p in compiled)
+    # a unit may name another one
+    new = list(parts.values())
+    while new:
+        text = b"\0".join(new)
+        named = [p for p in units if _names(text, p)]
+        new = [units[p] for p in named]
+        parts.update((name(p), units.pop(p)) for p in named)
+    digest = hashlib.sha256()
+    for part in sorted(parts):
+        digest.update(part.encode() + b"\0" + hashlib.sha256(parts[part]).digest())
+    return digest.hexdigest()
 
 
 def steps(cell):
@@ -173,7 +252,7 @@ class _Inputs:
 
     @functools.cached_property
     def source(self):
-        return source_hash(self.cell)
+        return source_hash(self.cell.path, self.cell.root)
 
     @functools.cached_property
     def external(self):

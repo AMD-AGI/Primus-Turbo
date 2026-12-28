@@ -49,7 +49,6 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_AUTOTUNE_CACHE: str | None = None
     PRIMUS_TURBO_AUTOTUNE_FORCE: bool = False
     PRIMUS_TURBO_KERNEL_CELLS: str | None = None
-    PRIMUS_TURBO_GPU_LOCKS: str | None = None
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
@@ -252,13 +251,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PRIMUS_TURBO_GROUPED_GEMM_BACKEND, which needs no switch and never falls back to another kernel.
     # So far for the dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the grouped GEMM (bf16, fp16, MXFP8).
     "PRIMUS_TURBO_KERNEL_CELLS": lambda: os.getenv("PRIMUS_TURBO_KERNEL_CELLS") or None,
-    # Directory of the locks that keep two processes from timing kernels on one GPU at once: the
-    # benchmark of a Cell waits for the lock of its GPU, auto-tune waits a minute and then keeps a
-    # winner it found without the lock for its own process only. One file per GPU, named by its PCI
-    # address. Processes that should see each other need the same directory, those in containers too.
-    # Unset: ``/dev/shm/primus_turbo_gpu``, which ``docker run --ipc=host`` shares with the host.
-    # "0" or "off": no locks. Read at every timing.
-    "PRIMUS_TURBO_GPU_LOCKS": lambda: os.getenv("PRIMUS_TURBO_GPU_LOCKS") or None,
 }
 
 

@@ -191,7 +191,7 @@ kernels/<operator>/<arch>/<cell>/
   src/              # all of the implementation; entry.py checks the operands and launches
   tests/            # checks against the harness reference, plus what only this kernel can get wrong
   benchmark/bench.py   # data only: shapes and baselines; kernels/_bench.py runs it
-  results.jsonl     # appended by --record, never edited; each line names source hash, shape, command
+  results.jsonl     # appended by --record, never edited; each line names commit, shape, command
 ```
 
 The manifest is the only registration. `python -m primus_turbo.kernels list` reads the manifests,
@@ -290,11 +290,9 @@ it adds into `main_grad`) from it as from a manifest. Where a library computes a
   and a bug found in one Cell becomes a case every Cell of that signature runs.
 - **Benchmarks are data.** Shapes and baselines are the author's decision; the loop, the checks and
   the record format are not, so results of different Cells read the same.
-- **Records are the Cell's own data, tied to what runs.** A record counts only for the hash of the source,
-  components and harness it was made with; after a change `evidence` shows what has to be measured again.
-  The hash is of the code: a comment, a docstring, a description in a manifest, or a component's compile
-  unit that the Cell does not build is not in it, so text can be edited without a GPU. The dispatch does not
-  read them: auto-tune times the Cells that take a call on the machine that runs it.
-- **One measurement at a time on a GPU.** Agents that share a machine all see every GPU. The benchmark and
-  auto-tune take a lease on the GPU they time on ([`_gpu_lease.py`](../primus_turbo/kernels/_gpu_lease.py)),
-  so they wait for each other instead of timing each other.
+- **Records are the Cell's own data.** A record names the commit it was made at; to see the code it
+  measured, check that commit out. The dispatch does not read them: auto-tune times the Cells that take a
+  call on the machine that runs it.
+- **The GPU is the caller's.** The benchmark and auto-tune time on the GPU they are given. Allocating GPUs,
+  keeping two measurements off one GPU and judging whether it was idle belong to whoever runs them (a
+  scheduler, CI, a lock of the machine), not to Turbo.
