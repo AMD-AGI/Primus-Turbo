@@ -249,10 +249,32 @@ def _kind(kernel_id: str, arch: str, layout: str, precision: str, form: tuple) -
     cell = _cell(kernel_id)
     if not _usable(cell, arch) or layout not in cell.layouts or precision not in cell.precisions:
         return False
-    known, given = cells.form_values(cell), dict(form)
-    if any(value not in known.get(field, ()) for field, value in form):
+    return _named(cells.form_values(cell), cell.takes, form)
+
+
+def _named(known: dict, takes: Dict[str, list], form: tuple) -> bool:
+    """Whether ``takes`` (``Cell.takes``, ``KernelBackend.TAKES``) names a form of a call (``Call.form``), over the
+    fields of its harness's ``TAKES`` (``known``): a field left out of either stands for its first value."""
+    given = dict(form)
+    if any(value not in known.get(field, ()) for field, value in form):  # its harness has no such form
         return False
-    return all(given.get(f, values[0]) in cell.takes.get(f, values[:1]) for f, values in known.items())
+    return all(given.get(f, values[0]) in takes.get(f, values[:1]) for f, values in known.items())
+
+
+@functools.lru_cache(maxsize=None)
+def _harness_takes(operator: str, harness: str) -> Dict[str, tuple]:
+    """The ``TAKES`` of a harness, read from its source; ``{}`` for one that defines none."""
+    from primus_turbo.kernels import _cell as cells
+
+    constants, _ = cells.harness_constants(cells.PACKAGE_ROOT, operator, harness)
+    return (constants or {}).get("TAKES") or {}
+
+
+@functools.lru_cache(maxsize=1024)
+def _library_form(library: Type[KernelBackend], operator: str, harness: str, form: tuple) -> bool:
+    """Whether a kernel outside Cells runs a form of the calls of a harness (its ``TAKES``)."""
+    takes = library.TAKES.get(harness)
+    return takes is not None and _named(_harness_takes(operator, harness), takes, form)
 
 
 def _of_kind(kernel_id: str, call: Call) -> bool:
@@ -357,15 +379,16 @@ OUT_NAME = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"
 
 
 def operand_formats(takes: Optional[Dict[str, list]]) -> list:
-    """The operand formats (``common/operand_format``) of a Cell that ``takes`` these forms, its preferred one first;
-    ``row_major``, which the libraries read, for a Cell that names none, or none (None)."""
+    """The operand formats (``common/operand_format``) of a kernel that ``takes`` these forms (``Cell.takes``,
+    ``KernelBackend.TAKES``), its preferred one first; ``row_major`` for one that names none, and where nothing runs
+    the call (None)."""
     return [mx.ROW_MAJOR] if takes is None else takes.get(OPERAND_FORMAT, [mx.ROW_MAJOR])
 
 
 def adds_into(takes: Optional[Dict[str, list]], out: torch.Tensor) -> bool:
-    """Whether a Cell that ``takes`` these forms (None: a library) adds a product into ``out`` in its epilogue: it
-    takes ``write: add`` and the dtype of ``out``, and ``out`` is contiguous and, for a Cell that reads ``block16``,
-    aligned as that format has it."""
+    """Whether a kernel that ``takes`` these forms (``Cell.takes``, ``KernelBackend.TAKES``; None: nothing runs the
+    call) adds a product into ``out`` in its epilogue: it takes ``write: add`` and the dtype of ``out``, and ``out`` is
+    contiguous and, for a kernel that reads ``block16``, aligned as that format has it."""
     if takes is None or not out.is_contiguous():
         return False
     if "add" not in takes.get("write", ()) or OUT_NAME.get(out.dtype) not in takes.get("out", ("bf16",)):
@@ -413,6 +436,32 @@ class Cells:
         """The backend that runs the calls of a harness on an architecture when nothing is pinned and auto-tune is off;
         None: a library's. A decision of the operator (its ``defaults/<arch>.py``)."""
         return None
+
+    def library(self, technology: str, arch: str, harness: str) -> bool:
+        """Whether the backend of a technology computes the calls of a harness right on an architecture with a kernel
+        outside Cells, a library's, in the forms of its ``KernelBackend.TAKES``. A decision of the operator (its
+        ``defaults/<arch>.py``)."""
+        return False
+
+    def library_takes(self, library: Type[KernelBackend], request: dict) -> bool:
+        """Whether a kernel outside Cells runs a call in a form it names (``KernelBackend.TAKES``), in one of the
+        call's wordings. A call that no harness has words for is for its ``can_handle`` alone."""
+        calls = self.worded(request)
+        return not calls or any(
+            _library_form(library, self.operator, self.harness_of(c), c.form) for c in calls
+        )
+
+    def why_not_library(self, library: Type[KernelBackend], request: dict) -> Optional[str]:
+        """Why a kernel outside Cells does not run a call for its form, for an error message; None when the form is
+        not the reason."""
+        if self.library_takes(library, request):
+            return None
+        call = self.worded(request)[0]
+        harness, form = self.harness_of(call), ", ".join(f"{f}={v}" for f, v in call.form)
+        takes = library.TAKES.get(harness)
+        if takes is None:
+            return f"it runs no call of {harness}"
+        return f"it runs {harness} in the forms {takes} (a field left out: its first value), not {form}"
 
     def run(self, entry: Callable, call: Call, **kwargs):
         """Allocate what the dispatcher's call returns, launch ``entry``, and return it."""
@@ -534,8 +583,8 @@ class Cells:
         default: Optional[Callable[[str], Optional[str]]] = None,
     ) -> Type[KernelBackend]:
         """The backend of one technology: its Cells in a fixed order, then what it runs while Cells are off, which is
-        an ``existing`` kernel outside Cells, or the Cell that :meth:`default_cell` or ``default(arch)`` names, a
-        decision of the operator."""
+        an ``existing`` kernel outside Cells, for the calls in the forms of its ``TAKES``, or the Cell that
+        :meth:`default_cell` or ``default(arch)`` names, a decision of the operator."""
         cells = self
         own_defaults = type(self).default_cell is not Cells.default_cell and existing is None
         backend_technology, existing_backend = technology, existing
@@ -555,7 +604,9 @@ class Cells:
                     kernel_id = default(calls[0].arch) if calls else None
                     if kernel_id is not None and cells.wording(kernel_id, calls) is not None:
                         return cells.cell_backend(kernel_id)
-                return existing if existing is not None and existing.can_handle(**kwargs) else None
+                if existing is None or not existing.can_handle(**kwargs):
+                    return None
+                return existing if cells.library_takes(existing, kwargs) else None
 
             @classmethod
             def select(cls, **kwargs) -> Optional[Type[KernelBackend]]:
@@ -573,7 +624,9 @@ class Cells:
             @staticmethod
             def why_not(**kwargs) -> Optional[str]:
                 if not own_defaults:
-                    return None if existing is None else existing.why_not(**kwargs)
+                    if existing is None:
+                        return None
+                    return cells.why_not_library(existing, kwargs) or existing.why_not(**kwargs)
                 return cells.why_no_default(technology, **kwargs)
 
             @classmethod
@@ -827,11 +880,12 @@ class CellDispatcher(AutoKernelDispatcher):
     def takes(
         cls, arch: str, harness: str, layout: str, pinned: Optional[BackendChoice] = None
     ) -> Optional[Dict[str, list]]:
-        """The ``takes`` of the Cell that the calls of a harness and layout run on ``arch`` for what the user
-        ``pinned``, auto-tune aside: the pinned Cell, else the Cell that the pinned backend runs by default, else that of
-        the default backend (``Cells.default_backend``). None where that backend runs no Cell for them (a library), or
-        the pinned Cell is of another harness. Front ends ask it before they quantize, at every call: the answer is
-        kept, manifests and defaults do not change in a process."""
+        """What the kernel that the calls of a harness and layout run on ``arch`` for what the user ``pinned`` takes,
+        auto-tune aside: the ``takes`` of the pinned Cell, else of the Cell that the pinned backend runs by default, else
+        of that of the default backend (``Cells.default_backend``); where that backend runs a library that computes the
+        calls there (``Cells.library``), the library's ``KernelBackend.TAKES``. None where nothing runs them, or the
+        pinned Cell is of another harness. Front ends ask it before they quantize, at every call: the answer is kept,
+        manifests, defaults and backends do not change in a process."""
         backend, kernel = getattr(pinned, "backend", None), getattr(pinned, "kernel", None)
         return _takes(cls, arch, harness, layout, backend, kernel)
 
@@ -891,5 +945,13 @@ def _takes(dispatcher, arch: str, harness: str, layout: str, backend, kernel) ->
         return cell.takes if cell.harness == harness else None
     cells = dispatcher._cells
     entry = dispatcher._backends.get(backend or cells.default_backend(arch, harness))
-    found = None if entry is None else cells.default_cell(entry.impl.technology, arch, harness, layout)
-    return None if found is None else _cell(found[0]).takes
+    if entry is None:
+        return None
+    technology = entry.impl.technology
+    found = cells.default_cell(technology, arch, harness, layout)
+    if found is not None:
+        return _cell(found[0]).takes
+    library = getattr(entry.impl, "existing_kernel", None)
+    if library is None or not cells.library(technology, arch, harness):
+        return None
+    return library.TAKES.get(harness)

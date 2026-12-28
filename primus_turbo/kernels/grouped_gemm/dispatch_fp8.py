@@ -792,8 +792,8 @@ class GroupedGEMMFP8VariableKKernelDispatcher(CellDispatcher, GroupedDispatcher)
 
 
 def _mxfp8_takes(dispatcher, arch: str) -> Optional[Dict[str, list]]:
-    """The ``takes`` of the Cell that the MXFP8 calls of a dispatcher run on ``arch`` for what the user set
-    (``CellDispatcher.takes``)."""
+    """What the kernel that the MXFP8 calls of a dispatcher run on ``arch`` for what the user set takes: a Cell's
+    ``takes``, or a library's ``TAKES`` (``CellDispatcher.takes``)."""
     harness = dispatcher._cells.harness
     return dispatcher.takes(arch, harness, "NT", pinned_for(harness, PrecisionType.FP8))
 
@@ -801,9 +801,9 @@ def _mxfp8_takes(dispatcher, arch: str) -> Optional[Dict[str, list]]:
 @torch.compiler.assume_constant_result
 def mxfp8_operand_format(device_index: int) -> str:
     """How the MXFP8 grouped GEMMs of a GPU read the activations and gradients (``common/operand_format/mx.py``), so
-    that a front end quantizes every operand into it: the first ``operand_format`` of the grouped-M Cell they run for
-    what the user set (:func:`_mxfp8_takes`) where the variable-K Cell reads it too, else ``row_major``, which the
-    libraries read. A compiled graph keeps the answer it was traced with."""
+    that a front end quantizes every operand into it: the first ``operand_format`` of the grouped-M kernel they run for
+    what the user set (:func:`_mxfp8_takes`) where the variable-K one reads it too, else ``row_major``. A compiled
+    graph keeps the answer it was traced with."""
     arch = arch_of(device_index)
     first = operand_formats(_mxfp8_takes(GroupedGEMMFP8KernelDispatcher, arch))[0]
     variable_k = operand_formats(_mxfp8_takes(GroupedGEMMFP8VariableKKernelDispatcher, arch))
@@ -820,8 +820,8 @@ def mxfp8_reads_k_blocked(device_index: int) -> bool:
 
 def adds_mx_into(out: torch.Tensor) -> bool:
     """Whether the MXFP8 weight gradient of the GPU of ``out`` (the current GPU for a tensor on the host) adds into it
-    in its epilogue, for what the user set: the variable-K Cell it runs (:func:`_mxfp8_takes`) adds into ``out``
-    (``_dispatch_cells.adds_into``). False where a library runs it. Auto-tune times the candidates on a buffer of its
+    in its epilogue, for what the user set: the variable-K kernel it runs (:func:`_mxfp8_takes`) adds into ``out``
+    (``_dispatch_cells.adds_into``). False where nothing runs it. Auto-tune times the candidates on a buffer of its
     own (``GroupedDispatcher``), so the caller's ``out`` is added into once."""
     return adds_into(_mxfp8_takes(GroupedGEMMFP8VariableKKernelDispatcher, arch_of(out.device.index)), out)
 

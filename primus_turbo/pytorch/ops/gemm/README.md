@@ -97,8 +97,9 @@ What the dense GEMM's dispatch adds to those rules is small:
   (`gemm_fp8_add(may_store=True)`, the first fused wgrad of a step) is worded that way first, for the Cells that take
   it. MXFP6 and MXFP4 have no harness and therefore no Cells.
 - **What a front end asks before it quantizes** is answered from the same manifests: `mxfp8_operand_format`, the
-  operand format of the Cell that the MXFP8 GEMM runs (the one it quantizes into), and `adds_mx_into`, whether that
-  Cell adds into a given `out`.
+  operand format of the kernel that the MXFP8 GEMM runs (the one it quantizes into), and `adds_mx_into`, whether that
+  kernel adds into a given `out`. A library answers from its backend's `TAKES`, the forms it runs in a manifest's
+  words.
 - **What a call must satisfy, whoever runs it**, is checked before the choice (`dispatch_fp6.check`). **What one backend cannot
   do** is its `can_handle`, and its `why_not` for the message. What one Cell cannot do is in that Cell.
 

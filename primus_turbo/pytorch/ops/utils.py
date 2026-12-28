@@ -15,10 +15,10 @@ from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_f
 from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScalingRecipe,
+    check_mxfp8_support,
     float8_e4m3,
     float8_e5m2,
 )
-from primus_turbo.pytorch.core.utils import is_gfx1250
 
 # gfx1250's MX GEMM layout, the one its FlyDSL MXFP8 GEMMs read and its quantizers write for these recipes: packed
 # E8M0 scales and codes in 16x16 blocks for every operand. The names say which operand a copy feeds: an A operand
@@ -28,9 +28,9 @@ MX_A = MX_B = ScalingRecipe(shuffle_scale=True, shuffle_out=True)
 MX_W = ScalingRecipe(use_2d_block=True, shuffle_scale=True, shuffle_out=True)
 
 
-def mx1250_main_grad_ok(grouped: bool, main_grad) -> bool:
-    """Whether gfx1250's MXFP8 wgrad adds into ``main_grad`` in its epilogue: the (grouped) GEMM's answer
-    (``adds_mx_into``)."""
+def mx_main_grad_ok(grouped: bool, main_grad) -> bool:
+    """Whether the MXFP8 wgrad adds into ``main_grad`` in its epilogue: the answer of the (grouped) GEMM of its GPU, for
+    what the user set (``adds_mx_into``)."""
     dispatch = dispatch_grouped_fp8 if grouped else dispatch_gemm
     return isinstance(main_grad, torch.Tensor) and dispatch.adds_mx_into(main_grad)
 
@@ -60,7 +60,7 @@ def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu
         if recipe is MX_W:
             ok = ok and t.shape[-2] % align == 0 and t.shape[-1] % align == 0
     main_grads = [] if fuse is None else [getattr(w, "main_grad", None) for w in weights[::2]]
-    adds = all(g is None or mx1250_main_grad_ok(grouped, g) for g in main_grads)
+    adds = all(g is None or mx_main_grad_ok(grouped, g) for g in main_grads)
     if not ok:
         operands = [t for t in (a, a_t, *weights) if t is not None]
         got = [
@@ -87,12 +87,12 @@ def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu
 
 def mx_wgrad_accum_supported(grouped: bool, main_grad: torch.Tensor) -> bool:
     """Whether the MXFP8 wgrad of ``gemm_fp8`` / (``grouped``) ``grouped_gemm_fp8`` adds
-    into this ``main_grad`` in its epilogue (``fuse_bgrad_accum_pattern`` / ``fuse_wgrad_accum_pattern``) on
-    gfx1250, see ``mx1250_main_grad_ok``. A framework asks before it passes the pattern, and adds the returned
-    wgrad itself where this is False. Answered for gfx1250 only: False on the other archs, where frameworks keep
-    their own rules.
+    into this ``main_grad`` in its epilogue (``fuse_bgrad_accum_pattern`` / ``fuse_wgrad_accum_pattern``): the
+    current GPU runs MXFP8, and the kernel the (grouped) GEMM runs there for what the user set, a Kernel Cell or
+    a library, adds into ``main_grad`` as it is (``mx_main_grad_ok``). A framework asks before it passes the
+    pattern, and adds the returned wgrad itself where this is False.
     """
-    return is_gfx1250() and mx1250_main_grad_ok(grouped, main_grad)
+    return check_mxfp8_support()[0] and mx_main_grad_ok(grouped, main_grad)
 
 
 def _get_fp8_dtype(format: Format, is_fwd_stage: bool):

@@ -190,8 +190,8 @@ def gemm_fp8_add(
 
 
 def _mxfp8_takes(arch: str) -> Optional[Dict[str, list]]:
-    """The ``takes`` of the Cell that the MXFP8 GEMM runs on ``arch`` for what the user set
-    (``CellDispatcher.takes``)."""
+    """What the kernel that the MXFP8 GEMM runs on ``arch`` for what the user set takes: a Cell's ``takes``, or a
+    library's ``TAKES`` (``CellDispatcher.takes``)."""
     pinned = GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)
     return GEMMFP8KernelDispatcher.takes(arch, "gemm_mxfp8", "NT", pinned)
 
@@ -199,15 +199,16 @@ def _mxfp8_takes(arch: str) -> Optional[Dict[str, list]]:
 @torch.compiler.assume_constant_result
 def mxfp8_operand_format(device_index: int) -> str:
     """How the MXFP8 GEMM of a GPU reads its operands (``common/operand_format/mx.py``), so that a front end
-    quantizes into it: the ``operand_format`` of the Cell it runs (:func:`_mxfp8_takes`), the first where it reads
-    several, else ``row_major``, which the libraries read. A compiled graph keeps the answer it was traced with."""
+    quantizes into it: the ``operand_format`` of the kernel it runs (:func:`_mxfp8_takes`), the first where it reads
+    several; ``row_major`` for a library, and where nothing runs it. A compiled graph keeps the answer it was traced
+    with."""
     return dispatch_cells.operand_formats(_mxfp8_takes(arch_of(device_index)))[0]
 
 
 def adds_mx_into(out: torch.Tensor) -> bool:
     """Whether the MXFP8 GEMM of the GPU of ``out`` (the current GPU for a tensor on the host) adds a product into it
-    in its epilogue, for what the user set: the Cell it runs (:func:`_mxfp8_takes`) adds into ``out``
-    (``_dispatch_cells.adds_into``). False where a library runs it."""
+    in its epilogue, for what the user set: the kernel it runs (:func:`_mxfp8_takes`), a Cell or a library, adds into
+    ``out`` (``_dispatch_cells.adds_into``). False where nothing runs it."""
     return dispatch_cells.adds_into(_mxfp8_takes(arch_of(out.device.index)), out)
 
 
