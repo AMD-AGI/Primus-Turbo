@@ -22,7 +22,10 @@ takes it where it takes the bf16 weight::
 * anything else raises ``NotImplementedError`` naming the op: a quiet fallback would hide a path that needs the bf16 weight.
 
 An FSDP2 gather of shard packs builds it with :meth:`gather`: the FP8 rows arrive concatenated (dim 0) and the column slabs concatenated
-along dim 1 by the gather itself (``AllGatherInput(dim=1)``), which is the K-major layout read as it is.
+along dim 1 by the gather itself (``AllGatherInput(dim=1)``), which is the K-major layout read as it is. A torch without ``AllGatherInput`` gathers
+the three payloads flat (``FP8H16ShardPacker(..., col_layout="rank_major")``): the slabs arrive stacked by rank, the weight keeps them as they
+arrived (FSDP2's own buffers, read in place like the rows) and regroups them into the K-major planes where the data gradient reads them
+(``fp8_h16_col_regroup``, into a transient buffer: nothing stays allocated between steps).
 
 FSDP2 calls ``fsdp_post_all_gather(out=...)`` on every gather after the first, with the weight the first one built: the gathered buffers
 are the same, re-filled, so the planes need nothing, but the scale of this step is a new value. :meth:`refill` writes it into the weight's
@@ -45,6 +48,8 @@ from primus_turbo.pytorch.kernels.gemm.gemm_mxfp4_h16_bwd_impl import (
     mxfp4_h16_bwd_shape_error,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp8_h16_prequant import (
+    COL_LAYOUTS,
+    fp8_h16_col_regroup,
     fp8_h16_shard_unsupported,
 )
 
@@ -244,14 +249,28 @@ class FP8H16PrequantizedWeight(torch.Tensor):
     __torch_function__ = torch._C._disabled_torch_function_impl
 
     @staticmethod
-    def __new__(cls, fp8, scale_inv, col_q, col_s, n: int, k: int, dtype: torch.dtype = torch.bfloat16):
+    def __new__(
+        cls, fp8, scale_inv, col_q, col_s, n: int, k: int, dtype: torch.dtype = torch.bfloat16, world: int = 0
+    ):
         return torch.Tensor._make_wrapper_subclass(
             cls, (n, k), strides=(k, 1), dtype=dtype, device=fp8.device, requires_grad=False
         )
 
-    def __init__(self, fp8, scale_inv, col_q, col_s, n: int, k: int, dtype: torch.dtype = torch.bfloat16):
+    def __init__(
+        self,
+        fp8,
+        scale_inv,
+        col_q,
+        col_s,
+        n: int,
+        k: int,
+        dtype: torch.dtype = torch.bfloat16,
+        world: int = 0,
+    ):
         self._fp8, self._scale_inv, self._col_q, self._col_s = fp8, scale_inv, col_q, col_s
         self._n, self._k = n, k
+        #: 0 for a K-major gather (the planes are the full ones); the number of ranks for a rank-major one (the planes are the stacked slabs)
+        self._world = world
 
     @classmethod
     def gather(
@@ -265,21 +284,28 @@ class FP8H16PrequantizedWeight(torch.Tensor):
         world: int,
         dtype=torch.bfloat16,
         *,
+        col_layout: str = "k_major",
         requires_grad: bool = False,
     ):
         """The weight of the all-gathered shard packs of an ``[n, k]`` weight over ``world`` FSDP2 ranks (``FP8H16ShardPacker``'s payloads, gathered;
-        uint8, contiguous): ``g_fp8`` (``n*k`` bytes, 16-byte aligned) is the shards' FP8 rows concatenated, which is the full FP8 pack;
-        ``g_col_q`` (``n*k/2`` bytes, 16-byte aligned, shape ``[k, n/2]``) and ``g_col_s`` (``n*k/32`` bytes, ``[k, n/32]``) are the shards' column
-        slabs concatenated along dim 1 (FSDP2's ``AllGatherInput(dim=1)``), which is the full K-major column pack. The three are read in place:
-        they must stay allocated while the weight is used. ``scale_inv`` is this step's (one float32 element, the same on every rank): the
-        weight copies it into a tensor of its own, which :meth:`refill` writes on every later gather. ``requires_grad``: the weight takes part in
-        autograd (``gemm_fp8`` computes a weight gradient only for a parameter that requires one); a pre-quantized weight takes no ``main_grad``."""
+        contiguous): ``g_fp8`` (``n*k`` bytes, 16-byte aligned) is the shards' FP8 rows concatenated, which is the full FP8 pack. ``col_layout`` says
+        how the column slabs (``n*k/2`` and ``n*k/32`` bytes) arrived. ``"k_major"``: uint8, ``g_col_q`` (16-byte aligned, shape ``[k, n/2]``) and
+        ``g_col_s`` (``[k, n/32]``) are the shards' slabs concatenated along dim 1 (FSDP2's ``AllGatherInput(dim=1)``), which is the full K-major
+        column pack. ``"rank_major"``: the payloads are flat, of any dtype (``FP8H16ShardPacker(..., col_layout="rank_major")`` returns bf16 views),
+        and the slabs are stacked by rank, ``[world, k, ns/2]`` and ``[world, k, ns/32]``; the weight regroups them where the data gradient reads
+        them. Either way the weight is the same one to ``gemm_fp8``. The three are read in place: they must stay allocated while the weight is used.
+        ``scale_inv`` is this step's (one float32 element, the same on every rank): the weight copies it into a tensor of its own, which
+        :meth:`refill` writes on every later gather. ``requires_grad``: the weight takes part in autograd (``gemm_fp8`` computes a weight gradient
+        only for a parameter that requires one); a pre-quantized weight takes no ``main_grad``."""
+        if col_layout not in COL_LAYOUTS:
+            raise ValueError(f"col_layout must be one of {COL_LAYOUTS}, got {col_layout!r}")
+        k_major = col_layout == "k_major"
         reason = fp8_h16_shard_unsupported(n, k, world)
         if reason is not None:
             raise ValueError(f"FP8 pre-quantized gather: {reason}")
         planes = {
             "g_fp8": (g_fp8, n * k, 16),
-            "g_col_q": (g_col_q, n * k // 2, 16),
+            "g_col_q": (g_col_q, n * k // 2, 16 if k_major else 1),
             "g_col_s": (g_col_s, n * k // 32, 1),
         }
         for name, (t, _, _) in planes.items():
@@ -288,36 +314,57 @@ class FP8H16PrequantizedWeight(torch.Tensor):
         if len({t.device for t, _, _ in planes.values()}) != 1:
             raise ValueError("the planes of a pre-quantized weight must share one device")
         for name, (t, nbytes, align) in planes.items():
-            if t.dtype != torch.uint8 or t.numel() != nbytes or not t.is_contiguous():
+            # a rank-major gather is flat payloads of any dtype (bf16 views of the bytes); a k_major one is uint8
+            if (
+                (k_major and t.dtype != torch.uint8)
+                or t.numel() * t.element_size() != nbytes
+                or not t.is_contiguous()
+            ):
                 raise ValueError(
-                    f"{name} must be a contiguous uint8 tensor of {nbytes} bytes for a [{n}, {k}] weight over {world} ranks, got "
+                    f"{name} must be a contiguous {'uint8 tensor' if k_major else 'tensor'} of {nbytes} bytes for a [{n}, {k}] weight over {world} ranks, got "
                     f"{t.dtype} {tuple(t.shape)}"
                 )
             if t.data_ptr() % align:
                 raise ValueError(f"{name} must be {align}-byte aligned")
         # a gather that does not concatenate along dim 1 leaves [world, k, x] or a flat buffer of the same byte count: read as K-major it would
-        # be a wrong weight without an error
+        # be a wrong weight without an error; and a K-major buffer read as stacked slabs would be one as well
         for name, nbytes in (("g_col_q", n * k // 2), ("g_col_s", n * k // 32)):
             t = planes[name][0]
-            want = (k, nbytes // k)
-            if tuple(t.shape) != want:
+            if k_major and tuple(t.shape) != (k, nbytes // k):
                 raise ValueError(
-                    f"{name} of a k_major gather must have shape {want} (each rank's [{k}, ns] slab concatenated along dim 1), got "
-                    f"{t.dtype} {tuple(t.shape)}"
+                    f"{name} of a k_major gather must have shape {(k, nbytes // k)} (each rank's [{k}, ns] slab concatenated along dim 1), got "
+                    f"{t.dtype} {tuple(t.shape)}; a gather of flat payloads is col_layout='rank_major'"
+                )
+            if not k_major and t.dim() != 1:
+                raise ValueError(
+                    f"{name} of a rank_major gather must be flat (the {world} ranks' slabs stacked), got {t.dtype} {tuple(t.shape)}; a gather "
+                    "that concatenated the slabs along dim 1 is col_layout='k_major'"
                 )
         err = _scale_inv_error(scale_inv, g_fp8.device)
         if err is not None:
             raise ValueError(err)
         _use_on_current_stream(scale_inv)
-        weight = cls(
-            g_fp8.reshape(n, k),
-            scale_inv.detach().reshape(()).clone(),
-            g_col_q.reshape(k, n // 2),
-            g_col_s.reshape(k, n // 32),
-            n,
-            k,
-            dtype,
-        )
+        if k_major:
+            weight = cls(
+                g_fp8.reshape(n, k),
+                scale_inv.detach().reshape(()).clone(),
+                g_col_q.reshape(k, n // 2),
+                g_col_s.reshape(k, n // 32),
+                n,
+                k,
+                dtype,
+            )
+        else:
+            weight = cls(
+                g_fp8.view(torch.uint8).reshape(n, k),
+                scale_inv.detach().reshape(()).clone(),
+                g_col_q.view(torch.uint8),
+                g_col_s.view(torch.uint8),
+                n,
+                k,
+                dtype,
+                world,
+            )
         if requires_grad:
             weight.requires_grad_(True)
         return weight
@@ -341,20 +388,25 @@ class FP8H16PrequantizedWeight(torch.Tensor):
         return ()
 
     def _rewrap(self):
-        return type(self)(self._fp8, self._scale_inv, self._col_q, self._col_s, self._n, self._k, self.dtype)
+        return type(self)(
+            self._fp8, self._scale_inv, self._col_q, self._col_s, self._n, self._k, self.dtype, self._world
+        )
 
     def __tensor_flatten__(self):
-        return ["_fp8", "_scale_inv", "_col_q", "_col_s"], (self._n, self._k, self.dtype)
+        # a K-major weight's context is (n, k, dtype); a rank-major one adds the number of ranks, which its graph reads (the regroup)
+        ctx = (self._n, self._k, self.dtype) + ((self._world,) if self._world else ())
+        return ["_fp8", "_scale_inv", "_col_q", "_col_s"], ctx
 
     @classmethod
     def __metadata_guard__(cls, orig, other):
-        """``torch.compile``'s guard on the flatten context of a weight it was given: ``(n, k, dtype)`` shape the graph (the plane-reading ops
-        and their fakes read the planes, ``n`` and ``k``). The scale is a tensor, an input of the graph, so a new value is not a new graph."""
+        """``torch.compile``'s guard on the flatten context of a weight it was given: ``(n, k, dtype)``, and the number of ranks of a rank-major
+        gather, shape the graph (the plane-reading ops and their fakes read the planes, ``n`` and ``k``; the regroup reads the world). The scale is a
+        tensor, an input of the graph, so a new value is not a new graph."""
         return orig == other
 
     @staticmethod
     def __tensor_unflatten__(inner_tensors, ctx, outer_size, outer_stride):
-        n, k, dtype = ctx
+        n, k, dtype, *world = ctx
         return FP8H16PrequantizedWeight(
             inner_tensors["_fp8"],
             inner_tensors["_scale_inv"],
@@ -363,13 +415,18 @@ class FP8H16PrequantizedWeight(torch.Tensor):
             n,
             k,
             dtype,
+            world[0] if world else 0,
         )
 
     def __repr__(self):
         return f"FP8H16PrequantizedWeight(shape=({self._n}, {self._k}), dtype={self.dtype})"
 
     def _col_pack(self):
-        """``(w_col [K, N/2], w_col_s [K, N/32])`` uint8: the data gradient's operand, as ``flydsl_quant_mxfp4_h16_col(w)`` writes it."""
+        """``(w_col [K, N/2], w_col_s [K, N/32])`` uint8: the data gradient's operand, as ``flydsl_quant_mxfp4_h16_col(w)`` writes it. A K-major
+        weight returns the gathered planes themselves; a rank-major one regroups its stacked slabs into new planes on every call (the data gradient
+        reads them once per backward of the weight, so once per micro-batch with gradient accumulation, and nothing stays allocated between the calls)."""
+        if self._world:
+            return fp8_h16_col_regroup(self._col_q, self._col_s, self._n, self._k, self._world)
         return self._col_q, self._col_s
 
     @classmethod

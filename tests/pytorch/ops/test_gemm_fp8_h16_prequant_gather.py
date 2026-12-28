@@ -9,7 +9,9 @@ over the gathered packs (``FP8H16PrequantizedWeight``) and its route through ``g
 
 Host (any machine, no GPU; the packers and GEMMs are stubbed where a body runs): the shard rules (every model weight shape over 32 ranks), the packer's
 operand rules and its refusal of a call without the global amax, the op under the fake mode (functional: no mutated argument), the amax helper (one
-process, and two ranks over gloo), the weight of a K-major gather over synthetic bytes (worlds 1 to 32: read in place, the scale owned), ``refill``
+process, and two ranks over gloo), the weight of a K-major gather over synthetic bytes (worlds 1 to 32: read in place, the scale owned) and of a
+rank-major gather (the regroup of the stacked column slabs against the dim-1 concatenation for every world, both payload dtypes and the model shapes, an
+unaligned buffer, what the regroup and the gather refuse, the op's schema and fake, the packer's flat payloads, the flatten context with the world), ``refill``
 (in place, seen through every view, the version counter not moved), flatten and the compile guard, the dispatch (what is served and what raises,
 naming the op), ``gemm_fp8`` on the weight with the ops stubbed (one pack, the activation's; the planes the GEMMs read; a state made for
 ``operands=("input",)``, whose weight slot is neither read nor written and never keeps the state waiting on its recipe; the refusals), the same
@@ -26,10 +28,14 @@ changes, with torch's own copy-out: the gathered bytes (``scale_inv`` included, 
 unsharded weight's packs with each step's global amax, the forward and the gradients are bitwise the unsharded model's, and compiled blocks are
 the eager model's (the FP8 steps bitwise but for the bias gradients, which are reductions, and the bf16 steps, where inductor's own GEMM runs, within
 a measured bound on the norm of the difference), with one recompile at the switch and none after. A control run that leaves out the ``refill`` shows
-that these checks see a stale scale.
+that these checks see a stale scale. The rank-major layout (flat bf16 payloads stacked by rank, regrouped where the data gradient reads them) has its own
+tests: the packer's payloads through a simulated gather and the regroup equal the K-major gather's planes and the full weight's packs at the model shapes and
+worlds 8 and 32, and the ``gemm_fp8``, compiled and real FSDP2 / HSDP tests above run once per layout (the K-major cases need the records).
 
 A CPU test over gloo (worlds 4 and 8; skipped on a torch without ``AllGatherInput``) gathers stand-in payloads of the same layouts, with scale rows of
-three bytes and a bf16 bias in the same group, through real FSDP2: torch's own copy-out is bitwise on the first gather and on the ``out=`` re-fill.
+three bytes and a bf16 bias in the same group, through real FSDP2: torch's own copy-out is bitwise on the first gather and on the ``out=`` re-fill. It
+covers the K-major layout only: the rank-major layout is not run through real FSDP2 on CPU here (its gather is flat payloads on torch's default copy-out;
+the GPU tests above run it through real FSDP2).
 
 gfx950 multi-GPU tests carry the ``multigpu`` marker (``pytest --dist-only``).
 """
@@ -71,6 +77,7 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp8_h16_prequant_impl import (
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp8_h16_prequant import (
     FP8H16ShardPacker,
+    fp8_h16_col_regroup,
     fp8_h16_shard_unsupported,
     fp8_weight_amax,
     quantize_fp8_h16_weight_shard,
@@ -193,11 +200,22 @@ def _gathered(payloads):
     )
 
 
-def _weight(n=1024, k=512, world=2, seed=0, scale=0.5, requires_grad=False, dtype=BF16):
+def _stacked(payloads):
+    """What a plain all-gather of the rank-major packer's flat bf16 payloads leaves: the rows concatenated and each column slab stacked by rank
+    (``[world, k, ns/2]`` and ``[world, k, ns/32]``), flat."""
+    return (
+        torch.cat([p[0] for p in payloads]).view(BF16),
+        torch.cat([p[1].reshape(-1) for p in payloads]).view(BF16),
+        torch.cat([p[2].reshape(-1) for p in payloads]).view(BF16),
+    )
+
+
+def _weight(n=1024, k=512, world=2, seed=0, scale=0.5, requires_grad=False, dtype=BF16, layout="k_major"):
     planes = _planes(n, k, seed)
-    g = _gathered(_shard_payloads(planes, n, k, world))
+    payloads = _shard_payloads(planes, n, k, world)
+    g = _stacked(payloads) if layout == "rank_major" else _gathered(payloads)
     weight = FP8H16PrequantizedWeight.gather(
-        *g, torch.tensor(scale), n, k, world, dtype, requires_grad=requires_grad
+        *g, torch.tensor(scale), n, k, world, dtype, col_layout=layout, requires_grad=requires_grad
     )
     return weight, g, planes
 
@@ -576,6 +594,254 @@ def test_flatten_unflatten_and_the_compile_guard():
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# a rank-major gather (a torch without AllGatherInput): flat bf16 payloads, the slabs stacked by rank, regrouped where the dgrad reads them
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("view", [torch.uint8, BF16], ids=["uint8", "bf16"])
+@pytest.mark.parametrize("world", [1, 2, 4, 8, 16, 32])
+def test_the_regroup_is_the_dim_1_concatenation_of_the_ranks_slabs(world, view):
+    """The K-major planes ``AllGatherInput(dim=1)`` would have built, whatever dtype the flat payload was viewed as."""
+    n, k = 1024, 512
+    planes = _planes(n, k, seed=world)
+    g = _stacked(_shard_payloads(planes, n, k, world))
+    col_q, col_s = fp8_h16_col_regroup(g[1].view(view), g[2].view(view), n, k, world)
+    assert col_q.dtype == col_s.dtype == torch.uint8
+    assert torch.equal(col_q, planes[1]) and torch.equal(col_s, planes[2])
+    assert col_q.data_ptr() != g[1].data_ptr()  # a buffer of its own
+
+
+@pytest.mark.parametrize(
+    "n,k,world", [(3072, 3072, 8), (3072, 3072, 32), (3072, 12288, 32), (12288, 3072, 32)]
+)
+def test_the_regroup_at_model_shapes_with_three_byte_scale_rows(n, k, world):
+    """``ns = 96`` at 32 ranks: a scale slab row is 3 bytes and a code slab row 48 (six 8-byte words): the same planes as the concatenation."""
+    planes = _planes(n, k, seed=1)
+    g = _stacked(_shard_payloads(planes, n, k, world))
+    col_q, col_s = fp8_h16_col_regroup(g[1], g[2], n, k, world)
+    assert torch.equal(col_q, planes[1]) and torch.equal(col_s, planes[2])
+
+
+def test_the_regroup_takes_a_buffer_that_is_not_aligned_for_wide_words():
+    """The code plane is copied in 8-byte words when its buffer allows; a buffer that starts one byte past an alignment is copied as bytes: the same planes."""
+    n, k, world = 1024, 512, 4
+    planes = _planes(n, k, seed=3)
+    g = _stacked(_shard_payloads(planes, n, k, world))
+    raw_q = g[1].view(torch.uint8)
+    buf = torch.zeros(raw_q.numel() + 8, dtype=torch.uint8)
+    skewed = buf[1 : 1 + raw_q.numel()]
+    skewed.copy_(raw_q)
+    assert skewed.data_ptr() % 8 != 0
+    col_q, col_s = fp8_h16_col_regroup(skewed, g[2], n, k, world)
+    assert torch.equal(col_q, planes[1]) and torch.equal(col_s, planes[2])
+
+
+@pytest.mark.parametrize(
+    "mutate,message",
+    [
+        (lambda q, s: (q[:-2], s), "g_col_q must be a flat contiguous tensor"),
+        (lambda q, s: (q, s.view(torch.uint8)[:-1]), "g_col_s must be a flat contiguous tensor"),
+        (lambda q, s: (q.view(2, -1), s), "g_col_q must be a flat contiguous tensor"),
+        (lambda q, s: (q.view(torch.uint8)[::2], s), "g_col_q must be a flat contiguous tensor"),
+    ],
+)
+def test_the_regroup_refuses_what_is_not_a_rank_major_gather(mutate, message):
+    n, k, world = 1024, 512, 2
+    g = _stacked(_shard_payloads(_planes(n, k), n, k, world))
+    q, s_ = mutate(g[1], g[2])
+    with pytest.raises(ValueError, match=message):
+        fp8_h16_col_regroup(q, s_, n, k, world)
+    with pytest.raises(ValueError, match="multiples of 256"):
+        fp8_h16_col_regroup(g[1], g[2], n + 128, k, world)
+    with pytest.raises(ValueError, match="equal shards"):
+        fp8_h16_col_regroup(g[1], g[2], n, k, 3)
+
+
+def test_the_regroup_op_is_registered_functionally_with_a_fake():
+    op = torch.ops.primus_turbo.fp8_h16_col_regroup.default
+    assert not op._schema.is_mutable and all(a.alias_info is None for a in op._schema.arguments)
+    for n, k, world in [(1024, 512, 2), (3072, 3072, 32)]:
+        ns = n // world
+        with FakeTensorMode():
+            col_q, col_s = op(
+                torch.empty(world * k * ns // 2, dtype=torch.uint8),
+                torch.empty(world * k * ns // 32, dtype=torch.uint8),
+                n,
+                k,
+                world,
+            )
+            assert (col_q.shape, col_q.dtype) == ((k, n // 2), torch.uint8)
+            assert (col_s.shape, col_s.dtype) == ((k, n // 32), torch.uint8)
+            # bf16 views of the same bytes: the fake sees the byte count, not the dtype
+            col_q, _ = op(
+                torch.empty(world * k * ns // 4, dtype=BF16),
+                torch.empty(world * k * ns // 64, dtype=BF16),
+                n,
+                k,
+                world,
+            )
+            assert col_q.shape == (k, n // 2)
+    with FakeTensorMode():
+        with pytest.raises(ValueError, match="flat contiguous tensor"):
+            op(torch.empty(7, dtype=torch.uint8), torch.empty(7, dtype=torch.uint8), 1024, 512, 2)
+
+
+@pytest.mark.parametrize("world", [2, 8, 32])
+def test_a_rank_major_gather_reads_in_place_and_regroups_where_the_dgrad_reads(world):
+    n, k = 1024, 512
+    weight, g, planes = _weight(n, k, world, seed=world, scale=0.25, layout="rank_major")
+    assert type(weight) is FP8H16PrequantizedWeight and weight._world == world
+    assert (weight.shape, weight.dtype, weight.stride()) == ((n, k), BF16, (k, 1))
+    # the rows and the stacked slabs are the gathered buffers, as the K-major planes are
+    assert weight._fp8.shape == (n, k) and weight._fp8.dtype == torch.uint8
+    assert torch.equal(weight._fp8.reshape(-1), planes[0])
+    for got, gathered in zip((weight._fp8, weight._col_q, weight._col_s), g):
+        assert got.dtype == torch.uint8 and got.data_ptr() == gathered.data_ptr()
+    assert (
+        weight._scale_inv.item() == 0.25 and weight.owned_buffers == ()
+    )  # nothing owned: nothing to free at a reshard
+    # the pack is the K-major weight's (the full planes), in a new buffer on every call
+    kmajor, _, _ = _weight(n, k, world, seed=world, scale=0.25)
+    for (w_col, w_col_s), (k_col, k_col_s) in (
+        (weight._col_pack(), kmajor._col_pack()),
+        (weight.detach()._col_pack(), kmajor._col_pack()),
+    ):
+        assert torch.equal(w_col, k_col) and torch.equal(w_col_s, k_col_s)
+        assert torch.equal(w_col, planes[1]) and torch.equal(w_col_s, planes[2])
+    first, second = weight._col_pack(), weight._col_pack()
+    assert first[0].data_ptr() != second[0].data_ptr()
+
+
+def test_a_rank_major_weight_reads_what_fsdp2_refilled_and_refills_only_the_scale():
+    """FSDP2 writes the next gather into the same buffers, and the scale of the step is new: the pack follows both, with no call but ``refill(scale_inv)``."""
+    n, k, world = 1024, 512, 2
+    weight, g, _ = _weight(n, k, world, layout="rank_major")
+    fresh = _planes(n, k, seed=9)
+    for dst, new in zip(g, _stacked(_shard_payloads(fresh, n, k, world))):
+        dst.copy_(new)  # in place: the gathered buffers keep their storage
+    weight.refill(torch.tensor(2.0))
+    assert weight._scale_inv.item() == 2.0 and weight.owned_buffers == ()
+    w_col, w_col_s = weight.detach()._col_pack()
+    assert (
+        torch.equal(w_col, fresh[1])
+        and torch.equal(w_col_s, fresh[2])
+        and torch.equal(weight._fp8.reshape(-1), fresh[0])
+    )
+
+
+@pytest.mark.parametrize(
+    "layout,mutate,message",
+    [
+        (
+            "rank_major",
+            lambda g, n, k: dict(g_col_q=g[1].view(torch.uint8).view(k, -1)),
+            "rank_major gather must be flat",
+        ),
+        ("rank_major", lambda g, n, k: dict(g_col_s=g[2].view(torch.uint8)[:-1]), "contiguous tensor of"),
+        ("rank_major", lambda g, n, k: dict(g_fp8=g[0][:-8]), "contiguous tensor of"),
+        (
+            "rank_major",
+            lambda g, n, k: dict(scale_inv=torch.ones(2)),
+            "scale_inv must be a one-element float32",
+        ),
+        (
+            "k_major",
+            lambda g, n, k: dict(g_col_q=g[1].reshape(-1)),
+            "k_major gather must have shape.*col_layout='rank_major'",
+        ),
+    ],
+)
+def test_the_gather_refuses_the_buffers_of_the_other_layout(layout, mutate, message):
+    n, k, world = 1024, 512, 2
+    planes = _planes(n, k)
+    g = (_stacked if layout == "rank_major" else _gathered)(_shard_payloads(planes, n, k, world))
+    args = dict(g_fp8=g[0], g_col_q=g[1], g_col_s=g[2], scale_inv=torch.tensor(0.5))
+    args.update(mutate(g, n, k))
+    with pytest.raises(ValueError, match=message):
+        FP8H16PrequantizedWeight.gather(
+            args["g_fp8"], args["g_col_q"], args["g_col_s"], args["scale_inv"], n, k, world, col_layout=layout
+        )
+    # the K-major planes handed over as a rank-major gather are refused too, not read as stacked slabs
+    kmajor = _gathered(_shard_payloads(planes, n, k, world))
+    with pytest.raises(ValueError, match="rank_major gather must be flat"):
+        FP8H16PrequantizedWeight.gather(*kmajor, torch.tensor(0.5), n, k, world, col_layout="rank_major")
+    with pytest.raises(ValueError, match="col_layout must be one of"):
+        FP8H16PrequantizedWeight.gather(*kmajor, torch.tensor(0.5), n, k, world, col_layout="rank_minor")
+
+
+def test_the_flatten_context_and_the_guard_know_the_layout_and_the_world():
+    weight, _, _ = _weight(1024, 512, 4, layout="rank_major")
+    names, ctx = weight.__tensor_flatten__()
+    assert names == ["_fp8", "_scale_inv", "_col_q", "_col_s"] and ctx == (1024, 512, BF16, 4)
+    clone = FP8H16PrequantizedWeight.__tensor_unflatten__(
+        {name: getattr(weight, name) for name in names}, ctx, weight.shape, weight.stride()
+    )
+    assert clone._world == 4 and clone.shape == weight.shape
+    assert (
+        weight.detach()._world == 4 and weight.view(*weight.shape)._world == 4 and weight.to(BF16)._world == 4
+    )
+    kmajor, _, _ = _weight(1024, 512, 4)
+    assert (
+        kmajor.__tensor_flatten__()[1] == (1024, 512, BF16) and kmajor._world == 0
+    )  # a K-major context is what it was
+    guard = FP8H16PrequantizedWeight.__metadata_guard__
+    assert guard(ctx, weight.__tensor_flatten__()[1])
+    assert not guard(ctx, kmajor.__tensor_flatten__()[1])  # another layout is another graph
+    assert not guard(ctx, (1024, 512, BF16, 8))  # the regroup reads the world
+
+
+@pytest.mark.parametrize("layout", ["k_major", "rank_major"])
+def test_the_packer_takes_a_col_layout_and_returns_the_same_bytes_flat_for_rank_major(monkeypatch, layout):
+    """The packer's ``__call__`` with the kernel stubbed: K-major returns the uint8 payloads as before; rank-major the same bytes as flat bf16 views."""
+    ns, k, world = 96, 256, 8
+    monkeypatch.setattr(packer_impl, "is_gfx950_device", lambda device: True)
+    packer = FP8H16ShardPacker(ns * world, k, world, BF16, "cuda:0", col_layout=layout)
+    assert packer.col_layout == layout
+    planes = _planes(ns, k)
+    fake = (planes[0].view(ns, k), planes[1], planes[2], torch.tensor(0.5))
+    monkeypatch.setattr(packer_impl, "quantize_fp8_h16_weight_shard_impl", lambda x, amax: fake)
+    monkeypatch.setattr(FP8H16ShardPacker, "_check", lambda self, x: None)
+    out = packer(torch.zeros(1), torch.ones(1))
+    assert out[3] is fake[3]
+    if layout == "k_major":
+        assert (
+            [o.dtype for o in out[:3]] == [torch.uint8] * 3
+            and out[1].shape == (k, ns // 2)
+            and out[0].shape == (ns * k,)
+        )
+    else:
+        assert [(o.dtype, o.dim()) for o in out[:3]] == [(BF16, 1)] * 3
+        for got, want in zip(out[:3], fake[:3]):
+            assert torch.equal(got.view(torch.uint8), want.reshape(-1))
+    with pytest.raises(ValueError, match="col_layout must be one of"):
+        FP8H16ShardPacker(ns * world, k, world, BF16, "cuda:0", col_layout="rank_minor")
+
+
+def test_gemm_fp8_on_a_rank_major_weight_through_the_fakes(host_gfx950):
+    """The function on the real ops' fakes with the regroup inside the backward: the same shapes as a K-major weight."""
+    m, n, k, world = 300, 1024, 512, 2
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        recipe = DelayedScaling()
+        state = _input_state(recipe)
+        weight = FP8H16PrequantizedWeight.gather(
+            torch.zeros(n * k // 2, dtype=BF16),
+            torch.zeros(n * k // 4, dtype=BF16),
+            torch.zeros(n * k // 64, dtype=BF16),
+            torch.tensor(0.5),
+            n,
+            k,
+            world,
+            col_layout="rank_major",
+            requires_grad=True,
+        )
+        x = torch.zeros(m, k, dtype=BF16, requires_grad=True)
+        out = fp8_ops.gemm_fp8(x, weight, trans_b=True, config=H16, scaling_state=state)
+        assert out.shape == (m, n) and out.dtype == BF16
+        out.backward(torch.zeros(m, n, dtype=BF16))
+        assert x.grad.shape == (m, k) and weight.grad.shape == (n, k) and weight.grad.dtype == BF16
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # the dispatch: what the weight serves and what raises
 # ---------------------------------------------------------------------------------------------------------------------
 
@@ -675,10 +941,11 @@ def test_the_forward_op_reads_the_gathered_fp8_rows_and_the_weights_scale(monkey
     assert rec.named("gemm")[-1][5].item() == 4.0
 
 
+@pytest.mark.parametrize("layout", ["k_major", "rank_major"])
 @pytest.mark.parametrize("want", [(True, True), (True, False), (False, True)])
-def test_the_backward_op_reads_the_gathered_column_planes(monkeypatch, want):
+def test_the_backward_op_reads_the_gathered_column_planes(monkeypatch, want, layout):
     rec = _Recorder(monkeypatch)
-    weight, g, _ = _weight(1024, 512, 2)
+    weight, g, planes = _weight(1024, 512, 2, layout=layout)
     m = 256
     grad_out = torch.zeros(m, 1024, dtype=BF16)
     x_col = torch.zeros(512, m // 2, dtype=torch.uint8)
@@ -693,7 +960,11 @@ def test_the_backward_op_reads_the_gathered_column_planes(monkeypatch, want):
         and xcs.data_ptr() == x_col_s.data_ptr()
     )
     assert (wd, ww) == want
-    assert w_col.data_ptr() == g[1].data_ptr() and w_col_s.data_ptr() == g[2].data_ptr()
+    if layout == "k_major":  # the gathered planes, read in place
+        assert w_col.data_ptr() == g[1].data_ptr() and w_col_s.data_ptr() == g[2].data_ptr()
+    else:  # the planes the regroup wrote: the full K-major planes, in buffers of their own
+        assert w_col.data_ptr() != g[1].data_ptr() and w_col_s.data_ptr() != g[2].data_ptr()
+        assert torch.equal(w_col, planes[1]) and torch.equal(w_col_s, planes[2])
     assert dgrad.shape == ((m, 512) if want[0] else (0,)) and wgrad.shape == (
         (1024, 512) if want[1] else (0,)
     )
@@ -1067,19 +1338,20 @@ def test_the_export_module_names_what_this_change_adds_and_imports_no_kernel():
                           "loaded": [m for m in mods if m in sys.modules],
                           "ops": [hasattr(torch.ops.primus_turbo, n) for n in
                                   ("quantize_fp8_h16_weight_shard_impl", "gemm_fp8_h16_prequant_w_fwd_impl",
-                                   "gemm_mxfp4_h16_bwd_prequant_w_impl")]}))
+                                   "gemm_mxfp4_h16_bwd_prequant_w_impl", "fp8_h16_col_regroup")]}))
         """
     )
     assert got["all"] == sorted(
         [
             "FP8H16PrequantizedWeight",
             "FP8H16ShardPacker",
+            "fp8_h16_col_regroup",
             "fp8_h16_shard_unsupported",
             "fp8_weight_amax",
             "quantize_fp8_h16_weight_shard",
         ]
     )
-    assert all(got["same"]) and got["loaded"] == [] and got["ops"] == [True, True, True]
+    assert all(got["same"]) and got["loaded"] == [] and got["ops"] == [True, True, True, True]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1143,6 +1415,36 @@ def test_gpu_a_shards_packs_are_a_slice_of_the_full_weights_packs(n, k, world):
             assert _equal(cq, full_cq[:, rank * ns // 2 : (rank + 1) * ns // 2]), (rank, "col_q", fused)
             assert _equal(cs, full_cs[:, rank * ns // 32 : (rank + 1) * ns // 32]), (rank, "col_s", fused)
             assert _equal(si, full_si), (rank, "scale_inv", fused)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("world", [8, 32])
+@pytest.mark.parametrize("n,k", MODEL_SHAPES)
+def test_gpu_a_rank_major_gather_regroups_to_the_k_major_gather_and_the_full_weights_packs(n, k, world):
+    """The packer in ``rank_major`` (flat bf16 payloads), a gather that stacks them by rank, and the weight's regroup give exactly the planes
+    the K-major gather (the dim-1 concatenation of the same shards' payloads) gives and the pack of the unsharded weight: the bytes the GEMMs read
+    do not depend on the layout. Both packing paths (``ns = 96`` takes the two-kernel one)."""
+    if fp8_h16_shard_unsupported(n, k, world) is not None:
+        pytest.skip("this weight does not split over these ranks")
+    w32 = _master(n, k, seed=n + world)
+    w = w32.to(BF16)
+    amax = _global_amax(w32)
+    full_fp8, full_cq, full_cs, full_si = _full_pack(w, amax)
+    pays, scale_inv = _pack_ranks(w, world, amax, "rank_major")
+    assert all(t.dtype == BF16 and t.dim() == 1 for p in pays for t in p)
+    kpays, _ = _pack_ranks(w, world, amax, "k_major")
+    for got, want in zip(pays, kpays):  # the same bytes, flat
+        assert all(torch.equal(g.view(torch.uint8), x.reshape(-1)) for g, x in zip(got, want))
+    weight = FP8H16PrequantizedWeight.gather(
+        *_gathered_as(pays, "rank_major"), scale_inv, n, k, world, BF16, col_layout="rank_major"
+    )
+    kweight = FP8H16PrequantizedWeight.gather(*_gathered(kpays), scale_inv, n, k, world, BF16)
+    col_q, col_s = weight._col_pack()
+    assert _equal(weight._fp8, full_fp8) and _equal(col_q, full_cq) and _equal(col_s, full_cs)
+    assert _equal(weight._scale_inv, full_si) and weight.owned_buffers == ()
+    assert (
+        _equal(col_q, kweight._col_q) and _equal(col_s, kweight._col_s) and _equal(weight._fp8, kweight._fp8)
+    )
 
 
 @requires_gfx950
@@ -1214,18 +1516,31 @@ def test_gpu_the_amax_helper_is_the_fused_inf_norm_and_the_abs_max_of_the_bf16_w
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def _gather_real(w, world, amax):
-    """Pack every rank's shard of ``w`` and gather the payloads the way an all-gather leaves them; returns the weight and its buffers."""
+def _pack_ranks(w, world, amax, layout="k_major"):
+    """The payloads every rank of ``world`` contributes for ``w`` (``FP8H16ShardPacker``'s, in ``layout``), and the step's ``scale_inv``."""
     n, k = w.shape
     ns = n // world
-    pays, scale_inv = [], None
+    packer = FP8H16ShardPacker(n, k, world, w.dtype, w.device, col_layout=layout)
+    pays = []
     for rank in range(world):
-        fp8, cq, cs, scale_inv = quantize_fp8_h16_weight_shard(
-            w[rank * ns : (rank + 1) * ns].contiguous(), amax
-        )
-        pays.append((fp8.reshape(-1), cq, cs))
-    g = _gathered(pays)
-    weight = FP8H16PrequantizedWeight.gather(*g, scale_inv, n, k, world, w.dtype, requires_grad=True)
+        fp8, cq, cs, scale_inv = packer(w[rank * ns : (rank + 1) * ns].contiguous(), amax)
+        pays.append((fp8, cq, cs))
+    return pays, scale_inv
+
+
+def _gathered_as(pays, layout):
+    """The payloads of ``_pack_ranks`` gathered the way a gather of that layout leaves them (concatenated along dim 1, or flat and stacked by rank)."""
+    return _gathered(pays) if layout == "k_major" else tuple(torch.cat(t) for t in zip(*pays))
+
+
+def _gather_real(w, world, amax, layout="k_major"):
+    """Pack every rank's shard of ``w`` and gather the payloads the way an all-gather leaves them; returns the weight and its buffers."""
+    n, k = w.shape
+    pays, scale_inv = _pack_ranks(w, world, amax, layout)
+    g = _gathered_as(pays, layout)
+    weight = FP8H16PrequantizedWeight.gather(
+        *g, scale_inv, n, k, world, w.dtype, col_layout=layout, requires_grad=True
+    )
     return weight, g
 
 
@@ -1238,9 +1553,10 @@ def _operands(m, n, k, seed):
 
 
 @requires_gfx950
+@pytest.mark.parametrize("layout", ["k_major", "rank_major"])
 @pytest.mark.parametrize("world", [2, 8])
 @pytest.mark.parametrize("m,n,k", STEP_GEMMS)
-def test_gpu_gemm_fp8_on_a_gathered_weight_is_the_bf16_weights_gemm_fp8_bitwise(m, n, k, world):
+def test_gpu_gemm_fp8_on_a_gathered_weight_is_the_bf16_weights_gemm_fp8_bitwise(m, n, k, world, layout):
     w32 = _master(n, k, seed=m + n + k)
     w = w32.to(BF16)
     amax = _global_amax(w32)
@@ -1249,7 +1565,7 @@ def test_gpu_gemm_fp8_on_a_gathered_weight_is_the_bf16_weights_gemm_fp8_bitwise(
     xa, wa = x.clone().requires_grad_(), w.clone().requires_grad_()
     out_a = fp8_ops.gemm_fp8(xa, wa, trans_b=True, config=H16, scaling_state=_full_state(device="cuda"))
     out_a.backward(gout)
-    weight, _ = _gather_real(w, world, amax)
+    weight, _ = _gather_real(w, world, amax, layout)
     xb = x.clone().requires_grad_()
     out_b = fp8_ops.gemm_fp8(xb, weight, trans_b=True, config=H16, scaling_state=_input_state(device="cuda"))
     out_b.backward(gout)
@@ -1359,7 +1675,8 @@ def test_gpu_the_ops_refuse_a_plain_weight():
 
 
 @requires_gfx950
-def test_gpu_compiled_equals_eager_and_a_new_scale_is_not_a_recompile():
+@pytest.mark.parametrize("layout", ["k_major", "rank_major"])
+def test_gpu_compiled_equals_eager_and_a_new_scale_is_not_a_recompile(layout):
     from torch._dynamo.testing import CompileCounterWithBackend
 
     n, k, world, m = 3072, 3072, 2, 1024
@@ -1367,7 +1684,7 @@ def test_gpu_compiled_equals_eager_and_a_new_scale_is_not_a_recompile():
     recipes = [DelayedScaling(), DelayedScaling()]
     states = [_input_state(recipe, "cuda") for recipe in recipes]
     w0 = _master(n, k, seed=1).to(BF16)
-    weight, g = _gather_real(w0, world, _global_amax(w0))
+    weight, g = _gather_real(w0, world, _global_amax(w0), layout)
     # ready by eager calls (the flags do not move again, so the compiled graph is keyed by constant flags): the first step() starts the
     # readiness poll and the next one reads it
     for recipe, state in zip(recipes, states):
@@ -1393,14 +1710,12 @@ def test_gpu_compiled_equals_eager_and_a_new_scale_is_not_a_recompile():
         w32 = _master(n, k, seed=10 + step, scale=0.02 * (1 + 0.4 * step))
         w = w32.to(BF16)
         amax = _global_amax(w32)
-        pays = [
-            quantize_fp8_h16_weight_shard(w[r * 1536 : (r + 1) * 1536].contiguous(), amax)
-            for r in range(world)
-        ]
-        g[0].copy_(torch.cat([p[0].reshape(-1) for p in pays]))
-        g[1].copy_(torch.cat([p[1] for p in pays], dim=1))
-        g[2].copy_(torch.cat([p[2] for p in pays], dim=1))
-        weight.refill(pays[0][3])
+        pays, scale_inv = _pack_ranks(w, world, amax, layout)
+        for dst, new in zip(
+            g, _gathered_as(pays, layout)
+        ):  # FSDP2 writes the next gather into the same buffers
+            dst.copy_(new)
+        weight.refill(scale_inv)
         x, gout = _operands(m, n, k, seed=40 + step)
         results = []
         for fn, state in ((fwd, states[0]), (compiled, states[1])):
@@ -1460,6 +1775,8 @@ class DualShardWeight(torch.Tensor):
     stats = collections.Counter()
     #: the control: a ``fsdp_post_all_gather(out=...)`` that leaves out the ``refill``
     skip_refill = False
+    #: how the column planes are gathered: dim-1 records (``k_major``) or flat bf16 payloads stacked by rank (``rank_major``, a torch without the records)
+    layout = "k_major"
 
     @staticmethod
     def __new__(cls, tensor):
@@ -1501,11 +1818,19 @@ class DualShardWeight(torch.Tensor):
         world = mesh.size()
         if not module._fp8:
             return [self._tensor.to(mp_policy.param_dtype or self._tensor.dtype)], ("bf16",)
+        layout = type(self).layout
         if self._fp8_packer is None or self._fp8_packer.world != world:
-            self._fp8_packer = FP8H16ShardPacker(n, k, world, self._tensor.dtype, self._tensor.device)
+            self._fp8_packer = FP8H16ShardPacker(
+                n, k, world, self._tensor.dtype, self._tensor.device, col_layout=layout
+            )
         # the amax is the caller's: refreshed after the optimizer step, before the forward (a hook cannot run the reduction)
         fp8, col_q, col_s, scale_inv = self._fp8_packer(self._tensor, module._amax)
-        return [fp8, AllGatherInput(col_q, dim=1), AllGatherInput(col_s, dim=1)], (
+        payloads = (
+            [fp8, AllGatherInput(col_q, dim=1), AllGatherInput(col_s, dim=1)]
+            if layout == "k_major"
+            else [fp8, col_q, col_s]
+        )
+        return payloads, (
             "fp8",
             n,
             k,
@@ -1533,7 +1858,9 @@ class DualShardWeight(torch.Tensor):
             if not type(self).skip_refill:
                 out.refill(scale_inv)
             return None
-        weight = FP8H16PrequantizedWeight.gather(fp8, col_q, col_s, scale_inv, n, k, world, param_dtype)
+        weight = FP8H16PrequantizedWeight.gather(
+            fp8, col_q, col_s, scale_inv, n, k, world, param_dtype, col_layout=type(self).layout
+        )
         return weight, tuple(weight.owned_buffers)
 
 
@@ -1644,7 +1971,7 @@ BF16_COMPILED_BOUND = 0.03
 BIAS_COMPILED_BOUND = 0.004
 
 
-def run_switch(mesh, shard_group, reshard, compiled, *, skip_refill=False):
+def run_switch(mesh, shard_group, reshard, compiled, *, skip_refill=False, layout="k_major"):
     """Train ``STEPS`` steps of the model on FSDP2 (or HSDP) next to an unsharded reference; return what the checks compare."""
     import torch.distributed as dist
     from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
@@ -1653,6 +1980,7 @@ def run_switch(mesh, shard_group, reshard, compiled, *, skip_refill=False):
 
     DualShardWeight.stats.clear()
     DualShardWeight.skip_refill = skip_refill
+    DualShardWeight.layout = layout
     degree, shard_rank = dist.get_world_size(shard_group), dist.get_rank(shard_group)
     net, ref = _build(True), _build(False)
     mp = MixedPrecisionPolicy(param_dtype=BF16, reduce_dtype=BF16)
@@ -1710,11 +2038,14 @@ def run_switch(mesh, shard_group, reshard, compiled, *, skip_refill=False):
                     name = f"blocks.{bi}.{which}"
                     fp8_rows, col_q, col_s, scale_inv = want_pack[name]
                     packed = isinstance(w, FP8H16PrequantizedWeight)
+                    planes = (
+                        w._col_pack() if packed else (None, None)
+                    )  # a rank-major weight regroups its slabs here
                     per_weight[name] = {
                         "class": packed,
                         "fp8": packed and _equal(w._fp8, fp8_rows),
-                        "col_q": packed and _equal(w._col_q, col_q),
-                        "col_s": packed and _equal(w._col_s, col_s),
+                        "col_q": packed and _equal(planes[0], col_q),
+                        "col_s": packed and _equal(planes[1], col_s),
                         "scale_inv": packed and _equal(w._scale_inv, scale_inv),
                     }
                 block.reshard()
@@ -1775,6 +2106,7 @@ def run_switch(mesh, shard_group, reshard, compiled, *, skip_refill=False):
     torch.cuda.synchronize()
     rec["stats"] = dict(DualShardWeight.stats)
     DualShardWeight.skip_refill = False
+    DualShardWeight.layout = "k_major"
     del net, ref
     torch.cuda.empty_cache()
     return rec
@@ -1869,7 +2201,7 @@ def check_control(rec):
     return stale
 
 
-def _worker(rank, world, port, mesh_shape, compiled, reshards, control):
+def _worker(rank, world, port, mesh_shape, compiled, reshards, control, layout="k_major"):
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
 
@@ -1885,7 +2217,7 @@ def _worker(rank, world, port, mesh_shape, compiled, reshards, control):
             mesh = init_device_mesh("cuda", mesh_shape, mesh_dim_names=("replicate", "shard"))
             shard_group, replicate_group = mesh["shard"].get_group(), mesh["replicate"].get_group()
         for reshard in reshards:
-            rec = run_switch(mesh, shard_group, reshard, compiled)
+            rec = run_switch(mesh, shard_group, reshard, compiled, layout=layout)
             if compiled and rank == 0:
                 bf16_ratio, bias_ratio = observed_ratios(rec)
                 print(
@@ -1896,14 +2228,14 @@ def _worker(rank, world, port, mesh_shape, compiled, reshards, control):
             check_switch(rec, replicate_group=replicate_group)
             if rank == 0:
                 print(
-                    f"FP8_SWITCH_CASE mesh={mesh_shape} compiled={compiled} reshard={reshard} steps={len(rec['steps'])} "
+                    f"FP8_SWITCH_CASE layout={layout} mesh={mesh_shape} compiled={compiled} reshard={reshard} steps={len(rec['steps'])} "
                     f"amax_changes={len(rec['amax'])} refills={rec['stats']['fp8_post_out']} graphs={rec['graphs']} "
                     f"replicas={'agree' if replicate_group is not None else 'none'}",
                     flush=True,
                 )
             del rec
         if control:
-            rec = run_switch(mesh, shard_group, reshards[0], compiled, skip_refill=True)
+            rec = run_switch(mesh, shard_group, reshards[0], compiled, skip_refill=True, layout=layout)
             stale = check_control(rec)
             if rank == 0:
                 print(f"FP8_SWITCH_CONTROL reshard={reshards[0]} stale_scale_seen_at={stale[:2]}", flush=True)
@@ -1912,45 +2244,52 @@ def _worker(rank, world, port, mesh_shape, compiled, reshards, control):
         dist.destroy_process_group()
 
 
-def _spawn(world, mesh_shape, compiled, reshards, control=False):
+def _spawn(world, mesh_shape, compiled, reshards, control=False, layout="k_major"):
     import torch.multiprocessing as mp
 
     mp.spawn(
-        _worker, args=(world, _free_port(), mesh_shape, compiled, reshards, control), nprocs=world, join=True
+        _worker,
+        args=(world, _free_port(), mesh_shape, compiled, reshards, control, layout),
+        nprocs=world,
+        join=True,
     )
 
 
+#: both layouts of the column planes; ``k_major`` needs the records, ``rank_major`` runs on any torch (flat bf16 payloads, torch's default copy-out)
+LAYOUTS = [pytest.param("k_major", marks=needs_fsdp2_records), "rank_major"]
+
+
 @requires_gfx950
-@needs_fsdp2_records
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.multigpu
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="needs two GPUs")
-def test_gpu_two_rank_fsdp2_switches_from_the_bf16_shard_to_the_fp8_packs():
-    _spawn(2, (2,), False, [True, False], control=True)
+def test_gpu_two_rank_fsdp2_switches_from_the_bf16_shard_to_the_fp8_packs(layout):
+    _spawn(2, (2,), False, [True, False], control=True, layout=layout)
 
 
 @requires_gfx950
-@needs_fsdp2_records
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.multigpu
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="needs two GPUs")
-def test_gpu_two_rank_fsdp2_compiled_blocks_recompile_once_at_the_switch():
-    _spawn(2, (2,), True, [True, False])
+def test_gpu_two_rank_fsdp2_compiled_blocks_recompile_once_at_the_switch(layout):
+    _spawn(2, (2,), True, [True, False], layout=layout)
 
 
 @requires_gfx950
-@needs_fsdp2_records
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.multigpu
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 4, reason="needs four GPUs")
-def test_gpu_hsdp_2x2_switches_from_the_bf16_shard_to_the_fp8_packs():
+def test_gpu_hsdp_2x2_switches_from_the_bf16_shard_to_the_fp8_packs(layout):
     """Mesh 2 replicate x 2 shard: the weight sees the shard mesh (2 ranks), the amax is reduced over the shard group, the replicas agree."""
-    _spawn(4, (2, 2), False, [True, False])
+    _spawn(4, (2, 2), False, [True, False], layout=layout)
 
 
 @requires_gfx950
-@needs_fsdp2_records
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.multigpu
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 4, reason="needs four GPUs")
-def test_gpu_hsdp_2x2_compiled_blocks_recompile_once_at_the_switch():
-    _spawn(4, (2, 2), True, [True, False])
+def test_gpu_hsdp_2x2_compiled_blocks_recompile_once_at_the_switch(layout):
+    _spawn(4, (2, 2), True, [True, False], layout=layout)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
