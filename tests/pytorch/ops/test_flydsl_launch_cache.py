@@ -7,13 +7,14 @@
 """``primus_turbo.flydsl.utils.launch_cache``: one ``flyc.compile`` per key, a key that covers what
 the trace bakes in, and no direct ``@flyc.jit`` call on a cache hit.
 
-The FlyDSL-backed GELU, adaLN and flex attention ops launch through it too: calling a ``@flyc.jit``
-function directly re-traces its Python body on every call (about 8-35 ms of host time per op call on
-gfx950), however warm the kernel cache is. Their tests check that each op's launcher has a compiled object after its
-first call and that repeating the call with the same shapes adds none; the autotuned QKV RoPE and SwiGLU
-launchers are checked the same way through ``deep_ep.launch_cache.run_autotuned``."""
+The FlyDSL-backed GELU, adaLN, flex attention and DiT q/k norm + RoPE backward ops launch through it too:
+calling a ``@flyc.jit`` function directly re-traces its Python body on every call (about 8-35 ms of host time
+per op call on gfx950), however warm the kernel cache is. Their tests check that each op's launcher has a
+compiled object after its first call and that repeating the call with the same shapes adds none; the autotuned
+QKV RoPE and SwiGLU launchers are checked the same way through ``deep_ep.launch_cache.run_autotuned``."""
 
 import functools
+import inspect
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -25,7 +26,7 @@ from flydsl.compiler.kernel_function import CompilationContext
 from primus_turbo.flydsl.activation import gelu_kernel
 from primus_turbo.flydsl.deep_ep import launch_cache as ep_launch_cache
 from primus_turbo.flydsl.normalization import adaln_modulate_kernel, gated_residual_adaln_kernel
-from primus_turbo.flydsl.rope import rope_kernel
+from primus_turbo.flydsl.rope import dit_qk_norm_rope_kernel, rope_kernel
 from primus_turbo.flydsl.utils import launch_cache, swiglu_kernel
 from primus_turbo.flydsl.utils.buffer_ops import (
     buffer_load,
@@ -33,7 +34,7 @@ from primus_turbo.flydsl.utils.buffer_ops import (
     create_buffer_resource,
 )
 from primus_turbo.pytorch.kernels.flex_attention import flex_attention_flydsl_impl
-from primus_turbo.pytorch.ops import flex_attention
+from primus_turbo.pytorch.ops import dit_qk_norm_rope, flex_attention
 from primus_turbo.pytorch.ops.activation import linear_gelu
 from primus_turbo.pytorch.ops.normalization import adaln_modulate, gated_residual_adaln
 from tests.pytorch.ops.determinism_helper import require_gfx950
@@ -259,6 +260,94 @@ def test_gated_residual_adaln_forward_backward_use_cached_launch():
 
     _check_cached(gated_residual_adaln_kernel._compiled_fwd, call)
     assert _has_compiled(gated_residual_adaln_kernel._compiled_bwd)
+
+
+def _dit_qk_norm_rope_stage(B=2, S=128, H=16):
+    """Leaves and a call of ``dit_qk_norm_rope`` over two streams with bias, forward and backward (the Flux
+    double-stream block); ``B * S`` is one token per block of the backward's grid."""
+    D = dit_qk_norm_rope_kernel.D
+    img, txt = _bf16(B, S, 3 * H * D), _bf16(B, S, 3 * H * D)
+    ws = [(1 + 0.3 * _bf16(D)).requires_grad_() for _ in range(4)]
+    biases = [_bf16(3 * H * D).requires_grad_() for _ in range(2)]
+    cos, sin = (_bf16(2 * S, D) for _ in range(2))
+    img.requires_grad_()
+    txt.requires_grad_()
+
+    def call():
+        q, k, v = dit_qk_norm_rope(
+            img, ws[0], ws[1], cos, sin, 1e-6, layout="bshd", round_normed=False, bias=biases[0],
+            txt_qkv=txt, w_txt_q=ws[2], w_txt_k=ws[3], txt_bias=biases[1],
+        )  # fmt: skip
+        for t in (img, txt, *ws, *biases):
+            t.grad = None
+        torch.autograd.backward((q, k, v), [torch.ones_like(t) for t in (q, k, v)])
+        torch.cuda.synchronize()
+        return [t.grad.clone() for t in (img, txt, *ws, *biases)]
+
+    return call
+
+
+def test_dit_qk_norm_rope_backward_uses_cached_launch(direct_calls):
+    """Under FlyDSL 0.5 a direct call of the backward's launcher retraced it to MLIR on every call, many times the
+    kernel's run time in host time. The same shapes again must trace nothing."""
+    require_gfx950("the FlyDSL DiT q/k norm + RoPE backward")
+    call = _dit_qk_norm_rope_stage()
+    out = call()  # compiles, or hits an earlier test's entry
+    assert _has_compiled(dit_qk_norm_rope_kernel._build()), "the backward did not launch through run_launcher"
+    n_compiled = len(launch_cache._COMPILED)
+    direct_calls.clear()
+    again = call()
+    assert len(launch_cache._COMPILED) == n_compiled  # same shapes: no new compiled object
+    assert not direct_calls, (
+        "the backward launcher ran as a direct @flyc.jit call (a retrace under FlyDSL 0.5)"
+    )
+    for a, b in zip(out, again):  # and the same bits
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("nseg", [1, 2])
+def test_dit_qk_norm_rope_bwd_launch_hands_its_launcher_to_run_launcher(monkeypatch, nseg):
+    """Any GPU arch will do (the module needs one to import, this test does not use it): the launch is one
+    ``run_launcher`` call with ``_build()``'s launcher and no keywords, so that no launch pays for a signature
+    bind. After the launcher come all of its parameters, in its order: tensors and the stream as the objects
+    passed in, scalars by value and type (``n_tok1`` and ``s_src1`` are 0 for one stream)."""
+    seen = []
+    monkeypatch.setattr(launch_cache, "run_launcher", lambda *args, **kwargs: seen.append((args, kwargs)))
+    launcher = dit_qk_norm_rope_kernel._build()
+
+    def distinct(n):  # n tensors, no two the same object, so that a swapped pair of arguments is seen
+        return [torch.zeros(1) for _ in range(n)]
+
+    src, dsrc, bias, w = distinct(2), distinct(2), distinct(2), distinct(4)
+    dq, dk, dv, cos, sin, part = distinct(6)
+    stream = object()
+    layout = dict(TS=3, HS=5, QO=7, KO=11, VO=13, NB=17, SB=0, segs=[(256, 19), (512, 23)][:nseg])
+    dit_qk_norm_rope_kernel.dit_qk_norm_rope_bwd_launch(
+        src[:nseg], dsrc[:nseg], dq, dk, dv, [(w[0], w[1]), (w[2], w[3])][:nseg], cos, sin, part,
+        H=29, s_out=31, eps=1e-6, biases=bias[:nseg], bias_grad=False, layout=layout, cs_row_stride=37,
+        cs_per_batch=True, round_normed=False, stream=stream,
+    )  # fmt: skip
+    assert len(seen) == 1
+    ((args, kwargs),) = seen
+    assert not kwargs, "every argument of the launcher must be positional"
+    assert args[0] is launcher
+    params = list(inspect.signature(launcher.func).parameters)
+    assert len(args) - 1 == len(params)
+    got = dict(zip(params, args[1:]))
+    last = nseg - 1  # one stream repeats its segment in the launcher's second slot
+    objects = dict(
+        SRC0=src[0], SRC1=src[last], DSRC0=dsrc[0], DSRC1=dsrc[last], DQ=dq, DK=dk, DV=dv,
+        WQ0=w[0], WK0=w[1], WQ1=w[2 * last], WK1=w[2 * last + 1], COS=cos, SIN=sin,
+        B0=bias[0], B1=bias[last], PART=part, stream=stream,
+    )  # fmt: skip
+    scalars = dict(
+        H=29, NSEG=nseg, n_tok0=256, s_src0=19, n_tok1=512 * last, s_src1=23 * last, s_out=31, eps=1e-6,
+        add_bias=1, bias_grad=0, TS=3, HS=5, QO=7, KO=11, VO=13, NB=17, SB=0, CSS=37, CSB=1, ROUND=0,
+    )  # fmt: skip
+    assert set(got) == set(objects) | set(scalars)
+    for name, obj in objects.items():
+        assert got[name] is obj, name
+    assert {k: (type(got[k]), got[k]) for k in scalars} == {k: (type(v), v) for k, v in scalars.items()}
 
 
 def test_flex_attention_forward_backward_use_cached_launch():
