@@ -73,6 +73,8 @@ def _fill(table): pass
 TABLE.update(a=1)
 """,
     HELPER: """
+import primus_turbo as t
+def where(): return t.__file__
 TILE = 64  # rows
 def _shift(x):
     return x + 1
@@ -293,6 +295,11 @@ def edit(name, old, new):
         (edit(f"{SHARED}/prims.py", "def", "print()\ndef"), {"conv", "race"}),
         (edit(f"{SHARED}/memory.cuh", "x[0]", "x[1]"), {"pin", "race"}),
         (edit(f"{SHARED}/component.yaml", "core", "llm"), {"conv", "pin", "race"}),
+        # A library file that uses the package as a value does not make its tests always run.
+        (
+            edit(HELPER, "import primus_turbo as t\ndef where(): return t.__file__\nTILE = 64", "TILE = 64"),
+            set(),
+        ),
     ],
 )
 def test_runs_the_tests_that_use_the_change(change, files, tests):
@@ -364,6 +371,15 @@ def test_command_line(tmp_path):
 @pytest.fixture(scope="module")
 def graph():
     return Graph(ROOT, {})
+
+
+def test_few_tests_always_run(graph):
+    causes = graph.importers[select_tests.EVERYTHING] - {CONFTEST}
+    causes = sorted(causes, key=lambda file: len(graph.dependents(file)), reverse=True)
+    assert len(graph.always) <= len(graph.tests) / 4, (
+        f"{len(graph.always)} of {len(graph.tests)} test files would run for every PR, because of the files that read "
+        f"source files or use a re-exporting package as a value: {', '.join(causes)}"
+    )
 
 
 def test_facades_only_reexport():

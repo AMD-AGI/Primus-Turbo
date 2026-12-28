@@ -358,7 +358,9 @@ class Graph:
             nodes = [n for unit in units for n in unit.nodes]
             for name, as_value in set(self.names(nodes, module, file.endswith("__init__.py"))):
                 found |= self.resolve(name, as_value)
-        if file in self.tests and re.search(READS_SOURCE, text):
+        if not file.startswith("tests/"):  # only what a test does with the whole package counts
+            found.discard(EVERYTHING)
+        elif file in self.tests and re.search(READS_SOURCE, text):
             found.add(EVERYTHING)
         found.update(*(self.ops.get(op, ()) for op in re.findall(r"\bprimus_turbo(?:::|\.)(\w+)", text)))
         if re.search(r"\bprimus_turbo_cpp_extension\b|\bprimus_turbo\.pytorch(\._C\.| import _C\b)", text):
