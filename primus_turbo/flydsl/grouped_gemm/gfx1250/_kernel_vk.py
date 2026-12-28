@@ -221,7 +221,8 @@ def _launch_grouped_bf16_variable_k(
     # fp32 accumulators, no rounding to the operand dtype. 0 = overwrite a bf16 / fp16 `arg_c`. 1 = the old C
     # comes through LDS: TDM loads of two row halves (the first during the last k-tile, into the buffer it
     # does not read), the sum staged in place over them and TDM-stored. 2 = every lane reads its fragments of
-    # the old C from global memory into registers and writes the sums back, no LDS.
+    # the old C from global memory into registers and writes the sums back, no LDS. 5 / 6 = the store of 1 / 2
+    # without the old C: `out[g] = sum` as fp32, for the first write of a step into a buffer nobody cleared.
     accum: Constexpr[int] = 0,
     # `arg_c` under `accum`. 0 = fp32, as above. 1 = the operand dtype (e.g. a bf16 main_grad): the old C is added
     # to the fp32 accumulators and the sum rounded once; with `accum` 1 a tile that fits one ring buffer comes in
@@ -489,8 +490,10 @@ def _launch_grouped_bf16_variable_k(
     EPI_OPS = (epi_chunk * m_warp) if epi_chunk > 1 else 1
     if vk_seam & 32768:
         EPI_OPS //= 2
-    if accum not in (0, 1, 2):
-        raise ValueError(f"accum must be 0, 1 or 2, got {accum}")
+    if accum not in (0, 1, 2, 5, 6):
+        raise ValueError(f"accum must be 0, 1, 2, 5 or 6, got {accum}")
+    ACC_IMPL = accum & 3  # the way C takes under `accum`: 1 = LDS and TDM, 2 = registers
+    C_LOAD = bool(accum) and not (accum & 4)  # the old C is read and added
     # The k-loop knobs (head_pipe, tdm_deal, the cluster) leave the old C alone: its early load is issued at the
     # last k-tile's head, past the last in-loop fence, by a plain TDM load. Under `persist` a 16-bit C through LDS
     # sits in the C staging slots, clear of the next tile's prefetch (C_PERSIST below), and its TDM stores read them
@@ -502,6 +505,10 @@ def _launch_grouped_bf16_variable_k(
         )
     if accum_c16 not in (0, 1, 2) or (accum_c16 and not accum):
         raise ValueError(f"accum_c16 must be 0, or 1 or 2 with accum, got {accum_c16}")
+    if accum_c16 and not C_LOAD:
+        raise ValueError(
+            "accum 5 / 6 store an fp32 C; the first write of a 16-bit C is the overwrite (accum 0)"
+        )
     if accum and persist and not (accum == 1 and accum_c16):
         raise ValueError("persist with accum needs a 16-bit C through LDS (accum 1, accum_c16)")
     CEB = EB if accum_c16 else 4  # bytes per element of C under `accum`
@@ -514,9 +521,9 @@ def _launch_grouped_bf16_variable_k(
     # A 16-bit C in two halves with three buffers or more: past the fence ahead of the last k-tile two buffers are
     # free, so both halves come in during that k-tile, and none is left to load after the k-loop.
     C_BOTH_EARLY = bool(accum_c16) and accum == 1 and not C_WHOLE and num_buffers >= 3 and not persist
-    if accum == 1 and not C_WHOLE and (m_warp != 2 or C_HALF * C_LDS_ROW > PITCH):
+    if ACC_IMPL == 1 and not C_WHOLE and (m_warp != 2 or C_HALF * C_LDS_ROW > PITCH):
         raise ValueError(
-            f"accum=1 needs m_warp=2 and half the C tile ({C_HALF * C_LDS_ROW} B) within one ring buffer "
+            f"accum={accum} needs m_warp=2 and half the C tile ({C_HALF * C_LDS_ROW} B) within one ring buffer "
             f"({PITCH} B)"
         )
     # Under `persist` part p of the old C (the whole tile, or half p) sits in ring slot p, inside the C staging
@@ -900,7 +907,7 @@ def _launch_grouped_bf16_variable_k(
                     acc = acc.to(elem_cls).to(fx.Float32)
                 return (acc + old.to(fx.Float32)).to(elem_cls)
 
-            if const_expr(accum == 1):
+            if const_expr(ACC_IMPL == 1):
                 gC8_base = fx.recast_iter(fx.Int8, arg_c)
                 ldc_b4 = ldc64 * CEB
 
@@ -2073,7 +2080,7 @@ def _launch_grouped_bf16_variable_k(
                                 _epi_store(i * warp_tile_m + (ch - 1) * EPI_ROWS, EPI_ROWS)
                 if const_expr(vk_seam & 512):
                     _async_chunk(epi_chunk - 1, 0)
-            elif const_expr(accum == 1):
+            elif const_expr(ACC_IMPL == 1):
                 if const_expr(C_PERSIST):
                     # Part p in slot p; the one in the last k-tile's slot, if any, was issued past the entry fence.
                     p_h0 = _buf_ptr(0)
@@ -2098,9 +2105,11 @@ def _launch_grouped_bf16_variable_k(
                 else:
                     # Half 0 landed during the last k-tile and the entry fence drained it. Half 1 goes into the
                     # last k-tile's buffer, free past that fence, while the waves of half 0 add theirs.
+                    # Without the old C the two buffers, both free past that fence, only stage the sums.
                     p_h0 = _buf_ptr(_slot(K_TILES))
                     p_h1 = _buf_ptr(_slot(K_TILES - 1))
-                    _c_load(p_h1, 1)
+                    if const_expr(C_LOAD):
+                        _c_load(p_h1, 1)
                     # Half 1's base is backed off by its first row, so a wave's row offsets stay the tile's.
                     c_base = (wave_m == fx.Int32(0)).select(
                         fx.Int32(_bidx(p_h0)), fx.Int32(_bidx(p_h1)) - fx.Int32(C_HALF * C_LDS_ROW)
@@ -2121,12 +2130,13 @@ def _launch_grouped_bf16_variable_k(
 
                 def _add_stage():
                     # Reads run one fragment row ahead of the adds and in-place stores that consume them.
-                    olds = _old_c(0)
+                    olds = _old_c(0) if const_expr(C_LOAD) else None
                     for wm in range_constexpr(wmma_m_rep):
-                        nxt = _old_c(wm + 1) if const_expr(wm + 1 < wmma_m_rep) else None
+                        nxt = _old_c(wm + 1) if const_expr(C_LOAD and wm + 1 < wmma_m_rep) else None
                         for wn in range_constexpr(wmma_n_rep):
-                            s = _c_sum(accs[wm * wmma_n_rep + wn], olds[wn])
-                            _llvm.store(s.ir_value(), _c_lds(wm, wn), alignment=16)
+                            acc = accs[wm * wmma_n_rep + wn]
+                            s = _c_sum(acc, olds[wn]).ir_value() if const_expr(C_LOAD) else _raw(acc)
+                            _llvm.store(s, _c_lds(wm, wn), alignment=16)
                         olds = nxt
                         rocdl.sched_barrier(0)
 
@@ -2177,7 +2187,7 @@ def _launch_grouped_bf16_variable_k(
                     _add_stage()
                     gpu.barrier()
                     _store_half(0, p_h0)
-                elif const_expr(C_BOTH_EARLY):
+                elif const_expr(C_BOTH_EARLY or not C_LOAD):
                     _add_stage()
                     gpu.barrier()
                     _store_half(0, p_h0)
@@ -2193,8 +2203,9 @@ def _launch_grouped_bf16_variable_k(
                         _add_stage()
                     gpu.barrier()
                     _store_half(1, p_h1)
-            elif const_expr(accum == 2):
-                # Each lane's fragment row is 8 contiguous elements of one C row: read, add, write back in place.
+            elif const_expr(ACC_IMPL == 2):
+                # Each lane's fragment row is 8 contiguous elements of one C row: read, add, write back in place
+                # (without the old C: written only).
                 _PTR1 = ir.Type.parse("!llvm.ptr<1>")
                 vec_c = vec8 if const_expr(accum_c16) else ir.VectorType.get([8], ir.F32Type.get())
                 c_lane = fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_c))) + (
@@ -2216,12 +2227,13 @@ def _launch_grouped_bf16_variable_k(
                     ]
 
                 # Loads run one fragment row ahead of the adds and stores that consume them.
-                olds = _old_c_glb(0)
+                olds = _old_c_glb(0) if const_expr(C_LOAD) else None
                 for wm in range_constexpr(wmma_m_rep):
-                    nxt = _old_c_glb(wm + 1) if const_expr(wm + 1 < wmma_m_rep) else None
+                    nxt = _old_c_glb(wm + 1) if const_expr(C_LOAD and wm + 1 < wmma_m_rep) else None
                     for wn in range_constexpr(wmma_n_rep):
-                        s = _c_sum(accs[wm * wmma_n_rep + wn], olds[wn])
-                        _llvm.store(s.ir_value(), _c_glb(wm, wn), alignment=16)
+                        acc = accs[wm * wmma_n_rep + wn]
+                        s = _c_sum(acc, olds[wn]).ir_value() if const_expr(C_LOAD) else _raw(acc)
+                        _llvm.store(s, _c_glb(wm, wn), alignment=16)
                     olds = nxt
                     rocdl.sched_barrier(0)
             elif const_expr(epi_chunk > 1):

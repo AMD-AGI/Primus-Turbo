@@ -40,9 +40,9 @@ cluster along M whose m tiles straddle two experts (or the end) loads B per work
 (``SCHED_B_SPANS``: multicasts it within each expert's run of them); its dead workgroups run the K loop (the
 cluster barriers) and store nothing. The routed experts' tuned configs
 (``gemm_mxfp8_heuristic``) add tile heights of 64-row multiples up to 384, a 256x384 tile (2x2 waves of
-128x192: its K step streams B in three groups past the two A halves; persistent with ``SCHED_P384``), a per-wave
-epilogue staging (``epi_priv``) with a slot ring that keeps loading across tiles (``refill_next``), and scheduling
-variants (``SCHED_*``), none of which changes what is computed.
+128x192: its K step streams B in three groups past the two A halves; persistent with ``SCHED_P384``, and for the
+wgrad with ``SCHED_VK384``), a per-wave epilogue staging (``epi_priv``) with a slot ring that keeps loading across
+tiles (``refill_next``), and scheduling variants (``SCHED_*``), none of which changes what is computed.
 """
 
 from __future__ import annotations
@@ -63,36 +63,56 @@ from flydsl.expr.typing import Vector as Vec
 from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
     DENSE,
     GROUPED_M,
+    SCHED_A1_IN_Q0,
     SCHED_ASYNC_STORES,
+    SCHED_B0_EARLY,
+    SCHED_B384_EARLY_SIGNAL,
     SCHED_B_SPANS,
     SCHED_CARRY_DECODE,
+    SCHED_CONST_SHAPE,
     SCHED_DRAIN_NO_FENCE,
+    SCHED_EPI_DECODE,
     SCHED_EPI_TDM,
     SCHED_EXPERT_GROUPS,
     SCHED_FIRST_REV_SETS_C,
     SCHED_FIRST_STEP_SETS_C,
     SCHED_GRID_SPANS,
     SCHED_HALF_GRID,
+    SCHED_HEAD_TIE,
     SCHED_IDLE_DEAD_HALVES,
     SCHED_IDLE_DEAD_WAVES,
     SCHED_KEEP_STORE_REGS,
     SCHED_MC_STD_TIMEOUT,
+    SCHED_MMA_REUSE,
     SCHED_N_FIRST,
     SCHED_NO_XDL_ARB_STALL,
     SCHED_NP_FIRST_SETS_C,
     SCHED_NT_STORES,
     SCHED_ONE_ORDER,
     SCHED_P384,
+    SCHED_P384_FIRST_SETS_C,
+    SCHED_P384_SNAKE,
     SCHED_PIN_LOADS,
     SCHED_PROLOGUE_CLUSTER,
+    SCHED_Q1_SIGNAL,
     SCHED_RING_NO_BARRIER,
+    SCHED_RING_SEEDS,
     SCHED_RING_SYNC,
+    SCHED_SB1_SEED,
     SCHED_SB_GROUPS,
+    SCHED_SEAM_DECODE,
+    SCHED_SEAM_PIPE,
+    SCHED_SEED_PAIRS,
+    SCHED_SLOT3_EARLY,
     SCHED_SPLIT_STEP,
     SCHED_STAGE_AHEAD,
     SCHED_STATIC_SLOTS,
     SCHED_TDM_COUNT,
     SCHED_TDM_STORES,
+    SCHED_VK384,
+    SCHED_VK384_LATE,
+    SCHED_WG_B0_SETS,
+    SCHED_WG_DEFER,
     VARIABLE_K,
     MXGemmConfig,
     pick_config,
@@ -116,6 +136,8 @@ CLUSTER_SYNC_REVS = 8  # a cluster barrier every this many pipeline revolutions 
 # into them; a load right after the WMMA that reads them waits for the whole matrix pipe
 B384_DEFER = 3
 B384_DEFER_S = 2
+# (SCHED_WG_DEFER) the plain 256-wide K step: the same deferral for the operand its last quadrant spans
+WG_DEFER = 3
 ON_RING = 1 << 8  # (refill_next) a flag above the slot rotation: the tile's first K steps came in on the ring
 # (SCHED_P384) a persistent 256 x 384 workgroup's LDS: per operand (A, B, SA, SB) the offsets of its three slots. Below
 # P384_TOP the next tile's first slot, its second slot's A and every scale slot, which stay live through the write-back;
@@ -129,6 +151,16 @@ P384_ROW = 192 * 2 + 16  # a staged row of a wave's 192 columns
 P384_PIECE = 32 * P384_ROW
 _WG_BARRIER = -1
 _E8M0 = (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8))
+
+
+def _mma_reuse(on, pos, n_act, n_wt, n_fast):
+    """(SCHED_MMA_REUSE) the hint of WMMA ``pos`` of a quadrant of ``n_act`` x ``n_wt`` WMMAs issued with the weight
+    fragment running fastest (``n_fast``) or the activation fragment: 1 (matrix_a_reuse) when the quadrant's next WMMA
+    reads the same weight fragment, 2 (matrix_b_reuse) the same activation fragment, else 0."""
+    if not on or pos + 1 >= n_act * n_wt:
+        return 0
+    ij = [(p // n_wt, p % n_wt) if n_fast else (p % n_act, p // n_act) for p in (pos, pos + 1)]
+    return 1 if ij[0][1] == ij[1][1] else 2 if ij[0][0] == ij[1][0] else 0
 
 
 def _tdm_group1(mask, tile0: int, tile1: int, dim0, dim1, stride, pad: int, early: bool = True):
@@ -148,6 +180,12 @@ def _tdm_group1(mask, tile0: int, tile1: int, dim0, dim1, stride, pad: int, earl
         fx.Int32(0),
         fx.Int32(0),
     ]
+
+
+def _persist_clusters(M, N, G, tile_m, tile_n, cm, cn, n_cus):
+    """(SCHED_CONST_SHAPE) the cluster count of a persistent variable-K launch, as ``_launch_gemm_mxfp8``'s grid."""
+    m_tiles, n_tiles = -(-M // tile_m), -(-N // tile_n)
+    return min(n_cus // (cm * cn), -(-m_tiles // cm) * -(-n_tiles // cn) * G)
 
 
 def _p384_bases(reach):
@@ -199,6 +237,10 @@ def _launch_gemm_mxfp8(
     epi_priv: Constexpr[bool],
     refill_next: Constexpr[bool],
     sched: Constexpr[int],
+    # (SCHED_CONST_SHAPE) the call's M, N and ldc
+    cs_m: Constexpr[int] = 0,
+    cs_n: Constexpr[int] = 0,
+    cs_ldc: Constexpr[int] = 0,
     # beta = 1 through the fp32 staging (fp32 out, or bf16 without c_early): the old C of this many store
     # iterations is loaded before their adds and stores. The loads and stores share one buffer, so the compiler
     # keeps them in program order; one at a time, every iteration waits a memory round trip.
@@ -219,11 +261,14 @@ def _launch_gemm_mxfp8(
     # 256 x 384: the waves' 128 x 192 accumulators take 768 VGPRs, so the K step holds the two A halves and streams
     # B in three groups (the B-split step); 3 slots of kpair 1 fill 247.5 KiB of LDS
     P384 = bool(sched & SCHED_P384)
+    # (SCHED_VK384) the persistent variable-K wgrad on the same tile and the same LDS plan, with static slots
+    VK384 = bool(sched & SCHED_VK384)
+    PBASE = P384 or VK384  # the 256 x 384 plan: three unevenly spaced slots, the C staging above them
     assert tile_n != 384 or (
         tile_m == 256
         and kpair == 1
         and num_buffers in (2, 3)
-        and (not persist or P384)
+        and (not persist or PBASE)
         and not out_f32
         and not beta1
         and not sched & (SCHED_SPLIT_STEP | SCHED_IDLE_DEAD_WAVES)
@@ -254,7 +299,25 @@ def _launch_gemm_mxfp8(
         and not beta1
         and not out_f32
         and kpair == 1
-        and tile_n == 256
+        and (tile_n == 256 or VK384)
+    )
+    # (SCHED_VK384) static slots, so the protected region and the C staging do not move with the tile's K step
+    # count (a runtime value under variable K); the write-back is four TDM stores a wave, so no private blocks
+    assert not VK384 or all(
+        (  # (a call: FlyDSL's BoolOp rewrite grows an n-operand `and` chain ~4^n)
+            persist,
+            epi_priv,
+            not refill_next,
+            not P384,
+            mode == VARIABLE_K,
+            (tile_m, tile_n, num_buffers, kpair) == (256, 384, 3, 1),
+            sched & SCHED_STATIC_SLOTS,
+            not sched & (SCHED_HALF_GRID | SCHED_SPLIT_STEP | SCHED_IDLE_DEAD_WAVES),
+            not sched & (SCHED_ASYNC_STORES | SCHED_TDM_STORES | SCHED_TDM_COUNT),
+            not sched & (SCHED_FIRST_STEP_SETS_C | SCHED_FIRST_REV_SETS_C),
+            not out_f32,
+            not beta1,
+        )
     )
     assert not refill_next or epi_priv
     assert not sched & SCHED_ASYNC_STORES or (epi_priv and mode == VARIABLE_K)
@@ -287,6 +350,16 @@ def _launch_gemm_mxfp8(
     G, NB, KPAIR = n_groups, num_buffers, kpair
     # (SCHED_TDM_COUNT) the TDM op between a tile's ring loads and its first refill: the previous epilogue's store
     TDM_ADJ = 1 if sched & SCHED_TDM_COUNT else 0
+    CSHAPE, RING_SEEDS = bool(sched & SCHED_CONST_SHAPE), bool(sched & SCHED_RING_SEEDS)
+    assert not CSHAPE or all(
+        (persist, epi_priv, mode == VARIABLE_K, n_groups <= 32, cs_m > 0, cs_n > 0, cs_ldc >= cs_n)
+    )
+    assert not RING_SEEDS or all((refill_next, sched & SCHED_RING_NO_BARRIER))
+    CS_NCL = (
+        _persist_clusters(cs_m, cs_n, n_groups, tile_m, tile_n, cluster_m, cluster_n, n_cus)
+        if const_expr(CSHAPE)
+        else 0
+    )
     SUPER_K = WMMA_K * KPAIR
     STG = 4 if out_f32 or (beta1 and not c_early) else 2  # bytes per staged output element
     OB = 4 if out_f32 else 2  # bytes per output element
@@ -315,7 +388,7 @@ def _launch_gemm_mxfp8(
     assert N_PRIV >= 2
     if epi_priv:
         ARENA = C_BASE + 4 * N_PRIV * PRIV_BLK
-    if P384:
+    if PBASE:
         assert STAGE == (32768, 49152, 1024, 1536) and P384_TOP + 16 * P384_PIECE == LDS_BYTES
         ARENA = LDS_BYTES
     assert ARENA <= LDS_BYTES, f"t{tile_m}x{tile_n} nb{NB} kp{KPAIR} needs {ARENA} B of LDS"
@@ -355,7 +428,43 @@ def _launch_gemm_mxfp8(
     # SB0 with B0's seed group (up to 4 B scale VGPRs live)
     SBG = bool(sched & SCHED_SB_GROUPS)
     assert not SBG or GB is not None
-    NSB0 = GB[0] // 2 - 1 if GB is not None else None  # B0's scale VGPRs in the seeds
+    # (SCHED_SB1_SEED, with SCHED_SB_GROUPS) B0's both scale VGPRs come with its seed group: the step reads neither
+    SB1S = bool(sched & SCHED_SB1_SEED)
+    assert not SB1S or SBG
+    # B0's scale VGPRs in the seeds
+    NSB0 = GB[0] // 2 if SB1S else (GB[0] // 2 - 1 if GB is not None else None)
+    # (SCHED_P384's B-split step) the next step's B0 fragment 0 and B scale VGPR 0 read early in a revolution's
+    # first steps; the slot-free signal 8 WMMAs ahead of the barrier wait, not 4; each quadrant's WMMAs snaking
+    # through its A fragments
+    B0_EARLY = bool(sched & SCHED_B0_EARLY)
+    assert not B0_EARLY or (P384 and SBG and B384_DEFER == 3)
+    EARLY_SIG = bool(sched & SCHED_B384_EARLY_SIGNAL)
+    SNAKE = bool(sched & SCHED_P384_SNAKE)
+    assert not (EARLY_SIG or SNAKE) or (P384 and B384_DEFER == 3 and half_m == 4 and GB == (4, 4, 4))
+    # (SCHED_WG_DEFER, with SCHED_WG_B0_SETS and SCHED_A1_IN_Q0; one order for every wave and K step, quadrants of
+    # 4 x 4 WMMAs) the plain K step's last quadrant B-slow, the next step's B seed groups read WG_DEFER WMMAs past the
+    # last read of the registers they take, B0's last group in a register set of its own per K-step parity, A1 read
+    # during the first quadrant; the next step's scale seeds read in pairs, the slot-free signal inside the second
+    # quadrant
+    WGD = bool(sched & SCHED_WG_DEFER)
+    assert WGD == bool(sched & SCHED_WG_B0_SETS) == bool(sched & SCHED_A1_IN_Q0)
+    assert not WGD or all(
+        (GA is None, GB is None, sched & SCHED_ONE_ORDER, not sched & SCHED_IDLE_DEAD_WAVES, UNROLL % 2 == 0)
+    )
+    SEED_PAIRS, Q1_SIG = bool(sched & SCHED_SEED_PAIRS), bool(sched & SCHED_Q1_SIGNAL)
+    assert not (WGD or SEED_PAIRS or Q1_SIG) or (WGD and half_m == half_n == 4)
+    HEAD_TIE = bool(sched & SCHED_HEAD_TIE)
+    RU = bool(sched & SCHED_MMA_REUSE)
+    assert not SNAKE or RU
+    EPI_DEC = bool(sched & SCHED_EPI_DECODE)
+    assert not EPI_DEC or all((refill_next, CSHAPE, sched & SCHED_CARRY_DECODE, sched & SCHED_TDM_STORES))
+    assert VK384 == bool(sched & SCHED_VK384_LATE)
+    # (SCHED_P384_FIRST_SETS_C) the steady loop's first revolution peeled, its first K step writing C
+    PEEL = bool(sched & SCHED_P384_FIRST_SETS_C)
+    S3E = bool(sched & SCHED_SLOT3_EARLY)
+    assert not PEEL or (P384 and S3E)
+    assert not (HEAD_TIE or S3E or sched & SCHED_SEAM_PIPE) or P384
+    assert not sched & SCHED_SEAM_DECODE or (sched & SCHED_SEAM_PIPE and S3E)
     assert not HALF_GRID or (GB is not None and not persist)
     HM_REP, HN_REP = tile_m // 2 // 16, tile_n // 4 // 16
     H_SA, H_SB = tile_m // 2 // 32, tile_n // 4 // 32
@@ -367,7 +476,7 @@ def _launch_gemm_mxfp8(
     # [K/16][16 rows][16 B]: one TDM row of SUPER_K * 16 bytes per 16 rows)
     GEO = (SUPER_K * 16, 512)
     P384_BASES = (
-        _p384_bases((m_rep * GEO[0], n_rep * GEO[0], N_SA * SUPER_K, N_SB * SUPER_K)) if P384 else None
+        _p384_bases((m_rep * GEO[0], n_rep * GEO[0], N_SA * SUPER_K, N_SB * SUPER_K)) if PBASE else None
     )
     kname = (
         f"gemm_mxfp8_gfx1250_{('dense', f'grouped{G}', f'vark{G}')[mode]}_t{tile_m}x{tile_n}_nb{NB}_kp{KPAIR}"
@@ -407,6 +516,9 @@ def _launch_gemm_mxfp8(
         lane16, kgrp = lane % 16, lane // 16
         wave_m, wave_n = wave // 2, wave % 2
         zero = fx.Int32(0)
+        k_m, k_n, k_ldc = i32_m, i32_n, i32_ldc
+        if const_expr(CSHAPE):
+            k_m, k_n, k_ldc = cs_m, cs_n, cs_ldc
 
         def _table(arg):  # an offsets table (int64 [G + 1]) as a buffer resource
             return create_buffer_resource_from_addr(fx.Int64(fx.ptrtoint(arg)), num_records_bytes=8 * (G + 1))
@@ -452,7 +564,7 @@ def _launch_gemm_mxfp8(
             k0 = (klen > zero).select(k0, zero)
             supers = (supers > zero).select(supers, fx.Int32(1))
             # (a_row0, out_row0, m_valid, blk_n, n_valid, expert, k0, klen, supers)
-            return blk_m, blk_m, i32_m - blk_m, blk_n, i32_n - blk_n, e, k0, klen, supers
+            return blk_m, blk_m, k_m - blk_m, blk_n, k_n - blk_n, e, k0, klen, supers
 
         def _gm_table():
             """grouped-M, once per workgroup: lane l of chunk c holds expert 32 c + l's first m tile (a DPP prefix sum
@@ -661,6 +773,11 @@ def _launch_gemm_mxfp8(
                 mode == GROUPED_M and cluster_m > 1 and not persist and not sched & SCHED_GRID_SPANS
             ):
                 b_mask = gm_same.select(b_mask, zero)
+        if const_expr(CSHAPE):  # (wave 0: A, 1: B, 2: A scales, 3: B scales)
+            o_ptr = (wave == 1).select(fx.Int64(fx.ptrtoint(arg_b)), fx.Int64(fx.ptrtoint(arg_a)))
+            o_ptr = (wave == 2).select(fx.Int64(fx.ptrtoint(arg_sa)), o_ptr)
+            o_ptr = (wave == 3).select(fx.Int64(fx.ptrtoint(arg_sb)), o_ptr)
+            o_mask = (wave_n == 1).select(fx.Int32(b_mask), fx.Int32(a_mask))
 
         arena = fx.SharedAllocator(static=False)
         arena.allocate(ARENA)
@@ -681,6 +798,8 @@ def _launch_gemm_mxfp8(
                 (i32_ldsa, arg_sa, a_mask),
                 (i32_ldsb, arg_sb, b_mask),
             )[w]
+            if const_expr(CSHAPE):  # (every row stride is the K argument; this wave's operand)
+                ld, mask = i32_k, o_mask
             # persistent grouped-M cluster: B multicast only where the cluster's m tiles share an expert
             if const_expr(len(dec) > 9 and w % 2 == 1):
                 if const_expr(sched & SCHED_B_SPANS):  # (the decode's bits: x positions in this y row)
@@ -700,7 +819,12 @@ def _launch_gemm_mxfp8(
                 step, total, row0 = SUPER_K, (klen + 127) // 128 * 128, blk // 32
                 rows_valid, kb = (rows_valid + 31) // 32, k0
             ext1 = (rows_valid > zero).select(rows_valid, zero)
-            addr = fx.Int64(fx.ptrtoint(ptr)) + eoff + fx.Int64(row0) * fx.Int64(ld) + fx.Int64(kb)
+            addr = (
+                (o_ptr if const_expr(CSHAPE) else fx.Int64(fx.ptrtoint(ptr)))
+                + eoff
+                + fx.Int64(row0) * fx.Int64(ld)
+                + fx.Int64(kb)
+            )
             early = not sched & SCHED_MC_STD_TIMEOUT
             g1 = _tdm_group1(mask, inner, rows, total, ext1, ld, pad, early)
             # a half K step (HALF_TAIL) of the scales: half the row, the rest of the LDS row skipped as padding, so
@@ -710,7 +834,7 @@ def _launch_gemm_mxfp8(
             g1h = (
                 _tdm_group1(mask, inner // 2, rows, total, ext1, ld, pad + inner // 2, early) if w > 1 else g1
             )
-            if const_expr(P384):
+            if const_expr(PBASE):
                 # (slots 0 and 1 in words 2 and 3, slot 2 last: the slots are not evenly spaced)
                 words = [
                     *_addr_words(addr),
@@ -726,7 +850,7 @@ def _launch_gemm_mxfp8(
             return words + [g1[0], g1[2] & fx.Int32(-65536), g1[3], g1[4], g1[5], g1h[0], g1h[3]] + tail
 
         def _desc(dec):
-            d = [zero] * (14 if const_expr(P384) else 13)
+            d = [zero] * (14 if const_expr(PBASE) else 13)
             if wave == 0:
                 d = _owner(0, dec)
             elif wave == 1:
@@ -757,21 +881,30 @@ def _launch_gemm_mxfp8(
             last_delta = (supers - 1) * t_step
             last_slot = (supers - 1) % NB
 
-            def _prepare(slot, delta):
-                if const_expr(P384):
-                    # (a constant slot; never past the last K step: the tile has a multiple of 3, at least 6. ``seam``:
-                    # the next tile's loads made in this tile's seam, from opaque copies)
-                    lo, hi = tdm_ops.add_addr_with_carry(t_lo, t_hi, delta)
+            def _prepare(slot, delta, drain_past=False):
+                if const_expr(PBASE):
+                    # (a constant slot of the three. SCHED_P384: never past the last K step, since the tile has a
+                    # multiple of 3, at least 6. SCHED_VK384: K is the expert's token count, so the last revolution's
+                    # refills and the seam's loads for a short next tile can be past it: those are a 16-byte stand-in
+                    # into this wave's P384_DUMMY bytes, one row of the last step's address without multicast, not a
+                    # re-load of that step into its slot -- the queue keeps its shape and no slot is re-written behind
+                    # a later load. ``seam``: the next tile's loads made in this tile's seam, from opaque copies)
                     lds = (t_lds, t_lds_step, d[13])[slot]
+                    total = t_total
+                    g10, g13, g14 = t_g10, t_g13, t_g14
+                    if const_expr(VK384):
+                        past = delta > last_delta
+                        delta = past.select(last_delta, delta)
+                        lds = past.select(lds0 + P384_DUMMY + wave * 16, lds)
+                        g10 = past.select(t_g10 & fx.Int32(-65536), t_g10)
+                        g13 = past.select((t_g13 & 0xFFFF) | fx.Int32(16 << 16), t_g13)
+                        g14 = past.select(fx.Int32(1), t_g14)
+                        if const_expr(k_tail):
+                            total = t_total - delta
+                            total = (total > zero).select(total, zero)
+                    lo, hi = tdm_ops.add_addr_with_carry(t_lo, t_hi, delta)
                     w0 = [fx.Int32(lo), fx.Int32(hi)]
-                    w1 = [
-                        t_g10,
-                        (t_total & 0xFFFF) << 16,
-                        ((t_total >> 16) & 0xFFFF) | t_g12_hi,
-                        t_g13,
-                        t_g14,
-                        t_g15,
-                    ]
+                    w1 = [g10, (total & 0xFFFF) << 16, ((total >> 16) & 0xFFFF) | t_g12_hi, g13, g14, t_g15]
                     if const_expr(seam):
                         return _p384_desc([1, lds, *w0], w1 + [0, 0])
                     g0 = Vec.from_elements([fx.Int32(1), lds, *w0], fx.Int32)
@@ -783,10 +916,14 @@ def _launch_gemm_mxfp8(
                 if const_expr(nxt is not None):
                     # refill_next: past the last K step, the next tile's K step (delta - supers steps) into this slot
                     d_n, to_next = nxt
-                    jn = past & to_next
-                    delta_n = delta - supers * t_step
-                    slot = jn.select(fx.Int32(slot), past.select(last_slot, fx.Int32(slot)))
-                    delta = jn.select(delta_n, past.select(last_delta, delta))
+                    jn = to_next if const_expr(drain_past) else past & to_next
+                    if const_expr(drain_past):
+                        slot = to_next.select(fx.Int32(slot), last_slot)
+                        delta = to_next.select(delta - supers * t_step, last_delta)
+                    else:
+                        delta_n = delta - supers * t_step
+                        slot = jn.select(fx.Int32(slot), past.select(last_slot, fx.Int32(slot)))
+                        delta = jn.select(delta_n, past.select(last_delta, delta))
                     a_lo, a_hi, total = (
                         jn.select(d_n[0], t_lo),
                         jn.select(d_n[1], t_hi),
@@ -867,7 +1004,7 @@ def _launch_gemm_mxfp8(
             7 base VGPRs, not one per stage and operand"""
             out = []
             for w, (lb, _) in enumerate(READS):
-                if const_expr(P384):
+                if const_expr(PBASE):
                     # (the slots' own offsets, P384_BASES; pinned: not rebuilt from the lane offsets)
                     bases = {b: _pin(_planar(b, lb)) for b in sorted({b for b, _ in P384_BASES[w]})}
                     out.append([(bases[b], disp) for b, disp in P384_BASES[w]])
@@ -895,32 +1032,60 @@ def _launch_gemm_mxfp8(
             t.store(v)
             return t
 
-        def _wmma(sel_n, sel_m):  # opsel: which half of its scale VGPR (ROW0 / ROW1) an operand's 16 rows use
+        # opsel: which half of its scale VGPR (ROW0 / ROW1) an operand's 16 rows use
+        def _wmma(sel_n, sel_m, ru=0):
             f8 = fx.Float8E4M3FN
-            op = fx.rocdl.WMMAScale(16, 16, WMMA_K, f8, f8, fx.Float32, opsel_a=sel_n, opsel_b=sel_m)
+            # (SCHED_MMA_REUSE) ru 1: matrix_a_reuse, 2: matrix_b_reuse
+            reuse = dict(reuse_a=ru == 1, reuse_b=ru == 2) if const_expr(ru) else {}
+            op = fx.rocdl.WMMAScale(16, 16, WMMA_K, f8, f8, fx.Float32, opsel_a=sel_n, opsel_b=sel_m, **reuse)
             return fx.make_mma_atom(op)
 
         wmma = [[_wmma(sel_n, sel_m) for sel_m in range_constexpr(2)] for sel_n in range_constexpr(2)]
+        wmma_ru = None  # (SCHED_MMA_REUSE) indexed by _mma_reuse's hint
+        if const_expr(RU):
+            wmma_ru = [wmma] + [
+                [[_wmma(sel_n, sel_m, r + 1) for sel_m in range_constexpr(2)] for sel_n in range_constexpr(2)]
+                for r in range_constexpr(2)
+            ]
         c_frags = [fx.make_rmem_tensor(8, fx.Float32) for _ in range_constexpr(n_acc)]
 
         c_zero = None
-        if const_expr(sched & (SCHED_FIRST_STEP_SETS_C | SCHED_NP_FIRST_SETS_C)):
+        if const_expr(PEEL or sched & (SCHED_FIRST_STEP_SETS_C | SCHED_NP_FIRST_SETS_C)):
             c_zero = fx.make_rmem_tensor(8, fx.Float32)
             c_zero.store(Vec.filled(8, 0.0, fx.Float32))
 
-        def _mma(wm, wn, act, wt, sa_k, sb_k, c0=False):
+        def _mma(wm, wn, act, wt, sa_k, sb_k, c0=False, ru=0):
             # WMMA "A" = the B fragment (N rows), "B" = the A fragment: each lane's 8 results are 8 consecutive N
             # (c0: the WMMA writes its accumulator, C = 0)
             acc = c_frags[wm * n_rep + wn]
             src = c_zero if const_expr(c0) else acc
-            fx.gemm(wmma[wn % 2][wm % 2], acc, wt, act, src, scale_a=sb_k[wn // 2], scale_b=sa_k[wm // 2])
+            fx.gemm(
+                (wmma_ru[ru] if const_expr(ru) else wmma)[wn % 2][wm % 2],
+                acc,
+                wt,
+                act,
+                src,
+                scale_a=sb_k[wn // 2],
+                scale_b=sa_k[wm // 2],
+            )
 
         seed_a = [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(half_m)]
         seed_b = [
             fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(GB[0] if GB is not None else half_n)
         ]
-        seed_sa = [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_SA)]
-        seed_sb = [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_SB)]
+        # (SCHED_WG_B0_SETS) B0's last fragment group, even / odd K steps
+        own_b = [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(2)] if const_expr(WGD) else None
+        # (SCHED_WG_DEFER) two sets, the even and the odd K steps': a step's seed reads then write neither a scale
+        # VGPR it still reads (which costs a copy) nor one its last WMMAs just read (a whole-pipe wait). UNROLL is
+        # even, so the two sets alternate across the loop's back edge too
+        seed_sa = [
+            [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_SA)]
+            for _ in range_constexpr(2 if WGD else 1)
+        ]
+        seed_sb = [
+            [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_SB)]
+            for _ in range_constexpr(2 if WGD else 1)
+        ]
 
         def _chain(d, pos, t):
             d.setdefault(pos, []).append(t)
@@ -929,6 +1094,12 @@ def _launch_gemm_mxfp8(
             # (SCHED_SB_GROUPS: between the two scale reads of a group; no instruction) LLVM does not pair them into
             # a ds_load_2addr_b32, which past slot 0 needs a base VGPR computed right before it: a whole-pipe wait
             _llvm.inline_asm(None, [], "", "~{memory}", has_side_effects=True)
+
+        def _head_tie(v):
+            """(SCHED_HEAD_TIE) ``v`` through an empty asm that writes its VGPR (tied: no instruction, no copy)."""
+            return fx.Int32(
+                _llvm.inline_asm(T.i32, [as_ir_value(fx.Int32(v))], "", "=v,0", has_side_effects=True)
+            )
 
         # epilogue store geometry: lane tid stores 16-byte chunk tid % CH of rows tid // CH + i * RPI (of each of the
         # CB column blocks of a row)
@@ -953,10 +1124,10 @@ def _launch_gemm_mxfp8(
             m_ext = (m_ext > zero).select(m_ext, zero)
             n_ext = (n_valid < tile_n).select(n_valid, fx.Int32(tile_n))
             c_addr = (
-                fx.Int64(fx.ptrtoint(arg_c)) + (fx.Int64(out_row0) * fx.Int64(i32_ldc) + fx.Int64(blk_n)) * OB
+                fx.Int64(fx.ptrtoint(arg_c)) + (fx.Int64(out_row0) * fx.Int64(k_ldc) + fx.Int64(blk_n)) * OB
             )
             if const_expr(mode == VARIABLE_K):  # out [G, M, ldc]
-                c_addr = c_addr + fx.Int64(expert) * fx.Int64(i32_m) * fx.Int64(i32_ldc) * OB
+                c_addr = c_addr + fx.Int64(expert) * fx.Int64(k_m) * fx.Int64(k_ldc) * OB
             return m_ext, n_ext, c_addr
 
         def _load_c(lds, addr, rows, ext):
@@ -996,7 +1167,7 @@ def _launch_gemm_mxfp8(
 
         p384_ad = []  # (SCHED_P384) the B-split step's read addresses, made before the tile loop
 
-        def _tile(dec, rot, nxt=None):
+        def _tile(dec, rot, nxt=None, ahead=None):
             """One output tile ``dec``: mainloop + epilogue. Persistent (``nxt`` = (next tile, whether there is
             one)): this tile's first two slots were loaded already (physical slot = logical ^ ``rot``), and the
             epilogue loads the next tile's while it stores; returns the next tile's ``rot``."""
@@ -1012,7 +1183,7 @@ def _launch_gemm_mxfp8(
                 d_next = _desc(nd)
                 pnxt = (d_next, to_next)
             _prepare, t_step, last_slot = _make_prepare(_desc(dec), supers, rot, pnxt)
-            if const_expr(P384):  # (the B-split step reads through _split_addrs)
+            if const_expr(PBASE):  # (the B-split step reads through _split_addrs)
                 addr_a, addr_b, addr_sa, addr_sb = (
                     [None] * UNROLL,
                     [None] * UNROLL,
@@ -1021,13 +1192,13 @@ def _launch_gemm_mxfp8(
                 )
             else:
                 addr_a, addr_b, addr_sa, addr_sb = _stage_addrs(rot)
-            if const_expr(not sched & SCHED_NP_FIRST_SETS_C):
+            if const_expr(not (PEEL or sched & SCHED_NP_FIRST_SETS_C)):
                 for cf in c_frags:
                     cf.store(Vec.filled(8, 0.0, fx.Float32))
 
             # (the B-split step) per operand and stage: (LDS base, displacement); SCHED_P384: made once, before the tile
             # loop (static slots), so the lanes' read offsets are not held across the K loops to rebuild them
-            if const_expr(P384):
+            if const_expr(PBASE):
                 split_ad = p384_ad[0]
             else:
                 split_ad = _split_addrs() if const_expr(GB is not None) else None
@@ -1049,16 +1220,22 @@ def _launch_gemm_mxfp8(
 
                 # (the B-split step: the scales of A0 and B0 only, a K step loads the others where they are needed,
                 # and B0's last fragment and scale VGPR itself)
-                head = [_scale(seed_sa, ad_sa, i) for i in range_constexpr(N_SA if GB is None else N_SA // 2)]
-                head += [_scale(seed_sb, ad_sb, i) for i in range_constexpr(N_SB if GB is None else NSB0)]
+                assert not WGD or parity == 0
+                sa_s, sb_s = seed_sa[stage % len(seed_sa)], seed_sb[stage % len(seed_sb)]
+                head = [_scale(sa_s, ad_sa, i) for i in range_constexpr(N_SA if GB is None else N_SA // 2)]
+                head += [_scale(sb_s, ad_sb, i) for i in range_constexpr(N_SB if GB is None else NSB0)]
                 a_th = [
                     (lambda i=i: seed_a[i].store(_load_frag(ad_a[stage][0], i, ad_a[stage][1])))
                     for i in range_constexpr(GA[0] if const_expr(GA is not None) else half_m)
                 ]
+                b_dst = seed_b[: half_n - 1] + [own_b[stage % 2]] if const_expr(WGD) else seed_b
                 b_th = [
-                    (lambda i=i: seed_b[i].store(_load_frag(ad_b[stage][0], i, ad_b[stage][1])))
+                    (lambda i=i: b_dst[i].store(_load_frag(ad_b[stage][0], i, ad_b[stage][1])))
                     for i in range_constexpr(GB[0] - 1 if GB is not None else half_n)
                 ]
+                if const_expr(WGD):
+                    # (B0's last group goes into the other parity's registers: with the early seeds)
+                    return head + a_th + b_th[-1:], b_th[:-1]
                 return (head + a_th, b_th) if parity == 0 else (head + b_th, a_th)
 
             def _stage(
@@ -1072,6 +1249,9 @@ def _launch_gemm_mxfp8(
                 fence_if=None,
                 zero_c=False,
                 extra=None,
+                tie=False,
+                s3e=None,
+                drain_past=False,
             ):
                 """One 128-wide K step: four quadrants of the wave tile, at most three fragment groups live; the
                 second-half fragments of this step and the first half of the next are read in between the WMMAs.
@@ -1080,26 +1260,33 @@ def _launch_gemm_mxfp8(
                 ``half``: only the wave's first m half (SCHED_IDLE_DEAD_HALVES). ``fence_if`` (refill_next drain,
                 SCHED_DRAIN_NO_FENCE): whether the barrier also fences the loads of the next K step (False: never,
                 the next tile's prologue does; None: always). ``zero_c``: the step's WMMAs write the accumulators
-                (the tile's first K step, SCHED_FIRST_STEP_SETS_C / SCHED_FIRST_REV_SETS_C). ``extra``
-                (SCHED_P384): loads issued past the barrier ahead of the refill."""
+                (the tile's first K step, SCHED_FIRST_STEP_SETS_C / SCHED_FIRST_REV_SETS_C /
+                SCHED_P384_FIRST_SETS_C). ``extra`` (SCHED_P384): loads issued past the barrier ahead of the refill.
+                ``tie`` (SCHED_HEAD_TIE, the B-split step): A0's first scale VGPR goes through ``_head_tie`` ahead of
+                the step's first read group. ``s3e`` (SCHED_SLOT3_EARLY, a tile's first K step): whether the step
+                loads the third slot's A / B past an extra barrier (a runtime value: the steady loop's first
+                revolution). ``drain_past`` (SCHED_EPI_DECODE, the drain): the refill is past the tile's last K step."""
                 next_stage, future_slot, boundary = (
                     (stage + 1) % UNROLL,
                     stage // KPAIR,
                     stage % KPAIR == KPAIR - 1,
                 )
+                sa_cur, sb_cur = seed_sa[stage % len(seed_sa)], seed_sb[stage % len(seed_sb)]
                 if const_expr(GB is not None):  # (the rest of the scales come in during the step)
-                    sa_k = [seed_sa[i].load()[0] for i in range_constexpr(N_SA // 2)] + [None] * (
+                    sa_k = [sa_cur[i].load()[0] for i in range_constexpr(N_SA // 2)] + [None] * (
                         N_SA - N_SA // 2
                     )
                     nsb = NSB0
-                    sb_k = [seed_sb[i].load()[0] for i in range_constexpr(nsb)] + [None] * (N_SB - nsb)
+                    sb_k = [sb_cur[i].load()[0] for i in range_constexpr(nsb)] + [None] * (N_SB - nsb)
                 else:
-                    sa_k = [seed_sa[i].load()[0] for i in range_constexpr(N_SA)]
-                    sb_k = [seed_sb[i].load()[0] for i in range_constexpr(N_SB)]
+                    sa_k = [sa_cur[i].load()[0] for i in range_constexpr(N_SA)]
+                    sb_k = [sb_cur[i].load()[0] for i in range_constexpr(N_SB)]
                 a0, b0 = seed_a, seed_b
+                if const_expr(WGD):
+                    b0 = seed_b[: half_n - 1] + [own_b[stage % 2]]
                 rocdl.sched_barrier(0)
                 refill = boundary and future_delta is not None
-                prepared = _prepare(future_slot, future_delta) if const_expr(refill) else None
+                prepared = _prepare(future_slot, future_delta, drain_past) if const_expr(refill) else None
                 n_slots = half_m * half_n
                 nxt = {}
 
@@ -1111,7 +1298,16 @@ def _launch_gemm_mxfp8(
                         i, j = (
                             (pos // len(wt), pos % len(wt)) if n_fast else (pos % len(act), pos // len(act))
                         )
-                        _mma(wm0 + i, wn0 + j, act[i], wt[j], sa_k, sb_k, zero_c)
+                        _mma(
+                            wm0 + i,
+                            wn0 + j,
+                            act[i],
+                            wt[j],
+                            sa_k,
+                            sb_k,
+                            zero_c,
+                            _mma_reuse(RU, pos, len(act), len(wt), n_fast),
+                        )
                         if const_expr(pos in produce and sched & SCHED_PIN_LOADS):
                             rocdl.sched_barrier(0)
                             for thunk in produce[pos]:
@@ -1151,12 +1347,43 @@ def _launch_gemm_mxfp8(
                         pre()
                     for pos in range_constexpr(len(act) * len(wt)):
                         i, j = pos % len(act), pos // len(act)
-                        _mma(wm0 + i, wn0 + j, act[i], wt[j], sa_k, sb_k, zero_c)
+                        if const_expr(SNAKE):
+                            # (SCHED_P384_SNAKE) every second B fragment's column runs its A fragments backwards:
+                            # the next WMMA shares the B fragment within a column (matrix_a_reuse) and the A fragment
+                            # across columns (matrix_b_reuse). The B2 quadrants' last column runs forwards, so A0's
+                            # last reads stay where the next step's A0 seed reads follow them
+                            straight_end = wn0 == GB[0] + GB[1]
+                            if const_expr(j == 1 or (j == 3 and not straight_end)):
+                                i = 3 - i
+                            ru = 1 if pos % 4 != 3 else (2 if j < 2 or (j == 2 and not straight_end) else 0)
+                            _mma(wm0 + i, wn0 + j, act[i], wt[j], sa_k, sb_k, zero_c, ru)
+                        else:
+                            _mma(
+                                wm0 + i,
+                                wn0 + j,
+                                act[i],
+                                wt[j],
+                                sa_k,
+                                sb_k,
+                                zero_c,
+                                _mma_reuse(RU, pos, len(act), len(wt), False),
+                            )
                         if const_expr(pos in produce):
                             rocdl.sched_barrier(0)
                             for thunk in produce[pos]:
                                 thunk()
                             rocdl.sched_barrier(0)
+
+                def _fence():
+                    # (s3e: the tile's first K step) the third slot's A / B load went out at the extra barrier, behind
+                    # this wave's last write-back store: one more TDM op the wait leaves in flight
+                    if const_expr(s3e is not None):
+                        if s3e:
+                            tdm_ops.tensor_wait(fence_out + 1)
+                        else:
+                            tdm_ops.tensor_wait(fence_out)
+                    else:
+                        tdm_ops.tensor_wait(fence_out)
 
                 def _sig():
                     rocdl.sched_barrier(0)
@@ -1164,10 +1391,10 @@ def _launch_gemm_mxfp8(
                     rocdl.sched_barrier(0)
                     if const_expr(boundary and has_next and more is None):
                         if const_expr(fence_if is None):
-                            tdm_ops.tensor_wait(fence_out)
+                            _fence()
                         elif const_expr(fence_if is not False):
                             if fence_if:
-                                tdm_ops.tensor_wait(fence_out)
+                                _fence()
                         rocdl.s_barrier_signal(_WG_BARRIER)
                     elif const_expr(boundary and has_next):
                         if more:
@@ -1197,13 +1424,25 @@ def _launch_gemm_mxfp8(
                 )
                 q2, q3 = {slack - 1: [_wait_refill]}, {}
                 for i, t in enumerate(early):  # Q2 after the slack, then the front of Q3 ...
-                    p = slack + i
+                    if const_expr(SEED_PAIRS):
+                        # (the 8 scale reads four at a time, A's and B's, so LLVM pairs them into
+                        # ds_load_2addr_b32; the 5 fragment groups two at a time after the next WMMAs)
+                        p = slack + (i // 4 if i < 8 else 2 + (i - 8) // 2)
+                    else:
+                        p = slack + i
                     if p < n_slots:
                         _chain(q2, p, t)
                     else:
                         _chain(q3, min(p - n_slots, n_slots - 1), t)
-                for i, t in enumerate(tail):  # ... and the last fragment group's reuse slots at the end of Q3
-                    _chain(q3, n_slots - len(tail) + i, t)
+                if const_expr(WGD):
+                    # (the last quadrant takes B's groups in turn: group i is last read at its WMMA
+                    # half_m * (i + 1) - 1, and its seed read comes WG_DEFER WMMAs on)
+                    for i, t in enumerate(tail):
+                        _chain(q3, half_m * (i + 1) - 1 + WG_DEFER, t)
+                else:
+                    for i, t in enumerate(tail):
+                        # ... and the last fragment group's reuse slots at the end of Q3
+                        _chain(q3, n_slots - len(tail) + i, t)
 
                 def fence():
                     rocdl.sched_barrier(0)
@@ -1263,7 +1502,14 @@ def _launch_gemm_mxfp8(
                     # load's hazard check that reaches the block's start waits for the whole pipe. A1's scale VGPRs
                     # one position each: two would merge into a load whose address is computed right before it)
                     s0 = DF - 1
-                    _at(s0, _sc(sb_k, 3, nsb))
+                    if const_expr(tie):  # (first at s0; the step's later WMMAs read the asm's result)
+
+                        def _tie():
+                            sa_k[0] = _head_tie(sa_k[0])
+
+                        _at(s0, _tie)
+                    if const_expr(not SB1S):
+                        _at(s0, _sc(sb_k, 3, nsb))
                     _at(s0, _fr(1, None, GB[0] - 1, GB[0] - 1))
                     for i in range_constexpr(N_SA // 2, N_SA):
                         _at(s0 + i - N_SA // 2, _sc(sa_k, 2, i))
@@ -1279,22 +1525,55 @@ def _launch_gemm_mxfp8(
                         for j in range_constexpr(GB[1 + g]):
                             _at(q0 + _end(j) + DF, _fr(1, key, j, o + j))
                     a0_end = 4 * nq + nq - half_m  # (A0 fragment i is last read at a0_end + i)
-                    _at(a0_end + DF - 4, _sig)
+                    # (SCHED_B384_EARLY_SIGNAL: past the step's last LDS read, the WMMAs up to the wait read registers
+                    # only; the new slot is still first read past the wait)
+                    _at(a0_end + DF - (8 if EARLY_SIG else 4), _sig)
                     _at(a0_end + DF, _wait_refill)
+                    # (SCHED_B0_EARLY, a steady step but a revolution's last: the next step's first WMMA needs B0's
+                    # fragment 0 and B scale VGPR 0 only, so they take A0 fragment 3's seed position and it takes
+                    # theirs; the next step reads A0 fragment 3 from its fourth WMMA)
+                    early_b0 = B0_EARLY and refill and next_stage != 0
                     for i, t in enumerate(a_seed):
-                        _at(a0_end + i + DF, t)
+                        if const_expr(early_b0 and i == 3):
+                            _at(a0_end + i + DF, head[N_SA // 2])
+                            _at(a0_end + i + DF, tail[0])
+                            _at(5 * nq + _end(0) + DF, t)
+                        else:
+                            _at(a0_end + i + DF, t)
                     # (A0's scale VGPR i: its fragments 2 i, 2 i + 1)
                     for i, t in enumerate(head[: N_SA // 2]):
                         _at(max(a0_end + 2 * i + 1 + DS, a0_end + DF), t)
                     for k, t in enumerate(head[N_SA // 2 :]):  # B0 into B2's
-                        if const_expr(SBG):  # (with B0's seed group, ahead of its fragments)
+                        if const_expr(early_b0):
+                            if const_expr(k > 0):
+                                _at(5 * nq + _end(0) + DF, t)
+                        elif const_expr(SBG):  # (with B0's seed group, ahead of its fragments)
                             if const_expr(k > 0):
                                 _at(5 * nq + _end(0) + DF, _mem_fence)
                             _at(5 * nq + _end(0) + DF, t)
                         else:
                             _at(5 * nq + _end(2 * k + 1) + DS, t)
                     for j, t in enumerate(tail):
-                        _at(5 * nq + _end(j) + DF, t)
+                        if const_expr(not early_b0 or j > 0):
+                            _at(5 * nq + _end(j) + DF, t)
+                    if const_expr(s3e is not None):
+                        # (SCHED_SLOT3_EARLY) the tile's first step, past its second quadrant
+
+                        def _slot3():
+                            # every wave's write-back stores of rounds 1 and 2 (over the third slot's A / B) done,
+                            # then the barrier: wave 1's queue is B0', s0, s1, s2, B1', s3 (B1' may stay in flight),
+                            # the others' end in s3; waves 2 and 3 loaded the third slot's scales with the first slots
+                            if s3e:
+                                if wave == 1:
+                                    tdm_ops.tensor_wait(2)
+                                else:
+                                    tdm_ops.tensor_wait(1)
+                                rocdl.s_barrier_signal(_WG_BARRIER)
+                                rocdl.s_barrier_wait(_WG_BARRIER)
+                                if wave < 2:
+                                    tdm_ops.tensor_load_2d(_prepare(2, fx.Int32(2) * t_step))
+
+                        _at(2 * nq - 1, _slot3)
                     _quad_b(0, 0, a0, b0, qs[0])
                     _quad_b(half_m, 0, nxt["a1"], b0, qs[1], pre=fence)
                     _quad_b(half_m, b1o, nxt["a1"], nxt["b1"], qs[2], pre=fence)
@@ -1332,6 +1611,18 @@ def _launch_gemm_mxfp8(
                     _sig()
                     _run_thunks(q2)
                     _quad(0, half_n, a0, nxt["b1"], q3, False, pre=fence)
+                elif const_expr(WGD):  # (as below, B0's groups one after the other in Q3)
+                    # (SCHED_A1_IN_Q0) A1's reads during Q0 past B1's (A1 does not alias this step's A0), so the
+                    # signal ahead of Q2 waits for no read of A1
+                    q0 = _mk("b", "b1")
+                    for jx, reads in _mk("a", "a1").items():
+                        _chain(q0, 8 + 2 * jx, reads[0])
+                    _quad(0, 0, a0, b0, q0, False)
+                    at_signal = {11: [_sig]} if const_expr(Q1_SIG) else {}
+                    _quad(0, half_n, a0, nxt["b1"], at_signal, True, pre=fence)
+                    before_q2 = fence if const_expr(Q1_SIG) else _sig
+                    _quad(half_m, half_n, nxt["a1"], nxt["b1"], q2, True, pre=before_q2)
+                    _quad(half_m, 0, nxt["a1"], b0, q3, False, pre=fence)
                 elif const_expr(parity == 0):  # (A0,B0) -> (A0,B1) -> (A1,B1) -> (A1,B0)
                     _quad(0, 0, a0, b0, _mk("b", "b1"), False)
                     _quad(0, half_n, a0, nxt["b1"], _mk("a", "a1"), True, pre=fence)
@@ -1363,19 +1654,34 @@ def _launch_gemm_mxfp8(
             elif const_expr(P384):
                 # (behind the first slot: five of this wave's TDM ops, see the P384 epilogue)
                 tdm_ops.tensor_wait(5)
+            elif const_expr(VK384):
+                # (through the write-back's round-2 store, see the SCHED_VK384 write-back: the first slot has landed
+                # and, past the barrier below, the third slot's LDS is free)
+                if wave == 1:
+                    tdm_ops.tensor_wait(2)
+                else:
+                    tdm_ops.tensor_wait(1)
             else:
                 tdm_ops.tensor_wait(NB - 1 + TDM_ADJ)
             if const_expr(sched & SCHED_RING_NO_BARRIER):
                 if tn_prev == zero:  # (else the last drain stage's barrier came after these loads landed)
                     gpu.barrier()
+                    if const_expr(RING_SEEDS):  # (else the last drain step of the tile before read them)
+                        for group in _seed_thunks(0):
+                            for thunk in group:
+                                thunk()
             elif const_expr(sched & SCHED_PROLOGUE_CLUSTER and use_cluster):  # (the partners enter in step)
                 cluster.cluster_barrier()
             else:
                 gpu.barrier()
+            if const_expr(VK384):
+                # (the third slot, every tile: ``_prepare`` makes a stand-in past a short tile's last K step)
+                tdm_ops.tensor_load_2d(_prepare(2, fx.Int32(2) * t_step))
             if const_expr(not HALF_GRID):
-                for group in _seed_thunks(0):
-                    for thunk in group:
-                        thunk()
+                if const_expr(not RING_SEEDS):
+                    for group in _seed_thunks(0):
+                        for thunk in group:
+                            thunk()
 
             n_full = (supers + (NB - 1)) // NB - 1
             drain = supers - n_full * NB  # 1..NB slots left after the steady revolutions
@@ -1435,9 +1741,10 @@ def _launch_gemm_mxfp8(
                 _load_c(lds0 + free_slot * PITCH + c_pre * C_ROW_B, src, tile_m - c_pre, ext)
 
             rot_n = rot
-            if const_expr(P384):
+            if const_expr(PBASE):
                 # (the next tile starts at slot 0 too; its descriptor is made past the steady loop)
-                nd, more_tiles = nxt
+                nd, more_tiles = nxt[0], nxt[1]
+                rot_n = zero
             elif const_expr(persist):
                 # the next tile: its first slot goes into the slot the epilogue does not stage in (c_early: the last
                 # K step's, after the mainloop; else the free one, at the last K step's start), its second one into
@@ -1517,8 +1824,8 @@ def _launch_gemm_mxfp8(
 
             def _steady_p384():
                 # (SCHED_P384, n_full >= 1) _run_steady(0) whose first K step's barrier is followed by the third slot's
-                # load (its LDS held the write-back before) ahead of the first slot's refill. (A peeled first
-                # revolution, as SCHED_NP_FIRST_SETS_C's, spills an accumulator in the tile loop.)
+                # load (its LDS held the write-back before) ahead of the first slot's refill (SCHED_SLOT3_EARLY: the
+                # step loads it past an extra barrier of its own)
                 for rev in range(n_full):
                     rev_delta = rev * NB * t_step
 
@@ -1527,15 +1834,42 @@ def _launch_gemm_mxfp8(
                             tdm_ops.tensor_load_2d(_prepare(2, fx.Int32(2) * t_step))
 
                     for g in range_constexpr(UNROLL):
-                        _stage(g, rev_delta + slot_delta[g], NB - 2, True, 0, extra=[_k2] if g == 0 else None)
+                        _stage(
+                            g,
+                            rev_delta + slot_delta[g],
+                            NB - 2,
+                            True,
+                            0,
+                            extra=[_k2] if g == 0 and not S3E else None,
+                            tie=HEAD_TIE and g == 0,
+                            s3e=(rev == zero) if S3E and g == 0 else None,
+                        )
                     if const_expr(use_cluster):
                         if (rev % CLUSTER_SYNC_REVS) == (CLUSTER_SYNC_REVS - 1):
                             cluster.cluster_barrier()
                 rocdl.s_wait_dscnt(0)
                 rocdl.sched_barrier(0)
 
+            def _steady_p384_peeled():
+                # (SCHED_P384_FIRST_SETS_C, n_full >= 1) _steady_p384 with its first revolution out of the loop, the
+                # tile's first K step writing C (the accumulators are not zeroed)
+                for g in range_constexpr(UNROLL):
+                    _stage(g, slot_delta[g], NB - 2, True, 0, zero_c=g == 0, s3e=True if g == 0 else None)
+                for i in range(n_full - 1):
+                    for g in range_constexpr(UNROLL):
+                        _stage(
+                            g, (i + 1) * NB * t_step + slot_delta[g], NB - 2, True, 0, tie=HEAD_TIE and g == 0
+                        )
+                    if const_expr(use_cluster):
+                        if (i % CLUSTER_SYNC_REVS) == (CLUSTER_SYNC_REVS - 2):
+                            cluster.cluster_barrier()
+                rocdl.s_wait_dscnt(0)
+                rocdl.sched_barrier(0)
+
             def _full_steady():
-                if const_expr(P384):
+                if const_expr(PEEL):
+                    _steady_p384_peeled()
+                elif const_expr(P384):
                     _steady_p384()
                 elif const_expr(sched & SCHED_NP_FIRST_SETS_C):
                     # (a tile without steady revolutions: zeroed accumulators into the drain)
@@ -1587,7 +1921,13 @@ def _launch_gemm_mxfp8(
                         # (a full drain's last step is the tile's last)
                         fi = False if const_expr(g == UNROLL - 1) else _more(g)
                     _stage(
-                        g, (n_full * NB + (g + NB)) * t_step, NB - 2 + adj, True, fence_if=fi, zero_c=zero_c
+                        g,
+                        (n_full * NB + (g + NB)) * t_step,
+                        NB - 2 + adj,
+                        True,
+                        fence_if=fi,
+                        zero_c=zero_c,
+                        drain_past=EPI_DEC,
                     )
 
                 if const_expr(sched & SCHED_FIRST_STEP_SETS_C):
@@ -1684,7 +2024,11 @@ def _launch_gemm_mxfp8(
                         for j in range_constexpr(HN_REP):
                             acc = c_frags[i * HN_REP + j]
                             fx.gemm(
-                                wmma[j % 2][i % 2],
+                                (
+                                    wmma_ru[_mma_reuse(RU, i * HN_REP + j, HM_REP, HN_REP, True)]
+                                    if const_expr(RU)
+                                    else wmma
+                                )[j % 2][i % 2],
                                 acc,
                                 bt[j],
                                 af[i],
@@ -1747,30 +2091,11 @@ def _launch_gemm_mxfp8(
             accs = [] if const_expr(HALF_GRID) else [c_frags[i].load() for i in range_constexpr(n_acc)]
             if const_expr(not HALF_GRID):
                 rocdl.s_wait_dscnt(0)
-            if const_expr(P384):
-                # every wave is past its reads of the slots: the next tile's first slot and its second slot's A / scales
-                # load (their LDS is below P384_TOP) and C stages over the rest in four rounds of one 32-row block a
-                # wave (its own rows, so no barrier between a block's staging and its TDM store) while the next tile's
-                # expert table comes in; wave 1 loads the next tile's second B slot (round 0's LDS) once every wave's
-                # round-0 store has read it. A wave's TENSORcnt across the seam, in order: wave 0 A0', A1', s0, s1, s2,
-                # s3 (the next tile's waits: its start 5, its first K step 1); wave 1 B0', s0, s1, s2, B1', s3; waves
-                # 2 and 3 as wave 0 (the next tile's descriptor is made here, past the K loop's registers)
-                gpu.barrier()
 
-                def _k01():
-                    prep_n, t_step_n, _ = _make_prepare(_desc(nd), nd[8], zero, seam=True)
-                    tdm_ops.tensor_load_2d(prep_n(0, zero))
-                    if wave != 1:
-                        tdm_ops.tensor_load_2d(prep_n(1, t_step_n))
-
-                if more_tiles:
-                    _k01()
-                rocdl.sched_barrier(0)
-                # (the lane id read here: the staging offsets are not hoisted out of the tile loop across the K loop)
-                ln = fx.Int32(
-                    _llvm.inline_asm(T.i32, [], "v_mbcnt_lo_u32_b32 $0, -1, 0", "=v", has_side_effects=True)
-                )
-                raw = _gm_table_loads(ln)
+            def _rounds(ln, policy):
+                """(SCHED_P384 / SCHED_VK384) the write-back's rounds, for lane id ``ln``: ``stage(r)`` writes the
+                wave's 32-row block r of C into its LDS from P384_TOP, ``store(r)`` sends it out by one TDM store
+                (cache policy ``policy``)."""
                 l_off = (ln & 15) * P384_ROW + (ln >> 4) * 16
                 n_cols = n_ext - wave_n * WN
                 n_cols = (n_cols < WN).select(n_cols, fx.Int32(WN))
@@ -1780,7 +2105,7 @@ def _launch_gemm_mxfp8(
                 blk0, ldc_t = _opq(lds0 + P384_TOP + wave * P384_PIECE), _opq(i32_ldc)
                 v_blk0 = l_off + _opq(P384_TOP + wave * P384_PIECE)
 
-                def _store(r):
+                def store(r):
                     r0 = wave_m * WM + 32 * r
                     ext1 = m_ext - r0
                     ext1 = (ext1 < 32).select(ext1, fx.Int32(32))
@@ -1798,7 +2123,7 @@ def _launch_gemm_mxfp8(
                         0,
                     ]
                     desc = _p384_desc([1, blk0 + 4 * r * P384_PIECE, *_addr_words(g_at)], g1)
-                    tdm_ops.tensor_store_2d(desc)
+                    tdm_ops.tensor_store_2d(desc, cache_policy=policy)
                     # (the op reads its descriptor's SGPRs after it issues: none is rewritten before it has)
                     _llvm.inline_asm(
                         None,
@@ -1808,6 +2133,53 @@ def _launch_gemm_mxfp8(
                         has_side_effects=True,
                     )
                     rocdl.sched_barrier(0)  # (one store's descriptor made at a time)
+
+                def stage(r):
+                    v_blk = v_blk0 + 4 * r * P384_PIECE
+                    for wm in range_constexpr(2 * r, 2 * r + 2):
+                        for wn in range_constexpr(n_rep):
+                            h = accs[wm * n_rep + wn].to(fx.BFloat16)
+                            at = v_blk + ((wm % 2) * 16 * P384_ROW + wn * 32)
+                            fx.ptr_store(h.bitcast(fx.Int8), base_ptr + at)
+
+                return stage, store
+
+            if const_expr(P384):
+                # every wave is past its reads of the slots: the next tile's first slot and its second slot's A /
+                # scales load (their LDS is below P384_TOP) and C stages over the rest in four rounds of one 32-row
+                # block a wave (its own rows, so no barrier between a block's staging and its TDM store) while the
+                # next tile's expert table comes in; wave 1 loads the next tile's second B slot (round 0's LDS) once
+                # every wave's round-0 store has read it. A wave's TENSORcnt across the seam, in order: wave 0 A0',
+                # A1', s0, s1, s2, s3 (the next tile's waits: its start 5, its first K step 1); wave 1 B0', s0, s1,
+                # s2, B1', s3; waves 2 and 3 as wave 0 (the next tile's descriptor is made here, past the K loop's
+                # registers). SCHED_SLOT3_EARLY: waves 2 and 3 S0', S1', S2', s0, s1, s2, s3, the same waits; waves 0
+                # and 1 load the third slot's A / B in the next tile's first K step (see _stage)
+                gpu.barrier()
+
+                def _k01():
+                    dn = _desc(nd)
+                    prep_n, t_step_n, _ = _make_prepare(dn, nd[8], zero, seam=True)
+                    k0 = prep_n(0, zero)
+                    tdm_ops.tensor_load_2d(k0)
+                    if wave != 1:
+                        tdm_ops.tensor_load_2d(prep_n(1, t_step_n))
+                    if const_expr(S3E):  # (slot 2's scale slots: below P384_TOP, never staged over)
+                        if wave >= 2:
+                            # (slot 0's GROUP1, the same words: a second seam descriptor's opaque copies cost 6 SGPR
+                            # spills on the 2 x 4 cluster)
+                            lo2, hi2 = tdm_ops.add_addr_with_carry(dn[0], dn[1], fx.Int32(2) * t_step_n)
+                            g02 = Vec.from_elements([_opq(1), dn[13], fx.Int32(lo2), fx.Int32(hi2)], fx.Int32)
+                            tdm_ops.tensor_load_2d(tdm_ops.TDMDescriptor2D(as_ir_value(g02), k0.dgroup1))
+
+                if more_tiles:
+                    _k01()
+                rocdl.sched_barrier(0)
+                # (the lane id read here: the staging offsets are not hoisted out of the tile loop across the K loop)
+                ln = fx.Int32(
+                    _llvm.inline_asm(T.i32, [], "v_mbcnt_lo_u32_b32 $0, -1, 0", "=v", has_side_effects=True)
+                )
+                raw = _gm_table_loads(ln)
+                _stage_round, _store = _rounds(ln, 0)
 
                 # (wave 1) the next tile's second B slot, its descriptor made here from opaque copies
                 def _b1():
@@ -1819,16 +2191,24 @@ def _launch_gemm_mxfp8(
                     prep_b, t_step_b, _ = _make_prepare(d1w, nd[8], zero, seam=True)
                     tdm_ops.tensor_load_2d(prep_b(1, t_step_b))
 
-                for r in range_constexpr(4):
-                    v_blk = v_blk0 + 4 * r * P384_PIECE
-                    for wm in range_constexpr(2 * r, 2 * r + 2):
-                        for wn in range_constexpr(n_rep):
-                            h = accs[wm * n_rep + wn].to(fx.BFloat16)
-                            at = v_blk + ((wm % 2) * 16 * P384_ROW + wn * 32)
-                            fx.ptr_store(h.bitcast(fx.Int8), base_ptr + at)
+                nn = None
+                if const_expr(sched & SCHED_SEAM_PIPE):
+                    # (each round's staging is 2 * n_rep DS writes: the wait leaves the next round's in flight;
+                    # SCHED_SEAM_DECODE: the decode two tiles ahead past round 2's store, from the table loads above)
+                    _stage_round(0)
+                    for r in range_constexpr(1, 4):
+                        _stage_round(r)
+                        rocdl.s_wait_dscnt(2 * n_rep)
+                        _store(r - 1)
+                        if const_expr(r == 3 and sched & SCHED_SEAM_DECODE):
+                            nn = _decode_p384(_gm_table_finish(ln, raw), nxt[2])
                     rocdl.s_wait_dscnt(0)
-                    if const_expr(r < 3):
-                        _store(r)
+                else:
+                    for r in range_constexpr(4):
+                        _stage_round(r)
+                        rocdl.s_wait_dscnt(0)
+                        if const_expr(r < 3):
+                            _store(r)
                 if wave == 1:
                     tdm_ops.tensor_wait(2)  # (its round-0 store has read the LDS)
                     rocdl.s_barrier_signal(_WG_BARRIER)
@@ -1842,7 +2222,65 @@ def _launch_gemm_mxfp8(
                     tdm_ops.tensor_wait(3)
                     rocdl.s_barrier_signal(_WG_BARRIER)
                     rocdl.s_barrier_wait(_WG_BARRIER)
+                if const_expr(nn is not None):
+                    return nn
                 return ln, raw
+            if const_expr(VK384):
+                # (SCHED_VK384) the variable-K 256 x 384 write-back on SCHED_P384's LDS plan. Past the barrier every
+                # wave is done reading the slots, so the next tile's first slot and its second slot's A / scales go
+                # out at once (their LDS is below P384_TOP, which the C staging never reaches) and C leaves the LDS in
+                # four rounds of one 32-row block a wave, its own rows, so a block's staging and its store need no
+                # barrier between them, only s_wait_dscnt. Round 0 covers the second slot's B, which wave 1 loads once
+                # every wave's round-0 store has read it; rounds 1 and 2 cover the third slot, which the next tile's
+                # prologue loads past its barrier (SCHED_VK384_LATE).
+                # A wave's TENSORcnt across the seam, in order: wave 0 A0', A1', s0, s1, s2, s3 (the prologue then
+                # waits through s2 and loads A2'); wave 1 B0', s0, s1, s2, B1', s3 (through s2, then B2'); waves 2 and
+                # 3 as wave 0 (every scale slot is below P384_TOP). Unlike SCHED_P384's, the third slot is not loaded
+                # inside the K loop: a tile's K step count is a runtime value, so a short tile has no steady
+                # revolution to hang it on. Every TDM op this wave issued before the seam finishes first (the drain's
+                # last step waits for nothing, and a short tile's K loop leaves its last loads and round-3 store to
+                # the seam); the barrier then makes that every wave's before any LDS here is written.
+                tdm_ops.tensor_wait(0)
+                gpu.barrier()
+
+                def _seam_prep(opaque):
+                    """The next tile's loads, their descriptor words made here (past the K loop's registers).
+                    ``opaque``: through SGPR copies LLVM cannot merge with the earlier loads' descriptor."""
+                    nb = nd
+                    if const_expr(opaque):
+                        nb = list(nd)
+                        for i in (3, 4, 5):  # (blk_n, n_valid, expert)
+                            nb[i] = _opq(nb[i])
+                        nb = tuple(nb)
+                    return _make_prepare(_desc(nb), nd[8], zero, seam=True)
+
+                # the first slot, and the second slot's A and scales (wave 1's B is round 0's LDS)
+                if more_tiles:
+                    prep_s, t_step_s, _ = _seam_prep(False)
+                    tdm_ops.tensor_load_2d(prep_s(0, zero))
+                    if wave != 1:
+                        tdm_ops.tensor_load_2d(prep_s(1, t_step_s))
+                rocdl.sched_barrier(0)
+                # (the lane id read here: the staging offsets are not hoisted out of the tile loop across the K loop)
+                ln = fx.Int32(
+                    _llvm.inline_asm(T.i32, [], "v_mbcnt_lo_u32_b32 $0, -1, 0", "=v", has_side_effects=True)
+                )
+                _stage_round, _store = _rounds(ln, C_NT)
+                for r in range_constexpr(4):
+                    _stage_round(r)
+                    rocdl.s_wait_dscnt(0)
+                    if const_expr(r < 3):
+                        _store(r)
+                tdm_ops.tensor_wait(2)  # (round 0's store has read the second slot's B)
+                rocdl.s_barrier_signal(_WG_BARRIER)
+                rocdl.s_barrier_wait(_WG_BARRIER)
+                if wave == 1:
+                    if more_tiles:
+                        prep_b, t_step_b, _ = _seam_prep(True)
+                        tdm_ops.tensor_load_2d(prep_b(1, t_step_b))
+                    rocdl.sched_barrier(0)
+                _store(3)
+                return rot_n
             if const_expr(epi_priv):
                 # every load of this tile has landed and every partner has read its slots: the next tile's loads
                 # go out, then each wave stages 16 rows at a time in its own block (two, alternating: a block is
@@ -1862,7 +2300,7 @@ def _launch_gemm_mxfp8(
                         _loads_next()
                 else:
                     _loads_next()
-                ldc_b = i32_ldc * OB
+                ldc_b = k_ldc * OB
                 c_res = create_buffer_resource_from_addr(c_addr, num_records_bytes=m_ext * ldc_b)
                 rr, cc = lane // 16, lane % 16  # read-back: chunk cc of the block's rows rr + 2 i
                 col = wnb + cc * EPC
@@ -1876,7 +2314,11 @@ def _launch_gemm_mxfp8(
                 elif const_expr(sched & SCHED_ASYNC_STORES):
                     rocdl.s_wait_asynccnt(0)  # the previous tile's asynchronous stores have read the blocks
                 held = []
+                nn = None
                 for wm in range_constexpr(n_sync):
+                    if const_expr(EPI_DEC and wm == 3):
+                        # (the tile after next, while three blocks' stores retire)
+                        nn = _decode_lin(_opq(ahead))
                     blk = C_BASE + (wm % 2) * PRIV_BLK
                     for wn in range_constexpr(n_rep):
                         h = accs[wm * n_rep + wn].to(fx.BFloat16)
@@ -1937,12 +2379,12 @@ def _launch_gemm_mxfp8(
                             _stage_blk(wm)
                         rocdl.s_wait_dscnt(0)
                         rows_t = N_PRIV * 16
-                        dst = c_uni + (fx.Int64(wmb + n_sync * 16) * fx.Int64(i32_ldc) + fx.Int64(wnb)) * OB
+                        dst = c_uni + (fx.Int64(wmb + n_sync * 16) * fx.Int64(k_ldc) + fx.Int64(wnb)) * OB
                         g0 = Vec.from_elements(
                             [fx.Int32(1), lds0 + own + C_BASE, *_addr_words(dst)], fx.Int32
                         )
                         g1 = _tdm_group1(
-                            0, PRIV_ROW, rows_t, fx.Int32(WN * OB), fx.Int32(rows_t), i32_ldc * OB, 0
+                            0, PRIV_ROW, rows_t, fx.Int32(WN * OB), fx.Int32(rows_t), k_ldc * OB, 0
                         )
                         g1[0] = g1[0] & fx.Int32(~(1 << 21))  # (no multicast: no early timeout)
                         desc = tdm_ops.TDMDescriptor2D(
@@ -1977,6 +2419,8 @@ def _launch_gemm_mxfp8(
                     # above does not take their registers and wait (s_wait_xcnt) for those stores to be read out
                     for x in held:
                         _llvm.call_intrinsic(None, "llvm.fake.use", [_raw(x)], [], [])
+                if const_expr(EPI_DEC):
+                    return rot_n, nn
                 return rot_n
             if const_expr(not HALF_GRID):
                 tdm_ops.tensor_wait(0)
@@ -2192,10 +2636,12 @@ def _launch_gemm_mxfp8(
             # persistent: cluster c (a workgroup without one) runs cluster tiles c, c + NC, ...; its workgroup
             # (lx, ly) takes tile (xg * cluster_m + lx, yg * cluster_n + ly) of cluster tile (xg, yg)
             c_id, n_cl = fx.Int32(bid_x) // cluster_m, fx.Int32(fx.grid_dim.x) // cluster_m
+            if const_expr(CSHAPE):  # (the launch grid's: the tile loop's stride and divisors are constants)
+                n_cl = CS_NCL
             lxp, lyp = fx.Int32(bid_x) % cluster_m, fx.Int32(bid_y)
             # cluster tiles along M and N (the entry's cluster divides the tile counts)
-            mtg = (i32_m + (tile_m - 1)) // tile_m // cluster_m
-            ntg = (i32_n + (tile_n - 1)) // tile_n // cluster_n
+            mtg = (k_m + (tile_m - 1)) // tile_m // cluster_m
+            ntg = (k_n + (tile_n - 1)) // tile_n // cluster_n
             if const_expr(mode == VARIABLE_K):  # m tile fastest, then n tile, then expert
                 n_tiles = mtg * ntg * G
 
@@ -2320,6 +2766,9 @@ def _launch_gemm_mxfp8(
                 else:
                     tdm_ops.tensor_load_2d(prep0(0, zero))
                     tdm_ops.tensor_load_2d(prep0(1, t_step0))
+                    if const_expr(S3E):  # (waves 2 and 3: slot 2's scales, as _k01 loads them)
+                        if wave >= 2:
+                            tdm_ops.tensor_load_2d(prep0(2, fx.Int32(2) * t_step0))
                     for _ in range_constexpr(4):
                         tdm_ops.tensor_load_2d(_dummy_desc())
                 # a tile's decode two iterations ahead, from the table its write-back reloads (no table VGPRs across
@@ -2327,24 +2776,50 @@ def _launch_gemm_mxfp8(
                 cur, nxt = d0[:6] + d0[9:], d1
                 for it in range(n_iter):
                     more_tiles = it + 1 < n_iter
-                    ln, raw = _tile(_full(cur), zero, (_full(nxt), more_tiles))
-                    nn = _decode_p384(
-                        _gm_table_finish(ln, raw), (it + 2 < n_iter).select(c_id + (it + 2) * n_cl, c_id)
-                    )
+                    if const_expr(sched & SCHED_SEAM_DECODE):  # (the decode inside the write-back)
+                        nn = _tile(
+                            _full(cur),
+                            zero,
+                            (_full(nxt), more_tiles, (it + 2 < n_iter).select(c_id + (it + 2) * n_cl, c_id)),
+                        )
+                    else:
+                        ln, raw = _tile(_full(cur), zero, (_full(nxt), more_tiles))
+                        nn = _decode_p384(
+                            _gm_table_finish(ln, raw), (it + 2 < n_iter).select(c_id + (it + 2) * n_cl, c_id)
+                        )
                     cur, nxt = nxt, nn
                 tdm_ops.tensor_wait(0)  # (the last stores read this workgroup's LDS)
             else:
                 n_iter = (n_tiles - c_id + (n_cl - 1)) // n_cl
-                _end_unless_lt(c_id, n_tiles)  # a cluster with no tile (uniform over it)
+                # a cluster with no tile (uniform over it; SCHED_CONST_SHAPE: n_tiles is a Python int)
+                _end_unless_lt(c_id, fx.Int32(n_tiles) if const_expr(CSHAPE) else n_tiles)
                 # (past the tables' loads: ahead of them, their scalar loads become vector loads)
                 if const_expr(sched & SCHED_NO_XDL_ARB_STALL):
                     rocdl.disable_xdl_arb_stall()
                 if const_expr(use_cluster):
                     cluster.cluster_barrier()  # every partner resident before the first multicast
+                if const_expr(VK384):
+                    # (static slots: the B-split step's read addresses are the same every tile)
+                    p384_ad.append(_split_addrs())
                 d0 = _decode_lin(c_id)
                 prep0, t_step0, _ = _make_prepare(_desc(d0), d0[8], zero)
-                for i in range_constexpr(NB):
-                    tdm_ops.tensor_load_2d(prep0(i, fx.Int32(i) * t_step0))
+                if const_expr(VK384):
+                    # (SCHED_VK384) the first tile's first two slots in a later tile's TENSORcnt order, the
+                    # write-back before it standing in as 16-byte loads, so every tile's waits mean the same thing
+                    if wave == 1:
+                        tdm_ops.tensor_load_2d(prep0(0, zero))
+                        for _ in range_constexpr(3):
+                            tdm_ops.tensor_load_2d(_dummy_desc())
+                        tdm_ops.tensor_load_2d(prep0(1, t_step0))
+                        tdm_ops.tensor_load_2d(_dummy_desc())
+                    else:
+                        tdm_ops.tensor_load_2d(prep0(0, zero))
+                        tdm_ops.tensor_load_2d(prep0(1, t_step0))
+                        for _ in range_constexpr(4):
+                            tdm_ops.tensor_load_2d(_dummy_desc())
+                else:
+                    for i in range_constexpr(NB):
+                        tdm_ops.tensor_load_2d(prep0(i, fx.Int32(i) * t_step0))
                 if const_expr(sched & SCHED_TDM_COUNT):
                     # the first tile's stand-in for a previous epilogue's store: 16 bytes of a into this wave's (still
                     # unused) C blocks, so every tile has one TDM op between its ring loads and its first refill
@@ -2363,7 +2838,15 @@ def _launch_gemm_mxfp8(
                     if wave == 3:
                         _c_pre_load(d0)
                 rot = zero
-                if const_expr(sched & SCHED_CARRY_DECODE):
+                if const_expr(EPI_DEC):  # (a tile's epilogue decodes the tile after next)
+                    cur = d0
+                    nd = _decode_lin((n_iter > 1).select(c_id + n_cl, c_id))
+                    for it in range(n_iter):
+                        more_tiles = it + 1 < n_iter
+                        ahead = (it + 2 < n_iter).select(c_id + (it + 2) * n_cl, c_id)
+                        rot, nn = _tile(cur, rot, (nd, more_tiles), ahead)
+                        cur, nd = nd, nn
+                elif const_expr(sched & SCHED_CARRY_DECODE):
                     # (the next tile's decode carried into its iteration)
                     cur = d0
                     for it in range(n_iter):
@@ -2378,7 +2861,7 @@ def _launch_gemm_mxfp8(
                         more_tiles = it + 1 < n_iter
                         nxt_tau = more_tiles.select(tau + n_cl, tau)
                         rot = _tile(_decode_lin(tau), rot, (_decode_lin(nxt_tau), more_tiles))
-                if const_expr(epi_priv and sched & SCHED_TDM_STORES):
+                if const_expr(epi_priv and (sched & SCHED_TDM_STORES or VK384)):
                     tdm_ops.tensor_wait(0)  # (the TDM stores read this workgroup's LDS)
                 elif const_expr(epi_priv and sched & SCHED_ASYNC_STORES):
                     rocdl.s_wait_asynccnt(0)  # (the stores read this workgroup's LDS)
@@ -2455,7 +2938,7 @@ def _divisor_cluster(tiles: int, c: int) -> int:
     return c
 
 
-def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1) -> tuple:
+def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1, ldc=0) -> tuple:
     """The constexpr tail of ``_launch_gemm_mxfp8`` (the compiled-kernel key) of a call. A dense cluster shrinks to
     what the tile counts divide (a workgroup wholly past M or N must not sit in a multicast group); a grouped-M one
     keeps cluster_m (the kernel multicasts B where the m tiles share an expert; past the last m tile, persistent or
@@ -2489,13 +2972,25 @@ def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1) -> tuple:
     cn = _divisor_cluster(-(-N // cfg.tile_n), cfg.cluster_n)
     c_early = bool(beta1 and not out_f32 and N % cfg.tile_n == 0 and cfg.kpair == 2)
     persist = bool(cfg.persist and not out_f32 and (c_early or not beta1))
+    # (SCHED_VK384: the persistent variable-K 256 x 384 wgrad on static slots, write-back by TDM stores)
+    vk384 = bool(
+        cfg.sched & SCHED_VK384
+        and cfg.persist
+        and cfg.epi_priv
+        and not cfg.refill_next
+        and (cfg.tile_m, cfg.tile_n, cfg.num_buffers, cfg.kpair) == (256, 384, 3, 1)
+        and cfg.sched & SCHED_STATIC_SLOTS
+        and mode == VARIABLE_K
+        and not out_f32
+        and not beta1
+    )
     ep = bool(
         cfg.epi_priv
         and mode in (VARIABLE_K, GROUPED_M)
         and persist
         and not beta1
         and cfg.kpair == 1
-        and cfg.tile_n == 256
+        and (cfg.tile_n == 256 or vk384)
     )
     if persist and (cfg.kpair == 1 or cfg.num_buffers != 2) and not ep and not p384:
         # (else the staging is a slot)
@@ -2524,8 +3019,53 @@ def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1) -> tuple:
         sched &= ~SCHED_HALF_GRID  # (the non-persistent 256 x 384 B-split step only)
     if persist and not p384 or cfg.tile_n != 384:
         sched &= ~SCHED_SB_GROUPS  # (the 256 x 384 B-split step: non-persistent or SCHED_P384)
+    if not sched & SCHED_SB_GROUPS:
+        sched &= ~SCHED_SB1_SEED  # (with SCHED_SB_GROUPS only)
+    # (the plain 256-wide K step in one order for every wave and an even count of K steps a revolution)
+    wg = SCHED_WG_DEFER | SCHED_WG_B0_SETS
+    if not (
+        sched & SCHED_ONE_ORDER
+        and not sched & (SCHED_SPLIT_STEP | SCHED_IDLE_DEAD_WAVES)
+        and (cfg.tile_m, cfg.tile_n) == (256, 256)
+        and cfg.kpair * cfg.num_buffers % 2 == 0
+    ):
+        sched &= ~(wg | SCHED_SEED_PAIRS | SCHED_A1_IN_Q0 | SCHED_Q1_SIGNAL)
     if not (p384 and persist):
-        sched &= ~SCHED_P384
+        sched &= ~(
+            SCHED_P384
+            | SCHED_HEAD_TIE
+            | SCHED_SEAM_PIPE
+            | SCHED_SEAM_DECODE
+            | SCHED_SLOT3_EARLY
+            | SCHED_B0_EARLY
+            | SCHED_B384_EARLY_SIGNAL
+            | SCHED_P384_SNAKE
+            | SCHED_P384_FIRST_SETS_C
+        )
+    if not (vk384 and persist and ep):
+        sched &= ~(SCHED_VK384 | SCHED_VK384_LATE)
+    cs = ()
+    if sched & SCHED_CONST_SHAPE and ep and mode == VARIABLE_K and G <= 32 and ldc >= N:
+        cs = (M, N, ldc)
+    else:
+        sched &= ~SCHED_CONST_SHAPE
+    if not (rn and sched & SCHED_RING_NO_BARRIER):
+        sched &= ~SCHED_RING_SEEDS
+    if sched & SCHED_VK384:  # (its write-back replaces the private blocks and their asynchronous stores)
+        sched &= ~(
+            SCHED_ASYNC_STORES
+            | SCHED_TDM_STORES
+            | SCHED_TDM_COUNT
+            | SCHED_KEEP_STORE_REGS
+            | SCHED_STAGE_AHEAD
+            | SCHED_FIRST_STEP_SETS_C
+            | SCHED_FIRST_REV_SETS_C
+            | SCHED_RING_SYNC
+            | SCHED_RING_NO_BARRIER
+            | SCHED_DRAIN_NO_FENCE
+        )
+    if not (rn and sched & SCHED_CONST_SHAPE and sched & SCHED_TDM_STORES):
+        sched &= ~SCHED_EPI_DECODE
     return (
         *cfg[:4],
         cm,
@@ -2541,6 +3081,7 @@ def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1) -> tuple:
         ep,
         rn,
         sched,
+        *cs,
     )
 
 
@@ -2677,7 +3218,7 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
         # (SCHED_P384's tiles end in slot 2 and start in slot 0: whole revolutions of the 3 slots, two at least)
         cfg = cfg._replace(persist=False, sched=cfg.sched & ~SCHED_P384)
     k_tail = mode == VARIABLE_K or K % (WMMA_K * cfg.kpair) != 0
-    const = constexprs(mode, cfg, M, N, G, k_tail, not bf16, accumulate)
+    const = constexprs(mode, cfg, M, N, G, k_tail, not bf16, accumulate, ldc=ldc)
     ints = (M, N, K, K, K, ldc, K, K)  # (a's and b's rows and the scales' 32-row groups are K bytes apart)
     ptrs = [t.data_ptr() for t in (out, a, b, sa, sb, out if g0 is None else g0, out if g1 is None else g1)]
     fn = _COMPILED.get(const)

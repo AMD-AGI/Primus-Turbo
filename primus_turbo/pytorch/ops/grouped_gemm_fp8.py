@@ -928,6 +928,12 @@ def grouped_gemm_fp8(
             "grouped_gemm_fp8 picks its backends per stage. Use a config without it, or "
             "set_grouped_gemm_backend() / PRIMUS_TURBO_GROUPED_GEMM_BACKEND."
         )
+    if config.dgrad_format is not None or config.wgrad_format is not None or config.fp4_backward is not None:
+        raise ValueError(
+            "Float8QuantConfig.dgrad_format / wgrad_format / fp4_backward (the MXFP4 backward) are read by "
+            "the dense gemm_fp8 only; grouped_gemm_fp8 would run an MXFP8 backward. Use a config without them for "
+            "the grouped layers."
+        )
 
     if group_offs is None:
         group_offs = group_offs_from_lens(group_lens)

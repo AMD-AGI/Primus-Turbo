@@ -47,11 +47,14 @@ jobs:
           extra_args: --all-files --show-diff-on-failure
 
   install-dependencies:
+    needs: unittest-scope
     # GPU runner job: for PRs, only run when a maintainer adds the 'ci:gpu'
     # label. Non-PR events (push to main, tags, manual dispatch) always run.
+    # Only unittest-pytorch-gfx942 installs what it builds.
     if: >-
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'ci:gpu')
+      needs.unittest-scope.outputs.pytorch-gfx942 == '1' &&
+      (github.event_name != 'pull_request' ||
+       contains(github.event.pull_request.labels.*.name, 'ci:gpu'))
     runs-on: turbo-torch-ut-v2602
     env:
         UCCL_COMMIT: 69a21407d261a8ff0f01f83bb0f5b35da059876d #  [rdma] Make CQ Ex flags configurable for NIC compatibility. (#689)
@@ -170,11 +173,12 @@ jobs:
         run: rm -rf "${TMPDIR}"
 
   unittest-pytorch-gfx942:
-    needs: [code-lint, install-dependencies]
+    needs: [code-lint, unittest-scope, install-dependencies]
     # GPU runner job: gated on the 'ci:gpu' label for PRs (see install-dependencies).
     if: >-
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'ci:gpu')
+      needs.unittest-scope.outputs.pytorch-gfx942 == '1' &&
+      (github.event_name != 'pull_request' ||
+       contains(github.event.pull_request.labels.*.name, 'ci:gpu'))
     runs-on: turbo-torch-ut-v2608 # launch in the container turbo_torch_github_runner_v2608 based on the image rocm/primus:v26.8
     env:
       PRIMUS_TURBO_WORKDIR: /apps/tas/0_public/primus_turbo_ci/actions-runner-torch
@@ -183,6 +187,9 @@ jobs:
       TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
       # The inductor cache stays where it was (the default follows TMPDIR), so later jobs reuse it.
       TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor_root
+      # Extensions of earlier builds, on the container's local disk (.github/scripts/build_cache.sh). A new
+      # image comes with a new container, so its entries go with the old one.
+      BUILD_CACHE_DIR: /root/.cache/primus-turbo-build
     steps:
       - *stop-leftover-processes
       - name: Create the job's temporary directory
@@ -244,25 +251,28 @@ jobs:
           rm -rf "${SITE_PACKAGES}/aiter" "${SITE_PACKAGES}/aiter_meta"
           pip3 install -r requirements.txt
           pip3 install "amd-aiter @ git+https://github.com/ROCm/aiter.git@${AITER_VERSION}"
-          GPU_ARCHS="gfx942;gfx950" PRIMUS_TURBO_FRAMEWORK="PYTORCH" pip3 install --no-build-isolation -e ".[pytorch]" -v
+          GPU_ARCHS="gfx942;gfx950" PRIMUS_TURBO_FRAMEWORK="PYTORCH" bash .github/scripts/build_cache.sh \
+            pip3 install --no-build-isolation -e ".[pytorch]" -v
       - name: Prepare coverage environment
         run: |
           # Enable coverage in test subprocesses (spawned by distributed tests)
           # and clear stale data files left over from retried/previous runs.
           echo "COVERAGE_PROCESS_START=$(pwd)/pyproject.toml" >> $GITHUB_ENV
           SITE_PACKAGES=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
-          echo "import coverage; coverage.process_startup()" > "${SITE_PACKAGES}/coverage_subprocess.pth"
+          cp tools/ci/coverage_subprocess.py "${SITE_PACKAGES}/"
+          echo "import coverage_subprocess" > "${SITE_PACKAGES}/coverage_subprocess.pth"
           rm -f .coverage .coverage.*
       - name: Run single-GPU tests (parallel)
         uses: nick-fields/retry@v3
         with:
           timeout_minutes: 135
           max_attempts: 2
-          # use timeout to terminate pytest and its workers on timeout
+          # use timeout to terminate pytest and its workers on timeout; the second attempt runs only the
+          # tests that failed when the first ran them all (run_pytest.py)
           command: >
             timeout -k 60s 130m
             bash -lc
-            "exec pytest -v tests/pytorch -n 8 --dist worksteal --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
+            "exec python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --timeout=600 --timeout-method=thread --max-worker-restart=8 --store-triton-picks --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Run deterministic tests (parallel)
@@ -274,7 +284,7 @@ jobs:
           command: >
             timeout -k 60s 55m
             bash -lc
-            "exec pytest -v tests/pytorch -n 8 --dist worksteal --deterministic-only --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
+            "exec python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --deterministic-only --timeout=600 --timeout-method=thread --max-worker-restart=8 --store-triton-picks --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append"
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Run distributed tests
@@ -282,7 +292,7 @@ jobs:
         with:
           timeout_minutes: 60
           max_attempts: 2
-          command: pytest -v tests/pytorch --dist-only --timeout=600 --timeout-method=thread --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
+          command: python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} --dist-only --timeout=600 --timeout-method=thread --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Combine and stage coverage data
@@ -363,37 +373,55 @@ jobs:
               { echo "::error::${lib} has no ${arch} code object"; exit 1; }
           done
 
-  gfx950-scope:
+  unittest-scope:
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
     outputs:
-      run: ${{ steps.scope.outputs.run }}
-      jax: ${{ steps.scope.outputs.jax }}
+      pytorch-gfx942: ${{ steps.scope.outputs.pytorch-gfx942 }}
+      pytorch-gfx950: ${{ steps.scope.outputs.pytorch-gfx950 }}
+      jax-gfx942: ${{ steps.scope.outputs.jax-gfx942 }}
+      jax-gfx950: ${{ steps.scope.outputs.jax-gfx950 }}
+      pytorch-tests: ${{ steps.scope.outputs.pytorch-tests }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # a PR is checked out merged into its base branch, which is then HEAD^1
       - id: scope
         env:
           GH_TOKEN: ${{ github.token }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
-          # A PR that changes only docs, benchmarks, other workflows, gfx942-only kernels or the other
-          # framework skips that framework's gfx950 job; anything else, or a failed lookup, runs it.
-          run=1
-          jax=1
-          if [[ "${{ github.event_name }}" == "pull_request" ]] &&
-            files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename') &&
-            [[ -n "${files}" ]]; then
-            skip='\.md$|^docs/|^agent/|^\.cursor/|^benchmark/|^\.github/(?!workflows/ci\.yaml$|scripts/)|_gfx942\.(cu|hip)$'
-            grep -qvP "${skip}|^(csrc|primus_turbo|tests)/jax/" <<< "${files}" || run=0
-            grep -qvP "${skip}|^(csrc|primus_turbo|tests)/pytorch/" <<< "${files}" || jax=0
+          # A PR that changes only docs, benchmarks, other workflows, kernels of the other architecture or the
+          # other framework skips a unit test job; anything else, or a failed lookup, runs it. A renamed file
+          # counts under both names.
+          files=
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)') || files=
           fi
-          echo "run=${run}" >> "$GITHUB_OUTPUT"
-          echo "jax=${jax}" >> "$GITHUB_OUTPUT"
+          skip='\.md$|^docs/|^agent/|^\.cursor/|^benchmark/|^\.github/(?!workflows/ci\.yaml$|scripts/)'
+          scope() { # <job> <paths only other jobs test>
+            local run=1
+            [[ -z ${files} ]] || grep -qvP "${skip}|$2" <<< "${files}" || run=0
+            echo "$1=${run}" | tee -a "$GITHUB_OUTPUT"
+          }
+          # The gfx950 jobs skip fork PRs, whose gfx950 kernels the gfx942 jobs then at least build.
+          gfx950='_gfx950\.(cu|hip)$'
+          [[ ${HEAD_REPO} == "${{ github.repository }}" ]] || gfx950='(?!)'
+          scope pytorch-gfx942 "${gfx950}|^(csrc|primus_turbo|tests)/jax/"
+          scope pytorch-gfx950 '_gfx942\.(cu|hip)$|^(csrc|primus_turbo|tests)/jax/'
+          scope jax-gfx942 "${gfx950}|^(csrc|primus_turbo|tests)/pytorch/"
+          scope jax-gfx950 '_gfx942\.(cu|hip)$|^(csrc|primus_turbo|tests)/pytorch/'
+          # The PyTorch jobs run the test files that use what changed; no changed files, or an error, is all.
+          tests=$(grep -vP "${skip}|^(csrc|primus_turbo|tests)/jax/" <<< "${files}" | python3 tools/ci/select_tests.py HEAD^1) || tests=
+          echo "pytorch-tests=${tests:-tests/pytorch}" >> "$GITHUB_OUTPUT"
 
   unittest-pytorch-gfx950:
-    needs: [code-lint, gfx950-scope]
+    needs: [code-lint, unittest-scope]
     # GPU job: gated on the 'ci:gpu' label for PRs; fork PRs get no SAFE_API_KEY and skip it.
     if: >-
-      needs.gfx950-scope.outputs.run == '1' &&
+      needs.unittest-scope.outputs.pytorch-gfx950 == '1' &&
       (github.event_name != 'pull_request' ||
        (contains(github.event.pull_request.labels.*.name, 'ci:gpu') &&
         github.event.pull_request.head.repo.full_name == github.repository))
@@ -407,6 +435,9 @@ jobs:
       GPU_WORKSPACES: ${{ vars.SAFE_GPU_WORKSPACES }}
       QUEUE_MINUTES: 3
       IMAGE: harbor.global.primus-safe.amd.com/sync/rocm/primus:v26.8
+      # Extensions of earlier builds (.github/scripts/build_cache.sh), on the storage the runner pods share;
+      # RUNNER_TEMP is emptied for every job.
+      BUILD_CACHE_DIR: /mnt/ceph/github-runners/_cache-turbo/build
     steps:
       - run: echo "🎉 Begin Primus-Turbo PyTorch Framework Unit Test (gfx950)."
       - name: Clean stale submodule checkout
@@ -426,7 +457,8 @@ jobs:
           echo "${image_site}" > "$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")/image.pth"
           pip3 install -r requirements.txt
           # Editable, so the extensions are built into the source tree the tests import.
-          GPU_ARCHS="gfx950" PRIMUS_TURBO_FRAMEWORK="PYTORCH" pip3 install --no-build-isolation -e ".[pytorch]" -v
+          GPU_ARCHS="gfx950" PRIMUS_TURBO_FRAMEWORK="PYTORCH" bash .github/scripts/build_cache.sh \
+            pip3 install --no-build-isolation -e ".[pytorch]" -v
           # The GPU workload installs these instead of Primus-Turbo itself.
           python3 -c 'from importlib.metadata import requires; print("\n".join(r for r in requires("primus-turbo") if "extra ==" not in r))' > turbo-requirements.txt
       # The GPU steps run in order on one MI355X workload, submitted by the first of them.
@@ -467,7 +499,8 @@ jobs:
           # Enable coverage in test subprocesses (spawned by distributed tests).
           echo "COVERAGE_PROCESS_START=${PWD}/pyproject.toml" >> "$SAFE_ENV"
           SITE_PACKAGES=$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
-          echo "import coverage; coverage.process_startup()" > "${SITE_PACKAGES}/coverage_subprocess.pth"
+          cp tools/ci/coverage_subprocess.py "${SITE_PACKAGES}/"
+          echo "import coverage_subprocess" > "${SITE_PACKAGES}/coverage_subprocess.pth"
       # timeout ends the command on the workload before the retry gives up on the step.
       - name: Run single-GPU tests (parallel)
         uses: nick-fields/retry@v3
@@ -478,8 +511,8 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 130m pytest -v tests/pytorch -n 8 --dist worksteal --timeout=600
-            --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO --cov=primus_turbo --cov-branch
+            'timeout -k 60s 130m python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --timeout=600
+            --timeout-method=thread --max-worker-restart=8 --store-triton-picks --log-cli-level=INFO --cov=primus_turbo --cov-branch
             --cov-append'
       - name: Run deterministic tests (parallel)
         uses: nick-fields/retry@v3
@@ -490,8 +523,8 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 55m pytest -v tests/pytorch -n 8 --dist worksteal --deterministic-only
-            --timeout=600 --timeout-method=thread --max-worker-restart=8 --log-cli-level=INFO
+            'timeout -k 60s 55m python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} -n 8 --dist worksteal --deterministic-only
+            --timeout=600 --timeout-method=thread --max-worker-restart=8 --store-triton-picks --log-cli-level=INFO
             --cov=primus_turbo --cov-branch --cov-append'
       - name: Run distributed tests
         uses: nick-fields/retry@v3
@@ -502,7 +535,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 55m pytest -v tests/pytorch --dist-only --timeout=600 --timeout-method=thread
+            'timeout -k 60s 55m python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.pytorch-tests }} --dist-only --timeout=600 --timeout-method=thread
             --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
       - name: Combine and stage coverage data
         if: ${{ !cancelled() && steps.gpu.outcome == 'success' }}
@@ -532,17 +565,20 @@ jobs:
           if-no-files-found: warn
 
   unittest-jax-gfx942:
-    needs: code-lint
+    needs: [code-lint, unittest-scope]
     # GPU runner job: gated on the 'ci:gpu' label for PRs (see install-dependencies).
     if: >-
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'ci:gpu')
+      needs.unittest-scope.outputs.jax-gfx942 == '1' &&
+      (github.event_name != 'pull_request' ||
+       contains(github.event.pull_request.labels.*.name, 'ci:gpu'))
     runs-on: turbo-jax-ut-v2608 # launch in the container turbo_jax_github_runner_v2608 based on the image rocm/jax-training:maxtext-v26.8
     env:
       PRIMUS_TURBO_WORKDIR: /apps/tas/0_public/primus_turbo_ci/actions-runner-jax
       # Temporary files of this job go to a directory of its own on the container's local disk, removed at
       # the end; nothing else empties /tmp in this long-lived container. RUNNER_TEMP is on the shared /apps.
       TMPDIR: /tmp/ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+      # As in unittest-pytorch-gfx942.
+      BUILD_CACHE_DIR: /root/.cache/primus-turbo-build
     steps:
       - *stop-leftover-processes
       - name: Create the job's temporary directory
@@ -589,7 +625,8 @@ jobs:
           fi
           unset AITER_ASM_DIR
           pip3 install -r requirements.txt
-          GPU_ARCHS="gfx942;gfx950" PRIMUS_TURBO_FRAMEWORK="JAX" pip3 install --no-build-isolation -e ".[jax]" -v
+          GPU_ARCHS="gfx942;gfx950" PRIMUS_TURBO_FRAMEWORK="JAX" bash .github/scripts/build_cache.sh \
+            pip3 install --no-build-isolation -e ".[jax]" -v
       - name: Prepare coverage environment
         run: |
           # Enable coverage in test subprocesses (spawned by distributed tests)
@@ -607,7 +644,7 @@ jobs:
         with:
           timeout_minutes: 60
           max_attempts: 2
-          command: pytest -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
+          command: python3 tools/ci/run_pytest.py -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       # Keep in-process multi-GPU tests and distributed/per-process tests in
@@ -620,7 +657,7 @@ jobs:
         with:
           timeout_minutes: 30
           max_attempts: 2
-          command: pytest -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
+          command: python3 tools/ci/run_pytest.py -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Run distributed tests
@@ -628,7 +665,7 @@ jobs:
         with:
           timeout_minutes: 30
           max_attempts: 2
-          command: pytest -v tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
+          command: python3 tools/ci/run_pytest.py -v tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Combine and stage coverage data
@@ -648,10 +685,10 @@ jobs:
         run: rm -rf "${TMPDIR}"
 
   unittest-jax-gfx950:
-    needs: [code-lint, gfx950-scope]
+    needs: [code-lint, unittest-scope]
     # GPU job: gated on the 'ci:gpu' label for PRs; fork PRs get no SAFE_API_KEY and skip it.
     if: >-
-      needs.gfx950-scope.outputs.jax == '1' &&
+      needs.unittest-scope.outputs.jax-gfx950 == '1' &&
       (github.event_name != 'pull_request' ||
        (contains(github.event.pull_request.labels.*.name, 'ci:gpu') &&
         github.event.pull_request.head.repo.full_name == github.repository))
@@ -664,6 +701,8 @@ jobs:
       QUEUE_MINUTES: 3
       IMAGE: harbor.global.primus-safe.amd.com/sync/rocm/jax-training:maxtext-v26.8
       WORKLOAD_PREFIX: turbo-ci-jax
+      # As in unittest-pytorch-gfx950.
+      BUILD_CACHE_DIR: /mnt/ceph/github-runners/_cache-turbo/build
     steps:
       - run: echo "🎉 Begin Primus-Turbo JAX Framework Unit-Test (gfx950)."
       - name: Clean stale submodule checkout
@@ -683,7 +722,8 @@ jobs:
           echo "${image_site}" > "$(python3 -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")/image.pth"
           pip3 install -r requirements.txt
           # Editable, so the extensions are built into the source tree the tests import.
-          GPU_ARCHS="gfx950" PRIMUS_TURBO_FRAMEWORK="JAX" pip3 install --no-build-isolation -e ".[jax]" -v
+          GPU_ARCHS="gfx950" PRIMUS_TURBO_FRAMEWORK="JAX" bash .github/scripts/build_cache.sh \
+            pip3 install --no-build-isolation -e ".[jax]" -v
           # The GPU workload installs these instead of Primus-Turbo itself.
           python3 -c 'from importlib.metadata import requires; print("\n".join(r for r in requires("primus-turbo") if "extra ==" not in r))' > turbo-requirements.txt
           # The workload imports the tree through a .pth file; JAX loads the plugin only through the
@@ -738,7 +778,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 55m pytest -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal
+            'timeout -k 60s 55m python3 tools/ci/run_pytest.py -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal
             -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO
             --cov=primus_turbo --cov-branch --cov-append'
       # In-process multi-GPU tests and the per-process MP tests stay in separate pytest invocations;
@@ -752,7 +792,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 25m pytest -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py
+            'timeout -k 60s 25m python3 tools/ci/run_pytest.py -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py
             --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true
             --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
       - name: Run distributed tests
@@ -764,7 +804,7 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 25m pytest -v tests/jax/lax/test_mp_dispatch_combine.py --timeout=600
+            'timeout -k 60s 25m python3 tools/ci/run_pytest.py -v tests/jax/lax/test_mp_dispatch_combine.py --timeout=600
             --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true
             --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
       - name: Combine and stage coverage data

@@ -170,6 +170,29 @@ def test_muse_spark_expert_wgrads_into_bf16_main_grad(flydsl_grouped_gemm):
         assert (got.float() - ref).abs().sum() <= (sep.float() - ref).abs().sum() * 1.001
 
 
+def test_muse_spark_expert_wgrads_merged(flydsl_grouped_gemm, first_write, monkeypatch):
+    """``PRIMUS_TURBO_WGRAD_ACCUM_MERGE=2`` under a consumer that announces two writes per step: fc2's wgrad of
+    the first micro-batch is held, and one GEMM over both micro-batches' rows then stores their sum."""
+    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_MERGE", "2")
+    w = _expert_weights()[1]
+    w.main_grad.fill_(float("nan"))
+    ref = torch.zeros(w.shape, device="cuda")
+    first_write.begin_step(writes_per_step=MICRO_BATCHES)
+    for mb in range(MICRO_BATCHES):
+        assert w.main_grad.isnan().all(), "written before the step's last micro-batch"
+        g = torch.Generator(device="cuda").manual_seed(1000 + mb)
+        lens, offs = _routing(mb)
+        act = torch.randn(int(offs[-1]), FFN, device="cuda", generator=g).to(torch.bfloat16)
+        dy = torch.randn(int(offs[-1]), LATENT, device="cuda", generator=g).to(torch.bfloat16)
+        # without group_offs: the merged wgrad needs the offsets grouped_gemm derives from the lengths
+        y = pt.ops.grouped_gemm(
+            act.requires_grad_(), w, lens, trans_b=True, fuse_bgrad_accum_pattern="megatron"
+        )
+        y.backward(dy)
+        ref += _fp32_wgrad(dy, act.detach(), offs)
+    assert _max_rel_err(w.main_grad, ref) < 1e-5
+
+
 CASES = [
     # (OUT_M, OUT_N, rows per expert)
     pytest.param(2 * FFN, LATENT, None, id="muse_fc1"),  # None: the Muse Spark top-8 routing above
@@ -246,6 +269,76 @@ def test_tdm_and_reg_agree(out_m, out_n, counts):
         _accumulate(a, b, offs, lens, out, impl)
         outs.append(out)
     assert torch.equal(outs[0], outs[1])
+
+
+FIRST_WRITE_CASES = CASES[:2] + [
+    pytest.param(LATENT, FFN, [1024, 0] * (NUM_EXPERTS // 2), id="muse_fc2_empty_experts"),
+]
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("out_m, out_n, counts", FIRST_WRITE_CASES)
+def test_first_write_reads_nothing_of_out(out_m, out_n, counts, impl):
+    """``accumulate=2`` over NaNs leaves, bit for bit, what ``accumulate=1`` leaves in a zeroed ``out``: the
+    same sums, and zeros for the experts with no row."""
+    a, b, lens, offs, _ = _problem(out_m, out_n, counts)
+    shape = (lens.numel(), out_m, out_n)
+    added = torch.zeros(shape, device="cuda")
+    _accumulate(a, b, offs, lens, added, impl)
+    stored = torch.full(shape, float("nan"), device="cuda")
+    _vk().grouped_gemm_bf16_variable_k_flydsl_kernel(
+        a, b, offs, masked_k=lens, out=stored, accumulate=2, accum_impl=impl
+    )
+    assert torch.equal(stored, added)
+
+
+def test_backend_stores_the_first_write_of_a_step(first_write):
+    """After the consumer's ``begin_step`` the first write a caller allows replaces an fp32 ``out``, whatever it
+    held, and is logged as a first-write slice; the next one accumulates. Without a consumer, or without the
+    caller's ``allow_overwrite``, every write accumulates."""
+    from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
+        GroupedGEMMVariableKFlyDSLBackend as backend,
+    )
+
+    x, dy, lens, offs, _ = _problem(LATENT, LATENT, None)
+    kw = dict(trans_a=True, trans_b=False, trans_c=True, num_cu=None, inplace_add_to_out=True)
+
+    def write(out, **extra):
+        backend.execute(x, dy, lens, offs, **kw, out=out, **extra)
+
+    once = torch.zeros(NUM_EXPERTS, LATENT, LATENT, device="cuda")
+    write(once)
+    twice = once.clone()
+    write(twice)
+    out = torch.full_like(once, float("nan"))
+    write(out, allow_overwrite=True)  # no consumer: added to the NaNs
+    first_write.begin_step()
+    write(out)  # not allowed by the caller: added again
+    assert out.isnan().all()
+    write(out, allow_overwrite=True)
+    assert torch.equal(out, once)
+    write(out, allow_overwrite=True)
+    assert torch.equal(out, twice)
+    first_write.begin_step()
+    assert (out.data_ptr(), out.numel(), out.dtype) in first_write.first_write_slices()
+
+
+def test_only_a_pinned_backend_may_store(flydsl_grouped_gemm, monkeypatch):
+    """The dispatcher's own choice (default, fallback or tuned) can change between the writes of one ``out``, and
+    the first-write rule does not see a write by a backend that only adds: the caller's ``allow_overwrite``
+    reaches a pinned backend alone."""
+    from primus_turbo.pytorch.kernels.grouped_gemm import grouped_gemm_impl as impl
+
+    allowed = []
+    stub = classmethod(lambda cls, *choices, **kw: allowed.append(kw["allow_overwrite"]))
+    monkeypatch.setattr(impl.GroupedGEMMVariableKKernelDispatcher, "dispatch", stub)
+    x, dy, lens, offs, _ = _problem(LATENT, LATENT, None)
+    out = torch.zeros(NUM_EXPERTS, LATENT, LATENT, device="cuda")
+    write = (x, dy, lens, offs, True, False, True, None, BackendType.TRITON.value, out)
+    impl.grouped_gemm_variable_k_accum_impl(*write, allow_overwrite=True)
+    monkeypatch.setattr(GlobalBackendManager, "_grouped_gemm_backend", {})  # nothing pinned
+    impl.grouped_gemm_variable_k_accum_impl(*write, allow_overwrite=True)
+    assert allowed == [True, False]
 
 
 @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
@@ -366,6 +459,9 @@ def test_refuses_what_it_cannot_add_into():
     # without accumulate the overwrite epilogue stores bf16, so an fp32 out would get reinterpreted bits
     with pytest.raises(ValueError, match="operands' dtype"):
         run(a, b, offs, masked_k=lens, out=f32(1, 512, 512))
+    # the first write of a step (accumulate=2) stores fp32; a 16-bit out has the plain overwrite for it
+    with pytest.raises(ValueError, match="accumulate=2"):
+        run(a, b, offs, masked_k=lens, out=f32(1, 512, 512).to(torch.bfloat16), accumulate=2)
     a, b, lens, offs, _ = _problem(512, 320, [300])
     for dtype in (torch.float32, torch.bfloat16):
         with pytest.raises(ValueError, match="whole output tiles"):

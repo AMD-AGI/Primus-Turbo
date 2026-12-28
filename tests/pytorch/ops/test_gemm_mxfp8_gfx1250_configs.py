@@ -6,7 +6,7 @@
 
 """Config selection of the gfx1250 MXFP8 routed-expert GEMMs (``pick_grouped_config``), host only: the measured
 Kimi K3.1 Pro and MiniMax-M3 configs serve their six expert GEMMs by rows per expert (Kimi at any expert count,
-MiniMax up to 1536 rows with at most 32 local experts), and every other call keeps the rule's pick."""
+MiniMax up to 3072 rows with at most 32 local experts), and every other call keeps the rule's pick."""
 
 import pytest
 
@@ -23,6 +23,7 @@ RULE_ABOVE_1536 = {(3584, 6144), (3584, 3072), (3072, 3584)}  # grouped-M fc1 dg
 MM_G = 32  # MiniMax-M3's local experts
 MM_FC1, MM_FC2 = (6144, 6144), (6144, 3072)  # (N_out, K_in)
 MM_ROWS = (512, 1024, 2048)  # rows per expert at micro-batch 1 / 2 / 4
+MM_LAST = 3072  # the MiniMax table's last row bound
 # the tabled expert linears: id -> (local experts, (N_out, K_in), rows per expert)
 TABLED = {
     f"{model}-{proj}-{rows}": (g, n_k, rows)
@@ -37,10 +38,10 @@ TABLED = {
 
 def _served(g, mode, N, K, rows):
     """Whether the table serves a tabled expert GEMM call at ``rows`` routed rows per expert (``g``: its measured
-    expert count): MiniMax's up to 1536 rows; Kimi's at any rows, but its grouped-M fc1 dgrad and fc2 fwd / dgrad
+    expert count): MiniMax's up to 3072 rows; Kimi's at any rows, but its grouped-M fc1 dgrad and fc2 fwd / dgrad
     only up to 1536."""
     if g == MM_G:
-        return rows <= 1536
+        return rows <= MM_LAST
     return not (mode == GROUPED_M and rows > 1536 and (N, K) in RULE_ABOVE_1536)
 
 
@@ -66,7 +67,7 @@ def _rule(mode, N, K, bf16, M):
 @pytest.mark.parametrize("g, proj, rows", TABLED.values(), ids=TABLED)
 def test_tabled_linears_take_the_table(g, proj, rows):
     """Each tabled expert GEMM into bf16 without accumulation takes its measured config, the same one for the least
-    and the most padding, and not the rule's (except the calls the rule serves: MiniMax at 2048 rows)."""
+    and the most padding, and not the rule's."""
     calls = _calls(*proj, rows, g)
     for i, (mode, N, K, M) in enumerate(calls[:3]):
         cfg = pick_grouped_config(mode, N, K, True, M, G=g)
@@ -98,7 +99,7 @@ def test_table_any_expert_count(g, proj, rows):
 
 
 @pytest.mark.parametrize("g", [33, 64, 128, 256])
-@pytest.mark.parametrize("rows", [256, 512, 1024])
+@pytest.mark.parametrize("rows", [256, 512, 1024, 2048])
 def test_minimax_up_to_32_experts(g, rows):
     """MiniMax's entries serve at most 32 local experts (their persistent 256 x 384 tiles run with no more): with
     more (e.g. 128 at 256 rows per expert on one GPU) every MiniMax call takes the rule's pick, at row counts the
@@ -109,13 +110,13 @@ def test_minimax_up_to_32_experts(g, rows):
             assert pick_grouped_config(mode, N, K, True, M, G=g) == _rule(mode, N, K, True, M)
 
 
-# Other models' expert linears, and MiniMax-M3's above 1536 rows per expert or with 128 local experts (N_out, K_in,
+# Other models' expert linears, and MiniMax-M3's above 3072 rows per expert or with 128 local experts (N_out, K_in,
 # local experts, rows per expert): the table must not serve them
 OTHERS = [
     (4096, 7168, 32, 2048),  # DeepSeek-V3
     (7168, 2048, 32, 2048),
-    (6144, 6144, 32, 2048),  # MiniMax-M3, 2048 rows
-    (6144, 3072, 32, 2048),
+    (6144, 6144, 32, 4096),  # MiniMax-M3, 4096 rows
+    (6144, 3072, 32, 4096),
     (6144, 6144, 128, 256),  # MiniMax-M3 on one GPU
     (6144, 3072, 128, 256),
     (4096, 4096, 32, 1536),  # DeepSeek-V4-flash
@@ -143,11 +144,11 @@ BOUNDS = {
     "kimi-fc2-dgrad": ((GROUPED_M, FC2[1], FC2[0]), G, (384, 768, 1536)),
     "kimi-fc1-wgrad": ((VARIABLE_K, *FC1), G, (512, 768)),  # out [G, 6144, 3584]
     "kimi-fc2-wgrad": ((VARIABLE_K, *FC2), G, (512, 1536)),  # out [G, 3584, 3072]
-    "minimax-fc1-fwd-dgrad": ((GROUPED_M, *MM_FC1), MM_G, (768, 1536)),
-    "minimax-fc2-fwd": ((GROUPED_M, *MM_FC2), MM_G, (768, 1536)),
-    "minimax-fc2-dgrad": ((GROUPED_M, MM_FC2[1], MM_FC2[0]), MM_G, (768, 1536)),
-    "minimax-fc1-wgrad": ((VARIABLE_K, *MM_FC1), MM_G, (768, 1536)),  # out [G, 6144, 6144]
-    "minimax-fc2-wgrad": ((VARIABLE_K, *MM_FC2), MM_G, (768, 1536)),  # out [G, 6144, 3072]
+    "minimax-fc1-fwd-dgrad": ((GROUPED_M, *MM_FC1), MM_G, (768, 1536, MM_LAST)),
+    "minimax-fc2-fwd": ((GROUPED_M, *MM_FC2), MM_G, (768, 1536, MM_LAST)),
+    "minimax-fc2-dgrad": ((GROUPED_M, MM_FC2[1], MM_FC2[0]), MM_G, (768, 1536, MM_LAST)),
+    "minimax-fc1-wgrad": ((VARIABLE_K, *MM_FC1), MM_G, (768, 1536, MM_LAST)),  # out [G, 6144, 6144]
+    "minimax-fc2-wgrad": ((VARIABLE_K, *MM_FC2), MM_G, (768, 1536, MM_LAST)),  # out [G, 6144, 3072]
 }
 
 
@@ -156,7 +157,8 @@ def test_row_bounds(gemm, g, bounds):
     """The entry changes at the row bounds and nowhere else. Kimi: one 192-row pair of tiles or one 320-row tile per
     expert up to 384 rows, two 320-row tiles up to 768, four in 4 x 4 clusters up to 1536; the wgrad's 3-K-step
     tiles up to 512 tokens per expert, then its peeled first revolution (fc1: up to 768, then 4 slots; fc2: up to
-    1536). MiniMax: the 512-row entries up to 768 rows, the 1024-row entries up to 1536, the rule's pick above."""
+    1536). MiniMax: the 512-row entries up to 768 rows, the 1024-row entries up to 1536, the 2048-row entries up to
+    3072, the rule's pick above."""
 
     def pick(rows):
         mode, a, b = gemm
@@ -164,6 +166,6 @@ def test_row_bounds(gemm, g, bounds):
             return pick_grouped_config(mode, a, b, True, g * rows, G=g)
         return pick_grouped_config(mode, b, g * rows, True, a, G=g)
 
-    picks = [pick(r) for r in range(1, 2048)]
-    changes = [r + 1 for r in range(1, 2047) if picks[r] != picks[r - 1]]
+    picks = [pick(r) for r in range(1, 2 * MM_LAST)]
+    changes = [r + 1 for r in range(1, len(picks)) if picks[r] != picks[r - 1]]
     assert changes == [b + 1 for b in bounds]

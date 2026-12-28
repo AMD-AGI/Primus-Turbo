@@ -6,6 +6,7 @@
 
 import torch
 
+from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendEntry,
@@ -914,9 +915,19 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
             )
 
             operands = (lhs, lhs_scales, rhs, rhs_scales, group_offs)
-            acc = dict(out_dtype=out.dtype, out=out, accumulate=True) if inplace_add_to_out else {}
+            # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's slice
+            # becomes zero) without reading it back; the later ones accumulate.
+            overwrite = inplace_add_to_out and grad_ownership.first_write_stores(
+                out, kwargs.get("allow_overwrite", False)
+            )
+            acc = dict(out_dtype=out.dtype, out=out, accumulate=not overwrite) if inplace_add_to_out else {}
             acc.setdefault("out_dtype", out_dtype)
-            return grouped_gemm_mxfp8_variable_k_gfx1250(*operands, **acc)
+            result = grouped_gemm_mxfp8_variable_k_gfx1250(*operands, **acc)
+            if overwrite:
+                # Recorded at the producer, after the launch: the consumer skips clearing only
+                # the slices that were really replaced.
+                grad_ownership.record_overwrite(out, first_write=True)
+            return result
 
         beta = 1.0 if inplace_add_to_out else 0.0
         accum_out = out if inplace_add_to_out else None
@@ -1123,11 +1134,18 @@ def grouped_gemm_fp8_variable_k_accum_impl(
     maybe_pre_sync: bool = False,
     m_real: int | None = None,
     n_real: int | None = None,
+    allow_overwrite: bool = False,
 ) -> None:
     """Variable-K grouped FP8 GEMM that accumulates into ``out`` instead of returning.
 
     Computes ``out += A^T @ B`` per group, folding the accumulation into the GEMM
-    epilogue (beta=1)
+    epilogue (beta=1).
+
+    When the expert-wgrad caller opts in (``allow_overwrite``) and
+    ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, gfx1250's MXFP8 kernel replaces an fp32
+    ``out`` (beta=0) on the first write of a step and accumulates on the later ones; that
+    write is recorded for Primus's selective gradient-buffer clear (``core.grad_ownership``).
+    The other backends keep beta=1, and none of them takes the operand layout of that kernel.
     """
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
     user_backend_choice = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
@@ -1151,6 +1169,7 @@ def grouped_gemm_fp8_variable_k_accum_impl(
         out=out,
         m_real=m_real,
         n_real=n_real,
+        allow_overwrite=allow_overwrite,
     )
 
     disp = GroupedGEMMFP8VariableKKernelDispatcher
@@ -1161,7 +1180,8 @@ def grouped_gemm_fp8_variable_k_accum_impl(
         # quarter of the wgrad, so build it only when the backend is not picked yet.
         and disp._cache.get(disp.make_key(**kwargs)) is None
     ):
-        disp.tune(**{**kwargs, "out": torch.zeros_like(out)})
+        # The tuner's launches go to a scratch: they accumulate, and never count as a write of ``out``.
+        disp.tune(**{**kwargs, "out": torch.zeros_like(out), "allow_overwrite": False})
 
     GroupedGEMMFP8VariableKKernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
 
@@ -1185,6 +1205,7 @@ def grouped_gemm_fp8_variable_k_accum_impl_meta(
     maybe_pre_sync: bool = False,
     m_real: int | None = None,
     n_real: int | None = None,
+    allow_overwrite: bool = False,
 ) -> None:
     assert a.dim() == 2, f"a must be 2D, got {a.shape}"
     assert b.dim() == 2, f"b must be 2D, got {b.shape}"

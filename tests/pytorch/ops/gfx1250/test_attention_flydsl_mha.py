@@ -39,7 +39,8 @@ from primus_turbo.pytorch.kernels.attention.attention_impl import (
     resolve_flash_attn_backend,
 )
 from primus_turbo.pytorch.ops import flash_attn_func
-from tests.pytorch.test_utils import compute_snr, pinned_backend_takes
+from tests.pytorch.ops.attention_helper import pinned_backend_takes
+from tests.pytorch.test_utils import compute_snr
 
 _PKG = "primus_turbo.flydsl.attention.gfx1250.mha"
 

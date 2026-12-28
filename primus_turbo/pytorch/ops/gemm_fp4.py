@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 
 import torch
 
@@ -68,6 +68,13 @@ def _fp4_recipes(preshuffle: bool, gradient_sr: bool) -> dict:
 _FP4_RECIPES = {(p, sr): _fp4_recipes(p, sr) for p in (False, True) for sr in (False, True)}
 
 
+def _fp4_gemm_backend(config: Float4QuantConfig) -> int:
+    """The ``BackendType`` value ``gemm_fp4``'s GEMMs try first: ``config.default_backend``, else AITER
+    for preshuffled operands and HIPBLASLT otherwise."""
+    builtin = BackendType.AITER if config.use_preshuffle else BackendType.HIPBLASLT
+    return (config.default_backend or builtin).value
+
+
 def _bgrad_gemm_fp4_impl_wrapper(
     a: torch.Tensor,
     a_scale_inv: torch.Tensor,
@@ -110,6 +117,85 @@ def _bgrad_gemm_fp4_impl_wrapper(
     gemm_fp4_accum_impl(*inputs, out=out, **options)
 
     return _get_dummy_wgrad(out.shape, out_dtype)
+
+
+def _fp4_mx_backward(
+    grad_out: torch.Tensor,
+    a_col: torch.Tensor,
+    a_col_scale: torch.Tensor,
+    b_col: torch.Tensor,
+    b_col_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+    config: Float4QuantConfig,
+    need_a: bool = True,
+    need_b: bool = True,
+    fuse_bgrad_accum: bool = False,
+    main_grad: Optional[torch.Tensor] = None,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """The MXFP4 backward shared by ``gemm_fp4`` and the MXFP8-forward / MXFP4-backward path of ``gemm_fp8``.
+
+    ``a_col`` / ``b_col`` (and their scales) are the column copies the forward saved, quantized with
+    ``_FP4_RECIPES[...]["a_t"]`` / ``["b_t"]``. ``grad_out`` is quantized once (rows plain, columns with the
+    RHT, stochastic rounding with ``config.use_gradient_sr``); dgrad runs when ``need_a``, wgrad when
+    ``need_b``. Returns ``(grad_a, grad_b)``, ``None`` for a gradient that is not needed.
+    """
+    grad_out_dtype = FP4GemmMXFunction.get_fp4_dtype(config.format)
+
+    grad_out = grad_out.view(grad_out.shape[0], -1).contiguous()
+
+    preshuffle = config.use_preshuffle
+    default_backend = _fp4_gemm_backend(config)
+    recipes = _FP4_RECIPES[(preshuffle, bool(config.use_gradient_sr))]
+
+    g_row, g_row_scale, g_col, g_col_scale = quantize_fp4_with_trans(
+        grad_out,
+        grad_out_dtype,
+        config.granularity,
+        block_size=config.block_size,
+        scaling_recipe=recipes["g"],
+        scaling_recipe_for_trans=recipes["g_t"],
+        scale_rounding_mode=config.scale_rounding_mode,
+    )
+
+    grad_a = grad_b = None
+
+    if need_a:
+        # NOTE: convert NN layout to NT layout because MXFP4 only supports NT layout on hipblaslt.
+        grad_a = gemm_fp4_impl(
+            g_row,
+            g_row_scale,
+            False,
+            b_col,
+            b_col_scale,
+            True,
+            out_dtype,
+            False,
+            granularity=config.granularity.value,
+            default_backend=default_backend,
+            preshuffled=preshuffle,
+            allow_narrow_n_tile=not config.use_contention_aware_launch,
+        )
+
+    if need_b:
+        # NOTE: convert TN layout to NT layout because MXFP4 only supports NT layout on hipblaslt.
+        grad_b = _bgrad_gemm_fp4_impl_wrapper(
+            g_col,
+            g_col_scale,
+            False,
+            a_col,
+            a_col_scale,
+            True,
+            out_dtype,
+            False,
+            granularity=config.granularity.value,
+            default_backend=default_backend,
+            preshuffled=preshuffle,
+            allow_narrow_n_tile=not config.use_contention_aware_launch,
+            inplace_add_to_out=fuse_bgrad_accum,
+            out=main_grad,
+        )
+
+    return grad_a, grad_b
 
 
 class FP4GemmMXFunction(torch.autograd.Function):
@@ -216,7 +302,7 @@ class FP4GemmMXFunction(torch.autograd.Function):
             out_dtype,
             False,
             granularity=config.granularity.value,
-            default_backend=(BackendType.AITER if preshuffle else BackendType.HIPBLASLT).value,
+            default_backend=_fp4_gemm_backend(config),
             preshuffled=preshuffle,
             allow_narrow_n_tile=not config.use_contention_aware_launch,
         )
@@ -235,60 +321,19 @@ class FP4GemmMXFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         a_col, a_col_scale, b_col, b_col_scale = ctx.saved_tensors
-        grad_out_dtype = FP4GemmMXFunction.get_fp4_dtype(
-            ctx.config.format,
-        )
 
-        grad_out = grad_out.view(grad_out.shape[0], -1).contiguous()
-
-        preshuffle = ctx.config.use_preshuffle
-        default_backend = (BackendType.AITER if preshuffle else BackendType.HIPBLASLT).value
-
-        recipes = _FP4_RECIPES[(preshuffle, bool(ctx.config.use_gradient_sr))]
-        grad_out_scaling_recipe, grad_out_t_scaling_recipe = recipes["g"], recipes["g_t"]
-
-        g_row, g_row_scale, g_col, g_col_scale = quantize_fp4_with_trans(
+        grad_a, grad_b = _fp4_mx_backward(
             grad_out,
-            grad_out_dtype,
-            ctx.config.granularity,
-            block_size=ctx.config.block_size,
-            scaling_recipe=grad_out_scaling_recipe,
-            scaling_recipe_for_trans=grad_out_t_scaling_recipe,
-            scale_rounding_mode=ctx.config.scale_rounding_mode,
-        )
-
-        # NOTE: convert NN layout to NT layout because MXFP4 only supports NT layout on hipblaslt.
-        grad_a = gemm_fp4_impl(
-            g_row,
-            g_row_scale,
-            False,
-            b_col,
-            b_col_scale,
-            True,
-            ctx.out_dtype,
-            False,
-            granularity=ctx.config.granularity.value,
-            default_backend=default_backend,
-            preshuffled=preshuffle,
-            allow_narrow_n_tile=not ctx.config.use_contention_aware_launch,
-        )
-
-        # NOTE: convert TN layout to NT layout because MXFP4 only supports NT layout on hipblaslt.
-        grad_b = _bgrad_gemm_fp4_impl_wrapper(
-            g_col,
-            g_col_scale,
-            False,
             a_col,
             a_col_scale,
-            True,
+            b_col,
+            b_col_scale,
             ctx.out_dtype,
-            False,
-            granularity=ctx.config.granularity.value,
-            default_backend=default_backend,
-            preshuffled=preshuffle,
-            inplace_add_to_out=ctx.fuse_bgrad_accum,
-            out=ctx.main_grad,
-            allow_narrow_n_tile=not ctx.config.use_contention_aware_launch,
+            ctx.config,
+            need_a=ctx.needs_input_grad[0],
+            need_b=ctx.needs_input_grad[1],
+            fuse_bgrad_accum=ctx.fuse_bgrad_accum,
+            main_grad=ctx.main_grad,
         )
 
         return (

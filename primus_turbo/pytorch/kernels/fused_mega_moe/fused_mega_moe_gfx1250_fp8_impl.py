@@ -99,12 +99,15 @@ def glu_form(activation) -> dict:
 def _weights(w: torch.Tensor) -> tuple:
     """``(W, its scales, Wᵀ, its scales)`` of an expert weight ``[E, N, K]`` in the GEMM layout (32x32 blocks, packed
     scales, 16x16 codes: the grouped path's ``MX_W``), refreshed once per optimizer step
-    (``advance_weight_generation``)."""
+    (``advance_weight_generation``): the first step's call allocates the four tensors, every later one requantizes
+    into them (``quant_mxfp8``'s ``into``; ``check`` keeps the shape on whole blocks)."""
     from primus_turbo.pytorch.core.low_precision import MXFP8_BLOCK_SIZE, ScalingGranularity
     from primus_turbo.pytorch.ops.quantization import quantize_fp8_with_trans
     from primus_turbo.pytorch.ops.utils import MX_W
 
-    def prep(t):
+    def prep(t, into=None):
+        if into is not None:  # the layout ``quantize_fp8_with_trans`` asks for with ``MX_W`` on both copies
+            return Q.quant_mxfp8(t, torch.float8_e4m3fn, MX_W.use_2d_block, layout=_LAYOUT, into=into)
         return quantize_fp8_with_trans(
             t,
             torch.float8_e4m3fn,
@@ -114,7 +117,7 @@ def _weights(w: torch.Tensor) -> tuple:
             scaling_recipe_for_trans=MX_W,
         )
 
-    return _version_keyed_weight_prep(w, "_mega_mx1250_prep", prep)
+    return _version_keyed_weight_prep(w, "_mega_mx1250_prep", prep, in_place=True)
 
 
 def _send(t: torch.Tensor, handle: DispatchHandle, cols: bool = True) -> tuple:
