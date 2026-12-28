@@ -112,6 +112,37 @@ iteration (one all-reduce), skips the optimizer step if it is set and calls `zer
 Environment: `HSA_ENABLE_SDMA=0`; the gfx1250 queue registry's `PRIMUS_TURBO_ZERO_SDMA_*` (lanes,
 active queues, queues per engine, watchdog) in [env.md](../env.md).
 
+### Beside the expert GEMMs
+
+When ZeroEP runs on its own stream beside the expert grouped GEMMs (one micro-batch's dispatch or
+combine beside another's experts), call `turbo.ops.grouped_gemm` with `schedule="work_steal"`. The
+default static schedule gives each GEMM workgroup a fixed share of the tiles, one workgroup per CU. A
+workgroup that ZeroEP's kernels delay at launch keeps its share, so the GEMM ends only after ZeroEP's
+whole wait and combine chain has drained. Under work stealing the workgroups that are running take
+those tiles.
+
+One MoE layer (hidden 7168, 256 experts, top-8, FFN 2048, Turbo grouped GEMMs through the Triton
+backend) runs two micro-batches per step, forward and backward, on 4x MI455X with EP4. ZeroEP runs on
+one stream and the router and experts on another. Each step has fresh routing (the routings of
+[Performance against DeepEP](#performance-against-deepep)). µs per step: median of 20 steps, rank
+max, median of three runs.
+
+| Tokens per rank | Routing | `static` | `work_steal` |
+| ---: | :--- | ---: | ---: |
+| 4096 | uniform | 24549 | 24546 (-0.0%) |
+| 4096 | router | 23424 | 23528 (+0.4%) |
+| 4096 | hot | 25552 | 24676 (-3.4%) |
+| 8192 | uniform | 39872 | 39288 (-1.5%) |
+| 8192 | router | 36843 | 36486 (-1.0%) |
+| 8192 | hot | 42759 | 41092 (-3.9%) |
+
+The geomean is 1.6% faster, and 0.7% faster with both micro-batches on one stream, so the schedule can
+stay on without overlap.
+
+The work-stealing tile counter is one per device, so all `work_steal` grouped GEMMs have to run on one
+stream. Autograd runs each backward GEMM on its forward GEMM's stream, so it is enough that the experts
+run on one stream. `work_steal` also requires `num_cu=None`.
+
 ### Performance against DeepEP
 
 Hidden 7168, 256 experts, top-8, bf16, `HSA_ENABLE_SDMA=0`;
