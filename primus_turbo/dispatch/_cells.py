@@ -257,10 +257,11 @@ def _named(known: dict, takes: Dict[str, list], form: tuple) -> bool:
 
 @functools.lru_cache(maxsize=None)
 def _harness_takes(operator: str, harness: str) -> Dict[str, tuple]:
-    """The ``TAKES`` of a harness, read from its source; ``{}`` for one that defines none."""
+    """The ``TAKES`` of a contract (``kernels/<operator>/contracts/<harness>.py``), read from its source; ``{}`` for one
+    that defines none."""
     from primus_turbo.kernels import _cell as cells
 
-    constants, _ = cells.harness_constants(cells.PACKAGE_ROOT, operator, harness)
+    constants, _ = cells.contract_constants(cells.PACKAGE_ROOT, operator, harness)
     return (constants or {}).get("TAKES") or {}
 
 

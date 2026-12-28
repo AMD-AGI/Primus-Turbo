@@ -505,19 +505,28 @@ def test_recorded_results_are_json_lines(tmp_path):
     ]
 
 
+CONTRACT = '''"""The words of a contract."""
+FIELDS = ("m", "n", "k")
+LAYOUTS = {"NT": {"a": ("m", "k"), "b": ("n", "k")}, "NN": {"a": ("m", "k"), "b": ("k", "n")}}
+PRECISIONS = ("bf16", "fp16")
+'''
 HARNESS = '''
 """A harness."""
 import math
 
-FIELDS = ("m", "n", "k")
-LAYOUTS = {"NT": {"a": ("m", "k"), "b": ("n", "k")}, "NN": {"a": ("m", "k"), "b": ("k", "n")}}
-PRECISIONS = ("bf16", "fp16")
 TOLERANCE = {"bf16": {"rtol": 1 / 128}}
 '''
 
 
+def _contract(tmp_path, words=CONTRACT, harness=HARNESS, operator="gemm", name="gemm"):
+    """The words of a contract in ``contracts/<name>.py``, and its harness unless ``harness`` is None."""
+    _write(tmp_path, f"kernels/{operator}/contracts/{name}.py", words)
+    if harness is not None:
+        _write(tmp_path, f"kernels/{operator}/_harness/{name}.py", harness)
+
+
 def test_cells_follow_the_harness_of_their_operator(tmp_path):
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", HARNESS)
+    _contract(tmp_path)
     make_cell(tmp_path, "gemm/gfx950/a", precision=["bf16", "fp16"])
     make_cell(tmp_path, "gemm/gfx950/b", layout="NN")
     assert kernels.check(tmp_path) == []
@@ -530,25 +539,23 @@ def test_cells_follow_the_harness_of_their_operator(tmp_path):
     make_cell(tmp_path, "gemm/gfx950/e", layout=None)
     make_cell(tmp_path, "gemm/gfx950/f", precision=["bf16", "fp8"])
     assert kernels.check(tmp_path) == [
-        "gemm/gfx950/c: shapes use the fields ['cols', 'inner', 'rows'], but kernels/gemm/_harness/gemm.py defines ['k', 'm', 'n']",
-        "gemm/gfx950/d: layout must be one of ['NT', 'NN'] (kernels/gemm/_harness/gemm.py), not 'TT'",
-        "gemm/gfx950/e: layout must be one of ['NT', 'NN'] (kernels/gemm/_harness/gemm.py), not None",
-        "gemm/gfx950/f: precision fp8 is not one kernels/gemm/_harness/gemm.py defines (['bf16', 'fp16']); extend the harness first",
+        "gemm/gfx950/c: shapes use the fields ['cols', 'inner', 'rows'], but kernels/gemm/contracts/gemm.py defines ['k', 'm', 'n']",
+        "gemm/gfx950/d: layout must be one of ['NT', 'NN'] (kernels/gemm/contracts/gemm.py), not 'TT'",
+        "gemm/gfx950/e: layout must be one of ['NT', 'NN'] (kernels/gemm/contracts/gemm.py), not None",
+        "gemm/gfx950/f: precision fp8 is not one kernels/gemm/contracts/gemm.py defines (['bf16', 'fp16']); extend the contract first",
     ]
 
 
 def test_the_harness_replaces_the_majority_rule_and_only_for_its_operator(tmp_path):
-    _write(
-        tmp_path, "kernels/gemm/_harness/gemm.py", 'FIELDS = ("m", "n", "k")\n'
-    )  # no LAYOUTS, no PRECISIONS: not held to any
+    _contract(tmp_path, 'FIELDS = ("m", "n", "k")\n', None)  # no LAYOUTS, no PRECISIONS: not held to any
     make_cell(tmp_path, "gemm/gfx950/a", shapes=[{"rows": 1, "cols": 1}], layout=None, precision="fp8")
     make_cell(tmp_path, "gemm/gfx950/b", shapes=[{"rows": 1, "cols": 1}], layout=None)
     make_cell(tmp_path, "gemm/gfx950/c", layout="whatever")
     make_cell(tmp_path, "moe/gfx950/x", shapes=[{"tokens": 1, "experts": 8}])
     make_cell(tmp_path, "moe/gfx950/y", shapes=[{"tokens": 1, "groups": 8}])
     assert kernels.check(tmp_path) == [
-        "gemm/gfx950/a: shapes use the fields ['cols', 'rows'], but kernels/gemm/_harness/gemm.py defines ['k', 'm', 'n']",
-        "gemm/gfx950/b: shapes use the fields ['cols', 'rows'], but kernels/gemm/_harness/gemm.py defines ['k', 'm', 'n']",
+        "gemm/gfx950/a: shapes use the fields ['cols', 'rows'], but kernels/gemm/contracts/gemm.py defines ['k', 'm', 'n']",
+        "gemm/gfx950/b: shapes use the fields ['cols', 'rows'], but kernels/gemm/contracts/gemm.py defines ['k', 'm', 'n']",
         "moe/gfx950/y: shapes use the fields ['groups', 'tokens'], but the Cells of operator moe use "
         "['experts', 'tokens'] (as moe/gfx950/x)",
     ]
@@ -557,44 +564,73 @@ def test_the_harness_replaces_the_majority_rule_and_only_for_its_operator(tmp_pa
 @pytest.mark.parametrize(
     "source, error",
     [
-        ("def f(:\n", "kernels/gemm/_harness/gemm.py: cannot be parsed (SyntaxError)"),
+        ("def f(:\n", "kernels/gemm/contracts/gemm.py: cannot be parsed (SyntaxError: invalid syntax"),
         (
             "LAYOUTS = {'NT': 1}\n",
-            "kernels/gemm/_harness/gemm.py: a harness states the operator's shape fields as a literal FIELDS",
+            "kernels/gemm/contracts/gemm.py: a contract states the operator's shape fields as a literal FIELDS",
         ),
-        ("FIELDS = tuple('mnk')\n", "kernels/gemm/_harness/gemm.py: FIELDS must be a literal"),
-        ("FIELDS = ()\n", "kernels/gemm/_harness/gemm.py: FIELDS must be a nonempty literal of names"),
-        ("FIELDS = ('m', 2)\n", "kernels/gemm/_harness/gemm.py: FIELDS must be a nonempty literal of names"),
+        ("FIELDS = tuple('mnk')\n", "kernels/gemm/contracts/gemm.py: FIELDS must be a literal"),
+        ("FIELDS = ()\n", "kernels/gemm/contracts/gemm.py: FIELDS must be a nonempty literal of names"),
+        ("FIELDS = ('m', 2)\n", "kernels/gemm/contracts/gemm.py: FIELDS must be a nonempty literal of names"),
         (
             "FIELDS = ('m', 'n', 'k')\nPRECISIONS = 'bf16'\n",
-            "kernels/gemm/_harness/gemm.py: PRECISIONS must be a nonempty literal",
+            "kernels/gemm/contracts/gemm.py: PRECISIONS must be a nonempty literal",
+        ),
+        (
+            "import math\nFIELDS = ('m', 'n', 'k')\n",
+            "kernels/gemm/contracts/gemm.py: the words of a contract are a docstring and literals of",
+        ),
+        (
+            "FIELDS = ('m', 'n', 'k')\nLIMIT = 4096\n",
+            "kernels/gemm/contracts/gemm.py: the words of a contract are a docstring and literals of",
         ),
     ],
 )
-def test_a_damaged_harness_is_an_error_not_an_exception(tmp_path, source, error):
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", source)
+def test_damaged_words_are_an_error_not_an_exception(tmp_path, source, error):
+    _contract(tmp_path, source)
     make_cell(tmp_path)
     errors = kernels.check(tmp_path)
     assert len(errors) == 1 and errors[0].startswith(error)
 
 
+def test_a_harness_imports_the_words_of_its_contract(tmp_path):
+    """The words are the contract's alone: a harness that states one is an error, with or without a contract file;
+    bench reads them through the harness, which imports them."""
+    make_cell(tmp_path)
+    _contract(
+        tmp_path,
+        harness=HARNESS + "from primus_turbo.kernels.gemm.contracts.gemm import FIELDS, PRECISIONS\n",
+    )
+    assert kernels.check(tmp_path) == []
+    _contract(tmp_path, harness=HARNESS + 'FIELDS = ("m", "n", "k")\n')
+    assert kernels.check(tmp_path) == [
+        "kernels/gemm/_harness/gemm.py: states ['FIELDS'], the words of its contract, which are "
+        "kernels/gemm/contracts/gemm.py: import them"
+    ]
+    _write(tmp_path, "kernels/gemm/_harness/fp8.py", 'PRECISIONS = ("fp8",)\n')
+    assert (
+        "kernels/gemm/_harness/fp8.py: states ['PRECISIONS'], the words of its contract, which are "
+        "kernels/gemm/contracts/fp8.py: import them"
+    ) in kernels.check(tmp_path)
+
+
 def test_a_harness_belongs_to_its_operator(tmp_path):
     """Two operators may use one harness name; each Cell is held to the file of its own operator."""
-    _write(tmp_path, "kernels/gemm/_harness/fp8.py", 'FIELDS = ("m", "n", "k")\n')
-    _write(tmp_path, "kernels/moe/_harness/fp8.py", 'FIELDS = ("tokens", "experts")\n')
+    _contract(tmp_path, 'FIELDS = ("m", "n", "k")\n', name="fp8")
+    _contract(tmp_path, 'FIELDS = ("tokens", "experts")\n', operator="moe", name="fp8")
     make_cell(tmp_path, "gemm/gfx950/a", harness="fp8")
     make_cell(tmp_path, "moe/gfx950/b", harness="fp8", shapes=[{"tokens": 1, "experts": 8}])
     assert kernels.check(tmp_path) == []
     make_cell(tmp_path, "moe/gfx950/c", harness="fp8")
     assert kernels.check(tmp_path) == [
-        "moe/gfx950/c: shapes use the fields ['k', 'm', 'n'], but kernels/moe/_harness/fp8.py defines "
+        "moe/gfx950/c: shapes use the fields ['k', 'm', 'n'], but kernels/moe/contracts/fp8.py defines "
         "['experts', 'tokens']"
     ]
 
 
 def test_a_harness_directory_holds_python_modules_only(tmp_path):
     make_cell(tmp_path)
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", 'FIELDS = ("m", "n", "k")\n')
+    _contract(tmp_path)
     _write(tmp_path, "kernels/gemm/_harness/__init__.py")
     _write(tmp_path, "kernels/gemm/_harness/__pycache__/gemm.pyc")
     assert kernels.check(tmp_path) == []
@@ -630,11 +666,23 @@ def test_a_harness_directory_holds_python_modules_only(tmp_path):
         ("m = __import__('x')", "uses __import__"),
         ("exec('import x')", "uses exec"),
         ("import sys\nm = sys.modules['x']", "uses modules"),
+        (
+            "from primus_turbo.kernels.gemm.contracts import _dense",
+            "imports primus_turbo.kernels.gemm.contracts",
+        ),
+        (
+            "from primus_turbo.kernels.gemm.contracts.missing import FIELDS",
+            "imports primus_turbo.kernels.gemm.contracts.missing, which is no contract",
+        ),
+        (
+            "from primus_turbo.kernels.gemm.contracts.gemm_fp8 import FIELDS",
+            "imports primus_turbo.kernels.gemm.contracts.gemm_fp8, which is no contract",
+        ),
     ],
 )
 def test_an_import_a_harness_must_not_have_is_reported(tmp_path, text, error):
     make_cell(tmp_path)
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", 'FIELDS = ("m", "n", "k")\n' + text + "\n")
+    _write(tmp_path, "kernels/gemm/_harness/gemm.py", text + "\n")
     errors = kernels.check(tmp_path)
     assert len(errors) == 1 and errors[0].startswith(f"kernels/gemm/_harness/gemm.py: {error}"), errors
 
@@ -644,6 +692,7 @@ def test_what_a_harness_may_import(tmp_path):
     text = """
 import ctypes, math
 import torch.nn.functional as F
+from primus_turbo.kernels.gemm.contracts.gemm import FIELDS, LAYOUTS
 import primus_turbo.kernels
 from primus_turbo import kernels
 from primus_turbo.kernels import supports
@@ -652,7 +701,7 @@ from os import path
 def f(model):
     return model.eval()
 """
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", 'FIELDS = ("m", "n", "k")\n' + text)
+    _contract(tmp_path, harness=text)
     _write(tmp_path, "kernels/gemm/_harness/__init__.py", '"""Only a docstring."""\n')
     assert kernels.check(tmp_path) == []
     _write(tmp_path, "kernels/gemm/_harness/__init__.py", '"""A docstring."""\nLIMIT = 1\n')
@@ -1043,7 +1092,7 @@ OPERANDS = 'OPERANDS = ("a", "b", "out")\nTAKES = {"write": ("overwrite", "add")
 def test_a_harness_that_states_its_operands_names_the_one_entry(tmp_path):
     """``run``: the operands by position, then by keyword the layout of a Cell of several and the fields it takes more
     than the default of; ``out`` is an operand, so not an argument."""
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", HARNESS + OPERANDS)
+    _contract(tmp_path, CONTRACT + OPERANDS)
 
     def cell(name, source, **changes):
         changes = {"entry": "src/entry.py:run", **changes}
@@ -1064,7 +1113,7 @@ def test_a_harness_that_states_its_operands_names_the_one_entry(tmp_path):
     two = {"nt": "src/entry.py:run", "nn": "src/entry.py:run"}
     cell("per_layout", "def run(a, b, out): pass\n", layout=["NT", "NN"], entry=two)
     errors = {e.split(":")[0].split("/")[-1]: e for e in kernels.check(tmp_path)}
-    where = "as kernels/gemm/_harness/gemm.py and the manifest say"
+    where = "as kernels/gemm/contracts/gemm.py and the manifest say"
     assert errors.pop("renamed").endswith(f"the entry is run(a, b, out) {where}, not run(x, y, out)")
     assert errors.pop("no_layout").endswith(
         f"the entry is run(a, b, out, *, layout) {where}, not run(a, b, out)"
@@ -1830,10 +1879,9 @@ def passing(cell, claim=None):
 def test_evidence_is_the_latest_validation_of_each_shape(tmp_path, capsys):
     from primus_turbo.kernels import _records as records
 
-    harness = tmp_path / "kernels/gemm/_harness/gemm.py"
-    harness.parent.mkdir(parents=True)
-    text = 'FIELDS = ("m", "n", "k")\nLAYOUTS = {"NT": 0}\nPRECISIONS = ("bf16", "fp16")\n'
-    harness.write_text(text)
+    _contract(
+        tmp_path, 'FIELDS = ("m", "n", "k")\nLAYOUTS = {"NT": 0}\nPRECISIONS = ("bf16", "fp16")\n', None
+    )
     path = make_cell(tmp_path, precision=["bf16", "fp16"])
     cell, kernel_id = kernels.load(path, tmp_path), "gemm/gfx950/exact_4096"
 
@@ -1870,13 +1918,13 @@ def test_evidence_is_the_latest_validation_of_each_shape(tmp_path, capsys):
 
 # ---- the forms of a call ----
 
-FORMS = HARNESS + 'TAKES = {"write": ("overwrite", "add"), "trans_c": (False, True)}\n'
+FORMS = CONTRACT + 'TAKES = {"write": ("overwrite", "add"), "trans_c": (False, True)}\n'
 
 
 def test_a_cell_says_which_forms_of_its_harness_it_takes(tmp_path):
     """The harness defines the forms, the default first; a Cell lists what it runs beside the default, and a field
     that it leaves out is the default alone."""
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", FORMS)
+    _contract(tmp_path, FORMS)
     takes = {
         "plain": (None, [""]),
         "both": (
@@ -1907,15 +1955,15 @@ def test_a_cell_says_which_forms_of_its_harness_it_takes(tmp_path):
 
 
 def test_a_harness_without_forms_has_none_to_take(tmp_path):
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", HARNESS)
+    _contract(tmp_path)
     make_cell(tmp_path, takes={"trans_c": True})
     assert kernels.check(tmp_path) == [
-        "gemm/gfx950/exact_4096: takes: the harness defines no TAKES (kernels/gemm/_harness/gemm.py)"
+        "gemm/gfx950/exact_4096: takes: the harness defines no TAKES (kernels/gemm/contracts/gemm.py)"
     ]
 
 
 def test_the_evidence_of_one_form_says_nothing_about_another(tmp_path):
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", FORMS)
+    _contract(tmp_path, FORMS)
     path = make_cell(tmp_path, takes={"write": ["overwrite", "add"]})
     cell = kernels.load(path, tmp_path)
     plain, adding = ("NT", "bf16"), ("NT", "bf16", "write=add")
@@ -1939,7 +1987,7 @@ def test_the_evidence_of_one_form_says_nothing_about_another(tmp_path):
 
 def test_evidence_includes_every_shape_the_harness_requires(tmp_path):
     """``partial`` until each required shape is on record, as passed or as one the Cell does not take."""
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", HARNESS + "REQUIRED = ((4, 4, 4), (8, 8, 8))\n")
+    _contract(tmp_path, harness=HARNESS + "REQUIRED = ((4, 4, 4), (8, 8, 8))\n")
     path = make_cell(tmp_path)
     cell = kernels.load(path, tmp_path)
 
@@ -1961,7 +2009,7 @@ def test_the_benchmark_checks_and_records_every_form(tmp_path, capsys, monkeypat
     """On the shapes the harness requires: ``REQUIRED`` in the first form, ``REQUIRED_FORMS`` and the ``FORM_SHAPES`` of
     the Cell's bench.py in the others; a shape the Cell does not take is recorded as that."""
     required = "REQUIRED = ((4, 4, 4),)\nREQUIRED_FORMS = ((8, 8, 8),)\n"
-    _write(tmp_path, "kernels/gemm/_harness/gemm.py", FORMS + required)
+    _contract(tmp_path, FORMS, HARNESS + required)
     path = make_cell(tmp_path, takes={"write": ["overwrite", "add"], "trans_c": True})
     cell, asked = kernels.load(path, tmp_path), []
     monkeypatch.setattr(
@@ -2000,10 +2048,8 @@ def test_the_benchmark_checks_and_records_every_form(tmp_path, capsys, monkeypat
 
 
 def test_a_cell_names_the_harness_of_its_variant(tmp_path):
-    harnesses = tmp_path / "kernels/gemm/_harness"
-    harnesses.mkdir(parents=True)
-    (harnesses / "gemm.py").write_text('FIELDS = ("m", "n", "k")\nPRECISIONS = ("bf16",)\n')
-    (harnesses / "gemm_fp8.py").write_text('FIELDS = ("m", "n", "k")\nPRECISIONS = ("fp8_e4m3",)\n')
+    _contract(tmp_path, 'FIELDS = ("m", "n", "k")\nPRECISIONS = ("bf16",)\n', None)
+    _contract(tmp_path, 'FIELDS = ("m", "n", "k")\nPRECISIONS = ("fp8_e4m3",)\n', None, name="gemm_fp8")
     plain = make_cell(tmp_path, "gemm/gfx950/plain")
     fp8 = make_cell(tmp_path, "gemm/gfx950/fp8", precision="fp8_e4m3", harness="gemm_fp8")
     cells = [kernels.load(plain, tmp_path), kernels.load(fp8, tmp_path)]
@@ -2015,7 +2061,7 @@ def test_a_cell_names_the_harness_of_its_variant(tmp_path):
     assert len(errors) == 1 and "fp8_e4m3" in errors[0]
     missing = make_cell(tmp_path, "gemm/gfx950/missing", harness="gemm_none")
     errors, _ = _cell.harness_errors(tmp_path, [kernels.load(missing, tmp_path)])
-    assert errors == ["gemm/gfx950/missing: harness 'gemm_none' names no kernels/gemm/_harness/gemm_none.py"]
+    assert errors == ["gemm/gfx950/missing: harness 'gemm_none' names no kernels/gemm/contracts/gemm_none.py"]
     bad = make_cell(tmp_path, "gemm/gfx950/bad", harness="_harness/gemm")
     with pytest.raises(kernels.CellError, match="harness"):
         kernels.load(bad, tmp_path)

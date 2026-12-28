@@ -26,27 +26,21 @@ The reference is the same product in fp64 from the same FP8 operands and scales.
 those of ``_dense.py``; an fp32 ``out`` is held to the bounds of fp16, since the matrix instructions round their
 products.
 
-The constants below are literals: ``python -m primus_turbo.kernels check`` reads them without
-importing this module, and holds the manifests and the entries of the Cells of this contract to them.
+Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and ``TAKES``, are
+``contracts/gemm_fp8_tensorwise.py``, which ``python -m primus_turbo.kernels check`` holds the manifests and the
+entries of the Cells to; the constants below are literals it reads too.
 """
 
 from primus_turbo.kernels.gemm._harness import _dense, _fp8
 from primus_turbo.kernels.gemm._harness import gemm as _gemm
+from primus_turbo.kernels.gemm.contracts.gemm_fp8_tensorwise import (  # noqa: F401  (bench reads them here)
+    FIELDS,
+    LAYOUTS,
+    OPERANDS,
+    PRECISIONS,
+    TAKES,
+)
 
-FIELDS = ("m", "n", "k")
-OPERANDS = ("a", "a_scale_inv", "b", "b_scale_inv", "out")
-# The shapes of a and b for an [m, n] output.
-LAYOUTS = {
-    "NT": {"a": ("m", "k"), "b": ("n", "k")},  # out = a @ b.T, the forward of a linear layer
-    "NN": {"a": ("m", "k"), "b": ("k", "n")},  # out = a @ b
-    "TN": {"a": ("k", "m"), "b": ("k", "n")},  # out = a.T @ b
-    "TT": {"a": ("k", "m"), "b": ("n", "k")},  # out = a.T @ b.T
-}
-PRECISIONS = ("fp8_e4m3", "fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
-TAKES = {
-    "write": ("overwrite", "add"),
-    "out": ("bf16", "fp16", "fp32"),
-}
 # (m, n, k), as in gemm.py
 REQUIRED = ((256, 512, 1024), (1000, 776, 520), (128, 256, 8192), (4096, 2048, 64))
 REQUIRED_FORMS = ((256, 512, 1024), (1000, 776, 520))

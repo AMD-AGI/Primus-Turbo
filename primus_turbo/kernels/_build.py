@@ -488,8 +488,9 @@ def supports(cell):
 
 @functools.lru_cache(maxsize=None)
 def _words(root, operator, harness):
-    """The literals of a Cell's harness (``_cell.harness_constants``), read once per process: ``{}`` without one."""
-    constants, error = _cell.harness_constants(root, operator, harness)
+    """The words of a Cell's contract (``_cell.contract_constants``; the field ``harness`` of its manifest names it),
+    read once per process: ``{}`` without them."""
+    constants, error = _cell.contract_constants(root, operator, harness)
     if error:
         raise _cell.CellError(error)
     return constants or {}

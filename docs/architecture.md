@@ -25,9 +25,10 @@ primus_turbo/
   kernels/                          Kernel Cells and the tools that read them; imports nothing of dispatch/
     _request.py                     a call as the kernels read it: request metadata, Call
     _library.py                     KernelBackend: the interface of a kernel outside Cells
-    <operator>/contracts/           how the dispatch reads a call: its metadata and its words (dense GEMM; grouped bf16)
+    <operator>/contracts/           the words of each contract (<contract>.py, literals) and how the dispatch reads a
+                                    call in them from its metadata (_<family>.py)
     <operator>/libraries/           the libraries it launches and where each computes which contract
-    <operator>/_harness/            what correct means and how time is measured, per call signature
+    <operator>/_harness/            for bench, per contract: the reference, bounds, required shapes and timing
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
   capabilities.py                   what an installation has, for other repositories to ask
