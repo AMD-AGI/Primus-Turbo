@@ -468,7 +468,9 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
 
     @classmethod
     def _tune_key(cls, kwargs: dict, restrict: Optional[BackendType]) -> Hashable:
-        key = cls.make_key(**kwargs)
+        key = kwargs.get("_meta")  # the request metadata, where the dispatcher worked it out: its make_key
+        if key is None:
+            key = cls.make_key(**kwargs)
         return key if restrict is None else (key, "pinned", restrict.name)
 
     @classmethod
