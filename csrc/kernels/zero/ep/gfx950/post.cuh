@@ -42,7 +42,7 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
         const int e = threadIdx.x + u * kThreads;
         if (e >= a.E)
             break;
-        if (e / a.El == g)
+        if (!kV2Layout && e / a.El == g)
             dst[e] = a.stage_peer[g] + ((uint64_t) base[e] - base[g * a.El] + below[u]) * a.row;
     }
     const DeviceQueue &q    = a.dq[i];
@@ -108,7 +108,9 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
             for (int k = 0; k < kMaxTopk; k++) {
                 const bool here = m[k] != kNoExpert && (int) (m[k] >> kPosBits) / a.El == g;
                 if (here && !keep)
-                    d = dst[m[k] >> kPosBits] + (uint64_t) (m[k] & ((1u << kPosBits) - 1)) * a.row;
+                    d = kV2Layout ? a.stage_peer[g] + ((uint64_t) a.me * a.Tmax + t) * (a.row + 128)
+                                  : dst[m[k] >> kPosBits] +
+                                        (uint64_t) (m[k] & ((1u << kPosBits) - 1)) * a.row;
                 keep |= here;
             }
         }

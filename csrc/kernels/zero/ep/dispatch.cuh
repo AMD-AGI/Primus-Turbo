@@ -161,6 +161,14 @@ __device__ void post(const Args &a, const int i) {
         over[g]     = base[(g + 1) * a.El] - base[g * a.El] > (uint64_t) a.cap;
     }
     __syncthreads();
+    // In V2 the host also needs the local expert counts. Publish them before
+    // the epoch word, while the host is waiting for the exact receive size.
+    if (kV2Layout && i == 0 && !a.replay) {
+        for (int e = threadIdx.x; e < a.El; e += kThreads)
+            store_sys(a.rows_host + 1 + e, (uint64_t) tot[a.me * a.El + e]);
+        zero_arch::wait_stores();
+        __syncthreads();
+    }
     // Every rank has the same matrix: if any receiver overflows, no rank sends a row of the epoch.
     if (threadIdx.x == 0) {
         bool any = false;

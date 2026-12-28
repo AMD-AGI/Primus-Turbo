@@ -8,21 +8,26 @@
 
 A process has one pool of queues per device and set of peers, made at its first use and kept until the
 process ends (``csrc/kernels/deep_ep/v2_sdma_queues.cu``): every V2 runtime with those peers shares it,
-and none shares it with ZeroEP. A kernel moves a queue's write cursor without a reservation, so all the
-launches that post on a pool have to come from one stream: the first launch fixes it, and a launch
-from another stream raises rather than corrupt a queue (two producers on different streams have hung
-MES on MI455X).
+and none shares it with ZeroEP. A kernel moves a queue's write cursor without a reservation, so one
+kernel at a time may post on a pool (two producers on different streams have hung MES on MI455X): a
+launch from another stream than the pool's last one first waits for that stream, with a warning
+(``V2SdmaQueues.order``). The rule belongs to the pool, so it holds whichever buffers share it. Launches
+come from one host thread at a time.
 """
 
 from typing import Dict, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
+from primus_turbo.common.logger import logger
+
 __all__ = [
     "V2SdmaConfig",
     "V2SdmaQueues",
     "kfd_node",
     "checked_v2_sdma_config",
+    "default_v2_sdma_config",
+    "pools_agreed",
     "v2_sdma_available",
     "v2_sdma_queues",
 ]
@@ -43,31 +48,60 @@ def v2_sdma_available() -> bool:
 
 class V2SdmaConfig(NamedTuple):
     """``Buffer(v2_sdma=...)``: the DeepEP V2 kernels send their rows to the other ranks with the SDMA
-    engines instead of the CUs (gfx1250, experimental). The combine always does; the dispatch does when
-    ``dispatch_chunk_rows`` is set. Each is the number of rows per completion fence, the granularity at
-    which a receiver sees a peer's rows; 0 (the dispatch's default) leaves the dispatch on the CUs. The
-    default, the combine alone in 1024-row chunks, is the recommended setting. Every rank of the group
-    has to pass the same config."""
+    engines instead of the CUs (gfx1250 and gfx950, experimental). The combine and the dispatch each
+    have a switch: the number of rows per completion fence, the granularity at which a receiver sees a
+    peer's rows, where 0 leaves that operation on the CUs. ``V2SdmaConfig(0, 0)`` turns both off.
+    Without ``v2_sdma`` a buffer takes its architecture's default (``default_v2_sdma_config``). Every
+    rank of the group has to pass the same config."""
 
     combine_chunk_rows: int = 1024
     dispatch_chunk_rows: int = 0
 
     @property
     def enabled(self) -> bool:
-        return self.combine_chunk_rows > 0
+        return self.combine_chunk_rows > 0 or self.dispatch_chunk_rows > 0
 
 
-def checked_v2_sdma_config(config: Optional[V2SdmaConfig]) -> V2SdmaConfig:
-    """``config`` checked, or ``V2SdmaConfig(0, 0)`` (no SDMA) for ``None``."""
+# both operations on SDMA where both were measured faster than the CUs (MI355X, EP8, DeepSeek-V3 shape:
+# docs/design/deep_ep_v2_mi355.md); elsewhere both off: on MI455X at 64 CUs the SDMA dispatch took 19-95%
+# longer than on the CUs (chunks of 4096 down to 64 rows)
+_DEFAULTS = {"gfx950": V2SdmaConfig(combine_chunk_rows=1024, dispatch_chunk_rows=512)}
+
+
+def default_v2_sdma_config(arch: str) -> V2SdmaConfig:
+    """The config of a V2 buffer on ``arch`` that passes no ``v2_sdma``: both operations on SDMA on gfx950,
+    both on the CUs elsewhere."""
+    return _DEFAULTS.get(arch, V2SdmaConfig(0, 0))
+
+
+def checked_v2_sdma_config(config: Optional[V2SdmaConfig], arch: str) -> V2SdmaConfig:
+    """``config`` checked, or ``arch``'s default for ``None``."""
     if config is None:
-        return V2SdmaConfig(0, 0)
+        return default_v2_sdma_config(arch)
     if not isinstance(config, V2SdmaConfig):
         raise TypeError(f"v2_sdma takes a V2SdmaConfig, got {type(config).__name__}")
-    for name, minimum in (("combine_chunk_rows", 1), ("dispatch_chunk_rows", 0)):
+    for name in config._fields:
         value = getattr(config, name)
-        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-            raise ValueError(f"V2SdmaConfig.{name} takes an integer >= {minimum}, got {value!r}")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"V2SdmaConfig.{name} takes an integer >= 0, got {value!r}")
     return config
+
+
+def pools_agreed(errors: Sequence[Optional[str]], explicit: bool) -> bool:
+    """Whether the ranks of a group use their SDMA queues, from each rank's error setting them up (``None``:
+    none). Every rank decides from the same list, so they all run the same kernels. A failure raises
+    where the config was passed (``explicit``); for a default config it warns once and the buffer stays
+    on the CUs."""
+    failed = [f"rank {rank}: {error}" for rank, error in enumerate(errors) if error is not None]
+    if not failed:
+        return True
+    message = "DeepEP v2 SDMA: the SDMA queues could not be set up (" + "; ".join(failed) + ")"
+    if explicit:
+        raise RuntimeError(message)
+    logger.warning(
+        f"{message}; this buffer takes the default SDMA config, so it falls back to the CUs", once=True
+    )
+    return False
 
 
 def _require_module():
@@ -75,7 +109,7 @@ def _require_module():
     if module is None:
         raise RuntimeError(
             "DeepEP v2 SDMA: this build of Primus-Turbo has no DeepEP V2 SDMA queues "
-            "(they are built where the KFD thunk libhsakmt.a is linked); leave Buffer's v2_sdma unset"
+            "(they are built where the KFD thunk libhsakmt.a is linked); pass v2_sdma=V2SdmaConfig(0, 0)"
         )
     return module
 
@@ -96,19 +130,20 @@ class V2SdmaQueues:
         self.num_queues = int(pool.num_queues)
         self.ring_bytes = int(pool.ring_bytes)
         self.engines = list(pool.engines)
-        self._stream: Optional[int] = None
+        self._stream: Optional[torch.cuda.Stream] = None
 
-    def check_stream(self, stream: torch.cuda.Stream) -> None:
-        """Take a launch on ``stream``: the first one fixes the pool's stream, any other stream raises."""
-        handle = stream.cuda_stream
-        if self._stream is None:
-            self._stream = handle
-        elif handle != self._stream:
-            raise RuntimeError(
-                f"DeepEP v2 SDMA: the SDMA queues of device {self.device} take launches from "
-                f"one stream, first {self._stream:#x}, now {handle:#x}; launch every DeepEP v2 call of the "
-                "process on one stream, or leave Buffer's v2_sdma unset"
+    def order(self, stream: torch.cuda.Stream) -> None:
+        """Take a launch on ``stream``, from another stream than the last one if need be: it first waits for
+        all the work enqueued on the pool's last stream so far, that stream's last launch on the pool
+        included, so one kernel at a time posts. Launches come from one host thread at a time."""
+        if self._stream is not None and stream.cuda_stream != self._stream.cuda_stream:
+            logger.warning(
+                f"DeepEP v2 SDMA: launches on the SDMA queues of device {self.device} come from more than "
+                "one stream; each waits for the stream of the one before, so they do not overlap",
+                once=True,
             )
+            stream.wait_event(self._stream.record_event())
+        self._stream = stream
 
 
 _POOLS: Dict[Tuple[int, Tuple[int, ...]], V2SdmaQueues] = {}

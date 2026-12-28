@@ -26,6 +26,14 @@ using zero_arch::wave_id;
 
 namespace {
 
+// The V2 translation unit instantiates the same kernels with one fixed slot per
+// (source rank, token), one combine generation and a rank-ordered queue array.
+// All symbols dependent on this layout have internal linkage.
+#ifdef PRIMUS_TURBO_DEEP_EP_V2_LAYOUT
+constexpr bool kV2Layout = true;
+#else
+constexpr bool kV2Layout = false;
+#endif
 constexpr int      kThreads      = 256;
 constexpr int      kMaxTopk      = 16;
 constexpr int      kPerThread    = (kMaxExperts + kThreads - 1) / kThreads;
@@ -162,12 +170,12 @@ struct Args {
 // Prob gradients of source / destination s in buffers cseq & 1 of a combine receive or partial
 // buffer.
 __device__ __forceinline__ float *pgrad_of(const Args &a, uint64_t buf, int s) {
-    return (float *) (buf + 2ull * a.NR * a.Tmax * a.row) +
-           ((size_t) (a.cseq & 1) * a.NR + s) * a.Tmax * a.K;
+    return (float *) (buf + (kV2Layout ? 1ull : 2ull) * a.NR * a.Tmax * a.row) +
+           ((kV2Layout ? 0ull : (a.cseq & 1)) * a.NR + s) * a.Tmax * a.K;
 }
 // Row t of source / destination s in buffers cseq & 1 of a combine receive or partial buffer.
 __device__ __forceinline__ uint64_t crow_of(const Args &a, uint64_t buf, int s, uint64_t t) {
-    return buf + (((a.cseq & 1) * a.NR + s) * a.Tmax + t) * a.row;
+    return buf + (((kV2Layout ? 0ull : (a.cseq & 1)) * a.NR + s) * a.Tmax + t) * a.row;
 }
 
 } // namespace

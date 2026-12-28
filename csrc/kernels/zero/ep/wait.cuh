@@ -59,8 +59,8 @@ __device__ __forceinline__ void copy_token(const Args &a, int l, const uint32_t 
         row              = lane == k ? d : row;
     }
     const uint64_t              rest = __ballot(row != kNoRow);
-    const zero_arch::EngineRows sp((const void *) (base + (uint64_t) __shfl(src, l) * a.row),
-                                   a.row);
+    const zero_arch::EngineRows sp(
+        (const void *) (base + (uint64_t) __shfl(src, l) * (a.row + (kV2Layout ? 128 : 0))), a.row);
     // Branch-free as in local_copy_kernel: lanes past the end redo the last chunk.
     for (int c0 = lane; c0 < vec; c0 += kCopyUnroll * kWave) {
         u32x4 v[kCopyUnroll];

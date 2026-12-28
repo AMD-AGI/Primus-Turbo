@@ -60,6 +60,8 @@ __device__ __forceinline__ void expand_rows(const Args &a, uint64_t expected, ui
         for (int k = 0; k < kMaxTopk; k++)
             dst[k] = kNoRow;
         const int nh = s >= 0 ? token_entries(a, s, t, dst, src, ef, sf) : 0;
+        if (kV2Layout && nh)
+            src = (uint32_t) s * a.Tmax + t;
         for (uint64_t pending = __ballot(nh != 0); pending;) {
             bool ready = false;
             if ((pending >> lane) & 1) {

@@ -45,11 +45,11 @@ __host__ __device__ __forceinline__ int group_sources(int NR) {
 }
 // Source j = 1 .. group_sources of the list of rank r's group G (combine): the rank G serves.
 __device__ __forceinline__ int group_source(const Args &a, int r, int G, int /* j */) {
-    return (r + 1 + G) % a.NR;
+    return kV2Layout ? G + (G >= r) : (r + 1 + G) % a.NR;
 }
 // The group of rank r serving rank g != r.
 __device__ __forceinline__ int group_to(const Args &a, int r, int g) {
-    return (g - r - 1 + a.NR) % a.NR;
+    return kV2Layout ? g - (g > r) : (g - r - 1 + a.NR) % a.NR;
 }
 // Whether queue i of rank r sends rows to / returns partial rows of rank g.
 __device__ __forceinline__ bool serves(const Args &a, int r, int i, int g) {
@@ -57,7 +57,7 @@ __device__ __forceinline__ bool serves(const Args &a, int r, int i, int g) {
 }
 // The rank queue i of rank r serves (r itself with one rank).
 __device__ __forceinline__ int peer_of(const Args &a, int r, int i) {
-    return (r + 1 + i / a.Qg) % a.NR;
+    return group_source(a, r, i / a.Qg, 1);
 }
 // The queue of rank r that copies r's routing metadata to rank g: the first of the group serving g.
 __device__ __forceinline__ int meta_queue(const Args &a, int r, int g) {
