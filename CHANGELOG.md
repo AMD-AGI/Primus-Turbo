@@ -170,6 +170,13 @@ The entries after this section are of `main`; the operators of the branch are in
   bf16, fp16 or fp32 `main_grad`, where the dense MXFP8 GEMM runs hipBLASLt and the grouped one its FlyDSL Cell, both
   adding in their epilogue; on a GPU without MXFP8, gfx942, it is False. `mx1250_main_grad_ok` of
   `pytorch/ops/utils.py` is `mx_main_grad_ok`.
+- A call that writes into a tensor of the caller's (`out`: `gemm_add`, `gemm_fp8_add`, `grouped_gemm_variable_k_into`
+  and their FP8 counterparts) runs at most once on it. Without auto-tune, a later call of a kind is checked against the
+  choice kept for the kind before anything runs, and chosen in full where that does not take it; once `out` is handed
+  to a kernel, a failure is raised. Before, a Cell that refused such a call after it had started (`CellRefused`) had the
+  call chosen again and run on another kernel, which would have added twice into `out` had the Cell written first. A
+  call whose result the dispatch allocates is still checked again and run after a refusal. Under auto-tune, a Cell that
+  refuses a call its contract accepts is reported once as a contract error (`CellDispatcher._candidate_failed`).
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

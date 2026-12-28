@@ -143,7 +143,8 @@ which Cells compete, a pin by kernel ID, the reason for a refusal, the winners o
 operator adds a `Cells` that says how one of its calls reads in the words of the harness, and names no Cell
 there. The dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the grouped GEMM (bf16, fp16, MXFP8) are on it: a new
 Cell of theirs joins auto-tune by its directory alone. Their calls go one way, `CellDispatcher.dispatch`, which
-without auto-tune checks a call against the contracts once per kind. The other operators still name their Cells in
+without auto-tune checks a call against the contracts once per kind, and hands a tensor of the caller's (`out`) to one
+kernel once: a failure after that is raised, not run again elsewhere. The other operators still name their Cells in
 `dispatch*.py`.
 
 The two sides of that call divide the work, and neither knows the other's part:

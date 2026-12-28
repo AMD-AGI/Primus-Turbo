@@ -711,7 +711,9 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
                     tune_args[impl] = impl.tuning_kwargs(**kwargs)
                 return cls.profile(impl, **tune_args[impl])
             except Exception as e:  # noqa: BLE001 -- a backend that cannot run is not a candidate
-                failures.setdefault(impl, e)
+                if impl not in failures:
+                    failures[impl] = e
+                    cls._candidate_failed(impl, e)
                 return float("inf")
             finally:
                 sync()
@@ -735,6 +737,12 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         if not times:
             return None, {}, failures, cands
         return min(times, key=times.get), times, failures, cands
+
+    @classmethod
+    def _candidate_failed(cls, impl: Type[KernelBackend], error: Exception) -> None:
+        """A candidate raised while auto-tune timed it, on the dispatcher's scratch buffers: it is not a winner. A
+        dispatcher whose candidates have contracts says which of them broke theirs."""
+        return None
 
     @classmethod
     def _overrides_tune(cls) -> bool:

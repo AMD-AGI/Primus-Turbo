@@ -18,8 +18,9 @@
 
 :func:`_run` is the one way from a call to a kernel, for every precision. Without auto-tune, a call is checked against
 the contracts of the Cells once per kind (the dispatcher's ``make_key``, ``CellDispatcher.dispatch`` in
-``primus_turbo/kernels/_dispatch_cells.py``): later calls of that kind run what the first was given, and only a refusal
-of the Cell has the call checked again. ``choose`` applies five rules, in this order (``AutoKernelDispatcher.choose`` in
+``primus_turbo/kernels/_dispatch_cells.py``): later calls of that kind run what the first was given. One that adds into
+the caller's ``out`` is checked against that choice first and runs once; another is checked again after a refusal of the
+Cell. ``choose`` applies five rules, in this order (``AutoKernelDispatcher.choose`` in
 ``primus_turbo/kernels/_dispatch.py``):
 
 1. the kernel the user pinned (``set_gemm_backend(kernel=...)``, ``PRIMUS_TURBO_GEMM_BACKEND="BF16:<kernel id>"``):
