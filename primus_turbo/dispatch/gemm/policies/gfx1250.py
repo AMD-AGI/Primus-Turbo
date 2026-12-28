@@ -12,11 +12,8 @@ from primus_turbo.dispatch.gemm.policies import BACKEND, DefaultCell, Defaults, 
 DEFAULTS = Defaults(
     backend={**BACKEND, "gemm_mxfp8": BackendType.FLYDSL},
     cells={
-        # the FP8 Cells claim k up to 262144, where their bf16 bound holds, and run above it
         **library_cells(),
-        **triton_cells(
-            any_shape=frozenset({"gemm_fp8_tensorwise", "gemm_fp8_rowwise", "gemm_fp8_blockwise"})
-        ),
+        **triton_cells(),
         ("flydsl", "gemm"): DefaultCell("bf16_nt_tdm_flydsl"),
         ("flydsl", "gemm_mxfp8"): DefaultCell("mxfp8_nt_tdm_flydsl"),
     },

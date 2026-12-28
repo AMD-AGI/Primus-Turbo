@@ -7,7 +7,7 @@ frameworks: [pytorch]
 abi: python
 layout: NT
 shapes:
-  - {g: [1, 1024], m: [1, 4194304], n: [1, 65536], k: [128, 16384]}
+  - {g: [1, 2147483647], m: [1, 2147483647], n: [1, 2147483647], k: [128, 2147483647]}
 contract: >-
   run(a, b, group_offs, out, *, cap_cu) -> None, the call of grouped_gemm/_harness/grouped_gemm.py:
   a [m, k], b [g, n, k] and out [m, n], preallocated, all

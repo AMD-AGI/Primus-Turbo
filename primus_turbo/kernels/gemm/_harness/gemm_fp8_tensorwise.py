@@ -88,7 +88,16 @@ def check(fn, shape, layout="NT", precision="fp8_e4m3", form=None, seed=20261222
     Returns ``{"status": "pass" | "fail", "checks": {...}, "metrics": {...}, "observations": {...}}``;
     an exception of the kernel propagates."""
     operands, out = inputs(shape, layout, precision, seed, device), _dense.form_of(form, TAKES)["out"]
-    return _dense.check(fn, operands, reference(*operands, layout), out, form, TAKES, TOLERANCE, seed)
+    return _dense.check(
+        fn,
+        operands,
+        reference(*operands, layout),
+        out,
+        form,
+        TAKES,
+        _dense.for_k(TOLERANCE, shape["k"]),
+        seed,
+    )
 
 
 def bench(fns, shape, layout="NT", precision="fp8_e4m3", form=None, seed=7, device=None):

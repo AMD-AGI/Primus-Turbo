@@ -99,7 +99,7 @@ def set_kernel_cells(cells: Union[None, bool, Iterable[str]]) -> None:
         _setting = True if cells else None
     else:
         _setting = tuple(cells) or None
-    for cached in (_cell, _kind, _lacks, _load, _entry, _of_backend, _supported, _taken_above, _technologies):
+    for cached in (_cell, _kind, _lacks, _load, _entry, _of_backend, _supported, _technologies):
         getattr(cached, "cache_clear", lambda: None)()
     AutoKernelDispatcher.clear_all_caches()  # a tuned winner may be a Cell that is no longer on
 
@@ -291,35 +291,6 @@ def _supported(kernel_id: str, call: Call) -> bool:
     return kernels.accepts(cell, request)
 
 
-@functools.lru_cache(maxsize=8192)
-def _taken_above(kernel_id: str, call: Call) -> bool:
-    """Whether a Cell that a backend runs above the ranges of its manifest too takes a call: one of its kind, with no
-    dimension below the lower end of a range it claims, that its ``supports`` function, if it has one, accepts."""
-    if not _of_kind(kernel_id, call):
-        return False
-    from primus_turbo import kernels
-
-    cell, shape = _cell(kernel_id), dict(call.shape)
-
-    def at_least(item):
-        return all(
-            shape.get(f, 0) >= (want[0] if isinstance(want, list) else want) for f, want in item.items()
-        )
-
-    if not any(at_least(item) for item in cell.manifest["shapes"]):
-        return False
-    fn = kernels.supports(cell)
-    if fn is None:
-        return True
-    return bool(
-        fn(
-            kernels.request(
-                cell, shape, call.layout, call.precision, call.contiguous, dict(call.form), call.arch
-            )
-        )
-    )
-
-
 @functools.lru_cache(maxsize=None)
 def _load(kernel_id: str, layout: str) -> Tuple[Optional[Callable], Optional[Exception]]:
     """``(entry, None)`` of a Cell, imported or loaded; ``(None, why)`` when that failed. Tried once per process;
@@ -419,12 +390,10 @@ class Cells:
         """What to say of a Cell that does not take a form of a call: "it ..."."""
         return f"it does not take {field}={value}"
 
-    def default_cell(
-        self, technology: str, arch: str, harness: str, layout: str
-    ) -> Optional[Tuple[str, bool]]:
-        """The Cell that the backend of a technology runs for the calls of a harness and layout on an architecture
-        while Cells are off, and whether it does so for shapes above the ranges its manifest claims too; None: it has
-        none. A decision of the operator (its ``policies/<arch>.py``)."""
+    def default_cell(self, technology: str, arch: str, harness: str, layout: str) -> Optional[str]:
+        """The kernel ID of the Cell that the backend of a technology runs for the calls of a harness and layout on an
+        architecture while Cells are off, where it takes them (its manifest and ``supports``, as for any other path);
+        None: it has none. A decision of the operator (its ``policies/<arch>.py``)."""
         return None
 
     def default_backend(self, arch: str, harness: str) -> Optional[BackendType]:
@@ -500,16 +469,11 @@ class Cells:
         found = None
         for call in self.worded(request):
             cell = self.default_cell(technology, call.arch, self.harness_of(call), call.layout)
-            if cell is None:
-                continue
             # (a default Cell is of the call's contract: what wording_for would ask is _supported alone)
-            if _supported(cell[0], call):
-                found = cell[0]
+            if cell is not None and _supported(cell, call):
+                found = cell
                 if words is not None:
                     words.memo.setdefault(found, call)
-                break
-            if cell[1] and _taken_above(cell[0], call):
-                found = cell[0]
                 break
         if words is not None:
             words.memo[key] = found
@@ -553,10 +517,7 @@ class Cells:
             @staticmethod
             def execute(**kwargs):
                 call = cells.wording_for(kernel_id, kwargs)
-                if call is None:  # a default Cell above the ranges of its manifest: its entry is the judge
-                    call = next((c for c in cells.worded(kwargs) if _taken_above(kernel_id, c)), None)
-                    if call is not None:
-                        return cells.run(_entry(kernel_id, call.layout), call, **kwargs)
+                if call is None:
                     raise ValueError(
                         f"Kernel Cell {kernel_id} does not take this kind of {cells.operator} call"
                     )
@@ -727,7 +688,7 @@ class Cells:
         found = (self.default_cell(technology, c.arch, self.harness_of(c), c.layout) for c in calls)
         found = next(filter(None, found), None)
         if found is not None:
-            return f"{found[0]}: {self.refusal(found[0], **kwargs)}"
+            return f"{found}: {self.refusal(found, **kwargs)}"
         return "no Kernel Cell of it runs this contract by default on this GPU" if calls else None
 
     def why_no_cell(self, backend: str, **kwargs) -> str:
@@ -852,7 +813,7 @@ class CellDispatcher(AutoKernelDispatcher):
             choice, call = known
             if kwargs.get("out") is not None:  # the caller's tensor
                 words = kwargs["_worded"] = Worded(cls._cells, kwargs)
-                if cls._admits(choice, call is not None, kwargs):
+                if cls._admits(choice, kwargs):
                     return cls.run(choice, kwargs)
                 # it differs in what the key does not hold: chosen below, before anything runs
                 cls._chosen.pop(key, None)
@@ -889,17 +850,14 @@ class CellDispatcher(AutoKernelDispatcher):
         return inputs
 
     @classmethod
-    def _admits(cls, choice: Choice, worded: bool, request: dict) -> bool:
-        """Whether the choice kept for a kind of call takes this call too, as it took the first: a Cell by its contract
-        (``worded``: by the words of its harness, else above the ranges of its manifest, as a default may), a library by
-        its ``can_handle`` and the forms of its ``TAKES``."""
+    def _admits(cls, choice: Choice, request: dict) -> bool:
+        """Whether the choice kept for a kind of call takes this call too, as it took the first: a Cell by its contract,
+        a library by its ``can_handle`` and the forms of its ``TAKES``."""
         cells, impl = cls._cells, choice.impl
         kernel_id = getattr(impl, "kernel", None)  # a Cell's
         if kernel_id is None:
             return impl.can_handle(**request) and cells.library_takes(impl, request)
-        if worded:
-            return cells.wording_for(kernel_id, request) is not None
-        return any(_taken_above(kernel_id, c) for c in cells.worded(request))
+        return cells.wording_for(kernel_id, request) is not None
 
     @classmethod
     def _candidate_failed(cls, impl, error: Exception) -> None:
@@ -1007,7 +965,7 @@ def _takes(dispatcher, arch: str, harness: str, layout: str, backend, kernel) ->
     technology = entry.impl.technology
     found = cells.default_cell(technology, arch, harness, layout)
     if found is not None:
-        return _cell(found[0]).takes
+        return _cell(found).takes
     library = getattr(entry.impl, "existing_kernel", None)
     if library is None or not cells.library(technology, arch, harness):
         return None

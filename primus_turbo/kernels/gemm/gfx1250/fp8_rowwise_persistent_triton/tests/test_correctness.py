@@ -31,13 +31,14 @@ PRECISIONS = ("fp8_e4m3", "fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
 FORMS = [{"out": "bf16"}, {"out": "fp16"}]
 E4M3 = torch.float8_e4m3fn
 LO, HI, BIG = 1, 16777216, 16384  # the claimed range, and a large size that fits in every dimension
-HI_K = 262144  # the largest k
+HI_K = 4194304  # the largest k: past it the signal-to-noise ratio, which falls with sqrt(k), nears its bound
 
 SHAPES = [
     # one dimension at the top of the claimed range, and every corner of the range up to 16384
     (HI, 48, 40),
     (48, HI, 40),
     (40, 48, HI_K),
+    (256, 256, 2097152),  # a long k, as of a weight gradient: above 262144 the bound grows with sqrt(k)
     *[(m, n, k) for m in (LO, BIG) for n in (LO, BIG) for k in (LO, BIG)],
     (64, 48, 3),
     # around the tile sizes (256 x 256, K blocks of 64 and 128): full, one short, one over

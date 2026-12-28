@@ -34,7 +34,7 @@ LAYOUTS = ("NT", "NN", "TN")
 PRECISIONS = ("fp8_e4m3", "fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
 FORMS = [{"out": out, "trans_c": trans_c} for out in ("bf16", "fp16") for trans_c in (False, True)]
 E4M3 = _fp8.dtype("e4m3", torch.cuda.current_device())
-LO, HI = 1, 16384  # the claimed range of m, n and k
+LO, HI = 1, 16384  # where the claim of m, n and k ended before it reached the entry's limit, 16777216
 
 # Few: the first call of a shape compiles and times the whole search space.
 SHAPES = [
@@ -47,6 +47,8 @@ SHAPES = [
     (LO, HI, LO),
     (LO, LO, HI),
     (HI, HI, HI),
+    (2 * HI, 2 * HI, 2 * HI),  # past it in every dimension
+    (LO, LO, 64 * HI),  # a long k, as of a weight gradient over a million tokens
 ]
 TUNED = (255, 257, 129)  # one of SHAPES, which the tests of more than the default form use
 

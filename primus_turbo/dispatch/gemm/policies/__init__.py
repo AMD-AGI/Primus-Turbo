@@ -25,12 +25,10 @@ __all__ = ["DefaultCell", "Defaults", "cell", "of"]
 
 class DefaultCell(NamedTuple):
     """The Cell a backend runs for a contract when Cells are not asked for: ``name``, of a Cell of the architecture, or
-    ``generic/<name>``. ``any_shape``: also for shapes above the ranges its manifest claims, which are what its tests
-    cover: no dimension below the lower end of a range, and accepted by its ``supports`` function, if it has one. Its
-    entry then refuses what it cannot compute."""
+    ``generic/<name>``. It runs the calls its manifest and ``supports`` take, as on every other path; what it does not
+    take goes to another backend."""
 
     name: str
-    any_shape: bool = False
 
 
 class Defaults(NamedTuple):
@@ -62,7 +60,7 @@ BACKEND: Dict[str, BackendType] = {
 }
 
 
-def triton_cells(any_shape: FrozenSet[str] = frozenset()) -> Dict[Tuple[str, str], DefaultCell]:
+def triton_cells() -> Dict[Tuple[str, str], DefaultCell]:
     """What TRITON runs: the same four Cells on every architecture, each its own copy but the generic one."""
     names = {
         "gemm": "bf16_persistent_triton",
@@ -70,9 +68,7 @@ def triton_cells(any_shape: FrozenSet[str] = frozenset()) -> Dict[Tuple[str, str
         "gemm_fp8_rowwise": "fp8_rowwise_persistent_triton",
         "gemm_fp8_blockwise": "generic/fp8_blockwise_autotune_triton",
     }
-    return {
-        ("triton", contract): DefaultCell(name, contract in any_shape) for contract, name in names.items()
-    }
+    return {("triton", contract): DefaultCell(name) for contract, name in names.items()}
 
 
 def library_cells(ck: bool = False) -> Dict[Tuple[str, str], DefaultCell]:
@@ -106,9 +102,9 @@ def of(arch: str) -> Defaults:
 
 
 @functools.lru_cache(maxsize=None)
-def cell(arch: str, technology: str, contract: str) -> Optional[Tuple[str, bool]]:
-    """``(kernel ID, any_shape)`` of the Cell that the backend of a technology runs for a contract, or None."""
+def cell(arch: str, technology: str, contract: str) -> Optional[str]:
+    """The kernel ID of the Cell that the backend of a technology runs for a contract, or None."""
     found = of(arch).cells.get((technology, contract))
     if found is None:
         return None
-    return f"gemm/{found.name}" if "/" in found.name else f"gemm/{arch}/{found.name}", found.any_shape
+    return f"gemm/{found.name}" if "/" in found.name else f"gemm/{arch}/{found.name}"

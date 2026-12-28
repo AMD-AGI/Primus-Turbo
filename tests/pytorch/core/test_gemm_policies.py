@@ -37,12 +37,10 @@ def test_every_name_is_a_cell_of_its_architecture_technology_and_contract(arch):
     assert set(here.backend) <= CONTRACTS and here.single <= set(here.backend)
     assert set(libraries.COMPUTES[arch]) <= CONTRACTS
     assert {"gemm", *fp8.CONTRACT.values()} <= set(here.backend)
-    for (technology, contract), default in here.cells.items():
-        kernel_id, any_shape = policies.cell(arch, technology, contract)
-        cell = kernels.by_id(kernel_id)
+    for technology, contract in here.cells:
+        cell = kernels.by_id(policies.cell(arch, technology, contract))
         assert (cell.backend, cell.harness, cell.status) == (technology, contract, "active")
         assert arch in cell.archs
-        assert any_shape == default.any_shape
     for contract, backend in here.backend.items():
         # a default backend of a Cell's technology has a default Cell to run, or the contract has none of its kernels
         technology = next((t for t, b in TECHNOLOGY.items() if b is backend), None)
@@ -73,19 +71,18 @@ def test_an_architecture_without_a_file_has_the_common_backends_and_no_cell():
     )
 
 
-def test_a_default_cell_for_any_shape_takes_those_above_its_ranges_that_it_supports():
-    """TURBO's Cell on gfx950 runs above the shapes its manifest claims, not below them nor where its supports function
-    refuses: past the 32-bit offsets of its kernel, or not in blocks of 16."""
-    kernel_id, any_shape = policies.cell("gfx950", "hip", "gemm_mxfp8")
-    assert any_shape
+def test_a_default_cell_takes_what_its_manifest_and_supports_take():
+    """A default Cell is held to its manifest and supports function, as on every other path: TURBO's Cell on gfx950
+    takes shapes past 16384, where its claim ended before, up to the 32-bit offsets of its kernel, and nothing below its
+    ranges nor out of blocks of 16."""
+    kernel_id = policies.cell("gfx950", "hip", "gemm_mxfp8")
 
     def call(m, n, k):
         return dispatch_cells.Call("gfx950", "NT", "mxfp8_e4m3", (("m", m), ("n", n), ("k", k)))
 
-    assert dispatch_cells._supported(kernel_id, call(4096, 4096, 4096))
-    above = [call(32768, 256, 4096), call(256, 256, 32768), call(65536, 32768, 512), call(65520, 16, 65536)]
-    assert not any(dispatch_cells._supported(kernel_id, c) for c in above)
-    assert all(dispatch_cells._taken_above(kernel_id, c) for c in above)
+    taken = [call(4096, 4096, 4096), call(32768, 256, 4096), call(256, 256, 32768), call(65536, 32768, 512)]
+    taken.append(call(65520, 16, 65536))
+    assert all(dispatch_cells._supported(kernel_id, c) for c in taken)
     below_or_refused = [
         call(32768, 256, 256),
         call(8, 32768, 4096),
@@ -94,4 +91,4 @@ def test_a_default_cell_for_any_shape_takes_those_above_its_ranges_that_it_suppo
         call(16, 65536, 65536),
         call(16, 16, 1 << 23),
     ]
-    assert not any(dispatch_cells._taken_above(kernel_id, c) for c in below_or_refused)
+    assert not any(dispatch_cells._supported(kernel_id, c) for c in below_or_refused)

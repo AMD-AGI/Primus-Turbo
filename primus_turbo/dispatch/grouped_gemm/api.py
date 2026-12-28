@@ -77,7 +77,7 @@ def library_default(arch: str, contract: str, accumulate: bool) -> BackendType:
     found = policies.cell(arch, "ck", contract, layout) if layout is not None else None
     ck = False
     if found is not None:
-        cell = cell_of(found[0])
+        cell = cell_of(found)
         ck = arch in cell.archs and kernels.available(cell)
     return BackendType.CK if ck else BackendType.HIPBLASLT
 

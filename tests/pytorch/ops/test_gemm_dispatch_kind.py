@@ -78,7 +78,7 @@ def test_a_call_is_checked_once_per_kind(monkeypatch):
     GlobalBackendManager.set_gemm_backend(BackendType.TRITON, BF16)  # the first kind again: kept
     close(dispatch.gemm(a, False, b, True, torch.bfloat16), a, b)
     assert len(worded) == 3
-    triton = policies.cell(arch_of(a.get_device()), "triton", "gemm")[0]
+    triton = policies.cell(arch_of(a.get_device()), "triton", "gemm")
     assert kernels_run() == {triton: 5, "gemm/generic/bf16_hipblaslt": 2}  # every call is reported
 
 

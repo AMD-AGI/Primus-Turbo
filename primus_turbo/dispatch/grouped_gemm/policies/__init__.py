@@ -26,13 +26,11 @@ __all__ = ["DefaultCell", "Defaults", "cell", "of"]
 
 
 class DefaultCell(NamedTuple):
-    """The Cell of the architecture that a backend runs for a contract and layout when Cells are not asked for.
-    ``any_shape``: also for shapes above the ranges its manifest claims, which are what its tests cover: no dimension
-    below the lower end of a range, and accepted by its ``supports`` function. Its entry then refuses what it cannot
-    compute."""
+    """The Cell that a backend runs for a contract and layout when Cells are not asked for: ``name``, of a Cell of the
+    architecture, or ``generic/<name>``. It runs the calls its manifest and ``supports`` take, as on every other path;
+    what it does not take goes to another backend."""
 
     name: str
-    any_shape: bool = False
 
 
 class Defaults(NamedTuple):
@@ -56,16 +54,12 @@ def of(arch: str) -> Defaults:
 
 
 @functools.lru_cache(maxsize=None)
-def cell(arch: str, technology: str, contract: str, layout: str) -> Optional[Tuple[str, bool]]:
-    """``(kernel ID, any_shape)`` of the Cell that the backend of a technology runs for a contract and layout, or
-    None."""
+def cell(arch: str, technology: str, contract: str, layout: str) -> Optional[str]:
+    """The kernel ID of the Cell that the backend of a technology runs for a contract and layout, or None."""
     found = of(arch).cells.get((technology, contract, layout))
     if found is None:
         return None
-    return (
-        f"grouped_gemm/{found.name}" if "/" in found.name else f"grouped_gemm/{arch}/{found.name}",
-        found.any_shape,
-    )
+    return f"grouped_gemm/{found.name}" if "/" in found.name else f"grouped_gemm/{arch}/{found.name}"
 
 
 def library_cells(ck: bool = False) -> Dict[Tuple[str, str, str], DefaultCell]:

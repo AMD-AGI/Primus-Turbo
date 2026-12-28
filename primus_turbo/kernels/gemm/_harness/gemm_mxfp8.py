@@ -160,7 +160,9 @@ def check(fn, shape, layout="NT", precision="mxfp8_e4m3", form=None, seed=202612
     ref, results = reference(*operands, layout), []
     for slack in (mx.SLACK, 0) if whole["operand_format"] == mx.BLOCK16 else (0,):
         given = stored(operands, whole["operand_format"], slack)
-        results.append(_dense.check(fn, given, ref, whole["out"], form, TAKES, TOLERANCE, seed))
+        results.append(
+            _dense.check(fn, given, ref, whole["out"], form, TAKES, _dense.for_k(TOLERANCE, shape["k"]), seed)
+        )
     result = results[0]
     if len(results) > 1:
         checks = {f"no_slack.{name}": ok for name, ok in results[1]["checks"].items()}
