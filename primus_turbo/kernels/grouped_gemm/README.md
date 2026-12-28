@@ -67,7 +67,7 @@ own. So is where CK and hipBLASLt compute a contract (`libraries`; CK's work-ste
 own), so the dispatch names no architecture. Without auto-tune a call is worded and checked once per kind, as the
 dense GEMM's is (`CellDispatcher.dispatch`). The front end quantizes MXFP8 operands before the call, so it asks first how the Cells that will run read them:
 `mxfp8_operand_format`, `mxfp8_reads_k_blocked` and `adds_mx_into` of `dispatch_fp8.py` answer from the manifest of
-the Cell that the pin or the default names.
+the Cell that the pin or the default names, or from the `TAKES` of the library that it runs.
 
 ## Configurations
 

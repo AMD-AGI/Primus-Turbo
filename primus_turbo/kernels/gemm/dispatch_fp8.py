@@ -288,6 +288,12 @@ _HYBRID_SUPPORTED_DTYPES = (
 
 
 class GEMMFP8HipBLASLtBackend(KernelBackend):
+    # row-major operands; an fp32 out only to add into
+    TAKES = {
+        "gemm_fp8_tensorwise": {"write": ["overwrite", "add"], "out": ["bf16", "fp16", "fp32"]},
+        "gemm_mxfp8": {"write": ["overwrite", "add"], "out": ["bf16", "fp16", "fp32"]},
+    }
+
     @staticmethod
     def kernel_id(**kwargs) -> str:
         return "legacy/hipblaslt"
@@ -375,6 +381,12 @@ class GEMMFP8HipBLASLtBackend(KernelBackend):
 
 
 class GEMMFP8CKBackend(KernelBackend):
+    TAKES = {
+        "gemm_fp8_tensorwise": {"out": ["bf16", "fp16"]},
+        "gemm_fp8_rowwise": {"out": ["bf16", "fp16"]},
+        "gemm_fp8_blockwise": {"out": ["bf16", "fp16"], "trans_c": [False, True]},
+    }
+
     @staticmethod
     def kernel_id(**kwargs) -> str:
         return "legacy/ck"

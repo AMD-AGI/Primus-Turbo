@@ -53,6 +53,12 @@ __all__ = [
 
 
 class KernelBackend(ABC):
+    # What a kernel outside the Kernel Cells (a library's) runs of the calls of each harness of its operator, in the
+    # words of a Cell's manifest (``Cell.takes``): ``{harness: {field: values}}``, a field left out standing for the
+    # first value the harness's ``TAKES`` gives it (operands in row_major, an ``out`` that is replaced). The calls of a
+    # harness it has no entry for, it does not run. ``can_handle`` decides the rest, within these forms.
+    TAKES: Dict[str, Dict[str, list]] = {}
+
     @staticmethod
     @abstractmethod
     def can_handle(**kwargs) -> bool:

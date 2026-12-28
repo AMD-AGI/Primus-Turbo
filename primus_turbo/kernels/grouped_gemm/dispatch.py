@@ -142,6 +142,8 @@ def _num_cus(device: torch.device) -> int:
 
 
 class GroupedGEMMCKBackend(KernelBackend):
+    TAKES = {"grouped_gemm": {"cap_cu": [False, True]}}
+
     @staticmethod
     def kernel_id(**kwargs) -> str:
         return "legacy/ck"
@@ -216,6 +218,8 @@ class GroupedGEMMCKBackend(KernelBackend):
 
 
 class GroupedGEMMVariableKCKBackend(KernelBackend):
+    TAKES = {"grouped_gemm_variable_k": {"trans_c": [False, True], "cap_cu": [False, True]}}
+
     @staticmethod
     def kernel_id(**kwargs) -> str:
         return "legacy/ck"
@@ -304,6 +308,9 @@ HIPBLASLT_WAITS = True
 
 
 class GroupedGEMMHipblasltBackend(KernelBackend):
+    # a limit on the CUs is not kept: hipBLASLt runs on all of them
+    TAKES = {"grouped_gemm": {"cap_cu": [False, True]}}
+
     @staticmethod
     def kernel_id(**kwargs) -> str:
         return "legacy/hipblaslt"
@@ -346,6 +353,16 @@ class GroupedGEMMHipblasltBackend(KernelBackend):
 
 
 class GroupedGEMMVariableKHipblasltBackend(KernelBackend):
+    # a limit on the CUs is not kept: hipBLASLt runs on all of them
+    TAKES = {
+        "grouped_gemm_variable_k": {
+            "write": ["overwrite", "add"],
+            "out": ["same", "fp32"],
+            "trans_c": [False, True],
+            "cap_cu": [False, True],
+        }
+    }
+
     @staticmethod
     def kernel_id(**kwargs) -> str:
         return "legacy/hipblaslt"

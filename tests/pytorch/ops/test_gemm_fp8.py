@@ -631,8 +631,10 @@ def test_gemm_fp8_tensorwise_fused_grad_accum(layout, dtype, format, backend):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("format", [Format.E4M3, Format.HYBRID])
 @pytest.mark.parametrize("backend", [None, BackendType.HIPBLASLT])
-def test_gemm_fp8_mx_fused_grad_accum(dtype, format, backend):
-    """MXFP8 is NT-only, so the layout sweep collapses to a single entry."""
+@pytest.mark.parametrize("main_grad_fp32", [True, False], ids=["main_grad_fp32", "main_grad_16bit"])
+def test_gemm_fp8_mx_fused_grad_accum(dtype, format, backend, main_grad_fp32):
+    """MXFP8 is NT-only, so the layout sweep collapses to a single entry. ``main_grad`` is fp32, as Megatron allocates
+    it, or in the weight's dtype: hipBLASLt adds into both (``mx_wgrad_accum_supported``)."""
     if get_device_compute_capability() < (9, 5):
         pytest.skip("MXFP8 GEMM is gfx950-only")
     _run_gemm_fp8_fused_grad_accum_test(
@@ -643,7 +645,7 @@ def test_gemm_fp8_mx_fused_grad_accum(dtype, format, backend):
         dtype=dtype,
         format=format,
         backend=backend,
-        main_grad_dtype=torch.float32,
+        main_grad_dtype=torch.float32 if main_grad_fp32 else dtype,
         granularity=ScalingGranularity.MX_BLOCKWISE,
         block_size=MXFP8_BLOCK_SIZE,
         scale_dtype=ScaleDtype.E8M0,

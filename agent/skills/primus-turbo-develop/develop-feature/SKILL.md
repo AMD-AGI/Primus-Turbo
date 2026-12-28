@@ -51,6 +51,9 @@ dispatch is `kernels/<operator>/dispatch*.py` the same way, and imports no front
 
 - `can_handle` returns `False`, never raises, for what the backend does not take. For a backend
   that runs a Cell it asks the Cell (`supports`, through the harness), so the two cannot disagree.
+- A library backend names the forms of each harness's calls it runs in `TAKES`, in a manifest's words
+  (`write`, `out`, `operand_format`, ...); the dispatch refuses the other forms before `can_handle`, and answers
+  front ends (`CellDispatcher.takes`) from it. A form it runs that `TAKES` leaves out is refused.
 - `execute` calls the entry of the Cell (`kernels.entry(...)` or its `src.entry` function): the
   function its tests check and its benchmark times. No kernel logic, tiles or tuning tables here.
 - `make_key` holds everything that changes the best kernel (shapes, dtypes, layout, strides,

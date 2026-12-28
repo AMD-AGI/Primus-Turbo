@@ -160,6 +160,16 @@ The entries after this section are of `main`; the operators of the branch are in
   no architecture. What a pinned or default Cell takes, the operand format it reads and whether it adds into an `out`
   are answered by one function each for all GEMMs (`CellDispatcher.takes`, `operand_formats`, `adds_into` in
   `primus_turbo/kernels/_dispatch_cells.py`); the copies of them in the dense and the grouped dispatch are gone.
+- The hipBLASLt and CK backends of the dense and the grouped GEMMs say which forms of each harness's calls they run, as
+  a Cell's manifest does (`KernelBackend.TAKES`: hipBLASLt adds into `out` and writes an fp32 one, CK does neither,
+  both read `row_major` operands). The dispatch refuses a call in another form before their `can_handle` is asked:
+  hipBLASLt no longer takes MXFP8 operands in `block16`, which it would have read as row-major (no default sent it
+  any). `CellDispatcher.takes` answers for a library where the default or pinned backend runs one, instead of None.
+  So `mx_wgrad_accum_supported`, which frameworks ask before they let the MXFP8 weight gradient be added into
+  `main_grad`, asks the GEMM on every GPU instead of answering on gfx1250 only: on gfx950 it is True for a contiguous
+  bf16, fp16 or fp32 `main_grad`, where the dense MXFP8 GEMM runs hipBLASLt and the grouped one its FlyDSL Cell, both
+  adding in their epilogue; on a GPU without MXFP8, gfx942, it is False. `mx1250_main_grad_ok` of
+  `pytorch/ops/utils.py` is `mx_main_grad_ok`.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

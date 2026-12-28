@@ -6,13 +6,18 @@
 
 """The operators' choice of a kernel for low-precision operands (``kernels/gemm/dispatch.py``, ``dispatch_fp8.py``,
 ``dispatch_fp4.py``, ``kernels/grouped_gemm/dispatch_fp8.py``): the defaults per architecture, what a tuned choice may serve,
-and how an MXFP8 grouped call reads in the words of its harnesses."""
+how an MXFP8 grouped call reads in the words of its harnesses, and what the kernel that runs a call takes, a Cell's or a
+library's."""
 
 import pytest
 import torch
 
+from primus_turbo.common.backend import BackendChoice
 from primus_turbo.common.device import is_gfx1250
+from primus_turbo.common.operand_format import mx
+from primus_turbo.kernels import _dispatch_cells
 from primus_turbo.kernels.gemm import dispatch
+from primus_turbo.kernels.gemm import dispatch_bf16 as bf16
 from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
 from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
 from primus_turbo.kernels.gemm import dispatch_fp8 as fp8
@@ -27,9 +32,10 @@ from primus_turbo.pytorch.core.backend import (
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     ScalingGranularity,
+    check_mxfp8_support,
     float8_e4m3,
 )
-from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8
+from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8, mx_wgrad_accum_supported
 
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -233,3 +239,106 @@ def test_the_wording_of_an_mxfp8_variable_k_call(arch, trans_c):
     assert [(f, h) for *_, f, h in _said(cells, {**into, "out": fp32, "may_store": True})] == stores
     assert _said(cells, {**into, "out": fp32[:1]}) == []
     assert "not a contiguous" in cells.why_no_call(None, **{**into, "out": fp32[:1]})
+
+
+# ---- what the kernel that runs a call takes: a Cell's manifest, a library's TAKES ----
+
+_DISPATCHERS = (
+    bf16.GEMMKernelDispatcher,
+    fp8.GEMMFP8KernelDispatcher,
+    dispatch_grouped.GroupedGEMMKernelDispatcher,
+    dispatch_grouped.GroupedGEMMVariableKKernelDispatcher,
+    dispatch_grouped_fp8.GroupedGEMMFP8KernelDispatcher,
+    dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher,
+)
+
+
+def test_the_libraries_take_forms_of_their_harnesses():
+    """A library backend's ``TAKES`` names harnesses of its operator, and only the fields and values of their ``TAKES``,
+    as ``check`` holds a Cell's manifest to them."""
+    named = set()
+    for dispatcher in _DISPATCHERS:
+        operator = dispatcher._cells.operator
+        for entry in dispatcher._backends.values():
+            library = entry.impl.existing_kernel
+            for harness, takes in (library.TAKES if library is not None else {}).items():
+                known = _dispatch_cells._harness_takes(operator, harness)
+                assert known, (library.__name__, harness)
+                for field, values in takes.items():
+                    assert field in known and set(values) <= set(known[field]), (
+                        library.__name__,
+                        harness,
+                        field,
+                    )
+                named.add((library, harness))
+    assert len(named) == 10
+
+
+@pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])
+def test_what_runs_the_mxfp8_gemms_takes(name):
+    """``CellDispatcher.takes`` answers for the kernel that runs a call: a Cell by its manifest, a library by its
+    ``TAKES`` where it computes the contract there (``libraries``), and nothing (None) where nothing does. So the
+    operand format, and whether the MXFP8 weight gradient adds into a ``main_grad``, are answered on every GPU; what
+    the bf16 grouped GEMM merges is not changed by it."""
+    dense = fp8.GEMMFP8KernelDispatcher.takes(name, "gemm_mxfp8", "NT")
+    harness = dispatch_grouped_fp8.VARIABLE_K_MX.harness
+    grouped = dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher.takes(name, harness, "NT")
+    if name == "gfx942":  # no MXFP8 GEMM runs there
+        assert dense is None and grouped is None
+    elif name == "gfx950":
+        assert dense is fp8.GEMMFP8HipBLASLtBackend.TAKES["gemm_mxfp8"]
+        assert grouped == _dispatch_cells.cell_of("grouped_gemm/gfx950/mxfp8_nt_variable_k_flydsl").takes
+    else:
+        assert dense == _dispatch_cells.cell_of("gemm/gfx1250/mxfp8_nt_tdm_flydsl").takes
+    assert _dispatch_cells.operand_formats(dense)[0] == (mx.BLOCK16 if name == "gfx1250" else mx.ROW_MAJOR)
+    fp32, half = torch.zeros(64, 64), torch.zeros(64, 64, dtype=BF16)
+    for takes in (dense, grouped):
+        assert _dispatch_cells.adds_into(takes, fp32) is (name != "gfx942")
+        assert _dispatch_cells.adds_into(takes, half) is (name != "gfx942")
+        assert not _dispatch_cells.adds_into(takes, fp32[:, ::2])
+
+    pin = lambda backend: fp8.GEMMFP8KernelDispatcher.takes(  # noqa: E731
+        name, "gemm_mxfp8", "NT", BackendChoice(backend=backend)
+    )
+    assert pin(BackendType.CK) is None  # no MXFP8 GEMM of CK
+    if name == "gfx950":  # TURBO's Cell replaces out
+        assert not _dispatch_cells.adds_into(pin(BackendType.TURBO), fp32)
+    assert dispatch_grouped._default_adds(name) is (name == "gfx1250")
+
+
+@needs_gpu
+@pytest.mark.gfx1250
+def test_a_library_runs_the_forms_it_names(arch):
+    """hipBLASLt reads MXFP8 operands row-major (its ``TAKES``): a call of ``block16`` operands, which its
+    ``can_handle`` alone takes, is not run by it, and the reason names the form."""
+    if float8_e4m3 is not torch.float8_e4m3fn:
+        pytest.skip("block16 is E4M3FN, which this process's E4M3 is not")
+    arch("gfx950")
+    m, n, k = 64, 64, 256
+    a, b = (torch.zeros(rows, k, dtype=float8_e4m3, device="cuda") for rows in (m, n))
+
+    def scales(rows, operand_format):
+        dtype = torch.uint8 if operand_format == mx.BLOCK16 else torch.float8_e8m0fnu
+        return torch.zeros(mx.scale_shape(rows, k, operand_format), dtype=dtype, device="cuda")
+
+    call = dict(a=a, b=b, trans_a=False, trans_b=True, out_dtype=BF16, trans_c=False, granularity=MX)
+    block16 = dict(call, a_scale_inv=scales(m, mx.BLOCK16), b_scale_inv=scales(n, mx.BLOCK16))
+    row_major = dict(call, a_scale_inv=scales(m, mx.ROW_MAJOR), b_scale_inv=scales(n, mx.ROW_MAJOR))
+    hipblaslt = fp8.GEMMFP8KernelDispatcher._backends[BackendType.HIPBLASLT].impl
+    assert hipblaslt.select(**row_major) is hipblaslt.existing_kernel
+    assert hipblaslt.existing_kernel.can_handle(**block16)
+    assert hipblaslt.select(**block16) is None
+    assert "operand_format=block16" in hipblaslt.why_not(**block16)
+
+
+@needs_gpu
+@pytest.mark.gfx1250
+def test_mx_wgrad_accum_supported_asks_the_gemm():
+    """A framework asks before it lets the MXFP8 weight gradient be added into ``main_grad``: answered by the GEMM of
+    the GPU, whatever runs it there, a Cell or a library. True for a contiguous fp32 ``main_grad`` where the GPU runs
+    MXFP8, False where it does not, and for a ``main_grad`` that is not contiguous."""
+    supported = check_mxfp8_support()[0]
+    for grouped in (False, True):
+        main_grad = torch.zeros((2, 256, 256) if grouped else (256, 256), device="cuda")
+        assert mx_wgrad_accum_supported(grouped, main_grad) is supported, grouped
+        assert not mx_wgrad_accum_supported(grouped, main_grad[..., ::2]), grouped

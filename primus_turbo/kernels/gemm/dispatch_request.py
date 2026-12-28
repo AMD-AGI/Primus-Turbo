@@ -35,6 +35,9 @@ class GEMMCells(Cells):
     def default_backend(self, arch: str, harness: str) -> Optional[BackendType]:
         return defaults.of(arch).backend.get(harness)
 
+    def library(self, technology: str, arch: str, harness: str) -> bool:
+        return defaults.library(arch, technology, harness)
+
     def why_no_form(self, field: str, value) -> str:
         if field == "write":
             return (

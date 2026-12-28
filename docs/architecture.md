@@ -159,10 +159,11 @@ The two sides of that call divide the work, and neither knows the other's part:
 
 So a new variable-K Cell changes `kernels/grouped_gemm/` only, and a new rule for merging or owning
 `main_grad` changes `pytorch/ops` only. MXFP8 operands are quantized before the call, pre-quantized weights in the
-public API included, so the front end asks the operator first which format its Cells read (`mxfp8_operand_format`
-of `kernels/gemm/dispatch.py` and `kernels/grouped_gemm/dispatch_fp8.py`, from their manifests) and quantizes into
-it; the recipes of `block16` are `mx1250_recipes` in `pytorch/ops/utils.py`. One exception is left:
-`mx_wgrad_accum_supported`, which frameworks ask, answers on gfx1250 only. The quantizers follow the same split:
+public API included, so the front end asks the operator first which format its kernels read (`mxfp8_operand_format`
+of `kernels/gemm/dispatch.py` and `kernels/grouped_gemm/dispatch_fp8.py`, from the manifest of the Cell, or the
+`TAKES` of the library, that runs the call) and quantizes into it; the recipes of `block16` are `mx1250_recipes` in
+`pytorch/ops/utils.py`. `mx_wgrad_accum_supported`, which frameworks ask before they let the weight gradient be added
+into `main_grad`, is answered the same way (`adds_mx_into`), on every GPU. The quantizers follow the same split:
 `kernels/quantization/dispatch.py` chooses among the kernels in `common/*/quantization`, which are components and
 not Cells.
 
@@ -256,6 +257,13 @@ Python package that a backend imports; how the MXFP4 and MXFP6 backends launch i
 A library call is not a Cell, so each is compiled once and has one launch path: its backend.
 Auto-tune times it beside the Cells under the kernel ID of that backend (`legacy/hipblaslt`,
 `legacy/ck`).
+
+A library backend says which forms of the calls of each harness it runs, in the words of a Cell's manifest: the
+`TAKES` of its `KernelBackend` (an `out` it adds into, an fp32 one, a transposed one; a field left out is its first
+value, so its operands are `row_major`). The dispatch refuses a call in another form before its `can_handle` is asked,
+and answers what a front end asks about the kernel that will run (`CellDispatcher.takes`: the operand format, whether
+it adds into `main_grad`) from it as from a manifest. Where a library computes a contract right is `libraries` in
+`defaults/<arch>.py`.
 
 ## Why it is built this way
 

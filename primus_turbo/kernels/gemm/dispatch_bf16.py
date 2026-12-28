@@ -137,6 +137,8 @@ _HIPBLASLT_SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 class GEMMHipBLASLtBackend(KernelBackend):
+    TAKES = {"gemm": {"write": ["overwrite", "add"], "out": ["same", "fp32"]}}
+
     @staticmethod
     def kernel_id(**kwargs) -> str:
         return "legacy/hipblaslt"

@@ -70,12 +70,13 @@ def test_a_call_is_checked_once_per_kind(monkeypatch):
     assert len(worded) == 2
     GlobalBackendManager.set_gemm_backend(BackendType.HIPBLASLT, BF16)  # another pin: another kind
     close(dispatch.gemm(a, False, b, True, torch.bfloat16), a, b)
-    assert len(worded) == 2  # a backend that runs its own kernel needs no words of the Cells
+    close(dispatch.gemm(a, False, b, True, torch.bfloat16), a, b)
+    assert len(worded) == 3  # a library's too, once: it runs the forms of its TAKES
     GlobalBackendManager.set_gemm_backend(BackendType.TRITON, BF16)  # the first kind again: kept
     close(dispatch.gemm(a, False, b, True, torch.bfloat16), a, b)
-    assert len(worded) == 2
+    assert len(worded) == 3
     triton = defaults.cell(arch_of(a.get_device()), "triton", "gemm")[0]
-    assert kernels_run() == {triton: 5, "legacy/hipblaslt": 1}  # every call is reported
+    assert kernels_run() == {triton: 5, "legacy/hipblaslt": 2}  # every call is reported
 
 
 def test_a_refusal_has_the_call_checked_again(monkeypatch):
