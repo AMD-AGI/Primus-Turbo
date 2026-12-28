@@ -10,6 +10,6 @@ from primus_turbo.dispatch.gemm.policies import BACKEND, Defaults, library_cells
 
 DEFAULTS = Defaults(
     backend=BACKEND,
-    cells={**library_cells(), **triton_cells(any_shape=frozenset({"gemm_fp8_blockwise"}))},
+    cells={**library_cells(ck=True), **triton_cells(any_shape=frozenset({"gemm_fp8_blockwise"}))},
     gradients_as_nt=False,  # it has kernels tuned for the other layouts
 )

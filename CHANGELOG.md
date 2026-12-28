@@ -244,6 +244,17 @@ The entries after this section are of `main`; the operators of the branch are in
   the kernel ID of the default bf16 GEMM is `gemm/generic/bf16_hipblaslt`, no more `legacy/hipblaslt`. Behaviour: a TT
   call, or one with an operand that is not contiguous, is no longer handed to hipBLASLt (its launcher refused them at
   run time); another Cell takes it.
+- The dense GEMM's FP8 libraries are Cells too: hipBLASLt's `gemm/generic/fp8_tensorwise_hipblaslt` (gfx942, gfx950,
+  gfx1250) and `gemm/gfx950/mxfp8_hipblaslt` (row-major operands), CK's `gemm/generic/fp8_tensorwise_ck`,
+  `fp8_rowwise_ck` and `fp8_blockwise_ck` (gfx942, gfx950; `requires: [ck]`; their `supports` hold the limits measured
+  on gfx942 and gfx950; the launcher returns a new tensor, which is copied into the harness's `out`). The HIPBLASLT
+  and CK backends of `turbo.ops.gemm_fp8` run Cells only, by default these (`policies`: `library_cells(ck=...)`);
+  `GEMMFP8HipBLASLtBackend`, `GEMMFP8CKBackend`, `kernels/gemm/libraries/ck.py` and the FP8 lines of
+  `libraries.COMPUTES` are gone. Behaviour: their kernel IDs are the Cells' (no more `legacy/hipblaslt`, `legacy/ck`
+  for dense FP8); CK no longer takes a non-contiguous call, nor one of two FP8 formats (it computed them wrong:
+  blockwise always, tensorwise and rowwise at k = 64 on gfx942) or a blockwise `trans_c` (exchanging the operands
+  paired the 128x128 scale blocks of b with the rows of the output); hipBLASLt or Triton takes those; a CK call writes
+  into `out` with one more copy.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

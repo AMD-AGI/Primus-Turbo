@@ -25,7 +25,6 @@ from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_grouped_fp8
 from primus_turbo.dispatch.grouped_gemm import api as dispatch_grouped
 from primus_turbo.kernels.gemm.contracts import _fp8 as fp8_contract
 from primus_turbo.kernels.gemm.libraries import aiter as aiter_lib
-from primus_turbo.kernels.gemm.libraries import ck as ck_lib
 from primus_turbo.kernels.gemm.libraries import hipblaslt as hipblaslt_lib
 from primus_turbo.kernels.grouped_gemm import libraries as grouped_libraries
 from primus_turbo.kernels.grouped_gemm.libraries import ck as grouped_ck
@@ -56,7 +55,7 @@ def arch(monkeypatch):
     """Sets the architecture the dispatch and the libraries see, with the CK kernels built."""
 
     def fake(name):
-        modules = (dispatch, fp8, fp8_contract, fp4, fp6, aiter_lib, ck_lib, hipblaslt_lib)
+        modules = (dispatch, fp8, fp8_contract, fp4, fp6, aiter_lib, hipblaslt_lib)
         grouped = (dispatch_grouped, dispatch_grouped_fp8, grouped_libraries, grouped_ck, grouped_hipblaslt)
         for module in (*modules, *grouped):
             for known in ("gfx942", "gfx950", "gfx1250"):
@@ -146,7 +145,8 @@ def test_auto_tune_keeps_a_fused_gradient(monkeypatch, grouped):
         else fp8.GEMMFP8KernelDispatcher
     )
     ck = dispatcher._backends[BackendType.CK].impl
-    ck = getattr(ck, "existing_kernel", ck)  # a backend with Cells: its kernel outside them
+    # the grouped CK backend wraps a library kernel; the dense one runs CK's Cell
+    ck = getattr(ck, "existing_kernel", None) or fp8.CELLS.cell_backend("gemm/generic/fp8_tensorwise_ck")
     monkeypatch.setattr(dispatcher, "_cache", type(dispatcher._cache)(16))
     monkeypatch.setattr(
         dispatcher, "profile", classmethod(lambda cls, impl, **kw: 1.0 if impl is ck else 2.0)
@@ -296,7 +296,9 @@ def test_the_libraries_take_forms_of_their_harnesses():
                         field,
                     )
                 named.add((library, harness))
-    assert len(named) == 9  # the bf16 hipBLASLt GEMM is a Cell (gemm/generic/bf16_hipblaslt)
+    assert (
+        len(named) == 4
+    )  # the dense GEMM's libraries are Cells; the grouped GEMM's CK and hipBLASLt are left
 
 
 @pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])
@@ -311,7 +313,7 @@ def test_what_runs_the_mxfp8_gemms_takes(name):
     if name == "gfx942":  # no MXFP8 GEMM runs there
         assert dense is None and grouped is None
     elif name == "gfx950":
-        assert dense is fp8.GEMMFP8HipBLASLtBackend.TAKES["gemm_mxfp8"]
+        assert dense == _dispatch_cells.cell_of("gemm/gfx950/mxfp8_hipblaslt").takes
         assert grouped == _dispatch_cells.cell_of("grouped_gemm/gfx950/mxfp8_nt_variable_k_flydsl").takes
     else:
         assert dense == _dispatch_cells.cell_of("gemm/gfx1250/mxfp8_nt_tdm_flydsl").takes
@@ -334,8 +336,8 @@ def test_what_runs_the_mxfp8_gemms_takes(name):
 @needs_gpu
 @pytest.mark.gfx1250
 def test_a_library_runs_the_forms_it_names(arch):
-    """hipBLASLt reads MXFP8 operands row-major (its ``TAKES``): a call of ``block16`` operands, which its
-    ``can_handle`` alone takes, is not run by it, and the reason names the form."""
+    """hipBLASLt's MXFP8 Cell reads operands row-major (its manifest's ``takes``): a call of ``block16`` operands is not
+    run by it, and the reason names the form."""
     if float8_e4m3 is not torch.float8_e4m3fn:
         pytest.skip("block16 is E4M3FN, which this process's E4M3 is not")
     arch("gfx950")
@@ -350,10 +352,9 @@ def test_a_library_runs_the_forms_it_names(arch):
     block16 = dict(call, a_scale_inv=scales(m, mx.BLOCK16), b_scale_inv=scales(n, mx.BLOCK16))
     row_major = dict(call, a_scale_inv=scales(m, mx.ROW_MAJOR), b_scale_inv=scales(n, mx.ROW_MAJOR))
     hipblaslt = fp8.GEMMFP8KernelDispatcher._backends[BackendType.HIPBLASLT].impl
-    assert hipblaslt.select(**row_major) is hipblaslt.existing_kernel
-    assert hipblaslt.existing_kernel.can_handle(**block16)
+    assert hipblaslt.select(**row_major) is fp8.CELLS.cell_backend("gemm/gfx950/mxfp8_hipblaslt")
     assert hipblaslt.select(**block16) is None
-    assert "operand_format=block16" in hipblaslt.why_not(**block16)
+    assert "block16" in hipblaslt.why_not(**block16)
 
 
 @needs_gpu

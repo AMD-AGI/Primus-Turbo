@@ -1,0 +1,63 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Composable Kernel's FP8 GEMM with tensorwise scales, with the calling convention of
+gemm/_harness/gemm_fp8_tensorwise.py. The kernels are CK's: this calls the launcher the package builds at install with CK, which
+the PyTorch extension registers, and copies its result into ``out``."""
+
+import torch
+
+_TRANS = {"NT": (False, True), "NN": (False, False), "TN": (True, False)}
+_FP8 = {torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz}
+
+
+def _mnk(a, b, layout):
+    trans_a, trans_b = _TRANS[layout]
+    m, k = (a.shape[1], a.shape[0]) if trans_a else (a.shape[0], a.shape[1])
+    n, b_k = (b.shape[0], b.shape[1]) if trans_b else (b.shape[1], b.shape[0])
+    if b_k != k:
+        raise ValueError(f"the operands do not agree on k: a {tuple(a.shape)}, b {tuple(b.shape)} ({layout})")
+    if min(m, n, k) < 1:
+        raise ValueError(f"m, n and k are at least 1, not {m}, {n} and {k}")
+    return m, n, k
+
+
+def _common(a, b, out, scales, layout, outs):
+    if layout not in _TRANS:
+        raise ValueError(f"layout {layout!r} is not one of {list(_TRANS)}")
+    if a.ndim != 2 or b.ndim != 2 or out.ndim != 2:
+        raise ValueError(f"a, b and out are 2-D, not {a.ndim}-D, {b.ndim}-D and {out.ndim}-D")
+    if a.dtype not in _FP8 or b.dtype not in _FP8:
+        raise ValueError(f"a and b are FP8, not {a.dtype} and {b.dtype}")
+    if out.dtype not in outs:
+        raise ValueError(f"out is one of {sorted(map(str, outs))}, not {out.dtype}")
+    tensors = (a, b, out, *scales)
+    if not a.is_cuda or any(t.device != a.device for t in tensors):
+        raise ValueError("a, b, their scales and out are on one GPU")
+    if not all(t.is_contiguous() for t in (a, b, out)):
+        raise ValueError("a, b and out are contiguous")
+    return _mnk(a, b, layout)
+
+
+def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
+    """``out`` = the product of the scaled ``op(a)`` and ``op(b)``."""
+    m, n, _ = _common(a, b, out, (a_scale_inv, b_scale_inv), layout, {torch.bfloat16, torch.float16})
+    if a.dtype != b.dtype:
+        raise ValueError(
+            f"a and b are of one FP8 format, not {a.dtype} and {b.dtype}: CK computes one of each wrong"
+        )
+    for name, scale in (("a_scale_inv", a_scale_inv), ("b_scale_inv", b_scale_inv)):
+        if scale.dtype != torch.float32 or scale.numel() != 1:
+            raise ValueError(f"{name} is one float32, not {scale.dtype} {tuple(scale.shape)}")
+    want = (m, n)
+    if tuple(out.shape) != want:
+        raise ValueError(f"out is {list(want)}, not {list(out.shape)}")
+    trans_a, trans_b = _TRANS[layout]
+    lhs, rhs, lhs_scale, rhs_scale, trans_lhs, trans_rhs = a, b, a_scale_inv, b_scale_inv, trans_a, trans_b
+    product = torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8(
+        lhs, rhs, lhs_scale, rhs_scale, trans_lhs, trans_rhs, out.dtype, "TENSORWISE"
+    )
+    out.copy_(product)

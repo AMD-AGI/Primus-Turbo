@@ -24,35 +24,30 @@ import torch
 from primus_turbo.common.low_precision import float8_e4m3, float8_e5m2
 from primus_turbo.kernels._request import dtype_name
 
-__all__ = ["COMPUTES", "FP4_GEMM_MAX_OUT_BYTES", "FP8_DTYPES", "computes", "fp4_gemm_out_fits"]
+__all__ = ["COMPUTES", "FP4_GEMM_MAX_OUT_BYTES", "computes", "fp4_gemm_out_fits"]
 
 _HIPBLASLT = frozenset({"hipblaslt"})
 _CK = frozenset({"ck"})
 _AITER = frozenset({"aiter"})
 
 # contract -> the libraries that compute it right, on every architecture whose line below does not say otherwise
-COMMON: Dict[str, FrozenSet[str]] = {
-    "gemm_fp8_tensorwise": _HIPBLASLT | _CK,
-    "gemm_fp8_rowwise": _CK,
-    "gemm_fp8_blockwise": _CK,
-}
+COMMON: Dict[str, FrozenSet[str]] = {}
 
 # architecture (``primus_turbo.common.device.arch_of``) -> contract -> the libraries that compute it right there
 COMPUTES: Dict[str, Mapping[str, FrozenSet[str]]] = {
     "gfx942": COMMON,  # no MXFP8, MXFP6 or MXFP4 GEMM
     "gfx950": {
         **COMMON,
-        "gemm_mxfp8": _HIPBLASLT,
         "gemm_mxfp6": _AITER,
         "gemm_mxfp4": _HIPBLASLT | _AITER,
         "gemm_mxfp4_preshuffled": _AITER,
     },
     # CK does not run there, and hipBLASLt's MXFP8 GEMM is not correct
-    "gfx1250": {"gemm_fp8_tensorwise": _HIPBLASLT, "gemm_mxfp4": _HIPBLASLT},
+    "gfx1250": {"gemm_mxfp4": _HIPBLASLT},
 }
 
 # an architecture without a line in COMPUTES
-OTHER: Mapping[str, FrozenSet[str]] = {**COMMON, "gemm_mxfp8": _HIPBLASLT, "gemm_mxfp4": _HIPBLASLT}
+OTHER: Mapping[str, FrozenSet[str]] = {**COMMON, "gemm_mxfp4": _HIPBLASLT}
 
 
 def computes(arch: str, library: str, contract: str) -> bool:
@@ -70,17 +65,3 @@ def fp4_gemm_out_fits(a, b, out_dtype) -> bool:
     """Whether the NT GEMM ``[M, N] = a [M, K] @ b [N, K]^T`` writes fewer than ``FP4_GEMM_MAX_OUT_BYTES`` bytes of
     ``out_dtype``. Plain arithmetic, safe inside compiled regions."""
     return a.size(0) * b.size(0) * out_dtype.itemsize < FP4_GEMM_MAX_OUT_BYTES
-
-
-# (a, b, out) dtype names, as the request metadata has them, of the FP8 GEMMs of hipBLASLt and CK: one FP8 format for
-# both operands, or E4M3 with E5M2, into fp16 or bf16
-FP8_DTYPES: FrozenSet[tuple] = frozenset(
-    (dtype_name(a), dtype_name(b), dtype_name(out))
-    for a, b in (
-        (float8_e4m3, float8_e4m3),
-        (float8_e5m2, float8_e5m2),
-        (float8_e4m3, float8_e5m2),
-        (float8_e5m2, float8_e4m3),
-    )
-    for out in (torch.float16, torch.bfloat16)
-)
