@@ -10,15 +10,16 @@ Kernels 检查它能否承接本次请求，通过后由这个 Cell 调用 PyTor
 
 ## 1. 目录按变更边界划分
 
-Ops 包括框架入口和共享的算子逻辑。建议在 `primus_turbo/` 下新增内部包 `ops/` 放跨框架的请求和选择逻辑，
-公开 API、自动微分和实参绑定留在各框架入口。这样不必把同一份发布策略分别写进 PyTorch 和 JAX，也不要求 JAX 导入 PyTorch。
+Ops 包括框架入口和共享的算子逻辑。建议在 `primus_turbo/` 下新增内部包 `dispatch/` 放跨框架的请求和选择逻辑，
+公开 API、自动微分和实参绑定留在各框架入口。包不叫 `ops/`，以免和公开的 `pytorch/ops`、测试和基准里的 `ops/` 目录混淆；
+文中的 Ops 指职责，包括框架入口和这个包。这样不必把同一份发布策略分别写进 PyTorch 和 JAX，也不要求 JAX 导入 PyTorch。
 
 ```text
 primus_turbo/
   pytorch/ops/                     公开算子、自动微分、梯度生命周期和实参绑定
   jax/lax/                         JAX 算子和框架绑定，不依赖 torch
-  ops/                          +  Ops 的共享部分，不依赖具体框架
-    _dispatch.py                +  统一选择：默认 ID、pin、优化策略、跨实现调优、回退、缓存和报告
+  dispatch/                     +  Ops 的共享部分，不依赖具体框架
+    _select.py                  +  统一选择：默认 ID、pin、优化策略、跨实现调优、回退、缓存和报告
     _tune_store.py              +  跨实现调优结果的保存与复用
     <operator>/                 +  例如 gemm/ 或 grouped_gemm/
       api.py                    +  组合算子、构造请求、提交选择、按选中表示组织参数
@@ -50,7 +51,7 @@ benchmark/ops/training/            通过公开算子回放真实模型的形状
 
 - `kernels/grouped_gemm/` 定义可直接调用的实现契约。`grouped_gemm` 计算 grouped-M，`grouped_gemm_variable_k`
   计算权重梯度。每种契约的分组维度、输出形状和写入语义只定义一次，所有架构和 Harness 共用。
-- `ops/grouped_gemm/` 把训练需求翻译成上述请求。显式启用优化策略后，按设备和调用范围选择实现。即使使用同一个 `generic/` Cell，
+- `dispatch/grouped_gemm/` 把训练需求翻译成上述请求。显式启用优化策略后，按设备和调用范围选择实现。即使使用同一个 `generic/` Cell，
   gfx950 和 gfx1250 也要分别验证、分别晋升。
 
 保留 `kernels/` 下的相对路径 `<operator>/<arch>/<cell>` 作为稳定 ID，不在中间插入精度、框架、后端或团队目录。
@@ -65,8 +66,8 @@ benchmark/ops/training/            通过公开算子回放真实模型的形状
 以 [BF16 路径][bf16] 为例，同一个文件既推导布局、分配输出，又包装 hipBLASLt、组织候选和定义缓存键。
 这些职责变化的原因不同，不需要按精度各维护一个 dispatcher。
 
-**提议。** 各算子描述请求和参数如何绑定，默认与显式选择统一放在 `ops/_dispatch.py`。
-下表中 `api.py`、`policies/` 属于 `ops/gemm/`，`contracts/`、`libraries/` 属于 `kernels/gemm/`。
+**提议。** 各算子描述请求和参数如何绑定，默认与显式选择统一放在 `dispatch/_select.py`。
+下表中 `api.py`、`policies/` 属于 `dispatch/gemm/`，`contracts/`、`libraries/` 属于 `kernels/gemm/`。
 
 | 现有代码 | 目标归属 |
 |---|---|
@@ -77,7 +78,7 @@ benchmark/ops/training/            通过公开算子回放真实模型的形状
 | [dispatch_aiter.py][aiter] 及各精度文件中的库后端 | `libraries/aiter.py`、`hipblaslt.py`、`ck.py`，各自负责准入和调用，包括 AITER 的补齐、分块和版本差异 |
 | 各精度的后端表、dispatcher 子类和 `_default` | `policies/` 声明默认 ID 和可选优化策略，公共调度执行选择。新增候选不改全局枚举、调度子类或共享注册表 |
 
-`ops/<operator>/api.py` 是内部入口，不替代公开的 `turbo.ops`。它可以组合算子，例如[单专家 grouped GEMM][entry] 调用 dense GEMM，
+`dispatch/<operator>/api.py` 是内部入口，不替代公开的 `turbo.ops`。它可以组合算子，例如[单专家 grouped GEMM][entry] 调用 dense GEMM，
 但不能按架构、后端名或 Cell ID 再写一套选择分支。原生库调用仍在 `common/`，框架注册仍在各自的 `bindings/`。
 
 现有的 [`_dispatch_cells.py`][selection] 也按同一标准拆分：发现、准入和入口解析复用 Kernels 的直接接口；
@@ -130,7 +131,7 @@ grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl/
 | 哪些表示与原请求等价？ | `contracts/<contract>.py` | 对允许交换操作数的乘积，可以用交换表达输出转置；不能为适配实现丢掉累加要求 |
 | 实现能否接收这种表示？ | Cell 的声明与 `supports`，或库适配器 | 支持 BF16 不代表支持 FP32 输出的累加；部分实现还要求整 tile |
 | 这个环境能否运行它？ | 加载器或库适配器 | 原生构建是否匹配、依赖是否存在；缺少构建不等于输入非法 |
-| 多个实现都满足时用谁？ | `ops/_dispatch.py` 按默认 ID 或显式配置选择 | PyTorch 默认选 Torch Cell，启用优化策略后 gfx950 和 gfx1250 可以选择不同实现 |
+| 多个实现都满足时用谁？ | `dispatch/_select.py` 按默认 ID 或显式配置选择 | PyTorch 默认选 Torch Cell，启用优化策略后 gfx950 和 gfx1250 可以选择不同实现 |
 | 怎么证明实现满足承诺？ | `_harness/<contract>.py` | 用非零初值、空专家、带填充的输入和独立参考结果验证 |
 
 Ops 定义调用方可观察的语义；其中实现必须遵守的部分写在 `kernels/<operator>/contracts/`，Ops 与 Harness 都引用它。
@@ -143,8 +144,8 @@ Ops 定义调用方可观察的语义；其中实现必须遵守的部分写在 
 `shapes` 和 `supports`。任何一项不通过都给出原因。直接按 ID 调用跳过的是候选排序，不是这道检查。
 Ops 可以缩小候选范围，不能把 Kernels 拒绝的调用改判为可用。
 
-**选择与执行的接口。** 框架入口提取实参元数据，`ops/<operator>/api.py` 用契约生成逻辑请求及允许的执行表示。
-`ops/_dispatch.py` 确定本次请求的候选范围，向 Kernels 查询准入和入口，返回选中的入口、采用的表示和选择原因。
+**选择与执行的接口。** 框架入口提取实参元数据，`dispatch/<operator>/api.py` 用契约生成逻辑请求及允许的执行表示。
+`dispatch/_select.py` 确定本次请求的候选范围，向 Kernels 查询准入和入口，返回选中的入口、采用的表示和选择原因。
 没有显式配置时，候选只有默认 ID 对应的 Torch Cell。默认选择和显式 pin 这个 ID 的执行过程相同，报告中的选择原因不同。
 `api.py` 按选中的表示安排参数顺序，具体的张量准备、流绑定和启动由框架侧完成。调优试跑复用相同的绑定逻辑，写入隔离的临时输出。
 调度器不反向导入特定算子的 `api.py`，也不解释 GEMM 的转置或缩放规则。
@@ -185,6 +186,7 @@ Ops 可以缩小候选范围，不能把 Kernels 拒绝的调用改判为可用�
 默认按对应 Torch Cell 声明支持的格式准备输入。若显式选择其他实现，`api.py` 应根据指定范围内的消费者共同支持的格式回答，
 不能因为仓库里恰好有一个候选就改变答案。
 一旦调用方已经按 `block16` 打包，正式调用只能选择能读该格式的实现，不能回退到把同一缓冲区当 `row_major` 读取的库。
+（现状：[#927][pr927] 起库用 `TAKES` 声明自己读的格式，`block16` 的调用不再交给 `row_major` 的库。）
 如果没有共同格式，就在准备输入时说明冲突。包级 [capabilities][capabilities] 只表示存在某项能力，不保证本次调用可用。
 
 ## 4. Ops 默认选择 Torch Cell，其他实现显式选择
@@ -194,7 +196,7 @@ Ops 可以缩小候选范围，不能把 Kernels 拒绝的调用改判为可用�
 
 ### 默认只解析一个 ID
 
-`ops/<operator>/policies/__init__.py` 按框架和契约给出默认 ID。例如 `(pytorch, gemm)` 对应 `gemm/generic/torch`。
+`dispatch/<operator>/policies/__init__.py` 按框架和契约给出默认 ID。例如 `(pytorch, gemm)` 对应 `gemm/generic/torch`。
 Ops 直接按 ID 查找，不扫描 manifest、不读取调优结果、不启动跨实现计时。新增 Cell 或发布优化策略都不会改变这个映射。
 JAX 不使用 PyTorch 的默认 ID，也不加载 Torch Cell。
 
@@ -218,10 +220,12 @@ JAX 不使用 PyTorch 的默认 ID，也不加载 Torch Cell。
 
 ### 显式启用的优化策略
 
-`ops/<operator>/policies/<arch>.py` 只描述可选的优化，不定义未配置时的行为。策略可以只覆盖少数调用；
+`dispatch/<operator>/policies/<arch>.py` 只描述可选的优化，不定义未配置时的行为。策略可以只覆盖少数调用；
 未命中规则的 PyTorch 调用仍选 Torch Cell。同一契约可在基础规则上追加互不重叠的局部替换。每条规则只写三件事：
 
-- **范围**：对用户请求匹配精度、逻辑布局、写入形式、输出类型、存储格式和资源约束。维度可取精确值或闭区间。未限制的字段表示全部。
+- **范围**：对用户请求匹配精度、逻辑布局、写入形式、输出类型、存储格式和资源约束。未限制的字段表示全部。
+  静态维（专家数、权重形状）可取精确值或闭区间。动态维由每一步的数据决定，例如 grouped-M 的 `m`、variable-K 的 `k`，
+  都是 token 数；契约标出哪些维是动态的，规则对它们只能写闭区间，否则规则几乎命中不了。
   先匹配原请求，再做等价变换，避免交换操作数改变策略。模型名、GPU 上的路由值、历史耗时不作匹配条件。
 - **执行顺序**：首选实现和有序回退项，引用稳定 Cell ID 或库标识。局部替换优先于基础规则；
   同一契约下两条局部规则重叠时拒绝发布，不用文件顺序打破平局。
@@ -247,13 +251,13 @@ JAX 不使用 PyTorch 的默认 ID，也不加载 Torch Cell。
 ### 局部晋升示例
 
 假设训练任务显式启用 gfx1250 优化策略，原首选 A 是[当前默认表][gfx1250]中的 `bf16_variable_k_tdm_flydsl`，
-新实现 B 也支持第 3 节的 grouped GEMM 累加请求。晋升和撤回只改 `ops/grouped_gemm/policies/gfx1250.py`。
+新实现 B 也支持第 3 节的 grouped GEMM 累加请求。晋升和撤回只改 `dispatch/grouped_gemm/policies/gfx1250.py`。
 下表只描述启用该策略的任务。未配置的任务仍选 `grouped_gemm/generic/torch_variable_k`，不受 A、B 排序影响。
 
 | 阶段 | 目标调用 | 其他调用 |
 |---|---|---|
 | B 合入，尚未晋升 | 策略仍选 A；可 pin B 做比较 | 选择不变 |
-| 只晋升第 3 节的精确形状和累加形式 | 首选 B，执行前不可用时按策略回到 A；策略内调优限 B、A | `overwrite`、其他形状、gfx950 均沿用原策略 |
+| 只晋升第 3 节的形状（专家数和权重形状取精确值，token 数取区间）和累加形式 | 首选 B，执行前不可用时按策略回到 A；策略内调优限 B、A | `overwrite`、其他形状、gfx950 均沿用原策略 |
 | 撤回晋升 | 删除该条局部替换，恢复原规则，旧策略的缓存不得继续选 B | 选择不变 |
 
 这条规则无法区分同一形状下的均衡路由和热点路由。因此两种分布都属于晋升的验证范围。
@@ -306,8 +310,9 @@ JAX 不使用 PyTorch 的默认 ID，也不加载 Torch Cell。
 **性能基线不能兼任正确性参考。** 例如验证 dense GEMM 时，Torch Cell 和优化候选都与 [Harness 的 FP64 参考][gemm-harness]比较。
 比较耗时时才以 Torch Cell 为基线，记录实际 Cell ID 和 PyTorch 版本。
 
-**发布门槛。** CI 对默认 Torch Cell，以及首选、回退和策略内调优集合中的 Cell，逐架构、逐调用形式核对当前版本的正确性记录。
-缺失、不完整、过期或失败都不能通过。晋升还须评审替换范围内的性能和训练收益，不能仅凭正确性通过就自动晋升。
+**发布门槛。** CI 对默认 Torch Cell，以及首选、回退和策略内调优集合中的 Cell 和库，逐架构、逐调用形式核对当前版本的正确性记录。
+缺失、不完整、过期或失败都不能通过。库的记录由同一个 Harness 按契约产生，绑定库的版本；库在 `TAKES` 中声明的形式
+（[#927][pr927]）也要有记录，不能只凭 `can_handle` 推断。门槛按架构逐个开启：一个架构的记录全部重录完，就打开它的门槛，不等其他架构。晋升还须评审替换范围内的性能和训练收益，不能仅凭正确性通过就自动晋升。
 仅有 `overwrite` 的性能数据不能支持 `add` 的加速结论，`generic` 在一个架构的记录也不能替另一个架构背书。
 改动已上线实现或共享组件后，要重新检查受影响的发布范围。若要求只回退策略就能恢复旧行为，必须保留可执行的旧版本；
 在同一 ID 下原地替换源码不具备这个保证。
@@ -388,3 +393,4 @@ JAX 目前仍有[直接启动路径][jax]，不能用 PyTorch 的验证结果宣
 [training]: ../../benchmark/README.md
 [layout]: ../../primus_turbo/kernels/_cell.py
 [jax]: ../../primus_turbo/jax/lax/grouped_gemm_flydsl.py
+[pr927]: https://github.com/AMD-AGI/Primus-Turbo/pull/927

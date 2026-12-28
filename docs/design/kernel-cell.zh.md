@@ -126,6 +126,10 @@ Cell 作者可以补充用例和负载。修改公共容差、必测负载、比
 此外，[现有基准工具][bench] 只对 Cell 支持的第一种调用形式计时，其余形式的正确性记录不能证明性能。
 默认使用 Torch Cell、按更窄范围晋升、限制策略内调优候选数和按负载发布对照报告，仍是提议。
 
+[#927][pr927] 之后，库后端（hipBLASLt、CK）也用 `KernelBackend.TAKES` 声明自己执行哪些调用形式，
+`CellDispatcher.takes` 对库给出和 Cell 同样的回答；已按 `block16` 打包的 MXFP8 调用不再交给按 `row_major` 读取的库。
+这些声明是从库的 `can_handle` 推出来的，还没有按契约记录的正确性证据，见[详细设计第 6 节][details-gate]。
+
 在扩展发布机制之前，先保证选择不会改变一次调用的含义：
 
 1. **同一调用，准入结论一致。** 部分默认项通过 [`any_shape` 和 `_taken_above()`][admission] 放宽了声明的 shape 上界。
@@ -134,6 +138,9 @@ Cell 作者可以补充用例和负载。修改公共容差、必测负载、比
    建议先只缓存选中的实现，用当前请求复核准入；证明冷热路径等价并测量开销后，再决定能省略哪些检查。
 3. **对真实输出最多执行一次。** 执行前可以拒绝不适用的候选。开始写入真实 `out` 后，失败应直接上报，不得换实现重试。
    当前缓存路径捕获 `CellRefused` 后会重选。若入口先写再抛错，就有重复累加的风险。这个风险来自源码分析，尚未在 GPU 上复现。验收时可用先写入再抛错的测试入口，断言它只执行一次且异常传给调用方。
+
+三条的落地顺序是 3、2、1：第 3 条独立、改动小，又关乎正确性；第 2 条要先有[请求元数据][impl-meta]，缓存键和准入结论才能同源；
+第 1 条随取消 `any_shape` 逐个 Cell 完成，会让记录过期，和其他重录排在同一轮（见[落地设计第 5 节][impl-order]）。
 
 ## 7. 用下一轮 grouped GEMM 迁移验收
 
@@ -161,3 +168,7 @@ Kernel Cell 让实现独立演进，负载证据支撑发布推荐。是否采�
 [key]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/grouped_gemm/dispatch_fp8.py#L760-L788
 [checks]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/grouped_gemm/dispatch_fp8.py#L584-L629
 [notes]: https://github.com/AMD-AGI/Primus-Turbo/blob/0b623941947cf496608ec67d33a002b723ef74d5/docs/design/kernel-cell.zh.md#16-已核验的问题
+[pr927]: https://github.com/AMD-AGI/Primus-Turbo/pull/927
+[details-gate]: kernel-cell-details.zh.md#6-测量边界与发布证据
+[impl-meta]: kernel-cell-implementation.zh.md#31-请求元数据
+[impl-order]: kernel-cell-implementation.zh.md#5-迁移顺序
