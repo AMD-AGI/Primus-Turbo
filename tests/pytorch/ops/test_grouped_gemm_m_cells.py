@@ -43,7 +43,7 @@ def default_cell(layout):
     found = policies.cell(ARCH, "flydsl", "grouped_gemm", layout)
     if found is None:
         pytest.skip(f"{ARCH} has no default grouped-M Cell")
-    return found[0]
+    return found
 
 
 @pytest.fixture(autouse=True)
@@ -180,7 +180,7 @@ def test_a_pinned_cell_runs_the_calls_of_its_harness(timings, trans_b):
 def test_a_pinned_cell_that_cannot_run_the_call_raises_with_the_reason(case):
     nt = default_cell("NT")
     other = "gfx950" if ARCH == "gfx1250" else "gfx1250"
-    elsewhere = policies.cell(other, "flydsl", "grouped_gemm", "NT")[0]
+    elsewhere = policies.cell(other, "flydsl", "grouped_gemm", "NT")
     kernel, change, reason = {
         "layout": (nt, {"trans_b": False}, "the call is NN"),
         "arch": (elsewhere, {}, f"it is for {other}, this GPU is {ARCH}"),

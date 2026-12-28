@@ -9,7 +9,8 @@ harness itself: the contracts are ``gemm_fp8_tensorwise.py``, ``gemm_fp8_rowwise
 
 The precision names the formats of ``a`` and ``b``: ``fp8_e4m3``, ``fp8_e5m2``, ``fp8_e5m2xe4m3`` for an E5M2 ``a``
 with an E4M3 ``b``, which the hybrid format gives the backward, and ``fp8_e4m3xe5m2``. The reference is computed in fp64
-from the FP8 operands and their scales, so the quantization error is not in it and the bounds are those of the output.
+from the FP8 operands and their scales, so the quantization error is not in it and the bounds are those of the output,
+with an absolute bound that grows with the square root of k above k = 262144 (``_dense.for_k``).
 """
 
 

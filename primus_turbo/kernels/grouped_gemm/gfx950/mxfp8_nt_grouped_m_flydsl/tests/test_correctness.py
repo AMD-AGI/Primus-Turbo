@@ -34,10 +34,15 @@ from primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_grouped_m_flydsl.src impo
 
 run = entry.run
 BF16, FP16 = torch.bfloat16, torch.float16
-G_HI, M_HI, N_HI, K_HI = 256, 4194304, 65536, 32768  # the claimed range; from 1, k from 256
+G_HI, M_HI, N_HI, K_HI = (
+    256,
+    4194304,
+    65536,
+    32768,
+)  # where the claim ended before supports bounded it; from 1, k from 256
 
 SHAPES = [  # (g, m, n, k)
-    # the ends of the claimed range
+    # the ends of the earlier claim
     (1, 1, 1, 256),
     (G_HI, 5000, 48, 256),
     (2, M_HI, 1, 256),
@@ -53,6 +58,11 @@ SHAPES = [  # (g, m, n, k)
     (8, 32768, 2048, 7168),
     (8, 32768, 7168, 2048),
     (32, 4096, 2048, 7168),  # 128 rows per expert
+    # past those ends in each dimension: the claim reaches what supports takes (32-bit offsets)
+    (2 * G_HI, 5000, 48, 256),
+    (2, 2 * M_HI, 1, 256),
+    (3, 40, 2 * N_HI, 256),
+    (3, 40, 33, 2 * K_HI),
 ]
 
 

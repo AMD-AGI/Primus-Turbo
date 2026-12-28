@@ -105,7 +105,7 @@ def test_every_default_cell_exists():
         want |= rowwise if arch_name == "gfx942" else mxfp8 | (rowwise if arch_name == "gfx950" else set())
         assert {(c, layout) for _, c, layout in here.cells} == want
         for technology, contract, layout in here.cells:
-            kernel_id, _ = policies.cell(arch_name, technology, contract, layout)
+            kernel_id = policies.cell(arch_name, technology, contract, layout)
             cell = known[kernel_id]
             assert arch_name in cell.archs and layout in cell.layouts
             assert (cell.harness, cell.backend) == (contract, technology)

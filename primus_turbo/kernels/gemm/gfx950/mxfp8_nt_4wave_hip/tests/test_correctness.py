@@ -30,7 +30,7 @@ KERNEL = "gemm/gfx950/mxfp8_nt_4wave_hip"
 CELL = kernels.by_id(KERNEL)
 
 ENTRY = kernels.entry(KERNEL)
-KMIN, HI = 384, 16384  # the claimed range: m and n in [16, HI], k in [KMIN, HI]
+KMIN, HI = 384, 16384  # m and n from 16, k from KMIN; HI is where the claim ended before supports bounded it
 CORNERS = [(m, n, k) for m in (16, HI) for n in (16, HI) for k in (KMIN, HI)]
 SHAPES = [
     (256, 256, 512),  # one tile
@@ -43,7 +43,7 @@ SHAPES = [
     (2048, 4096, 14336),
     (4096, 4096, 4096),
 ]
-# above the claimed range, which the TURBO backend runs too (any_shape in kernels/gemm/defaults/gfx950.py)
+# past HI in each dimension: the claim reaches what supports takes (the 32-bit offsets of the kernel)
 ABOVE = [
     (32768, 256, 4096),
     (256, 32768, 4096),

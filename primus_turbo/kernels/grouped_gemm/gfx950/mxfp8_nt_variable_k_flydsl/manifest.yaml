@@ -7,7 +7,7 @@ frameworks: [pytorch]
 abi: python
 layout: NT
 shapes:
-  - {g: [1, 1024], m: [1, 65536], n: [1, 65536], k: [128, 1048576]}
+  - {g: [1, 2147483647], m: [1, 2147483647], n: [1, 2147483647], k: [128, 2147483647]}
 contract: >-
   run(a, a_scale, b, b_scale, group_offs, out, *, write="overwrite") -> None, the call of
   grouped_gemm/_harness/grouped_gemm_mxfp8_variable_k.py for operands in row_major: a [m, k] and b [n, k]

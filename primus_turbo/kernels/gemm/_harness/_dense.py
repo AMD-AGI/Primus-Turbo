@@ -35,6 +35,21 @@ TOLERANCE = {
 }
 # Of FP8 operands: the matrix instructions round their products, so an fp32 sum of them is not accurate to fp32.
 FP8_TOLERANCE = {**TOLERANCE, "fp32": TOLERANCE["fp16"]}
+# Of a long contraction of FP8 operands: those rounded sums err by more the longer k is, as its square root (measured on
+# gfx1250: relative rms 2.4e-4 at k = 8192, 2.7e-3 at 1048576). From LONG_K on, where the fixed bound starts to miss a
+# few elements, the absolute bound grows with it (for_k); the signal-to-noise ratio is held as it is.
+LONG_K = 262144
+
+
+def for_k(tolerance, k):
+    """``tolerance`` (by the precision of out) for a contraction of ``k``: the absolute bound times sqrt(k / LONG_K) above
+    ``LONG_K``, as it is below."""
+    scale = math.sqrt(k / LONG_K) if k > LONG_K else 1.0
+    if scale == 1.0:
+        return tolerance
+    return {p: {**t, "atol_rms_fraction": t["atol_rms_fraction"] * scale} for p, t in tolerance.items()}
+
+
 PROTOCOL = {
     "name": "gemm-latency-v1",
     "warmup_calls": 5,

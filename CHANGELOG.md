@@ -190,6 +190,16 @@ The entries after this section are of `main`; the operators of the branch are in
   record keys are too. The FP8 grouped GEMMs (per tensor, per row, MXFP8) do so too, worded in
   `kernels/grouped_gemm/contracts/_fp8.py`; their key held the rank of the scales and no architecture, and now holds
   the metadata of the operands, the scales and `out`, and the architecture.
+- One admission for every path: a default Cell is held to its manifest and `supports`, as a pin, auto-tune and a direct
+  call are. `any_shape` of the defaults (`DefaultCell`, `triton_cells`) and `_taken_above` are gone; `policies.cell`
+  returns the kernel ID. The 8 Cells it applied to claim what their defaults ran, with boundary tests past their old
+  ends: gfx950's `mxfp8_nt_4wave_hip` and its four grouped FlyDSL Cells up to what their `supports` takes (the 32-bit
+  offsets of their kernels), `generic/fp8_blockwise_autotune_triton` up to its entry's 16777216, and gfx1250's
+  `fp8_tensorwise_persistent_triton` and `fp8_rowwise_persistent_triton` k up to 4194304. The bound of the dense FP8
+  harnesses on the absolute error grows with sqrt(k / 262144) above k = 262144 (`_dense.for_k`), as the error of the
+  rounded fp32 sums does; below it, and the signal-to-noise ratio, nothing changes. Behaviour: on gfx1250 a dense FP8
+  call per tensor or per row with k above 4194304 is no longer run by the Triton Cell (hipBLASLt runs those per tensor;
+  per row none does); everything the defaults ran below that runs as before.
 - The words of each contract, `FIELDS`, `OPERANDS`, `LAYOUTS`, `PRECISIONS` and `TAKES`, are a module of literals of
   their own, `kernels/<operator>/contracts/<contract>.py` (5 of the dense GEMM, 8 of the grouped GEMM), moved verbatim
   from the harnesses, which import them; the harness keeps what bench reads (reference, bounds, `REQUIRED`,

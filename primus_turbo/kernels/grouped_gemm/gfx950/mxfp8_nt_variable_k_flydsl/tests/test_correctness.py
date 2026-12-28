@@ -35,10 +35,14 @@ from primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_variable_k_flydsl.src imp
 run = entry.run
 ADD = {"write": "add"}
 BF16, FP32 = torch.bfloat16, torch.float32
-G_HI, N_HI, K_HI = 1024, 65536, 1048576  # the claimed range; from 1, k from 128
+G_HI, N_HI, K_HI = (
+    1024,
+    65536,
+    1048576,
+)  # where the claim ended before supports bounded it; from 1, k from 128
 
 SHAPES = [  # (g, m, n, k)
-    # the ends of the claimed range
+    # the ends of the earlier claim
     (1, 1, 1, 128),
     (G_HI, 48, 33, 1024 * 384),
     (2, N_HI, 3, 1280),
@@ -54,6 +58,11 @@ SHAPES = [  # (g, m, n, k)
     (8, 2048, 7168, 32768),
     (8, 7168, 2048, 32768),
     (32, 2048, 7168, 4096),  # 128 columns per expert
+    # past those ends in each dimension: the claim reaches what supports takes (32-bit offsets)
+    (2 * G_HI, 48, 33, 2048 * 384),
+    (2, 2 * N_HI, 3, 1280),
+    (2, 3, 2 * N_HI, 1280),
+    (3, 65, 33, 2 * K_HI),
 ]
 
 
