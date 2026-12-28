@@ -7,7 +7,8 @@
 """The A6W4 weight of an FSDP2 pre-quantized gather: the shard packer, the regroup of rank-major dgrad slabs, and the weight tensor built over the
 gathered packs (``quantization_fp6_a6w4_prequant``, ``MXFP6A6W4PrequantizedWeight.gather``).
 
-Host only (any machine): the shard rules (the bf16 payloads' 64 rows and the 32 rows of the uint8 payloads of a one-pass copy-out), the regroup
+Host only (any machine): the shard rules (the bf16 payloads' 64 rows and the 32 rows of the uint8 payloads of a one-pass copy-out and of the flat bf16
+payloads of a rank-major gather), the regroup
 against a pure-torch oracle, the weight of a K-major gather (the all-gather concatenated each shard's
 dgrad slab along dim 1, FSDP2's ``AllGatherInput``) and of a rank-major one (regrouped) over synthetic bytes for worlds 1 to 16 (both read the full packs; the
 dgrad planes of the K-major one are the gathered ones, in place), the refill after FSDP2 re-allocated the gathered buffers, the version counters, flatten
@@ -66,12 +67,12 @@ def _synthetic_planes(n: int, k: int, seed: int = 0):
     return rand(n * k // 2), rand(n * k // 32), rand(k, n // 2), rand(k, n // 32)
 
 
-def _shard_payloads(planes, n: int, k: int, world: int, u8: bool = False):
-    """What each rank contributes (``A6W4ShardPacker``'s payloads, as bf16 views or, for ``u8``, as uint8): its rows of the forward planes, its column
-    slabs of the dgrad pack."""
+def _shard_payloads(planes, n: int, k: int, world: int, u8: bool = False, flat: bool = False):
+    """What each rank contributes (``A6W4ShardPacker``'s payloads, as bf16 views or, for ``u8``, as uint8; for ``flat`` all four flat bf16 views, the
+    dgrad slabs flattened): its rows of the forward planes, its column slabs of the dgrad pack."""
     r4, rs, cc, cs = planes
     ns = n // world
-    view = (lambda t: t) if u8 else (lambda t: t.view(BF16))
+    view = (lambda t: t) if u8 else (lambda t: t.reshape(-1).view(BF16) if flat else t.view(BF16))
     out = []
     for r in range(world):
         out.append(
@@ -105,8 +106,8 @@ def _gathered(payloads, col_layout: str):
     )
 
 
-def _gather_weight(planes, n, k, world, col_layout, u8=False):
-    payloads = _shard_payloads(planes, n, k, world, u8)
+def _gather_weight(planes, n, k, world, col_layout, u8=False, flat=False):
+    payloads = _shard_payloads(planes, n, k, world, u8, flat)
     g = _gathered(payloads, col_layout)
     weight = MXFP6A6W4PrequantizedWeight.gather(*g, n, k, world, col_layout=col_layout)
     weight._test_gathered = g  # the buffers the weight reads in place stay alive on it
@@ -168,6 +169,28 @@ def test_every_flux_a6w4_weight_splits_over_32_ranks_with_a_one_pass_copy_out_an
     assert [n for n, k in shapes if mxfp6_a6w4_shard_unsupported(n, k, 32) is None] == [12288]
 
 
+@pytest.mark.parametrize(
+    "n,k,world,ok",
+    [
+        (3072, 3072, 32, True),  # 96 rows: the 2-D bf16 payloads cannot take it, the flat ones can
+        (9216, 3072, 32, True),  # 288 rows
+        (21504, 3072, 32, True),  # 672 rows
+        (3072, 3072, 64, False),  # 48 rows: not whole MX blocks
+        (3072, 1280, 2, False),
+        (3072, 3072, 0, False),
+    ],
+)
+def test_shard_rules_of_flat_payloads_are_whole_32_row_blocks(n, k, world, ok):
+    reason = mxfp6_a6w4_shard_unsupported(n, k, world, flat_payloads=True)
+    assert (reason is None) == ok, reason
+
+
+def test_every_flux_a6w4_weight_splits_over_32_ranks_with_flat_payloads_and_no_installed_function():
+    shapes = [(9216, 3072), (3072, 3072), (12288, 3072), (3072, 12288), (3072, 15360), (21504, 3072)]
+    assert all(mxfp6_a6w4_shard_unsupported(n, k, 32, flat_payloads=True) is None for n, k in shapes)
+    assert [n for n, k in shapes if mxfp6_a6w4_shard_unsupported(n, k, 32) is None] == [12288]
+
+
 def test_shard_rule_messages_name_the_rule():
     assert "multiple of 1024" in mxfp6_a6w4_shard_unsupported(3072, 1280, 2)
     assert "multiple of 64 rows" in mxfp6_a6w4_shard_unsupported(3072, 3072, 32)
@@ -175,6 +198,8 @@ def test_shard_rule_messages_name_the_rule():
     assert "world size" in mxfp6_a6w4_shard_unsupported(3072, 3072, 0)
     # the bf16 rule's message says what admits the shard
     assert "one-pass copy-out" in mxfp6_a6w4_shard_unsupported(3072, 3072, 32)
+    assert "flat_payloads" in mxfp6_a6w4_shard_unsupported(3072, 3072, 32)
+    assert "multiple of 32 rows" in mxfp6_a6w4_shard_unsupported(3072, 3072, 64, flat_payloads=True)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -267,6 +292,27 @@ def test_the_weight_of_uint8_payloads_serves_the_full_packs(n, world, col_layout
     assert torch.equal(cq, planes[2]) and torch.equal(cs, planes[3])
     g = weight._test_gathered
     assert (weight._col_q.data_ptr() == g[2].data_ptr()) == (col_layout == "k_major")
+
+
+@pytest.mark.parametrize("world,n", [(2, 3072), (8, 3072), (32, 3072), (32, 9216), (64, 12288)])
+def test_the_weight_of_flat_payloads_serves_the_full_packs(n, world):
+    """Flat bf16 payloads of a rank-major gather (a torch without ``AllGatherInput``): shards of 96, 288 or 192 rows, the dgrad scale rows 3, 9 or 6
+    bytes, which a 2-D bf16 view could not hold. The weight regroups the stacked slabs into the same full packs."""
+    k = 1024
+    assert mxfp6_a6w4_shard_unsupported(n, k, world, flat_payloads=True) is None
+    planes = _synthetic_planes(n, k, seed=world)
+    payloads = _shard_payloads(planes, n, k, world, flat=True)
+    assert all(t.dtype == BF16 and t.dim() == 1 for t in payloads[0])
+    weight = _gather_weight(planes, n, k, world, "rank_major", flat=True)
+    wq, sb = weight._row_pack()
+    cq, cs = weight._col_pack()
+    assert torch.equal(wq.reshape(-1), planes[0]) and torch.equal(sb, planes[1])
+    assert torch.equal(cq, planes[2]) and torch.equal(cs, planes[3])
+    g = weight._test_gathered
+    assert weight._col_q.data_ptr() != g[2].data_ptr() and weight.owned_buffers == (
+        weight._col_q,
+        weight._col_s,
+    )
 
 
 def test_the_weight_takes_no_main_grad_and_the_requires_grad_flag():
@@ -462,6 +508,13 @@ def test_shard_packer_operand_rules():
     # 96 rows pass the one-pass rule; the packers need gfx950
     with pytest.raises(RuntimeError, match="gfx950"):
         A6W4ShardPacker(3072, 3072, 32, BF16, "cpu", one_pass_copy_out=True)
+    # flat payloads: whole 32-row blocks (96 rows pass, 48 do not), and never together with the uint8 records
+    with pytest.raises(ValueError, match="split into"):
+        A6W4ShardPacker(3072, 3072, 64, BF16, "cpu", flat_payloads=True)
+    with pytest.raises(ValueError, match="exclusive"):
+        A6W4ShardPacker(3072, 3072, 32, BF16, "cpu", one_pass_copy_out=True, flat_payloads=True)
+    with pytest.raises(RuntimeError, match="gfx950"):
+        A6W4ShardPacker(3072, 3072, 32, BF16, "cpu", flat_payloads=True)
 
 
 def test_the_shard_packer_op_has_a_fake():
@@ -527,9 +580,9 @@ def _fp32_master(w):
     return w.float() + torch.randn(w.shape, device=w.device) * 1e-3  # not a bf16 value
 
 
-def _shard_pack_gather(w, world, col_layout, dtype=None, one_pass_copy_out=False):
-    """Every rank's shard through ``A6W4ShardPacker`` (fp32 master shards when ``dtype`` is fp32; uint8 payloads for ``one_pass_copy_out``), gathered as
-    the all-gather leaves it."""
+def _shard_pack_gather(w, world, col_layout, dtype=None, one_pass_copy_out=False, flat_payloads=False):
+    """Every rank's shard through ``A6W4ShardPacker`` (fp32 master shards when ``dtype`` is fp32; uint8 payloads for ``one_pass_copy_out``, flat bf16 ones
+    for ``flat_payloads``), gathered as the all-gather leaves it."""
     n, k = w.shape
     ns = n // world
     payloads = []
@@ -537,7 +590,15 @@ def _shard_pack_gather(w, world, col_layout, dtype=None, one_pass_copy_out=False
         shard = w[r * ns : (r + 1) * ns]
         shard = shard if dtype is None else shard.to(dtype)
         payloads.append(
-            A6W4ShardPacker(n, k, world, shard.dtype, "cuda", one_pass_copy_out=one_pass_copy_out)(shard)
+            A6W4ShardPacker(
+                n,
+                k,
+                world,
+                shard.dtype,
+                "cuda",
+                one_pass_copy_out=one_pass_copy_out,
+                flat_payloads=flat_payloads,
+            )(shard)
         )
     torch.cuda.synchronize()
     return payloads, _gathered(payloads, col_layout)
@@ -582,6 +643,29 @@ def test_gpu_gathered_uint8_shard_packs_are_the_full_packs(n, k, world, col_layo
     assert torch.equal(got_wq.reshape(-1), wq) and torch.equal(got_sb, sb)
     assert torch.equal(got_cq.reshape(-1), col_q) and torch.equal(got_cs.reshape(-1), col_s)
     assert torch.equal(_bytes(g[0]), wq) and torch.equal(_bytes(g[1]), sb)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("world", [2, 8, 16, 32, 64])
+@pytest.mark.parametrize("n,k", IN_TREE_SHAPES)
+def test_gpu_gathered_flat_shard_packs_are_the_full_packs(n, k, world):
+    """The flat bf16 payloads of a rank-major gather, whose shards are whole 32-row blocks (96, 288 or 672 rows at 32 ranks): the same full packs bit for bit
+    as the K-major gather of the uint8 payloads, and a weight that regrouped them."""
+    if mxfp6_a6w4_shard_unsupported(n, k, world, flat_payloads=True) is not None:
+        pytest.skip("shape does not split")
+    w = _bf16_weight(n, k, seed=3)
+    wq, sb, col_q, col_s = _full_packs(w)
+    payloads, g = _shard_pack_gather(w, world, "rank_major", flat_payloads=True)
+    assert all(t.dtype == BF16 and t.dim() == 1 for t in payloads[0])
+    weight = MXFP6A6W4PrequantizedWeight.gather(*g, n, k, world, col_layout="rank_major")
+    got_wq, got_sb = weight._row_pack()
+    got_cq, got_cs = weight._col_pack()
+    assert torch.equal(got_wq.reshape(-1), wq) and torch.equal(got_sb, sb)
+    assert torch.equal(got_cq.reshape(-1), col_q) and torch.equal(got_cs.reshape(-1), col_s)
+    assert torch.equal(_bytes(g[0]), wq) and torch.equal(_bytes(g[1]), sb)
+    # the same bytes as the uint8 payloads of the K-major gather
+    _, gk = _shard_pack_gather(w, world, "k_major", one_pass_copy_out=True)
+    assert torch.equal(_bytes(g[0]), _bytes(gk[0])) and torch.equal(_bytes(g[1]), _bytes(gk[1]))
 
 
 @requires_gfx950
@@ -743,7 +827,23 @@ def _two_rank_worker(rank, world, port, shapes):
                 # what an all-gather that concatenates along dim 1 leaves: [k, world * x]
                 return out.view(world, *t.shape).transpose(0, 1).reshape(t.shape[0], -1).contiguous()
 
-            for col_layout in ("rank_major", "k_major"):
+            flat = A6W4ShardPacker(n, k, world, BF16, "cuda", flat_payloads=True)(
+                w[rank * ns : (rank + 1) * ns]
+            )
+            torch.cuda.synchronize()
+            for col_layout in ("flat", "rank_major", "k_major"):
+                if col_layout == "flat":  # four flat payloads, a rank-major gather
+                    g = tuple(gather(t, False) for t in flat)
+                    weight = MXFP6A6W4PrequantizedWeight.gather(*g, n, k, world, col_layout="rank_major")
+                    a, b = weight._row_pack()
+                    c, d = weight._col_pack()
+                    assert torch.equal(a.reshape(-1), wq) and torch.equal(b, sb), (n, k, col_layout)
+                    assert torch.equal(c.reshape(-1), col_q) and torch.equal(d.reshape(-1), col_s), (
+                        n,
+                        k,
+                        col_layout,
+                    )
+                    continue
                 dim_one = col_layout == "k_major"
                 g = (
                     gather(payloads[0], False),
