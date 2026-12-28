@@ -17,6 +17,8 @@ primus_turbo/
     bindings/                       C++: the FFI handlers
   kernels/                          Kernel Cells and the tools that read them
     _dispatch.py, _dispatch_cells.py  how a kernel is chosen, tuned and reported, for every operator
+    _request.py                     a call as the kernels read it: request metadata, Call
+    <operator>/contracts/           how the dispatch reads a call: its metadata and its words (the dense GEMM so far)
     <operator>/dispatch*.py         which kernel runs a call of the operator: pins, auto-tune, fallback
     <operator>/defaults/<arch>.py   what runs a call when nobody asks: data, one file per architecture
     <operator>/_harness/            what correct means and how time is measured, per call signature

@@ -188,6 +188,13 @@ The entries after this section are of `main`; the operators of the branch are in
   they read them, give shape, dtype name, GPU and contiguity only; their key now holds the architecture and the GPU,
   so two GPUs of different architectures no longer share a kept choice. What runs is unchanged; the tuning file's
   record keys are too.
+- The dense GEMM's contracts as the dispatch reads them are a directory of their own, `kernels/gemm/contracts/`: the
+  request metadata, the words of a call and the tables they use, from `dispatch_request.py`, `dispatch_bf16.py`
+  (`_dense.py`) and `dispatch_fp8.py` (`_fp8.py`). `Call`, `tensor_meta`, `shape_meta` and `meta_contiguous` are in
+  `kernels/_request.py`, which imports no framework, so that the contracts depend on nothing of the dispatch
+  (`_dispatch_cells` imports them from there). `python -m primus_turbo.kernels check` takes `contracts/` and
+  `libraries/` directories beside `_harness/` and `defaults/`, packages them, and holds them to the rule of the
+  dispatch (no front end). A move: what runs is unchanged.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8
