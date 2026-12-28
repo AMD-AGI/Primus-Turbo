@@ -64,9 +64,11 @@ __all__ = [
     "cell_of",
     "dtype_name",
     "kernel_cells",
+    "meta_contiguous",
     "operand_formats",
     "set_kernel_cells",
     "source_fingerprint",
+    "tensor_meta",
     "tune_selection",
 ]
 
@@ -372,6 +374,40 @@ def aligned(t: torch.Tensor) -> bool:
 
 def dtype_name(dtype) -> str:
     return str(dtype).replace("torch.", "")
+
+
+_DTYPE_NAMES: Dict[Any, str] = {}
+ALIGNMENT_CAP = 256  # bytes: no admission asks for more
+
+
+def tensor_meta(t: torch.Tensor) -> tuple:
+    """What a dispatch reads of a tensor (its request metadata), never its values: shape, dtype name, strides, the
+    alignment of its data (the largest power of two that divides the address, up to :data:`ALIGNMENT_CAP` bytes) and
+    its GPU (-1 on the host)."""
+    name = _DTYPE_NAMES.get(t.dtype)
+    if name is None:
+        name = _DTYPE_NAMES[t.dtype] = dtype_name(t.dtype)
+    ptr = t.data_ptr()
+    return (
+        tuple(t.shape),
+        name,
+        t.stride(),
+        min(ptr & -ptr, ALIGNMENT_CAP) if ptr else ALIGNMENT_CAP,
+        t.get_device(),
+    )
+
+
+def meta_contiguous(shape: tuple, stride: tuple) -> bool:
+    """``Tensor.is_contiguous()`` of a tensor's metadata: dimensions of one element have any stride, an empty tensor
+    is contiguous."""
+    if 0 in shape:
+        return True
+    expected = 1
+    for size, step in zip(reversed(shape), reversed(stride)):
+        if size != 1 and step != expected:
+            return False
+        expected *= size
+    return True
 
 
 # the dtype of an out as the harnesses name it
@@ -846,6 +882,9 @@ class CellDispatcher(AutoKernelDispatcher):
         full where that does not take it; a failure once ``out`` is handed over is raised, whatever the kernel says it
         wrote. A call whose result is allocated here and whose Cell refuses it (:class:`CellRefused`) is checked in
         full and run again: the refused run wrote nothing of the caller's."""
+        meta = cls.request_meta(**kwargs)
+        if meta is not None:
+            kwargs["_meta"] = meta
         key = cls._call_kind(default_backend_choice, user_backend_choice, kwargs)
         known = None if key is None else cls._chosen.get(key)
         words = None
@@ -874,6 +913,20 @@ class CellDispatcher(AutoKernelDispatcher):
                 cls._chosen.clear()
             cls._chosen[key] = (choice, words.memo.get(choice.kernel))
         return out
+
+    @classmethod
+    def request_meta(cls, **kwargs) -> Optional[tuple]:
+        """The request metadata of a call (:func:`tensor_meta` of its tensors, its other arguments as they are), worked
+        out once per call and passed on as ``_meta``, for a dispatcher whose words, admission and keys read it alone;
+        None for one that reads the tensors still."""
+        return None
+
+    @classmethod
+    def _tuning_inputs(cls, kwargs: dict) -> dict:
+        inputs = super()._tuning_inputs(kwargs)
+        if inputs is not kwargs:
+            inputs.pop("_meta", None)  # a scratch out has metadata of its own
+        return inputs
 
     @classmethod
     def _admits(cls, choice: Choice, worded: bool, request: dict) -> bool:
@@ -911,7 +964,14 @@ class CellDispatcher(AutoKernelDispatcher):
             return None
         pinned = None if user is None else (user.backend, user.kernel)
         strict = envs.PRIMUS_TURBO_STRICT_DISPATCH
-        return default.backend, pinned, strict, kernel_cells(), cls.make_key(**request)
+        meta = request.get("_meta")  # the key of a dispatcher that has request metadata (make_key returns it)
+        return (
+            default.backend,
+            pinned,
+            strict,
+            kernel_cells(),
+            meta if meta is not None else cls.make_key(**request),
+        )
 
     @classmethod
     def takes(

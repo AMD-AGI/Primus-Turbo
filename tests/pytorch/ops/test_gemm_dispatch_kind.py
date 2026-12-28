@@ -139,7 +139,7 @@ def test_a_call_into_out_is_checked_before_it_runs(monkeypatch):
     """The kept choice runs a call into the caller's ``out`` only where it takes that call. Here every call has one key,
     so a call that the kept Cell does not take (an ``out`` of another shape) comes as a kept kind: it is chosen in full
     before anything runs, and the pin's error is raised with ``out`` untouched."""
-    monkeypatch.setattr(bf16.GEMMKernelDispatcher, "make_key", classmethod(lambda cls, **kwargs: "one kind"))
+    monkeypatch.setattr(bf16.GEMMKernelDispatcher, "_call_kind", classmethod(lambda cls, *args: "one kind"))
     GlobalBackendManager.set_gemm_backend(BackendType.TRITON, BF16)
     a, b = operands()
     dispatch.gemm_add(
@@ -180,3 +180,43 @@ def test_auto_tune_keeps_its_own_winners(monkeypatch):
     assert len(bf16.GEMMKernelDispatcher._chosen) == 1
     dispatch_cells.set_kernel_cells(True)  # the switch of the Cells clears it too
     assert not bf16.GEMMKernelDispatcher._chosen
+
+
+def test_meta_contiguous_is_is_contiguous():
+    """The contiguity the words of a call read from its metadata is that of the tensor, for every kind of view."""
+    t = torch.zeros(4, 6, 8, device="cuda")
+    views = [
+        t,
+        t.transpose(1, 2),
+        t[:, ::2],
+        t[::2],
+        t[:1],
+        t[:, :1, :],
+        t.unsqueeze(1),
+        t[0].expand(3, 6, 8),
+    ]
+    views += [t[:, :0], torch.zeros(1, 1, device="cuda").t(), torch.zeros(5, 1, device="cuda")[:, :1]]
+    for view in views:
+        meta = dispatch_cells.tensor_meta(view)
+        assert dispatch_cells.meta_contiguous(meta[0], meta[2]) is view.is_contiguous(), (
+            view.shape,
+            view.stride(),
+        )
+
+
+def test_the_words_of_a_call_are_those_of_its_metadata():
+    """A call is worded from its request metadata alone, once per metadata: other tensors with the same metadata reuse
+    the words, and data at another alignment is another call."""
+    GlobalBackendManager.set_gemm_backend(BackendType.TRITON, BF16)
+    a, b = operands()
+    call = dict(a=a, trans_a=False, b=b, trans_b=True, out_dtype=torch.bfloat16, trans_c=False)
+    meta = bf16.GEMMKernelDispatcher.request_meta(**call)
+    assert bf16.GEMMKernelDispatcher.request_meta(**{**call, "a": a.clone(), "b": b.clone()}) == meta
+    shifted = torch.zeros(a.numel() + 1, dtype=a.dtype, device="cuda")[1:].view_as(a).copy_(a)
+    assert bf16.GEMMKernelDispatcher.request_meta(**{**call, "a": shifted}) != meta
+    before = bf16._calls_of.cache_info()
+    words = bf16.CELLS.calls(**call)
+    assert bf16.CELLS.calls(**{**call, "a": a.clone(), "b": b.clone()}) == words
+    after = bf16._calls_of.cache_info()
+    assert after.misses - before.misses <= 1 and after.hits - before.hits >= 1
+    close(dispatch.gemm(shifted, False, b, True, torch.bfloat16), a, b)
