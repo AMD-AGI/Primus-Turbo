@@ -12,7 +12,7 @@
   - **现状**：代码里已经是这样。对照上面的基线核对过，关键处带固定 commit 的源码链接。
   - **提议**：还没有实现，等讨论。每条提议对应[第 17 节](#17-待决策)的一个决策编号（D1、D2……）。
 - 一个决策定下来之后，做三件事：改第 17 节那一行的状态；把正文里对应的"提议"改成"已定"；在文末的[修订记录](#修订记录)里加一行。实现合入之后，再把它并进"现状"。
-- 仓库里的正式文档是英文的 [`docs/architecture.md`](../architecture.md) 和 [`primus_turbo/kernels/README.md`](../../primus_turbo/kernels/README.md)，它们只描述已经实现的行为。本文是中文讨论稿，目前放在单独的分支 `cursor/kernel-cell-design-doc-7737` 上，没有合入基线分支。定下来并实现的部分，再写回那两份英文文档。
+- 仓库里的正式文档是英文的 [`docs/architecture.md`](../architecture.md) 和 [`primus_turbo/kernels/README.md`](../../primus_turbo/kernels/README.md)，它们只描述已经实现的行为。本文是中文讨论稿，和代码一起放在 `refactor/kernel-cell` 分支上，直接在这个分支上改。定下来并实现的部分，再写回那两份英文文档。
 - [第 16 节](#16-已核验的问题)是对照源码查出来的问题清单。每条都写明它是"源码确认"、"需要探针"还是"需要 GPU 数据"。
 
 ## 1. 目标
@@ -665,7 +665,7 @@ kernels/<op>/
 
 | 日期 | 改动 |
 |---|---|
-| 2026-12-28 | 初稿。基线 `637e3075`。列出 P1 到 P12 和 D1 到 D11，都待定。 |
+| 2026-12-28 | 初稿。基线 `637e3075`。列出 P1 到 P12 和 D1 到 D11，都待定。文档放在 `refactor/kernel-cell` 分支上。 |
 
 [base]: https://github.com/AMD-AGI/Primus-Turbo/tree/637e30759643efc88c1d119e95e46ada71475d57
 [dc-doc]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_dispatch_cells.py#L7-L37
