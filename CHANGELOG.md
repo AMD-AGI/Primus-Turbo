@@ -178,12 +178,16 @@ The entries after this section are of `main`; the operators of the branch are in
   call whose result the dispatch allocates is still checked again and run after a refusal. Under auto-tune, a Cell that
   refuses a call its contract accepts is reported once as a contract error (`CellDispatcher._candidate_failed`).
 - The dense GEMMs read a call through its request metadata alone: bf16 / fp16 / fp32 (#932) and FP8 (tensorwise,
-  rowwise, blockwise, MXFP8). The metadata of a call is worked out once (`CellDispatcher.request_meta`: of each tensor
-  its shape, dtype name, strides, the alignment of its data as a power of two up to 256 bytes, and its GPU; the other
-  arguments as they are), the words of the call and the admission of hipBLASLt and CK are functions of it alone, kept
-  per metadata, and it is the key of a kind of call and of auto-tune's memory. So the key holds what the admission
-  reads: the FP8 key held the rank of the scales only, and now holds their shape, dtype and contiguity. What runs is
-  unchanged; the tuning file's record keys are too.
+  rowwise, blockwise, MXFP8); so do the bf16 / fp16 grouped GEMMs (grouped-M and variable-K, with the reasons a call
+  has no words, and CK's and hipBLASLt's admission). The metadata of a call is worked out once
+  (`CellDispatcher.request_meta`: of each tensor its shape, dtype name, strides, the alignment of its data as a power
+  of two up to 256 bytes, and its GPU; the other arguments as they are), the words of the call and the admission of
+  hipBLASLt and CK are functions of it alone, kept per metadata, and it is the key of a kind of call and of
+  auto-tune's memory. So the key holds what the admission reads: the FP8 key held the rank of the scales only, and now
+  holds their shape, dtype and contiguity. The grouped GEMMs' operands, which their kernels make contiguous before
+  they read them, give shape, dtype name, GPU and contiguity only; their key now holds the architecture and the GPU,
+  so two GPUs of different architectures no longer share a kept choice. What runs is unchanged; the tuning file's
+  record keys are too.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

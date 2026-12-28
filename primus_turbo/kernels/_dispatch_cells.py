@@ -67,6 +67,7 @@ __all__ = [
     "meta_contiguous",
     "operand_formats",
     "set_kernel_cells",
+    "shape_meta",
     "source_fingerprint",
     "tensor_meta",
     "tune_selection",
@@ -395,6 +396,16 @@ def tensor_meta(t: torch.Tensor) -> tuple:
         min(ptr & -ptr, ALIGNMENT_CAP) if ptr else ALIGNMENT_CAP,
         t.get_device(),
     )
+
+
+def shape_meta(t: torch.Tensor) -> tuple:
+    """The request metadata of a tensor whose strides and alignment no admission reads (an operand the kernels copy
+    contiguous before they read it): shape, dtype name, GPU (-1 on the host) and whether it is contiguous, which the
+    copy costs and which tells a tuned winner apart."""
+    name = _DTYPE_NAMES.get(t.dtype)
+    if name is None:
+        name = _DTYPE_NAMES[t.dtype] = dtype_name(t.dtype)
+    return tuple(t.shape), name, t.get_device(), t.is_contiguous()
 
 
 def meta_contiguous(shape: tuple, stride: tuple) -> bool:
