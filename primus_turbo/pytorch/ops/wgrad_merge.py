@@ -21,11 +21,14 @@ out once for the operands that share their group lengths (an expert MLP's two wg
 kernel launch per operand and micro-batch moves them.
 """
 
-from typing import Callable, List, Sequence, Tuple
+from functools import partial
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 
 import primus_turbo.common.envs as envs
+from primus_turbo.pytorch.core import grad_ownership
+from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad
 
 __all__ = ["merge_group", "merge_grouped_rows", "merge_mx_columns", "merge_padded_rows"]
 
@@ -231,3 +234,33 @@ def merge_mx_columns(
             out = _merge_units(parts, blocks, first.shape[0] // 16, 256, _MX_STORAGE_SLACK)
             merged.append(out.view(first.shape[0], -1).view(first.dtype))
     return merged[0], merged[1], merged[2], merged[3], group_lens, group_offs
+
+
+def _merged_mx_wgrad(main_grad: torch.Tensor, held: list, run: Callable, wgrad: dict) -> None:
+    """gfx1250: the wgrad of the held micro-batches ``(a, a_scales, b, b_scales, group_lens, group_offs)`` (their
+    column copies) as one GEMM over all their columns, into ``main_grad``."""
+    a, a_scales, b, b_scales, group_lens, group_offs = (
+        held[0] if len(held) == 1 else merge_mx_columns([(h[0], h[1], h[2], h[3], h[5]) for h in held])
+    )
+    run(a, b, a_scales, b_scales, group_lens, group_offs, inplace_add_to_out=True, out=main_grad, **wgrad)
+
+
+def _mx_wgrad(
+    run: Callable, fuse: bool, main_grad: Optional[torch.Tensor], operands: tuple, wgrad: dict, merge: int
+):
+    """One micro-batch's wgrad ``a @ b^T`` of the column copies ``(a, a_scales, b, b_scales, group_lens,
+    group_offs)``: returned, fused into ``main_grad``, or (``merge`` > 1) held for a GEMM over several
+    micro-batches' columns that reads and writes ``main_grad`` once."""
+    # The MLP permits first-write stores; the standalone GEMM must keep accumulating.
+    # Keep the caller's writer for both the final backward and an early bucket flush.
+    a, a_scales, b, b_scales, group_lens, group_offs = operands
+    if not (fuse and merge > 1):
+        return run(
+            a, b, a_scales, b_scales, group_lens, group_offs, inplace_add_to_out=fuse, out=main_grad, **wgrad
+        )
+    held = grad_ownership.merge_writes(
+        main_grad, tuple(t.detach() for t in operands), partial(_merged_mx_wgrad, run=run, wgrad=wgrad), merge
+    )
+    if held is not None:
+        _merged_mx_wgrad(main_grad, held, run, wgrad)
+    return _get_dummy_wgrad(main_grad.shape, wgrad["out_dtype"])

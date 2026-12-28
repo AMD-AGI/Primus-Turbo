@@ -320,8 +320,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The most micro-batches whose fused expert wgrads run as one GEMM over all their rows, so
     # that ``main_grad`` is read and written once for them instead of once per micro-batch (0 and
     # 1: off). On gfx1250 the BF16 ``grouped_gemm`` follows it where it derives the group offsets
-    # itself (``group_offs=None``), and so do the fused MXFP8 ``grouped_mlp_fp8`` and the BF16 Mega MoE's dW1 /
-    # dW2 into an fp32 ``main_grad``. It needs a
+    # itself (``group_offs=None``), as do MXFP8 ``grouped_mlp_fp8`` and ``grouped_gemm_fp8`` with fused
+    # wgrad accumulation (the standalone GEMM takes unquantized activations), and the BF16 Mega
+    # MoE's dW1 / dW2 into an fp32 ``main_grad``. Merging changes the rounding order. It needs a
     # consumer that gives ``core.grad_ownership.begin_step`` the step's micro-batch count and calls
     # ``flush_held`` before it reads a gradient buffer (Primus's gradient-buffer ownership patch);
     # without one nothing is merged. Every micro-batch that is held keeps its wgrad operands alive

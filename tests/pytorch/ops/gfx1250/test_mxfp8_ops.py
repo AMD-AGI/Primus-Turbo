@@ -440,6 +440,64 @@ def test_fused_wgrad_merged(first_write, monkeypatch):
         assert snr_db(got, want) >= 100
 
 
+@on_gfx1250
+@pytest.mark.parametrize("dtype", [BF16, torch.float32])
+def test_grouped_gemm_mx_merged(first_write, monkeypatch, dtype):
+    """The standalone GEMM adds to an existing gradient even when first-write stores are enabled."""
+    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_MERGE", "2")
+    ownership = first_write
+    groups, n, k = 4, 512, 512
+    w = _randn(groups, n, k, seed=7).requires_grad_()
+    w.grad_added_to_main_grad = False
+    w.main_grad = torch.full_like(w, 3, dtype=dtype)
+    calls = []
+    write = grouped_gemm_fp8_mod.grouped_gemm_fp8_variable_k_accum_impl
+
+    def record(*args, **kwargs):
+        calls.append(1)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(grouped_gemm_fp8_mod, "grouped_gemm_fp8_variable_k_accum_impl", record)
+
+    # Small integer operands keep the products, their sums and the nonzero seed exact in BF16.
+    def backward(i):
+        lens = ([0, 17, 0, 30], [9, 0, 0, 23], [7, 11, 0, 5])[i]
+        x = torch.ones(sum(lens), k, device="cuda", dtype=BF16, requires_grad=True)
+        dy = torch.full((sum(lens), n), i + 1, device="cuda", dtype=BF16)
+        w.grad = None
+        y = grouped_gemm_fp8(
+            x, w, torch.tensor(lens, device="cuda"), config=MX, fuse_bgrad_accum_pattern="megatron"
+        )
+        y.backward(dy)
+        assert w.grad_added_to_main_grad and w.grad.shape == w.shape and w.grad.dtype == w.dtype
+        return (torch.tensor(lens, device="cuda", dtype=dtype) * (i + 1))[:, None, None]
+
+    seed = w.main_grad.clone()
+    inc0 = backward(0)  # no consumer yet
+    torch.testing.assert_close(w.main_grad, seed + inc0, rtol=0, atol=0)
+    ownership.begin_step(writes_per_step=3)
+    w.main_grad.copy_(seed)
+    backward(0)
+    assert len(calls) == 1 and torch.equal(w.main_grad, seed)
+    inc1 = backward(1)
+    assert len(calls) == 2
+    torch.testing.assert_close(w.main_grad, seed + inc0 + inc1, rtol=0, atol=0)
+    inc2 = backward(2)
+    assert len(calls) == 3
+    torch.testing.assert_close(w.main_grad, seed + inc0 + inc1 + inc2, rtol=0, atol=0)
+
+    ownership.begin_step(writes_per_step=2)
+    w.main_grad.copy_(seed)
+    backward(0)
+    ownership.begin_step(writes_per_step=2)  # discard a pass that never reduced
+    backward(1)
+    assert len(calls) == 3
+    ownership.flush_held()
+    ownership.flush_held()
+    assert len(calls) == 4
+    torch.testing.assert_close(w.main_grad, seed + inc1, rtol=0, atol=0)
+
+
 def _combine(rows, order, k):
     """Each token's k permuted rows summed in a fixed order (fp32): a deterministic unpermute / permute backward."""
     return rows.float().index_select(0, order).view(-1, k, rows.shape[1]).sum(1).to(rows.dtype)
@@ -788,6 +846,45 @@ class _Recorder:
 
 _QUANTIZERS = {"grouped_quantize_fp8_with_trans": 8, "quantize_fp8_with_trans": 4}
 _never = lambda what: lambda *a, **k: pytest.fail(what)  # noqa: E731
+
+
+def test_grouped_gemm_mx_merged_fallback(arch, first_write, monkeypatch):
+    """A direct fallback on the same weight drains its pending write before adding its own."""
+    from primus_turbo.pytorch.ops import wgrad_merge
+
+    arch("gfx1250")
+    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_MERGE", "2")
+    monkeypatch.setattr(wgrad_merge, "_get_dummy_wgrad", lambda shape, dtype: _empty(*shape))
+    monkeypatch.setattr(grouped_gemm_fp8_mod, "_get_dummy_wgrad", lambda shape, dtype: _empty(*shape))
+    writes = []
+    _Recorder(
+        monkeypatch,
+        grouped_gemm_fp8_mod,
+        _QUANTIZERS,
+        grouped_gemm_fp8_impl=lambda *a, **k: _empty(32, 64),
+        grouped_gemm_fp8_variable_k_accum_impl=lambda *a, **k: writes.append(a[0]),
+    )
+    w = _empty(2, 64, 64).requires_grad_()
+    w.main_grad = torch.zeros_like(w)
+    w.grad_added_to_main_grad = False
+    lens, offs = torch.tensor([16, 16]), torch.tensor([0, 16, 32])
+
+    def run():
+        x = _empty(32, 64).requires_grad_()
+        grouped_gemm_fp8(x, w, lens, offs, config=MX, fuse_bgrad_accum_pattern="megatron").backward(
+            _empty(32, 64)
+        )
+
+    first_write.begin_step(writes_per_step=3)
+    run()
+    assert not writes
+    with monkeypatch.context() as fallback:
+        fallback.setattr(grouped_gemm_fp8_mod, "mx1250_recipes", lambda *a, **k: None)
+        run()
+    assert len(writes) == 2
+    run()
+    first_write.flush_held()
+    assert len(writes) == 3
 
 
 def test_other_archs_keep_upstream_path(arch, monkeypatch):

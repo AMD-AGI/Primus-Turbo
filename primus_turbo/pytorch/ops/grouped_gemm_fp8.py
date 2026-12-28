@@ -8,7 +8,9 @@ from typing import Optional, Union
 
 import torch
 
+from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import (
+    AutoKernelDispatcher,
     BackendType,
 )
 from primus_turbo.pytorch.core.low_precision import (
@@ -47,6 +49,7 @@ from primus_turbo.pytorch.ops.utils import (
     _setup_fused_grad_accum,
     mx1250_recipes,
 )
+from primus_turbo.pytorch.ops.wgrad_merge import _mx_wgrad, merge_group
 
 __all__ = [
     "grouped_gemm_fp8",
@@ -791,6 +794,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
         ctx.mx1250 = bool(mx1250)
+        ctx.owns_mx_columns = ctx.mx1250 and not isinstance(a, QuantizedTensor)
         return out
 
     @staticmethod
@@ -843,22 +847,35 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         # wgrad: grad_b[g] = grad_out_col[g] @ a_col[g]^T  (variable-K over colwise-128 M_g)
         # FlyDSL on both paths: its beta=1 epilogue accumulates into a bf16/fp16/fp32
         # main_grad (fp32 is what Megatron allocates by default).
-        grad_b = _grouped_gemm_fp8_variable_k_impl_wrapper(
-            grad_out_t_fp8,
-            a_fp8_col,
-            grad_out_t_scale,
-            a_scale_col,
-            group_lens_padded_colwise,
-            group_offs_padded_colwise,
-            trans_a=False,
-            trans_b=False,
-            trans_c=False,
-            out_dtype=ctx.out_dtype,
-            granularity=ScalingGranularity.MX_BLOCKWISE.value,
-            num_cu=ctx.num_cu,
-            default_backend=BackendType.FLYDSL.value,
-            inplace_add_to_out=ctx.fuse_bgrad_accum,
-            out=ctx.main_grad,
+        merge = merge_group() if ctx.fuse_bgrad_accum and is_gfx1250() else 1
+        if merge > 1 and (not ctx.owns_mx_columns or AutoKernelDispatcher._is_graph_capturing()):
+            # An externally quantized activation may reuse its storage on the next call.
+            # Drain a prior ordinary micro-batch of this weight before writing it directly.
+            buf = ctx.main_grad
+            grad_ownership.flush_held([(buf.data_ptr(), buf.numel(), buf.dtype)])
+            merge = 1
+        grad_b = _mx_wgrad(
+            _grouped_gemm_fp8_variable_k_impl_wrapper,
+            ctx.fuse_bgrad_accum,
+            ctx.main_grad,
+            (
+                grad_out_t_fp8,
+                grad_out_t_scale,
+                a_fp8_col,
+                a_scale_col,
+                group_lens_padded_colwise,
+                group_offs_padded_colwise,
+            ),
+            dict(
+                trans_a=False,
+                trans_b=False,
+                trans_c=False,
+                out_dtype=ctx.out_dtype,
+                granularity=ctx.config.granularity.value,
+                num_cu=ctx.num_cu,
+                default_backend=BackendType.FLYDSL.value,
+            ),
+            merge,
         )
         # NT-only: wgrad already produces grad_b as (G, N, K) matching b.
         return (
