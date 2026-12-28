@@ -60,20 +60,10 @@ BUILD_VARIABLES = (
         "on gfx1250.",
     ),
     (
-        "PRIMUS_TURBO_BUILD_HK_MLA",
-        "on",
-        "On a gfx1250 build, build the HipKittens MLA backward code objects. `0`, `false`, `off` "
-        "or empty skip them, and the MLA backward stays on FlyDSL.",
-    ),
-    (
-        "PRIMUS_TURBO_HK_CXX",
-        "`amdclang++` from `PATH`, `ROCM_PATH`, `ROCM_HOME` or `/opt/rocm`",
-        "Compiler for the HipKittens gfx1250 MLA code objects.",
-    ),
-    (
         "MAX_JOBS",
         "ninja's worker count; 64 jobs per HIP compile",
-        "Number of ninja workers, and of parallel jobs within each HIP compile (`-parallel-jobs`).",
+        "Number of ninja workers, of parallel jobs within each HIP compile (`-parallel-jobs`), and of "
+        "native Kernel Cells built at a time (by default one per CPU).",
     ),
     (
         "CXX",
@@ -236,8 +226,8 @@ def render(sections: list[Section]) -> str:
         "`set_env()` reaches C++ only before that.",
         "- To see the value Primus-Turbo uses, read `primus_turbo.common.envs.<NAME>`.",
         "",
-        "Variables owned by other projects (FlyDSL, Triton, NVSHMEM, the launcher's `RANK` / "
-        "`WORLD_SIZE`, and the Primus `FLUX_*` / `PRIMUS_MXFP4_*` recipe flags) are not listed here.",
+        "Variables owned by other projects (FlyDSL, Triton, and the launcher's `RANK` / "
+        "`WORLD_SIZE`) are not listed here.",
         "",
         "## Runtime variables",
         "",

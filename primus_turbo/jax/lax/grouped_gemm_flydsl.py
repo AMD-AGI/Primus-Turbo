@@ -4,7 +4,10 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""JAX grouped GEMM (bf16) on the Primus-Turbo FlyDSL kernels (gfx950), callable inside jit/shard_map.
+"""JAX grouped GEMM (bf16) on the FlyDSL Kernel Cells of grouped_gemm/gfx950, callable inside jit/shard_map.
+
+The kernels are the ones PyTorch runs: bf16_nn_grouped_m_flydsl (forward), bf16_nt_grouped_m_flydsl (input
+gradient) and bf16_tn_variable_k_flydsl (weight gradient). Only the launch differs.
 
 FlyDSL kernels are MLIR-JIT'd host launchers `void f(void **packed_args)`. We compile them once per shape (at trace
 time, with tiny torch dummies, once per device so every GPU has its own loaded code object), snapshot the ABI slot
@@ -67,11 +70,10 @@ def _build_and_register():
 # --------------------------------------------------------------------------------------------------------------
 def _flydsl():
     import flydsl.compiler as flyc
+    import flydsl.expr as fx
     import torch
 
-    from primus_turbo.flydsl.grouped_gemm import grouped_gemm_bf16_kernel as K
-
-    return flyc, torch, K
+    return flyc, fx, torch
 
 
 @functools.lru_cache(maxsize=None)
@@ -120,7 +122,7 @@ class _Kernel:
     """Compiled launcher: one FlyDSL compile (dummy run on device 0), one loaded engine per device, ABI template."""
 
     def __init__(self, make_launch, make_args, buf_arg_idx, compile_fn=None):
-        flyc, torch, _ = _flydsl()
+        flyc, _, torch = _flydsl()
         import sys
 
         # local ordinals only: with several hosts jax.devices() lists all processes' GPUs
@@ -182,32 +184,19 @@ def _i32_view(torch, n_elems_bf16, dev):
     return torch.zeros(max(n_elems_bf16 // 2, 2), dtype=torch.int32, device=f"cuda:{dev}")
 
 
-@functools.lru_cache(maxsize=None)
-def _nt_kernel(m_upper, N, K, G, BM=256, BN=256, GROUP_M=4, num_xcd=8, xcd_band=32, cap_cu=0):
-    flyc, torch, KM = _flydsl()
+def _grouped_m_kernel(kernel, m_tiles, N, K, G, group_m, cap_cu):
+    flyc, fx, torch = _flydsl()
 
     def make_launch():
-        return KM._compile_grouped_bf16_nt(
-            m_upper,
-            N,
-            K,
-            G,
-            BLOCK_M=BM,
-            BLOCK_N=BN,
-            GROUP_M=GROUP_M,
-            num_xcd=num_xcd,
-            xcd_band=xcd_band,
-            cap_cu=cap_cu,
-            ab_ty=KM._ab_ty(torch.bfloat16),
-        )
+        return kernel.build_launch(m_tiles, N, K, G, group_m, fx.BFloat16, cap_cu)
 
     def make_args(dev):
-        z = lambda n, dt=torch.bfloat16: torch.zeros(n, dtype=dt, device=f"cuda:{dev}")
+        z = lambda *s, dt=torch.bfloat16: torch.zeros(*s, dtype=dt, device=f"cuda:{dev}")
         return (
             _i32_view(torch, 4096, dev),
             flyc.from_torch_tensor(z(G * N * K)),
-            flyc.from_torch_tensor(torch.zeros(256, N, dtype=torch.bfloat16, device=f"cuda:{dev}")),
-            z(3 * m_upper, torch.int32),
+            flyc.from_torch_tensor(z(256, N)),
+            z(3 * m_tiles, dt=torch.int32),
             N,
             torch.cuda.current_stream(),
         )
@@ -217,59 +206,35 @@ def _nt_kernel(m_upper, N, K, G, BM=256, BN=256, GROUP_M=4, num_xcd=8, xcd_band=
 
 
 @functools.lru_cache(maxsize=None)
-def _nn_kernel(m_upper, N, K, G, BM=256, BN=256, GROUP_M=0, num_xcd=8, xcd_band=32, cap_cu=0):
-    flyc, torch, KM = _flydsl()
-    if GROUP_M == 0:
-        GROUP_M = 8 if K * N * 2 > 24 << 20 else 4
+def _nt_kernel(m_tiles, N, K, G, cap_cu=0):
+    from primus_turbo.kernels.grouped_gemm.gfx950.bf16_nt_grouped_m_flydsl.src import (
+        entry,
+        kernel,
+    )
 
-    def make_launch():
-        return KM._compile_grouped_bf16_nn(
-            m_upper,
-            N,
-            K,
-            G,
-            BLOCK_M=BM,
-            BLOCK_N=BN,
-            GROUP_M=GROUP_M,
-            num_xcd=num_xcd,
-            xcd_band=xcd_band,
-            cap_cu=cap_cu,
-            ab_ty=KM._ab_ty(torch.bfloat16),
-        )
-
-    def make_args(dev):
-        z = lambda n, dt=torch.bfloat16: torch.zeros(n, dtype=dt, device=f"cuda:{dev}")
-        return (
-            _i32_view(torch, 4096, dev),
-            flyc.from_torch_tensor(z(G * N * K)),
-            flyc.from_torch_tensor(torch.zeros(256, N, dtype=torch.bfloat16, device=f"cuda:{dev}")),
-            z(3 * m_upper, torch.int32),
-            N,
-            torch.cuda.current_stream(),
-        )
-
-    return _Kernel(make_launch, make_args, buf_arg_idx=[0, 1, 3, 2])
+    return _grouped_m_kernel(kernel, m_tiles, N, K, G, entry.GROUP_M, cap_cu)
 
 
 @functools.lru_cache(maxsize=None)
-def _wgrad_kernel(OUT_M, OUT_N, G, BM=256, BN=256, num_xcd=8, group_m=4, xcd_band=32, cap_cu=0):
-    flyc, torch, KM = _flydsl()
+def _nn_kernel(m_tiles, N, K, G, cap_cu=0):
+    from primus_turbo.kernels.grouped_gemm.gfx950.bf16_nn_grouped_m_flydsl.src import (
+        entry,
+        kernel,
+    )
+
+    return _grouped_m_kernel(kernel, m_tiles, N, K, G, entry.group_m_of(N, K), cap_cu)
+
+
+@functools.lru_cache(maxsize=None)
+def _wgrad_kernel(OUT_M, OUT_N, G, cap_cu=0):
+    from primus_turbo.kernels.grouped_gemm.gfx950.bf16_tn_variable_k_flydsl.src import (
+        kernel,
+    )
+
+    flyc, fx, torch = _flydsl()
 
     def make_launch():
-        return KM._compile_grouped_bf16_wgrad(
-            OUT_M,
-            OUT_N,
-            G,
-            BLOCK_M=BM,
-            BLOCK_N=BN,
-            num_xcd=num_xcd,
-            ab_ty=KM._ab_ty(torch.bfloat16),
-            out_fp16=False,
-            trans_c=False,
-            group_m=group_m,
-            xcd_band=xcd_band,
-            cap_cu=cap_cu,
-        )
+        return kernel.build_launch(OUT_M, OUT_N, G, fx.BFloat16, False, cap_cu)
 
     def make_args(dev):
         z = lambda *s, dt=torch.bfloat16: torch.zeros(*s, dtype=dt, device=f"cuda:{dev}")
@@ -277,14 +242,14 @@ def _wgrad_kernel(OUT_M, OUT_N, G, BM=256, BN=256, num_xcd=8, group_m=4, xcd_ban
             _i32_view(torch, 4096, dev),
             _i32_view(torch, 4096, dev),
             flyc.from_torch_tensor(z(G, OUT_M, OUT_N)),
-            z(G + 1, dt=torch.int64),
+            z(G, dt=torch.int64),
             z(G, dt=torch.int64),
             OUT_M,
             OUT_N,
             torch.cuda.current_stream(),
         )
 
-    # args: (A, B, out, offsets, masked_k, OUT_M, OUT_N, stream); XLA buffers: a, b, offsets, masked_k | out
+    # args: (A, B, out, group_offs, group_lens, OUT_M, OUT_N, stream); XLA buffers: a, b, offs, lens | out
     return _Kernel(make_launch, make_args, buf_arg_idx=[0, 1, 3, 4, 2])
 
 
@@ -338,13 +303,7 @@ def _i64_of(x32):
     return jnp.stack([x32.astype(jnp.int32), jnp.zeros_like(x32, jnp.int32)], axis=-1).reshape(-1)
 
 
-def _cfg(name, **kw):
-    """Tile configuration overrides: env PRIMUS_FLYDSL_<NAME>='BM=128,GROUP_M=2' (applies to every shape)."""
-    env = getattr(envs, f"PRIMUS_FLYDSL_{name}")
-    for item in filter(None, env.split(",")):
-        k, v = item.split("=")
-        kw.setdefault(k, int(v))
-    return kw
+BLOCK_M = 256  # rows of a tile of the grouped-M Cells
 
 
 def _zero_pad(kw):
@@ -359,8 +318,7 @@ def gg_nn(a, b, group_lens, **kw):
     M, K = a.shape
     G, _, N = b.shape
     zero = _zero_pad(kw)
-    kw = _cfg("NN", **kw)
-    BM = kw.get("BM", 256)
+    BM = BLOCK_M
 
     def run(up):
         k = _nn_kernel(up, N, K, G, **kw)
@@ -377,8 +335,7 @@ def gg_nt(a, b, group_lens, **kw):
     M, K = a.shape
     G, N, _ = b.shape
     zero = _zero_pad(kw)
-    kw = _cfg("NT", **kw)
-    BM = kw.get("BM", 256)
+    BM = BLOCK_M
 
     def run(up):
         k = _nt_kernel(up, N, K, G, **kw)
@@ -400,7 +357,6 @@ def gg_wgrad(a, dy, group_lens, **kw):
     M, K = a.shape
     N = dy.shape[1]
     G = group_lens.shape[0]
-    kw = _cfg("WG", **kw)
     offs = _offsets(group_lens)
     lens32 = group_lens.astype(jnp.int32)
     if G <= WG_MAX_G:

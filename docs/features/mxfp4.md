@@ -2,9 +2,8 @@
 
 ## Summary
 
-MXFP4 runs the GEMMs of dense and MoE layers in 4-bit floating point, forward and backward: values
-in FP4 (E2M1, two per byte) with one E8M0 scale per block of 32 elements. To keep training accurate
-at 4 bits, every GEMM op quantizes its operands with a fixed recipe, after
+MXFP4 runs the dense GEMM in 4-bit floating point, forward and backward: values in FP4 (E2M1, two per byte) with one E8M0 scale per block of 32 elements. To keep training accurate
+at 4 bits, `gemm_fp4` quantizes its operands with a fixed recipe, after
 [arXiv:2509.25149](https://arxiv.org/pdf/2509.25149):
 
 - weights use 32 × 32 blocks (2D block quantization), so a weight and its transpose share scales;
@@ -12,34 +11,21 @@ at 4 bits, every GEMM op quantizes its operands with a fixed recipe, after
   Hadamard transform (RHT);
 - gradients can be quantized with stochastic rounding.
 
-Besides the GEMMs, Primus-Turbo provides the quantization kernels that feed them and fused ops for
-the parts of a training step that run around the GEMMs: the dense and expert MLPs with their
-activation, residual add + RMSNorm, the MoE gather, and weight de-oscillation.
-
 ## Support matrix
 
 | | gfx942 (MI300X / MI325X) | gfx950 (MI350X / MI355X) | gfx1250 (MI455X) |
 |---|:-:|:-:|:-:|
 | `gemm_fp4` | — | ✅ | — |
-| `mlp_fp4` (dense GLU MLP, activation fused into the GEMMs) | — | ✅ | — |
-| `grouped_gemm_fp4` | — | ✅ | ✅ |
-| `grouped_mlp_fp4` (expert GLU MLP, activation fused into the GEMMs) | — | ✅ | — |
 | `quantize_fp4` / `quantize_fp4_with_trans`, `dequantize_fp4` | — | ✅ | ✅ |
-| `grouped_quantize_fp4` / `_with_trans`, `grouped_dequantize_fp4` (fuse the MoE gather) | — | ✅ | ✅ |
-| `rmsnorm_residual_fp4` (residual add + RMSNorm + MXFP4 quantization) | — | ✅ | — |
-| `weight_deosc_update` / `weight_deosc_close` | ✅ | ✅ | — |
-| `weight_deosc_qdq` (fused MXFP4 QDQ + oscillation tracking) | — | ✅ | — |
+| `grouped_quantize_fp4` / `_with_trans`, `grouped_dequantize_fp4` | — | ✅ | ✅ |
 
-The GEMM, MLP and quantization ops need gfx950 or later and raise on gfx942. `weight_deosc_update`
-and `weight_deosc_close` also run on gfx942.
-
-Frameworks: PyTorch. See [Supported Operators § GEMM](../supported_ops.md#21-gemm),
-[§ Grouped GEMM](../supported_ops.md#22-grouped-gemm-moe-experts) and
-[§ Quantization](../supported_ops.md#26-quantization-and-low-precision-training-support).
+These ops need gfx950 or later and raise on gfx942. The grouped quantizers write the operands of a
+grouped MXFP4 GEMM; this branch has no kernel that multiplies them. Frameworks: PyTorch. See
+[Supported operators](../supported_ops.md).
 
 ## Usage
 
-Install Primus-Turbo as in the [Quick Start](../../README.md#-quick-start).
+Install Primus-Turbo as in [Install](../install.md).
 
 Dense GEMM. Pass bf16 / fp16 operands; the op quantizes them in the forward and backward:
 
@@ -51,46 +37,11 @@ config = Float4QuantConfig()  # E2M1 values, E8M0 scales, MX blocks of 32
 c = turbo.ops.gemm_fp4(a, b, trans_b=True, config=config)  # a [M, K], b [N, K]
 ```
 
-MoE experts. `a` is the tokens sorted by expert, `group_lens` the number of tokens per expert:
-
-```python
-c = turbo.ops.grouped_gemm_fp4(a, b, group_lens, trans_b=True, config=config)  # b [E, N, K]
-```
-
-Whole MLPs, with the GLU activation fused into the GEMM epilogues:
-
-```python
-# dense: w1 [2I, K], w2 [K, I]
-y = turbo.ops.mlp_fp4(x, w1, w2, config=config)
-# experts: w1 [E, 2I, K], w2 [E, K, I]; probs are the router weights of the sorted tokens
-y = turbo.ops.grouped_mlp_fp4(
-    x, w1, w2, group_lens, probs, trans_w1=True, trans_w2=True, config=config
-)
-```
-
-`w1` holds the gate rows, then the up rows. The default activation is SiLU (SwiGLU);
-`clamp_limit` clamps the GLU inputs before the activation.
-
-Already-quantized operands: every GEMM op also takes a `QuantizedTensor` (or a
+Already-quantized operands: `gemm_fp4` also takes a `QuantizedTensor` (or a
 `QuantizedTensorPair` with its column-wise copy), and then skips that quantization. This is how a
 framework caches the quantized weights across micro-batches.
 
-Full example: [Examples § MXFP4 GEMM](../examples.md#35-mxfp4-gemm).
-
-### Weight de-oscillation
-
-At 4 bits, a weight that sits near a rounding boundary can flip between two FP4 values every step
-while its FP32 master copy barely moves. The `weight_deosc_*` ops find and stop these weights. They
-run on the optimizer's FP32 shard, between steps:
-
-- `weight_deosc_update` adds up, over a period, how far each weight moved in BF16 and how far its
-  MXFP4 quantize-dequantize (QDQ) moved;
-- `weight_deosc_close` ends the period: where the QDQ moved at least `ratio_threshold` times more
-  than the weight itself, it snaps the master weight to its QDQ value, then clears the
-  accumulators;
-- `weight_deosc_qdq` (gfx950) does the QDQ, the tracking and, with `close=True`, the closure in one
-  kernel, without materializing the QDQ copy. Pass the same `scale_rounding_mode` as the forward
-  GEMMs so both quantize on the same scale grid.
+Dense GEMM usage and backends: [Dense GEMM](../operators/gemm.md#mxfp4).
 
 ## Configuration
 
@@ -100,8 +51,8 @@ run on the optimizer's FP32 shard, between steps:
 |---|---|---|
 | `use_gradient_sr` | `False` | Quantize gradients with stochastic rounding. |
 | `scale_rounding_mode` | `0` | Bias of the E8M0 scale exponent: 0 = half ULP, 1 = one ULP, 2 = three-eighths ULP ([arXiv:2607.24377](https://arxiv.org/abs/2607.24377)). |
-| `use_preshuffle` | `False` | Keep operands and scales in AITER's shuffled layout. Not accepted by `mlp_fp4` / `grouped_mlp_fp4`. |
-| `default_backend` | `None` | The backend `gemm_fp4` tries first for its forward and backward GEMMs: `BackendType.AITER`, `HIPBLASLT` or `FLYDSL`. `None` keeps today's default (AITER with `use_preshuffle=True`, otherwise HIPBLASLT). A default, not a pin: `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND` and auto-tune still take precedence, and a shape the backend cannot run falls back. `HIPBLASLT` or `FLYDSL` with `use_preshuffle=True` raises (the preshuffled scales are AITER's layout). Read by `gemm_fp4` only: `grouped_gemm_fp4`, `mlp_fp4` and `grouped_mlp_fp4` raise `ValueError` when it is set. |
+| `use_preshuffle` | `False` | Keep operands and scales in AITER's shuffled layout. |
+| `default_backend` | `None` | The backend `gemm_fp4` tries first for its forward and backward GEMMs: `BackendType.AITER` or `HIPBLASLT`. `None` keeps the default (AITER with `use_preshuffle=True`, otherwise HIPBLASLT). A default, not a pin: `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND` and auto-tune still take precedence, and a shape the backend cannot run falls back. `HIPBLASLT` with `use_preshuffle=True` raises (the preshuffled scales are AITER's layout). |
 
 The format (`E2M1_X2`), granularity (`MX_BLOCKWISE`), scale type (`E8M0`) and block size (32) are
 the only supported values; other values raise.
@@ -148,40 +99,33 @@ Constraints of this mode:
   applied. The remaining limits are the MXFP4 backends' own, as in `gemm_fp4`: a shape `gemm_fp4` cannot run
   fails in the backward with "No compatible backend".
 - Any token count `M` of at least 1 runs (`M = 0` raises `ValueError`). The MXFP4 backends need `M` in multiples
-  of 16 (hipBLASLt, AITER) or 64 (FlyDSL), and the weight gradient sums over it, so the op pads the tokens with
+  of 16, and the weight gradient sums over it, so the op pads the tokens with
   zero rows to a multiple of 128 before it quantizes them, and drops them again: the output is copied without
   them, and dX is a view of the padded gradient's first `M` rows. The zero rows contribute exactly zero, and 128
   is the length the column quantizer pads the weight gradient's sum to anyway, so the gradients are `gemm_fp4`'s
-  bytes at the same `M` wherever both run the same library. With `default_backend=FLYDSL` and `M` off a multiple
-  of 64 they do not: `gemm_fp4` cannot run FlyDSL there (it falls back, or raises under strict dispatch), while
-  the padded op can.
+  bytes at the same `M` wherever both run the same library.
 - With gradient stochastic rounding, the rounding draws depend on which quantizer kernel runs, not on the padding.
   With `use_preshuffle` both sides quantize the output gradient with the same kernel, so the gradients are
   `gemm_fp4`'s bytes under the same seed at any `M`. Without it, `gemm_fp4` quantizes a bf16 output gradient with
-  the FlyDSL kernel only when `M` and `N` are multiples of 64, and the op's padded `M` always is one. So the bytes
+  the FlyDSL quantizer only when `M` and `N` are multiples of 64, and the op's padded `M` always is one. So the bytes
   match when `M` is a multiple of 64; otherwise the gradients can be another stochastic rounding of the same
   values.
 - A call whose `M` is already a multiple of 128 is not copied. An unaligned one copies `x`, the output gradient
   and the output, which costs memory traffic in proportion to their size, and runs the GEMMs on up to 127 extra
   rows, which matters only for small `M`. Keep token counts multiples of 128 where the model allows it.
-- Size limits: the backward GEMMs write dX (`M * K`, with `M` rounded up to 128) and dW (`N * K`). An FP4 GEMM
-  output of 2**32 bytes or more (2**31 elements of `bfloat16` or `float16`, 2**30 of `float32`) is refused by the
-  hipBLASLt backend (it finds no algorithm) and the AITER backend (it writes wrong rows), in `gemm_fp4` too, so
-  dispatch runs it on FlyDSL. Where FlyDSL cannot take it,
-  the call is refused in forward (same conditions as above) with `ValueError`, before any kernel runs:
-  - with `fp4_backward.use_preshuffle=True` (only AITER takes preshuffled operands), when dX or dW reaches
-    2**31 elements: for example `M = 131072` with `K = 16384`. Use `use_preshuffle=False`, or split the
-    micro-batch (fewer tokens per call);
-  - with `fuse_bgrad_accum_pattern` into a `main_grad` whose dtype is not the output's, fp32 for example
-    (FlyDSL accumulates only into the output's 16-bit dtype, so only hipBLASLt takes it), when dW reaches
-    2**32 bytes of `main_grad`: 2**30 elements of `float32`.
+- Size limits: the backward GEMMs write dX (`M * K`, with `M` rounded up to 128) and dW (`N * K`). No MXFP4
+  backend writes an output of 2**32 bytes or more (2**31 elements of `bfloat16` or `float16`, 2**30 of
+  `float32`): hipBLASLt finds no algorithm and AITER writes wrong rows. Such a call is refused in forward (same
+  conditions as above) with `ValueError`, before any kernel runs; for dW with `fuse_bgrad_accum_pattern` the
+  bytes are those of `main_grad`. For example `M = 131072` with `K = 16384` is too large: split the micro-batch
+  (fewer tokens per call), or keep `main_grad` in the output's 16-bit dtype.
 
   Operand sizes are not limited: the output gradient (`M * N`) past 2**31 elements runs on every backend.
 - The one-read quantizer (`quantize_fp8_with_fp4_trans`, which quantizes `x` and the weight in forward) runs its
   fused FlyDSL kernel for `bfloat16` inputs on gfx950 whose two dimensions are multiples of 64, without
   `use_preshuffle` (shuffled recipes). Every other input runs two quantizer calls, the MXFP8 row copy and the
   MXFP4 column copy, so it reads its input twice; the op logs this once per shape at INFO level.
-- Only the dense `gemm_fp8` reads these fields. `grouped_gemm_fp8` and `grouped_mlp_fp8` raise `ValueError` for a
+- Only the dense `gemm_fp8` reads these fields. `grouped_gemm_fp8` raises `ValueError` for a
   config that sets them, so a config shared with grouped layers cannot give MXFP4 gradients on dense layers and
   MXFP8 on experts.
 - `torch.compile`: on plain tensors the forward and the backward are traced into the caller's graph, as for
@@ -196,78 +140,36 @@ Constraints of this mode:
 
 ### Gradient accumulation into `main_grad`
 
-`fuse_bgrad_accum_pattern="megatron"` (`gemm_fp4`, `grouped_gemm_fp4`) and
-`fuse_wgrad_accum_pattern="megatron"` (`mlp_fp4`, `grouped_mlp_fp4`) add the weight gradient
-straight into the weight's `main_grad` in the GEMM epilogue, following Megatron DDP's contract,
-instead of returning it for the framework to add. `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1` lets
-the expert wgrad overwrite `main_grad` on its first write of a step instead of reading it back.
+`fuse_bgrad_accum_pattern="megatron"` adds the weight gradient straight into the weight's
+`main_grad` in the GEMM epilogue, following Megatron DDP's contract, instead of returning it for the
+framework to add.
 
 ### Backends
 
-| Op | Backends |
-|---|---|
-| `gemm_fp4` | AITER (gfx950, NT only), HIPBLASLT, FLYDSL (gfx950) |
-| `grouped_gemm_fp4` | FLYDSL (gfx950), TRITON |
-| `mlp_fp4` | FLYDSL for the fused GLU GEMMs (required), HIPBLASLT for the others |
-| `grouped_mlp_fp4` | FLYDSL (gfx950) |
-
-Pick one with `PRIMUS_TURBO_GEMM_BACKEND` / `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` (for example
-`fp4:aiter`), or let `PRIMUS_TURBO_AUTO_TUNE=1` pick per shape. `PRIMUS_TURBO_DISPATCH_REPORT`
+`gemm_fp4` runs on HIPBLASLT or AITER (gfx950, NT only). Pick one with `PRIMUS_TURBO_GEMM_BACKEND`
+(for example `fp4:aiter`), or let `PRIMUS_TURBO_AUTO_TUNE=1` pick per shape. `PRIMUS_TURBO_DISPATCH_REPORT`
 shows which backend ran for each shape. See [Environment variables](../env.md#backend-selection).
 
 ## Performance
 
-No MXFP4-versus-BF16 comparison is published yet. Kernel results on MI355X, from the pull requests
-that made them:
-
-| Change | Result | Source |
-|---|---|---|
-| Dense GEMM: GPT-OSS shapes with a 2880 dimension run without a padded operand | 2.0–4.9% faster than AITER's best path on those shapes | [#487](https://github.com/AMD-AGI/Primus-Turbo/pull/487) |
-| Dense GEMM and its fused quantization, timed together as one step | GPT-OSS shapes +22.2%, Llama shapes +8.5% | [#514](https://github.com/AMD-AGI/Primus-Turbo/pull/514) |
-| Grouped GEMM: FC2 dgrad with the GLU backward fused | +8–15% on GPT-OSS, Qwen3 and DeepSeek-V3 expert shapes | [#523](https://github.com/AMD-AGI/Primus-Turbo/pull/523) |
-
-Benchmark for `gemm_fp4`:
+No MXFP4-versus-BF16 comparison is published yet. Benchmark for `gemm_fp4`:
 
 ```bash
 python benchmark/ops/training/bench_gemm_turbo.py --dtype fp4 --granularity mxfp4
 ```
 
-The grouped and MLP ops have no benchmark in `benchmark/` yet, and the nightly benchmark machine
-(MI325X) cannot run MXFP4.
-
-## End-to-end impact
-
-Primus-LM runs MXFP4 in these MI355X recipes:
-
-- Megatron pretraining: Llama 3.1 8B, Qwen2.5 72B, Qwen3 30B-A3B;
-- MLPerf: Llama 3.1 8B pretraining, GPT-OSS 20B pretraining (with weight de-oscillation),
-  Llama 2 70B LoRA fine-tuning (the LoRA update is folded into the frozen MXFP4 base GEMM,
-  [#609](https://github.com/AMD-AGI/Primus-Turbo/pull/609));
-- diffusion: Flux 12B, Wan2.1.
-
-One measured training-step result: on GPT-OSS 20B MXFP4 (8 × MI355X, DP8, MBS 4, GBS 32, sequence
-8192), letting the expert wgrad overwrite `main_grad` on its first write of a step cut the step from
-572.1 to 554.3 ms (−3.1%), with the same peak memory
-([#534](https://github.com/AMD-AGI/Primus-Turbo/pull/534)). The step-time gain of MXFP4 over BF16
-is not recorded yet.
+The nightly benchmark machine (MI325X) cannot run MXFP4.
 
 ## Known limitations
 
-- The GEMM, MLP and quantization ops need gfx950 or later.
+- The GEMM and quantization ops need gfx950 or later.
 - One format: E2M1 values, E8M0 scales, MX blocks of 32.
-- Weights are NT: `trans_b=True` for the GEMM ops, and `trans_w1=True, trans_w2=True` for the MLP
-  ops. `grouped_mlp_fp4` defaults both to False, so pass them.
-- `grouped_gemm_fp4` on gfx950: FLYDSL covers the NT layout with N a multiple of 64. Other shapes
-  fall back to TRITON; `PRIMUS_TURBO_DISPATCH_REPORT` lists them, and
-  `PRIMUS_TURBO_STRICT_DISPATCH=1` turns the fallback into an error
-  ([Dispatch diagnostics](../env.md#dispatch-diagnostics)).
-- On gfx1250, the grouped GEMM and the quantization ops run; the dense GEMM, the MLP ops and
-  `rmsnorm_residual_fp4` do not.
+- Weights are NT: `trans_b=True`.
+- An output of 2**32 bytes or more is refused (see the size limits above).
+- On gfx1250 the quantization ops run; the GEMM does not.
 
 ## Further reading
 
-- MoE gather fused into MXFP4 quantization: [MoE gather quantization](../moe_gather_quantization.md)
-- Examples: [§ 3.5 MXFP4 GEMM](../examples.md#35-mxfp4-gemm)
-- Tests: `tests/pytorch/ops/test_gemm_fp4.py`, `test_grouped_gemm_fp4.py`,
-  `test_grouped_mlp_fp4.py`, `test_rmsnorm_mxfp4_fusion.py`, `test_deoscillation.py`
+- Usage: [Dense GEMM § MXFP4](../operators/gemm.md#mxfp4)
+- Tests: `tests/pytorch/ops/test_gemm_fp4.py`
 - Benchmark: `benchmark/ops/training/bench_gemm_turbo.py`

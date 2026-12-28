@@ -10,6 +10,7 @@ from typing import Any, Callable, NamedTuple, Optional, Tuple, Union
 
 import torch
 
+from primus_turbo.common.operand_format import mx
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
     MXFP4_PADDING_ALIGN_SIZE,
@@ -322,9 +323,7 @@ class QuantizedTensor(torch.Tensor):
             assert group_lens is not None, "group_lens must be provided for grouped tensors"
             assert group_lens.is_cuda, "group_lens must be on CUDA"
 
-            from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
-                group_offs_from_lens,
-            )
+            from primus_turbo.dispatch.grouped_gemm.api import group_offs_from_lens
 
             if granularity in [
                 ScalingGranularity.TENSORWISE,
@@ -550,14 +549,12 @@ class QuantizedTensor(torch.Tensor):
     @property
     def k_blocked(self) -> bool:
         """``qdata`` keeps its [..., rows, cols] shape, but each [rows, cols] slab is stored
-        [cols / 128, rows, 128]. Only the FlyDSL MXFP8 grouped GEMM reads it this way."""
+        [cols / 128, rows, 128]: ``b`` of ``b_k_blocked`` (``common/operand_format/mx.py``). Only the FlyDSL
+        MXFP8 grouped GEMM reads it this way."""
         return self._k_blocked
 
     def _row_major_data(self) -> torch.Tensor:
-        if not self._k_blocked:
-            return self._data
-        *lead, rows, cols = self._data.shape
-        return self._data.view(*lead, cols // 128, rows, 128).transpose(-3, -2).reshape(*lead, rows, cols)
+        return mx.unpack_k_blocked(self._data) if self._k_blocked else self._data
 
     @torch.no_grad()
     def _grouped_dequantize(self) -> torch.Tensor:
@@ -968,18 +965,13 @@ class QuantizedTensorPair(NamedTuple):
 
 
 def _mxfp8_expert_weight_k_blocked(weight, dest_dtype, quant_config, need_weight_transpose_cache) -> bool:
-    """Whether ``create_quantized_weight`` emits this expert weight K-blocked. Both of its
-    operands are then B of the FlyDSL MXFP8 grouped NT GEMM (gfx950), which contracts over
-    256 and up; the one-launch dual quant that writes the layout takes a 16-bit input. A
-    user-forced grouped GEMM backend other than FlyDSL cannot read the layout."""
-    from primus_turbo.pytorch.core.backend import (
-        BackendType,
-        GlobalBackendManager,
-        PrecisionType,
-    )
-    from primus_turbo.pytorch.core.utils import is_gfx950
+    """Whether ``create_quantized_weight`` emits this expert weight K-blocked: the MXFP8 grouped GEMM
+    reads that layout for what the user set (``dispatch_fp8.mxfp8_reads_k_blocked``). Both copies are
+    then B operands of gfx950's FlyDSL MXFP8 grouped NT GEMM, which contracts over 256 and up; the
+    one-launch dual quant that writes the layout takes a 16-bit input."""
+    from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_fp8
 
-    if not (
+    return (
         need_weight_transpose_cache
         and isinstance(quant_config, Float8QuantConfig)
         and quant_config.granularity == ScalingGranularity.MX_BLOCKWISE
@@ -990,25 +982,35 @@ def _mxfp8_expert_weight_k_blocked(weight, dest_dtype, quant_config, need_weight
         and min(weight.shape[-2:]) > 128
         and weight.shape[-2] % MXFP8_BLOCK_SIZE == 0
         and weight.shape[-1] % MXFP8_BLOCK_SIZE == 0
-        and is_gfx950()
+        and dispatch_fp8.mxfp8_reads_k_blocked(weight.device.index)
+    )
+
+
+def _mxfp8_weight_block16(weight, quant_config) -> bool:
+    """Whether the MXFP8 GEMM that reads this weight, the dense GEMM's for a 2-D one and the grouped GEMM's for a
+    3-D one, reads ``block16`` for what the user set (the dispatch's ``mxfp8_operand_format``)."""
+    if not (
+        isinstance(quant_config, Float8QuantConfig)
+        and quant_config.granularity == ScalingGranularity.MX_BLOCKWISE
+        and weight.dim() in (2, 3)
     ):
         return False
-    user = GlobalBackendManager.get_grouped_gemm_backend(PrecisionType.FP8)
-    return user is None or user.backend in (None, BackendType.FLYDSL)
+    if weight.dim() == 2:
+        from primus_turbo.dispatch.gemm import api as dispatch
+    else:
+        from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch
+    return dispatch.mxfp8_operand_format(weight.device.index) == mx.BLOCK16
 
 
-def _create_mxfp8_weight_gfx1250(weight, dest_dtype, quant_config, need_weight_transpose_cache):
-    """``create_quantized_weight`` for an MXFP8 weight on gfx1250: both copies in gfx1250's MX GEMM layout, the one
-    its MXFP8 ops read, written from one read of the weight (32x32 blocks: W and Wᵀ share their scales). None for
-    a grouped (3-D) weight the FlyDSL MX GEMMs do not take: ``grouped_gemm_fp8`` reads the generic copies then."""
+def _create_mxfp8_weight_block16(weight, dest_dtype, quant_config, need_weight_transpose_cache):
+    """``create_quantized_weight`` for an MXFP8 weight that its GEMM reads in ``block16``: both copies in that layout
+    (gfx1250's MX GEMM layout), written from one read of the weight (32x32 blocks: W and Wᵀ share their scales).
+    A weight those MX GEMMs do not take raises NotImplementedError."""
     from primus_turbo.pytorch.ops.quantization import quantize_fp8_with_trans
     from primus_turbo.pytorch.ops.utils import mx1250_recipes
 
-    who, dense = "create_quantized_weight", weight.dim() == 2
-    recipes = mx1250_recipes(who, quant_config, torch.bfloat16, None, None, weight, strict=dense)
-    if recipes is None:
-        return None
-    recipe = recipes[2]
+    who = "create_quantized_weight"
+    recipe = mx1250_recipes(who, quant_config, torch.bfloat16, None, None, weight)[2]
     with torch.no_grad():
         row, row_scale, col, col_scale = quantize_fp8_with_trans(
             weight.detach(),
@@ -1056,7 +1058,7 @@ def create_quantized_weight(
         return weight_scaling_recipe
 
     if _mxfp8_expert_weight_k_blocked(weight, dest_dtype, quant_config, need_weight_transpose_cache):
-        from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import (
+        from primus_turbo.common.flydsl.quantization.mxfp8_quant_flydsl import (
             quant_mxfp8_raw_batched,
         )
 
@@ -1079,15 +1081,8 @@ def create_quantized_weight(
             QuantizedTensor(col, col_scale, quantized_axis=-2, **meta),
         )
 
-    if (
-        isinstance(quant_config, Float8QuantConfig)
-        and quant_config.granularity == ScalingGranularity.MX_BLOCKWISE
-        and weight.dim() in (2, 3)
-        and is_gfx1250()
-    ):
-        pair = _create_mxfp8_weight_gfx1250(weight, dest_dtype, quant_config, need_weight_transpose_cache)
-        if pair is not None:
-            return pair
+    if _mxfp8_weight_block16(weight, quant_config):
+        return _create_mxfp8_weight_block16(weight, dest_dtype, quant_config, need_weight_transpose_cache)
 
     scale_rounding_mode = (
         quant_config.scale_rounding_mode if isinstance(quant_config, Float4QuantConfig) else 0

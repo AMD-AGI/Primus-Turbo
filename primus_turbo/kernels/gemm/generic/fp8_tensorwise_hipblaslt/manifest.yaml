@@ -1,0 +1,43 @@
+operator: gemm
+harness: gemm_fp8_tensorwise
+arch: generic
+archs: [gfx942, gfx950, gfx1250]
+backend: hipblaslt
+precision: [fp8_e4m3, fp8_e5m2, fp8_e5m2xe4m3, fp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN, TN]
+shapes:
+  - {m: [1, 2147483647], n: [1, 2147483647], k: [1, 2147483647]}
+contract: >-
+  run(a, a_scale_inv, b, b_scale_inv, out, *, layout, write="overwrite") -> None, the entry of
+  gemm/_harness/gemm_fp8_tensorwise.py: 2-D contiguous torch tensors on one GPU, a and b FP8 (E4M3 or E5M2, one of
+  each too, the fnuz formats on gfx942), a_scale_inv and b_scale_inv float32 with one element, out [m, n]
+  contiguous, bfloat16 or float16, or float32 to add into; out = (a_scale_inv * op(a)) @ (b_scale_inv * op(b))
+  (NT, NN, TN), write="add" adds it to out. Computed by hipBLASLt through the launcher the package builds at
+  install (torch.ops.primus_turbo_cpp_extension.hipblaslt_gemm_fp8), on torch's current stream, not
+  synchronized. Raises ValueError, writing nothing, for another layout or write, other dtypes, scales of
+  another size, an fp32 out to overwrite, operands or an out that are not contiguous, shapes that do not
+  agree and operands on different devices or not on a GPU.
+entry: src/entry.py:run
+supports: src/supports.py:supports
+takes:
+  write: [overwrite, add]
+  out: [bf16, fp16, fp32]
+requires: [hipblaslt]
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  hipBLASLt's FP8 GEMM with one scale per tensor, as a Cell: the HIPBLASLT backend of turbo.ops.gemm_fp8 runs it by
+  default for tensorwise scales (dispatch/gemm/policies). It builds nothing: it calls the launcher the package
+  compiles at install, and needs the system's hipBLASLt (requires).
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 5f8365cc
+  upstream_paths: [primus_turbo/kernels/gemm/libraries/hipblaslt.py]
+  changes: >-
+    the tensorwise part of the library backend GEMMFP8HipBLASLtBackend becomes a Cell of the harness
+    gemm_fp8_tensorwise: its forms are the manifest's takes, its admission the manifest and supports; the
+    launcher and its arguments are unchanged. trans_c is the dispatch's.

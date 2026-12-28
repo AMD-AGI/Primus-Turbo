@@ -1,6 +1,10 @@
 # Installation and Development
 
-The [README](../README.md#-quick-start) lists the requirements and the two shortest ways to install (the Docker image and the prebuilt index). This page covers the rest: every install method, editable installs for development, running the tests and building packages.
+Every install method, editable installs for development, running the tests and building packages. The
+requirements are in the [README](../README.md#quick-start).
+
+> Releases, the Docker images and the prebuilt index carry the operators of `main`. What this branch
+> describes is installed [from its source](#install-from-source).
 
 - [1. Installation](#1-installation)
 - [2. Development](#2-development)
@@ -42,7 +46,7 @@ pip3 install --no-build-isolation "primus-turbo[pytorch]==0.8.0" \
 ### Install from Source
 
 ```bash
-git clone https://github.com/AMD-AGI/Primus-Turbo.git
+git clone -b refactor/kernel-cell https://github.com/AMD-AGI/Primus-Turbo.git
 cd Primus-Turbo
 
 # Install build/runtime dependencies first
@@ -62,7 +66,7 @@ PRIMUS_TURBO_FRAMEWORK="JAX" pip3 install --no-build-isolation ".[jax]"
 pip3 install --no-build-isolation "git+https://github.com/AMD-AGI/Primus-Turbo.git"
 
 # Install from a specific branch
-pip3 install --no-build-isolation "git+https://github.com/AMD-AGI/Primus-Turbo.git@main"
+pip3 install --no-build-isolation "git+https://github.com/AMD-AGI/Primus-Turbo.git@refactor/kernel-cell"
 ```
 
 > Note:
@@ -96,28 +100,16 @@ See [Environment variables](./env.md) for every build-time and runtime variable 
 
 ## 3. Testing
 
-**Option 1: Single-process mode (slow but simple)**
 ```bash
-pytest tests/pytorch/    # run all PyTorch tests
-pytest tests/jax/        # run all JAX tests
+python -m primus_turbo.kernels check                      # the Kernel Cell contracts: no GPU, no build
+pytest tests/pytorch/ -n 8                                # the public operators, PyTorch
+pytest tests/pytorch/ -n 8 --deterministic-only           # their deterministic mode
+pytest tests/jax/ -n 8                                    # JAX
+python -m primus_turbo.kernels test [<kernel id> ...]     # the Cells' own tests (those of another GPU skip)
 ```
 
-**Option 2: Multi-process mode (faster)**
-```bash
-# PyTorch tests
-## single-GPU tests (parallel)
-pytest tests/pytorch/ -n 8
-## deterministic tests (parallel)
-pytest tests/pytorch/ -n 8 --deterministic-only
-## multi-GPU tests
-pytest tests/pytorch/ --dist-only
-
-# JAX tests
-## single-GPU tests (parallel)
-pytest tests/jax/ -n 8
-## multi-GPU tests
-pytest tests/jax/ --dist-only
-```
+`tests/` needs the checkout built in place (`pip install --no-build-isolation -e .`). Which test
+covers what: [Architecture § Tests](./architecture.md#tests).
 
 ## 4. Packaging
 

@@ -1,0 +1,40 @@
+operator: gemm
+harness: gemm_fp8_tensorwise
+arch: generic
+archs: [gfx942, gfx950]
+backend: ck
+precision: [fp8_e4m3, fp8_e5m2]
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN, TN]
+shapes:
+  - {m: [1, 2147483647], n: [1, 2147483647], k: [1, 2147483647]}
+contract: >-
+  run(a, a_scale_inv, b, b_scale_inv, out, *, layout) -> None, the entry of gemm/_harness/gemm_fp8_tensorwise.py: 2-D contiguous torch tensors on one GPU, a and b
+  FP8 of one format (E4M3 or E5M2, the fnuz formats on gfx942; CK computes one of each wrong), a_scale_inv and b_scale_inv float32 with one element, out contiguous, bfloat16 or
+  float16 [m, n]; out = the product of the scaled op(a)
+  and op(b) (NT, NN, TN). Computed by Composable Kernel through the launcher the package builds at install with
+  PRIMUS_TURBO_BUILD_CK (torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8), which returns a new tensor that is
+  copied into out, on torch's current stream, not synchronized. Raises ValueError, writing nothing, for what is
+  outside this; the shapes CK computes wrong are refused by supports.
+entry: src/entry.py:run
+supports: src/supports.py:supports
+takes:
+  out: [bf16, fp16]
+requires: [ck]
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  Composable Kernel's FP8 GEMM with tensorwise scales, as a Cell: the CK backend of turbo.ops.gemm_fp8 runs it
+  (dispatch/gemm/policies). It builds nothing: it calls the launcher the package compiles at install, and needs a
+  package built with CK (requires).
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 5f8365cc
+  upstream_paths: [primus_turbo/kernels/gemm/libraries/ck.py]
+  changes: >-
+    the tensorwise part of the library backend GEMMFP8CKBackend becomes a Cell of the harness gemm_fp8_tensorwise:
+    its forms are the manifest's takes, its admission (the limits measured on gfx942 and gfx950) supports; the
+    launcher and its arguments are unchanged, and its result is copied into the out the harness gives.

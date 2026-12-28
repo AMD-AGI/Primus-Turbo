@@ -34,7 +34,6 @@ import jax.numpy as jnp
 __all__ = [
     "broadcast_to_batch",
     "spmd_name_or_none",
-    "make_ipc_batchers",
     "make_grouped_gemm_spmd_rule",
 ]
 
@@ -56,47 +55,6 @@ def spmd_name_or_none(axis_data):
     if isinstance(spmd, (list, tuple)):
         return spmd[0] if spmd else None
     return spmd
-
-
-def make_ipc_batchers(prim, num_outputs):
-    """Build ``(plain, fancy)`` batchers for a cross-rank IPC primitive.
-
-    IPC primitives (dispatch / combine) carry per-rank state that cannot be
-    merged across the batch axis, so the plain rule scans the primitive over the
-    batch one microbatch at a time. The fancy rule takes the SPMD dynamic-slice
-    fast path described in the module docstring, falling back to the scan when
-    there is no ``spmd_axis_name``.
-    """
-    none_dims = (None,) * num_outputs
-    batched_dims = (0,) * num_outputs
-
-    def plain_rule(args, axes, **kwargs):
-        if all(ax is None for ax in axes):
-            return prim.bind(*args, **kwargs), none_dims
-        bs = next(a.shape[ax] for a, ax in zip(args, axes) if ax is not None)
-        args_b = [broadcast_to_batch(a, ax, bs) for a, ax in zip(args, axes)]
-
-        def body(_, slice_args):
-            return None, prim.bind(*slice_args, **kwargs)
-
-        _, outputs = jax.lax.scan(body, None, tuple(args_b))
-        return outputs, batched_dims
-
-    def fancy_rule(axis_data, args, axes, **kwargs):
-        spmd_name = spmd_name_or_none(axis_data)
-        if spmd_name is None:
-            return plain_rule(args, axes, **kwargs)
-        if all(ax is None for ax in axes):
-            return prim.bind(*args, **kwargs), none_dims
-        bs = axis_data.size
-        args_b = [broadcast_to_batch(a, ax, bs) for a, ax in zip(args, axes)]
-        local_idx = jax.lax.axis_index(spmd_name)
-        args_local = [jax.lax.dynamic_index_in_dim(a, local_idx, axis=0, keepdims=False) for a in args_b]
-        out_local = prim.bind(*args_local, **kwargs)
-        stacked = tuple(jnp.broadcast_to(o[None], (bs,) + o.shape) for o in out_local)
-        return stacked, batched_dims
-
-    return plain_rule, fancy_rule
 
 
 def make_grouped_gemm_spmd_rule(prim, plain_rule, int64_arg_indices=(2, 3)):

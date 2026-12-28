@@ -14,8 +14,12 @@ build_key() {
   {
     # Tree, blob and submodule commit ids of the build inputs and of this script. They are content
     # addressed, so a PR that changes none of them has the key of the main commit it is merged into.
-    git ls-tree HEAD -- csrc 3rdparty setup.py pyproject.toml requirements.txt .gitmodules \
+    git ls-tree HEAD -- 3rdparty setup.py pyproject.toml requirements.txt .gitmodules primus_turbo/kernels/_cell.py \
       tools/__init__.py tools/build_ext.py tools/build_utils.py tools/patch.py .github/scripts/build_cache.sh &&
+      # The native sources, wherever in the package they are, and the manifests that make them compile units
+      # (primus_turbo/kernels/_cell.py: NATIVE_SUFFIXES, native_units).
+      git ls-tree -r HEAD -- primus_turbo |
+      grep -P '\.(c|cc|cpp|cxx|cu|h|hpp|cuh|hip|inc)$|/(manifest|component)\.yaml$' &&
       # The build switches, and where setup.py looks for the compiler and the libraries.
       env | LC_ALL=C sort |
       awk '/^(GPU_ARCHS|PRIMUS_TURBO_[A-Z_]+|CC|CXX|[A-Z]*FLAGS|HIPCC_[A-Z_]+|(ROCM|MPI|ROCSHMEM)_[A-Z_]+|IMAGE)=/' &&

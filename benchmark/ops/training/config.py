@@ -208,7 +208,7 @@ MoEModelConfigs = {
     },
     # https://huggingface.co/MiniMaxAI/MiniMax-M3
     #
-    # Its experts use `hidden_act: swigluoai` (GLUActivation.swigluoai() in MegaMoE), not SiLU.
+    # Its experts use `hidden_act: swigluoai`, not SiLU.
     # seqlen is the training sequence length, not max_position_embeddings (1M).
     "MiniMax-M3": {
         "n_routed_experts": 128,
@@ -264,11 +264,6 @@ MoEModelConfigs = {
     # seqlen is initial_context_length (4096), not max_position_embeddings (131072): the
     # latter is what YaRN scaling reaches at inference, and this table is what training runs
     # attention at.
-    #
-    # Note the attention table below only emits full-causal shapes, while gpt-oss alternates
-    # sliding_attention and full_attention layer by layer -- 12 of its 24 layers run a
-    # 128-wide left window. So the row this contributes is the full-causal half; the windowed
-    # half is not covered here.
     "GPT-OSS-20B": {
         "n_routed_experts": 32,
         "moe_intermediate_size": 2880,
@@ -544,136 +539,3 @@ def gen_grouped_gemm_test_cases():
         )
         all_test_cases.extend(test_cases)
     return all_test_cases
-
-
-# THD document packing: uniform is the zero-waste baseline, the rest are ragged with
-# increasing segment-length skew, which is what a max_seqlen-tiled kernel pays for.
-# (name, segment lengths, window_left)
-ATTENTION_VARLEN_CONFIGS = [
-    (name, segments, window)
-    for name, segments in (
-        ("uniform", [2048, 2048, 2048, 2048]),
-        ("mild", [1024, 2048, 4096, 1024]),
-        ("skew", [512, 2048, 1024, 4096]),
-        ("longtail", [4096, 512, 256, 128]),
-    )
-    for window in (-1, 2048)
-]
-
-# Head dims the attention kernels are built for. The table above is head-dim agnostic --
-# the same packing is the same work at either -- so it sweeps both rather than taking a flag.
-ATTENTION_HEAD_DIMS = (64, 128)
-
-
-def gen_attention_varlen_test_cases():
-    """THD document-packing cases: every segment layout at both head dims."""
-    return [
-        {
-            "name": name,
-            "segments": segments,
-            "window_left": window,
-            "num_head_q": 64,
-            "num_head_kv": 8,  # GQA group 8: the smallest the deterministic backward takes
-            "head_dim": head_dim,
-        }
-        for head_dim in ATTENTION_HEAD_DIMS
-        for name, segments, window in ATTENTION_VARLEN_CONFIGS
-    ]
-
-
-# Causal sliding-window attention of models whose layers mix it with full causal attention, as
-# flash-attn window_size (window_left, 0).
-# (name, num_head_q, num_head_kv, head_dim, seqlen, window_left)
-ATTENTION_WINDOW_CONFIGS = [
-    # https://github.com/NVIDIA-NeMo/Automodel/blob/752a71ebf731f84b19ca9af5e7c242be003082bd/nemo_automodel/components/models/muse_spark/configuration_muse_spark.py
-    # Text tower: three sliding-window layers (HF sliding_window 2048 keys, the query included)
-    # to one full causal layer, trained at seqlen 4096.
-    ("Muse-Spark-Open-816B-A42B", 128, 16, 64, 4096, 2047),
-]
-
-
-def gen_attention_test_cases():
-    """Generate attention test cases from model configs (deduplicated)."""
-    seen = set()
-    test_cases = []
-
-    # From dense models
-    for config in DenseModelConfigs.values():
-        key = (
-            config["num_attention_heads"],
-            config["num_key_value_heads"],
-            config["head_dim"],
-            config["head_dim"],
-            config["seqlen"],
-        )
-        if key not in seen:
-            seen.add(key)
-            test_cases.append(
-                {
-                    "num_head_q": config["num_attention_heads"],
-                    "num_head_kv": config["num_key_value_heads"],
-                    "head_dim_qk": config["head_dim"],
-                    "head_dim_v": config["head_dim"],
-                    "seqlen": config["seqlen"],
-                }
-            )
-
-    # From MoE models (for MLA and other attention variants)
-    for config in MoEModelConfigs.values():
-        if "num_attention_heads" not in config:
-            continue
-        head_dim_qk = config.get("head_dim_qk", config.get("head_dim", 128))
-        head_dim_v = config.get("head_dim_v", config.get("head_dim", 128))
-        key = (
-            config["num_attention_heads"],
-            config["num_key_value_heads"],
-            head_dim_qk,
-            head_dim_v,
-            config["seqlen"],
-        )
-        if key not in seen:
-            seen.add(key)
-            test_cases.append(
-                {
-                    "num_head_q": config["num_attention_heads"],
-                    "num_head_kv": config["num_key_value_heads"],
-                    "head_dim_qk": head_dim_qk,
-                    "head_dim_v": head_dim_v,
-                    "seqlen": config["seqlen"],
-                }
-            )
-
-    return test_cases
-
-
-def gen_moe_test_cases(names=None):
-    """Generate mega-MoE test cases (one per MoE model) for the fused EP benchmarks.
-
-    names: optional iterable of model names to restrict the sweep (None = all).
-    """
-    wanted = set(names) if names else None
-    test_cases = []
-    for name, config in MoEModelConfigs.items():
-        if wanted is not None and name not in wanted:
-            continue
-        test_cases.append(
-            {
-                "Case": name,
-                "hidden": config["hidden_size"],
-                "inter": config["moe_intermediate_size"],
-                "num_experts": config["n_routed_experts"],
-                "num_topk": config["num_topk"],
-            }
-        )
-    return test_cases
-
-
-def gen_deepep_test_cases():
-    # From MoE models (for MLA and other attention variants)
-    test_cases = []
-    for name, config in MoEModelConfigs.items():
-        test_cases.append(
-            (name, config["seqlen"], config["hidden_size"], config["n_routed_experts"], config["num_topk"])
-        )
-
-    return test_cases

@@ -16,13 +16,13 @@ Copy the structure of an existing test rather than writing one from scratch:
 | Dense fwd+bwd, parametrized shapes/dtypes/layouts | `tests/pytorch/ops/test_gemm.py` |
 | Low-precision (SNR gate, backend parametrize) | `tests/pytorch/ops/test_gemm_fp8.py` |
 | Determinism (bitwise) | `test_gemm.py::test_gemm_deterministic` |
-| Attention / MoE / grouped | `tests/pytorch/ops/test_attention.py`, `test_moe_permute.py`, `test_grouped_gemm.py` |
+| Grouped (groups, variable-K backward) | `tests/pytorch/ops/test_grouped_gemm.py`, `test_grouped_gemm_fp8.py` |
 
 Rules those tests follow: seed with `torch.manual_seed(42)`; clone a `_ref` input with its own `requires_grad_()` so grads stay independent; normalize sensitive inputs (`a = a / a.abs().max()`); reset `a.grad = None` between reuses; `pytest.skip` unsupported combos instead of failing.
 
 ## Reference implementations (`tests/pytorch/ref/`)
 
-Put ground-truth math here, computed in `float()`/fp32, then compare the lower-precision Turbo output against it. Existing references to reuse or mirror: `gemm_ref.py` (incl. `grouped_gemm_ref`), `attention_ref.py` (uses `torch.nn.functional.scaled_dot_product_attention` under `sdpa_kernel`), `moe_ref.py`, `permuatation_ref.py`, `quantization_ref.py`, `deep_ep_ref.py`.
+Put ground-truth math here, computed in `float()`/fp32, then compare the lower-precision Turbo output against it. Existing references to reuse or mirror: `gemm_ref.py` (incl. `grouped_gemm_ref`), `mxfp8_ref.py`, `quantization_ref.py`. A kernel is judged by the reference of its harness (`primus_turbo/kernels/<operator>/_harness/`), not by these.
 
 ## Tolerances and metrics
 
@@ -49,14 +49,13 @@ Encoding is arch-dependent and chosen in `core/low_precision.py`: `gfx942` → *
 pytest tests/pytorch/ops/test_gemm_fp8.py -v -k "blockwise and CK"   # focused: op + backend
 pytest tests/pytorch/ -n 8                                            # single-GPU suite (1 GPU/worker)
 pytest tests/pytorch/ -n 8 --deterministic-only                      # bitwise-determinism suite
-pytest tests/pytorch/ --dist-only                                    # multi-GPU suite
 ```
 
-`tests/conftest.py` pins each xdist worker to one GPU and defines the `deterministic` / `multigpu` markers (those suites are skipped in the normal run). Backends are parametrized inside test files, so `-k "TRITON"` / `-k "CK"` selects one; force a backend in-test with `GlobalBackendManager.set_gemm_backend(...)` and `reset()` in teardown.
+`tests/conftest.py` pins each xdist worker to one GPU and defines the `deterministic` marker (that suite is skipped in the normal run). Backends are parametrized inside test files, so `-k "TRITON"` / `-k "CK"` selects one; force a backend in-test with `GlobalBackendManager.set_gemm_backend(...)` and `reset()` in teardown.
 
 ## Cross-platform numerical accuracy
 
-For "does AMD match CPU / NVIDIA on this math?" (not pass/fail): `benchmark/accuracy/eval_gemm_accuracy.py`, `eval_sf_accuracy.py` (GPU-vs-CPU, write `.xlsx`). GPU-vs-GPU is a 3-step dump/transfer/compare flow — see `benchmark/accuracy/README.md`.
+For "does AMD match CPU / NVIDIA on this math?" (not pass/fail): `benchmark/accuracy/eval_gemm_accuracy.py` (GPU-vs-CPU, writes `.xlsx`). GPU-vs-GPU is a 3-step dump/transfer/compare flow — see `benchmark/accuracy/README.md`.
 
 ## Checklist
 

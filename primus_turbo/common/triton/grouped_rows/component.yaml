@@ -1,0 +1,4 @@
+owner: turbo-core
+description: >-
+  Row operations around a grouped GEMM: clearing the rows of the output that belong to no group,
+  and moving the weight gradients of a megatron-style merge.

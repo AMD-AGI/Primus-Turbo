@@ -1,0 +1,6 @@
+owner: turbo-core
+description: >-
+  The engine that races the configurations of a kernel at its first launch, checks the candidates,
+  and keeps the pick; switched by PRIMUS_TURBO_AUTO_TUNE. Host only. What is raced is defined by
+  each kernel.
+common_deps: [flydsl/launch_cache]

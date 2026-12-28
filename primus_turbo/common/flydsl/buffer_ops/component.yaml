@@ -1,0 +1,12 @@
+owner: turbo-core
+description: >-
+  AMD buffer resource descriptors and raw buffer load/store for FlyDSL kernels (ROCDL
+  raw_ptr_buffer_load/store on the FlyDSL 0.3 buffer API), plus the pointer helpers they need
+  (extract_base_index, get_element_ptr, create_llvm_ptr). Needs flydsl; emits IR only when called
+  inside a kernel being built.
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: 87f8386f
+  paths: [primus_turbo/flydsl/utils/buffer_ops.py]
+  license: Apache-2.0

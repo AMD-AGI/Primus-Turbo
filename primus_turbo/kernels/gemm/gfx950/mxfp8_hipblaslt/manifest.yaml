@@ -1,0 +1,40 @@
+operator: gemm
+harness: gemm_mxfp8
+arch: gfx950
+backend: hipblaslt
+precision: [mxfp8_e4m3, mxfp8_e5m2, mxfp8_e5m2xe4m3, mxfp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - {m: [16, 2147483647], n: [16, 2147483647], k: [128, 2147483647]}
+contract: >-
+  run(a, a_scale, b, b_scale, out, *, write="overwrite") -> None, the entry of gemm/_harness/gemm_mxfp8.py with
+  row-major operands (its operand_format, the default): a [m, k] and b [n, k] contiguous FP8 (E4M3 or E5M2, one of each too), a_scale [m, k / 32] and
+  b_scale [n, k / 32] float8_e8m0fnu, out [m, n] contiguous, bfloat16 or float16, or float32 to add into, m and n
+  multiples of 16, k of 128, out below 2**32 bytes; out = a @ b.T with the block scales, write="add" adds it to
+  out. Computed by hipBLASLt through the launcher the package builds at install
+  (torch.ops.primus_turbo_cpp_extension.hipblaslt_gemm_fp8), on torch's current stream, not synchronized. Correct
+  on gfx950 only. Raises ValueError, writing nothing, for what is outside this.
+entry: src/entry.py:run
+supports: src/supports.py:supports
+takes:
+  write: [overwrite, add]
+  out: [bf16, fp16, fp32]
+requires: [hipblaslt]
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  hipBLASLt's MXFP8 GEMM on row-major operands, as a Cell: the HIPBLASLT backend of turbo.ops.gemm_fp8 runs it by
+  default for MX scales on gfx950 (dispatch/gemm/policies). It builds nothing: it calls the launcher the package
+  compiles at install, and needs the system's hipBLASLt (requires).
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 5f8365cc
+  upstream_paths: [primus_turbo/kernels/gemm/libraries/hipblaslt.py]
+  changes: >-
+    the MXFP8 part of the library backend GEMMFP8HipBLASLtBackend becomes a Cell of the harness gemm_mxfp8 on
+    gfx950, where libraries.COMPUTES had it: its forms are the manifest's takes, its admission the manifest and
+    supports; the launcher and its arguments are unchanged.

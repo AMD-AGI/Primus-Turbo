@@ -12,7 +12,7 @@ log isolation, and exit code tracking.
 
 Usage:
     python3 run_suite.py -d /path/to/output                          # run all tasks
-    python3 run_suite.py -d /path/to/output -g attention             # filter by group
+    python3 run_suite.py -d /path/to/output -g gemm_bf16             # filter by group
     python3 run_suite.py -d /path/to/output -l gemm_mxfp8_turbo      # run one task by label
     python3 run_suite.py -d /path/to/output -g gemm_bf16 -n 4        # 4 GPUs
     python3 run_suite.py -d /path/to/output -l gemm_fp8_blockwise_triton -s 8

@@ -1,0 +1,83 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""hipBLASLt's grouped-M GEMM of FP8 operands with per-tensor scales, with the calling convention of
+grouped_gemm/_harness/grouped_gemm_fp8_tensorwise.py. The kernels are hipBLASLt's: this calls the launcher the package
+builds at install, which the PyTorch extension registers."""
+
+import torch
+
+_FP8 = (torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz)
+
+
+def _offsets(group_offs, g, device):
+    if group_offs.dtype != torch.int64 or tuple(group_offs.shape) != (g + 1,) or group_offs.device != device:
+        raise ValueError(
+            f"group_offs is int64 [{g + 1}] on {device}, not {group_offs.dtype} {tuple(group_offs.shape)}"
+        )
+
+
+def _operands(tensors, out, outs):
+    a, b = tensors[0], tensors[2]
+    if a.dtype not in _FP8 or b.dtype not in _FP8:
+        raise ValueError(f"a and b are FP8, not {a.dtype} and {b.dtype}")
+    if out.dtype not in outs:
+        raise ValueError(f"out is one of {[str(d) for d in outs]}, not {out.dtype}")
+    if not a.is_cuda or any(t.device != a.device for t in (*tensors, out)):
+        raise ValueError("the operands, their scales and out are on one GPU")
+    if not all(t.is_contiguous() for t in (*tensors, out)):
+        raise ValueError("the operands, their scales and out are contiguous")
+    if any(t.dtype != torch.float32 for t in (tensors[1], tensors[3])):
+        raise ValueError(f"the scales are float32, not {tensors[1].dtype} and {tensors[3].dtype}")
+
+
+_GRANULARITY = "TENSORWISE"
+
+
+def _scales(a_scale_inv, b_scale_inv, g, m, n):
+    if a_scale_inv.numel() != 1 or b_scale_inv.numel() != 1:
+        raise ValueError(
+            f"a_scale_inv and b_scale_inv have one element each, not {tuple(a_scale_inv.shape)} and "
+            f"{tuple(b_scale_inv.shape)}"
+        )
+
+
+def _check(a, a_scale_inv, b, b_scale_inv, group_offs, out, layout, outs):
+    if layout not in ("NT", "NN"):
+        raise ValueError(f"layout {layout!r} is not NT or NN")
+    if a.ndim != 2 or b.ndim != 3 or out.ndim != 2:
+        raise ValueError(f"a is 2-D, b 3-D and out 2-D, not {a.ndim}-D, {b.ndim}-D and {out.ndim}-D")
+    _operands((a, a_scale_inv, b, b_scale_inv), out, outs)
+    g, n, k = (b.shape[0], b.shape[1], b.shape[2]) if layout == "NT" else (b.shape[0], b.shape[2], b.shape[1])
+    if a.shape[1] != k or tuple(out.shape) != (a.shape[0], n):
+        raise ValueError(
+            f"a [m, {k}] and out [m, {n}] for b {tuple(b.shape)} ({layout}), not {tuple(a.shape)}, {tuple(out.shape)}"
+        )
+    _scales(a_scale_inv, b_scale_inv, g, a.shape[0], n)
+    _offsets(group_offs, g, a.device)
+
+
+def run(a, a_scale_inv, b, b_scale_inv, group_offs, out, *, layout):
+    """``out[rows of i] = a[rows of i] @ op(b[i])``, scaled. Waits for the stream to read the group lengths on the
+    host."""
+    _check(a, a_scale_inv, b, b_scale_inv, group_offs, out, layout, (torch.bfloat16, torch.float16))
+    lens = group_offs[1:] - group_offs[:-1]
+    ops = torch.ops.primus_turbo_cpp_extension
+    ops.hipblaslt_grouped_gemm_fp8(
+        a,
+        b,
+        a_scale_inv,
+        b_scale_inv,
+        lens,
+        group_offs,
+        False,
+        layout == "NT",
+        out.dtype,
+        _GRANULARITY,
+        True,
+        0.0,
+        out,
+    )

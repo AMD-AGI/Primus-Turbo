@@ -1,0 +1,13 @@
+owner: turbo-core
+description: >-
+  The scalar types of HIP kernels: FP8 E4M3 / E5M2 / E8M0, FP4, and the fp16 / bf16 aliases, with their conversions. Headers only; add -I$COMMON/hip/dtype (and hip/base) and include them by file name.
+common_deps: [hip/base]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: 2875775c
+  paths:
+    - csrc/include/primus_turbo/dtype.h
+    - csrc/include/primus_turbo/float4.h
+    - csrc/include/primus_turbo/float8.h
+    - csrc/include/primus_turbo/floating_point_utils.h

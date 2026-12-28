@@ -6,9 +6,8 @@
 
 """FP8 (e4m3, per-tensor scales) grouped GEMM on hipBLASLt (gfx950) for JAX, with autodiff.
 
-Same contract as flydsl_fp8.grouped_gemm_fp8_flydsl: bf16 in / bf16 out, a [M, K], b [G, K, N], group_lens [G];
-operands are quantised per tensor to e4m3 (scale = 448 / amax), the kernels apply the dequantisation scales in
-their epilogue. Needs the Primus-Turbo FFI handler `hipblaslt_grouped_gemm_fp8` and a hipBLASLt that has FP8
+bf16 in / bf16 out, a [M, K], b [G, K, N], group_lens [G]; operands are quantised per tensor to e4m3
+(scale = 448 / amax), the kernels apply the dequantisation scales in their epilogue. Needs the Primus-Turbo FFI handler `hipblaslt_grouped_gemm_fp8` and a hipBLASLt that has FP8
 grouped kernels for gfx950 (see hipblaslt/tensile_gfx950_f8_gg.yaml).
 """
 

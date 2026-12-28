@@ -9,11 +9,6 @@ import logging
 import subprocess
 from typing import Tuple
 
-import jax.numpy as jnp
-from jax import dtypes
-
-from primus_turbo.jax._C import DType as TurboDType
-
 logger = logging.getLogger(__name__)
 
 
@@ -102,25 +97,3 @@ def is_gfx942() -> bool:
 
 def is_gfx1250() -> bool:
     return get_device_compute_capability() == (12, 5)
-
-
-def jnp_dtype_to_turbo_dtype(jnp_dtype):
-    """Convert JAX NumPy dtype to Primus-Turbo DType."""
-    jnp_dtype = dtypes.canonicalize_dtype(jnp_dtype)
-
-    converter = {
-        jnp.float32.dtype: TurboDType.kFloat32,
-        jnp.float16.dtype: TurboDType.kFloat16,
-        jnp.bfloat16.dtype: TurboDType.kBFloat16,
-        jnp.int32.dtype: TurboDType.kInt32,
-        jnp.int64.dtype: TurboDType.kInt64,
-        jnp.float8_e4m3fn.dtype: TurboDType.kFloat8E4M3FN,
-        jnp.float8_e4m3fnuz.dtype: TurboDType.kFloat8E4M3FNUZ,
-        jnp.float8_e5m2.dtype: TurboDType.kFloat8E5M2,
-        jnp.float8_e5m2fnuz.dtype: TurboDType.kFloat8E5M2FNUZ,
-    }
-
-    if jnp_dtype not in converter:
-        raise ValueError(f"Unsupported {jnp_dtype=}")
-
-    return converter[jnp_dtype]

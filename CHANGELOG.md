@@ -8,6 +8,339 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 [changes since v0.8.0](https://github.com/AMD-AGI/Primus-Turbo/compare/v0.8.0...main)
 
+### Kernel Cell branch: what it removes and changes
+
+The entries after this section are of `main`; the operators of the branch are in
+[Supported operators](./docs/supported_ops.md).
+
+- `primus_turbo/flydsl/`, `primus_turbo/triton/` and `csrc/` are gone. Every kernel of Primus-Turbo's
+  own is a Kernel Cell in `primus_turbo/kernels/`; what several are built from is in
+  `primus_turbo/common/`.
+- Removed with the kernels that were in those trees and were not ported:
+  - `grouped_gemm_fp4`; the BLOCKWISE granularity of `grouped_gemm_fp8`, and ROWWISE on gfx1250;
+    the weights of `grouped_gemm` as a list of segments;
+  - the TRITON backends of grouped GEMM, and the FLYDSL backends of the gfx950 dense GEMM (FP8, MXFP8,
+    MXFP6, MXFP4) and of the tensorwise grouped FP8 GEMM. `gemm_fp6` runs on AITER only;
+  - in JAX, the FlyDSL path of `grouped_gemm_fp8`, with `PRIMUS_FP8_BWD` and `PRIMUS_FP8_ROW_QUANT`.
+- Default backends: `grouped_gemm` FLYDSL on gfx950 and gfx1250 and CK on gfx942 (was TRITON);
+  `grouped_gemm_fp8` tensorwise and rowwise CK, hipBLASLt on gfx1250 (was FLYDSL and TRITON); dense
+  MXFP8 on gfx950 hipBLASLt (was FLYDSL).
+- `primus_turbo.arch` and `tools/check_arch_layout.py` are gone: no list of an architecture's kernels
+  is kept beside the Cells' manifests. `primus_turbo.capabilities` answers from those, with the same
+  features and answers, and now also checks that the entries and components a feature needs are there.
+  `normalize_arch` and `device_arch` are in `primus_turbo.common.device`. `pyyaml` is a dependency of
+  the package.
+- `primus_turbo/pytorch/kernels/` is gone. Which kernel runs a call is decided in
+  `primus_turbo/kernels/<operator>/dispatch*.py`; `primus_turbo/pytorch/ops` keeps the operators, their
+  autograd and the registered ops, and `primus_turbo.pytorch.core.backend` the settings. The paths of
+  `primus_turbo.pytorch.ops`, `.modules` and `.core` are unchanged; code that imported the internal modules
+  changes as follows:
+
+  | Was in `primus_turbo.pytorch.kernels` | Is in |
+  |---|---|
+  | `gemm.gemm_impl`: `gemm_impl` | `primus_turbo.pytorch.ops.gemm` |
+  | `gemm.gemm_fp8_impl`: `gemm_fp8_impl`, `gemm_fp8_accum_impl` | `primus_turbo.pytorch.ops.gemm_fp8`; `default_backend` is a `BackendType` value or `None` for the operator's default |
+  | `gemm.gemm_fp4_impl`: `gemm_fp4_impl`, `gemm_fp4_accum_impl` | `primus_turbo.pytorch.ops.gemm_fp4`, likewise |
+  | `gemm.gemm_fp4_impl`: `_gemm_fp4_impl_eager` | `primus_turbo.kernels.gemm.dispatch.gemm_fp4` |
+  | `gemm.gemm_fp6_impl`: `gemm_fp6_impl`, `gemm_fp6_out_impl`, `mxfp6_linear_plan` | `primus_turbo.pytorch.ops.gemm_fp6` |
+  | `grouped_gemm.grouped_gemm_impl`, `grouped_gemm_fp8_impl`: the registered ops | `primus_turbo.pytorch.ops.grouped_gemm`, `grouped_gemm_fp8` |
+  | `grouped_gemm.grouped_gemm_utils`: `group_offs_from_lens` | `primus_turbo.kernels.grouped_gemm.dispatch` |
+  | `quantization.quantization_impl`: `*_impl` | `primus_turbo.pytorch.ops.quantization` |
+  | `quantization.quantization_fp6_impl`: the packers | `primus_turbo.pytorch.ops.quantization_fp6` |
+  | `quantization.quantization_fp6_impl`: sizes, layouts, `check_mxfp6_support` | `primus_turbo.common.mxfp6` |
+  | the backends and dispatchers of any of them | `primus_turbo.kernels.<operator>.dispatch*`; dense GEMM: `primus_turbo.kernels.gemm` (`dispatch_bf16`, `dispatch_fp8`, `dispatch_fp6`, `dispatch_fp4`) |
+
+  The schemas of the registered FP8, FP4 and grouped ops changed: clear the Inductor cache after updating.
+- Fixed: with auto-tune on, an FP8 weight gradient added into `main_grad` could run on the backend tuned
+  for the returned gradient of the same shape. When that was CK, `grouped_gemm_fp8` left `main_grad` unchanged
+  without an error and `gemm_fp8` raised `TypeError`.
+- Fixed: the hipBLASLt grouped GEMM read the group lengths before they were written when the backward ran
+  right after the operator that computes them, which gave wrong gradients or a GPU memory fault.
+- Auto-tune and CUDA graphs: a call captured into a graph runs the winner that the calls before the capture
+  found; it ran the default backend, whatever the warm-up had chosen. This holds for every GEMM with
+  auto-tune. Nothing is timed, read from the tuning file or written to it during a capture; a call that was not
+  run before the capture is not tuned.
+- Auto-tune with a backend pinned: `gemm` asks that backend's Kernel Cells whether they take the call, without
+  `PRIMUS_TURBO_KERNEL_CELLS`. HIPKITTENS and, on gfx950, FLYDSL raised `cannot handle the given inputs` although
+  their Cell takes it. The error for a call that none takes now says why, Cell by Cell.
+- Fixed: a GEMM whose operands are not on the current GPU is tuned, timed and run on theirs. Kernels launched on
+  the current one, which was a GPU memory fault, or a slow run on remote memory after a copy between the two GPUs.
+  The quantized and the grouped operators still need the current GPU to be that of the operands.
+- The record of a Kernel Cell is tied to the code that runs, no longer to every byte: a change of comments,
+  docstrings, a manifest's description, or a compile unit of a component that the Cell does not build keeps
+  its records valid. Such a change took the Cell out of auto-tune until it was measured again.
+- Kernel Cells of the bf16 / fp16 weight gradient of `grouped_gemm` compete as those of `gemm` do. Auto-tune times
+  each that takes the call and keeps the winner on disk (`grouped_gemm_variable_k.json`), one is pinned by its
+  kernel ID (`set_grouped_gemm_backend(kernel=...)`, `PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel id>`), and an
+  error says why a Cell does not take a call. The code is one for both operators,
+  `primus_turbo.kernels._dispatch_cells`: `set_kernel_cells` is there.
+- `primus_turbo.pytorch.ops.gemm` is a package; the function `gemm` and every import from that path are as they
+  were. Its dispatch is in `primus_turbo/kernels/gemm/`, beside the kernels, as every operator's is.
+- Kernel Cells of FP8 and MXFP8 compete in `gemm_fp8` as those of bf16 do in `gemm`: auto-tune times each that takes
+  the call, one is pinned with `PRIMUS_TURBO_GEMM_BACKEND=FP8:<kernel id>`, and `dispatch_report()` names the kernel
+  of every dense GEMM. Without a setting `gemm_fp8` runs what it ran.
+- Fixed: the CK backend of `gemm_fp8` takes only shapes it computes right: N a multiple of 8 and, with a transposed
+  A, M a multiple of 4. For others it returned wrong values, about 20 to 27 dB instead of 28.5, which changed from run
+  to run, and auto-tune could choose it. Another backend runs them now; with CK pinned they raise.
+- Tests: `HIP_VISIBLE_DEVICES=2,3 pytest tests/pytorch -n 2` uses those GPUs only. The workers took GPUs 0 to 7
+  whatever was visible, so two test runs landed on the same ones.
+- A Cell's correctness records count per claim: one whose NN calls are not on record still competes for NT. A
+  harness can define forms of a call (`TAKES`), which a Cell lists in `takes` and is checked and recorded in one by one.
+- The bf16 variable-K Cells have one entry, `run(a, b, group_offs, group_lens, out, *, write, trans_c, cap_cu)`; the
+  functions `grouped_gemm_tn*` (gfx950) and `grouped_gemm_variable_k*` (gfx1250) of their `src/entry.py` are gone.
+- The dense GEMM Cells have one entry each, `run`, which their tests, their benchmark, auto-tune and the backends of
+  `gemm` and `gemm_fp8` call, for example `run(a, b, out, *, layout, write="overwrite")`. The functions `gemm_nt`,
+  `gemm_nn`, `gemm_tn`, `gemm_into`, `gemm_fp8_nt`, `gemm_fp8_nn`, `gemm_fp8_tn` and `gemm_fp8_into` of the Triton
+  Cells, and `gemm_nt` and `gemm_nt_into` of the gfx1250 FlyDSL ones, are gone. What the `*_into` functions took
+  beyond their harness is now in the harnesses, so it is checked and recorded as the rest: the layout TT, adding into
+  `out`, an output of another dtype, E5M2 operands and one of each format, and the `[n, m]` output of the blockwise
+  FP8 GEMM. A harness that states its `OPERANDS` holds its Cells to that signature in `python -m primus_turbo.kernels
+  check`.
+- The harness `gemm_mxfp8_blocked` is gone: the MXFP8 Cell of gfx1250 is a Cell of `gemm_mxfp8` that reads its operands
+  in `block16` (`operand_format` in its manifest). How MXFP8 operands are stored, the shape of their scales, alignment,
+  packing and unpacking, is defined once, in `primus_turbo/common/operand_format/mx.py`.
+- The Triton GEMM Cells share the AMD compiler knob helpers, which each had a copy of (twelve copies), as the
+  component `common/triton/gemm_host`. Each keeps its own copy of the origami tile selection and Stream-K grid, which
+  are part of its algorithm.
+- The evidence of a Cell counts per architecture, and includes the shapes its harness requires (`REQUIRED`, and
+  `REQUIRED_FORMS` for the other forms) for every layout, precision and form it claims; a required shape that a Cell
+  does not take is recorded as such. `python -m primus_turbo.kernels evidence` answers per architecture (`-v`: per
+  claim).
+- Auto-tune: a native Cell whose build fails is not built again in that process, and one warning says why.
+- The TURBO backend of MXFP8 `gemm_fp8` on gfx950 runs the Cell `gemm/gfx950/mxfp8_nt_4wave_hip`, which is its kernel;
+  the copy compiled into the extension and its registered op `turbo_gemm_fp8` are gone. No code of a Cell is compiled
+  into the package: `python -m primus_turbo.kernels check` refuses `sources` in a Cell's manifest. Fixed: TURBO wrote
+  wrong values without an error when m × k or n × k was 2^32 bytes or more, or k 2^23 or more; it refuses those calls,
+  which fall back to hipBLASLt. It now also takes a transposed output, and no longer takes scales that are not
+  contiguous, which it read as if they were.
+- The dense GEMM's dispatch names no architecture and no Cell: what runs when nobody asks for anything else is in
+  `primus_turbo/kernels/gemm/defaults/<arch>.py`, data only, one file per architecture. Making a Cell the default is a
+  line there. The TRITON and FLYDSL backends of `gemm` and `gemm_fp8` are their Cells: what they take is what the
+  Cells' manifests say. They now also take what those Cells always computed and the backends refused: adding into
+  `out` and an fp32 or other 16-bit `out` (bf16 TRITON), and an fp32 `out` of the per-tensor FP8 GEMM; on gfx1250 the MXFP8
+  GEMM also writes fp32 and a transposed `out` (not verified there). A call they cannot run, such as TT with block
+  scales, is refused when the backend is chosen, not when it runs. `GEMMTritonBackend`, `GEMMFlyDSLBackend`,
+  `GEMMFP8TritonBackend` and `GEMMFP8FlyDSLBackend` are gone; `_BACKENDS[BackendType.TRITON]` of each dispatcher is the
+  backend. Without auto-tune a call is checked against the contracts once per kind (the dispatcher's `make_key`): later
+  calls of that kind run what the first was given, a refusal of the Cell has the call checked again, and
+  `GlobalBackendManager.reset()` and `set_kernel_cells()` forget what was kept. The time per call is that of before.
+- The bf16 / fp16 grouped GEMM's dispatch names no architecture and no Cell either: its defaults are data in
+  `primus_turbo/kernels/grouped_gemm/defaults/<arch>.py`, and the FLYDSL backend of the forward and the gradient of
+  `a` is its Cells, like that of the gradient of the weights. Its auto-tune times every grouped-M Cell that takes a
+  call and keeps the winners on disk (`grouped_gemm.json`), a grouped-M Cell can be pinned by its ID, and the report
+  names the CK and hipBLASLt kernels `legacy/ck` and `legacy/hipblaslt`. On gfx1250, operands that are not
+  contiguous are copied for the Cells instead of going to hipBLASLt. `FLYDSL_CELLS` and `cell_module` are gone.
+- The MXFP8 grouped GEMM has one harness per family, `grouped_gemm_mxfp8` and `grouped_gemm_mxfp8_variable_k`: how
+  the operands are stored (row-major, `block16`, `b_k_blocked`) is a form of the call, as are adding to `out`, its
+  dtype and a limit on the CUs; `grouped_gemm_mxfp8_blocked` and `grouped_gemm_mxfp8_blocked_variable_k` are gone.
+  Each of the four MXFP8 grouped Cells has one entry, `run`, and its manifest lists the forms it takes. On gfx950,
+  `num_cu` > 0 of `grouped_gemm_fp8` in MXFP8 now runs at most `num_cu` persistent workgroups (was one per CU,
+  whatever the value). An fp32 `out` of MXFP8 variable-K is held to an absolute bound of 1/256 of its group's rms
+  (was 1/1024): with many rows to an out, a few elements err by up to 1/500 of it.
+- The MXFP8 grouped GEMM's dispatch names no architecture and no Cell either: the call is worded for its harness in
+  `primus_turbo/kernels/grouped_gemm/dispatch_fp8.py`, and which Cell FLYDSL runs by default on gfx950 and gfx1250
+  is in `defaults/<arch>.py`. Its auto-tune times every MXFP8 Cell that takes a call, and an MXFP8 grouped Cell can
+  be pinned by its ID (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=FP8:<kernel ID>`). `GroupedGEMMFP8FlyDSLBackend` and
+  `GroupedGEMMFP8VariableKFlyDSLBackend` are gone. `num_cu` of an MXFP8 `grouped_gemm_fp8` at or above the GPU's CU
+  count is no limit, as for bf16 (on gfx950 it ran the persistent grid), and `grouped_gemm_fp8_variable_k_into` with
+  `may_store` stores into an fp32 `out` on gfx950 too (no operator asks it to yet).
+- `grouped_gemm_fp8` with MX_BLOCKWISE quantizes into the operand format of the Cells that the MXFP8 grouped GEMMs
+  run (`dispatch_fp8.mxfp8_operand_format`, from their manifests), as `gemm_fp8` does, instead of asking whether the
+  GPU is gfx1250. `create_quantized_weight` stores an MXFP8 weight in `block16` where the GEMM that reads it does, and
+  an expert weight K-blocked where the grouped-M Cell reads `b_k_blocked` (`dispatch_fp8.mxfp8_reads_k_blocked`),
+  instead of asking whether the GPU is gfx1250 or gfx950. A pinned FP8 grouped backend without an MXFP8 Cell is
+  refused by the dispatcher, as any pin that does not take a call, instead of by the front end. The grouped
+  `adds_mx_into` reads what the variable-K Cell takes, so on gfx1250 a per-op auto-tune request no longer makes the
+  grouped wgrad refuse a `main_grad`: the grouped tuner times on a scratch buffer. `primus_turbo/common/mxfp8.py` is
+  gone.
+- The grouped GEMMs go to a kernel the way the dense GEMM does, `CellDispatcher.dispatch`: without auto-tune a call is
+  worded and checked against the contracts once per kind, which the grouped dispatch did on every call, and
+  `GlobalBackendManager.reset()` and `set_kernel_cells()` forget what was kept. Where CK and hipBLASLt compute a grouped
+  contract is data, `libraries` in `grouped_gemm/defaults/<arch>.py`, as for the dense GEMM: the grouped dispatch names
+  no architecture. What a pinned or default Cell takes, the operand format it reads and whether it adds into an `out`
+  are answered by one function each for all GEMMs (`CellDispatcher.takes`, `operand_formats`, `adds_into` in
+  `primus_turbo/kernels/_dispatch_cells.py`); the copies of them in the dense and the grouped dispatch are gone.
+- The hipBLASLt and CK backends of the dense and the grouped GEMMs say which forms of each harness's calls they run, as
+  a Cell's manifest does (`KernelBackend.TAKES`: hipBLASLt adds into `out` and writes an fp32 one, CK does neither,
+  both read `row_major` operands). The dispatch refuses a call in another form before their `can_handle` is asked:
+  hipBLASLt no longer takes MXFP8 operands in `block16`, which it would have read as row-major (no default sent it
+  any). `CellDispatcher.takes` answers for a library where the default or pinned backend runs one, instead of None.
+  So `mx_wgrad_accum_supported`, which frameworks ask before they let the MXFP8 weight gradient be added into
+  `main_grad`, asks the GEMM on every GPU instead of answering on gfx1250 only: on gfx950 it is True for a contiguous
+  bf16, fp16 or fp32 `main_grad`, where the dense MXFP8 GEMM runs hipBLASLt and the grouped one its FlyDSL Cell, both
+  adding in their epilogue; on a GPU without MXFP8, gfx942, it is False. `mx1250_main_grad_ok` of
+  `pytorch/ops/utils.py` is `mx_main_grad_ok`.
+- A call that writes into a tensor of the caller's (`out`: `gemm_add`, `gemm_fp8_add`, `grouped_gemm_variable_k_into`
+  and their FP8 counterparts) runs at most once on it. Without auto-tune, a later call of a kind is checked against the
+  choice kept for the kind before anything runs, and chosen in full where that does not take it; once `out` is handed
+  to a kernel, a failure is raised. Before, a Cell that refused such a call after it had started (`CellRefused`) had the
+  call chosen again and run on another kernel, which would have added twice into `out` had the Cell written first. A
+  call whose result the dispatch allocates is still checked again and run after a refusal. Under auto-tune, a Cell that
+  refuses a call its contract accepts is reported once as a contract error (`CellDispatcher._candidate_failed`).
+- The dense GEMMs read a call through its request metadata alone: bf16 / fp16 / fp32 (#932) and FP8 (tensorwise,
+  rowwise, blockwise, MXFP8); so do the bf16 / fp16 grouped GEMMs (grouped-M and variable-K, with the reasons a call
+  has no words, and CK's and hipBLASLt's admission). The metadata of a call is worked out once
+  (`CellDispatcher.request_meta`: of each tensor its shape, dtype name, strides, the alignment of its data as a power
+  of two up to 256 bytes, and its GPU; the other arguments as they are), the words of the call and the admission of
+  hipBLASLt and CK are functions of it alone, kept per metadata, and it is the key of a kind of call and of
+  auto-tune's memory. So the key holds what the admission reads: the FP8 key held the rank of the scales only, and now
+  holds their shape, dtype and contiguity. The grouped GEMMs' operands, which their kernels make contiguous before
+  they read them, give shape, dtype name, GPU and contiguity only; their key now holds the architecture and the GPU,
+  so two GPUs of different architectures no longer share a kept choice. What runs is unchanged; the tuning file's
+  record keys are too.
+- The dense GEMM's contracts as the dispatch reads them are a directory of their own, `kernels/gemm/contracts/`: the
+  request metadata, the words of a call and the tables they use, from `dispatch_request.py`, `dispatch_bf16.py`
+  (`_dense.py`) and `dispatch_fp8.py` (`_fp8.py`). `Call`, `tensor_meta`, `shape_meta` and `meta_contiguous` are in
+  `kernels/_request.py`, which imports no framework, so that the contracts depend on nothing of the dispatch
+  (`_dispatch_cells` imports them from there). `python -m primus_turbo.kernels check` takes `contracts/` and
+  `libraries/` directories beside `_harness/` and `defaults/`, packages them, and holds them to the rule of the
+  dispatch (no front end). A move: what runs is unchanged.
+- The libraries of the dense GEMM are a directory of their own, `kernels/gemm/libraries/`: one module per library with
+  its backends, moved from the dispatch files (`hipblaslt.py`: bf16 / fp16 / fp32, FP8 and MXFP4; `ck.py`: FP8;
+  `aiter.py`: MXFP4 and MXFP6, with what was `dispatch_aiter.py`), and in `__init__.py` where each computes which
+  contract right (`COMPUTES`, `computes()`: the `libraries` field, `LIBRARIES` and `library()` of the dense
+  `defaults/` move there; where a library computes a contract right is no choice) and the limits two libraries share
+  (the FP4 output bound, the FP8 dtypes of hipBLASLt and CK). `KernelBackend` is in `kernels/_library.py` (`_dispatch`
+  imports it from there), and MXFP4's `contract_of` in `contracts/_fp4.py`. `python -m primus_turbo.kernels check`
+  holds `contracts/`, `libraries/`, `_request.py` and `_library.py` to importing nothing of the choice of a kernel
+  (`_dispatch*`, `dispatch*.py`, `defaults/`). A move: what runs is unchanged.
+- The choice of a kernel is a package of its own, `primus_turbo/dispatch/` (Ops), beside `primus_turbo/kernels/`
+  (Kernels), starting with the dense GEMM: `kernels/_dispatch.py`, `_dispatch_cells.py` and `_tune_store.py` are
+  `dispatch/_select.py`, `_cells.py` and `_tune_store.py`; `kernels/gemm/dispatch.py` is `dispatch/gemm/api.py`,
+  `dispatch_request.py`, `dispatch_bf16.py`, `dispatch_fp8.py`, `dispatch_fp4.py` and `dispatch_fp6.py` are
+  `dispatch/gemm/_cells.py`, `_bf16.py`, `_fp8.py`, `_fp4.py` and `_fp6.py`, and `kernels/gemm/defaults/` is
+  `dispatch/gemm/policies/`. The front ends import them from there (`primus_turbo.dispatch._cells.set_kernel_cells`
+  included). The grouped GEMM's dispatch stays in `kernels/grouped_gemm/` until it moves the same way. `python -m
+  primus_turbo.kernels check` holds `dispatch/` to importing no front end, and the contracts and libraries of
+  `kernels/` to importing nothing of it. A move: what runs is unchanged; the auto-tune winners on disk are timed again
+  once, since the file fingerprint of the choice changed.
+- The grouped GEMM's bf16 / fp16 contracts as the dispatch reads them are
+  `kernels/grouped_gemm/contracts/_grouped.py`: the request metadata of a grouped-M and of a variable-K call
+  (`grouped_m_meta`, `variable_k_meta`), their words and what of a call the harness has no words for, and `cap_cu`,
+  moved from `dispatch_cells.py`, which imports them with the rest of the dispatch; they import `kernels/_request.py`,
+  not the dispatch. A move: what runs is unchanged.
+- The grouped GEMM's libraries are `kernels/grouped_gemm/libraries/`, as the dense GEMM's: `ck.py` (the bf16 / fp16
+  grouped-M and variable-K backends with the work-stealing counter, and the two FP8 ones), `hipblaslt.py` (the same
+  four, with `HIPBLASLT_WAITS`), and in `__init__.py` `COMPUTES` / `computes()` (the `libraries` field, `LIBRARIES`
+  and `library()` of the grouped `defaults/`, the same data), `runs()` and `library_runs()` (from `dispatch.py`) and
+  the dtypes the backends take. `dispatch.py` and `dispatch_fp8.py` import them. A move: what runs is unchanged.
+- The grouped GEMM's dispatch moves to `primus_turbo/dispatch/grouped_gemm/` as the dense GEMM's did:
+  `kernels/grouped_gemm/dispatch.py`, `dispatch_fp8.py` and `dispatch_cells.py` are `api.py`, `_fp8.py` and
+  `_cells.py`, and `defaults/` is `policies/`. The front ends import them from there. `kernels/gemm/` and
+  `kernels/grouped_gemm/` now hold their Cells, harnesses, contracts and libraries only. A move: what runs is
+  unchanged; the auto-tune winners on disk of the grouped GEMM are timed again once.
+- The quantizers' dispatch moves too: `kernels/quantization/dispatch.py` and its README are
+  `dispatch/quantization/api.py` and `README.md`. So `kernels/` holds no choice of a kernel, and `python -m
+  primus_turbo.kernels check` says so: an operator directory holds its README, Cells, harnesses, contracts and
+  libraries (no `dispatch*.py`, no `defaults/`), and nothing under `kernels/` (its tools, contracts, libraries)
+  imports `primus_turbo.dispatch`; `dispatch/`, contracts and libraries import no front end. A move: what runs is
+  unchanged.
+- A library is a Kernel Cell like any other kernel, starting with hipBLASLt's bf16 / fp16 / fp32 GEMM:
+  `gemm/generic/bf16_hipblaslt` (gfx942, gfx950, gfx1250; NT, NN, TN; contiguous operands; `write` overwrite or add,
+  `out` same or fp32) calls the hipBLASLt launcher the package builds at install, and builds nothing of its own. A
+  manifest names the libraries a Cell calls (`requires: [hipblaslt]`, or `ck`); where one is missing
+  (`kernels.missing`), the Cell cannot be loaded and is no candidate, and a pin of it says why. The HIPBLASLT backend
+  of `turbo.ops.gemm` runs this Cell by default (`policies`), and the library backend `GEMMHipBLASLtBackend` is gone:
+  the kernel ID of the default bf16 GEMM is `gemm/generic/bf16_hipblaslt`, no more `legacy/hipblaslt`. Behaviour: a TT
+  call, or one with an operand that is not contiguous, is no longer handed to hipBLASLt (its launcher refused them at
+  run time); another Cell takes it.
+- The dense GEMM's FP8 libraries are Cells too: hipBLASLt's `gemm/generic/fp8_tensorwise_hipblaslt` (gfx942, gfx950,
+  gfx1250) and `gemm/gfx950/mxfp8_hipblaslt` (row-major operands), CK's `gemm/generic/fp8_tensorwise_ck`,
+  `fp8_rowwise_ck` and `fp8_blockwise_ck` (gfx942, gfx950; `requires: [ck]`; their `supports` hold the limits measured
+  on gfx942 and gfx950; the launcher returns a new tensor, which is copied into the harness's `out`). The HIPBLASLT
+  and CK backends of `turbo.ops.gemm_fp8` run Cells only, by default these (`policies`: `library_cells(ck=...)`);
+  `GEMMFP8HipBLASLtBackend`, `GEMMFP8CKBackend`, `kernels/gemm/libraries/ck.py` and the FP8 lines of
+  `libraries.COMPUTES` are gone. Behaviour: their kernel IDs are the Cells' (no more `legacy/hipblaslt`, `legacy/ck`
+  for dense FP8); CK no longer takes a non-contiguous call, nor one of two FP8 formats (it computed them wrong:
+  blockwise always, tensorwise and rowwise at k = 64 on gfx942) or a blockwise `trans_c` (exchanging the operands
+  paired the 128x128 scale blocks of b with the rows of the output); hipBLASLt or Triton takes those; a CK call writes
+  into `out` with one more copy.
+- The grouped GEMM's bf16 / fp16 libraries are Cells too: `grouped_gemm/generic/bf16_grouped_m_ck` and
+  `bf16_variable_k_ck` (gfx942, gfx950; `cap_cu`; `requires: [ck]`), `bf16_grouped_m_hipblaslt` and
+  `bf16_variable_k_hipblaslt` (gfx942, gfx950, gfx1250; the variable-K one adds into `out`, writes fp32 and takes
+  `trans_c`; `requires: [hipblaslt]`). hipBLASLt's say what they do: they synchronize (the launcher reads the group
+  lengths on the host), which the grouped harnesses allow a library's Cell to say, and they take no `cap_cu` (it runs
+  on every CU). The CK and HIPBLASLT backends of the grouped GEMM run Cells only, by default these
+  (`dispatch/grouped_gemm/policies`: `library_cells`, and a `gfx942.py`); CK is the library default where its Cell
+  loads and the call does not accumulate. Behaviour: the CK work-stealing schedule is dropped, `schedule="work_steal"`
+  raises `ValueError` (every Cell refuses it, with the reason); `num_cu` is a hint, as the public API says: a call
+  with a CU limit is worded with `cap_cu` first and without it after, so a Cell that honours the limit runs it where
+  the backend has one, and another one runs it ignoring the limit (hipBLASLt, or on gfx1250 the default FlyDSL Cell,
+  which ran on hipBLASLt before); hipBLASLt's variable-K Cell gathers the rows of the groups first where `group_offs`
+  leaves padding between them (the library backend computed such calls wrong); on an architecture other than gfx942,
+  gfx950 and gfx1250 no library runs the bf16 grouped GEMM; the kernel IDs are the Cells'. The FP8 grouped libraries
+  stay backends until their harnesses exist.
+- The grouped GEMM of FP8 scaled per tensor or per row has harnesses, split by the granularity of the scales as the
+  dense GEMM's are: `grouped_gemm_fp8_tensorwise`, `grouped_gemm_fp8_rowwise` (grouped-M, NT and NN; `out` bf16 or
+  fp16, `cap_cu`) and their `_variable_k` counterparts (TN; `write`, `out` up to fp32, `trans_c`, `cap_cu`), with
+  what they share in `_harness/_fp8.py`. Its libraries are Cells of them: `grouped_gemm/generic/fp8_tensorwise_grouped_m_ck`,
+  `fp8_rowwise_grouped_m_ck`, `fp8_tensorwise_variable_k_ck`, `fp8_rowwise_variable_k_ck` (gfx942, gfx950;
+  `cap_cu`; `requires: [ck]`), `fp8_tensorwise_grouped_m_hipblaslt` and `fp8_tensorwise_variable_k_hipblaslt`
+  (gfx942, gfx950, gfx1250; they synchronize and take no `cap_cu`; the variable-K one adds into `out`, writes fp32,
+  takes `trans_c` and gathers the rows of the groups where `group_offs` leaves padding). The CK and HIPBLASLT backends
+  of `grouped_gemm_fp8` run Cells only; `dispatch/grouped_gemm/_fp8.py` words a call for the harness of its scales
+  (`HARNESS`; `GROUPED_M_FP8` and `VARIABLE_K_FP8` replace `GROUPED_M_MX` and `VARIABLE_K_MX`), and
+  `kernels/grouped_gemm/libraries/` is gone. Behaviour: the kernel IDs are the Cells'; on an architecture other than
+  gfx942, gfx950 and gfx1250 no library runs the FP8 grouped GEMM; on gfx950 CK computed the FP8 grouped GEMM wrong
+  (other values from run to run) unless n and k (grouped-M) or the columns of out (variable-K) are multiples of 128,
+  so its Cells refuse those shapes there (`supports`, and the entry): hipBLASLt runs them per tensor, and a call per
+  row raises instead of returning a wrong result. The request a `supports` function receives names the architecture
+  where it is known (`kernels.request(..., arch=)`), for a generic Cell whose limits differ by architecture. An fp16
+  or fp32 output of these harnesses is held to an absolute bound of 1/256 of its group's rms, as the MXFP8 weight
+  gradient is (hipBLASLt on gfx1250 errs by up to 1/500 of it over a long group).
+- One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
+  the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
+  `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8
+  formats and their search space; each architecture searches the configs it searched before. A pin names the new kernel
+  ID; a record of the tuning file whose candidates name an old one is tuned again.
+- Fixed: the CK backend of `gemm_fp8` took two kinds of call it gets wrong. TT, and NN with a transposed output, which
+  it runs as TT: it raised at run time, and now another backend runs them. With block scales, TN for an n that is no
+  multiple of 128: it returned wrong values (8 to 18 dB) on gfx942 and gfx950, and auto-tune could choose it for a weight
+  gradient.
+- `grouped_gemm`, bf16 weight gradient: the FLYDSL backend of gfx950 no longer takes a call whose transposed
+  output has 4 GiB or more, which its 32-bit offsets do not reach. The first write of a step into `main_grad`
+  (`grad_ownership.begin_step`) stores instead of adding only where the kernel cannot change between two writes: with
+  a pinned kernel, or a pinned backend while auto-tune and `PRIMUS_TURBO_KERNEL_CELLS` are off.
+- Native Cells are compiled when the package is installed, each by the `build` commands of its manifest, in
+  parallel, and ship in it (`<cell>/_built/`); a Cell that does not compile fails the install. Nothing compiles
+  a Cell at run time: the machine that runs one needs no `hipcc`, and a Cell without a build of its current
+  source is not loaded. After an edit in a checkout, `python -m primus_turbo.kernels build [KERNEL_ID]`
+  rebuilds it. `PRIMUS_TURBO_BUILD_KERNEL_CELLS`, `PRIMUS_TURBO_KERNEL_CACHE`, `build --force` and
+  `build --into-package` are gone.
+- `torch.compile` with MXFP4: code that Inductor cached with an earlier version calls the MXFP4 GEMM with
+  an argument that is gone (`expected at most 11 argument(s)`). Clear the Inductor cache after updating.
+- Calls that no remaining kernel takes raise in the forward: MXFP8 `gemm_fp8` on gfx950 with M or N
+  not a multiple of 16 (the FLYDSL backend took them); an MXFP4 backward whose output has 2**32
+  bytes or more, `grouped_gemm_fp8` ROWWISE with `fuse_bgrad_accum_pattern`, and an MXFP8 grouped
+  weight on gfx1250 outside its MX layout.
+- MXFP8 `gemm_fp8` on gfx950 with an output of 4 GiB or more runs on the TURBO backend
+  instead of the default, hipBLASLt, which has no kernel for it. TURBO does not accumulate and needs K
+  of 384 or more; other such calls raise.
+- The AITER backend of `gemm_fp4` takes bf16 outputs only, which is what AITER writes; other outputs
+  run on hipBLASLt, and with `use_preshuffle`, which only AITER takes, raise.
+- A harness only judges and times Cells; the operators no longer ask it anything. Whether a Cell takes a call is
+  `primus_turbo.kernels.accepts(cell, request)`, with the request from `primus_turbo.kernels.request(cell, shape, ...)`;
+  the harness functions `request` and `supported` are gone. A native Cell binds its C functions to the entry itself,
+  in its own `src/bind.py` (`bind(function, name)`); `bind_native` and `NATIVE_SIGNATURE` of the harnesses are gone.
+  Every Cell's records are of its previous code and are made again.
+- The dispatch no longer reads the Cells' records: auto-tune times every Cell that takes a call and can be loaded here,
+  a new one by its directory alone. `results.jsonl` and `python -m primus_turbo.kernels evidence` are the author's
+  data, for review. `PRIMUS_TURBO_AUTOTUNE_FORCE=1` times every signature again once per run instead of using the
+  winner on disk.
+- The defaults of the MXFP4 and MXFP6 GEMMs are data in `defaults/<arch>.py` too: hipBLASLt for raw MXFP4 operands
+  (`gemm_mxfp4`), AITER for those already in its layout (`gemm_mxfp4_preshuffled`) and for MXFP6 (`gemm_mxfp6`). What
+  runs is unchanged. AITER's launch moved from `primus_turbo/common/aiter_gemm.py` to
+  `primus_turbo/kernels/gemm/dispatch_aiter.py`, beside the two backends that use it.
+- Fixed: the hipBLASLt backend of `gemm_fp8` took calls its binding refuses: TT, NN with a transposed output, and
+  operands that are not contiguous. They raised at run time, and now another backend runs them.
+- `gemm_fp8` with MX_BLOCKWISE quantizes into the operand format of the Cell that the MXFP8 GEMM runs
+  (`dispatch.mxfp8_operand_format`, from its manifest) instead of asking whether the GPU is gfx1250, and
+  `mx_wgrad_accum_supported` reads what that Cell takes. On gfx1250 its GEMMs run through the custom ops and the
+  dispatcher, as on every other GPU: the direct call of the FlyDSL Cell is gone, and the first fused wgrad of a step
+  that replaces an fp32 `main_grad` (`PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`) is a form of the dispatched call. A
+  per-op auto-tune request no longer makes that wgrad refuse a `main_grad`: the dense tuner times on a scratch
+  buffer.
+
 ### New features
 
 - ZeroEP with DeepEP-style buffers: one staging pool per process and expert-parallel group
@@ -20,7 +353,7 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   (gfx950), and its SDMA queue / packet / sync code is in `csrc/kernels/zero/common`. Breaking:
   `ZeroEPDispatcher` is removed (`zero_ep_dispatch` / `zero_ep_combine` take a `ZeroEPPool`), and
   `ZeroEPTokenDispatcher` takes `capacity_factor` (default 1.5) with `overflow_check_interval` 0 by
-  default. See [Zero](./docs/features/zero.md#zeroep).
+  default. See Zero.
 - Zero collectives on gfx1250: `zero_all_gather`, `zero_reduce_scatter`, `zero_all_reduce` and
   `zero_all_to_all` (even splits) in `primus_turbo.pytorch.ops`, whose data only the SDMA copy engines
   move, so a collective overlapped with a GEMM leaves it the CUs: next to a bf16 GEMM, an all-reduce of
@@ -28,13 +361,13 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   `out` from `zero_symmetric_empty` takes the one-hop path (the peers' engines write straight into it);
   the reduce runs in fp32 on CUs and is bitwise reproducible; the calls can be captured into a CUDA
   graph. Their workspace and SDMA pusher (`primus_turbo.pytorch.kernels.zero`) also build on gfx950.
-  See [Zero](./docs/features/zero.md#zero-collectives).
+  See Zero.
 - Zero GEMM: `zero_gemm` (bf16 `a @ b.T`) in `primus_turbo.pytorch.ops`, on the HipKittens CDNA5
   GEMM tile on gfx1250 (CDNA4 on gfx950), 1.25x hipBLASLt (geomean) on the GEMMs of tensor-parallel
   AG / RS layers on MI455X, up to 2.8 PFLOPS; the tile the Zero collective GEMMs build on. On gfx950
   also `zero_gemm_wgrad`, the weight gradient split over K and summed in a fixed order (bitwise
   reproducible). `3rdparty/hipkittens` moves to aa66af16 (`udna1` renamed `cdna5`; the gfx950
-  HipKittens attention kernels build unchanged). See [Zero](./docs/features/zero.md#zero-gemm).
+  HipKittens attention kernels build unchanged). See Zero.
 - Zero collective GEMMs: `zero_ag_gemm`, `zero_gemm_rs`, `zero_a2a_gemm`, `zero_gemm_a2a` and the
   `zero_ag_gemm_group` / `zero_gemm_rs_group` variants in `primus_turbo.pytorch.ops` run a collective
   and its GEMM as one op: the copies on the SDMA engines, posted by the GPU, the GEMM on the Zero GEMM
@@ -43,16 +376,14 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   and Ulysses layers). On gfx950 the RS, A2A and RS-group ops also run the layer's weight gradient
   inside the op (`wgrad=`). The gfx1250 FlyDSL backend of the same ops and the host-issued SDMA
   AG / RS GEMMs are in `primus_turbo.flydsl.fused_collective_gemm.gfx1250`. See
-  [Zero](./docs/features/zero.md#zero-collective-gemms).
+  Zero.
 - `primus_turbo.capabilities`: `has(feature, arch)` and `features(arch)` tell a caller outside
   Primus-Turbo which architecture-specific features this installation has, without importing torch
-  when `arch` is given; also `python -m primus_turbo.capabilities`. The answers come from the
-  gfx1250 architecture manifest `primus_turbo/arch/gfx1250.py`, which lists the gfx1250 kernel
-  packages and implementation modules and which `tools/check_arch_layout.py` (pre-commit) checks
-  the tree against. A test opts in to gfx1250 by a `gfx1250` name tag or `pytest.mark.gfx1250`
+  when `arch` is given; also `python -m primus_turbo.capabilities`. The answers come from
+  the manifests of the Kernel Cells. A test opts in to gfx1250 by a `gfx1250` name tag or `pytest.mark.gfx1250`
   instead of the list in `tests/conftest.py` ([#743](https://github.com/AMD-AGI/Primus-Turbo/pull/743)).
 - `gemm` on MI455X: a FlyDSL backend (`BackendType.FLYDSL`) for the BF16 NT GEMM, the forward of a
-  linear layer (`primus_turbo.flydsl.gemm.gfx1250.gemm_bf16_kernel`). N a multiple of 8, K of 64
+  linear layer (the Kernel Cell `gemm/gfx1250/bf16_nt_tdm_flydsl`). N a multiple of 8, K of 64
   and at least 128, any M. On the TP4 shapes of Llama 3 8B / 70B and Qwen2.5 32B it averages 2538
   TFLOPS against hipBLASLt's 2302 (geomean of 20 shapes; slower only at 8B / 70B qkv, seq 16384).
   Auto-tune weighs it against hipBLASLt and Triton; the default stays hipBLASLt, and the backward's
@@ -107,6 +438,8 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - A build for gfx1250 together with gfx942 / gfx950 keeps the TURBO backend (the MFMA GEMM
   kernels) for gfx942 / gfx950, which such a build used to drop together with CK; CK stays disabled
   for the whole mixed build ([#790](https://github.com/AMD-AGI/Primus-Turbo/pull/790)).
+- BF16 grouped GEMM on MI455X, `FLYDSL` backend: the forward of a single expert of 7168 x 2048 with 2897
+  tokens or more wrote 16 rows of every 128 wrong.
 - BF16 grouped GEMM on MI455X: the NT launcher raises on `nt_half=1` with `nt_c1=0`, which wrote
   wrong output under skewed routing; no shipped key uses that combination ([#786](https://github.com/AMD-AGI/Primus-Turbo/pull/786)).
 - BF16 MegaMoE on MI455X: the dispatch + GEMM tiles wait for their gathered A loads to read their
@@ -134,13 +467,16 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 - The gfx1250 kernels sit in per-op `gfx1250/` directories: `primus_turbo.flydsl.attention.gfx1250.mha`
   and `.mla` (were `attention.gfx1250` and `attention.gfx1250_mla`),
-  `primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel` and `.gemm_mxfp8_heuristic` (were
-  `gemm.gemm_mxfp8_kernel_gfx1250` and `gemm.gemm_mxfp8_gfx1250_configs`),
   `primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel` (was
   `quantization.mxfp8_quant_gfx1250`), and the frontend module `attention_flydsl_gfx1250_mha_impl`
   (was `attention_flydsl_gfx1250_impl`). Ops, entry points, kernel names, environment variables and
-  feature names are unchanged; the manifest `primus_turbo/arch/gfx1250.py` lists the current paths
+  feature names are unchanged
   ([#825](https://github.com/AMD-AGI/Primus-Turbo/pull/825)).
+- The gfx1250 GEMM and grouped GEMM kernels are Kernel Cells, `primus_turbo/kernels/gemm/gfx1250/` and
+  `primus_turbo/kernels/grouped_gemm/gfx1250/`: `primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250` and
+  `.gemm_mxfp8_gfx1250_configs`, and the launchers and tile tables of
+  `primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250`, are gone with their tuning
+  arguments. The operators are unchanged; the dispatch report names the Cells.
 
 ## v0.8.0 — 2026/12/08
 
@@ -179,7 +515,7 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - **Flex attention (gfx942, gfx950)**: `flex_attention`, `flex_attention_varlen` and
   `flex_attention_varlen_rel_bias` follow `torch.nn.attention.flex_attention`, with `score_mod` /
   `mask_mod` inlined into Triton or FlyDSL kernels, forward and backward ([#564](https://github.com/AMD-AGI/Primus-Turbo/pull/564);
-  [guide](./docs/flex_attention.md)).
+  guide).
 
 ### New features
 
@@ -190,7 +526,7 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   input's amax ([#698](https://github.com/AMD-AGI/Primus-Turbo/pull/698)).
 - `fused_qkv_rmsnorm_rope` runs on gfx942 ([#642](https://github.com/AMD-AGI/Primus-Turbo/pull/642)).
 - Docs: the [MXFP4 training guide](./docs/features/mxfp4.md) ([#666](https://github.com/AMD-AGI/Primus-Turbo/pull/666)) and the
-  [fused collective GEMM guide](./docs/features/fused_collective_gemm.md) ([#676](https://github.com/AMD-AGI/Primus-Turbo/pull/676)).
+  fused collective GEMM guide ([#676](https://github.com/AMD-AGI/Primus-Turbo/pull/676)).
 - `fused_qkv_rmsnorm_rope` has a Triton backend that takes a gate block, weightless norms and layers
   without RoPE; `backend=None` keeps FlyDSL for every input it supports ([#738](https://github.com/AMD-AGI/Primus-Turbo/pull/738)).
 - The BF16 variable-K grouped GEMM on MI455X accumulates the wgrad into a bf16 `main_grad`, as it
@@ -308,9 +644,9 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - ZeroEP runs within one node, one process per GPU, and needs `HSA_ENABLE_SDMA=0`; see
   [Supported Operators](./docs/supported_ops.md).
 - JAX DeepEP internode faults with more than 32 CUs for the internode kernels ([#754](https://github.com/AMD-AGI/Primus-Turbo/pull/754)).
-- DeepEP V2 on MI455X runs within one host, up to 8 ranks; see the [DeepEP card](./docs/features/deep_ep.md).
+- DeepEP V2 on MI455X runs within one host, up to 8 ranks; see the DeepEP card.
 - MegaMoE runs within one host and cannot be captured in a CUDA graph; see
-  [MegaMoE § Known limitations](./docs/features/mega_moe.md#known-limitations).
+  MegaMoE § Known limitations.
 
 ## v0.7.0 — 2026/11/18
 
@@ -347,8 +683,8 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 - Docs: [`docs/env.md`](./docs/env.md) generated from `primus_turbo/common/envs.py`
   ([#645](https://github.com/AMD-AGI/Primus-Turbo/pull/645)), the
   [supported operators matrix](./docs/supported_ops.md) ([#586](https://github.com/AMD-AGI/Primus-Turbo/pull/586)),
-  and feature cards for [DeepEP](./docs/features/deep_ep.md) ([#648](https://github.com/AMD-AGI/Primus-Turbo/pull/648))
-  and [MegaMoE](./docs/features/mega_moe.md) ([#655](https://github.com/AMD-AGI/Primus-Turbo/pull/655)).
+  and feature cards for DeepEP ([#648](https://github.com/AMD-AGI/Primus-Turbo/pull/648))
+  and MegaMoE ([#655](https://github.com/AMD-AGI/Primus-Turbo/pull/655)).
 
 ### Performance
 
@@ -391,9 +727,9 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 ### Known issues
 
 - DeepEP V2 on MI455X runs within one host, up to 8 ranks, and is tested at EP2 / EP4; see the
-  [DeepEP card](./docs/features/deep_ep.md).
+  DeepEP card.
 - MegaMoE runs within one host and cannot be captured in a CUDA graph, and MXFP8 MegaMoE is MI355X only; see
-  [MegaMoE § Known limitations](./docs/features/mega_moe.md#known-limitations).
+  MegaMoE § Known limitations.
 
 ## Earlier releases
 

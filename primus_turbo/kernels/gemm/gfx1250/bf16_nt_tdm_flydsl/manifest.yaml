@@ -1,0 +1,47 @@
+operator: gemm
+arch: gfx1250
+backend: flydsl
+precision: bf16
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - {m: [1, 16777216], n: [8, 4194296], k: [128, 16777216]}
+contract: >-
+  run(a, b, out) -> None, the entry of gemm/_harness/gemm.py: 2-D bfloat16 torch tensors on one GPU,
+  a [m, k], b [n, k], out [m, n] preallocated, all three contiguous; out = a @ b.T, accumulated in
+  fp32, every element of out overwritten; out overlaps neither operand and starts at a multiple of
+  16 bytes. An operand that does not is copied first. n is a multiple of 8, k a multiple of 64 and
+  at least 128. Enqueued on torch's current stream of that GPU, not synchronized. The first call for
+  a new (number of 256-row tiles of m, n, k, GPU) compiles with FlyDSL, which takes seconds. Raises
+  ValueError, writing nothing, for other dtypes, other ranks, shapes that do not agree, operands
+  that are not contiguous, on different devices or not on a GPU, and shapes outside the above;
+  RuntimeError on a GPU that is not gfx1250.
+entry: src/entry.py:run
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives only; the algorithm is in src/.
+  - flydsl/buffer_ops   # buffer resources and raw buffer stores
+description: >-
+  Dense NT GEMM for MI455X: 256 x 256 tiles, one workgroup of 4 x 2 wave32 waves each, whose A and B
+  stages the Tensor Data Mover loads into one of two LDS buffers; WMMA 16x16x32, a split barrier per
+  k-tile. In production: the FLYDSL backend of turbo.ops.gemm on gfx1250 runs this Cell for the
+  forward of a linear layer, when the backend is pinned or auto-tune picks it. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 2875775ce089f7353838f51f1e79dc6a8e788e4d
+  upstream_paths:
+    - primus_turbo/flydsl/gemm/gfx1250/gemm_bf16_kernel.py
+  changes: >-
+    src/kernel.py is the device kernel, unchanged but for its imports; src/entry.py is the host
+    launcher with the default launch options only, checks that raise ValueError, a given out, and a
+    launch on the GPU of the operands
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream header: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team

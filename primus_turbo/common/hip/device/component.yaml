@@ -1,0 +1,16 @@
+owner: turbo-core
+description: >-
+  Device-side helpers for hand-written kernels: buffer resource descriptors and global / LDS loads
+  with wait counters (memory.cuh), the MFMA instructions (mfma.cuh), pinned VGPR / AGPR access
+  (register.cuh), and block / thread index and vector load helpers (device_utils.cuh). Headers
+  only; include them by file name.
+common_deps: [hip/dtype, hip/base]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: 2875775c
+  paths:
+    - csrc/include/primus_turbo/device/memory.cuh
+    - csrc/include/primus_turbo/device/mfma.cuh
+    - csrc/include/primus_turbo/device/register.cuh
+    - csrc/include/primus_turbo/device/utils.cuh

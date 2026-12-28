@@ -5,17 +5,12 @@
 ###############################################################################
 
 """
-Multi-GPU parallel testing support.
-
-Usage:
-    # Single-process mode (runs all tests)
-    pytest tests/pytorch/
-
-    # Multi-process mode (need both commands for full coverage)
-    pytest tests/pytorch/ -n 8        # single-GPU tests in parallel
-    pytest tests/pytorch/ --dist-only # distributed tests (skipped by -n)
+Parallel testing: ``pytest tests/pytorch/ -n 8`` runs each xdist worker on a GPU of its own. With
+``HIP_VISIBLE_DEVICES=2,3 pytest tests/pytorch/ -n 2`` the workers share out those GPUs and touch no other, so
+several test runs can go on at the same time.
 """
 
+import glob
 import importlib.util
 import os
 import re
@@ -24,19 +19,31 @@ import pytest
 
 import primus_turbo.common.envs as envs
 
+
+def _visible_gpus() -> list:
+    """The GPUs this run may use, as HIP_VISIBLE_DEVICES names them. Asks the driver and not the HIP runtime, which
+    reads that variable once, when it starts."""
+    given = os.environ.get("HIP_VISIBLE_DEVICES")
+    if given is not None:
+        return [gpu.strip() for gpu in given.split(",") if gpu.strip()]
+    given = os.environ.get("ROCR_VISIBLE_DEVICES")
+    if given is not None:  # HIP counts from 0 within these
+        return [str(i) for i, gpu in enumerate(g for g in given.split(",") if g.strip())]
+    count = 0
+    for path in glob.glob("/sys/class/kfd/kfd/topology/nodes/*/gpu_id"):
+        try:
+            with open(path) as f:
+                count += int(f.read() or 0) != 0  # 0: a CPU
+        except OSError:  # a GPU this container may not use
+            pass
+    return [str(i) for i in range(count)]
+
+
 # Assign each xdist worker to a separate GPU
 _worker_id = os.environ.get("PYTEST_XDIST_WORKER")
-if _worker_id is not None:
-    _num_gpus = 8  # TODO: hardcode.
-    _gpu_id = int(_worker_id.replace("gw", "")) % _num_gpus
-    os.environ["HIP_VISIBLE_DEVICES"] = str(_gpu_id)
-
-# Flex attention's results do not depend on which tile configuration or execution path
-# runs, so its tests skip the timing sweeps: one config per kernel and the static path
-# choice. The flex kernels read this when imported, so it is set here, before any test
-# module imports them; export it as 1 to run the suite with autotuning. The tests of
-# path tuning itself switch it back on (see test_flex_attention.py).
-os.environ.setdefault("PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE", "0")
+if _worker_id is not None and _visible_gpus():
+    _gpus = _visible_gpus()
+    os.environ["HIP_VISIBLE_DEVICES"] = _gpus[int(_worker_id.replace("gw", "")) % len(_gpus)]
 
 
 _TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -81,7 +88,7 @@ def _gfx1250_enabled(item) -> bool:
     pytest_collection_modifyitems. A test opts in by its name or by what it says:
 
     - its file (or a directory above it) carries the architecture tag as a name segment, the way
-      the kernels do: ``test_mega_bf16_gfx1250_gemm.py``, ``.../gfx1250/test_x.py``. These are the
+      the kernels do: ``test_gemm_flydsl_gfx1250.py``, ``.../gfx1250/test_x.py``. These are the
       suites of the gfx1250-only kernels;
     - it carries ``pytest.mark.gfx1250`` (a suite, or one test, in a file every architecture
       shares: ``pytestmark = pytest.mark.gfx1250`` or ``@pytest.mark.gfx1250``).
@@ -106,6 +113,14 @@ def _fresh_envs_cache():
     envs.reset_cache()
 
 
+@pytest.fixture(autouse=True)
+def _private_autotune_cache(tmp_path, monkeypatch):
+    """Auto-tune keeps its winners on disk (``PRIMUS_TURBO_AUTOTUNE_CACHE``): each test, and the processes
+    it starts, gets a directory of its own, so no test reads a winner another one timed, nor writes
+    into the user's cache."""
+    monkeypatch.setenv("PRIMUS_TURBO_AUTOTUNE_CACHE", str(tmp_path / "autotune"))
+
+
 @pytest.fixture
 def grad_ownership_log(monkeypatch):
     """``core.grad_ownership`` with a fresh log that no consumer has begun a step on."""
@@ -128,34 +143,26 @@ def first_write(grad_ownership_log, monkeypatch):
 
 def pytest_addoption(parser):
     parser.addoption(
-        "--dist-only",
-        action="store_true",
-        default=False,
-        help="Only run multi-GPU distributed tests (MultiProcessTestCase)",
-    )
-    parser.addoption(
         "--deterministic-only",
         action="store_true",
         default=False,
         help="Only run deterministic tests (marked with @pytest.mark.deterministic)",
     )
     parser.addoption(
-        "--print-digests",
-        action="store_true",
-        default=False,
-        help="Print the generated-asm digests of test_mxfp6_asm_digest.py (to refresh its table)",
-    )
-    parser.addoption(
         "--store-triton-picks",
         action="store_true",
         default=False,
-        help="Store the autotune picks of the blockwise FP8 Triton GEMMs in Triton's cache and reuse stored ones",
+        help="Store the autotune picks of the Triton kernels in Triton's cache and reuse stored ones",
     )
 
 
 def pytest_configure(config):
     _check_the_tests_run_this_checkout()
-    config.addinivalue_line("markers", "multigpu: mark test as requiring multiple GPUs")
+    if config.getoption("--store-triton-picks"):
+        # The blockwise FP8 Cells race up to 144 configs for about 0.1 s each, per shape and process. Triton keys a
+        # stored pick by the kernel's source, the configs, the shape and its own build. An Autotuner reads the switch
+        # when its module is imported, hence here; it fails for a kernel whose configs hold tuples (Gluon's).
+        os.environ["TRITON_CACHE_AUTOTUNING"] = "1"
     config.addinivalue_line("markers", "deterministic: mark test as deterministic-only suite")
     config.addinivalue_line(
         "markers", "gfx1250: runs on gfx1250 (MI455X) too, where unmarked tests without the tag are skipped"
@@ -163,7 +170,7 @@ def pytest_configure(config):
 
 
 def pytest_collection_modifyitems(config, items):
-    """Skip distributed tests in parallel mode, skip single-GPU tests in --dist-only mode."""
+    """Skip what this architecture or mode does not run."""
     # TODO(ruibin): gfx1250 is not yet fully supported by the Primus-Turbo.
     is_gfx1250 = False
     try:
@@ -184,55 +191,15 @@ def pytest_collection_modifyitems(config, items):
         for item in items:
             if not _gfx1250_enabled(item):
                 item.add_marker(skip_gfx1250)
-        # Fall through: the enabled items still need the --dist-only / --deterministic
-        # filtering below.
+        # Fall through: the enabled items still need the --deterministic-only filtering below.
 
-    dist_only = config.getoption("--dist-only", False)
     deterministic_only = config.getoption("--deterministic-only", False)
 
-    if dist_only and deterministic_only:
-        raise pytest.UsageError("--dist-only and --deterministic-only cannot be enabled together")
-
     for item in items:
-        is_dist = _is_distributed_test(item)
         is_deterministic = item.get_closest_marker("deterministic") is not None
-        if _worker_id and is_dist:
-            item.add_marker(pytest.mark.skip(reason="Distributed test, run with --dist-only"))
-        elif dist_only and not is_dist:
-            item.add_marker(pytest.mark.skip(reason="Single-GPU test, run with -n 8"))
-        elif deterministic_only and not is_deterministic:
+        if deterministic_only and not is_deterministic:
             item.add_marker(
                 pytest.mark.skip(reason="Non-deterministic test, run without --deterministic-only")
             )
         elif is_deterministic and not deterministic_only:
             item.add_marker(pytest.mark.skip(reason="Deterministic test, run with --deterministic-only"))
-
-
-def pytest_collection_finish(session):
-    """``--store-triton-picks``. A race of these kernels times each of up to 144 configs for about 0.1 s, per shape and
-    process. Triton keys a stored pick by the kernel's source, the configs, the shape and its own build. Its switch for
-    every kernel, ``TRITON_CACHE_AUTOTUNING``, fails on the Gluon attention: configs holding tuples cannot be read back.
-    """
-    if session.config.getoption("--store-triton-picks"):
-        import primus_turbo.pytorch  # noqa: F401 -- a cycle keeps the kernel module from being imported first
-        from primus_turbo.triton.gemm import gemm_fp8_kernel as kernels
-
-        for name in ("_blockwise_fp8_nt_kernel", "_blockwise_fp8_nn_kernel", "_blockwise_fp8_tn_kernel"):
-            getattr(kernels, name).cache_results = True
-
-
-def _is_distributed_test(item):
-    """Check if test requires multiple GPUs."""
-    if item.get_closest_marker("multigpu"):
-        return True
-    if hasattr(item, "cls") and item.cls is not None:
-        return any(
-            cls.__name__
-            in [
-                "MultiProcessTestCase",
-                "MultiProcContinuousTest",
-                "JaxMultiProcessTestCase",
-            ]
-            for cls in item.cls.__mro__
-        )
-    return False

@@ -1,6 +1,6 @@
 # FlyDSL — Optimization Directions
 
-A catalog of directions and designs worth trying on FlyDSL kernels, grouped by theme. Read [`overview.md`](overview.md) for the abstraction ladder and arch matrix, and [`programming-model.md`](programming-model.md) for the API spine and the correctness rules each of these relies on. The **algorithm-level** "why" for a given op lives in the op catalogs ([`../../ops/gemm/optimization-directions.md`](../../ops/gemm/optimization-directions.md), [`../../ops/attention/optimization-directions.md`](../../ops/attention/optimization-directions.md)); this file is the **FlyDSL expression** of those levers — the mechanism, the knobs, and the FlyDSL-specific failure modes. Apply one hypothesis per round, verify correctness first, then benchmark.
+A catalog of directions and designs worth trying on FlyDSL kernels, grouped by theme. Read [`overview.md`](overview.md) for the abstraction ladder and arch matrix, and [`programming-model.md`](programming-model.md) for the API spine and the correctness rules each of these relies on. The **algorithm-level** "why" for a given op lives in the op catalogs ([`../../ops/gemm/optimization-directions.md`](../../ops/gemm/optimization-directions.md), `../../ops/attention/optimization-directions.md`); this file is the **FlyDSL expression** of those levers — the mechanism, the knobs, and the FlyDSL-specific failure modes. Apply one hypothesis per round, verify correctness first, then benchmark.
 
 Each direction must improve a real fwd+bwd training step, not just the benchmark loop: prefer kernel-side mechanisms (tiling, staging, swizzle, scheduling, dynamic dispatch) over wrapper caches keyed on activation/grad_out identity, and validate MoE work on a skewed token distribution (see "Training-transfer guardrails" at the end).
 
@@ -87,7 +87,7 @@ Reductions, broadcasts, prefix sums, and argmax can stay in registers using cros
 
 ## 9. Online-Softmax Attention Pipelines
 
-Attention fuses the whole step in registers; FlyDSL expresses it as a `range(..., init=...)` over KV blocks carrying `(m_running, l_running, O_acc, ...)`. See [`../../ops/attention/`](../../ops/attention/overview.md) for the algorithm; the FlyDSL-specific mechanics:
+Attention fuses the whole step in registers; FlyDSL expresses it as a `range(..., init=...)` over KV blocks carrying `(m_running, l_running, O_acc, ...)`. See `../../ops/attention/` for the algorithm; the FlyDSL-specific mechanics:
 
 - **Keep S/P in registers; never spill to LDS between QK and PV.** Build P directly from softmax outputs via a packed cast (bf16/f16) with no LDS round-trip.
 - **Cooperative K/V DMA + V transpose.** Cooperatively `buffer_load_lds` K/V into separately XOR-swizzled LDS regions; feed PV from `ds_read_*_tr` transpose-loads on gfx950 (V never leaves LDS untransposed) or a pre-transposed `Vt` LDS region on gfx942. Let an `IS_GFX950` switch change *only* the V-source argument and keep the pipeline shape identical.

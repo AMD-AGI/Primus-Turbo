@@ -21,7 +21,8 @@ define, and so on up to the tests. Only words are compared, which selects too mu
   * Tests that read source files, or use a re-exporting package as a value, always run.
   * Not followed: calls through a registry (``for t in tuners: t.clear()``) and what loading ``FACADES`` sets off.
   * The whole suite runs for a change of the build, of how CI runs the tests, of a hook or an autouse fixture, of
-    C++ that leads to no operator, and after any error. The reasons go to stderr.
+    C++ that leads to no operator, of a file of the package that is neither Python nor in csrc/ (the native
+    sources and manifests of the Kernel Cells and components), and after any error. The reasons go to stderr.
 """
 
 import ast
@@ -42,9 +43,7 @@ EVERY_TEST = re.compile(
 )
 # Packages whose __init__.py only re-exports what is below them.
 FACADES = """
-    primus_turbo primus_turbo.pytorch primus_turbo.pytorch.core primus_turbo.pytorch.modules
-    primus_turbo.pytorch.modules.moe primus_turbo.pytorch.ops primus_turbo.pytorch.ops.attention
-    primus_turbo.pytorch.ops.moe
+    primus_turbo primus_turbo.pytorch primus_turbo.pytorch.core primus_turbo.pytorch.modules primus_turbo.pytorch.ops
 """.split()
 NOT_SOURCES = {"_C", "_build_info", "_version"}  # built or generated
 EVERYTHING = "everything"  # the dependency of a test that always runs

@@ -1,0 +1,44 @@
+operator: gemm
+arch: generic
+archs: [gfx942, gfx950, gfx1250]
+backend: hipblaslt
+precision: [bf16, fp16, fp32]
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN, TN]
+shapes:
+  - {m: [1, 2147483647], n: [1, 2147483647], k: [1, 2147483647]}
+contract: >-
+  run(a, b, out, *, layout, write="overwrite") -> None, the entry of gemm/_harness/gemm.py: 2-D
+  contiguous torch tensors on one GPU, a and b both bfloat16, both float16 or both float32, out
+  [m, n] preallocated and contiguous, of the dtype of a and b or float32; out = op(a) @ op(b), op a
+  transposition where the layout has a T (NT a[m, k] @ b[n, k].T, NN a[m, k] @ b[k, n], TN
+  a[k, m].T @ b[k, n]); write="overwrite" replaces every element of out, write="add" sets out =
+  out + product. Computed by hipBLASLt through the launcher the package builds at install
+  (torch.ops.primus_turbo_cpp_extension.hipblaslt_gemm), on torch's current stream, not
+  synchronized. Raises ValueError, writing nothing, for another layout or write, other dtypes or
+  mixed ones, operands or an out that are not contiguous, other ranks, shapes that do not agree and
+  operands on different devices or not on a GPU.
+entry: src/entry.py:run
+supports: src/supports.py:supports
+takes:
+  write: [overwrite, add]
+  out: [same, fp32]
+requires: [hipblaslt]
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  hipBLASLt's GEMM of bf16, fp16 and fp32 operands, as a Cell: the HIPBLASLT backend of turbo.ops.gemm
+  runs it by default (dispatch/gemm/policies). It builds nothing: it calls the hipBLASLt launcher that
+  the package compiles at install, and needs the system's hipBLASLt (requires).
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: 542b904f
+  upstream_paths:
+    - primus_turbo/kernels/gemm/libraries/hipblaslt.py
+  changes: >-
+    the library backend GEMMHipBLASLtBackend becomes a Cell of the harness gemm: its forms are the
+    manifest's takes, its admission the manifest and supports; the launcher and its arguments are
+    unchanged. trans_c is the dispatch's, as for every Cell of the harness.

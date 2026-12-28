@@ -20,7 +20,7 @@ PRIMUS_TURBO_GEMM_BACKEND=CK python bench_gemm_turbo.py --dtype fp8 --granularit
 PRIMUS_TURBO_AUTO_TUNE=1     python bench_gemm_turbo.py --dtype fp8 --granularity blockwise
 ```
 
-Other ops follow the same `bench_<op>_turbo.py` naming (`bench_attention_turbo.py`, `bench_grouped_gemm_turbo.py`), with `*_torch.py` / `*_te.py` baselines and `bench_deepep_intranode.py`, `bench_symmetric_memory.py`.
+`bench_grouped_gemm_turbo.py` takes the same options; `*_torch.py` / `*_te.py` time the same shapes on torch and TransformerEngine. One kernel beside its baselines, without the operator around it: `python -m primus_turbo.kernels bench <kernel id>`.
 
 ## What it measures
 
@@ -39,7 +39,6 @@ The in-bench check uses SNR for fp8/fp4 (`check_gemm_correctness_by_snr`; thresh
 `benchmark/ops/training/config.py` derives shapes from real models, so numbers reflect training workloads:
 - Dense GEMM: 4 shapes/model (attn QKV, attn out, MLP gate+up, MLP down) × `MBS ∈ {1,2,4}` (Llama-2, Llama-3.1, Qwen2.5, Mistral).
 - Grouped GEMM / MoE: `MoEModelConfigs` (DeepSeek-V3/V2, Qwen3-MoE, Mixtral, Kimi-K2, ...) with `gen_grouped_gemm_group_lens(b, m, balance=...)` (`balance=True` → uniform, `balance=False` → skewed) for both token distributions.
-- Attention: `gen_attention_test_cases()` (dedup over dense + MoE/MLA heads).
 
 Add shapes for a new op by extending `config.py`, not by hardcoding in the bench script.
 

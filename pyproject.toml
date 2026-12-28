@@ -3,6 +3,7 @@ requires = [
     "setuptools==69.5.1",
     "setuptools_scm[toml]>=8",
     "wheel",
+    "pyyaml",  # setup.py reads the manifests of Cells and components for what to compile
 ]
 build-backend = "setuptools.build_meta"
 
@@ -55,11 +56,6 @@ omit = [
 
 [tool.coverage.report]
 show_missing = true
-omit = [
-    "primus_turbo/triton/*",
-    "primus_turbo/flydsl/*",
-    "primus_turbo/gluon/*",
-]
 
 [tool.coverage.paths]
 source = ["primus_turbo/", "*/primus_turbo/"]

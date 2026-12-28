@@ -99,7 +99,7 @@ def test_quantize_fp8_rowwise(orig_dtype, dest_dtype, axis, B, M, N, dynamic_qua
 # Row-bounded tensorwise quantization
 # ----------------------------------------
 def _quantize_rows_ref(x, group_lens, out_dtype):
-    """The masked XLA path of grouped_gemm_flydsl_fp8 (where + per-tensor quantize)."""
+    """The masked XLA reference: where + per-tensor quantize."""
     rows = jax.lax.broadcasted_iota(jnp.int32, (x.shape[0], 1), 0)
     xm = jnp.where(rows < jnp.sum(group_lens.astype(jnp.int32)), x, jnp.zeros_like(x))
     amax = jnp.max(jnp.abs(xm)).astype(jnp.float32)
