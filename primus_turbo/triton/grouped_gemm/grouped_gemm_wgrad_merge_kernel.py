@@ -4,13 +4,16 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Copy one micro-batch's units to their places in a merged wgrad operand (``pytorch/ops/wgrad_merge.py``)."""
+"""Copy one micro-batch's units to their places in a merged wgrad operand (``pytorch/ops/wgrad_merge.py``), and
+build the plan of those places in one launch."""
 
 import torch
 import triton
 import triton.language as tl
 
-__all__ = ["merge_units"]
+__all__ = ["merge_units", "build_rows_plan", "ROWS_PLAN_MAX_K"]
+
+ROWS_PLAN_MAX_K = 8
 
 # Units and words per program: 16 KiB of each operand, whether the units are 256-byte MX blocks or 8 / 16 KiB
 # BF16 rows.
@@ -90,3 +93,85 @@ def merge_units(
         GP=triton.next_power_of_2(G),
         SKIP_ODD=skip_odd,
     )
+
+
+@triton.jit(do_not_specialize=["G", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"])
+def _rows_plan_kernel(
+    lens,  # [K, G] int64: every micro-batch's units per expert, the experts without gaps
+    out_lens,  # [G]
+    out_offs,  # [G + 1]
+    out_ends,  # [K, G]
+    out_shifts,  # [K, G + 1]
+    G,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    s5,
+    s6,
+    s7,
+    K: tl.constexpr,
+    KP: tl.constexpr,
+    GP: tl.constexpr,
+):
+    i = tl.arange(0, KP)
+    g = tl.arange(0, GP)
+    mi = i < K
+    m = mi[:, None] & (g < G)[None, :]
+    ln = tl.load(lens + i[:, None] * G + g[None, :], mask=m, other=0)
+    tot = tl.sum(ln, axis=0)
+    offs = tl.cumsum(tot, axis=0)
+    starts = tl.cumsum(ln, axis=1) - ln
+    ends = starts + ln
+    shifts = (offs - tot)[None, :] + (tl.cumsum(ln, axis=0) - ln) - starts
+    # units behind a micro-batch's last expert go behind the merged experts, in micro-batch order
+    used = tl.sum(ln, axis=1)
+    size = tl.where(
+        i == 0,
+        s0,
+        tl.where(
+            i == 1,
+            s1,
+            tl.where(
+                i == 2,
+                s2,
+                tl.where(i == 3, s3, tl.where(i == 4, s4, tl.where(i == 5, s5, tl.where(i == 6, s6, s7)))),
+            ),
+        ),
+    ).to(tl.int64)
+    spare_d = tl.where(mi, size - used, 0)
+    spare = tl.sum(tot, axis=0) + tl.cumsum(spare_d, axis=0) - spare_d
+    gm = g < G
+    tl.store(out_lens + g, tot, mask=gm)
+    tl.store(out_offs + 1 + g, offs, mask=gm)
+    tl.store(out_offs + g, tl.zeros_like(offs), mask=g == 0)
+    tl.store(out_ends + i[:, None] * G + g[None, :], ends, mask=m)
+    tl.store(out_shifts + i[:, None] * (G + 1) + g[None, :], shifts, mask=m)
+    tl.store(out_shifts + i * (G + 1) + G, spare - used, mask=mi)
+
+
+def build_rows_plan(lens: torch.Tensor, sizes):
+    """``(lens.sum(0), its exclusive prefix sum [G + 1], ends [K, G], shifts [K, G + 1])`` of ``wgrad_merge._Plan``
+    for ``lens [K, G]`` (contiguous int64 on the device, starts = the exclusive prefix sums of its rows) and the
+    micro-batches' unit counts ``sizes`` (K ints, K <= ROWS_PLAN_MAX_K)."""
+    k, groups = lens.shape
+    assert 1 <= k <= ROWS_PLAN_MAX_K and len(sizes) == k
+    out_lens = lens.new_empty(groups)
+    out_offs = lens.new_empty(groups + 1)
+    ends = lens.new_empty(k, groups)
+    shifts = lens.new_empty(k, groups + 1)
+    s = list(sizes) + [0] * (ROWS_PLAN_MAX_K - k)
+    _rows_plan_kernel[(1,)](
+        lens,
+        out_lens,
+        out_offs,
+        ends,
+        shifts,
+        groups,
+        *s,
+        K=k,
+        KP=triton.next_power_of_2(k),
+        GP=triton.next_power_of_2(groups),
+    )
+    return out_lens, out_offs, ends, shifts

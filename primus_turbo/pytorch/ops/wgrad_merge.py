@@ -67,6 +67,21 @@ class _Plan:
             self.shifts[i, groups] = spare - self.ends[i, -1]
             spare = spare + (sizes[i] - self.ends[i, -1])
 
+    @classmethod
+    def of_rows(cls, lens: torch.Tensor, sizes: Sequence[int]) -> "_Plan":
+        """``_Plan(lens, lens.cumsum(1) - lens, sizes)``: on the GPU from one launch."""
+        from primus_turbo.triton.grouped_gemm.grouped_gemm_wgrad_merge_kernel import (
+            ROWS_PLAN_MAX_K,
+            build_rows_plan,
+        )
+
+        if not (lens.is_cuda and lens.dtype == torch.int64 and lens.shape[0] <= ROWS_PLAN_MAX_K):
+            return cls(lens, lens.cumsum(1) - lens, sizes)
+        plan = object.__new__(cls)
+        plan.sizes = tuple(sizes)
+        plan.lens, plan.offs, plan.ends, plan.shifts = build_rows_plan(lens.contiguous(), plan.sizes)
+        return plan
+
     def finer(self, by: int) -> "_Plan":
         """The plan of the same units cut into ``by`` equal pieces each."""
         plan = object.__new__(_Plan)
@@ -139,8 +154,7 @@ def merge_grouped_rows(
     sizes = tuple(s[0].shape[0] for s in sets)
 
     def build():
-        lens = torch.stack([s[2] for s in sets])
-        return _Plan(lens, lens.cumsum(1) - lens, sizes)
+        return _Plan.of_rows(torch.stack([s[2] for s in sets]), sizes)
 
     plan = _shared_plan([s[2] for s in sets], sizes, build)
     merged = []
