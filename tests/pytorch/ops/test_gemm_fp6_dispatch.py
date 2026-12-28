@@ -18,10 +18,11 @@ import torch
 import primus_turbo.common.envs as envs
 from primus_turbo.common.mxfp6 import mxfp6_pack_layout, mxfp6_pack_sizes, tag_mxfp6_pack
 from primus_turbo.kernels.gemm import defaults
-from primus_turbo.kernels.gemm import dispatch_aiter as aiter_gemm
 from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
 from primus_turbo.kernels.gemm.dispatch import gemm_fp6, gemm_fp6_into
-from primus_turbo.kernels.gemm.dispatch_fp6 import GEMMFP6AITERBackend, GEMMFP6KernelDispatcher
+from primus_turbo.kernels.gemm.dispatch_fp6 import GEMMFP6KernelDispatcher
+from primus_turbo.kernels.gemm.libraries import aiter as aiter_gemm
+from primus_turbo.kernels.gemm.libraries.aiter import GEMMFP6AITERBackend
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,

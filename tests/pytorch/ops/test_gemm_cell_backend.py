@@ -14,12 +14,8 @@ import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels._dispatch_cells import set_kernel_cells
-from primus_turbo.kernels.gemm.dispatch_bf16 import (
-    _GEMM_BACKENDS,
-    CELLS,
-    GEMMHipBLASLtBackend,
-    GEMMKernelDispatcher,
-)
+from primus_turbo.kernels.gemm.dispatch_bf16 import _GEMM_BACKENDS, CELLS, GEMMKernelDispatcher
+from primus_turbo.kernels.gemm.libraries.hipblaslt import GEMMHipBLASLtBackend
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,

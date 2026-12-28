@@ -323,22 +323,23 @@ def test_size_check_reads_the_layout_first():
 
 def test_fp4_backends_refuse_outputs_of_2p31_elements():
     """hipBLASLt and AITER refuse an FP4 GEMM whose output has 2**31 elements or more."""
-    from primus_turbo.kernels.gemm import dispatch_fp4 as impl
+    from primus_turbo.kernels.gemm import libraries
+    from primus_turbo.kernels.gemm.libraries import aiter, hipblaslt
 
     def ops(m, n, k=8192):
         a = torch.empty((m, k // 2), dtype=torch.float4_e2m1fn_x2, device="meta")
         b = torch.empty((n, k // 2), dtype=torch.float4_e2m1fn_x2, device="meta")
         return a, b
 
-    assert impl.fp4_gemm_out_fits(*ops(262144 - 128, 8192), torch.bfloat16)
-    assert not impl.fp4_gemm_out_fits(*ops(262144, 8192), torch.bfloat16)
-    assert impl.fp4_gemm_out_fits(*ops(131072 - 128, 8192), torch.float32)
-    assert not impl.fp4_gemm_out_fits(*ops(131072, 8192), torch.float32)
+    assert libraries.fp4_gemm_out_fits(*ops(262144 - 128, 8192), torch.bfloat16)
+    assert not libraries.fp4_gemm_out_fits(*ops(262144, 8192), torch.bfloat16)
+    assert libraries.fp4_gemm_out_fits(*ops(131072 - 128, 8192), torch.float32)
+    assert not libraries.fp4_gemm_out_fits(*ops(131072, 8192), torch.float32)
     if not torch.cuda.is_available():
         return
     require_mxfp4()
     args = dict(trans_a=False, trans_b=True, out_dtype=torch.bfloat16, trans_c=False)
-    for backend in (impl.GEMMFP4HipBLASLtBackend, impl.GEMMFP4AITERBackend):
+    for backend in (hipblaslt.GEMMFP4HipBLASLtBackend, aiter.GEMMFP4AITERBackend):
         for m, fits in ((262144 - 128, True), (262144, False)):
             a, b = ops(m, 8192)
             scale = torch.empty((1, 1), dtype=torch.uint8, device="meta")
@@ -352,7 +353,7 @@ def test_fp4_backends_refuse_outputs_of_2p31_elements():
     a, b = ops(131072, 8192)
     acc = torch.empty((131072, 8192), dtype=torch.float32, device="meta")
     scale = torch.empty((1, 1), dtype=torch.uint8, device="meta")
-    got = impl.GEMMFP4HipBLASLtBackend.can_handle(
+    got = hipblaslt.GEMMFP4HipBLASLtBackend.can_handle(
         a,
         scale,
         b=b,

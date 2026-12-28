@@ -8,7 +8,6 @@
 dispatcher that has them. ``dispatch.py`` chooses among them. A new Cell needs no change here
 (``primus_turbo/kernels/gemm/README.md``)."""
 
-import functools
 from typing import Tuple
 
 import torch
@@ -16,16 +15,16 @@ import torch
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
 from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
+from primus_turbo.kernels._dispatch import BackendEntry, TuneCache
 from primus_turbo.kernels._dispatch_cells import (
     Call,
     CellDispatcher,
     aligned,
     dtype_name,
-    meta_contiguous,
 )
 from primus_turbo.kernels.gemm.contracts._dense import _FORMS, _PRECISION, _calls_of, request_meta
 from primus_turbo.kernels.gemm.dispatch_request import GEMMCells
+from primus_turbo.kernels.gemm.libraries.hipblaslt import GEMMHipBLASLtBackend
 
 __all__ = ["CELLS", "GEMMKernelDispatcher", "request_meta"]
 
@@ -85,52 +84,8 @@ class _GEMMCells(GEMMCells):
 CELLS = _GEMMCells()
 
 
-# ---- the backends: what each technology runs outside its Cells, or for the calls the harness has no words for ----
-
-_HIPBLASLT_SUPPORTED_DTYPES = ("float32", "float16", "bfloat16")
-
-
-@functools.lru_cache(maxsize=4096)
-def _hipblaslt_takes(meta: tuple) -> bool:
-    """Whether hipBLASLt runs a call, from its request metadata alone (:func:`request_meta`)."""
-    _, (a_shape, a_dtype, *_), _, (b_shape, b_dtype, *_), _, out_dtype, _, add, into = meta
-    supported = len(a_shape) == 2 and len(b_shape) == 2
-    supported &= a_dtype in _HIPBLASLT_SUPPORTED_DTYPES and a_dtype == b_dtype
-    written = into[1] if add and into is not None else out_dtype
-    supported &= written in (a_dtype, "float32")
-    if add:
-        supported &= into is not None and meta_contiguous(into[0], into[2])
-    return supported
-
-
-class GEMMHipBLASLtBackend(KernelBackend):
-    TAKES = {"gemm": {"write": ["overwrite", "add"], "out": ["same", "fp32"]}}
-
-    @staticmethod
-    def kernel_id(**kwargs) -> str:
-        return "legacy/hipblaslt"
-
-    @staticmethod
-    def can_handle(_meta=None, **kwargs) -> bool:
-        return _hipblaslt_takes(_meta if _meta is not None else request_meta(**kwargs))
-
-    @staticmethod
-    def execute(
-        a: torch.Tensor,
-        trans_a: bool,
-        b: torch.Tensor,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        trans_c: bool,
-        inplace_add_to_out: bool = False,
-        out: torch.Tensor | None = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        beta = 1.0 if inplace_add_to_out else 0.0
-        return torch.ops.primus_turbo_cpp_extension.hipblaslt_gemm(
-            a, b, out_dtype, trans_a, trans_b, trans_c, beta, out
-        )
-
+# ---- the backends: what each technology runs outside its Cells (libraries/), or for the calls the harness has no
+# words for ----
 
 _GEMM_BACKENDS = {
     # Each backend offers the Kernel Cells of its technology before its own kernel (see kernels/_dispatch_cells.py). Outside

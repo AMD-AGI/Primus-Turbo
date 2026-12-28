@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from primus_turbo.common.backend import BackendChoice
-from primus_turbo.common.device import is_gfx1250
+from primus_turbo.common.device import build_ck, is_gfx1250
 from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels import _dispatch_cells
 from primus_turbo.kernels.gemm import dispatch
@@ -22,6 +22,9 @@ from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
 from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
 from primus_turbo.kernels.gemm import dispatch_fp8 as fp8
 from primus_turbo.kernels.gemm.contracts import _fp8 as fp8_contract
+from primus_turbo.kernels.gemm.libraries import aiter as aiter_lib
+from primus_turbo.kernels.gemm.libraries import ck as ck_lib
+from primus_turbo.kernels.gemm.libraries import hipblaslt as hipblaslt_lib
 from primus_turbo.kernels.grouped_gemm import dispatch as dispatch_grouped
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
 from primus_turbo.pytorch.core.backend import (
@@ -47,10 +50,11 @@ BLOCKWISE, MX = ScalingGranularity.BLOCKWISE, ScalingGranularity.MX_BLOCKWISE
 
 @pytest.fixture
 def arch(monkeypatch):
-    """Sets the architecture the dispatch sees, with the CK kernels built."""
+    """Sets the architecture the dispatch and the libraries see, with the CK kernels built."""
 
     def fake(name):
-        for module in (dispatch, fp8, fp8_contract, fp4, fp6, dispatch_grouped, dispatch_grouped_fp8):
+        modules = (dispatch, fp8, fp8_contract, fp4, fp6, aiter_lib, ck_lib, hipblaslt_lib)
+        for module in (*modules, dispatch_grouped, dispatch_grouped_fp8):
             for known in ("gfx942", "gfx950", "gfx1250"):
                 if hasattr(module, f"is_{known}"):
                     monkeypatch.setattr(module, f"is_{known}", lambda known=known: known == name)
@@ -130,7 +134,7 @@ def test_the_key_of_an_fp8_call_holds_its_scales():
 def test_auto_tune_keeps_a_fused_gradient(monkeypatch, grouped):
     """A returned weight gradient, then a fused one of the same shape, with auto-tune on and CK the winner of the first:
     CK does not accumulate, and the second must reach ``main_grad`` all the same, once."""
-    if not fp8.build_ck() or is_gfx1250():
+    if not build_ck() or is_gfx1250():
         pytest.skip("CK runs neither here nor in this build")
     dispatcher = (
         dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher

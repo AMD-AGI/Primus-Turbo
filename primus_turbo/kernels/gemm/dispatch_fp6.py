@@ -49,9 +49,9 @@ from primus_turbo.common.low_precision import (
     float4_e2m1fn_x2,
 )
 from primus_turbo.common.mxfp6 import MXFP6_LAYOUTS, mxfp6_pack_layout, mxfp6_pack_sizes
-from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
-from primus_turbo.kernels.gemm import defaults
-from primus_turbo.kernels.gemm.dispatch_aiter import a6w6_in_range, aiter_gemm_a6w6
+from primus_turbo.kernels._dispatch import AutoKernelDispatcher, BackendEntry, TuneCache
+from primus_turbo.kernels.gemm.libraries import computes
+from primus_turbo.kernels.gemm.libraries.aiter import GEMMFP6AITERBackend
 
 __all__ = ["GEMMFP6KernelDispatcher", "check", "fp4_operands", "mxfp6_fp4_gemm_supported"]
 
@@ -186,7 +186,7 @@ _RUNS_BY_INDEX: Dict[int, bool] = {}  # CUDA device index -> _runs_on
 
 def _runs_on(device: torch.device) -> bool:
     """Whether AITER, which has the only MXFP6 GEMM, computes it on this device."""
-    return device.type == "cuda" and defaults.library(arch_of(device.index), "aiter", "gemm_mxfp6")
+    return device.type == "cuda" and computes(arch_of(device.index), "aiter", "gemm_mxfp6")
 
 
 @functools.lru_cache(maxsize=4096)
@@ -287,37 +287,6 @@ def fp4_operands(a, a_scale, b, b_scale, m: int, n: int, k: int) -> tuple:
         b.view(n, k // 2).view(float4_e2m1fn_x2),
         b_scale.view(n, k // 32).view(torch.float8_e8m0fnu),
     )
-
-
-# ---- the backend ----
-
-
-class GEMMFP6AITERBackend(KernelBackend):
-    """AITER's A6W6 GEMM (``dispatch_aiter.py``), for calls that passed :func:`check`: what remains to be asked is
-    whether its kernels can address them."""
-
-    @staticmethod
-    def kernel_id(**kwargs) -> str:
-        return "legacy/aiter"
-
-    @staticmethod
-    def can_handle(**kwargs) -> bool:
-        return GEMMFP6AITERBackend.why_not(**kwargs) is None
-
-    @staticmethod
-    def why_not(m: int, n: int, k: int, layout: str = "aiter", **kwargs) -> Optional[str]:
-        if layout != "aiter":
-            return f"it reads the pack layout 'aiter', not {layout!r}"
-        if not a6w6_in_range(m, n, k):
-            return (
-                f"M={m} N={n} K={k}: a row of tiles of the output, or a packed operand one launch reads (B, or a row "
-                "chunk of A), reaches 2 GiB, past the A6W6 kernels' 32-bit buffer offsets"
-            )
-        return None
-
-    @staticmethod
-    def execute(a, a_scale, b, b_scale, m, n, k, bias=None, out=None, **kwargs) -> torch.Tensor:
-        return aiter_gemm_a6w6(a, a_scale, b, b_scale, m, n, k, bias, out)
 
 
 class GEMMFP6KernelDispatcher(AutoKernelDispatcher):

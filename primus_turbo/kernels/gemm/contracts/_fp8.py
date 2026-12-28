@@ -120,8 +120,9 @@ def request_meta(
     may_store=False,
     **kwargs,
 ) -> tuple:
-    """The request metadata of a call (``_dispatch_cells.tensor_meta``; None for a scale not given): all that its words,
-    the admission of its libraries and its keys read. The architecture leads, worked out from the GPU of ``a``."""
+    """The request metadata of a call (``kernels._request.tensor_meta``; None for a scale not given): all that its
+    words, the admission of its libraries and its keys read. The architecture leads, worked out from the GPU of
+    ``a``."""
     a_meta = tensor_meta(a)
     device = a_meta[4]
     return (

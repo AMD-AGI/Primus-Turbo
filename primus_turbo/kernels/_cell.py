@@ -1263,14 +1263,36 @@ def harness_import_errors(root):
     return errors
 
 
+# The modules of the choice of a kernel: what the Kernels side (contracts, libraries) never imports.
+_CHOICE = re.compile(rf"{PACKAGE}\.{KERNELS}\.(_dispatch\w*|\w+\.(dispatch\w*|{DEFAULTS}))(\..+)?")
+# What the Kernels side of an operator is beside its Cells and harnesses: a call as the kernels read it
+# (``_request.py``), the interface of a kernel outside Cells (``_library.py``), the contracts and the libraries.
+_KERNELS_SIDE = ("_request.py", "_library.py")
+
+
+def _absolute(module, level, file, root):
+    """The absolute name of an import of ``file`` (a path under ``root``), ``level`` dots up."""
+    if not level:
+        return module
+    parts = list(file.relative_to(root).with_suffix("").parts)
+    base = [PACKAGE, *parts[: len(parts) - level]]
+    return ".".join([*base, module] if module else base)
+
+
 def dispatch_import_errors(root):
     """The dispatch code that imports a front end: the choice of a kernel belongs to the operator, and what a
-    training step does with the result to the front end that calls it."""
+    training step does with the result to the front end that calls it. And the Kernels side that imports the choice:
+    the contracts and the libraries of an operator say what a call is and what a kernel takes, whoever chooses."""
     base, errors = Path(root) / KERNELS, []
     files = [f for f in sorted(base.glob("*/*.py")) if _DISPATCH.fullmatch(f.name)]
     for package in (DEFAULTS, CONTRACTS, LIBRARIES):
         files += sorted(base.glob(f"*/{package}/*.py"))
-    for file in [*sorted(base.glob("_dispatch*.py")), *sorted(base.glob("_request.py")), *files]:
+    shared = [f for name in _KERNELS_SIDE for f in sorted(base.glob(name))]
+    kernels_side = [
+        *shared,
+        *(f for package in (CONTRACTS, LIBRARIES) for f in sorted(base.glob(f"*/{package}/*.py"))),
+    ]
+    for file in [*sorted(base.glob("_dispatch*.py")), *shared, *files]:
         label = file.relative_to(root).as_posix()
         found, error = _file_imports(file)
         if error:
@@ -1282,6 +1304,14 @@ def dispatch_import_errors(root):
             used = [m for m in used if m == package or m.startswith(package + ".")]
             if used:
                 errors.append(f"{label}: imports {used[0]}: an operator's dispatch imports no front end")
+        if file in kernels_side:
+            used = [_absolute(m, level, file, root) for m, level in found]
+            used = [m for m in used if _CHOICE.fullmatch(m)]
+            if used:
+                errors.append(
+                    f"{label}: imports {used[0]}: the contracts and the libraries of an operator import nothing of "
+                    "the choice of a kernel (_dispatch*, dispatch*.py, defaults/)"
+                )
     return errors
 
 

@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The defaults of the dense GEMM on gfx1250. CK does not run there, and hipBLASLt's MXFP8 GEMM is not correct."""
+"""The defaults of the dense GEMM on gfx1250."""
 
 from primus_turbo.common.backend import BackendType
 from primus_turbo.kernels.gemm.defaults import BACKEND, DefaultCell, Defaults, triton_cells
@@ -18,11 +18,6 @@ DEFAULTS = Defaults(
         ),
         ("flydsl", "gemm"): DefaultCell("bf16_nt_tdm_flydsl"),
         ("flydsl", "gemm_mxfp8"): DefaultCell("mxfp8_nt_tdm_flydsl"),
-    },
-    libraries={
-        "gemm": frozenset({"hipblaslt"}),
-        "gemm_fp8_tensorwise": frozenset({"hipblaslt"}),
-        "gemm_mxfp4": frozenset({"hipblaslt"}),
     },
     single=frozenset({"gemm_mxfp8"}),
 )
