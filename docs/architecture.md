@@ -23,8 +23,8 @@ primus_turbo/
   kernels/                          Kernel Cells and the tools that read them; imports nothing of dispatch/
     _request.py                     a call as the kernels read it: request metadata, Call
     _library.py                     KernelBackend: the interface of a kernel outside Cells
-    <operator>/contracts/           how the dispatch reads a call: its metadata and its words (the dense GEMM so far)
-    <operator>/libraries/           the libraries it launches and where each computes which contract (dense GEMM)
+    <operator>/contracts/           how the dispatch reads a call: its metadata and its words (dense GEMM; grouped bf16)
+    <operator>/libraries/           the libraries it launches and where each computes which contract
     grouped_gemm/dispatch*.py       the grouped GEMM's dispatch, until it moves to dispatch/ as the dense GEMM's did
     grouped_gemm/defaults/<arch>.py its defaults, the same
     <operator>/_harness/            what correct means and how time is measured, per call signature
@@ -262,7 +262,8 @@ calls are the components `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm` and
 `common/hip/ck_grouped_gemm`, which the front end binds as the HIPBLASLT and CK backends. AITER is a
 Python package that a backend imports. The backends of the dense GEMM that launch them are in
 `kernels/gemm/libraries/`, one module per library (`hipblaslt.py`, `ck.py`, `aiter.py`, with how AITER's MXFP4 and
-MXFP6 kernels are launched); they import the contracts (`kernels/gemm/contracts/`) and nothing of the dispatch, which
+MXFP6 kernels are launched), and those of the grouped GEMM in `kernels/grouped_gemm/libraries/` (`ck.py`,
+`hipblaslt.py`); they import the contracts (`kernels/<operator>/contracts/`) and nothing of the dispatch, which
 `python -m primus_turbo.kernels check` enforces.
 
 A library call is not a Cell, so each is compiled once and has one launch path: its backend.
@@ -274,7 +275,7 @@ A library backend says which forms of the calls of each harness it runs, in the 
 value, so its operands are `row_major`). The dispatch refuses a call in another form before its `can_handle` is asked,
 and answers what a front end asks about the kernel that will run (`CellDispatcher.takes`: the operand format, whether
 it adds into `main_grad`) from it as from a manifest. Where a library computes a contract right is `COMPUTES` in
-`kernels/gemm/libraries/__init__.py` (the grouped GEMM: `libraries` in its `defaults/<arch>.py`).
+`kernels/<operator>/libraries/__init__.py`.
 
 ## Why it is built this way
 

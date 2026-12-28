@@ -7,7 +7,7 @@
 """The defaults of the grouped GEMM on gfx950."""
 
 from primus_turbo.common.backend import BackendType
-from primus_turbo.kernels.grouped_gemm.defaults import LIBRARIES, DefaultCell, Defaults
+from primus_turbo.kernels.grouped_gemm.defaults import DefaultCell, Defaults
 
 DEFAULTS = Defaults(
     backend={
@@ -25,12 +25,5 @@ DEFAULTS = Defaults(
         ("flydsl", "grouped_gemm_mxfp8_variable_k", "NT"): DefaultCell(
             "mxfp8_nt_variable_k_flydsl", any_shape=True
         ),
-    },
-    libraries={
-        **LIBRARIES,
-        # The work-stealing kernels need 4 more bytes of LDS, for the atomicAdd broadcast slot: they fit on gfx950, not
-        # in gfx942's 64 KB, where CK stubs them out.
-        "grouped_gemm_work_steal": frozenset({"ck"}),
-        "grouped_gemm_variable_k_work_steal": frozenset({"ck"}),
     },
 )

@@ -57,14 +57,14 @@ where it may gets the call as an addition.
 
 ## Which Cell runs a call
 
-The dispatch words a call in the terms of its harness: bf16 / fp16 in [`dispatch_cells.py`](dispatch_cells.py),
+The dispatch words a call in the terms of its harness: bf16 / fp16 in [`contracts/_grouped.py`](contracts/_grouped.py),
 MXFP8 in [`dispatch_fp8.py`](dispatch_fp8.py). How Cells are then chosen, timed and pinned is the same for every
 operator ([`dispatch/_cells.py`](../../dispatch/_cells.py)). A Cell is a candidate of auto-tune, and can be pinned
 (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`, `FP8:<kernel ID>`), by its directory alone; its
 `results.jsonl` is not read. What a backend runs when nobody asks for anything else is in
 [`defaults/<arch>.py`](defaults/__init__.py), data only: making a Cell the default is a line there, in a PR of its
-own. So is where CK and hipBLASLt compute a contract (`libraries`; CK's work-stealing kernels are contracts of their
-own), so the dispatch names no architecture. Without auto-tune a call is worded and checked once per kind, as the
+own. Where CK and hipBLASLt compute a contract right is no choice, and is [`libraries/`](libraries/__init__.py)
+(`COMPUTES`; CK's work-stealing kernels are contracts of their own), so the dispatch names no architecture. Without auto-tune a call is worded and checked once per kind, as the
 dense GEMM's is (`CellDispatcher.dispatch`). The front end quantizes MXFP8 operands before the call, so it asks first how the Cells that will run read them:
 `mxfp8_operand_format`, `mxfp8_reads_k_blocked` and `adds_mx_into` of `dispatch_fp8.py` answer from the manifest of
 the Cell that the pin or the default names, or from the `TAKES` of the library that it runs.

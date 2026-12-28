@@ -514,7 +514,7 @@ def test_ck_grouped_gemm_op_ws_num_cu_below_num_xcds(num_cu):
         approximate_ck_standard_total_tiles,
         resolve_ck_ws_local_per_xcd,
     )
-    from primus_turbo.kernels.grouped_gemm.dispatch import _get_ck_ws_counter
+    from primus_turbo.kernels.grouped_gemm.libraries.ck import _get_ck_ws_counter
 
     device = "cuda"
     torch.manual_seed(0)

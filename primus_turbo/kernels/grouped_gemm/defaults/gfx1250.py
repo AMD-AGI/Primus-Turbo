@@ -23,11 +23,4 @@ DEFAULTS = Defaults(
         ("flydsl", "grouped_gemm_mxfp8", "NT"): DefaultCell("mxfp8_nt_grouped_m_tdm_flydsl"),
         ("flydsl", "grouped_gemm_mxfp8_variable_k", "NT"): DefaultCell("mxfp8_variable_k_tdm_flydsl"),
     },
-    # CK has no gfx1250 kernels
-    libraries={
-        "grouped_gemm": frozenset({"hipblaslt"}),
-        "grouped_gemm_variable_k": frozenset({"hipblaslt"}),
-        "grouped_gemm_fp8": frozenset({"hipblaslt"}),
-        "grouped_gemm_fp8_variable_k": frozenset({"hipblaslt"}),
-    },
 )

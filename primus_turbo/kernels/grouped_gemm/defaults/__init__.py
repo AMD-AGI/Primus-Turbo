@@ -13,7 +13,8 @@ names of the harnesses in ``kernels/grouped_gemm/_harness``: ``grouped_gemm`` (l
 ``grouped_gemm_variable_k`` (TN), ``grouped_gemm_mxfp8`` and ``grouped_gemm_mxfp8_variable_k`` (NT). The grouped GEMM
 of FP8 operands scaled per tensor or per row has no harness: its contracts, ``grouped_gemm_fp8`` and
 ``grouped_gemm_fp8_variable_k``, are the libraries' alone. CK's work-stealing kernels are contracts of their own,
-``grouped_gemm_work_steal`` and ``grouped_gemm_variable_k_work_steal``.
+``grouped_gemm_work_steal`` and ``grouped_gemm_variable_k_work_steal``. Where a library computes a contract right is
+not a choice, and is in ``kernels/grouped_gemm/libraries``.
 """
 
 import functools
@@ -22,16 +23,7 @@ from typing import Dict, FrozenSet, Mapping, NamedTuple, Optional, Tuple
 
 from primus_turbo.common.backend import BackendType
 
-__all__ = ["DefaultCell", "Defaults", "LIBRARIES", "cell", "library", "of"]
-
-_BOTH = frozenset({"ck", "hipblaslt"})
-# The same on every architecture unless its file says otherwise.
-LIBRARIES: Dict[str, FrozenSet[str]] = {
-    "grouped_gemm": _BOTH,
-    "grouped_gemm_variable_k": _BOTH,
-    "grouped_gemm_fp8": _BOTH,
-    "grouped_gemm_fp8_variable_k": _BOTH,
-}
+__all__ = ["DefaultCell", "Defaults", "cell", "of"]
 
 
 class DefaultCell(NamedTuple):
@@ -50,14 +42,12 @@ class Defaults(NamedTuple):
     backend: Mapping[str, BackendType] = {}
     # (technology, contract, layout) -> what the backend of that technology runs
     cells: Mapping[Tuple[str, str, str], DefaultCell] = {}
-    # contract -> the technologies that compute it right here with a kernel outside Cells
-    libraries: Mapping[str, FrozenSet[str]] = LIBRARIES
 
 
 @functools.lru_cache(maxsize=None)
 def of(arch: str) -> Defaults:
     """The defaults of an architecture (``primus_turbo.common.device.arch_of``); without a file of its own it has the
-    library backends, the common :data:`LIBRARIES` and no Cells."""
+    library backends and no Cells."""
     try:
         return importlib.import_module(f"{__name__}.{arch}").DEFAULTS
     except ModuleNotFoundError as e:
@@ -72,8 +62,3 @@ def cell(arch: str, technology: str, contract: str, layout: str) -> Optional[Tup
     None."""
     found = of(arch).cells.get((technology, contract, layout))
     return None if found is None else (f"grouped_gemm/{arch}/{found.name}", found.any_shape)
-
-
-def library(arch: str, technology: str, contract: str) -> bool:
-    """Whether a technology computes a contract right on an architecture with a kernel outside Cells."""
-    return technology in of(arch).libraries.get(contract, ())
