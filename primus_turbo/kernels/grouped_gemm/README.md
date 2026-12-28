@@ -34,8 +34,9 @@ A Cell implements one harness, a module of [`_harness/`](_harness/__init__.py) w
 contract, and names it with `harness` (by default `grouped_gemm`). What decides the module:
 
 - **the family**, as above;
-- **the precision.** MXFP8 operands come with their scales, so its calls have more operands than those of
-  bf16 / fp16;
+- **the precision.** FP8 operands come with their scales, so their calls have more operands than those of
+  bf16 / fp16; the FP8 harnesses are split by the granularity of the scales (per tensor, per row, MXFP8), as the
+  dense GEMM's are;
 - **which offsets there are.** bf16 grouped-M has one table; MXFP8 grouped-M reads padded rows and writes tight
   ones, with a table for each; bf16 variable-K has offsets and true lengths.
 
@@ -58,17 +59,17 @@ where it may gets the call as an addition.
 ## Which Cell runs a call
 
 The dispatch words a call in the terms of its harness: bf16 / fp16 in [`contracts/_grouped.py`](contracts/_grouped.py),
-MXFP8 in [`dispatch/grouped_gemm/_fp8.py`](../../dispatch/grouped_gemm/_fp8.py). How Cells are then chosen, timed and pinned is the same for every
+FP8 (per tensor, per row, MXFP8) in [`dispatch/grouped_gemm/_fp8.py`](../../dispatch/grouped_gemm/_fp8.py). How Cells are then chosen, timed and pinned is the same for every
 operator ([`dispatch/_cells.py`](../../dispatch/_cells.py)). A Cell is a candidate of auto-tune, and can be pinned
 (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`, `FP8:<kernel ID>`), by its directory alone; its
 `results.jsonl` is not read. What a backend runs when nobody asks for anything else is in
 [`dispatch/grouped_gemm/policies/<arch>.py`](../../dispatch/grouped_gemm/policies/__init__.py), data only: making a
-Cell the default is a line there, in a PR of its own. Where CK and hipBLASLt compute a contract right is no choice, and
-is [`libraries/`](libraries/__init__.py) (`COMPUTES`; CK's work-stealing kernels are contracts of their own), so the
-dispatch names no architecture. Without auto-tune a call is worded and checked once per kind, as the
+Cell the default is a line there, in a PR of its own. CK and hipBLASLt are Cells like the others (`generic/*_ck`,
+`generic/*_hipblaslt`): they call the launchers the package builds at install, name the library in `requires`, and
+compute a contract right on the architectures of their manifests, so the dispatch names no architecture. Without auto-tune a call is worded and checked once per kind, as the
 dense GEMM's is (`CellDispatcher.dispatch`). The front end quantizes MXFP8 operands before the call, so it asks first how the Cells that will run read them:
 `mxfp8_operand_format`, `mxfp8_reads_k_blocked` and `adds_mx_into` of `dispatch/grouped_gemm/_fp8.py` answer from the manifest of
-the Cell that the pin or the default names, or from the `TAKES` of the library that it runs.
+the Cell that the pin or the default names.
 
 ## Configurations
 

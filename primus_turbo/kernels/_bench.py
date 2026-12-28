@@ -82,6 +82,7 @@ def run(cell, record=False, layouts=None, precisions=None, command=None) -> int:
     first = first_form(cell, harness)  # the form that is timed
     form, tag = {"form": dict(first)} if first else {}, {"form": _cell.form_name(first)} if first else {}
     print(f"{cell.kernel_id} on {environment['gpu']} ({environment['arch']}), {environment['versions']}")
+    arch = environment["arch"]
     print(f"protocol {harness.PROTOCOL['name']}; median ns per call, and TFLOP/s")
     failed = False
 
@@ -93,14 +94,14 @@ def run(cell, record=False, layouts=None, precisions=None, command=None) -> int:
     for layout in layouts:
         entry = _build.entry(cell, layout)
         for precision in (*precisions, *(p for p in more if p not in precisions)):
-            failed |= _check_required(cell, module, harness, entry, layout, precision, validated)
+            failed |= _check_required(cell, module, harness, entry, layout, precision, validated, arch)
         for precision in precisions:
             for dims in module.SHAPES:
                 shape = dict(zip(harness.FIELDS, dims))
                 what = f"{layout} {precision} {'x'.join(map(str, dims))}"
                 extra = {"layout": layout, "precision": precision, **tag}
                 if getattr(module, "SKIP_UNSUPPORTED", False) and not _build.accepts(
-                    cell, _build.request(cell, shape, layout, precision, **form)
+                    cell, _build.request(cell, shape, layout, precision, **form, arch=arch)
                 ):
                     continue
                 verdict = harness.check(entry, shape, layout, precision, **form)
@@ -158,16 +159,16 @@ def required_shapes(cell, module, harness):
     return required
 
 
-def why_unsupported(cell, shape, layout, precision, form):
-    """Why a Cell does not take a shape in a form, or None when it does."""
+def why_unsupported(cell, shape, layout, precision, form, arch=None):
+    """Why a Cell does not take a shape in a form on an architecture, or None when it does."""
     try:
-        request = _build.request(cell, shape, layout, precision, **form)
+        request = _build.request(cell, shape, layout, precision, **form, arch=arch)
     except ValueError as e:  # not a call of the contract in this form
         return str(e)
     return None if _build.accepts(cell, request) else "outside its shapes or refused by its supports function"
 
 
-def _check_required(cell, module, harness, entry, layout, precision, validated) -> bool:
+def _check_required(cell, module, harness, entry, layout, precision, validated, arch=None) -> bool:
     """Check every form of a call on the shapes the harness requires; whether one failed."""
     failed = False
     for pairs, shapes in required_shapes(cell, module, harness):
@@ -177,7 +178,7 @@ def _check_required(cell, module, harness, entry, layout, precision, validated) 
             continue
         for dims in shapes:
             shape = dict(zip(harness.FIELDS, dims))
-            why = why_unsupported(cell, shape, layout, precision, form)
+            why = why_unsupported(cell, shape, layout, precision, form, arch)
             if why is not None:
                 from primus_turbo.kernels import _records as records
 

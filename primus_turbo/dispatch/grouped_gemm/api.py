@@ -24,7 +24,7 @@ import torch
 
 from primus_turbo import kernels
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
-from primus_turbo.common.device import arch_of, build_ck
+from primus_turbo.common.device import arch_of
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
 from primus_turbo.dispatch import _tune_store as tune_store
 from primus_turbo.dispatch._cells import CellDispatcher, cell_of, kernel_cells
@@ -43,7 +43,6 @@ from primus_turbo.dispatch.grouped_gemm._cells import (
 )
 from primus_turbo.kernels import CellError
 from primus_turbo.kernels.grouped_gemm.contracts._grouped import grouped_m_meta, variable_k_meta
-from primus_turbo.kernels.grouped_gemm.libraries import computes
 
 __all__ = [
     "group_offs_from_lens",
@@ -70,21 +69,28 @@ def _default(a: torch.Tensor, schedule: str, contract: str, accumulate: bool = F
 
 def library_default(arch: str, contract: str, accumulate: bool) -> BackendType:
     """CK where it runs the contract on ``arch`` and the call does not accumulate (CK has no beta=1 epilogue), else
-    hipBLASLt. For a contract of a harness, CK runs it where its Cell can be loaded (built with CK, one of its
-    architectures); for the FP8 contracts, which are libraries still, where ``libraries/`` says so."""
+    hipBLASLt. CK runs a contract where ``policies/`` names a Cell of it for CK that can be loaded here (built with CK,
+    one of its architectures)."""
     if accumulate:
         return BackendType.HIPBLASLT
     layout = next(iter(_LAYOUTS.get(contract, ())), None)
     found = policies.cell(arch, "ck", contract, layout) if layout is not None else None
+    ck = False
     if found is not None:
         cell = cell_of(found[0])
         ck = arch in cell.archs and kernels.available(cell)
-    else:
-        ck = build_ck() and computes(arch, "ck", contract)
     return BackendType.CK if ck else BackendType.HIPBLASLT
 
 
-_LAYOUTS = {"grouped_gemm": ("NT", "NN"), "grouped_gemm_variable_k": ("TN",)}
+# contract -> the layouts of its calls, the one a default is looked up by first
+_LAYOUTS = {
+    "grouped_gemm": ("NT", "NN"),
+    "grouped_gemm_variable_k": ("TN",),
+    "grouped_gemm_fp8_tensorwise": ("NT", "NN"),
+    "grouped_gemm_fp8_rowwise": ("NT", "NN"),
+    "grouped_gemm_fp8_tensorwise_variable_k": ("TN",),
+    "grouped_gemm_fp8_rowwise_variable_k": ("TN",),
+}
 
 
 def _default_adds(arch: str) -> bool:

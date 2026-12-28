@@ -23,12 +23,10 @@ from primus_turbo.dispatch.gemm import _fp8 as fp8
 from primus_turbo.dispatch.gemm import api as dispatch
 from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_grouped_fp8
 from primus_turbo.dispatch.grouped_gemm import api as dispatch_grouped
+from primus_turbo.kernels import _build
 from primus_turbo.kernels.gemm.contracts import _fp8 as fp8_contract
 from primus_turbo.kernels.gemm.libraries import aiter as aiter_lib
 from primus_turbo.kernels.gemm.libraries import hipblaslt as hipblaslt_lib
-from primus_turbo.kernels.grouped_gemm import libraries as grouped_libraries
-from primus_turbo.kernels.grouped_gemm.libraries import ck as grouped_ck
-from primus_turbo.kernels.grouped_gemm.libraries import hipblaslt as grouped_hipblaslt
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -40,6 +38,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingGranularity,
     check_mxfp8_support,
     float8_e4m3,
+    float8_e5m2,
 )
 from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8, mx_wgrad_accum_supported
 
@@ -56,8 +55,9 @@ def arch(monkeypatch):
 
     def fake(name):
         modules = (dispatch, fp8, fp8_contract, fp4, fp6, aiter_lib, hipblaslt_lib)
-        grouped = (dispatch_grouped, dispatch_grouped_fp8, grouped_libraries, grouped_ck, grouped_hipblaslt)
-        for module in (*modules, *grouped):
+        monkeypatch.setattr(_build, "_installed", lambda library: True)
+        _dispatch_cells._lacks.cache_clear()
+        for module in (*modules, dispatch_grouped, dispatch_grouped_fp8):
             for known in ("gfx942", "gfx950", "gfx1250"):
                 if hasattr(module, f"is_{known}"):
                     monkeypatch.setattr(module, f"is_{known}", lambda known=known: known == name)
@@ -85,13 +85,14 @@ def test_the_default_backends(arch, name):
     assert fp8.prefers_nt() is (name != "gfx942")
 
     grouped = lambda *args: dispatch_grouped_fp8._default(a, *args).backend.name  # noqa: E731
-    m = dispatch_grouped_fp8.GROUPED_M_MX.harness, dispatch_grouped_fp8.GROUPED_M_LIBRARY
-    k = dispatch_grouped_fp8.VARIABLE_K_MX.harness, dispatch_grouped_fp8.VARIABLE_K_LIBRARY
+    harness = dispatch_grouped_fp8.HARNESS
     library = "HIPBLASLT" if name == "gfx1250" else "CK"
-    assert [grouped(*m, TENSORWISE), grouped(*m, ROWWISE)] == [library] * 2
-    assert grouped(*k, TENSORWISE, True) == "HIPBLASLT"
-    mx = ["CK", "HIPBLASLT"] if name == "gfx942" else ["FLYDSL"] * 2
-    assert [grouped(*m, MX), grouped(*k, MX, True)] == mx
+    assert [grouped(harness[TENSORWISE, False]), grouped(harness[ROWWISE, False])] == [library] * 2
+    assert [grouped(harness[TENSORWISE, True]), grouped(harness[ROWWISE, True])] == [library] * 2
+    assert grouped(harness[TENSORWISE, True], True) == "HIPBLASLT"
+    # no MXFP8 GEMM of gfx942: neither library runs it
+    mx = ["HIPBLASLT", "HIPBLASLT"] if name == "gfx942" else ["FLYDSL"] * 2
+    assert [grouped(harness[MX, False]), grouped(harness[MX, True], True)] == mx
 
 
 def test_a_choice_for_a_returning_call_does_not_serve_an_accumulating_one():
@@ -203,7 +204,7 @@ def test_the_wording_of_an_mxfp8_grouped_m_call(arch):
     """The operand format by the scales and ``b_k_blocked``, the out dtype, and a limit on the CUs as a hint: worded
     with ``cap_cu`` first and without it for a Cell that does not take it. A call of no format is not worded."""
     arch("gfx950")
-    cells, call = dispatch_grouped_fp8.GROUPED_M_MX, _mx_grouped()
+    cells, call = dispatch_grouped_fp8.GROUPED_M_FP8, _mx_grouped()
     shape = {"g": 2, "m": 64, "n": 32, "k": 256}
     assert _said(cells, call) == [("gfx950", "mxfp8_e4m3", shape, {}, ())]
     assert _said(cells, {**call, "b_k_blocked": True}) == [
@@ -214,7 +215,7 @@ def test_the_wording_of_an_mxfp8_grouped_m_call(arch):
     assert [f for *_, f, _ in _said(cells, {**call, "num_cu": cus // 2})] == [{"cap_cu": True}, {}]
     assert [f for *_, f, _ in _said(cells, {**call, "num_cu": cus})] == [{}]  # all of them: no limit
     for change, why in (
-        ({"granularity": TENSORWISE}, "not an MXFP8 call"),
+        ({"granularity": BLOCKWISE}, "no harness has words"),
         ({"out_dtype": torch.float32}, "not bfloat16 or float16"),
         ({"b_scales": call["b_scales"][:, :16]}, "no format"),
     ):
@@ -229,7 +230,7 @@ def test_block16_operands_of_the_grouped_m_call(arch):
     if float8_e4m3 is not torch.float8_e4m3fn:
         pytest.skip("block16 is E4M3FN, which this process's E4M3 is not")
     arch("gfx1250")
-    cells = dispatch_grouped_fp8.GROUPED_M_MX
+    cells = dispatch_grouped_fp8.GROUPED_M_FP8
     assert [f for *_, f, _ in _said(cells, _mx_grouped(block16=True))] == [{"operand_format": "block16"}]
     assert _said(cells, _mx_grouped(n=48, block16=True)) == []
     assert _said(cells, {**_mx_grouped(block16=True), "b_k_blocked": True}) == []
@@ -242,7 +243,7 @@ def test_the_wording_of_an_mxfp8_variable_k_call(arch, trans_c):
     """The column copies ``a`` ``[m, k]`` and ``b`` ``[n, k]`` (exchanged by ``trans_c``), and the writes: an ``out``
     that may be replaced and is fp32 is worded as an overwrite first, then as an addition."""
     arch("gfx950")
-    cells = dispatch_grouped_fp8.VARIABLE_K_MX
+    cells = dispatch_grouped_fp8.VARIABLE_K_FP8
     a, b = (torch.zeros(rows, 512, dtype=float8_e4m3, device="cuda") for rows in (64, 96))
     sa, sb = (torch.zeros(t.shape[0], 16, dtype=torch.uint8, device="cuda") for t in (a, b))
     offs = torch.tensor([0, 128, 512], device="cuda")
@@ -264,6 +265,45 @@ def test_the_wording_of_an_mxfp8_variable_k_call(arch, trans_c):
     assert [(f, h) for *_, f, h in _said(cells, {**into, "out": fp32, "may_store": True})] == stores
     assert _said(cells, {**into, "out": fp32[:1]}) == []
     assert "not a contiguous" in cells.why_no_call(None, **{**into, "out": fp32[:1]})
+
+
+@needs_gpu
+@pytest.mark.parametrize("granularity", [TENSORWISE, ROWWISE])
+def test_the_wording_of_a_grouped_call_scaled_per_tensor_or_row(arch, granularity):
+    """Grouped-M in NT and NN, and variable-K exchanged for ``trans_c`` with the precision of the exchanged operands,
+    each in the words of the harness of its scales; scales of another shape are not worded."""
+    arch("gfx950")
+    rowwise, e4, e5 = granularity == ROWWISE, float8_e4m3, float8_e5m2
+    g, m, n, k = 2, 64, 32, 128
+    offs = torch.tensor([0, 24, m], device="cuda")
+    a = torch.zeros(m, k, dtype=e4, device="cuda")
+    for trans_b, layout in ((True, "NT"), (False, "NN")):
+        b = torch.zeros((g, n, k) if trans_b else (g, k, n), dtype=e4, device="cuda")
+        sa = torch.ones((m, 1) if rowwise else (), device="cuda")
+        sb = torch.ones(((g, n, 1) if trans_b else (g, 1, n)) if rowwise else (), device="cuda")
+        call = dict(
+            a=a, b=b, a_scales=sa, b_scales=sb, group_lens=offs.diff(), group_offs=offs, trans_a=False
+        )
+        call.update(trans_b=trans_b, out_dtype=BF16, granularity=granularity, num_cu=None)
+        (said,) = dispatch_grouped_fp8.GROUPED_M_FP8.calls(**call)
+        assert said.harness == dispatch_grouped_fp8.HARNESS[granularity, False]
+        assert (said.layout, said.precision, dict(said.shape)) == (
+            layout,
+            "fp8_e4m3",
+            {"g": g, "m": m, "n": n, "k": k},
+        )
+        if rowwise:
+            assert dispatch_grouped_fp8.GROUPED_M_FP8.calls(**{**call, "b_scales": sb[:1]}) == ()
+    lhs, rhs = torch.zeros(k, m, dtype=e5, device="cuda"), torch.zeros(k, n, dtype=e4, device="cuda")
+    sa, sb = (torch.ones((1, t.shape[1]) if rowwise else (), device="cuda") for t in (lhs, rhs))
+    call = dict(a=lhs, b=rhs, a_scales=sa, b_scales=sb, group_lens=offs.diff(), group_offs=offs, trans_a=True)
+    call.update(trans_b=False, trans_c=True, out_dtype=BF16, granularity=granularity, num_cu=None)
+    said = dispatch_grouped_fp8.VARIABLE_K_FP8.calls(**call)
+    assert [(c.precision, dict(c.form), c.how) for c in said] == [
+        ("fp8_e5m2xe4m3", {"trans_c": True}, ("overwrite", False)),
+        ("fp8_e4m3xe5m2", {}, ("overwrite", True)),
+    ]
+    assert {c.harness for c in said} == {dispatch_grouped_fp8.HARNESS[granularity, True]}
 
 
 # ---- what the kernel that runs a call takes: a Cell's manifest, a library's TAKES ----
@@ -306,7 +346,7 @@ def test_what_runs_the_mxfp8_gemms_takes(name):
     operand format, and whether the MXFP8 weight gradient adds into a ``main_grad``, are answered on every GPU; what
     the bf16 grouped GEMM merges is not changed by it."""
     dense = fp8.GEMMFP8KernelDispatcher.takes(name, "gemm_mxfp8", "NT")
-    harness = dispatch_grouped_fp8.VARIABLE_K_MX.harness
+    harness = dispatch_grouped_fp8.VARIABLE_K_FP8.mx_harness
     grouped = dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher.takes(name, harness, "NT")
     if name == "gfx942":  # no MXFP8 GEMM runs there
         assert dense is None and grouped is None

@@ -99,8 +99,7 @@ def test_the_kernels_side_does_not_load_the_pytorch_front_end():
         "kernels.gemm.libraries.aiter",
         "kernels.gemm.libraries.hipblaslt",
         "kernels.grouped_gemm._harness",
-        "kernels.grouped_gemm.libraries.ck",
-        "kernels.grouped_gemm.libraries.hipblaslt",
+        "kernels.grouped_gemm._harness.grouped_gemm_fp8_rowwise_variable_k",
         "dispatch.grouped_gemm.api",
         "dispatch.grouped_gemm._fp8",
     ]
