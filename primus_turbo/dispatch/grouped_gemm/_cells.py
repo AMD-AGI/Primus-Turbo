@@ -5,8 +5,8 @@
 ###############################################################################
 
 """The Kernel Cells of the grouped GEMM, bf16 / fp16: the words of a call are its contract's
-(``contracts/_grouped.py``), and here is how a call runs a Cell and what a tuned winner is remembered by; the MXFP8 one
-is in ``_fp8.py``. Which Cell a backend runs by default is in ``policies/``; the libraries' kernels are Cells
+(``contracts/_grouped.py``), and here is how a call runs a Cell and what a tuned winner is remembered by; the FP8 ones
+are in ``_fp8.py``. Which Cell a backend runs by default is in ``policies/``; the libraries' kernels are Cells
 too. How Cells are selected, timed,
 pinned and run is the same for every operator: ``primus_turbo/dispatch/_cells.py``."""
 

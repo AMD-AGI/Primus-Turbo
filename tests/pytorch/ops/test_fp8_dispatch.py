@@ -27,6 +27,7 @@ from primus_turbo.kernels import _build
 from primus_turbo.kernels.gemm.contracts import _fp8 as fp8_contract
 from primus_turbo.kernels.gemm.libraries import aiter as aiter_lib
 from primus_turbo.kernels.gemm.libraries import hipblaslt as hipblaslt_lib
+from primus_turbo.kernels.grouped_gemm.contracts import _fp8 as grouped_fp8_contract
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -57,7 +58,7 @@ def arch(monkeypatch):
         modules = (dispatch, fp8, fp8_contract, fp4, fp6, aiter_lib, hipblaslt_lib)
         monkeypatch.setattr(_build, "_installed", lambda library: True)
         _dispatch_cells._lacks.cache_clear()
-        for module in (*modules, dispatch_grouped, dispatch_grouped_fp8):
+        for module in (*modules, dispatch_grouped, dispatch_grouped_fp8, grouped_fp8_contract):
             for known in ("gfx942", "gfx950", "gfx1250"):
                 if hasattr(module, f"is_{known}"):
                     monkeypatch.setattr(module, f"is_{known}", lambda known=known: known == name)

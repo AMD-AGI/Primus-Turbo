@@ -187,7 +187,9 @@ The entries after this section are of `main`; the operators of the branch are in
   holds their shape, dtype and contiguity. The grouped GEMMs' operands, which their kernels make contiguous before
   they read them, give shape, dtype name, GPU and contiguity only; their key now holds the architecture and the GPU,
   so two GPUs of different architectures no longer share a kept choice. What runs is unchanged; the tuning file's
-  record keys are too.
+  record keys are too. The FP8 grouped GEMMs (per tensor, per row, MXFP8) do so too, worded in
+  `kernels/grouped_gemm/contracts/_fp8.py`; their key held the rank of the scales and no architecture, and now holds
+  the metadata of the operands, the scales and `out`, and the architecture.
 - The dense GEMM's contracts as the dispatch reads them are a directory of their own, `kernels/gemm/contracts/`: the
   request metadata, the words of a call and the tables they use, from `dispatch_request.py`, `dispatch_bf16.py`
   (`_dense.py`) and `dispatch_fp8.py` (`_fp8.py`). `Call`, `tensor_meta`, `shape_meta` and `meta_contiguous` are in

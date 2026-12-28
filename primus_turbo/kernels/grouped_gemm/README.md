@@ -59,7 +59,8 @@ where it may gets the call as an addition.
 ## Which Cell runs a call
 
 The dispatch words a call in the terms of its harness: bf16 / fp16 in [`contracts/_grouped.py`](contracts/_grouped.py),
-FP8 (per tensor, per row, MXFP8) in [`dispatch/grouped_gemm/_fp8.py`](../../dispatch/grouped_gemm/_fp8.py). How Cells are then chosen, timed and pinned is the same for every
+FP8 (per tensor, per row, MXFP8) in [`contracts/_fp8.py`](contracts/_fp8.py), each from the request metadata of the
+call alone, which is also its key. How Cells are then chosen, timed and pinned is the same for every
 operator ([`dispatch/_cells.py`](../../dispatch/_cells.py)). A Cell is a candidate of auto-tune, and can be pinned
 (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`, `FP8:<kernel ID>`), by its directory alone; its
 `results.jsonl` is not read. What a backend runs when nobody asks for anything else is in
