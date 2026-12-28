@@ -22,6 +22,11 @@
 
 namespace primus_turbo {
 
+// The caller's device count when it passes one, else the host default (no tensor launched for it).
+__device__ __forceinline__ int dispatched_bound(const int *ptr, int default_bound) {
+    return ptr != nullptr ? *ptr : default_bound;
+}
+
 using ::primus_turbo::deep_ep::st_na_global;
 using ::primus_turbo::dtype::bfloat16;
 using ::primus_turbo::dtype::float16;
@@ -479,9 +484,9 @@ __launch_bounds__(kBlockHiddenPacks, 4) __global__
     void permute_kernel(const int4 *tokens, int4 *permuted_tokens, const scalar_t *scaling_factor,
                         scalar_t *permuted_scaling_factor, const prob_t *probs,
                         prob_t *permuted_probs, const int *row_id_map,
-                        const int *num_dispatched_tokens_ptr, int max_num_dispatched_tokens,
-                        int pad_multiple, int num_local_experts, int hidden_int4,
-                        int scales_per_token, int probs_stride) {
+                        const int *num_dispatched_tokens_ptr, int num_dispatched_tokens_default,
+                        int max_num_dispatched_tokens, int pad_multiple, int num_local_experts,
+                        int hidden_int4, int scales_per_token, int probs_stride) {
     const int lane_id = static_cast<int>(threadIdx.x);
     // kNumChunks == 1: collapsed form (1 block/token, strided inner loop).
     // kNumChunks >= 2: chunked form (1 block/(token,chunk), single iter/thread).
@@ -494,9 +499,10 @@ __launch_bounds__(kBlockHiddenPacks, 4) __global__
         chunk_id = static_cast<int>(blockIdx.x) - token_id * kNumChunks;
     }
 
-    const int E                     = num_local_experts;
-    const int row_stride            = 2 * E + 1;
-    const int actual_dispatched     = *num_dispatched_tokens_ptr;
+    const int E          = num_local_experts;
+    const int row_stride = 2 * E + 1;
+    const int actual_dispatched =
+        dispatched_bound(num_dispatched_tokens_ptr, num_dispatched_tokens_default);
     const int num_dispatched_tokens = actual_dispatched + pad_multiple;
 
     if (token_id >= num_dispatched_tokens)
@@ -574,12 +580,14 @@ __launch_bounds__(kBlockHiddenPacks, 4) __global__
 template <int kNumThreads, int kTokenUnroll, typename dtype_t>
 __launch_bounds__(kNumThreads) __global__
     void permute_routed_amax_kernel(const int4 *tokens, const int *row_id_map,
-                                    const int *num_dispatched_tokens_ptr, int num_local_experts,
+                                    const int *num_dispatched_tokens_ptr,
+                                    int num_dispatched_tokens_default, int num_local_experts,
                                     int hidden_int4, float *partials) {
     constexpr int num_eles_per_pack = sizeof(int4) / sizeof(dtype_t);
     const int     E                 = num_local_experts;
     const int     row_stride        = 2 * E + 1;
-    const int     num_tokens        = *num_dispatched_tokens_ptr;
+    const int     num_tokens =
+        dispatched_bound(num_dispatched_tokens_ptr, num_dispatched_tokens_default);
 
     float acc = 0.0f;
     for (int base = static_cast<int>(blockIdx.x) * kTokenUnroll; base < num_tokens;
@@ -622,14 +630,15 @@ template <int kNumThreads, typename dtype_t, typename prob_t>
 __global__ void unpermute_kernel_e1(const int4 *permuted_tokens, int4 *tokens,
                                     const prob_t *permuted_probs, prob_t *probs,
                                     const int *row_id_map, const int *num_dispatched_tokens_ptr,
-                                    int hidden_int4) {
+                                    int num_dispatched_tokens_default, int hidden_int4) {
     constexpr int num_warps  = kNumThreads / kWarpSize;
     constexpr int row_stride = 3;
 
-    const int thread_id             = static_cast<int>(threadIdx.x);
-    const int lane_id               = thread_id % kWarpSize;
-    const int warp_id               = thread_id / kWarpSize;
-    const int num_dispatched_tokens = *num_dispatched_tokens_ptr;
+    const int thread_id = static_cast<int>(threadIdx.x);
+    const int lane_id   = thread_id % kWarpSize;
+    const int warp_id   = thread_id / kWarpSize;
+    const int num_dispatched_tokens =
+        dispatched_bound(num_dispatched_tokens_ptr, num_dispatched_tokens_default);
 
     for (int64_t block_start = blockIdx.x * num_warps; block_start < num_dispatched_tokens;
          block_start += static_cast<int64_t>(num_warps) * gridDim.x) {
@@ -658,8 +667,8 @@ template <int kNumThreads, int kNumChunks, typename dtype_t, typename prob_t>
 __launch_bounds__(kNumThreads, 4) __global__
     void unpermute_kernel(const int4 *permuted_tokens, int4 *tokens, const prob_t *permuted_probs,
                           prob_t *probs, const int *row_id_map,
-                          const int *num_dispatched_tokens_ptr, int num_local_experts,
-                          int hidden_int4, int probs_stride) {
+                          const int *num_dispatched_tokens_ptr, int num_dispatched_tokens_default,
+                          int num_local_experts, int hidden_int4, int probs_stride) {
     constexpr int num_eles_per_pack = sizeof(int4) / sizeof(dtype_t);
 
     const int lane_id = static_cast<int>(threadIdx.x);
@@ -677,7 +686,7 @@ __launch_bounds__(kNumThreads, 4) __global__
     const int E          = num_local_experts;
     const int row_stride = 2 * E + 1;
 
-    if (token_id >= *num_dispatched_tokens_ptr)
+    if (token_id >= dispatched_bound(num_dispatched_tokens_ptr, num_dispatched_tokens_default))
         return;
 
     const int *row      = row_id_map + token_id * row_stride;
@@ -732,8 +741,9 @@ template <int kNumThreads, int kPacks, typename prob_t>
 __launch_bounds__(kNumThreads) __global__
     void permute_kernel_reg(const int4 *tokens, int4 *permuted_tokens, const prob_t *probs,
                             prob_t *permuted_probs, const int *row_id_map,
-                            const int *num_dispatched_tokens_ptr, int max_num_dispatched_tokens,
-                            int pad_multiple, int num_local_experts, int probs_stride) {
+                            const int *num_dispatched_tokens_ptr, int num_dispatched_tokens_default,
+                            int max_num_dispatched_tokens, int pad_multiple, int num_local_experts,
+                            int probs_stride) {
     constexpr int hidden_int4 = kNumThreads * kPacks;
     const int     tid         = static_cast<int>(threadIdx.x);
     const int     lane        = tid % warpSize;
@@ -745,12 +755,13 @@ __launch_bounds__(kNumThreads) __global__
     // Padding tokens (token_id >= num_dispatched_tokens) use the rows stored after all
     // max_num_dispatched_tokens token rows; the token's own row is loaded first and replaced for
     // them.
-    const int *row               = row_id_map + static_cast<int64_t>(token_id) * row_stride;
-    const int  actual_dispatched = *num_dispatched_tokens_ptr;
-    int        n_routed          = row[2 * E];
-    int        dst0              = lane < row_stride ? row[lane] : 0;
-    const int  col0              = (probs != nullptr && lane < E) ? row[E + lane] : 0;
-    int4       v[kPacks];
+    const int *row = row_id_map + static_cast<int64_t>(token_id) * row_stride;
+    const int  actual_dispatched =
+        dispatched_bound(num_dispatched_tokens_ptr, num_dispatched_tokens_default);
+    int       n_routed = row[2 * E];
+    int       dst0     = lane < row_stride ? row[lane] : 0;
+    const int col0     = (probs != nullptr && lane < E) ? row[E + lane] : 0;
+    int4      v[kPacks];
 #pragma unroll
     for (int p = 0; p < kPacks; ++p)
         v[p] = token_id < max_num_dispatched_tokens
@@ -806,7 +817,8 @@ template <int kNumThreads, int kPacks, int kInFlight, typename dtype_t, typename
 __launch_bounds__(kNumThreads) __global__
     void unpermute_kernel_reg(const int4 *permuted_tokens, int4 *tokens,
                               const prob_t *permuted_probs, prob_t *probs, const int *row_id_map,
-                              const int *num_dispatched_tokens_ptr, int num_local_experts,
+                              const int *num_dispatched_tokens_ptr,
+                              int num_dispatched_tokens_default, int num_local_experts,
                               int probs_stride) {
     constexpr int num_eles_per_pack = sizeof(int4) / sizeof(dtype_t);
     constexpr int hidden_int4       = kNumThreads * kPacks;
@@ -816,8 +828,8 @@ __launch_bounds__(kNumThreads) __global__
     const int     E                 = num_local_experts;
     const int     row_stride        = 2 * E + 1;
 
-    const int *row      = row_id_map + static_cast<int64_t>(token_id) * row_stride;
-    const int  actual   = *num_dispatched_tokens_ptr;
+    const int *row    = row_id_map + static_cast<int64_t>(token_id) * row_stride;
+    const int  actual = dispatched_bound(num_dispatched_tokens_ptr, num_dispatched_tokens_default);
     const int  n_routed = row[2 * E];
     const int  src0     = lane < row_stride ? row[lane] : 0;
     if (token_id >= actual)
@@ -921,9 +933,10 @@ static inline int reg_form_packs(int hidden_int4, int threads) {
 template <typename dtype_t, typename prob_t, typename scalar_t>
 void permute_impl(const dtype_t *tokens, dtype_t *permuted_tokens, const scalar_t *scaling_factor,
                   scalar_t *permuted_scaling_factor, const prob_t *probs, prob_t *permuted_probs,
-                  const int *row_id_map, const int *num_dispatched_tokens_ptr, int pad_multiple,
-                  int num_local_experts, int hidden_size, int scales_per_token,
-                  int num_dispatched_max, int probs_stride, hipStream_t stream) {
+                  const int *row_id_map, const int *num_dispatched_tokens_ptr,
+                  int num_dispatched_tokens_default, int pad_multiple, int num_local_experts,
+                  int hidden_size, int scales_per_token, int num_dispatched_max, int probs_stride,
+                  hipStream_t stream) {
     constexpr int num_eles_per_pack = sizeof(int4) / sizeof(dtype_t);
 
     PRIMUS_TURBO_CHECK(permuted_tokens != nullptr, "permuted_tokens must be allocated");
@@ -941,7 +954,7 @@ void permute_impl(const dtype_t *tokens, dtype_t *permuted_tokens, const scalar_
     permute_kernel<(num_hidden_per_block), (NC), prob_t, scalar_t>                                 \
         <<<grid, (num_hidden_per_block), /*shmem=*/0, stream>>>(                                   \
             tokens_int4, permuted_tokens_int4, scaling_factor, permuted_scaling_factor, probs,     \
-            permuted_probs, row_id_map, num_dispatched_tokens_ptr,                                 \
+            permuted_probs, row_id_map, num_dispatched_tokens_ptr, num_dispatched_tokens_default,  \
             num_dispatched_max - pad_multiple, pad_multiple, num_local_experts, hidden_int4,       \
             scales_per_token, effective_probs_stride)
 
@@ -965,8 +978,9 @@ void permute_impl(const dtype_t *tokens, dtype_t *permuted_tokens, const scalar_
     permute_kernel_reg<kPermuteRegThreads, (P), prob_t>                                            \
         <<<num_dispatched_max, kPermuteRegThreads, /*shmem=*/0, stream>>>(                         \
             tokens_int4, permuted_tokens_int4, probs, permuted_probs, row_id_map,                  \
-            num_dispatched_tokens_ptr, num_dispatched_max - pad_multiple, pad_multiple,            \
-            num_local_experts, effective_probs_stride)
+            num_dispatched_tokens_ptr, num_dispatched_tokens_default,                              \
+            num_dispatched_max - pad_multiple, pad_multiple, num_local_experts,                    \
+            effective_probs_stride)
         DISPATCH_REG_PACKS(reg_packs, LAUNCH_PERMUTE_REG);
 #undef LAUNCH_PERMUTE_REG
     } else {
@@ -980,8 +994,8 @@ void permute_impl(const dtype_t *tokens, dtype_t *permuted_tokens, const scalar_
 template <typename dtype_t, typename prob_t>
 void unpermute_impl(const dtype_t *permuted_tokens, dtype_t *tokens, const prob_t *permuted_probs,
                     prob_t *probs, const int *row_id_map, const int *num_dispatched_tokens_ptr,
-                    int num_local_experts, int hidden_size, int num_dispatched_max,
-                    int probs_stride, hipStream_t stream) {
+                    int num_dispatched_tokens_default, int num_local_experts, int hidden_size,
+                    int num_dispatched_max, int probs_stride, hipStream_t stream) {
 
     constexpr int kE1NumThreads     = 512;
     constexpr int num_eles_per_pack = sizeof(int4) / sizeof(dtype_t);
@@ -1006,13 +1020,14 @@ void unpermute_impl(const dtype_t *permuted_tokens, dtype_t *tokens, const prob_
         unpermute_kernel_e1<kE1NumThreads, dtype_t, prob_t>
             <<<e1_grid, kE1NumThreads, /*shmem=*/0, stream>>>(
                 permuted_tokens_int4, tokens_int4, permuted_probs, probs, row_id_map,
-                num_dispatched_tokens_ptr, hidden_int4);
+                num_dispatched_tokens_ptr, num_dispatched_tokens_default, hidden_int4);
     } else {
 #define LAUNCH_UNPERMUTE_NC(num_hidden_per_block, NC, grid)                                        \
     unpermute_kernel<(num_hidden_per_block), (NC), dtype_t, prob_t>                                \
         <<<grid, (num_hidden_per_block), /*shmem=*/0, stream>>>(                                   \
             permuted_tokens_int4, tokens_int4, permuted_probs, probs, row_id_map,                  \
-            num_dispatched_tokens_ptr, num_local_experts, hidden_int4, effective_probs_stride)
+            num_dispatched_tokens_ptr, num_dispatched_tokens_default, num_local_experts,           \
+            hidden_int4, effective_probs_stride)
 
 #define LAUNCH_UNPERMUTE(num_hidden_per_block)                                                     \
     do {                                                                                           \
@@ -1043,7 +1058,8 @@ void unpermute_impl(const dtype_t *permuted_tokens, dtype_t *tokens, const prob_
     unpermute_kernel_reg<kUnpermuteRegThreads, (P), kUnpermuteInFlight, dtype_t, prob_t>           \
         <<<num_dispatched_max, kUnpermuteRegThreads, /*shmem=*/0, stream>>>(                       \
             permuted_tokens_int4, tokens_int4, permuted_probs, probs, row_id_map,                  \
-            num_dispatched_tokens_ptr, num_local_experts, effective_probs_stride)
+            num_dispatched_tokens_ptr, num_dispatched_tokens_default, num_local_experts,           \
+            effective_probs_stride)
             DISPATCH_REG_PACKS(reg_packs, LAUNCH_UNPERMUTE_REG);
 #undef LAUNCH_UNPERMUTE_REG
         } else {
@@ -1058,7 +1074,8 @@ void unpermute_impl(const dtype_t *permuted_tokens, dtype_t *tokens, const prob_
 
 template <typename dtype_t>
 void permute_routed_amax_impl(const dtype_t *tokens, const int *row_id_map,
-                              const int *num_dispatched_tokens_ptr, int num_local_experts,
+                              const int *num_dispatched_tokens_ptr,
+                              int num_dispatched_tokens_default, int num_local_experts,
                               int hidden_size, int num_partials, float *partials,
                               hipStream_t stream) {
     constexpr int kNumThreads       = 256;
@@ -1072,7 +1089,8 @@ void permute_routed_amax_impl(const dtype_t *tokens, const int *row_id_map,
     permute_routed_amax_kernel<kNumThreads, kTokenUnroll, dtype_t>
         <<<num_partials, kNumThreads, /*shmem=*/0, stream>>>(
             reinterpret_cast<const int4 *>(tokens), row_id_map, num_dispatched_tokens_ptr,
-            num_local_experts, hidden_size / num_eles_per_pack, partials);
+            num_dispatched_tokens_default, num_local_experts, hidden_size / num_eles_per_pack,
+            partials);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 

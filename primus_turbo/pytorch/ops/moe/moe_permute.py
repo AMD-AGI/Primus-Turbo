@@ -23,7 +23,6 @@ from primus_turbo.pytorch.kernels.moe.moe_permute_impl import (
     moe_permute_process_impl,
     moe_permute_routed_amax_impl,
     moe_unpermute_impl,
-    row_bound,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
     quantize_fp8_tensorwise_pad_impl,
@@ -55,8 +54,6 @@ def _permute_quantized_tensorwise(
     rows are zero both ways, and the amax covers exactly the tokens permute copies.
     """
     hidden_size = int(tokens.shape[-1])
-    if num_dispatched_tokens is None:
-        num_dispatched_tokens = row_bound(tokens.shape[0], tokens.device)
     partials = moe_permute_routed_amax_impl(tokens, row_id_map, num_dispatched_tokens, num_local_experts)
     tokens_fp8, scale_inv = quantize_fp8_tensorwise_pad_impl(
         tokens, quantize_dtype, k_align=_QUANT_PAD_ALIGN, amax_partials=partials
