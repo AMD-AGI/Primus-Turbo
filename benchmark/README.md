@@ -7,6 +7,10 @@ This document presents performance benchmarks for **Primus-Turbo**.
 
 ## DeepEP
 
+The [standalone MI455X V2 benchmark](ops/training/deep_ep/v2_tuning/README.md) compares separate and fused
+expert layouts with SDMA and TDM per direction. It measures BF16 forward calls only and leaves
+the training path unchanged.
+
 ### DeepEP vs all-to-all, DeepSeek-V3 shape
 
 Intranode DeepEP against the RCCL all-to-all of Megatron's alltoall token dispatcher, on one node.

@@ -10,8 +10,8 @@
 // Included by ep/dispatch.cuh.
 #pragma once
 
-#if !defined(PRIMUS_TURBO_ZERO_GFX950)
-#error "included by ep/dispatch.cuh, for gfx950 builds only"
+#if !defined(PRIMUS_TURBO_ZERO_GFX950) && !defined(PRIMUS_TURBO_V2_TUNING)
+#error "included by ep/dispatch.cuh, for gfx950 or the fixed-slot V2 benchmark"
 #endif
 
 namespace primus_turbo::zero_ep {
@@ -96,6 +96,17 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
     const uint2 *meta  = meta_of(a, a.me);
     const bool   sends = other && !ovf;
     for (uint32_t s0 = 0, step = 0; s0 < nt; s0 += kThreads, step++) {
+#if defined(PRIMUS_TURBO_V2_TUNING) && PEER_TDM
+        // Report progress only after the corresponding TDM tiles have landed.
+        if (threadIdx.x < kThreads / kTdmTile) {
+            const uint32_t u = s0 + threadIdx.x * kTdmTile;
+            if (u < nt)
+                while (__hip_atomic_load(a.tdm_done + u / kTdmTile, __ATOMIC_ACQUIRE,
+                                         __HIP_MEMORY_SCOPE_AGENT) != a.epoch)
+                    spin_pause();
+        }
+        __syncthreads();
+#else
         const uint32_t t    = tlo + s0 + threadIdx.x;
         bool           keep = false;
         uint64_t       d    = 0;
@@ -127,6 +138,7 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
             put_copy_linear(q.ring, at + (uint64_t) before * kCopyDwords, mask,
                             a.src + (uint64_t) t * a.row, d, a.row);
         at += (uint64_t) total * kCopyDwords;
+#endif
         const bool     last  = s0 + kThreads >= nt;
         const uint32_t left  = steps - step - 1; // steps after this one
         bool           halve = false;
@@ -142,7 +154,19 @@ __device__ __forceinline__ void post_rows(const Args &a, const int i, const uint
         // A doorbell after every step but the last (the arrivals' doorbell follows): the
         // engine copies a step's rows (~30 us at 14 KiB rows) in far longer than the block
         // writes the next one, and must not wait for it.
+#if defined(PRIMUS_TURBO_V2_TUNING) && V2_SPARSE
+        // The first step includes metadata. Later TDM-only steps without a
+        // progress fence have no new packet to submit.
+        static_assert(PEER_TDM);
+        if (!last && (fence || step == 0)) {
+#elif defined(PRIMUS_TURBO_V2_TUNING) && V2_BELL > 1
+        // Submit the first payload immediately. Between progress updates,
+        // batch the packet writes and retain the release on each submission.
+        static_assert(!PEER_TDM);
+        if (!last && (fence || step % V2_BELL == 0)) {
+#else
         if (!last) {
+#endif
             zero_arch::release_to_engines();
             __syncthreads();
             if (threadIdx.x == 0) {

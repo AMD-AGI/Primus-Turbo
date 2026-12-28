@@ -171,8 +171,15 @@ __device__ __forceinline__ void combine_reduce_rows(const Args &a, const uint4 *
                     fma8(acc[i], ws[j + u], v[u][i]);
         }
 #pragma unroll
-        for (int i = 0; i < kReduceChunks; i++)
-            zero_arch::store_row16(&out[c[i]], pack8(acc[i]));
+        for (int i = 0; i < kReduceChunks; i++) {
+            auto v = pack8(acc[i]);
+#if defined(PRIMUS_TURBO_V2_TUNING) && DIRECT_LDS
+            if (s != a.me)
+                reinterpret_cast<uint4 *>(tdm_lds + (wave_id() / kRedParts) * a.row)[c[i]] = v;
+            else
+#endif
+                zero_arch::store_row16(&out[c[i]], v);
+        }
     }
 }
 
@@ -215,7 +222,25 @@ __device__ __forceinline__ void combine_reduce(const Args &a, const uint4 *y, in
     if (s == a.me)
         return;
     zero_arch::wait_stores();
+#if defined(PRIMUS_TURBO_V2_TUNING) && DIRECT_LDS
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#endif
     __syncthreads();
+#if defined(PRIMUS_TURBO_V2_TUNING) && RETURN_TDM
+    if (local && part == 0) {
+        const uint32_t buf = tdm_buffer(wave / kRedParts, a.row);
+#if !DIRECT_LDS
+        tdm_load(buf, crow_of(a, a.part, s, t), a.row);
+        wait_tensor();
+#endif
+        tdm_store(buf, crow_of(a, a.crecv_peer[s], a.me, t), a.row);
+        wait_tensor();
+    }
+    __syncthreads();
+#if SIGNAL_AFTER
+    return;
+#endif
+#endif
     if (t < T && part == 0 && lane == 0)
         __hip_atomic_store(a.hits + (size_t) s * a.Tmax + t, (uint32_t) a.cseq << 1 | (local != 0),
                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -296,7 +321,11 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
                                                __HIP_MEMORY_SCOPE_AGENT)) &
                         ~1u) != etag)
                     spin_pause();
+#if defined(PRIMUS_TURBO_V2_TUNING) && RETURN_TDM
+                h = 0; // Payload already transferred. Publish progress only.
+#else
                 h = v & 1;
+#endif
             }
             // Word w of the step holds tokens r0 + 32 w .. + 31: the ballot of a wave32 is one
             // word, of a wave64 two.
@@ -341,7 +370,12 @@ __device__ __forceinline__ void combine_post(const Args &a, int i) {
             at += (uint64_t) total * kCopyDwords;
             // The partial rows are written back (gfx1250) before the engine reads them. The
             // barrier also orders words and wsum before the next step rewrites them.
+#if defined(PRIMUS_TURBO_V2_TUNING) && SKIP_EMPTY_RELEASE
+            static_assert(RETURN_TDM);
+            __syncthreads();
+#else
             commit(q, start_dw + at, total != 0);
+#endif
         }
         if (a.gpp) {
             const uint64_t pfrom = (uint64_t) (pgrad_of(a, a.part, s) + (size_t) lo * a.K);
@@ -404,8 +438,12 @@ __device__ __forceinline__ bool reduce_block(const Args &a, int L, int &s, int &
 }
 __global__ void __launch_bounds__(kThreads) combine_kernel(Args a, const uint4 *y) {
     const int nq = a.NR > 1 ? a.Q : 0;
-    if ((int) blockIdx.x < nq)
-        return combine_post(a, blockIdx.x);
+    if ((int) blockIdx.x < nq) {
+#if !defined(PRIMUS_TURBO_V2_TUNING) || !SIGNAL_AFTER
+        combine_post(a, blockIdx.x);
+#endif
+        return;
+    }
     int s, t0, T;
     if (reduce_block(a, blockIdx.x - nq, s, t0, T))
         combine_reduce(a, y, s, t0, T);

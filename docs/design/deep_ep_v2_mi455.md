@@ -2,6 +2,10 @@
 
 ## Overview
 
+The [standalone MI455X V2 benchmark](../../benchmark/ops/training/deep_ep/v2_tuning/README.md) compares separate and fused
+expert layouts with SDMA and TDM per direction. It measures BF16 forward calls only and leaves
+the training path unchanged.
+
 DeepEP's intranode dispatch / combine for MI455X (`gfx1250`), written in FlyDSL. The kernels
 implement the data transfer of the two versions of upstream DeepEP:
 

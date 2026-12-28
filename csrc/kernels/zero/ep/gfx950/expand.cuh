@@ -9,8 +9,8 @@
 // queues that carry them say (ep/gfx950/post.cuh). Included by ep/wait.cuh.
 #pragma once
 
-#if !defined(PRIMUS_TURBO_ZERO_GFX950)
-#error "included by ep/wait.cuh, for gfx950 builds only"
+#if !defined(PRIMUS_TURBO_ZERO_GFX950) && !defined(PRIMUS_TURBO_V2_TUNING)
+#error "included by ep/wait.cuh, for gfx950 or the fixed-slot V2 benchmark"
 #endif
 
 namespace primus_turbo::zero_ep {

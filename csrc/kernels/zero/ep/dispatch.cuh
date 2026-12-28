@@ -104,7 +104,7 @@ __device__ void route(const Args &a, const int b, const int nb) {
 } // namespace primus_turbo::zero_ep
 
 // post_rows: how a queue writes its rows and signals their arrival.
-#if defined(PRIMUS_TURBO_ZERO_GFX1250)
+#if defined(PRIMUS_TURBO_ZERO_GFX1250) && !defined(PRIMUS_TURBO_V2_TUNING)
 #include "kernels/zero/ep/gfx1250/post.cuh"
 #else
 #include "kernels/zero/ep/gfx950/post.cuh"
