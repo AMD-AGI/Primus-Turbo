@@ -278,7 +278,6 @@ def test_grouped_gemm_variable_k_beta1_skips_empty_groups(out_dtype, work_steal)
 
     device = "cuda"
     torch.manual_seed(0)
-    # Enough tiles for work stealing, which fails to compile on small shapes (#670).
     N, K = 1024, 1024
     group_lens = torch.tensor([0, 384, 0, 0, 128, 512, 0, 0], device=device)
     group_offs = torch.zeros(group_lens.numel() + 1, dtype=torch.int64, device=device)
@@ -462,6 +461,31 @@ def test_grouped_gemm_schedule_work_steal(B, M, N, K, dtype, trans_b, backend):
     torch.testing.assert_close(a_ref.grad, a_ws.grad, rtol=0.0, atol=0.0)
     torch.testing.assert_close(b_ref.grad, b_ws.grad, rtol=0.0, atol=0.0)
 
+    GlobalBackendManager.reset()
+
+
+@pytest.mark.parametrize("B, M, N, K", [(2, 128, 256, 256), (6, 256, 320, 2880), (4, 64, 7168, 2048)])
+def test_grouped_gemm_schedule_work_steal_few_tiles(B, M, N, K):
+    """With few tiles the heuristic gives a kernel ``local_per_xcd == 1``, which Triton would make a
+    constant that the kernel cannot compile with (#670). Triton work stealing still matches static bit
+    for bit, forward and backward."""
+    GlobalBackendManager.set_grouped_gemm_backend(BackendType.TRITON)
+    GlobalBackendManager.set_auto_tune(False)
+    torch.manual_seed(42)
+    device = "cuda"
+    group_lens = generate_grouped_gemm_group_lens(B, M, balance=False).to(device)
+    a0 = torch.randn(B * M, K, device=device, dtype=torch.bfloat16)
+    b0 = torch.randn(B, N, K, device=device, dtype=torch.bfloat16)
+    grad_out = torch.randn(B * M, N, device=device, dtype=torch.bfloat16)
+
+    results = {}
+    for schedule in ("static", "work_steal"):
+        a, b = a0.clone().requires_grad_(True), b0.clone().requires_grad_(True)
+        out = grouped_gemm(a, b, group_lens, trans_b=True, schedule=schedule)
+        out.backward(grad_out)
+        results[schedule] = (out.detach(), a.grad, b.grad)
+    for ref, ws in zip(results["static"], results["work_steal"]):
+        torch.testing.assert_close(ws, ref, rtol=0.0, atol=0.0)
     GlobalBackendManager.reset()
 
 

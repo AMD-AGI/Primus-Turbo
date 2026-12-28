@@ -129,6 +129,9 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   type from a different MLIRContext than this operation": the dispatch GEMM builds its row-index pointer type
   in the trace's MLIR context, since its kernel builder is cached across traces and FlyDSL 0.5 traces every
   launch and every tuning config in a fresh context ([#847](https://github.com/AMD-AGI/Primus-Turbo/pull/847)).
+- Triton BF16 grouped GEMM with `schedule="work_steal"` compiles when there are few tiles (e.g. 256 rows in
+  total with N = 2048): the kernels failed with "'int' object has no attribute 'to'", since Triton made
+  `local_per_xcd == 1` a constant ([#670](https://github.com/AMD-AGI/Primus-Turbo/issues/670)).
 
 ### Compatibility
 

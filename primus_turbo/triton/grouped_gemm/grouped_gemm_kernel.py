@@ -463,7 +463,9 @@ def _grouped_bf16_persistent_gemm_kernel(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit()
+# ``local_per_xcd`` is 1 when there are few tiles, and Triton makes an integer argument equal to 1 a constant,
+# which has no ``.to``.
+@triton.jit(do_not_specialize=["local_per_xcd"])
 def _grouped_bf16_persistent_gemm_kernel_ws(
     A,
     B,
@@ -1475,7 +1477,9 @@ def _grouped_variable_k_gemm_kernel(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit()
+# ``local_per_xcd`` is 1 when there are few tiles, and Triton makes an integer argument equal to 1 a constant,
+# which has no ``.to``.
+@triton.jit(do_not_specialize=["local_per_xcd"])
 def _grouped_variable_k_gemm_kernel_ws(
     LHS,
     RHS,

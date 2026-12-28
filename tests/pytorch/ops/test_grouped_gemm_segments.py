@@ -24,13 +24,13 @@ from tests.pytorch.test_utils import get_tolerances
 # Groups per segment: an MoE layer's experts followed by replica slots, an empty trailing segment, and the
 # maximum of four segments.
 SEGMENTS = [(4, 2), (6, 0), (3, 1, 2, 2)]
-# (schedule, (rows per group, N, K)): N=320 is off the tile grid. work_steal stays on a shape with enough tiles
-# per XCD: the WS kernels do not compile when the heuristic returns local_per_xcd == 1, which Triton turns into
-# a constant (#670).
+# (schedule, (rows per group, N, K)): N=320 is off the tile grid, and has so few tiles that work_steal runs with
+# local_per_xcd == 1 (#670).
 SCHEDULE_SHAPES = [
     ("static", (512, 2048, 1536)),
     ("static", (256, 320, 2880)),
     ("work_steal", (512, 2048, 1536)),
+    ("work_steal", (256, 320, 2880)),
 ]
 
 
