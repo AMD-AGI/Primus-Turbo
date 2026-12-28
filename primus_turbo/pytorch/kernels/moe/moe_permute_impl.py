@@ -34,7 +34,25 @@ __all__ = [
     "moe_permute_impl",
     "moe_permute_routed_amax_impl",
     "moe_unpermute_impl",
+    "row_bound",
 ]
+
+_ROW_BOUNDS: Dict[Tuple[torch.device, int], torch.Tensor] = {}
+
+
+def row_bound(n: int, device) -> torch.Tensor:
+    """``torch.full((1,), n, dtype=torch.int32, device=device)``, the kernels' default row limit, without a launch
+    per call: one tensor per (device, n), filled by a blocking copy and only read after."""
+    device = torch.device(device)
+    key = (device, n)
+    t = _ROW_BOUNDS.get(key)
+    if t is None:
+        if torch.cuda.is_current_stream_capturing():
+            return torch.full((1,), n, dtype=torch.int32, device=device)
+        if len(_ROW_BOUNDS) >= 64:
+            _ROW_BOUNDS.clear()
+        t = _ROW_BOUNDS[key] = torch.tensor([n], dtype=torch.int32).to(device)
+    return t
 
 
 @runtime_checkable
@@ -352,7 +370,7 @@ class TurboBackend:
         if run_kernel:
             # Kernel early-exit row limit; the allocated row count is always safe.
             if num_dispatched_tokens is None:
-                num_dispatched_tokens = torch.full((1,), tokens.shape[0], dtype=torch.int32, device=device)
+                num_dispatched_tokens = row_bound(tokens.shape[0], device)
             torch.ops.primus_turbo_cpp_extension.permute(
                 tokens,
                 permuted_tokens,
@@ -408,7 +426,7 @@ class TurboBackend:
         )
         # Kernel early-exit row limit; the allocated row count is always safe.
         if num_dispatched_tokens is None:
-            num_dispatched_tokens = torch.full((1,), num_dispatched, dtype=torch.int32, device=device)
+            num_dispatched_tokens = row_bound(num_dispatched, device)
         torch.ops.primus_turbo_cpp_extension.unpermute(
             permuted_tokens,
             unpermuted_tokens,
@@ -759,7 +777,7 @@ def moe_permute_routed_amax_impl(
     in the ``amax_partials`` form ``quantize_fp8_tensorwise`` consumes."""
     _assert_mask_map_layout(row_id_map, num_local_experts)
     if num_dispatched_tokens is None:
-        num_dispatched_tokens = torch.full((1,), tokens.shape[0], dtype=torch.int32, device=tokens.device)
+        num_dispatched_tokens = row_bound(tokens.shape[0], tokens.device)
     return torch.ops.primus_turbo_cpp_extension.permute_routed_amax(
         tokens, row_id_map, num_dispatched_tokens, num_local_experts
     )
