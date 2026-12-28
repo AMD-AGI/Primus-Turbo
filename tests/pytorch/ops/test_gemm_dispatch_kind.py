@@ -6,7 +6,8 @@
 
 """``kernels/gemm/dispatch.py``: without auto-tune a call is checked against the Cells' contracts once per kind (the
 dispatcher's ``make_key``). Later calls of that kind run what the first was given; a refusal of the Cell has the call
-checked again. Needs a GPU whose TRITON backend runs a Cell (``kernels/gemm/defaults``)."""
+checked again, except for a call into the caller's ``out``, which is checked first and runs at most once. Needs a GPU
+whose TRITON backend runs a Cell (``kernels/gemm/defaults``)."""
 
 import pytest
 import torch
@@ -23,6 +24,7 @@ if not torch.cuda.is_available():
 if defaults.cell(arch_of(torch.cuda.current_device()), "triton", "gemm") is None:
     pytest.skip("the TRITON backend runs no Cell on this GPU", allow_module_level=True)
 
+pytestmark = pytest.mark.gfx1250  # the dispatch is the same on every GPU, and gfx1250's TRITON runs a Cell
 BF16 = PrecisionType.BF16_FP16_FP32
 
 
@@ -101,6 +103,69 @@ def test_a_refusal_has_the_call_checked_again(monkeypatch):
     monkeypatch.setattr(dispatch_cells, "_entry", entry)
     close(dispatch.gemm(a, False, b, True, torch.bfloat16), a, b)
     assert len(refused) == 1
+
+
+def test_a_call_into_out_runs_at_most_once(monkeypatch):
+    """A call that adds into the caller's ``out`` is handed to one kernel once. An entry that writes and then raises, on
+    a kept kind and on a new one: its error reaches the caller, nothing else runs on ``out``, and ``out`` holds one
+    product."""
+    GlobalBackendManager.set_gemm_backend(BackendType.TRITON, BF16)
+    a, b = operands()
+    dispatch.gemm_add(
+        a, False, b, True, torch.bfloat16, False, torch.zeros(a.shape[0], b.shape[0], device="cuda")
+    )
+    runs, real = [], dispatch_cells._entry
+
+    def entry(kernel_id, layout):
+        run = real(kernel_id, layout)
+
+        def writes_then_raises(*args, **kwargs):
+            runs.append(kernel_id)
+            run(*args, **kwargs)
+            raise ValueError("after writing")
+
+        return writes_then_raises
+
+    monkeypatch.setattr(dispatch_cells, "_entry", entry)
+    for rows in (a.shape[0], 128):  # the kept kind, then another one
+        out = torch.zeros(rows, b.shape[0], device="cuda")
+        with pytest.raises(dispatch_cells.CellRefused, match="after writing"):
+            dispatch.gemm_add(a[:rows], False, b, True, torch.bfloat16, False, out)
+        close(out, a[:rows], b)
+    assert len(runs) == 2
+
+
+def test_a_call_into_out_is_checked_before_it_runs(monkeypatch):
+    """The kept choice runs a call into the caller's ``out`` only where it takes that call. Here every call has one key,
+    so a call that the kept Cell does not take (an ``out`` of another shape) comes as a kept kind: it is chosen in full
+    before anything runs, and the pin's error is raised with ``out`` untouched."""
+    monkeypatch.setattr(bf16.GEMMKernelDispatcher, "make_key", classmethod(lambda cls, **kwargs: "one kind"))
+    GlobalBackendManager.set_gemm_backend(BackendType.TRITON, BF16)
+    a, b = operands()
+    dispatch.gemm_add(
+        a, False, b, True, torch.bfloat16, False, torch.zeros(a.shape[0], b.shape[0], device="cuda")
+    )
+    runs, real = [], dispatch_cells._entry
+    monkeypatch.setattr(
+        dispatch_cells, "_entry", lambda kernel_id, layout: runs.append(kernel_id) or real(kernel_id, layout)
+    )
+    wrong = torch.zeros(a.shape[0], b.shape[0] + 16, device="cuda")
+    with pytest.raises(ValueError):
+        dispatch.gemm_add(a, False, b, True, torch.bfloat16, False, wrong)
+    assert runs == [] and not wrong.any()
+
+
+def test_auto_tune_says_which_cell_broke_its_contract(monkeypatch):
+    """A Cell that refuses, while it is timed, a call its contract accepts is said once to have broken its contract; a
+    candidate that cannot run for another reason is not."""
+    said = []
+    monkeypatch.setattr(dispatch_cells.logger, "warning", lambda message, **kwargs: said.append(message))
+    refused = dispatch_cells.CellRefused(
+        "Kernel Cell x refused a call that its manifest and its supports function accept"
+    )
+    bf16.GEMMKernelDispatcher._candidate_failed(None, refused)
+    bf16.GEMMKernelDispatcher._candidate_failed(None, RuntimeError("no build of it here"))
+    assert len(said) == 1 and "error of the Cell's contract" in said[0]
 
 
 def test_auto_tune_keeps_its_own_winners(monkeypatch):

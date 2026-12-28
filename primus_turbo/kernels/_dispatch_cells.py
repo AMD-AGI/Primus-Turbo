@@ -51,7 +51,7 @@ from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBacken
 from primus_turbo.common.logger import logger
 from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels._cell import OPERAND_FORMAT, CellError
-from primus_turbo.kernels._dispatch import AutoKernelDispatcher, KernelBackend
+from primus_turbo.kernels._dispatch import AutoKernelDispatcher, Choice, KernelBackend
 
 __all__ = [
     "OUT_NAME",
@@ -839,20 +839,34 @@ class CellDispatcher(AutoKernelDispatcher):
     ) -> Any:
         """Choose the implementation of a call and run it, the call worded once for all the steps that ask
         (:class:`Worded`). Without auto-tune, which keeps its winners itself, a call is checked against the contracts
-        of the Cells once per kind (:meth:`_call_kind`): later calls of that kind run what the first was given, and
-        only a refusal of the Cell has the call checked again."""
+        of the Cells once per kind (:meth:`_call_kind`): later calls of that kind run what the first was given.
+
+        A call that writes into a tensor of the caller's (``out``: an addition, a store into a gradient) is handed to
+        one kernel, once: a later call of a kind is checked against the kept choice before anything runs, and chosen in
+        full where that does not take it; a failure once ``out`` is handed over is raised, whatever the kernel says it
+        wrote. A call whose result is allocated here and whose Cell refuses it (:class:`CellRefused`) is checked in
+        full and run again: the refused run wrote nothing of the caller's."""
         key = cls._call_kind(default_backend_choice, user_backend_choice, kwargs)
         known = None if key is None else cls._chosen.get(key)
+        words = None
         if known is not None:
             choice, call = known
-            if call is not None:
-                kwargs["_worded"] = Worded.known(choice.kernel, call)
-            try:
-                return cls.run(choice, kwargs)
-            except CellRefused:  # it differs in what the key does not hold: checked below
+            if kwargs.get("out") is not None:  # the caller's tensor
+                words = kwargs["_worded"] = Worded(cls._cells, kwargs)
+                if cls._admits(choice, call is not None, kwargs):
+                    return cls.run(choice, kwargs)
+                # it differs in what the key does not hold: chosen below, before anything runs
                 cls._chosen.pop(key, None)
-                kwargs.pop("_worded", None)
-        words = kwargs["_worded"] = Worded(cls._cells, kwargs)
+            else:
+                if call is not None:
+                    kwargs["_worded"] = Worded.known(choice.kernel, call)
+                try:
+                    return cls.run(choice, kwargs)
+                except CellRefused:  # it differs in what the key does not hold: checked below
+                    cls._chosen.pop(key, None)
+                    kwargs.pop("_worded", None)
+        if words is None:
+            words = kwargs["_worded"] = Worded(cls._cells, kwargs)
         choice = cls.choose(default_backend_choice, user_backend_choice, kwargs, tuning_kwargs)
         out = cls.run(choice, kwargs)
         if key is not None:
@@ -860,6 +874,29 @@ class CellDispatcher(AutoKernelDispatcher):
                 cls._chosen.clear()
             cls._chosen[key] = (choice, words.memo.get(choice.kernel))
         return out
+
+    @classmethod
+    def _admits(cls, choice: Choice, worded: bool, request: dict) -> bool:
+        """Whether the choice kept for a kind of call takes this call too, as it took the first: a Cell by its contract
+        (``worded``: by the words of its harness, else above the ranges of its manifest, as a default may), a library by
+        its ``can_handle`` and the forms of its ``TAKES``."""
+        cells, impl = cls._cells, choice.impl
+        kernel_id = getattr(impl, "kernel", None)  # a Cell's
+        if kernel_id is None:
+            return impl.can_handle(**request) and cells.library_takes(impl, request)
+        if worded:
+            return cells.wording_for(kernel_id, request) is not None
+        return any(_taken_above(kernel_id, c) for c in cells.worded(request))
+
+    @classmethod
+    def _candidate_failed(cls, impl, error: Exception) -> None:
+        # A Cell that refuses a call its contract accepts broke that contract: said once, apart from slow candidates.
+        if isinstance(error, CellRefused):
+            logger.warning(
+                f"Auto-tune of {cls.__name__}: {error}. This is an error of the Cell's contract, not a slow candidate; "
+                "it is left out of the race.",
+                once=True,
+            )
 
     @classmethod
     def _call_kind(

@@ -112,8 +112,13 @@ a user sees of it is in [`docs/operators/gemm.md`](../../../../docs/operators/ge
 dispatcher's `_chosen`, keyed by the default, the user's pin,
 `PRIMUS_TURBO_STRICT_DISPATCH`, the Cell switch and the dispatcher's `make_key`, which holds everything that decides
 which implementation can run a call. Later calls of that
-kind run it without asking a `can_handle` or a manifest again. A Cell that refuses such a call (`CellRefused`, raised
-before it writes anything) has the entry dropped and the call checked in full. `GlobalBackendManager.reset()` and
+kind run it without asking a `can_handle` or a manifest again, except a call that writes into a tensor of the caller's
+(`out`: an addition, the first store into `main_grad`): it is checked against the kept choice first, chosen in full
+where that does not take it, and then handed to one kernel once. A failure after that is raised, never run again on
+another kernel, whatever the exception says about what was written. A Cell that refuses a call whose result the
+dispatch allocates (`CellRefused`) has the entry dropped and the call checked in full and run again: the refused run
+wrote nothing of the caller's. Under auto-tune, a Cell that refuses a call its contract accepts is reported as a
+contract error, apart from the slow candidates. `GlobalBackendManager.reset()` and
 `set_kernel_cells()` empty `_chosen`, and so does a process that has kept 4096 kinds; auto-tune keeps its winners
 itself and does not use it.
 
