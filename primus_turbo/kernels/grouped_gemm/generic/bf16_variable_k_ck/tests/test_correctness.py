@@ -33,6 +33,10 @@ LAYOUTS = ("TN",)
 FORMS = [{"cap_cu": True}]
 FIELDS = ("g", "m", "n", "k")
 
+# (m, n) at the limits of supports, and past them: CK computes the second ones wrong (measured on gfx950)
+ALIGNED = [(2, 8), (6, 16), (1000, 3000)]
+WRONG = [(1, 8), (3, 64), (64, 4), (64, 100)]
+
 
 def _name(shape):
     return "x".join(map(str, shape))
@@ -58,3 +62,14 @@ def test_forms(shape, form, layout):
         pytest.skip("the Cell takes the default form only")
     result = harness.check(_entry(layout), dict(zip(FIELDS, shape)), layout, harness.PRECISIONS[0], form=form)
     assert result["status"] == "pass", result
+
+
+@pytest.mark.parametrize("m, n", ALIGNED, ids=str)
+def test_the_shapes_at_its_limits(m, n):
+    result = harness.check(_entry("TN"), {"g": 3, "m": m, "n": n, "k": 300}, "TN", harness.PRECISIONS[0])
+    assert result["status"] == "pass", result
+
+
+def test_refuses_the_shapes_ck_computes_wrong():
+    for m, n in WRONG:
+        assert not kernels.accepts(CELL, kernels.request(CELL, {"g": 3, "m": m, "n": n, "k": 300})), (m, n)

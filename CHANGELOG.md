@@ -288,6 +288,10 @@ The entries after this section are of `main`; the operators of the branch are in
   where it is known (`kernels.request(..., arch=)`), for a generic Cell whose limits differ by architecture. An fp16
   or fp32 output of these harnesses is held to an absolute bound of 1/256 of its group's rms, as the MXFP8 weight
   gradient is (hipBLASLt on gfx1250 errs by up to 1/500 of it over a long group).
+- CK's bf16 grouped Cells refuse the shapes CK computes wrong, without an error (measured on gfx950, held on gfx942
+  until measured there): `bf16_grouped_m_ck` takes n a multiple of 8 and k of 64 (NT) or 2 (NN), `bf16_variable_k_ck`
+  m a multiple of 2 and n of 8 (their `supports`). Behaviour: another backend runs those calls; a call pinned to CK
+  raises `ValueError`.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8
