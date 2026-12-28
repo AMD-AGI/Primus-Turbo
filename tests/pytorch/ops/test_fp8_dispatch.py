@@ -296,9 +296,7 @@ def test_the_libraries_take_forms_of_their_harnesses():
                         field,
                     )
                 named.add((library, harness))
-    assert (
-        len(named) == 4
-    )  # the dense GEMM's libraries are Cells; the grouped GEMM's CK and hipBLASLt are left
+    assert not named  # every library that runs a contract of a harness is a Cell
 
 
 @pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])

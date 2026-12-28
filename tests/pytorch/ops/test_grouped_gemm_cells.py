@@ -118,7 +118,8 @@ def test_the_wordings_of_a_call():
     be replaced is overwritten by a Cell that can, and added to by one that cannot."""
     assert _said(_calls()) == [(192, 256, "")]
     assert _said(_calls(trans_c=True)) == [(192, 256, "trans_c"), (256, 192, "")]
-    assert _said(_calls(num_cu=32)) == [(192, 256, "cap_cu")]
+    # a limit of the CUs is a hint: worded with cap_cu, for a Cell that honours it, then without
+    assert _said(_calls(num_cu=32)) == [(192, 256, "cap_cu"), (192, 256, "")]
     every = torch.cuda.get_device_properties(0).multi_processor_count
     assert _said(_calls(num_cu=every)) == [(192, 256, "")]  # all of them is no limit
     fp32 = dict(inplace_add_to_out=True, out=torch.zeros(4, 192, 256, device="cuda"))

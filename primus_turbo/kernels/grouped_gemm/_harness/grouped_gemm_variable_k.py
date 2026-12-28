@@ -16,7 +16,8 @@ and ``group_lens`` int64 ``[g]`` are on the same GPU: group ``i`` is the ``group
 ``group_offs[i]``. ``group_offs`` starts at 0 and leaves at least the length of each group, but may
 leave more: such padding rows must not change the result. The contraction length therefore differs per
 group and is known on the GPU only. ``out`` is preallocated, contiguous and starts at a multiple of 16
-bytes. Enqueued on torch's current stream, not synchronized.
+bytes. Enqueued on torch's current stream, not synchronized, except by a library's Cell that says so in its contract
+(it waits for the stream and reads the lengths on the host, and cannot be captured in a graph).
 
 The forms of a call are ``TAKES``, the default of each field first. A Cell lists in ``takes`` of its manifest
 what it runs, refuses the rest with ``ValueError``, has the arguments for what it lists and no others, and is

@@ -61,4 +61,28 @@ def cell(arch: str, technology: str, contract: str, layout: str) -> Optional[Tup
     """``(kernel ID, any_shape)`` of the Cell that the backend of a technology runs for a contract and layout, or
     None."""
     found = of(arch).cells.get((technology, contract, layout))
-    return None if found is None else (f"grouped_gemm/{arch}/{found.name}", found.any_shape)
+    if found is None:
+        return None
+    return (
+        f"grouped_gemm/{found.name}" if "/" in found.name else f"grouped_gemm/{arch}/{found.name}",
+        found.any_shape,
+    )
+
+
+def library_cells(ck: bool = False) -> Dict[Tuple[str, str, str], DefaultCell]:
+    """What the backends of the libraries run: their bf16 / fp16 Cells, generic ones that list the architectures they
+    compute right on; CK's where it runs (``ck``: gfx942, gfx950)."""
+    cells = {
+        ("hipblaslt", "grouped_gemm", "NT"): DefaultCell("generic/bf16_grouped_m_hipblaslt"),
+        ("hipblaslt", "grouped_gemm", "NN"): DefaultCell("generic/bf16_grouped_m_hipblaslt"),
+        ("hipblaslt", "grouped_gemm_variable_k", "TN"): DefaultCell("generic/bf16_variable_k_hipblaslt"),
+    }
+    if ck:
+        cells.update(
+            {
+                ("ck", "grouped_gemm", "NT"): DefaultCell("generic/bf16_grouped_m_ck"),
+                ("ck", "grouped_gemm", "NN"): DefaultCell("generic/bf16_grouped_m_ck"),
+                ("ck", "grouped_gemm_variable_k", "TN"): DefaultCell("generic/bf16_variable_k_ck"),
+            }
+        )
+    return cells

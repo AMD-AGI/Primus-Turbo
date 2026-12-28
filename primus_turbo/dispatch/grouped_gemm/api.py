@@ -22,6 +22,7 @@ import contextlib
 
 import torch
 
+from primus_turbo import kernels
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.device import arch_of, build_ck
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
@@ -43,11 +44,6 @@ from primus_turbo.dispatch.grouped_gemm._cells import (
 from primus_turbo.kernels import CellError
 from primus_turbo.kernels.grouped_gemm.contracts._grouped import grouped_m_meta, variable_k_meta
 from primus_turbo.kernels.grouped_gemm.libraries import computes
-from primus_turbo.kernels.grouped_gemm.libraries.ck import GroupedGEMMCKBackend, GroupedGEMMVariableKCKBackend
-from primus_turbo.kernels.grouped_gemm.libraries.hipblaslt import (
-    GroupedGEMMHipblasltBackend,
-    GroupedGEMMVariableKHipblasltBackend,
-)
 
 __all__ = [
     "group_offs_from_lens",
@@ -62,22 +58,33 @@ __all__ = [
 
 def _default(a: torch.Tensor, schedule: str, contract: str, accumulate: bool = False) -> BackendChoice:
     """The default backend of a contract on the GPU of ``a`` (``policies/``), else the library's. An accumulating
-    call is the library's where the default backend's Cell does not accumulate, and ``schedule="work_steal"`` is CK's
-    alone. A call the default does not take falls back to the first backend that does."""
+    call is the library's where the default backend's Cell does not accumulate. A call the default does not take falls
+    back to the first backend that does. Only the static schedule is run: every Cell refuses another one, with the
+    reason (CK's work-stealing kernels are no Cell)."""
     arch = arch_of(a.device.index)
     backend = policies.of(arch).backend.get(contract)
-    if schedule == "work_steal":
-        backend = BackendType.CK
-    elif backend is None or (accumulate and not _default_adds(arch)):
+    if backend is None or (accumulate and not _default_adds(arch)):
         backend = library_default(arch, contract, accumulate)
     return BackendChoice(backend=backend)
 
 
 def library_default(arch: str, contract: str, accumulate: bool) -> BackendType:
-    """CK where it is built and computes the contract on ``arch`` (``libraries/``) and the call does not accumulate
-    (CK has no beta=1 epilogue), else hipBLASLt."""
-    ck = build_ck() and computes(arch, "ck", contract) and not accumulate
+    """CK where it runs the contract on ``arch`` and the call does not accumulate (CK has no beta=1 epilogue), else
+    hipBLASLt. For a contract of a harness, CK runs it where its Cell can be loaded (built with CK, one of its
+    architectures); for the FP8 contracts, which are libraries still, where ``libraries/`` says so."""
+    if accumulate:
+        return BackendType.HIPBLASLT
+    layout = next(iter(_LAYOUTS.get(contract, ())), None)
+    found = policies.cell(arch, "ck", contract, layout) if layout is not None else None
+    if found is not None:
+        cell = cell_of(found[0])
+        ck = arch in cell.archs and kernels.available(cell)
+    else:
+        ck = build_ck() and computes(arch, "ck", contract)
     return BackendType.CK if ck else BackendType.HIPBLASLT
+
+
+_LAYOUTS = {"grouped_gemm": ("NT", "NN"), "grouped_gemm_variable_k": ("TN",)}
 
 
 def _default_adds(arch: str) -> bool:
@@ -156,10 +163,9 @@ class GroupedGEMMKernelDispatcher(CellDispatcher, GroupedDispatcher):
     _cells = GROUPED_M
     _store = tune_store.TuneStore("grouped_gemm")
     _backends = {
-        BackendType.CK: BackendEntry(GROUPED_M.backend("ck", GroupedGEMMCKBackend)),
-        BackendType.HIPBLASLT: BackendEntry(
-            GROUPED_M.backend("hipblaslt", GroupedGEMMHipblasltBackend), autotune=False
-        ),
+        BackendType.CK: BackendEntry(GROUPED_M.backend("ck")),
+        # hipBLASLt waits for the stream to read the group lengths: no candidate of auto-tune
+        BackendType.HIPBLASLT: BackendEntry(GROUPED_M.backend("hipblaslt"), autotune=False),
         BackendType.FLYDSL: BackendEntry(GroupedGEMMFlyDSLBackend),
     }
     _cache = TuneCache(1024)
@@ -184,10 +190,9 @@ class GroupedGEMMVariableKKernelDispatcher(CellDispatcher, GroupedDispatcher):
     _cells = VARIABLE_K
     _store = tune_store.TuneStore("grouped_gemm_variable_k")
     _backends = {
-        BackendType.CK: BackendEntry(VARIABLE_K.backend("ck", GroupedGEMMVariableKCKBackend)),
-        BackendType.HIPBLASLT: BackendEntry(
-            VARIABLE_K.backend("hipblaslt", GroupedGEMMVariableKHipblasltBackend), autotune=False
-        ),
+        BackendType.CK: BackendEntry(VARIABLE_K.backend("ck")),
+        # hipBLASLt waits for the stream to read the group lengths: no candidate of auto-tune
+        BackendType.HIPBLASLT: BackendEntry(VARIABLE_K.backend("hipblaslt"), autotune=False),
         BackendType.FLYDSL: BackendEntry(GroupedGEMMVariableKFlyDSLBackend),
     }
     _cache = TuneCache(1024)

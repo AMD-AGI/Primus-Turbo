@@ -17,7 +17,8 @@ int64 ``[g + 1]`` on the same GPU, starts at 0 and does not decrease: group ``i`
 ``group_offs[i]`` to ``group_offs[i + 1]`` of ``a`` and of ``out``, without gaps. A group may be empty.
 ``group_offs[g]`` may be less than ``m``: what a kernel leaves in the rows of ``out`` past it is
 unspecified, and the public operator clears them. The lengths are known on the GPU only; a kernel
-does not synchronize to read them. It is enqueued on torch's current stream.
+does not synchronize to read them, except a library's that says so in its contract (it waits for the stream and reads
+them on the host, and cannot be captured in a graph). It is enqueued on torch's current stream.
 
 The forms of a call are ``TAKES``, the default of each field first. A Cell lists in ``takes`` of its manifest
 what it runs, refuses the rest with ``ValueError``, has the arguments for what it lists and no others, and is
