@@ -10,7 +10,8 @@ data only. This is the one place of the dispatch that names an architecture or a
 A Cell becomes a candidate of auto-tune, and can be pinned, by its directory alone. It becomes what a backend runs by
 default only by a line here, in a PR of its own. The fields are those of :class:`Defaults`; their keys are contracts:
 the names of the harnesses in ``kernels/gemm/_harness``, and those that have none: ``gemm_mxfp4`` (raw E8M0 scales),
-``gemm_mxfp4_preshuffled`` (scales and ``b`` already in AITER's layout) and ``gemm_mxfp6``.
+``gemm_mxfp4_preshuffled`` (scales and ``b`` already in AITER's layout) and ``gemm_mxfp6``. Where a library computes a
+contract right is not a choice, and is in ``kernels/gemm/libraries``.
 """
 
 import functools
@@ -19,7 +20,7 @@ from typing import Dict, FrozenSet, Mapping, NamedTuple, Optional, Tuple
 
 from primus_turbo.common.backend import BackendType
 
-__all__ = ["DefaultCell", "Defaults", "cell", "library", "of"]
+__all__ = ["DefaultCell", "Defaults", "cell", "of"]
 
 
 class DefaultCell(NamedTuple):
@@ -37,8 +38,6 @@ class Defaults(NamedTuple):
     backend: Mapping[str, BackendType]
     # (technology, contract) -> what the backend of that technology runs
     cells: Mapping[Tuple[str, str], DefaultCell] = {}
-    # contract -> the technologies that compute it right here with a kernel outside Cells
-    libraries: Mapping[str, FrozenSet[str]] = {}
     # contracts with one kernel here: a config's ``default_backend`` does not replace the default, and a call with
     # nothing pinned goes to the Cell without the dispatcher's steps
     single: FrozenSet[str] = frozenset()
@@ -60,13 +59,6 @@ BACKEND: Dict[str, BackendType] = {
     "gemm_mxfp4_preshuffled": BackendType.AITER,
     # AITER has the only MXFP6 GEMM
     "gemm_mxfp6": BackendType.AITER,
-}
-_FP8 = frozenset({"hipblaslt", "ck"})
-LIBRARIES: Dict[str, FrozenSet[str]] = {
-    "gemm": frozenset({"hipblaslt"}),
-    "gemm_fp8_tensorwise": _FP8,
-    "gemm_fp8_rowwise": frozenset({"ck"}),
-    "gemm_fp8_blockwise": frozenset({"ck"}),
 }
 
 
@@ -92,8 +84,7 @@ def of(arch: str) -> Defaults:
     except ModuleNotFoundError as e:
         if e.name != f"{__name__}.{arch}":
             raise
-        library = frozenset({"hipblaslt"})
-        return Defaults(BACKEND, libraries={**LIBRARIES, "gemm_mxfp8": library, "gemm_mxfp4": library})
+        return Defaults(BACKEND)
 
 
 @functools.lru_cache(maxsize=None)
@@ -103,8 +94,3 @@ def cell(arch: str, technology: str, contract: str) -> Optional[Tuple[str, bool]
     if found is None:
         return None
     return f"gemm/{found.name}" if "/" in found.name else f"gemm/{arch}/{found.name}", found.any_shape
-
-
-def library(arch: str, technology: str, contract: str) -> bool:
-    """Whether a technology computes a contract right on an architecture with a kernel outside Cells."""
-    return technology in of(arch).libraries.get(contract, ())

@@ -38,7 +38,7 @@ def get_gemm_logical_shape(
 def request_meta(
     a, trans_a, b, trans_b, out_dtype, trans_c, inplace_add_to_out=False, out=None, **kwargs
 ) -> tuple:
-    """The request metadata of a call (``_dispatch_cells.tensor_meta``): all that its words, the admission of its
+    """The request metadata of a call (``kernels._request.tensor_meta``): all that its words, the admission of its
     library and its keys read. The architecture leads, worked out from the GPU of ``a``."""
     a_meta = tensor_meta(a)
     device = a_meta[4]

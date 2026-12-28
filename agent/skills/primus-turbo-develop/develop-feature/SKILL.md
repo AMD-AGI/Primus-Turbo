@@ -44,8 +44,10 @@ The dense GEMM shows the pattern ([`pytorch/ops/gemm/README.md`](../../../../pri
 follows a call through it). `kernels/gemm/dispatch.py` has the entries that the operators call, which hand the
 request to `CellDispatcher.dispatch`, the one way to a kernel of every operator with Cells;
 `kernels/gemm/defaults/<arch>.py` the defaults, as data. A file per precision
-(`dispatch_bf16.py`, `dispatch_fp8.py`, ...) has one `KernelBackend` per backend with `can_handle` and `execute`, a
-`Cells` that words a call for the harness, and the dispatcher with its `_backends` and `make_key`. Every operator's
+(`dispatch_bf16.py`, `dispatch_fp8.py`, ...) has a `Cells` that words a call for the harness, and the dispatcher with
+its `_backends` and `make_key`; the backends of the libraries, one `KernelBackend` each with `TAKES`, `can_handle` and
+`execute`, are in `kernels/gemm/libraries/` (one module per library), and the words of a call in
+`kernels/gemm/contracts/`. Every operator's
 dispatch is `kernels/<operator>/dispatch*.py` the same way, and imports no front end. A Cell of a contract that a
 `Cells` words needs no change here.
 

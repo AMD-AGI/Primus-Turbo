@@ -195,6 +195,15 @@ The entries after this section are of `main`; the operators of the branch are in
   (`_dispatch_cells` imports them from there). `python -m primus_turbo.kernels check` takes `contracts/` and
   `libraries/` directories beside `_harness/` and `defaults/`, packages them, and holds them to the rule of the
   dispatch (no front end). A move: what runs is unchanged.
+- The libraries of the dense GEMM are a directory of their own, `kernels/gemm/libraries/`: one module per library with
+  its backends, moved from the dispatch files (`hipblaslt.py`: bf16 / fp16 / fp32, FP8 and MXFP4; `ck.py`: FP8;
+  `aiter.py`: MXFP4 and MXFP6, with what was `dispatch_aiter.py`), and in `__init__.py` where each computes which
+  contract right (`COMPUTES`, `computes()`: the `libraries` field, `LIBRARIES` and `library()` of the dense
+  `defaults/` move there; where a library computes a contract right is no choice) and the limits two libraries share
+  (the FP4 output bound, the FP8 dtypes of hipBLASLt and CK). `KernelBackend` is in `kernels/_library.py` (`_dispatch`
+  imports it from there), and MXFP4's `contract_of` in `contracts/_fp4.py`. `python -m primus_turbo.kernels check`
+  holds `contracts/`, `libraries/`, `_request.py` and `_library.py` to importing nothing of the choice of a kernel
+  (`_dispatch*`, `dispatch*.py`, `defaults/`). A move: what runs is unchanged.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

@@ -987,6 +987,55 @@ def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, import
     ]
 
 
+@pytest.mark.parametrize(
+    "name, line, imported",
+    [
+        (
+            "kernels/gemm/libraries/ck.py",
+            "from primus_turbo.kernels._dispatch import KernelBackend",
+            "primus_turbo.kernels._dispatch",
+        ),
+        (
+            "kernels/gemm/libraries/__init__.py",
+            "    from primus_turbo.kernels.gemm import defaults  # in a function too",
+            "primus_turbo.kernels.gemm.defaults",
+        ),
+        (
+            "kernels/gemm/contracts/_fp8.py",
+            "from ..dispatch_request import LAYOUT",
+            "primus_turbo.kernels.gemm.dispatch_request",
+        ),
+        ("kernels/_request.py", "from ._dispatch_cells import Call", "primus_turbo.kernels._dispatch_cells"),
+        (
+            "kernels/_library.py",
+            "import primus_turbo.kernels.grouped_gemm.dispatch",
+            "primus_turbo.kernels.grouped_gemm.dispatch",
+        ),
+    ],
+)
+def test_the_contracts_and_libraries_import_nothing_of_the_choice(tmp_path, name, line, imported):
+    """The Kernels side of an operator (a call as the kernels read it, its contracts, its libraries) says what a call
+    is and what a kernel takes, whoever chooses: it imports none of the dispatch's modules."""
+    make_cell(tmp_path)
+    allowed = (
+        "from primus_turbo.kernels._request import Call\n"
+        "from primus_turbo.kernels._library import KernelBackend\n"
+        "from primus_turbo.kernels.gemm.contracts._dense import LAYOUT\n"
+        "from . import computes\n"
+    )
+    _write(tmp_path, name, allowed)
+    assert kernels.check(tmp_path) == []
+    if name.startswith("kernels/gemm/"):  # an operator's directory: packaged with it
+        assert name in _cell.package_files(tmp_path)
+
+    body = f"def f():\n{line}\n" if line.startswith(" ") else f"{line}\n"
+    _write(tmp_path, name, body)
+    assert kernels.check(tmp_path) == [
+        f"{name}: imports {imported}: the contracts and the libraries of an operator import nothing of the choice of "
+        "a kernel (_dispatch*, dispatch*.py, defaults/)"
+    ]
+
+
 def test_the_defaults_of_an_operator_are_part_of_its_dispatch(tmp_path):
     make_cell(tmp_path)
     source = "from primus_turbo.kernels.gemm.defaults import Defaults\n"

@@ -9,6 +9,7 @@ gemm/<gfx ID>/<cell>/     # a Kernel Cell: manifest.yaml, src/, tests/, benchmar
 gemm/generic/<cell>/      # one whose source fits several architectures; the manifest names them
 gemm/_harness/            # the contracts the Cells implement and are judged by
 gemm/contracts/           # how the dispatch reads a call: its request metadata and its words, one module per family
+gemm/libraries/           # the libraries it launches (hipBLASLt, CK, AITER) and where each computes which contract
 gemm/dispatch*.py         # which kernel runs a call of turbo.ops: dispatch.py, then one file per precision
 gemm/defaults/<arch>.py   # what runs a call on that architecture when nobody asks for anything else
 ```

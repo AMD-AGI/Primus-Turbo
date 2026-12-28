@@ -23,9 +23,9 @@ from primus_turbo.common.mxfp6 import (
 )
 from primus_turbo.kernels._dispatch import TuneCache
 from primus_turbo.kernels.gemm import defaults, dispatch
-from primus_turbo.kernels.gemm import dispatch_aiter as aiter_gemm
 from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
 from primus_turbo.kernels.gemm.dispatch_fp6 import _validate_blobs
+from primus_turbo.kernels.gemm.libraries import aiter as aiter_gemm
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.pytorch.core.low_precision import (
@@ -317,7 +317,7 @@ def test_operand_blobs_a_launch_reads_stay_below_2gib(monkeypatch):
         return [torch.empty(x, dtype=torch.uint8, device="meta") for x in sizes]
 
     calls = _stub_backends(monkeypatch)
-    aiter, mx = fp6.GEMMFP6AITERBackend, ScalingGranularity.MX_BLOCKWISE
+    aiter, mx = aiter_gemm.GEMMFP6AITERBackend, ScalingGranularity.MX_BLOCKWISE
     # an output past 2 GiB is chunked; its A rows per chunk and B are small
     assert aiter.can_handle(m=98304, n=12288, k=3072)
     for m, n, k in ((256, 65536, 65536), (65536, 256, 65536)):  # B, then one row chunk of A, past 2 GiB
@@ -636,7 +636,7 @@ def _in_contract(m, n, k, blobs=None, bias=None, out=None, layout="aiter"):
 def test_the_contract_and_what_aiter_takes(monkeypatch):
     """K a multiple of 128 and buffers at any address, on gfx950 only; AITER reads its own layout."""
     _stub_backends(monkeypatch)
-    aiter = fp6.GEMMFP6AITERBackend
+    aiter = aiter_gemm.GEMMFP6AITERBackend
     for m, n, k in [
         (256, 256, 256),
         (256, 512, 1024),
@@ -731,7 +731,7 @@ def test_aiter_backend_splits_outputs_of_2gib_and_more(monkeypatch):
             out_.fill_(len(seen))
 
     monkeypatch.setattr(aiter_gemm, "get_aiter", lambda: _Aiter)
-    aiter = fp6.GEMMFP6AITERBackend
+    aiter = aiter_gemm.GEMMFP6AITERBackend
     kwargs = dict(a=a, a_scale=a_s, b=b, b_scale=b_s, m=m, n=n, k=k, out_dtype=torch.bfloat16)
     kwargs.update(granularity=ScalingGranularity.MX_BLOCKWISE)
     assert aiter.can_handle(**kwargs)
@@ -753,7 +753,7 @@ def test_aiter_backend_splits_outputs_of_2gib_and_more(monkeypatch):
 
 def test_aiter_is_the_only_backend_and_the_default():
     backends = fp6.GEMMFP6KernelDispatcher._backends
-    assert list(backends) == [AITER] and backends[AITER].impl is fp6.GEMMFP6AITERBackend
+    assert list(backends) == [AITER] and backends[AITER].impl is aiter_gemm.GEMMFP6AITERBackend
     assert defaults.of("gfx950").backend["gemm_mxfp6"] is AITER
 
 

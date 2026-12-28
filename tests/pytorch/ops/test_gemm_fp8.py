@@ -1146,7 +1146,7 @@ def test_ck_refuses_the_shapes_it_computes_wrong(dispatch_state, granularity):
     and auto-tune does not choose it."""
     if not build_ck() or is_gfx1250():
         pytest.skip("CK runs neither here nor in this build")
-    from primus_turbo.kernels.gemm.dispatch_fp8 import GEMMFP8CKBackend
+    from primus_turbo.kernels.gemm.libraries.ck import GEMMFP8CKBackend
 
     def takes(m, n, k, trans_a):
         # the FP8 format of the GPU: fnuz on gfx942, OCP from gfx950 on
@@ -1177,7 +1177,7 @@ def test_ck_refuses_tt_and_a_blockwise_n_off_its_blocks():
     is no multiple of 128."""
     if not build_ck() or is_gfx1250():
         pytest.skip("CK runs neither here nor in this build")
-    from primus_turbo.kernels.gemm.dispatch_fp8 import GEMMFP8CKBackend
+    from primus_turbo.kernels.gemm.libraries.ck import GEMMFP8CKBackend
 
     def takes(m, n, k, trans_a, trans_b, granularity):
         a = torch.empty((k, m) if trans_a else (m, k), dtype=float8_e4m3, device="cuda")

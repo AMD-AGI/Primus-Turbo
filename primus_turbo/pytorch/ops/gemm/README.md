@@ -35,7 +35,7 @@ kernels/gemm/dispatch.py       gemm                           the arguments by n
 kernels/gemm/dispatch.py       _run                           the default and the user's pin of the precision
 kernels/_dispatch_cells.py     CellDispatcher.dispatch        choose(...) gives a Choice, run(...) executes it
 kernels/_dispatch.py           AutoKernelDispatcher.run       records the Choice, then executes its implementation
-kernels/gemm/dispatch_bf16.py  GEMMHipBLASLtBackend.execute   the hipBLASLt launcher
+kernels/gemm/libraries/hipblaslt.py  GEMMHipBLASLtBackend.execute   the hipBLASLt launcher
 ```
 
 With a Kernel Cell chosen, the last line is `kernels/_dispatch_cells.py`, which calls the entry that the Cell's manifest

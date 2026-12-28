@@ -21,6 +21,7 @@ from primus_turbo.common.device import arch_of
 from primus_turbo.kernels import _dispatch_cells as dispatch_cells
 from primus_turbo.kernels.gemm import dispatch_bf16 as dispatch
 from primus_turbo.kernels.gemm.dispatch_bf16 import CELLS
+from primus_turbo.kernels.gemm.libraries.hipblaslt import GEMMHipBLASLtBackend
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -67,7 +68,7 @@ def ran(monkeypatch):
         return lambda *args, **kwargs: (ids.append(kernel_id), run(*args, **kwargs))[1]
 
     monkeypatch.setattr(dispatch_cells, "_entry", counted_entry)
-    for backend in (dispatch.GEMMHipBLASLtBackend,):  # the other backends run Cells: counted by their entries
+    for backend in (GEMMHipBLASLtBackend,):  # the other backends run Cells: counted by their entries
         execute = backend.execute
         monkeypatch.setattr(
             backend,
