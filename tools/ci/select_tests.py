@@ -92,7 +92,7 @@ def python_units(text):
                 name = (n.asname or n.name).split(".")[0]
                 found |= {f".{name}"} | ({name} if name not in n.name and name[0] != "_" else set())
             elif isinstance(n, (ast.Name, ast.FunctionDef, ast.ClassDef)):
-                found |= {getattr(n, "id", None) or n.name} - imported - set(dir(builtins))
+                found |= {getattr(n, "id", None) or n.name} - imported - {*dir(builtins), "__file__"}
         return found or {WHOLE}
 
     units = []
@@ -135,9 +135,12 @@ KEYWORDS += r"|short|signed|static|struct|template|typedef|typename|union|unsign
 def cpp_units(text):
     """The top-level declarations, which clang-format starts in the first column, and the registrations."""
     text = re.sub(rf"//[^\n]*|/\*.*?\*/|({LITERAL})", lambda m: m[1] or " ", text, flags=re.S)
-    text = re.sub(r"\\\n|^\s*#\s*(include|pragma|undef).*|^using namespace.*", " ", text, flags=re.M)
+    # These lines define no name. As nothing mentions "#", a change of them alone runs the whole suite.
+    unnamed = r"^[ \t]*#\s*(?:include|pragma|undef).*|^using namespace.*"
+    units = [Unit(" ".join(line.split()), {"#"}) for line in re.findall(unnamed, text, re.M)]
+    text = re.sub(rf"\\\n|{unnamed}", " ", text, flags=re.M)
     conditions = re.findall(r"^\s*#\s*(?:if|el).*", text, re.M)
-    units = [Unit(line, {WHOLE}, re.findall(WORD, line)) for line in conditions]
+    units += [Unit(line, {WHOLE}, re.findall(WORD, line)) for line in conditions]
     opening = r'^(inline )?namespace\b[^;{]*\{|^extern "C" \{|^(TORCH_\w+|PYBIND11_MODULE)\(.*\{$'
     text = re.sub(rf"^\s*#(?!\s*define).*|{opening}", ";", text, flags=re.M)
     text = re.sub(r"^\s*(#.*)", r"\1;", text, flags=re.M)

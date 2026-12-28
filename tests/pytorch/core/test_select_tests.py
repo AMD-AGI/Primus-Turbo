@@ -207,7 +207,10 @@ def edit(name, old, new):
         (edit(HELPER, "'''Moves x.'''", "'''Moves x\n    around.'''"), set()),
         # A statement that changes a variable, and one that may do anything.
         (edit(f"{KERNELS}/gemm_kernel.py", "a=1", "a=2"), {"gemm"}),
-        ({HELPER: TREE[HELPER] + "import sys\nsys.path.insert(0, '')\n"}, {"attention", "gemm", "layouts"}),
+        (
+            {HELPER: TREE[HELPER] + "import sys\nsys.path.insert(0, __file__)\n"},
+            {"attention", "gemm", "layouts"},
+        ),
         # Environment variables: the readers of the one that changed.
         (edit(ENVS, "lambda: 1", "lambda: 2"), {"attention"}),
         (edit(ENVS, "lambda: name", "lambda: name * 2"), {"gemm"}),
@@ -262,6 +265,7 @@ def test_changes_add_up(change):
         {"tools/ci/run_pytest.py": ""},
         {"primus_turbo/kernels/gemm/manifest.yaml": ""},
         {"csrc/kernels/mla/k_delta.hip": ""},
+        edit("csrc/kernels/fp4.cu", "namespace turbo {\n", "#include <hip.h>\nnamespace turbo {\n"),
         edit(CONFTEST, "(config): pass", "(config): return 1"),  # a hook
         edit(CONFTEST, "envs.reset_cache()", "envs.reset_cache(1)"),  # an autouse fixture
         edit(ENVS, "def reset_cache(): pass", "def reset_cache(): return 1"),  # which uses this
