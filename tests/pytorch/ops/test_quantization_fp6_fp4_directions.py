@@ -23,9 +23,10 @@ import pytest
 import torch
 
 from primus_turbo.common.mxfp6 import MXFP6_LAYOUTS, mxfp6_data_region, mxfp6_pack_sizes
-from primus_turbo.kernels.gemm import defaults, dispatch
-from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
-from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
+from primus_turbo.dispatch.gemm import _fp4 as fp4
+from primus_turbo.dispatch.gemm import _fp6 as fp6
+from primus_turbo.dispatch.gemm import api as dispatch
+from primus_turbo.dispatch.gemm import policies
 from primus_turbo.pytorch.core import low_precision
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
@@ -158,7 +159,7 @@ def test_fp4_layout_runs_on_the_mxfp4_gemm(monkeypatch):
         torch.bfloat16,
         ScalingGranularity.MX_BLOCKWISE,
     )
-    assert defaults.of("gfx950").backend[fp4.contract_of(False)] is BackendType.HIPBLASLT
+    assert policies.of("gfx950").backend[fp4.contract_of(False)] is BackendType.HIPBLASLT
     assert torch.equal(got, (2.0 + bias).expand(m, n))
     out = torch.full((m, n), float("nan"), dtype=torch.bfloat16)
     _gemm_fp6_out(a, a_s, b, b_s, out, m, n, k, _GRAN, bias, False, "fp4")

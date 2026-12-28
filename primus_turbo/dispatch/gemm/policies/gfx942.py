@@ -6,7 +6,7 @@
 
 """The defaults of the dense GEMM on gfx942."""
 
-from primus_turbo.kernels.gemm.defaults import BACKEND, Defaults, triton_cells
+from primus_turbo.dispatch.gemm.policies import BACKEND, Defaults, triton_cells
 
 DEFAULTS = Defaults(
     backend=BACKEND,

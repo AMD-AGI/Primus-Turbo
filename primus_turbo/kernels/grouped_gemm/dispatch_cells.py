@@ -16,7 +16,7 @@ import torch
 
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
-from primus_turbo.kernels._dispatch_cells import (
+from primus_turbo.dispatch._cells import (
     Call,
     Cells,
     dtype_name,

@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The operators' choice of a kernel for low-precision operands (``kernels/gemm/dispatch.py``, ``dispatch_fp8.py``,
+"""The operators' choice of a kernel for low-precision operands (``dispatch/gemm/api.py``, ``_fp8.py``,
 ``dispatch_fp4.py``, ``kernels/grouped_gemm/dispatch_fp8.py``): the defaults per architecture, what a tuned choice may serve,
 how an MXFP8 grouped call reads in the words of its harnesses, and what the kernel that runs a call takes, a Cell's or a
 library's."""
@@ -15,12 +15,12 @@ import torch
 from primus_turbo.common.backend import BackendChoice
 from primus_turbo.common.device import build_ck, is_gfx1250
 from primus_turbo.common.operand_format import mx
-from primus_turbo.kernels import _dispatch_cells
-from primus_turbo.kernels.gemm import dispatch
-from primus_turbo.kernels.gemm import dispatch_bf16 as bf16
-from primus_turbo.kernels.gemm import dispatch_fp4 as fp4
-from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
-from primus_turbo.kernels.gemm import dispatch_fp8 as fp8
+from primus_turbo.dispatch import _cells as _dispatch_cells
+from primus_turbo.dispatch.gemm import _bf16 as bf16
+from primus_turbo.dispatch.gemm import _fp4 as fp4
+from primus_turbo.dispatch.gemm import _fp6 as fp6
+from primus_turbo.dispatch.gemm import _fp8 as fp8
+from primus_turbo.dispatch.gemm import api as dispatch
 from primus_turbo.kernels.gemm.contracts import _fp8 as fp8_contract
 from primus_turbo.kernels.gemm.libraries import aiter as aiter_lib
 from primus_turbo.kernels.gemm.libraries import ck as ck_lib

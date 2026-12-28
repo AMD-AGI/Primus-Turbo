@@ -8,7 +8,7 @@
 auto-tuned winner, else the default, else the first backend that takes the call. ``choose`` decides it, as a
 :class:`Choice` that also says why; ``run`` records the choice for ``dispatch_report()`` and executes it;
 ``dispatch`` does both. The backends of an operator and the rules of its own are in
-``primus_turbo/kernels/<operator>/dispatch*.py``.
+``primus_turbo/dispatch/<operator>/`` (the grouped GEMM's: ``primus_turbo/kernels/grouped_gemm/dispatch*.py``).
 
 This module imports torch; ``primus_turbo.kernels`` does not import it."""
 
@@ -31,11 +31,11 @@ from typing import Any, Dict, Hashable, List, NamedTuple, Optional, Tuple, Type
 import torch
 
 import primus_turbo.common.envs as envs
+import primus_turbo.dispatch._tune_store as tune_store
 
 # Not ``from primus_turbo.kernels import``: the FlyDSL launch cache hashes what a kernel imports, and the package
 # reads every Cell by path.
 import primus_turbo.kernels._gpu_lease as _gpu_lease
-import primus_turbo.kernels._tune_store as tune_store
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager
 from primus_turbo.common.logger import logger
 from primus_turbo.kernels._library import KernelBackend

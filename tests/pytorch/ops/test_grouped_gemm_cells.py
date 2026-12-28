@@ -6,7 +6,7 @@
 
 """The Kernel Cells of the variable-K grouped GEMM in its dispatch (``kernels/grouped_gemm/dispatch_cells.py``):
 how a call reads in the words of the harness, and the ways to choose a kernel that every operator with
-``kernels/_dispatch_cells.py`` has: pinned by its ID, or found by auto-tune with the winners kept on disk. The last
+``dispatch/_cells.py`` has: pinned by its ID, or found by auto-tune with the winners kept on disk. The last
 test is what the shared code is for: a new Cell joins by its directory alone."""
 
 import json
@@ -22,7 +22,7 @@ import yaml
 
 import primus_turbo
 from primus_turbo import kernels
-from primus_turbo.kernels import _dispatch_cells as dispatch_cells
+from primus_turbo.dispatch import _cells as dispatch_cells
 from primus_turbo.kernels import _records as records
 from primus_turbo.kernels._cell import form_name
 from primus_turbo.kernels.grouped_gemm import dispatch

@@ -14,10 +14,10 @@ import pytest
 import torch
 
 import primus_turbo.pytorch as turbo
-from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.kernels import _tune_store as tune_store
-from primus_turbo.kernels.gemm.dispatch_bf16 import GEMMKernelDispatcher
-from primus_turbo.kernels.gemm.dispatch_fp8 import GEMMFP8KernelDispatcher
+from primus_turbo.dispatch import _cells as dispatch_cells
+from primus_turbo.dispatch import _tune_store as tune_store
+from primus_turbo.dispatch.gemm._bf16 import GEMMKernelDispatcher
+from primus_turbo.dispatch.gemm._fp8 import GEMMFP8KernelDispatcher
 from primus_turbo.kernels.grouped_gemm.dispatch import GroupedGEMMKernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,

@@ -15,14 +15,18 @@ primus_turbo/
   jax/                              the JAX front end
     lax/  primitive/  core/         public functions and JAX primitives
     bindings/                       C++: the FFI handlers
-  kernels/                          Kernel Cells and the tools that read them
-    _dispatch.py, _dispatch_cells.py  how a kernel is chosen, tuned and reported, for every operator
+  dispatch/                         which kernel runs a call, for every front end (Ops); imports no front end
+    _select.py, _cells.py           how a kernel is chosen, tuned and reported, for every operator
+    _tune_store.py                  auto-tune's winners on disk
+    gemm/api.py                     the dense GEMM's entries; gemm/_<family>.py its dispatchers
+    gemm/policies/<arch>.py         what runs a call when nobody asks: data, one file per architecture
+  kernels/                          Kernel Cells and the tools that read them; imports nothing of dispatch/
     _request.py                     a call as the kernels read it: request metadata, Call
     _library.py                     KernelBackend: the interface of a kernel outside Cells
     <operator>/contracts/           how the dispatch reads a call: its metadata and its words (the dense GEMM so far)
     <operator>/libraries/           the libraries it launches and where each computes which contract (dense GEMM)
-    <operator>/dispatch*.py         which kernel runs a call of the operator: pins, auto-tune, fallback
-    <operator>/defaults/<arch>.py   what runs a call when nobody asks: data, one file per architecture
+    grouped_gemm/dispatch*.py       the grouped GEMM's dispatch, until it moves to dispatch/ as the dense GEMM's did
+    grouped_gemm/defaults/<arch>.py its defaults, the same
     <operator>/_harness/            what correct means and how time is measured, per call signature
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
@@ -41,7 +45,7 @@ Every source file has one owner, and it is changed in its owner's directory:
 | a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
 | source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
 | registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
-| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator: `kernels/<operator>/dispatch*.py`, with its defaults as data in `kernels/<operator>/defaults/<arch>.py` (the dense and the grouped GEMM so far) |
+| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator's dispatch: `dispatch/<operator>/`, with its defaults as data in `dispatch/<operator>/policies/<arch>.py` (the dense GEMM; the grouped GEMM's is still `kernels/grouped_gemm/dispatch*.py` and `defaults/`) |
 | the public API, autograd, what a gradient is written to | the front end: `pytorch/ops`, `pytorch/modules`, `jax/lax` |
 
 There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,
@@ -142,7 +146,7 @@ The backward goes the same way: the gradient of `a` to `bf16_nn_grouped_m_flydsl
 and `PRIMUS_TURBO_DISPATCH_REPORT` says so. The dense GEMM is followed the same way, with auto-tune and pinned
 Cells, in [`pytorch/ops/gemm/README.md`](../primus_turbo/pytorch/ops/gemm/README.md).
 
-**How Cells are chosen is written once**, in [`_dispatch_cells.py`](../primus_turbo/kernels/_dispatch_cells.py):
+**How Cells are chosen is written once**, in [`dispatch/_cells.py`](../primus_turbo/dispatch/_cells.py):
 which Cells compete, a pin by kernel ID, the reason for a refusal, the winners on disk. An
 operator adds a `Cells` that says how one of its calls reads in the words of the harness, and names no Cell
 there. The dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the grouped GEMM (bf16, fp16, MXFP8) are on it: a new
@@ -165,7 +169,7 @@ The two sides of that call divide the work, and neither knows the other's part:
 So a new variable-K Cell changes `kernels/grouped_gemm/` only, and a new rule for merging or owning
 `main_grad` changes `pytorch/ops` only. MXFP8 operands are quantized before the call, pre-quantized weights in the
 public API included, so the front end asks the operator first which format its kernels read (`mxfp8_operand_format`
-of `kernels/gemm/dispatch.py` and `kernels/grouped_gemm/dispatch_fp8.py`, from the manifest of the Cell, or the
+of `dispatch/gemm/api.py` and `kernels/grouped_gemm/dispatch_fp8.py`, from the manifest of the Cell, or the
 `TAKES` of the library, that runs the call) and quantizes into it; the recipes of `block16` are `mx1250_recipes` in
 `pytorch/ops/utils.py`. `mx_wgrad_accum_supported`, which frameworks ask before they let the weight gradient be added
 into `main_grad`, is answered the same way (`adds_mx_into`), on every GPU. The quantizers follow the same split:

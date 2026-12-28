@@ -41,15 +41,25 @@ if not ON_GPU:
 import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.common.backend import BackendType, GlobalBackendManager, PrecisionType
-from primus_turbo.kernels._dispatch import dispatch_report, reset_dispatch_report
+from primus_turbo.dispatch._select import dispatch_report, reset_dispatch_report
 from primus_turbo.kernels.gemm._harness import gemm as harness
-from primus_turbo.kernels.gemm import dispatch
-from primus_turbo.kernels.gemm.dispatch_bf16 import GEMMKernelDispatcher as D
+from primus_turbo.dispatch.gemm import api as dispatch
+from primus_turbo.dispatch.gemm._bf16 import GEMMKernelDispatcher as D
 
 class OnGPU(torch.Tensor):
     # An operand in host memory that says it is on GPU 0.
     is_cuda, device = True, torch.device("cuda", 0)
     get_device = lambda self: 0
+
+def gpu_like(t):
+    # A copy at a multiple of 256 bytes, as a GPU allocation starts: the alignment of an operand is part of the
+    # request metadata, and host memory gives less, which would make each call a kind of its own.
+    size = t.numel() * t.element_size()
+    raw = torch.empty(size + 256, dtype=torch.uint8)
+    start = -raw.data_ptr() % 256
+    copy = raw[start : start + size].view(t.dtype).view(t.shape)
+    copy.copy_(t)
+    return copy.as_subclass(OnGPU)
 
 TIMES, timed = {}, []
 
@@ -78,7 +88,7 @@ def call(m, n=256):
         seen.update({name: row.get(name) for name in ("kernel", "backend", "source")})
         seen["tune"] = next(iter(row.get("tune", {None: 1})))  # one call, so one way
     else:
-        a, b = a.as_subclass(OnGPU), b.as_subclass(OnGPU)
+        a, b = gpu_like(a), gpu_like(b)
         choice = dispatch.gemm(a, False, b, True, torch.bfloat16)
         seen.update(kernel=choice.kernel, backend=choice.backend, source=choice.source.value, tune=choice.tune)
     return {**seen, "timed": sorted(timed)}

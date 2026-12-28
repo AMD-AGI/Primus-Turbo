@@ -1,6 +1,6 @@
 ---
 name: develop-feature
-description: Change a public Primus-Turbo operator - its Python API and autograd (pytorch/ops), its choice of a kernel (kernels/gemm/dispatch.py, kernels/<operator>/dispatch), a framework binding (pytorch/bindings, jax/bindings), or a module - and wire a Kernel Cell into production. Kernels themselves are Kernel Cells and follow kernel-develop. Use when the task is the operator around a kernel, not the kernel.
+description: Change a public Primus-Turbo operator - its Python API and autograd (pytorch/ops), its choice of a kernel (dispatch/gemm/api.py, kernels/<operator>/dispatch), a framework binding (pytorch/bindings, jax/bindings), or a module - and wire a Kernel Cell into production. Kernels themselves are Kernel Cells and follow kernel-develop. Use when the task is the operator around a kernel, not the kernel.
 ---
 
 # Changing an Operator in Primus-Turbo
@@ -13,7 +13,7 @@ what surrounds it.
 
 ```
 1. The math or speed of a kernel            → its Cell (kernel-develop), nothing here.
-2. Which kernel runs a call, or when         → dense GEMM: kernels/gemm/dispatch.py; else kernels/<operator>/dispatch*.py
+2. Which kernel runs a call, or when         → dense GEMM: dispatch/gemm/api.py; else kernels/<operator>/dispatch*.py
 3. Arguments, autograd, quantization flow    → pytorch/ops/<operator>.py
 4. A native binding or a library launcher    → pytorch/bindings, jax/bindings, common/hip  (rebuild)
 5. A layer for model code                    → pytorch/modules
@@ -41,14 +41,14 @@ torch.compile traces it as one node and the kernel is chosen when the node runs.
 ## The dispatch: which kernel runs a call
 
 The dense GEMM shows the pattern ([`pytorch/ops/gemm/README.md`](../../../../primus_turbo/pytorch/ops/gemm/README.md)
-follows a call through it). `kernels/gemm/dispatch.py` has the entries that the operators call, which hand the
-request to `CellDispatcher.dispatch`, the one way to a kernel of every operator with Cells;
-`kernels/gemm/defaults/<arch>.py` the defaults, as data. A file per precision
-(`dispatch_bf16.py`, `dispatch_fp8.py`, ...) has a `Cells` that words a call for the harness, and the dispatcher with
+follows a call through it). `primus_turbo/dispatch/gemm/api.py` has the entries that the operators call, which hand
+the request to `CellDispatcher.dispatch` (`dispatch/_cells.py`), the one way to a kernel of every operator with Cells;
+`dispatch/gemm/policies/<arch>.py` the defaults, as data. A module per precision
+(`_bf16.py`, `_fp8.py`, ...) has a `Cells` that words a call for the harness, and the dispatcher with
 its `_backends` and `make_key`; the backends of the libraries, one `KernelBackend` each with `TAKES`, `can_handle` and
 `execute`, are in `kernels/gemm/libraries/` (one module per library), and the words of a call in
-`kernels/gemm/contracts/`. Every operator's
-dispatch is `kernels/<operator>/dispatch*.py` the same way, and imports no front end. A Cell of a contract that a
+`kernels/gemm/contracts/`, neither of which imports the dispatch. The grouped GEMM's dispatch is still
+`kernels/grouped_gemm/dispatch*.py`, the same way. A dispatch imports no front end. A Cell of a contract that a
 `Cells` words needs no change here.
 
 - `can_handle` returns `False`, never raises, for what the backend does not take. For a backend

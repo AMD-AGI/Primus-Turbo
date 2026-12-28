@@ -10,9 +10,10 @@ gemm/generic/<cell>/      # one whose source fits several architectures; the man
 gemm/_harness/            # the contracts the Cells implement and are judged by
 gemm/contracts/           # how the dispatch reads a call: its request metadata and its words, one module per family
 gemm/libraries/           # the libraries it launches (hipBLASLt, CK, AITER) and where each computes which contract
-gemm/dispatch*.py         # which kernel runs a call of turbo.ops: dispatch.py, then one file per precision
-gemm/defaults/<arch>.py   # what runs a call on that architecture when nobody asks for anything else
 ```
+
+Which kernel runs a call of `turbo.ops` is the dispatch's, in `primus_turbo/dispatch/gemm/`: `api.py`, one module per
+precision, and `policies/<arch>.py`, what runs a call on that architecture when nobody asks for anything else.
 
 `python -m primus_turbo.kernels list --operator gemm [--arch gfx950]` prints the Cells. **Copy from the one closest to
 yours** in technology, precision and layout.

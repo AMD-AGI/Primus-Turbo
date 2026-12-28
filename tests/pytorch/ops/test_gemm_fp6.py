@@ -21,10 +21,11 @@ from primus_turbo.common.mxfp6 import (
     mxfp6_pack_sizes,
     tag_mxfp6_pack,
 )
-from primus_turbo.kernels._dispatch import TuneCache
-from primus_turbo.kernels.gemm import defaults, dispatch
-from primus_turbo.kernels.gemm import dispatch_fp6 as fp6
-from primus_turbo.kernels.gemm.dispatch_fp6 import _validate_blobs
+from primus_turbo.dispatch._select import TuneCache
+from primus_turbo.dispatch.gemm import _fp6 as fp6
+from primus_turbo.dispatch.gemm import api as dispatch
+from primus_turbo.dispatch.gemm import policies
+from primus_turbo.dispatch.gemm._fp6 import _validate_blobs
 from primus_turbo.kernels.gemm.libraries import aiter as aiter_gemm
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType
@@ -754,7 +755,7 @@ def test_aiter_backend_splits_outputs_of_2gib_and_more(monkeypatch):
 def test_aiter_is_the_only_backend_and_the_default():
     backends = fp6.GEMMFP6KernelDispatcher._backends
     assert list(backends) == [AITER] and backends[AITER].impl is aiter_gemm.GEMMFP6AITERBackend
-    assert defaults.of("gfx950").backend["gemm_mxfp6"] is AITER
+    assert policies.of("gfx950").backend["gemm_mxfp6"] is AITER
 
 
 @pytest.mark.parametrize("m,n,k", [(98304, 12288, 3072)])

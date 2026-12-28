@@ -8,7 +8,7 @@
 
 ``autograd.py`` has the bf16 / fp16 / fp32 operator. The FP8, FP6 and FP4 operators, with their quantization, are
 ``ops/gemm_fp8.py``, ``gemm_fp6.py`` and ``gemm_fp4.py``. Which kernel runs a call, of any precision, is the operator's
-dispatch, ``primus_turbo/kernels/gemm/dispatch.py``.
+dispatch, ``primus_turbo/dispatch/gemm/api.py``.
 
 ``primus_turbo.pytorch.ops.gemm`` is this package to an import statement and the function to attribute access
 (``turbo.ops.gemm(...)``), because ``ops/__init__.py`` exports the function under the package's name. So take a module

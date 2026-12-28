@@ -5,7 +5,7 @@
 ###############################################################################
 
 """The FP8 GEMM (tensorwise, rowwise, blockwise and MXFP8 scales): how a call reads in the words of the Kernel Cells'
-harnesses, the backends, and the dispatcher that has them. ``dispatch.py`` chooses among them. A new Cell needs no
+harnesses, the backends, and the dispatcher that has them. ``api.py`` chooses among them. A new Cell needs no
 change here (``primus_turbo/kernels/gemm/README.md``).
 
 The operands come quantized, as codes and inverse scales. The shape of the scales, not only the shape of the operands,
@@ -18,9 +18,10 @@ import torch
 
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
-from primus_turbo.kernels._dispatch import BackendEntry, TuneCache
-from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, dtype_name
-from primus_turbo.kernels.gemm import defaults
+from primus_turbo.dispatch._cells import Call, CellDispatcher, dtype_name
+from primus_turbo.dispatch._select import BackendEntry, TuneCache
+from primus_turbo.dispatch.gemm import policies
+from primus_turbo.dispatch.gemm._cells import GEMMCells
 from primus_turbo.kernels.gemm.contracts._fp8 import (
     _FORMS,
     _PRECISION,
@@ -29,7 +30,6 @@ from primus_turbo.kernels.gemm.contracts._fp8 import (
     contract_of,
     request_meta,
 )
-from primus_turbo.kernels.gemm.dispatch_request import GEMMCells
 from primus_turbo.kernels.gemm.libraries.ck import GEMMFP8CKBackend
 from primus_turbo.kernels.gemm.libraries.hipblaslt import GEMMFP8HipBLASLtBackend
 
@@ -38,7 +38,7 @@ __all__ = ["CELLS", "CONTRACT", "GEMMFP8KernelDispatcher", "contract_of", "prefe
 
 def prefers_nt() -> bool:
     """Whether the gradients of an NT product are better computed as NT products of transposed operands."""
-    return defaults.of(arch_of(torch.cuda.current_device())).gradients_as_nt
+    return policies.of(arch_of(torch.cuda.current_device())).gradients_as_nt
 
 
 class _GEMMFP8Cells(GEMMCells):
@@ -133,7 +133,7 @@ class GEMMFP8KernelDispatcher(CellDispatcher):
     keeps the winner in this process, and with a backend pinned times that backend's implementations alone."""
 
     _cells = CELLS
-    # Each backend offers the Kernel Cells of its technology before its own kernel, as in dispatch_bf16.py. TURBO is the
+    # Each backend offers the Kernel Cells of its technology before its own kernel, as in _bf16.py. TURBO is the
     # hand-tuned HIP Cells, and like TRITON and FLYDSL it is Cells only.
     _backends = {
         BackendType.TURBO: BackendEntry(CELLS.backend("hip")),

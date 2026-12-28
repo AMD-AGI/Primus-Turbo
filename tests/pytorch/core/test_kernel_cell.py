@@ -996,6 +996,16 @@ def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, import
             "primus_turbo.kernels._dispatch",
         ),
         (
+            "kernels/gemm/libraries/hipblaslt.py",
+            "from primus_turbo.dispatch._select import BackendEntry",
+            "primus_turbo.dispatch._select",
+        ),
+        (
+            "kernels/gemm/contracts/_dense.py",
+            "from primus_turbo.dispatch.gemm import api",
+            "primus_turbo.dispatch.gemm",
+        ),
+        (
             "kernels/gemm/libraries/__init__.py",
             "    from primus_turbo.kernels.gemm import defaults  # in a function too",
             "primus_turbo.kernels.gemm.defaults",
@@ -1032,7 +1042,21 @@ def test_the_contracts_and_libraries_import_nothing_of_the_choice(tmp_path, name
     _write(tmp_path, name, body)
     assert kernels.check(tmp_path) == [
         f"{name}: imports {imported}: the contracts and the libraries of an operator import nothing of the choice of "
-        "a kernel (_dispatch*, dispatch*.py, defaults/)"
+        "a kernel (primus_turbo.dispatch, _dispatch*, dispatch*.py, defaults/)"
+    ]
+
+
+@pytest.mark.parametrize(
+    "name", ["dispatch/_select.py", "dispatch/gemm/api.py", "dispatch/gemm/policies/gfx950.py"]
+)
+def test_the_ops_package_imports_no_front_end(tmp_path, name):
+    """``primus_turbo/dispatch`` chooses the kernel of a call for every front end, and imports none of them."""
+    make_cell(tmp_path)
+    _write(tmp_path, name, "from primus_turbo.kernels.gemm.contracts._dense import LAYOUT\n")
+    assert kernels.check(tmp_path) == []
+    _write(tmp_path, name, "from primus_turbo.pytorch.core.backend import BackendType\n")
+    assert kernels.check(tmp_path) == [
+        f"{name}: imports primus_turbo.pytorch.core.backend: an operator's dispatch imports no front end"
     ]
 
 

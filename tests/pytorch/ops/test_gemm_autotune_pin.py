@@ -18,9 +18,9 @@ import torch
 import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
 from primus_turbo.common.device import arch_of
-from primus_turbo.kernels import _dispatch_cells as dispatch_cells
-from primus_turbo.kernels.gemm import dispatch_bf16 as dispatch
-from primus_turbo.kernels.gemm.dispatch_bf16 import CELLS
+from primus_turbo.dispatch import _cells as dispatch_cells
+from primus_turbo.dispatch.gemm import _bf16 as dispatch
+from primus_turbo.dispatch.gemm._bf16 import CELLS
 from primus_turbo.kernels.gemm.libraries.hipblaslt import GEMMHipBLASLtBackend
 from primus_turbo.pytorch.core.backend import (
     BackendType,

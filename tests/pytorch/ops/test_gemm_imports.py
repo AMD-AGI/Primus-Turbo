@@ -33,8 +33,8 @@ import importlib, pickle
 import primus_turbo.pytorch as turbo
 from primus_turbo.pytorch.ops import gemm as from_ops
 from primus_turbo.pytorch.ops.gemm import GemmFunction, gemm, gemm_accum_impl, gemm_impl, gemm_impl_meta
-from primus_turbo.kernels.gemm import dispatch
-from primus_turbo.kernels.gemm.dispatch_bf16 import GEMMKernelDispatcher
+from primus_turbo.dispatch.gemm import api as dispatch
+from primus_turbo.dispatch.gemm._bf16 import GEMMKernelDispatcher
 import primus_turbo.pytorch.ops.gemm as by_attribute
 
 assert isinstance(gemm, types.FunctionType) and gemm.__name__ == "gemm"
@@ -73,16 +73,10 @@ def _run(code):
         f"from {_GEMM} import autograd",
         f"import {_GEMM}.autograd",
         *(
-            f"import primus_turbo.kernels.gemm.{name}"
-            for name in (
-                "dispatch",
-                "dispatch_request",
-                "dispatch_bf16",
-                "dispatch_fp8",
-                "dispatch_fp6",
-                "dispatch_fp4",
-            )
+            f"import primus_turbo.dispatch.gemm.{name}"
+            for name in ("api", "_cells", "_bf16", "_fp8", "_fp6", "_fp4", "policies")
         ),
+        "import primus_turbo.kernels.gemm.libraries.hipblaslt",
         "import primus_turbo.pytorch.ops.utils",
         "from primus_turbo.pytorch.ops.gemm_fp8 import gemm_fp8",
         "from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6",
@@ -98,10 +92,10 @@ def test_the_function_and_the_package_whatever_is_imported_first(first):
 def test_the_kernels_side_does_not_load_the_pytorch_front_end():
     """The operators' dispatch, and what JAX and the harnesses share with them, are below ``primus_turbo.pytorch``."""
     modules = [
-        "kernels._dispatch",
-        "kernels._dispatch_cells",
+        "dispatch._select",
+        "dispatch._cells",
+        "dispatch.gemm.api",
         "kernels.gemm._harness.gemm",
-        "kernels.gemm.dispatch",
         "kernels.gemm.libraries.aiter",
         "kernels.gemm.libraries.ck",
         "kernels.gemm.libraries.hipblaslt",

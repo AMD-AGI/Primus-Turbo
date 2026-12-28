@@ -22,8 +22,10 @@ are properties of a Cell, never directories.
 
 ```text
 kernels/<operator>/README.md            # scope, how to find its Cells, their contract
-kernels/_dispatch.py                    # which kernel runs a call: pins, auto-tune, default, fallback, the report
-kernels/_dispatch_cells.py              # how Cells compete in it, the same for every operator that joins
+kernels/_request.py                     # a call as the kernels read it: request metadata, Call
+kernels/_library.py                     # KernelBackend: the interface of a kernel outside Cells
+kernels/<operator>/contracts/           # what a call is: its metadata and its words (the dense GEMM so far)
+kernels/<operator>/libraries/           # the libraries it launches and where each computes which contract
 kernels/<operator>/_harness/<name>.py   # the contracts its Cells implement: layouts, reference, bounds, timing
 kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for source that fits several
   manifest.yaml     # what the Cell is and claims
@@ -81,11 +83,12 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    of the user, auto-tune, the default backend, the fallback. It says what a kernel takes and what it
    did (whether it stored into `out` or added to it). What is differentiated, saved, accumulated or returned
    is not its business, and the code whose business that is names no Cell. A new Cell is a candidate; it
-   becomes the default of its operator only in a change of the dispatch that says so. Every operator's
-   dispatch is `kernels/<operator>/dispatch*.py`, with its defaults as data in `kernels/<operator>/defaults/`
-   where it has them; one operator may hand a call to another's dispatch (one group of a grouped GEMM is a
-   dense GEMM). What is under `kernels/` imports no front end, except a benchmark for its baselines; `check`
-   holds the dispatch and defaults files to it.
+   becomes the default of its operator only in a change of the dispatch that says so. The dispatch is
+   `primus_turbo/dispatch/` (`_select.py`, `_cells.py`; the dense GEMM's `gemm/api.py`, with its defaults as data
+   in `gemm/policies/`); the grouped GEMM's is still `kernels/grouped_gemm/dispatch*.py` and `defaults/`. One
+   operator may hand a call to another's dispatch (one group of a grouped GEMM is a dense GEMM). What is under
+   `kernels/` imports no front end, except a benchmark for its baselines, and its contracts and libraries import
+   nothing of the dispatch; `check` holds them, and the dispatch, to it.
 9. **No hidden work or state.** Importing compiles, allocates and initializes nothing. State between
    calls is an explicit context that the caller creates and releases.
 10. **Isolated PRs.** One Cell per PR: no other Cell, dispatcher, build or public API on the side.

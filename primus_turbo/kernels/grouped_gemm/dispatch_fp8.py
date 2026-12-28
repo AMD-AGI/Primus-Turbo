@@ -27,14 +27,14 @@ from primus_turbo.common.device import arch_of, build_ck
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, float8_e5m2
 from primus_turbo.common.operand_format import mx
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
-from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache, written_buffer_key
-from primus_turbo.kernels._dispatch_cells import (
+from primus_turbo.dispatch._cells import (
     Call,
     CellDispatcher,
     adds_into,
     dtype_name,
     operand_formats,
 )
+from primus_turbo.dispatch._select import BackendEntry, KernelBackend, TuneCache, written_buffer_key
 from primus_turbo.kernels.grouped_gemm import defaults
 from primus_turbo.kernels.grouped_gemm.dispatch import (
     HIPBLASLT_WAITS,

@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The MXFP4 GEMM: its two backends, hipBLASLt and AITER, and the dispatcher that has them. ``dispatch.py`` chooses.
+"""The MXFP4 GEMM: its two backends, hipBLASLt and AITER, and the dispatcher that has them. ``api.py`` chooses.
 
 The operands come quantized, as packed codes and E8M0 inverse scales, raw or already in AITER's layout
 (``preshuffled``), two contracts (:func:`contract_of`). There is no harness for MXFP4 GEMMs, so no Kernel Cells either:
@@ -12,14 +12,14 @@ both kernels are of a library.
 """
 
 from primus_turbo.common.backend import BackendType
-from primus_turbo.kernels._dispatch import (
+from primus_turbo.dispatch._select import (
     AutoKernelDispatcher,
     BackendEntry,
     TuneCache,
     written_buffer_key,
 )
+from primus_turbo.dispatch.gemm._cells import get_gemm_logical_shape
 from primus_turbo.kernels.gemm.contracts._fp4 import contract_of
-from primus_turbo.kernels.gemm.dispatch_request import get_gemm_logical_shape
 from primus_turbo.kernels.gemm.libraries import FP4_GEMM_MAX_OUT_BYTES, fp4_gemm_out_fits
 from primus_turbo.kernels.gemm.libraries.aiter import GEMMFP4AITERBackend
 from primus_turbo.kernels.gemm.libraries.hipblaslt import GEMMFP4HipBLASLtBackend

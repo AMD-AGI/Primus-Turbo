@@ -1263,8 +1263,12 @@ def harness_import_errors(root):
     return errors
 
 
+# The Ops package: the choice of a kernel for a call, shared by the front ends (dispatch/<operator>/api.py ...).
+DISPATCH = "dispatch"
 # The modules of the choice of a kernel: what the Kernels side (contracts, libraries) never imports.
-_CHOICE = re.compile(rf"{PACKAGE}\.{KERNELS}\.(_dispatch\w*|\w+\.(dispatch\w*|{DEFAULTS}))(\..+)?")
+_CHOICE = re.compile(
+    rf"{PACKAGE}\.({DISPATCH}|{KERNELS}\.(_dispatch\w*|\w+\.(dispatch\w*|{DEFAULTS})))(\..+)?"
+)
 # What the Kernels side of an operator is beside its Cells and harnesses: a call as the kernels read it
 # (``_request.py``), the interface of a kernel outside Cells (``_library.py``), the contracts and the libraries.
 _KERNELS_SIDE = ("_request.py", "_library.py")
@@ -1292,7 +1296,8 @@ def dispatch_import_errors(root):
         *shared,
         *(f for package in (CONTRACTS, LIBRARIES) for f in sorted(base.glob(f"*/{package}/*.py"))),
     ]
-    for file in [*sorted(base.glob("_dispatch*.py")), *shared, *files]:
+    ops = sorted((Path(root) / DISPATCH).rglob("*.py"))
+    for file in [*sorted(base.glob("_dispatch*.py")), *ops, *shared, *files]:
         label = file.relative_to(root).as_posix()
         found, error = _file_imports(file)
         if error:
@@ -1310,7 +1315,7 @@ def dispatch_import_errors(root):
             if used:
                 errors.append(
                     f"{label}: imports {used[0]}: the contracts and the libraries of an operator import nothing of "
-                    "the choice of a kernel (_dispatch*, dispatch*.py, defaults/)"
+                    "the choice of a kernel (primus_turbo.dispatch, _dispatch*, dispatch*.py, defaults/)"
                 )
     return errors
 
