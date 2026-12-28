@@ -14,7 +14,7 @@
 | dense GEMM 的算子级选择代码 | `kernels/gemm/dispatch*.py` 7 个文件，1971 行 |
 | grouped GEMM 的算子级选择代码 | `kernels/grouped_gemm/dispatch*.py` 3 个文件，1905 行 |
 | 默认表 | `kernels/gemm/defaults/` 3 个架构，`kernels/grouped_gemm/defaults/` 2 个架构 |
-| 库后端 | 14 个 `KernelBackend` 子类，分散在上面 10 个算子级文件里 |
+| 库后端 | 14 个 `KernelBackend` 子类，分散在上面 10 个算子级文件里。[#927][pr927] 之后，跑有 Harness 的契约的 7 个声明了 `TAKES`；4 个 grouped FP8 库不跑有 Harness 的契约，`TAKES` 为空；FP4、FP6 的 3 个不经过 Cell 的包装 |
 | 实现和验收 | 25 个 Cell，9 个 Harness，记录 25/25 为当前版本 |
 | 不在本文范围内 | `kernels/quantization/dispatch.py` 1016 行，没有 Cell（见第 6 节 Q5） |
 
@@ -43,8 +43,8 @@
 
 | 现在 | 内容 | 归属 |
 |---|---|---|
-| `kernels/_dispatch.py` | `KernelBackend`、五条选择规则、跨实现调优和计时、回退、选择报告 | `ops/_dispatch.py` |
-| `kernels/_tune_store.py` | 磁盘上的调优记录 | `ops/_tune_store.py` |
+| `kernels/_dispatch.py` | `KernelBackend`、五条选择规则、跨实现调优和计时、回退、选择报告 | `dispatch/_select.py` |
+| `kernels/_tune_store.py` | 磁盘上的调优记录 | `dispatch/_tune_store.py` |
 | `kernels/_dispatch_cells.py` L74–L121 | Cell 开关（`set_kernel_cells`、`tune_selection`） | Ops：选择方式 |
 | 同上 L124–L173 | `Call`（用契约词汇写出的一次调用）、`CellRefused` | Kernels 的直接接口。`Call` 和 `kernels.request` 现在是同一件事的两种写法，合成一个 |
 | 同上 L177–L344 | 按后端和契约列出候选（`_of_backend`、`_of_contract`） | Ops：候选范围 |
@@ -61,7 +61,7 @@
 
 | 现在 | 行数 | 里面的每一块 | 归属 |
 |---|---:|---|---|
-| `dispatch.py` | 322 | 8 个公开入口、前端的查询接口、`_run`、`_default`、MXFP6 改写成 MXFP4 的组合 | `ops/gemm/api.py` |
+| `dispatch.py` | 322 | 8 个公开入口、前端的查询接口、`_run`、`_default`、MXFP6 改写成 MXFP4 的组合 | `dispatch/gemm/api.py` |
 | `dispatch_request.py` | 73 | 布局名、逻辑形状 | `kernels/gemm/contracts/` |
 | | | `tune_key` | 删除：键由请求元数据生成（3.1） |
 | `dispatch_bf16.py` | 261 | `calls`、`why_no_call`（L58–L104） | `contracts/` |
@@ -83,7 +83,7 @@
 
 | 现在 | 行数 | 里面的每一块 | 归属 |
 |---|---:|---|---|
-| `dispatch.py` | 674 | 公开入口、默认值的读取、“单个 group 转给 dense GEMM” | `ops/grouped_gemm/api.py` |
+| `dispatch.py` | 674 | 公开入口、默认值的读取、“单个 group 转给 dense GEMM” | `dispatch/grouped_gemm/api.py` |
 | | | CK 和 hipBLASLt 的 4 个后端、work-steal 的计数器（L102–L408） | `libraries/ck.py`、`libraries/hipblaslt.py` |
 | | | 调优时把 `group_lens` 换成均匀分布（`_balanced`） | Ops 的调优；和“按负载测量”的关系见第 6 节 Q6 |
 | | | 两个 dispatcher 子类和 `make_key` | 删除 |
@@ -129,7 +129,8 @@
 
 详细设计要求“公共调度从同一份请求元数据生成缓存键，不再独立解析张量”。这里把“请求元数据”定成一个具体的东西。
 
-**内容。** 每个 tensor 读五项：形状、精度名、stride、起始地址是否对齐、所在设备。标量参数原样放进去：转置标志、
+**内容。** 每个 tensor 读五项：形状、精度名、stride、起始地址的对齐、所在设备。对齐记成 `data_ptr` 能整除的最大 2 的幂，
+封顶 256 字节：现有准入用到的要求不止一种（16 个元素、16 字节、scale 的 4 字节），一个布尔值不够。标量参数原样放进去：转置标志、
 输出精度、缩放粒度、是否累加、`may_store`、CU 上限、`schedule`。它是一个可哈希的扁平元组，由框架侧构造，
 不含 `torch.dtype` 这类框架对象。tensor 里的值（`group_lens`、scale 的内容）不在其中。
 现有的选择代码没有读 tensor 值的地方，所以这条不改变行为。
@@ -137,6 +138,9 @@
 **规则。** 契约的合法性检查、等价表示的生成、库适配器的准入，参数只有这份元数据，拿不到 tensor。
 Cell 的准入只看契约给出的表示（[`_supported`][supported] 现在已经是这样）。
 于是“准入结论是缓存键的函数”由函数签名保证，不靠评审去对照两段代码。
+
+**开销。** 这个元组每次调用都要构造。dense GEMM 现在一次调用的主机耗时是 16–17 µs（#922 时的测量），
+先在一个签名族上测清开销，再推广。动态维（token 数）的精确值进键，意味着每出现一个新的 token 数就做一次准入，这一项也要测。
 
 **现状的差距。** 键由各 dispatcher 的 `make_key` 手写（[BF16 的][bf16-key]），和 `calls` 各写各的。
 下面这些条件准入判断会看，但不在键里。这是读源码得到的，后果没有用探针验证：
@@ -192,10 +196,13 @@ def why_not(contract: str, meta) -> Optional[str]: ...
 - 现有 14 个后端的 `can_handle` 只读 tensor 的属性（维数、dtype、形状的整除条件、是否连续），可以直接改成读元数据。
 - 限制旁边注明是在哪个架构上测出来的。CK FP8 后端现在已经是这样写的。
 - 库调用在报告和调优记录里的 ID 现在是 `legacy/<backend>`。发布策略要引用库，需要一个稳定的库标识，见第 6 节 Q4。
+- 形式部分已经有了：[#927][pr927] 的 `KernelBackend.TAKES` 按契约列出库执行的调用形式，词汇和 manifest 的 `takes` 相同
+  （`write`、`out`、`operand_format` 等）。搬到适配器时原样带上，`takes(contract, meta)` 只管形式以外的条件：形状的整除、
+  输出大小的上限、对齐。这些声明目前由 `can_handle` 推出，要补按契约的正确性记录（详细设计第 6 节的发布门槛）。
 
 ### 3.4 框架绑定
 
-详细设计要求 `ops/` 不依赖具体框架。现状是公共选择层直接用 torch 做下面这些事，它们就是 Ops 需要框架侧提供的全部：
+详细设计要求 `dispatch/` 不依赖具体框架。现状是公共选择层直接用 torch 做下面这些事，它们就是 Ops 需要框架侧提供的全部：
 
 | Ops 需要的 | 现在怎么做 | 用在哪 |
 |---|---|---|
@@ -214,7 +221,7 @@ def why_not(contract: str, meta) -> Optional[str]: ...
 详细设计第 4 节用文字定义了一条规则的三个部分。落成数据大致是这样（名字都是示意）：
 
 ```python
-# ops/grouped_gemm/defaults/gfx1250.py（示意）
+# dispatch/grouped_gemm/defaults/gfx1250.py（示意）
 POLICY = {
     "grouped_gemm_variable_k": Policy(
         base=Rule(run=("grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl",)),
@@ -266,7 +273,10 @@ gfx1250 上 11 个（`generic` 的那个 Cell 在三个架构上各算一次）�
 - 取消 `any_shape`：8 个 Cell 放宽 manifest 的 `shapes`，它们的源码 hash 会变。
 - 基准工具改成每种调用形式都计时：只改公共驱动 `_bench.py` 不影响 hash；如果要改 Harness 文件（计时协议写在那里），这个 Harness 的记录会过期。
 
-发布门槛在这一轮之后打开。否则中间的每个 PR 都过不了。
+发布门槛在这一轮之后打开，按架构逐个开：三个架构的 GPU 排期不同，一个架构重录完就打开它的门槛。否则中间的每个 PR 都过不了。
+
+**库也要有记录。** 门槛覆盖库之后，每个库在每个架构上、它 `TAKES` 声明的每种调用形式，都要有一组由 Harness 产生的正确性记录。
+这一组记录不依赖 Cell 的源码，库版本变了才过期。
 
 **调优记录会作废一次。** 磁盘上的调优记录带着[选择代码的文件指纹][fingerprint]，文件一搬就全部失效，重新计时即可。它是缓存，不是证据。
 
@@ -277,7 +287,7 @@ gfx1250 上 11 个（`generic` 的那个 Cell 在三个架构上各算一次）�
 - [`layout_errors`][layout-errors]：算子目录下只允许 `README.md` 和 [`dispatch*.py`][dispatch-re]，非 Cell 目录只允许 `_harness` 和 `defaults`。
   要改成允许 `contracts`、`libraries`，不再允许 `dispatch*.py` 和 `defaults`。
 - [`package_files`][package-files]：算子目录不是 Python 包，打包是按文件列的，新目录要列进去。
-- [`dispatch_import_errors`][dispatch-imports]：现在检查“dispatch 不 import 前端”。改成两条：`kernels/` 不 import `ops/` 和前端；`ops/` 不 import 前端。
+- [`dispatch_import_errors`][dispatch-imports]：现在检查“dispatch 不 import 前端”。改成两条：`kernels/` 不 import `dispatch/` 和前端；`dispatch/` 不 import 前端。
   “依赖只从 Ops 指向 Kernels”由此变成机器检查。
 - [`harness_constants`][harness-constants]：五个词汇常量改从 `contracts/<contract>.py` 读。它的调用方有四处：生产入口、`check`、`evidence`、`new`。
 - 文档和 skill 里写到这些文件名或“Harness 里的常量”的：`kernels/README.md`、两个算子的 README、`docs/architecture.md`、
@@ -285,35 +295,38 @@ gfx1250 上 11 个（`generic` 的那个 Cell 在三个架构上各算一次）�
 
 ## 5. 迁移顺序
 
-和详细设计第 7 节的顺序一致，这里补上每一步是不是纯搬移、会不会让记录过期。纯搬移和行为改动不放在同一个 PR 里。
+在详细设计第 7 节的基础上，把失败边界和请求元数据提到最前，并把建 `dispatch/` 按算子拆开。这里补上每一步是不是纯搬移、会不会让记录过期。纯搬移和行为改动不放在同一个 PR 里。
 
 | 步骤 | 内容 | 纯搬移 | 记录 |
 |---|---|:-:|---|
-| 1 | 建 `kernels/<op>/libraries/`：14 个后端类和 `dispatch_aiter.py` 搬出来，`libraries` 数据跟过去 | 是 | 不变 |
-| 2 | 准入统一：四条路径都走 Kernels 的准入接口；取消 `any_shape`，一个 Cell 一个 PR | 否 | 最多 8 个 Cell 重录 |
-| 3 | 建 `contracts/`：先搬合法性和表示的代码（不动 Harness）；再搬五个词汇常量 | 是 | 搬代码不变；搬常量时全部重录 |
-| 4 | 请求元数据（3.1）：一个签名族一个 PR，带调试开关 | 否 | 不变 |
-| 5 | 失败边界（3.6）：命中后不重选；调优时契约错误单独报告 | 否 | 不变 |
-| 6 | 建 `ops/`：公共调度、调优记录、`api.py`、默认表搬过去，切换调用方，删掉 `dispatch*.py` | 是 | 不变；调优记录作废一次 |
-| 7 | 发布策略的新格式（3.5）、发布门槛、有界调优 | 否 | 不变 |
+| 1 | 失败边界（3.6）：命中后不重选；调优时契约错误单独报告 | 否 | 不变 |
+| 2 | 请求元数据（3.1）：一个签名族一个 PR，带调试开关；先测开销 | 否 | 不变 |
+| 3 | 建 `kernels/<op>/libraries/`：14 个后端类和 `dispatch_aiter.py` 搬出来，`libraries` 数据和 `TAKES` 跟过去 | 是 | 不变 |
+| 4 | 准入统一：四条路径都走 Kernels 的准入接口；取消 `any_shape`，一个 Cell 一个 PR | 否 | 最多 8 个 Cell 重录 |
+| 5 | 建 `contracts/`：先搬合法性和表示的代码（不动 Harness）；再搬五个词汇常量 | 是 | 搬代码不变；搬常量时全部重录 |
+| 6a | 建 `dispatch/`，先迁 dense GEMM：公共调度、调优记录、`api.py`、默认表（改为 `policies/`）搬过去，切换调用方，删掉 `kernels/gemm/dispatch*.py` | 是 | 不变；调优记录作废一次 |
+| 6b | grouped GEMM 同样迁到 `dispatch/`，删掉 `kernels/grouped_gemm/dispatch*.py` | 是 | 不变 |
+| 7 | 发布策略的新格式（3.5）、发布门槛（含库的记录）、有界调优 | 否 | 库补记录 |
 | 8 | 框架绑定（3.4），和 JAX 迁移一起 | 否 | 不变 |
 
-第 2 步和第 3 步后半是让记录过期的两步，排在同一轮里。第 1、4、5 步互不依赖，也不依赖目录的大搬移，可以先做。
-第 6 步会和任何正在改 `dispatch*.py` 的 PR 冲突，要挑这些文件没有别的 PR 在改的时候。
+先做第 1 步：它独立、改动小，又关乎正确性（重复累加），验收只要一个先写入再抛错的测试入口。第 2 步其次：它让缓存键和准入结论同源，
+后面的步骤都依赖它。第 4 步和第 5 步后半是让记录过期的两步，排在同一轮里。第 3 步不依赖目录的大搬移，可以和第 2 步并行。
+第 6 步按算子拆成两个 PR，先 dense 后 grouped，缩短和其他改 `dispatch*.py` 的 PR 冲突的窗口；每个 PR 都挑这些文件没有别的 PR 在改的时候。
+Torch Cell 的合入和设为默认（详细设计第 7 节）各自单独成 PR，不混进上面的搬移。
 
 ## 6. 需要确认的点
 
-对照源码之后，下面几处要么详细设计没有写到，要么有不止一种做法。
+对照源码之后，下面几处要么详细设计没有写到，要么有不止一种做法。2026-12-28 按“结论”一列定下。
 
-| 编号 | 问题 | 选项 | 倾向 |
-|---|---|---|---|
-| Q1 | 词汇常量什么时候移出 Harness 文件（4.1） | a：等到下一次本来就要全量重录时一起搬。b：现在单独搬，重录 27 组。c：不搬，规定生产代码只读 Harness 文件开头的这五个常量 | a |
-| Q2 | 契约的字面量和合法性代码，放在同一个文件里还是分开（3.2） | a：分开，Harness 的 hash 只覆盖字面量文件。b：放一起，改合法性检查就重录这个契约的全部 Cell | a |
-| Q3 | `ops/` 是否从第一天起就不 import torch（3.4） | a：先整体搬到 `ops/`，保留对 torch 的依赖；框架绑定和 JAX 迁移一起做。b：搬的同时就把绑定抽出来 | a。现在只有一个使用者，抽象的形状等第二个使用者来定 |
-| Q4 | 库在策略、报告和调优记录里叫什么 | a：`library/<name>`。b：沿用 `legacy/<backend>` | a。库是长期的候选，不是遗留物 |
-| Q5 | `kernels/quantization/dispatch.py`（1016 行，没有 Cell，里面有按架构的分支）去哪 | a：同样搬到 `ops/quantization/`。b：这一轮不动 | 先定下来属于 Ops，搬动排在两个 GEMM 之后 |
-| Q6 | 调优时把 `group_lens` 换成均匀分布，这和“均衡、热点、含空专家分别测量”是什么关系 | a：在线调优继续只用均匀分布，分布的影响只在发布证据里体现。b：调优也按几种分布计时 | a。b 要先有数据说明值得多花启动时间 |
-| Q7 | 内部包叫 `primus_turbo/ops/`，公开算子在 `primus_turbo/pytorch/ops/`，测试和基准也各有一个 `ops/` 目录 | a：就叫 `ops`。b：换一个不重名的名字 | 无强烈倾向。提出来是因为文档里的 “Ops” 会同时指这两个包 |
+| 编号 | 问题 | 选项 | 倾向 | 结论 |
+|---|---|---|---|---|
+| Q1 | 词汇常量什么时候移出 Harness 文件（4.1） | a：等到下一次本来就要全量重录时一起搬。b：现在单独搬，重录 27 组。c：不搬，规定生产代码只读 Harness 文件开头的这五个常量 | a | a。随取消 `any_shape` 的那一轮一起搬，三个架构的 27 组一起重录，门槛按架构打开 |
+| Q2 | 契约的字面量和合法性代码，放在同一个文件里还是分开（3.2） | a：分开，Harness 的 hash 只覆盖字面量文件。b：放一起，改合法性检查就重录这个契约的全部 Cell | a | a |
+| Q3 | `dispatch/` 是否从第一天起就不 import torch（3.4） | a：先整体搬到 `dispatch/`，保留对 torch 的依赖；框架绑定和 JAX 迁移一起做。b：搬的同时就把绑定抽出来 | a。现在只有一个使用者，抽象的形状等第二个使用者来定 | a |
+| Q4 | 库在策略、报告和调优记录里叫什么 | a：`library/<name>`。b：沿用 `legacy/<backend>` | a。库是长期的候选，不是遗留物 | a |
+| Q5 | `kernels/quantization/dispatch.py`（1016 行，没有 Cell，里面有按架构的分支）去哪 | a：同样搬到 `dispatch/quantization/`。b：这一轮不动 | 先定下来属于 Ops，搬动排在两个 GEMM 之后 | 归 Ops，排在两个 GEMM 之后。量化器按 `operand_format` 选，`QuantizedTensor` 显式带上格式，不再靠只在 gfx1250 上有意义的 shuffle 标志 |
+| Q6 | 调优时把 `group_lens` 换成均匀分布，这和“均衡、热点、含空专家分别测量”是什么关系 | a：在线调优继续只用均匀分布，分布的影响只在发布证据里体现。b：调优也按几种分布计时 | a。b 要先有数据说明值得多花启动时间 | a |
+| Q7 | 内部包叫 `primus_turbo/ops/`，公开算子在 `primus_turbo/pytorch/ops/`，测试和基准也各有一个 `ops/` 目录 | a：就叫 `ops`。b：换一个不重名的名字 | 无强烈倾向。提出来是因为文档里的 “Ops” 会同时指这两个包 | b：内部包叫 `primus_turbo/dispatch/`，统一选择在 `dispatch/_select.py` |
 
 [base]: https://github.com/AMD-AGI/Primus-Turbo/tree/637e30759643efc88c1d119e95e46ada71475d57
 [supported]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_dispatch_cells.py#L264-L274
@@ -332,3 +345,4 @@ gfx1250 上 11 个（`generic` 的那个 Cell 在三个架构上各算一次）�
 [package-files]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_cell.py#L656-L680
 [dispatch-imports]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_cell.py#L1258-L1276
 [harness-constants]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_cell.py#L1279-L1327
+[pr927]: https://github.com/AMD-AGI/Primus-Turbo/pull/927
