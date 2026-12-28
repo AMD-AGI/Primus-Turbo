@@ -569,10 +569,11 @@ def test_gfx1250_backends_take_mx(arch):
             if dispatcher is not gemm_fp8_kernels.GEMMFP8KernelDispatcher:
                 same = {n: kwargs[n].to(torch.float8_e4m3fn) for n in ("a", "b")}  # the layouts in one dtype
                 keys.setdefault(dispatcher.__name__, []).append(dispatcher.make_key(**{**kwargs, **same}))
-    # the grouped tune caches keep the layouts apart (a cached choice runs without can_handle): the keys of equal
-    # shapes and dtypes differ by the scales' rank alone
+    # the grouped tune caches keep the layouts apart (a cached choice runs without can_handle): the keys, the request
+    # metadata, of equal shapes and dtypes differ in the scales alone (a_scales and b_scales)
     for name, (raw, layout) in keys.items():
-        assert len(raw) == len(layout) and sum(r != q for r, q in zip(raw, layout)) == 1, (name, raw, layout)
+        differ = {i for i, (r, q) in enumerate(zip(raw, layout)) if r != q}
+        assert len(raw) == len(layout) and differ == {3, 4}, (name, raw, layout)
 
 
 @pytest.mark.parametrize(
