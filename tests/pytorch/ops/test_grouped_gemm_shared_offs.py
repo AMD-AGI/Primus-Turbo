@@ -71,6 +71,6 @@ def test_offsets_computed_once_inside_the_block():
         assert gu.group_offs_from_lens(group_lens) is a
         group_lens.add_(1)  # an in-place write: new offsets
         b = gu.group_offs_from_lens(group_lens)
-        assert b is not a and b.tolist() == [0, 4, 6, 12]
+        assert b is not a and b.tolist() == [0, 4, 5, 11]
     assert gu.group_offs_from_lens(group_lens) is not b
     assert a.tolist() == [0, 3, 3, 8]
