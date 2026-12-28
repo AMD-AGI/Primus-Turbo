@@ -9,7 +9,7 @@ from typing import Optional, Tuple, Union
 import torch
 from torch._subclasses.fake_tensor import is_fake
 
-from primus_turbo.kernels.quantization import dispatch
+from primus_turbo.dispatch.quantization import api as dispatch
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
     MXFP8_BLOCK_SIZE,
@@ -701,7 +701,7 @@ def quantize_fp8_with_trans(
             3. The block size must be 32.
             4. The return value is x_rowwise, x_scale_inv_rowwise, x_colwise and x_scale_inv_colwise.
             5. gfx1250: the shuffle flags of ``scaling_recipe`` (row copy) and ``scaling_recipe_for_trans``
-               (column copy) ask for its MX GEMM layout (``kernels/quantization/dispatch.py``);
+               (column copy) ask for its MX GEMM layout (``dispatch/quantization/api.py``);
                ``dequantize_fp8`` with the same recipe undoes it.
     """
     if granularity == ScalingGranularity.MX_BLOCKWISE:

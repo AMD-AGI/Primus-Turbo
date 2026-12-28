@@ -91,7 +91,7 @@ the Cell's tests check; do not add a second implementation behind an operator.
 |---|---|---|---|---|---|
 | Dense GEMM | `gemm/autograd.py`, `gemm_fp8.py`, `gemm_fp6.py`, `gemm_fp4.py` | [`dispatch/gemm/`](../../../primus_turbo/pytorch/ops/gemm/README.md) | `kernels/gemm/` | `ops/test_gemm*.py` | `bench_gemm_turbo.py` |
 | Grouped GEMM | `grouped_gemm.py`, `grouped_gemm_fp8.py` | `dispatch/grouped_gemm/` | `kernels/grouped_gemm/` | `ops/test_grouped_gemm*.py`, `tests/jax` | `bench_grouped_gemm_turbo.py` |
-| Quantization | `quantization.py`, `quantization_fp6.py` | `kernels/quantization/dispatch.py` | `common/*/quantization` (`common/hip/quantization` is the native one) | `ops/test_quantization*.py` | — |
+| Quantization | `quantization.py`, `quantization_fp6.py` | `dispatch/quantization/api.py` | `common/*/quantization` (`common/hip/quantization` is the native one) | `ops/test_quantization*.py` | — |
 
 `python -m primus_turbo.kernels list` prints the Cells of this checkout.
 

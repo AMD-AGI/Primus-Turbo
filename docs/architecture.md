@@ -20,6 +20,8 @@ primus_turbo/
     _tune_store.py                  auto-tune's winners on disk
     gemm/api.py                     the dense GEMM's entries; gemm/_<family>.py its dispatchers
     gemm/policies/<arch>.py         what runs a call when nobody asks: data, one file per architecture
+    grouped_gemm/                   the same for the grouped GEMM
+    quantization/api.py             which kernel quantizes a tensor (components, no Cells)
   kernels/                          Kernel Cells and the tools that read them; imports nothing of dispatch/
     _request.py                     a call as the kernels read it: request metadata, Call
     _library.py                     KernelBackend: the interface of a kernel outside Cells
@@ -171,7 +173,7 @@ of `dispatch/gemm/api.py` and `dispatch/grouped_gemm/_fp8.py`, from the manifest
 `TAKES` of the library, that runs the call) and quantizes into it; the recipes of `block16` are `mx1250_recipes` in
 `pytorch/ops/utils.py`. `mx_wgrad_accum_supported`, which frameworks ask before they let the weight gradient be added
 into `main_grad`, is answered the same way (`adds_mx_into`), on every GPU. The quantizers follow the same split:
-`kernels/quantization/dispatch.py` chooses among the kernels in `common/*/quantization`, which are components and
+`dispatch/quantization/api.py` chooses among the kernels in `common/*/quantization`, which are components and
 not Cells.
 
 The JAX grouped GEMM (`jax/lax/grouped_gemm_flydsl.py`) is not migrated to this split: it launches the gfx950
