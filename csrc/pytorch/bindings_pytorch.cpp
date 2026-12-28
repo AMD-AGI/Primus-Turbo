@@ -13,6 +13,9 @@
 #include "zero_gemm/zero_gemm.hpp"
 #ifdef PRIMUS_TURBO_V2_SDMA_QUEUES
 #include "primus_turbo/deep_ep/v2_sdma.h"
+#if defined(PRIMUS_TURBO_GFX950) && !defined(PRIMUS_TURBO_GFX1250)
+#include "primus_turbo/deep_ep/v2_expert.h"
+#endif
 #endif
 
 namespace primus_turbo::pytorch {
@@ -536,6 +539,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     auto v2_sdma_module =
         m.def_submodule("deep_ep_v2_sdma",
                         "Per-device user-mode SDMA queues driven by the FlyDSL DeepEP V2 kernels");
+#if defined(PRIMUS_TURBO_GFX950) && !defined(PRIMUS_TURBO_GFX1250)
+    {
+        using namespace primus_turbo::deep_ep::expert;
+        v2_sdma_module.def("expert_control_bytes", &v2_ctrl_bytes);
+        v2_sdma_module.def("expert_local_bytes", &v2_local_bytes);
+        pybind11::class_<Layout>(v2_sdma_module, "ExpertLayout")
+            .def(pybind11::init<int, int, int, int, int, int, const std::vector<U> &, U, U,
+                                const std::vector<U> &, U, U, U>())
+            .def("post", &Layout::post)
+            .def("receive", &Layout::receive)
+            .def("replay", &Layout::replay)
+            .def("combine", &Layout::combine);
+    }
+#endif
     using primus_turbo::deep_ep::v2_sdma::QueuePool;
     pybind11::class_<QueuePool, std::shared_ptr<QueuePool>>(v2_sdma_module, "QueuePool")
         .def_readonly("device_queues", &QueuePool::device_queues)

@@ -207,6 +207,13 @@ training-step gain not recorded yet.
 
 In the other cases use the all-to-all (RCCL) token dispatcher; in Primus, `use_turbo_deepep: false`.
 
+- On MI355X the same `DeepEPTokenDispatcher` can receive directly into expert order.
+  Set `deepep_intranode_backend="v2"` and `deepep_v2_max_tokens` to a common per-rank
+  upper bound, not the actual length. Requires BF16 top-8, EP2/4/8, TP1, current stream,
+  SDMA and one route at a time per instance. The limit applies to all steps.
+  [Requirements and example](../design/deep_ep_v2_mi355.md#expert-major-receive-layout-on-mi355x).
+  Omit the bound to retain separate permute and unpermute.
+
 ## Further reading
 
 - Design of V2: [DeepEP V2 on MI455X](../design/deep_ep_v2_mi455.md)

@@ -162,7 +162,7 @@ These are fwd-only utilities; the `_with_trans` variants also emit the transpose
 | `GroupedLinear` | `grouped_gemm` |
 | `TurboAttention` | `flash_attn_func` and the USP variants |
 | `RMSNorm` | `rmsnorm` |
-| `DeepEPTokenDispatcher` (in `modules.moe`) | `moe_dispatch` / `moe_combine` with permute |
+| `DeepEPTokenDispatcher` (in `modules.moe`) | `moe_dispatch` / `moe_combine` with permute. [V2 on MI355X](./design/deep_ep_v2_mi355.md#expert-major-receive-layout-on-mi355x) also supports direct expert-major receive for BF16 top-8 |
 | `ZeroEPTokenDispatcher` (in `modules.moe`) | `zero_ep_dispatch` / `zero_ep_combine` (gfx1250, gfx950; expert-parallel only, BF16) |
 
 ## 4. Supported operators (JAX)

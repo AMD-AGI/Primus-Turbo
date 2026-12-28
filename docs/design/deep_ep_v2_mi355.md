@@ -145,3 +145,53 @@ in ABBA order, change at 32 / 64 / 128 CUs:
 | SDMA packets, ring cursor, `ArchTraits.sdma_packets` | `primus_turbo/flydsl/deep_ep/sdma.py`, `primus_turbo/flydsl/deep_ep/arch.py` |
 | KFD thunk link of a gfx950 build (with Zero) | `setup.py` (`zero_link_args`, `v2_sdma_queues_enabled`) |
 | Tests (V1 and V2 on every GPU, channels of several tiles, SDMA against the CU path) | `tests/pytorch/deep_ep/test_intranode.py` |
+
+## Expert-major receive layout on MI355X
+
+For BF16 top-8 training with known per-rank capacity, pass the same upper
+bound to the V2 dispatcher on all ranks:
+
+```python
+from primus_turbo.pytorch.modules.moe.token_dispatcher import DeepEPTokenDispatcher
+
+dispatcher = DeepEPTokenDispatcher(
+    256, 8, ep_group, deepep_intranode_backend="v2", deepep_v2_max_tokens=8192
+)
+rows, counts, weights = dispatcher.token_dispatch(x, probs, indices=indices)
+# Apply weights exactly once in the local experts.
+out = dispatcher.token_combine(local_experts(rows, counts, weights))
+```
+
+The limit is the largest input on any rank, not a promise of identical input
+lengths. Each dispatch publishes the local length, including zero. Ranks may
+change lengths between steps. Each received token has one V2 slot at
+`source_rank * max_tokens + token`. One copy crosses the link even if the
+token selects several experts on the same peer. As SDMA progress arrives,
+the wait expands the row directly to its expert destinations. The return
+path posts reduced rows as chunks become ready. The backward pass replays
+the same placement and returns both activation and probability gradients.
+
+Before dispatch, a block checks the token bound and expert indices, then
+exchanges an error bit with each peer in the V2 control region. A rejected
+call consumes a validation tag but no dispatch epoch. The two validation
+banks alternate so even consecutive rejected calls cannot overwrite an
+unread result. All ranks must still enter each operation in the same order.
+
+The V2 translation unit shares the ZeroEP device algorithms. It specializes
+peer numbering for V2 queues, uses the V2 heap stride and a single combine
+region, and publishes host counts with the receive size. It does not create
+a ZeroEP pool. Each dispatcher owns its heap, routing state and partials.
+The device queues are shared and ordered through V2. Budget for these
+allocations per live dispatcher. At EP8, hidden 7168 and 8192 tokens, the
+partial buffer alone needs about 898 MiB per GPU.
+
+Use a gfx950 build with the KFD thunk, one host, EP2/4/8, TP1, the current
+stream, top-8 with distinct valid expert indices, 8 to 1024 experts evenly
+divided over ranks, and a fixed hidden size divisible by 64 up to 16384.
+The upper bound is 1 to 16384 tokens. Use the default MI355X SDMA settings.
+All ranks must agree on protocol, model configuration and training mode
+and stay within the limit. Finish combine and, when training, backward
+before reusing an instance. Keep instances alive until the group has
+finished. No graph capture, activation recomputation, overlapping routes
+on one instance, quantization, capacity dropping or padding. Leave the
+argument unset for the separate permute path.

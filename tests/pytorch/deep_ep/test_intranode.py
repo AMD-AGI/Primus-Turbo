@@ -511,6 +511,81 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         dist.barrier()
 
     @skip_if_lt_x_gpu(2)
+    def test_v2_expert_layout_uneven_tokens(self):
+        """One common capacity, changing and unequal input sizes, including an empty rank."""
+        if flydsl_arch.TRAITS.name != "gfx950" or self.world_size not in (2, 4, 8):
+            self.skipTest("MI355X expert layout requires EP2/4/8")
+        if not hasattr(v2_sdma._module(), "ExpertLayout"):
+            self.skipTest("build without gfx950 SDMA expert layout")
+        from primus_turbo.pytorch.modules.moe.token_dispatcher import DeepEPTokenDispatcher
+
+        torch.cuda.set_device(self.device)
+        store = dist.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(backend="nccl", world_size=self.world_size, rank=self.rank, store=store)
+        n, rank = self.world_size, self.rank
+        limit, hidden, experts, k = 1024, 1024, 128, 8
+        torch.manual_seed(31 + rank)
+        group = dist.group.WORLD
+        dispatcher = DeepEPTokenDispatcher(
+            experts, k, group, deepep_intranode_backend="v2", deepep_v2_max_tokens=limit
+        )
+        for step, tokens in enumerate((limit - rank * 13, rank * 23, limit - (n - 1 - rank) * 17, limit)):
+            x = torch.randn(tokens, hidden, device=self.device, dtype=torch.bfloat16, requires_grad=True)
+            dy = torch.randn_like(x)
+            scores = torch.rand(tokens, experts, device=self.device)
+            idx = scores.topk(k).indices
+            if step == 1:
+                # Only rank zero receives rows. Its own input is empty.
+                idx = torch.arange(k, device=self.device).expand(tokens, -1).contiguous()
+            weights = scores.gather(1, idx).detach().requires_grad_()
+            probs = torch.zeros_like(scores).scatter(1, idx, weights)
+            y, counts, p = dispatcher.token_dispatch(x, probs, indices=idx)
+            self.assertEqual(counts.device.type, "cpu")
+            self.assertEqual(counts.dtype, torch.int64)
+            ref_counts = idx.flatten().bincount(minlength=experts)
+            dist.all_reduce(ref_counts)
+            self.assertEqual(counts, ref_counts.chunk(n)[rank].cpu())
+            e = torch.repeat_interleave(
+                torch.arange(experts // n, device=self.device), counts.cuda()
+            ) + rank * (experts // n)
+            out = dispatcher.token_combine((y.float() * (p * (1 + e.float() / experts))[:, None]).bfloat16())
+            out.backward(dy)
+            coeff = 1 + idx.float() / experts
+            scale = (coeff * weights.detach()).sum(1, keepdim=True)
+            grad_p = (dy.float() * x.detach().float()).sum(1, keepdim=True) * coeff
+            for result, ref in (
+                (out, x.detach().float() * scale),
+                (x.grad, dy.float() * scale),
+                (weights.grad, grad_p),
+            ):
+                self.assertLess(((result.float() - ref).norm() / ref.norm().clamp_min(1e-10)).item(), 0.01)
+            self.assertEqual(dispatcher._v2_layout.phase, "idle")
+        # A single invalid rank must fail the call on every peer before posting.
+        for error in ("length", "duplicate", "range"):
+            t = limit + int(rank == 0 and error == "length")
+            idx = torch.arange(k, device=self.device).repeat(t, 1)
+            if rank == 0 and error == "duplicate":
+                idx[:, 0] = 1
+            if rank == 0 and error == "range":
+                idx[:, 0] = experts
+            with self.assertRaisesRegex(ValueError, "deepep_v2_max_tokens"):
+                dispatcher.token_dispatch(
+                    torch.empty(t, hidden, device=self.device, dtype=torch.bfloat16),
+                    torch.rand(t, experts, device=self.device),
+                    indices=idx,
+                )
+        # Failed requests must not consume a dispatch epoch.
+        with torch.no_grad():
+            x = torch.ones(17, hidden, dtype=torch.bfloat16, device=self.device)
+            probs = torch.full((17, experts), 1.0 / k, device=self.device)
+            y, _, p = dispatcher.token_dispatch(
+                x, probs, indices=torch.arange(k, device=self.device).expand(17, -1)
+            )
+            out = dispatcher.token_combine((y * p[:, None]).bfloat16())
+            self.assertEqual(out, x)
+        dist.barrier()
+
+    @skip_if_lt_x_gpu(2)
     def test_v2_sdma_needs_v2(self):
         """``v2_sdma`` on a buffer that does not run v2 raises instead of being ignored."""
         buffer = self._init_process(None)

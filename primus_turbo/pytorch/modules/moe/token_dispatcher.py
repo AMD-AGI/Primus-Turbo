@@ -122,6 +122,9 @@ class DeepEPTokenDispatcher(TokenDispatcher):
     ``deepep_use_cuda_num_tokens_per_expert=True``.
 
     Args:
+        deepep_v2_max_tokens: common per-rank upper bound for the MI355X V2 expert-major
+            layout. Actual local lengths may vary. Requires explicit v2, single-stream
+            BF16 top-8 and one outstanding route. None keeps the usual separate permute.
         expert_capacity_factor: caller must pre-zero probs of routes to drop;
             this class only translates zero-prob into DeepEP's ``-1`` sentinel
             (mirrors Megatron's ``_DeepepManager``; capacity itself is upstream).
@@ -168,8 +171,36 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         deepep_v2_sdma: Optional[V2SdmaConfig] = None,
         deepep_intranode_backend: Optional[str] = None,
         permute_backend: BackendType = BackendType.TURBO,
+        *,
+        deepep_v2_max_tokens: Optional[int] = None,
     ):
         super().__init__(num_experts, router_topk, ep_group, tp_group, tp_ep_group)
+
+        self._v2_layout = None
+        self._check_v2_layout = deepep_intranode_backend == "v2"
+        if deepep_v2_max_tokens is not None:
+            from primus_turbo.pytorch.deep_ep.v2_expert import _ExpertLayout
+
+            if type(deepep_v2_max_tokens) is not int or not 0 < deepep_v2_max_tokens <= 16384:
+                raise ValueError("deepep_v2_max_tokens must be an integer in [1, 16384]")
+            if (
+                not self._check_v2_layout
+                or self.tp_size != 1
+                or self.ep_size not in (2, 4, 8)
+                or not 8 <= num_experts <= 1024
+                or self.router_topk != 8
+                or expert_capacity_factor is not None
+                or pad_multiple
+                or deepep_num_worst_tokens
+                or deepep_use_comm_stream
+                or deepep_autotune_config is not None
+                or deepep_v2_sdma not in (None, V2SdmaConfig(1024, 512))
+            ):
+                raise ValueError(
+                    "deepep_v2_max_tokens needs explicit v2, EP2/4/8, TP1, top-8, "
+                    "8-1024 experts, current stream, default MI355X SDMA and no padding or dropping"
+                )
+            self._v2_layout = _ExpertLayout(self.tp_ep_group, num_experts, deepep_v2_max_tokens)
 
         if deepep_num_worst_tokens > 0 and not deepep_use_cuda_num_tokens_per_expert:
             raise ValueError(
@@ -212,18 +243,38 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         self.deepep_use_cuda_num_tokens_per_expert = deepep_use_cuda_num_tokens_per_expert
         self.deepep_num_worst_tokens = deepep_num_worst_tokens
 
-        set_buffer_global_config(
-            num_use_cu=deepep_num_use_cu,
-            autotune_config=deepep_autotune_config,
-            v2_sdma=deepep_v2_sdma,
-            intranode_backend=deepep_intranode_backend,
-        )
+        if self._v2_layout is None:
+            set_buffer_global_config(
+                num_use_cu=deepep_num_use_cu,
+                autotune_config=deepep_autotune_config,
+                v2_sdma=deepep_v2_sdma,
+                intranode_backend=deepep_intranode_backend,
+            )
 
     def _pre_dispatch(self, hidden_states, probs, routing_map=None, token_indices=None):
         self.hidden_shape = hidden_states.shape
 
         hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
         num_tokens = hidden_states.shape[0]
+
+        layout = self._v2_layout
+        if self._check_v2_layout:
+            # All users of this V2 entry point agree once, before selecting a protocol.
+            # The actual number of rows is deliberately absent from this signature.
+            spec = None
+            if layout is not None:
+                spec = (
+                    layout.max_tokens,
+                    layout.experts,
+                    hidden_states.size(1),
+                    hidden_states.dtype,
+                    torch.is_grad_enabled() and (hidden_states.requires_grad or probs.requires_grad),
+                )
+            specs = [None] * self.tp_ep_size
+            dist.all_gather_object(specs, spec, group=self.tp_ep_group)
+            if len(set(specs)) != 1:
+                raise ValueError("DeepEP V2 expert layout settings differ between ranks")
+            self._check_v2_layout = False
 
         # Inputs must be in the pre-TP-expansion expert space; the reshape below
         # replicates across tp_size, so already-expanded inputs silently corrupt.
@@ -267,7 +318,12 @@ class DeepEPTokenDispatcher(TokenDispatcher):
                     * self.num_local_experts
                 )
                 token_indices = (base.unsqueeze(-1) + tp_offsets).reshape(num_tokens, -1)
-            token_probs = probs.gather(1, token_indices)
+            # Bound only the temporary gather. The V2 kernel checks the original
+            # indices on all ranks before posting any packets.
+            gather_indices = (
+                token_indices.clamp(0, original_num_experts - 1) if layout is not None else token_indices
+            )
+            token_probs = probs.gather(1, gather_indices)
         elif routing_map is not None:
             warnings.warn(
                 "DeepEP only accepts the topk_idx format ([num_tokens, router_topk]); "
@@ -304,6 +360,10 @@ class DeepEPTokenDispatcher(TokenDispatcher):
                 warnings.warn("DeepEP only supports float32 probs!")
             token_probs = token_probs.float()
 
+        layout = self._v2_layout
+        if layout is not None:
+            return layout.dispatch(hidden_states, self.token_indices, token_probs)
+
         # DeepEP already synced to build these host counts; reuse them in _post_dispatch.
         (
             hidden_states,
@@ -331,6 +391,13 @@ class DeepEPTokenDispatcher(TokenDispatcher):
     def _post_dispatch(self, hidden_states, dispatched_probs, quantize_dtype=None):
         """``quantize_dtype`` (FP8): return the permuted tokens as a grouped tensorwise
         ``QuantizedTensor`` (see ``moe_permute``); the experts must accept it."""
+        if self._v2_layout is not None:
+            if quantize_dtype is not None:
+                raise ValueError("V2 expert layout does not quantize dispatched rows")
+            layout = self._v2_layout
+            counts = layout.lens.clone() if self.deepep_use_cuda_num_tokens_per_expert else layout.counts
+            return hidden_states, counts, dispatched_probs
+
         # Empty when num_worst_tokens > 0; DeepEP skips the host count then.
         if self.tokens_per_expert.numel() > 0:
             if self.pad_multiple > 0:
@@ -382,6 +449,10 @@ class DeepEPTokenDispatcher(TokenDispatcher):
     def _pre_combine(self, hidden_states, grad_quantize_dtype=None):
         """``grad_quantize_dtype`` (FP8): backward hands the experts their output gradient as
         a tensorwise ``QuantizedTensor`` (see ``moe_unpermute``); the experts must accept it."""
+        if self._v2_layout is not None:
+            if grad_quantize_dtype is not None:
+                raise ValueError("V2 expert layout does not quantize gradients")
+            return hidden_states
         hidden_states, _ = turbo.ops.moe_unpermute(
             hidden_states,
             self.row_id_map,
@@ -394,6 +465,9 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         return hidden_states
 
     def _exec_combine(self, hidden_states):
+        if self._v2_layout is not None:
+            self.token_indices = None
+            return self._v2_layout.combine(hidden_states)
         hidden_states = turbo.ops.moe_combine(
             hidden_states,
             self.tp_ep_group,
