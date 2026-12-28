@@ -248,6 +248,11 @@ weight, an `FP8H16PrequantizedWeight`, where it takes the bf16 weight.
   the two column payloads `[K, ns/2]` and `[K, ns/32]` (uint8, gathered along dim 1 with `AllGatherInput(dim=1)`) and the 0-d
   `scale_inv`. `fp8_h16_shard_unsupported(n, k, world)` says whether a shape can be gathered this way (N and K multiples of 256,
   shards of whole 32-row MX blocks).
+- A torch without `AllGatherInput` cannot gather along dim 1: pass `col_layout="rank_major"` to the packer (the three payloads
+  come back as flat bf16 views of the same bytes) and to `FP8H16PrequantizedWeight.gather`, which keeps the stacked column slabs
+  in FSDP2's buffers and regroups them into the K-major planes (`fp8_h16_col_regroup`, two copies of pure data movement) where
+  the data gradient reads them. The weight, the GEMMs and the bytes they read are the same as with the records; the cost is that
+  regroup, once per backward of the weight (so once per micro-batch with gradient accumulation), into a transient buffer.
 - FSDP2 calls `fsdp_post_all_gather(out=...)` on every gather after the first of a weight: the buffers are the same, re-filled,
   and the step's scale is a new value, which `weight.refill(scale_inv)` writes in place. A hook that leaves it out uses the first
   step's scale on every later step.
@@ -257,8 +262,8 @@ weight, an `FP8H16PrequantizedWeight`, where it takes the bf16 weight.
   weight, a full state with a pre-quantized one).
 - A weight whose payloads change during training (a bf16 shard for some steps, then these packs) needs
   `primus_turbo.pytorch.dist.reset_fsdp2_gather_layout` at the step the format changes.
-- Needs a torch whose FSDP2 has the `AllGatherInput` records (`torch.distributed.fsdp.experimental`), gfx950, N and K multiples
-  of 256. The weight gradient is a dense bf16 `[N, K]` (no `main_grad`); dense `gemm_fp8` only; torch.compile traceable.
+- Needs gfx950, N and K multiples of 256, and either a torch whose FSDP2 has the `AllGatherInput` records
+  (`torch.distributed.fsdp.experimental`) or `col_layout="rank_major"`. The weight gradient is a dense bf16 `[N, K]` (no `main_grad`); dense `gemm_fp8` only; torch.compile traceable.
 
 ```python
 import torch
