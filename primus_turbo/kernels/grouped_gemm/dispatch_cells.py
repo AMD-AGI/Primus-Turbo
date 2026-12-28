@@ -28,6 +28,7 @@ from primus_turbo.kernels.grouped_gemm.contracts._grouped import (
     grouped_m_meta,
     variable_k_meta,
 )
+from primus_turbo.kernels.grouped_gemm.libraries import computes
 
 __all__ = ["GROUPED_M", "VARIABLE_K", "GroupedCells", "grouped_m_signature", "int64", "signature"]
 
@@ -49,7 +50,7 @@ class GroupedCells(Cells):
         return defaults.of(arch).backend.get(harness)
 
     def library(self, technology: str, arch: str, harness: str) -> bool:
-        return defaults.library(arch, technology, harness)
+        return computes(arch, technology, harness)
 
 
 class _GroupedMCells(GroupedCells):

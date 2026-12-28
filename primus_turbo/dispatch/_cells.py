@@ -427,7 +427,7 @@ class Cells:
     def library(self, technology: str, arch: str, harness: str) -> bool:
         """Whether the backend of a technology computes the calls of a harness right on an architecture with a kernel
         outside Cells, a library's, in the forms of its ``KernelBackend.TAKES``. No decision: what the libraries of the
-        operator say (``kernels/<operator>/libraries``; the grouped GEMM's ``defaults/<arch>.py``)."""
+        operator say (``kernels/<operator>/libraries``)."""
         return False
 
     def library_takes(self, library: Type[KernelBackend], request: dict) -> bool:

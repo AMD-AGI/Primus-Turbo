@@ -17,7 +17,9 @@ from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3
 from primus_turbo.dispatch import _cells as dispatch_cells
 from primus_turbo.kernels import discover
-from primus_turbo.kernels.grouped_gemm import defaults, dispatch, dispatch_fp8
+from primus_turbo.kernels.grouped_gemm import defaults, dispatch, dispatch_fp8, libraries
+from primus_turbo.kernels.grouped_gemm.libraries import ck as ck_lib
+from primus_turbo.kernels.grouped_gemm.libraries import hipblaslt as hipblaslt_lib
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -36,12 +38,13 @@ needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GP
 
 @pytest.fixture
 def arch(monkeypatch):
-    """Sets the architecture the dispatch sees, with the CK kernels built."""
+    """Sets the architecture the dispatch and the libraries see, with the CK kernels built."""
 
     def fake(name, ck=True):
-        for module in (dispatch, dispatch_fp8):
-            monkeypatch.setattr(module, "arch_of", lambda index=None: name)
-            monkeypatch.setattr(module, "build_ck", lambda: ck)
+        for module in (dispatch, dispatch_fp8, libraries, ck_lib, hipblaslt_lib):
+            for attr, value in (("arch_of", lambda index=None: name), ("build_ck", lambda: ck)):
+                if hasattr(module, attr):
+                    monkeypatch.setattr(module, attr, value)
 
     return fake
 

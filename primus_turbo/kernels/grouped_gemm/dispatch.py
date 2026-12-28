@@ -24,18 +24,12 @@ import torch
 
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.device import arch_of, build_ck
-from primus_turbo.common.hip.ck_grouped_gemm.work_steal import (
-    approximate_ck_standard_total_tiles,
-    compute_ck_variable_k_total_tiles,
-    resolve_ck_ws_local_per_xcd,
-)
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
 from primus_turbo.dispatch import _tune_store as tune_store
-from primus_turbo.dispatch._cells import CellDispatcher, cell_of, kernel_cells, meta_contiguous
+from primus_turbo.dispatch._cells import CellDispatcher, cell_of, kernel_cells
 from primus_turbo.dispatch._select import (
     AutoKernelDispatcher,
     BackendEntry,
-    KernelBackend,
     TuneCache,
 )
 from primus_turbo.dispatch.gemm import api as dense
@@ -47,6 +41,12 @@ from primus_turbo.kernels.grouped_gemm.dispatch_cells import (
     VARIABLE_K,
     grouped_m_signature,
     signature,
+)
+from primus_turbo.kernels.grouped_gemm.libraries import computes
+from primus_turbo.kernels.grouped_gemm.libraries.ck import GroupedGEMMCKBackend, GroupedGEMMVariableKCKBackend
+from primus_turbo.kernels.grouped_gemm.libraries.hipblaslt import (
+    GroupedGEMMHipblasltBackend,
+    GroupedGEMMVariableKHipblasltBackend,
 )
 
 __all__ = [
@@ -74,23 +74,10 @@ def _default(a: torch.Tensor, schedule: str, contract: str, accumulate: bool = F
 
 
 def library_default(arch: str, contract: str, accumulate: bool) -> BackendType:
-    """CK where it is built and computes the contract on ``arch`` (``defaults/``) and the call does not accumulate
+    """CK where it is built and computes the contract on ``arch`` (``libraries/``) and the call does not accumulate
     (CK has no beta=1 epilogue), else hipBLASLt."""
-    ck = build_ck() and defaults.library(arch, "ck", contract) and not accumulate
+    ck = build_ck() and computes(arch, "ck", contract) and not accumulate
     return BackendType.CK if ck else BackendType.HIPBLASLT
-
-
-def library_runs(a: torch.Tensor, technology: str, contract: str, schedule: str = "static") -> bool:
-    """Whether a library computes the calls of a contract right on the GPU of ``a`` (``defaults/``). CK's
-    work-stealing kernels, for ``schedule="work_steal"``, are contracts of their own."""
-    contract = f"{contract}_work_steal" if schedule == "work_steal" else contract
-    return defaults.library(arch_of(a.device.index), technology, contract)
-
-
-def _runs(device: int, technology: str, contract: str, schedule: str = "static") -> bool:
-    """:func:`library_runs` of the GPU of a call's metadata (-1: the current GPU, as for a tensor on the host)."""
-    contract = f"{contract}_work_steal" if schedule == "work_steal" else contract
-    return defaults.library(arch_of(None if device < 0 else device), technology, contract)
 
 
 def _default_adds(arch: str) -> bool:
@@ -105,345 +92,7 @@ def prefers_merged_writes(group_lens: torch.Tensor) -> bool:
     return group_lens.numel() > 1 and _default_adds(arch_of(group_lens.device.index))
 
 
-# ---- the backends ----
-
-_COMMON_SUPPORTED_DTYPES = ("float16", "bfloat16")  # as the request metadata names them
-
-# Supported schedule values exposed at the public op layer.
-#   "static"      -- static-stride persistent kernel (default).
-#   "work_steal"  -- work-stealing persistent kernel with the kernel-aware
-#                    heuristic that picks the WS sub-mode (per-XCD /
-#                    global / hierarchical) from tensor metadata.
-#                    CK backend.
-_WS_SUPPORTED_SCHEDULES: tuple[str, ...] = ("static", "work_steal")
-_NON_WS_SUPPORTED_SCHEDULES: tuple[str, ...] = ("static",)
-
-# Per-device cache for the CK work-stealing counter buffer.
-#
-# Layout: [xcd0..xcd7, global, done] -- 10 int32 slots. The kernel self-resets
-# every slot to 0 before exit (last-out CTA pattern, see
-# grouped_gemm_kernel_ws.hpp), so the only zero we ever need is the one
-# ``torch.zeros`` does at first allocation. Caching one buffer per device makes
-# that allocation a one-shot cost per process.
-#
-# Caveat: the singleton is not stream-safe. Concurrent WS launches on different
-# streams of the same device would race on the same slots. Safe under the
-# typical single-stream autograd graph. The public ``grouped_gemm()`` op also
-# rejects ``schedule="work_steal"`` paired with ``num_cu != None``, so partial-
-# grid launches never reach the WS path from the high level.
-_CK_WS_COUNTER_NUM_SLOTS = 10
-_ck_ws_counters: dict[torch.device, torch.Tensor] = {}
-
-
-def _get_ck_ws_counter(device: torch.device) -> torch.Tensor:
-    buf = _ck_ws_counters.get(device)
-    if buf is None:
-        buf = torch.zeros(_CK_WS_COUNTER_NUM_SLOTS, dtype=torch.int32, device=device)
-        _ck_ws_counters[device] = buf
-    return buf
-
-
-def _num_cus(device: torch.device) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
-
-
-class GroupedGEMMCKBackend(KernelBackend):
-    TAKES = {"grouped_gemm": {"cap_cu": [False, True]}}
-
-    @staticmethod
-    def kernel_id(**kwargs) -> str:
-        return "legacy/ck"
-
-    @staticmethod
-    def can_handle(
-        a,
-        b,
-        group_lens,
-        group_offs,
-        trans_a,
-        trans_b,
-        num_cu,
-        schedule="static",
-        _meta=None,
-        **kwargs,
-    ) -> bool:
-        if _meta is None:
-            _meta = grouped_m_meta(a, b, group_lens, group_offs, trans_a, trans_b, num_cu, schedule)
-        _, a, b, _, trans_a, _, _, schedule = _meta
-        supported = build_ck()
-        supported &= schedule in _WS_SUPPORTED_SCHEDULES
-        supported &= _runs(a[2], "ck", GROUPED_M.harness, schedule)
-        supported &= len(a[0]) == 2 and len(b[0]) == 3
-        supported &= a[1] in _COMMON_SUPPORTED_DTYPES and b[1] in _COMMON_SUPPORTED_DTYPES
-        supported &= not trans_a
-        return supported
-
-    @staticmethod
-    def execute(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        num_cu: int | None,
-        schedule: str = "static",
-        **kwargs,
-    ) -> torch.Tensor:
-        work_steal = schedule == "work_steal"
-        ws_counter: torch.Tensor | None = None
-        resolved_lpx = 0
-        if work_steal:
-            ws_counter = _get_ck_ws_counter(a.device)
-            # Sync-free: derive total_tiles from tensor metadata. Use the
-            # transpose-aware M dimension (``can_handle`` already rejects
-            # trans_a=True on this backend, but keep the shape logic honest
-            # so it stays correct if that constraint is ever relaxed).
-            total_m = a.size(1) if trans_a else a.size(0)
-            n = b.size(1) if trans_b else b.size(2)
-            total_tiles = approximate_ck_standard_total_tiles(
-                total_m,
-                group_lens.numel(),
-                n,
-            )
-            resolved_lpx = resolve_ck_ws_local_per_xcd(
-                "auto",
-                total_tiles,
-                num_cu or _num_cus(a.device),
-                kernel_kind="standard",
-            )
-        return torch.ops.primus_turbo_cpp_extension.ck_grouped_gemm(
-            a,
-            b,
-            group_lens,
-            group_offs,
-            trans_a,
-            trans_b,
-            num_cu,
-            work_steal,
-            ws_counter,
-            resolved_lpx,
-        )
-
-
-class GroupedGEMMVariableKCKBackend(KernelBackend):
-    TAKES = {"grouped_gemm_variable_k": {"trans_c": [False, True], "cap_cu": [False, True]}}
-
-    @staticmethod
-    def kernel_id(**kwargs) -> str:
-        return "legacy/ck"
-
-    @staticmethod
-    def can_handle(
-        a,
-        b,
-        group_lens,
-        group_offs,
-        trans_a,
-        trans_b,
-        trans_c,
-        num_cu,
-        schedule="static",
-        inplace_add_to_out=False,
-        out=None,
-        _meta=None,
-        **kwargs,
-    ) -> bool:
-        if _meta is None:
-            _meta = variable_k_meta(
-                a, b, group_lens, trans_a, trans_b, trans_c, num_cu, schedule, inplace_add_to_out, out
-            )
-        _, a, b, _, trans_a, trans_b, _, _, schedule, add, out, _ = _meta
-        # This backend has no beta=1 accumulate epilogue.
-        supported = not add
-        supported &= build_ck()
-        supported &= schedule in _WS_SUPPORTED_SCHEDULES
-        supported &= _runs(a[2], "ck", VARIABLE_K.harness, schedule)
-        supported &= len(a[0]) == 2 and len(b[0]) == 2
-        supported &= a[1] in _COMMON_SUPPORTED_DTYPES and b[1] in _COMMON_SUPPORTED_DTYPES
-        supported &= trans_a and not trans_b
-        return supported
-
-    @staticmethod
-    def execute(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        trans_c: bool,
-        num_cu: int | None,
-        schedule: str = "static",
-        **kwargs,
-    ) -> torch.Tensor:
-        if trans_c:
-            lhs, rhs = b, a
-            trans_lhs, trans_rhs = not trans_b, not trans_a
-        else:
-            lhs, rhs = a, b
-            trans_lhs, trans_rhs = trans_a, trans_b
-        work_steal = schedule == "work_steal"
-        ws_counter: torch.Tensor | None = None
-        resolved_lpx = 0
-        if work_steal:
-            ws_counter = _get_ck_ws_counter(lhs.device)
-            # Variable-K total_tiles depends only on tensor shapes
-            # (lhs.size, rhs.size, group_lens.numel) -- exact and sync-free.
-            m_out = lhs.size(1) if trans_lhs else lhs.size(0)
-            n_out = rhs.size(0) if trans_rhs else rhs.size(1)
-            total_tiles = compute_ck_variable_k_total_tiles(
-                group_lens.numel(),
-                m_out,
-                n_out,
-            )
-            resolved_lpx = resolve_ck_ws_local_per_xcd(
-                "auto",
-                total_tiles,
-                num_cu or _num_cus(lhs.device),
-                kernel_kind="variable_k",
-            )
-        return torch.ops.primus_turbo_cpp_extension.ck_grouped_gemm_variable_k(
-            lhs,
-            rhs,
-            group_lens,
-            group_offs,
-            trans_lhs,
-            trans_rhs,
-            num_cu,
-            work_steal,
-            ws_counter,
-            resolved_lpx,
-        )
-
-
-# hipBLASLt's grouped launch reads ``group_lens`` on the host, to cut the operands into one GEMM per group: it waits
-# for the stream first (``pre_sync``), or it could read lengths that a queued kernel has yet to write.
-HIPBLASLT_WAITS = True
-
-
-class GroupedGEMMHipblasltBackend(KernelBackend):
-    # a limit on the CUs is not kept: hipBLASLt runs on all of them
-    TAKES = {"grouped_gemm": {"cap_cu": [False, True]}}
-
-    @staticmethod
-    def kernel_id(**kwargs) -> str:
-        return "legacy/hipblaslt"
-
-    @staticmethod
-    def can_handle(
-        a,
-        b,
-        group_lens,
-        group_offs,
-        trans_a,
-        trans_b,
-        num_cu,
-        schedule="static",
-        _meta=None,
-        **kwargs,
-    ) -> bool:
-        if _meta is None:
-            _meta = grouped_m_meta(a, b, group_lens, group_offs, trans_a, trans_b, num_cu, schedule)
-        _, a, b, _, trans_a, _, _, schedule = _meta
-        supported = schedule in _NON_WS_SUPPORTED_SCHEDULES
-        supported &= _runs(a[2], "hipblaslt", GROUPED_M.harness)
-        supported &= len(a[0]) == 2 and len(b[0]) == 3
-        supported &= a[1] in _COMMON_SUPPORTED_DTYPES and b[1] in _COMMON_SUPPORTED_DTYPES
-        supported &= not trans_a
-        return supported
-
-    @staticmethod
-    def execute(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        num_cu: int | None,
-        schedule: str = "static",
-        **kwargs,
-    ) -> torch.Tensor:
-        return torch.ops.primus_turbo_cpp_extension.hipblaslt_grouped_gemm(
-            a, b, group_lens, group_offs, trans_a, trans_b, HIPBLASLT_WAITS
-        )
-
-
-class GroupedGEMMVariableKHipblasltBackend(KernelBackend):
-    # a limit on the CUs is not kept: hipBLASLt runs on all of them
-    TAKES = {
-        "grouped_gemm_variable_k": {
-            "write": ["overwrite", "add"],
-            "out": ["same", "fp32"],
-            "trans_c": [False, True],
-            "cap_cu": [False, True],
-        }
-    }
-
-    @staticmethod
-    def kernel_id(**kwargs) -> str:
-        return "legacy/hipblaslt"
-
-    @staticmethod
-    def can_handle(
-        a,
-        b,
-        group_lens,
-        group_offs,
-        trans_a,
-        trans_b,
-        trans_c,
-        num_cu,
-        schedule="static",
-        inplace_add_to_out=False,
-        out=None,
-        _meta=None,
-        **kwargs,
-    ) -> bool:
-        if _meta is None:
-            _meta = variable_k_meta(
-                a, b, group_lens, trans_a, trans_b, trans_c, num_cu, schedule, inplace_add_to_out, out
-            )
-        _, a, b, _, trans_a, trans_b, _, _, schedule, add, out, _ = _meta
-        supported = schedule in _NON_WS_SUPPORTED_SCHEDULES
-        supported &= _runs(a[2], "hipblaslt", VARIABLE_K.harness)
-        supported &= len(a[0]) == 2 and len(b[0]) == 2
-        supported &= a[1] in _COMMON_SUPPORTED_DTYPES and b[1] in _COMMON_SUPPORTED_DTYPES
-        supported &= trans_a and not trans_b
-        if add:
-            supported &= out is not None and meta_contiguous(out[0], out[2])
-            supported &= out is not None and out[1] in (a[1], "float32")
-        return supported
-
-    @staticmethod
-    def execute(
-        a: torch.Tensor,
-        b: torch.Tensor,
-        group_lens: torch.Tensor,
-        group_offs: torch.Tensor,
-        trans_a: bool,
-        trans_b: bool,
-        trans_c: bool,
-        num_cu: int | None,
-        schedule: str = "static",
-        inplace_add_to_out: bool = False,
-        out: torch.Tensor | None = None,
-        **kwargs,
-    ) -> torch.Tensor | bool:
-        if trans_c:
-            lhs, rhs = b, a
-            trans_lhs, trans_rhs = not trans_b, not trans_a
-        else:
-            lhs, rhs = a, b
-            trans_lhs, trans_rhs = trans_a, trans_b
-
-        beta = 1.0 if inplace_add_to_out else 0.0
-        out = torch.ops.primus_turbo_cpp_extension.hipblaslt_grouped_gemm(
-            lhs, rhs, group_lens, group_offs, trans_lhs, trans_rhs, HIPBLASLT_WAITS, beta, out
-        )
-        return False if inplace_add_to_out else out
-
+# ---- the backends: the libraries' are in libraries/ ----
 
 # The FlyDSL Kernel Cells of each harness (``dispatch_cells.py``); by default the one ``defaults/`` names.
 GroupedGEMMFlyDSLBackend = GROUPED_M.backend("flydsl")

@@ -27,6 +27,9 @@ from primus_turbo.kernels.gemm.libraries import ck as ck_lib
 from primus_turbo.kernels.gemm.libraries import hipblaslt as hipblaslt_lib
 from primus_turbo.kernels.grouped_gemm import dispatch as dispatch_grouped
 from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
+from primus_turbo.kernels.grouped_gemm import libraries as grouped_libraries
+from primus_turbo.kernels.grouped_gemm.libraries import ck as grouped_ck
+from primus_turbo.kernels.grouped_gemm.libraries import hipblaslt as grouped_hipblaslt
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -54,7 +57,8 @@ def arch(monkeypatch):
 
     def fake(name):
         modules = (dispatch, fp8, fp8_contract, fp4, fp6, aiter_lib, ck_lib, hipblaslt_lib)
-        for module in (*modules, dispatch_grouped, dispatch_grouped_fp8):
+        grouped = (dispatch_grouped, dispatch_grouped_fp8, grouped_libraries, grouped_ck, grouped_hipblaslt)
+        for module in (*modules, *grouped):
             for known in ("gfx942", "gfx950", "gfx1250"):
                 if hasattr(module, f"is_{known}"):
                     monkeypatch.setattr(module, f"is_{known}", lambda known=known: known == name)

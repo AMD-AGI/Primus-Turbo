@@ -219,6 +219,11 @@ The entries after this section are of `main`; the operators of the branch are in
   (`grouped_m_meta`, `variable_k_meta`), their words and what of a call the harness has no words for, and `cap_cu`,
   moved from `dispatch_cells.py`, which imports them with the rest of the dispatch; they import `kernels/_request.py`,
   not the dispatch. A move: what runs is unchanged.
+- The grouped GEMM's libraries are `kernels/grouped_gemm/libraries/`, as the dense GEMM's: `ck.py` (the bf16 / fp16
+  grouped-M and variable-K backends with the work-stealing counter, and the two FP8 ones), `hipblaslt.py` (the same
+  four, with `HIPBLASLT_WAITS`), and in `__init__.py` `COMPUTES` / `computes()` (the `libraries` field, `LIBRARIES`
+  and `library()` of the grouped `defaults/`, the same data), `runs()` and `library_runs()` (from `dispatch.py`) and
+  the dtypes the backends take. `dispatch.py` and `dispatch_fp8.py` import them. A move: what runs is unchanged.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8
