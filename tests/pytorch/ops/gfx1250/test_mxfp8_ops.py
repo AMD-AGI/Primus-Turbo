@@ -374,9 +374,9 @@ def test_grouped_mlp_cached(shape, main_grad_dtype):
         _check(name, inc, dw_bf.grad, 20)
 
 
-def _first_write_case(kind):
-    """``two_microbatches(fill)`` of the expert MLP or the dense linear: the fp32 main_grads, filled with ``fill``
-    first, after two fused wgrads."""
+def _first_write_case(kind, dtype=torch.float32):
+    """``two_microbatches(fill)`` of the expert MLP or the dense linear: the main_grads (``dtype``), filled with
+    ``fill`` first, after two fused wgrads."""
     if kind == "mlp":
         x, w1, w2, probs, dy, lens = _mlp_data(TOY)
         weights = (w1, w2)
@@ -395,7 +395,7 @@ def _first_write_case(kind):
             out.backward(dy)
 
     def two_microbatches(fill, after_first=lambda main_grads: None):
-        cached = [_cached(w, torch.float32) for w in weights]
+        cached = [_cached(w, dtype) for w in weights]
         main_grads = [p.data.main_grad for p in cached]
         for main_grad in main_grads:
             main_grad.fill_(fill)
@@ -409,11 +409,12 @@ def _first_write_case(kind):
 
 @on_gfx1250
 @pytest.mark.parametrize("kind", ["mlp", "linear"])
-def test_fused_wgrad_first_write(first_write, kind):
-    """The first fused wgrad after the consumer's ``begin_step`` replaces an fp32 main_grad, whatever it held, and
-    the next one accumulates: bitwise two micro-batches accumulated into a zeroed main_grad, the slices logged as
-    first-write ones. Without a consumer every wgrad accumulates."""
-    two_microbatches = _first_write_case(kind)
+@pytest.mark.parametrize("dtype", [torch.float32, BF16])
+def test_fused_wgrad_first_write(first_write, kind, dtype):
+    """The first fused wgrad after the consumer's ``begin_step`` replaces an fp32 or bf16 main_grad, whatever it
+    held, and the next one accumulates: bitwise two micro-batches accumulated into a zeroed main_grad, the slices
+    logged as first-write ones. Without a consumer every wgrad accumulates."""
+    two_microbatches = _first_write_case(kind, dtype)
     ref, kept = two_microbatches(0.0), two_microbatches(3.0)
     assert not any(torch.equal(a, b) for a, b in zip(kept, ref)), "no consumer: the old sum stays"
     first_write.begin_step()
@@ -611,16 +612,16 @@ def test_gfx1250_recipes(arch, monkeypatch):
 @pytest.mark.parametrize(
     "allow, begun, env, dtype",
     [(True, True, "1", torch.float32), (False, True, "1", torch.float32), (True, False, "1", torch.float32)]
-    + [(True, True, "0", torch.float32), (True, True, "1", BF16)],
+    + [(True, True, "0", torch.float32), (True, True, "1", BF16), (True, True, "1", torch.float16)],
 )
 def test_wgrad_first_write_rule(first_write, monkeypatch, allow, begun, env, dtype):
-    """A fused wgrad replaces an fp32 ``main_grad`` only on the first write after ``begin_step``, and only when
+    """A fused wgrad replaces an fp32 or bf16 ``main_grad`` only on the first write after ``begin_step``, and only when
     the caller and ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`` allow it; every other write accumulates."""
     monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", env)
     if begun:
         first_write.begin_step()
     main_grad = torch.empty(4, dtype=dtype)
-    first = allow and begun and env == "1" and dtype == torch.float32
+    first = allow and begun and env == "1" and dtype in (torch.float32, BF16)
     assert first_write.first_write_stores(main_grad, allow) is first
     first_write.record_overwrite(main_grad, first_write=True)
     assert not first_write.first_write_stores(main_grad, True)

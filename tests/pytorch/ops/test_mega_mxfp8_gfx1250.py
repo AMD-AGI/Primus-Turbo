@@ -483,3 +483,43 @@ def test_contract_rejected_ep1(ep1_group):
         )
     with pytest.raises(NotImplementedError, match="Megatron's clamp"):
         fused_mega_moe_fp8_stage2(l1, dw, handle, state, topk_idx, topk_w, w2, ep1_group, None)
+
+
+def test_wgrad_first_write_ep1(ep1_group, first_write):
+    """Under the gradient-buffer ownership contract (``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1`` and a consumer's
+    ``begin_step``) a step's first fused expert wgrad stores into the bf16 ``main_grad``, whatever it held, and the
+    next micro-batch's adds: bit for bit two micro-batches added into a zeroed ``main_grad``, the slices logged as
+    first-write ones. Without a consumer every wgrad adds."""
+    from primus_turbo.pytorch.kernels.fused_mega_moe import advance_weight_generation
+    from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8 import (
+        fused_mega_moe_fp8_stage1,
+        fused_mega_moe_fp8_stage2,
+    )
+
+    micro_batches = [_inputs(512, 1024, 512, 8, 4, seed) for seed in (71, 72)]
+    w1, w2 = micro_batches[0][3:5]
+
+    def two_micro_batches(fill):
+        advance_weight_generation()
+        weights = [w.clone().requires_grad_() for w in (w1, w2)]
+        for w in weights:
+            w.main_grad = torch.full_like(w, fill)
+            w.grad_added_to_main_grad = False
+        for x, topk_idx, topk_w, _, _, dy in micro_batches:
+            x, topk_w = x.clone().requires_grad_(), topk_w.clone().requires_grad_()
+            stage1 = fused_mega_moe_fp8_stage1(
+                x, topk_idx, topk_w, weights[0], ep1_group, "megatron", activation=SWIGLU
+            )
+            y = fused_mega_moe_fp8_stage2(
+                *stage1, topk_idx, topk_w, weights[1], ep1_group, SWIGLU, fuse_wgrad_accum_pattern="megatron"
+            )
+            y.backward(dy)
+        return [w.main_grad for w in weights]
+
+    ref, kept = two_micro_batches(0.0), two_micro_batches(3.0)
+    assert not any(torch.equal(a, b) for a, b in zip(kept, ref)), "no consumer: the old values stay"
+    first_write.begin_step()
+    got = two_micro_batches(3.0)
+    assert all(torch.equal(a, b) for a, b in zip(got, ref))
+    first_write.begin_step()
+    assert {(g.data_ptr(), g.numel(), g.dtype) for g in got} <= first_write.first_write_slices()
