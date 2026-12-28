@@ -23,8 +23,7 @@ the 288-shape Primus-Turbo MoE bench:
         tpc >= 16  -> global
 
     variable-K kernel (wgrad):
-        tpc < 64  -> per-xcd
-        tpc >= 64  -> global
+        global (a tile's cost follows its group's token count)
 
 (``tpc`` = total_tiles / num_sms.)
 """
@@ -72,10 +71,10 @@ def resolve_triton_ws_local_per_xcd(
 
     if ws_mode == "auto":
         if kernel_kind == _KERNEL_VARIABLE_K:
-            # wgrad: per-xcd wins on ~56% of shapes; global only takes over on
-            # very dense shapes.
-            if tpc < 64:
-                return per_xcd_full
+            # wgrad: a tile costs its group's K, which only the device knows, and
+            # tiles are ordered by group. No other XCD can take a tile in an XCD's
+            # phase-1 slice, so an expert with many tokens would keep its XCD busy
+            # while the others idle.
             return 0
         # standard kernel (fwd / dgrad):
         if tpc >= 16:

@@ -111,20 +111,12 @@ def test_auto_standard_floor_at_half():
 # ---------------------------------------------------------------------------
 
 
-def test_auto_variable_k_sparse_picks_per_xcd():
-    """tpc < 64 on the variable-K kernel -> per-xcd."""
-    # tpc = 1024 / 256 = 4 (< 64) -> per-xcd
-    assert resolve_triton_ws_local_per_xcd("auto", 1024, 256, kernel_kind="variable_k") == 128
-    # tpc = 63 (just under threshold)
-    assert resolve_triton_ws_local_per_xcd("auto", 16128, 256, kernel_kind="variable_k") == 2016
-
-
-def test_auto_variable_k_dense_picks_global():
-    """tpc >= 64 on the variable-K kernel -> global (returns 0)."""
-    # tpc = 64 exactly -> global
-    assert resolve_triton_ws_local_per_xcd("auto", 16384, 256, kernel_kind="variable_k") == 0
-    # tpc = 128
-    assert resolve_triton_ws_local_per_xcd("auto", 32768, 256, kernel_kind="variable_k") == 0
+@pytest.mark.parametrize("total_tiles", [1, 1024, 14336, 16128, 16384, 32768])
+def test_auto_variable_k_picks_global(total_tiles):
+    """The variable-K kernel always claims globally (returns 0): its tile cost follows the group's
+    token count, so per-XCD slices would leave a skewed expert's tiles to one XCD. 14336 tiles on
+    256 CUs is an MoE FC2 wgrad (64 experts, 7168 x 2048 out of 256 x 256 tiles)."""
+    assert resolve_triton_ws_local_per_xcd("auto", total_tiles, 256, kernel_kind="variable_k") == 0
 
 
 # ---------------------------------------------------------------------------

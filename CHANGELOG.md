@@ -101,6 +101,15 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   expert GEMMs together, 32 local experts, uniform routing: 4,396 -> 5,029 TFLOPS at 512 rows per
   expert, 5,256 -> 6,133 at 1024) and more for Kimi K3.1 Pro (+1.9% at 585 rows, +5.6% at 1170),
   with bitwise the same outputs ([#824](https://github.com/AMD-AGI/Primus-Turbo/pull/824)).
+- Triton BF16 grouped GEMM with `schedule="work_steal"`: the variable-K (wgrad) kernel always claims
+  tiles from one global counter. With fewer than 64 tiles per CU it used to split them into per-XCD slices
+  that no other XCD could take, so a hot expert's tiles all landed on one XCD. MoE layer with 256
+  experts, top-8, on 4x MI455X (EP4, 8192 tokens per rank, one expert taking 60% of the tokens): the FC2
+  wgrad goes from 108% slower than `static` to 3.5% faster. With ZeroEP running beside the expert GEMMs,
+  a training step under work stealing is now 1.6% faster than `static` (geomean over 4096 / 8192 tokens
+  under uniform, router and hot-expert routing), where it was 0.8% slower; hot-expert routing went from
+  +10.7% to -1.7% at 8192 tokens without overlap. Under uniform routing that wgrad is up to 7% slower
+  than with per-XCD slices, and still at or below `static`.
 
 ### Bug fixes
 
