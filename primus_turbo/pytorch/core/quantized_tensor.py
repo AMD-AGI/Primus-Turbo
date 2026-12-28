@@ -998,11 +998,11 @@ def _mxfp8_expert_weight_k_blocked(weight, dest_dtype, quant_config, need_weight
 
 
 def _create_mxfp8_weight_gfx1250(weight, dest_dtype, quant_config, need_weight_transpose_cache):
-    """``create_quantized_weight`` for an MXFP8 weight on gfx1250: both copies in gfx1250's MX GEMM layout, the one
-    its MXFP8 ops read, written from one read of the weight (32x32 blocks: W and Wᵀ share their scales). None for
+    """``create_quantized_weight`` for an MXFP8 weight on gfx1250. Write the requested copies in the MX GEMM
+    layout from one read of the weight (32x32 blocks: W and Wᵀ share their scales). Return None for
     a grouped (3-D) weight the FlyDSL MX GEMMs do not take: ``grouped_gemm_fp8`` reads the generic copies then."""
-    from primus_turbo.pytorch.ops.quantization import quantize_fp8_with_trans
-    from primus_turbo.pytorch.ops.utils import mx1250_recipes
+    from primus_turbo.pytorch.ops.quantization import quantize_fp8, quantize_fp8_with_trans
+    from primus_turbo.pytorch.ops.utils import _mx1250_transpose_shape, mx1250_recipes
 
     who, dense = "create_quantized_weight", weight.dim() == 2
     recipes = mx1250_recipes(who, quant_config, torch.bfloat16, None, None, weight, strict=dense)
@@ -1010,14 +1010,24 @@ def _create_mxfp8_weight_gfx1250(weight, dest_dtype, quant_config, need_weight_t
         return None
     recipe = recipes[2]
     with torch.no_grad():
-        row, row_scale, col, col_scale = quantize_fp8_with_trans(
-            weight.detach(),
-            dest_dtype,
-            quant_config.granularity,
-            block_size=quant_config.block_size,
-            scaling_recipe=recipe,
-            scaling_recipe_for_trans=recipe,
-        )
+        if not need_weight_transpose_cache and _mx1250_transpose_shape(weight.shape):
+            row, row_scale = quantize_fp8(
+                weight.detach(),
+                dest_dtype,
+                quant_config.granularity,
+                block_size=quant_config.block_size,
+                axis=weight.ndim - 1,
+                scaling_recipe=recipe,
+            )
+        else:
+            row, row_scale, col, col_scale = quantize_fp8_with_trans(
+                weight.detach(),
+                dest_dtype,
+                quant_config.granularity,
+                block_size=quant_config.block_size,
+                scaling_recipe=recipe,
+                scaling_recipe_for_trans=recipe,
+            )
     meta = dict(
         shape=weight.size(),
         orig_dtype=weight.dtype,

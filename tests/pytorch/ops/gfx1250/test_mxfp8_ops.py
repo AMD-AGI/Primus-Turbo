@@ -111,6 +111,71 @@ def _cached(w, main_grad_dtype=None, seed=6):
     return QuantizedTensorPair(q, q_t)
 
 
+@on_gfx1250
+def test_grouped_row_only_padded_fallback(monkeypatch):
+    """Padded weights keep the dual cast and the existing missing-column fallback."""
+    from primus_turbo.pytorch.ops import quantization
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the row-only cast requires two aligned dimensions")
+
+    monkeypatch.setattr(quantization, "quantize_fp8", unexpected)
+    w = _randn(3, 96, 160, scale=1 / 16)
+    row, col = create_quantized_weight(w, float8_e4m3, MX, need_weight_transpose_cache=False)
+    assert col is None
+    pair = _cached(w)
+    assert torch.equal(row.qdata.view(torch.uint8), pair.data.qdata.view(torch.uint8))
+    assert torch.equal(row.scale_inv.view(torch.uint8), pair.data.scale_inv.view(torch.uint8))
+
+    class Fallback(Exception):
+        pass
+
+    def dequantize(self):
+        raise Fallback
+
+    monkeypatch.setattr(QuantizedTensor, "dequantize", dequantize)
+    lens = torch.tensor([32, 0, 32], device="cuda", dtype=torch.int64)
+    with pytest.raises(Fallback):
+        grouped_gemm_fp8(_randn(64, 160), row, lens, config=MX)
+
+
+@on_gfx1250
+@pytest.mark.parametrize("main_grad_dtype", [None, BF16, torch.float32])
+def test_grouped_row_only_weight(main_grad_dtype, monkeypatch):
+    """One cached MX_W copy must give the same bits as a dual cast, including across backwards."""
+    from primus_turbo.triton.quantization.mxfp8_transpose import transpose_mx_weight
+
+    lens = torch.tensor([0, 49, 257, 6], device="cuda", dtype=torch.int64)
+    w = _randn(4, 512, 384, scale=1 / 16, seed=1).requires_grad_()
+    pair = _cached(w, main_grad_dtype)
+    row, col = create_quantized_weight(w, float8_e4m3, MX, need_weight_transpose_cache=False)
+    assert col is None
+    if main_grad_dtype is not None:
+        row.main_grad = pair.data.main_grad.clone()
+        row.grad_added_to_main_grad = False
+    q, s = transpose_mx_weight(row.qdata, row.scale_inv)
+    assert torch.equal(q.view(torch.uint8), pair.data_t.qdata.view(torch.uint8))
+    assert torch.equal(s.view(torch.uint8), pair.data_t.scale_inv.view(torch.uint8))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a row-only MX_W does not need to be dequantized")
+
+    monkeypatch.setattr(QuantizedTensor, "dequantize", unexpected)
+    for i in range(2):
+        x = _randn(312, 384, scale=1 / 16, seed=2 + i)
+        dy = _randn(312, 512, scale=1 / 16, seed=4 + i)
+        results = []
+        for operand, weight in ((pair, pair.data), (row, row)):
+            a = x.detach().requires_grad_()
+            fuse = "megatron" if main_grad_dtype is not None else None
+            out = grouped_gemm_fp8(a, operand, lens, config=MX, fuse_bgrad_accum_pattern=fuse)
+            out.backward(dy)
+            results.append((out, a.grad, weight.main_grad if fuse else weight.grad))
+            weight.grad = None
+        for actual, expected in zip(*results):
+            assert torch.equal(actual, expected)
+
+
 # ---------------------------------------------------------------------------------------------------- dense linear
 
 

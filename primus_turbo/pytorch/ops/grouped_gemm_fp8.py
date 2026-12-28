@@ -44,6 +44,7 @@ from primus_turbo.pytorch.ops.utils import (
     _ensure_contiguous_grad_out,
     _get_dummy_wgrad,
     _get_fp8_dtype,
+    _mx1250_transpose_shape,
     _setup_fused_grad_accum,
     mx1250_recipes,
 )
@@ -622,6 +623,24 @@ class FP8GroupedGemmTensorFunc(torch.autograd.Function):
         )
 
 
+def _can_transpose_mx_weight(weight):
+    # mx1250_recipes and check_quantized_tensor have checked MX_W and the
+    # row axis. Only the non-padded 16x16 tile layout is handled here.
+    g, n, k = weight.shape
+    q, scale = weight.qdata, weight.scale_inv
+    return (
+        _mx1250_transpose_shape(weight.shape)
+        and not weight.k_blocked
+        and q.shape == (g, n, k)
+        and q.dtype == torch.float8_e4m3fn
+        and q.is_contiguous()
+        and scale.shape == (g, n // 32, k // 128, 32, 4)
+        and scale.dtype == torch.float8_e8m0fnu
+        and scale.is_contiguous()
+        and q.device == scale.device
+    )
+
+
 class FP8GroupedGemmMXFunc(torch.autograd.Function):
     """MXFP8 grouped GEMM autograd (MX_BLOCKWISE), Triton backend.
 
@@ -717,6 +736,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
 
             group_offs_padded_rowwise = quantized_a.group_offs
 
+        ctx.transpose_weight = False
         if not isinstance(b, QuantizedTensor):
             # NOTE: If b is not a QuantizedTensor use quantize_fp8_with_trans to avoid call dequantize.
 
@@ -733,25 +753,27 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             quantized_b = b
             check_quantized_tensor(quantized_b, config, axis=-1, scaling_recipe=b_scaling_recipe)
 
-            if b_t is None:
-                quantized_b_t = QuantizedTensor.quantize(
-                    quantized_b.dequantize(),
-                    quantized_b.real_dtype,
-                    config.granularity,
-                    axis=-2,
-                    block_size=config.block_size,
-                    scaling_recipe=b_scaling_recipe,
-                )
-            else:
-                assert isinstance(b_t, QuantizedTensor)
-                quantized_b_t = b_t
-
-            b_fp8_row = quantized_b.qdata
-            b_scale_row = quantized_b.scale_inv
-            b_fp8_col = quantized_b_t.qdata
-            b_scale_col = quantized_b_t.scale_inv
+            b_fp8_row, b_scale_row = quantized_b.qdata, quantized_b.scale_inv
             b_row_k_blocked = quantized_b.k_blocked
-            b_col_k_blocked = quantized_b_t.k_blocked
+            if b_t is None and mx1250 and _can_transpose_mx_weight(quantized_b):
+                # Save the cached row operand itself. Build its transpose only
+                # for dgrad, so outstanding forwards keep no extra weight copy.
+                ctx.transpose_weight = True
+                b_fp8_col, b_scale_col = b_fp8_row, b_scale_row
+                b_col_k_blocked = False
+            else:
+                if b_t is None:
+                    b_t = QuantizedTensor.quantize(
+                        quantized_b.dequantize(),
+                        quantized_b.real_dtype,
+                        config.granularity,
+                        axis=-2,
+                        block_size=config.block_size,
+                        scaling_recipe=b_scaling_recipe,
+                    )
+                assert isinstance(b_t, QuantizedTensor)
+                b_fp8_col, b_scale_col = b_t.qdata, b_t.scale_inv
+                b_col_k_blocked = b_t.k_blocked
 
         total_m = int(a.size(0))
         # fwd: read rowwise-padded layout (group_offs_padded_rowwise); the output
@@ -821,6 +843,11 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             scaling_recipe_for_trans=grad_out_scaling_recipe,
         )
 
+        if ctx.transpose_weight:
+            from primus_turbo.triton.quantization.mxfp8_transpose import transpose_mx_weight
+
+            b_fp8_col, b_scale_col = transpose_mx_weight(b_fp8_col, b_scale_col)
+
         # dgrad: grad_a = grad_out @ b_col^T  (same single NT op as fwd)
         grad_a = grouped_gemm_fp8_impl(
             grad_out_fp8_row,
@@ -838,6 +865,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
             group_offs_out=group_offs,
             b_k_blocked=ctx.b_col_k_blocked,
         )
+        del b_fp8_col, b_scale_col
         grad_a = grad_a[: ctx.total_m]
 
         # wgrad: grad_b[g] = grad_out_col[g] @ a_col[g]^T  (variable-K over colwise-128 M_g)

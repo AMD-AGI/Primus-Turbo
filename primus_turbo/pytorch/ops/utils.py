@@ -51,6 +51,11 @@ def mx1250_main_grad_ok(grouped: bool, main_grad) -> bool:
     )
 
 
+def _mx1250_transpose_shape(shape):
+    """The grouped MX_W byte transpose takes complete 128-wide steps in both directions."""
+    return len(shape) == 3 and min(shape) > 0 and shape[1] % 128 == shape[2] % 128 == 0
+
+
 def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu_width=None, strict=True):
     """The scaling recipes ``(MX_A, MX_B, MX_W)`` of the MXFP8 op ``who`` on gfx1250: the row and column copies of
     its activation ``a`` / ``a_t``, the copies of its ``weights`` (each followed by its transposed copy or None).
