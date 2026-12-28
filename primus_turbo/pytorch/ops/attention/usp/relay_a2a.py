@@ -136,7 +136,8 @@ def _exchange(
 #   backward), 1 for the output and its gradient. The output of each call (S bytes) is needed anyway; the
 #   chunk sets what the relay adds on top:
 #       compiled or functional path: about 1 x chunk of temporaries while a call runs, freed afterwards;
-#       eager path (non-functional backward): a workspace of about 2 x chunk, held between calls.
+#       eager in-place path (the backward, and the forward outside a selective activation checkpoint): a
+#       workspace of about 2 x chunk, held between calls.
 #   Number of chunks per call = ceil(S / chunk); each chunk costs two collectives and the copies around them.
 #
 #   1. Memory headroom H = device memory - peak reserved memory of the training step without the relay

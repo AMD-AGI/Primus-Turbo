@@ -4,12 +4,17 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import collections
 import itertools
 import random
+from unittest import mock
 
 import pytest
 import torch
 import torch.distributed as dist
+from torch._dynamo.backends.common import aot_autograd
+from torch._functorch.aot_autograd import make_boxed_func
+from torch._functorch.partitioners import min_cut_rematerialization_partition
 from torch.distributed.device_mesh import init_device_mesh
 from torch.testing._internal import common_distributed
 from torch.testing._internal.common_distributed import (
@@ -17,6 +22,7 @@ from torch.testing._internal.common_distributed import (
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
+from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import (
     CheckpointPolicy,
     checkpoint,
@@ -26,6 +32,7 @@ from torch.utils.checkpoint import (
 import primus_turbo.pytorch as pt
 from primus_turbo.pytorch.core.low_precision import Float8QuantConfig, ScalingGranularity
 from primus_turbo.pytorch.modules import TurboAttention
+from primus_turbo.pytorch.ops.attention import flash_attn_usp_interface as usp_interface
 from primus_turbo.pytorch.ops.attention.usp import relay_a2a
 from primus_turbo.pytorch.ops.attention.usp.relay_a2a import (
     relay_applies,
@@ -34,6 +41,33 @@ from primus_turbo.pytorch.ops.attention.usp.relay_a2a import (
 )
 
 common_distributed.TIMEOUT_DEFAULT = 600
+
+_FUNCTIONAL_ALL_TO_ALL = torch.ops._c10d_functional.all_to_all_single.default
+
+
+class _AllToAllCounter(TorchDispatchMode):
+    """Counts the all-to-alls that reach the dispatcher, per process group and kind: "functional" or
+    "in_place"."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = collections.Counter()
+
+    def on(self, group, kind=None):
+        """The calls on ``group``, of ``kind`` if given."""
+        return sum(c for (name, k), c in self.calls.items() if name == group.group_name and kind in (None, k))
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is _FUNCTIONAL_ALL_TO_ALL:
+            self.calls[args[3], "functional"] += 1
+        elif func is torch.ops.c10d.alltoall_base_.default:
+            self.calls[dist.ProcessGroup.unbox(args[2]).group_name, "in_place"] += 1
+        return func(*args, **(kwargs or {}))
+
+
+def _graph_all_to_alls(ops, group):
+    """The functional all-to-alls on ``group`` among a traced graph's (target, group name) pairs."""
+    return sum(1 for target, name in ops if target is _FUNCTIONAL_ALL_TO_ALL and name == group.group_name)
 
 
 def _take(bufs, segments):
@@ -132,9 +166,10 @@ class UlyssesRelayA2ATestCase(MultiProcessTestCase):
             ref = torch.empty_like(x)
             dist.all_to_all_single(ref, x, group=pair)
             for functional in (True, False):
-                before = relay_group._get_sequence_number_for_group()
-                got = relayed_all_to_all(x, relay_group, functional)
-                assert relay_group._get_sequence_number_for_group() - before == 2
+                with _AllToAllCounter() as counter:
+                    got = relayed_all_to_all(x, relay_group, functional)
+                kind = "functional" if functional else "in_place"
+                assert counter.on(relay_group, kind) == 2 and sum(counter.calls.values()) == 2, counter.calls
                 assert got.shape == x.shape and got.dtype == x.dtype
                 assert torch.equal(got, ref), (numel, dtype, functional)
         dist.destroy_process_group()
@@ -168,16 +203,16 @@ class UlyssesRelayA2ATestCase(MultiProcessTestCase):
                 compile_case = dtype == torch.bfloat16 and chunk_bytes in compile_sizes
                 modes = ("functional", "eager") + (("compiled",) if compile_case else ())
                 for mode in modes:
-                    before = relay_group._get_sequence_number_for_group()
+                    case = (numel, dtype, chunk_bytes, mode)
                     if mode == "compiled":
+                        # a dispatch mode would make torch.compile run the call eagerly: not counted
                         got = compiled(x, chunk_bytes)
                     else:
-                        got = relayed_all_to_all(
-                            x, relay_group, mode == "functional", chunk_bytes=chunk_bytes
-                        )
-                    case = (numel, dtype, chunk_bytes, mode)
-                    if mode != "compiled":
-                        assert relay_group._get_sequence_number_for_group() - before == 2 * chunks, case
+                        with _AllToAllCounter() as counter:
+                            got = relayed_all_to_all(
+                                x, relay_group, mode == "functional", chunk_bytes=chunk_bytes
+                            )
+                        assert counter.on(relay_group) == 2 * chunks, case
                     assert torch.equal(got, ref), case
         dist.destroy_process_group()
 
@@ -256,7 +291,8 @@ class UlyssesRelayA2ATestCase(MultiProcessTestCase):
     @skip_if_lt_x_gpu(4)
     def test_attention_with_relay_equals_plain(self):
         """The relay only moves data: outputs and gradients are bitwise equal to the pair's exchange, and
-        every exchange goes through the relay group (2 calls each, 2 exchanges in forward and backward)."""
+        every exchange goes through the relay group (2 calls each, 2 exchanges in forward and backward), in
+        place: without a selective checkpoint the forward does not take the functional all-to-all."""
         self._init_process()
         pair, ring, relay_group = self._groups()
         for fp8, qkv_format, causal in itertools.product(
@@ -265,13 +301,12 @@ class UlyssesRelayA2ATestCase(MultiProcessTestCase):
             inputs, grad = self._inputs(qkv_format)
             plain = self._forward_backward(fp8, inputs, grad, causal, (pair, ring), None)
             again = self._forward_backward(fp8, inputs, grad, causal, (pair, ring), None)
-            relay_before = relay_group._get_sequence_number_for_group()
-            pair_before = pair._get_sequence_number_for_group()
-            relayed = self._forward_backward(fp8, inputs, grad, causal, (pair, ring), relay_group)
-            torch.cuda.synchronize()
+            with _AllToAllCounter() as counter:
+                relayed = self._forward_backward(fp8, inputs, grad, causal, (pair, ring), relay_group)
+                torch.cuda.synchronize()
             case = (fp8, qkv_format, causal)
-            assert relay_group._get_sequence_number_for_group() - relay_before == 8, case
-            assert pair._get_sequence_number_for_group() == pair_before, case
+            assert counter.on(relay_group, "in_place") == 8, (case, counter.calls)
+            assert sum(counter.calls.values()) == 8, (case, counter.calls)
             for name, p, a, r in zip(("out", "dq", "dk", "dv"), plain, again, relayed):
                 assert torch.equal(p, a), f"{case} {name}: plain call not reproducible"
                 assert torch.equal(p, r), f"{case} {name}: relayed differs from plain"
@@ -286,10 +321,12 @@ class UlyssesRelayA2ATestCase(MultiProcessTestCase):
         for fp8 in (False, True):
             inputs, grad = self._inputs("bshd")
             plain = self._forward_backward(fp8, inputs, grad, False, (pair, ring), None)
-            before = relay_group._get_sequence_number_for_group()
-            chunked = self._forward_backward(fp8, inputs, grad, False, (pair, ring), relay_group, 64 << 10)
-            torch.cuda.synchronize()
-            assert relay_group._get_sequence_number_for_group() - before > 8, fp8
+            with _AllToAllCounter() as counter:
+                chunked = self._forward_backward(
+                    fp8, inputs, grad, False, (pair, ring), relay_group, 64 << 10
+                )
+                torch.cuda.synchronize()
+            assert counter.on(relay_group) > 8 and counter.on(pair) == 0, (fp8, counter.calls)
             for name, p, c in zip(("out", "dq", "dk", "dv"), plain, chunked):
                 assert torch.equal(p, c), f"fp8={fp8} {name}: chunked relay differs from plain"
         dist.destroy_process_group()
@@ -297,43 +334,89 @@ class UlyssesRelayA2ATestCase(MultiProcessTestCase):
     @skip_if_lt_x_gpu(4)
     def test_compiled_turbo_attention_with_relay(self):
         """TurboAttention passes the relay group and chunk size through, and the relay works under
-        torch.compile: compiled calls with and without the relay give bitwise equal outputs and gradients
-        (BF16 and FP8), and the relayed one runs its exchanges on the relay group."""
+        torch.compile (BF16 and FP8):
+        - compiled calls with and without the relay give bitwise equal outputs and gradients;
+        - traced with fullgraph and Inductor's partitioner, the forward and the backward graphs run every
+          exchange on the relay group as functional all-to-alls (two per exchange in one chunk), the op a
+          selective checkpoint policy can save, and none on the pair;
+        - those graphs equal the ones traced when the relay's forward calls were always functional, and
+          their outputs and gradients equal the eager call's bitwise."""
         self._init_process()
         pair, ring, relay_group = self._groups()
         fp8_config = Float8QuantConfig(granularity=ScalingGranularity.BLOCKWISE, block_size=64)
+        all_to_all_forward = usp_interface._all_to_all_forward
+
+        def make(fp8, relay, chunk_bytes):
+            return TurboAttention(
+                softmax_scale=inputs[0].shape[-1] ** (-0.5),
+                deterministic=True,
+                fp8_config=fp8_config if fp8 else None,
+                ulysses_group=pair,
+                ring_group=ring,
+                ulysses_relay_group=relay,
+                ulysses_relay_chunk_bytes=chunk_bytes,
+            )
+
+        def run(module, inputs, grad):
+            leaves = [t.detach().clone().requires_grad_() for t in inputs]
+            o = module(*leaves)
+            o.backward(grad)
+            torch.cuda.synchronize()
+            return [o.detach()] + [t.grad for t in leaves]
+
+        def traced(module, inputs, grad):
+            graphs = []
+
+            def record(gm, _):
+                graphs.append(
+                    [
+                        (node.target, node.args[3] if node.target is _FUNCTIONAL_ALL_TO_ALL else None)
+                        for node in gm.graph.nodes
+                        if node.op == "call_function"
+                    ]
+                )
+                return make_boxed_func(gm.forward)
+
+            torch._dynamo.reset()
+            # Inductor's partitioner: the default one also copies a forward all-to-all into the backward graph
+            backend = aot_autograd(
+                fw_compiler=record, bw_compiler=record, partition_fn=min_cut_rematerialization_partition
+            )
+            return run(torch.compile(module, backend=backend, fullgraph=True), inputs, grad), graphs
+
+        def always_functional_relay(input, group, relay_group=None, relay_chunk_bytes=None):
+            if relay_group is not None and relay_applies(input, group, relay_group):
+                return relayed_all_to_all(input, relay_group, functional=True, chunk_bytes=relay_chunk_bytes)
+            return all_to_all_forward(input, group)
+
         for fp8 in (False, True):
             inputs, grad = self._inputs("bshd")
-            results = []
-            for relay in (None, relay_group):
-                module = TurboAttention(
-                    softmax_scale=inputs[0].shape[-1] ** (-0.5),
-                    deterministic=True,
-                    fp8_config=fp8_config if fp8 else None,
-                    ulysses_group=pair,
-                    ring_group=ring,
-                    ulysses_relay_group=relay,
-                    ulysses_relay_chunk_bytes=None if relay is None else 1 << 20,
-                )
-                compiled = torch.compile(module)
-                leaves = [t.detach().clone().requires_grad_() for t in inputs]
-                before = relay_group._get_sequence_number_for_group()
-                o = compiled(*leaves)
-                o.backward(grad)
-                torch.cuda.synchronize()
-                ran = relay_group._get_sequence_number_for_group() - before
-                assert (ran > 0) == (relay is not None), (
-                    f"fp8={fp8} relay={relay is not None}: {ran} relay calls"
-                )
-                results.append([o.detach()] + [t.grad for t in leaves])
-            for name, p, r in zip(("out", "dq", "dk", "dv"), *results):
+            plain, relayed = (
+                run(torch.compile(make(fp8, relay, chunk_bytes)), inputs, grad)
+                for relay, chunk_bytes in ((None, None), (relay_group, 1 << 20))
+            )
+            for name, p, r in zip(("out", "dq", "dk", "dv"), plain, relayed):
                 assert torch.equal(p, r), f"fp8={fp8} {name}: compiled relayed differs from compiled plain"
+
+            eager = run(make(fp8, None, None), inputs, grad)
+            got, graphs = traced(make(fp8, relay_group, 0), inputs, grad)
+            with mock.patch.object(usp_interface, "_all_to_all_forward", always_functional_relay):
+                _, graphs_before = traced(make(fp8, relay_group, 0), inputs, grad)
+            assert len(graphs) == 2, f"fp8={fp8}: {len(graphs)} graphs, expected a forward and a backward"
+            for label, ops in zip(("forward", "backward"), graphs):
+                counts = (_graph_all_to_alls(ops, relay_group), _graph_all_to_alls(ops, pair))
+                assert counts == (4, 0), f"fp8={fp8} {label}: (relay, pair) functional all-to-alls {counts}"
+            assert graphs == graphs_before, f"fp8={fp8}: graphs differ from the always-functional relay's"
+            for name, e, g in zip(("out", "dq", "dk", "dv"), eager, got):
+                assert torch.equal(e, g), f"fp8={fp8} {name}: traced relayed differs from eager"
+        torch._dynamo.reset()
         dist.destroy_process_group()
 
     @skip_if_lt_x_gpu(4)
     def test_selective_checkpoint_keeps_the_relayed_all_to_alls(self):
-        """Under a policy that saves the functional all-to-all, the recompute reuses both relay calls of
-        both forward exchanges: 4 collectives on the relay group in the forward, 4 in the backward."""
+        """Under a policy that saves the functional all-to-all, the forward's relay calls are functional and
+        the recompute reuses both relay calls of both forward exchanges: 4 functional all-to-alls on the relay
+        group in the forward, and only the backward's 4 in-place ones after it."""
         self._init_process()
         pair, ring, relay_group = self._groups()
         saved = {torch.ops._c10d_functional.all_to_all_single.default}
@@ -346,21 +429,20 @@ class UlyssesRelayA2ATestCase(MultiProcessTestCase):
             uncheckpointed = self._forward_backward(fp8, inputs, grad, False, (pair, ring), relay_group)
 
             leaves = [t.detach().clone().requires_grad_() for t in inputs]
-            before = relay_group._get_sequence_number_for_group()
-            o = checkpoint(
-                lambda q, k, v, fp8=fp8: self._attn(fp8, q, k, v, False, pair, ring, relay_group),
-                *leaves,
-                use_reentrant=False,
-                context_fn=lambda: create_selective_checkpoint_contexts(policy),
-            )
-            after_forward = relay_group._get_sequence_number_for_group()
-            o.backward(grad)
-            torch.cuda.synchronize()
-            after_backward = relay_group._get_sequence_number_for_group()
-
-            assert after_forward - before == 4, f"fp8={fp8}: forward ran {after_forward - before}"
-            assert after_backward - after_forward == 4, (
-                f"fp8={fp8}: backward ran {after_backward - after_forward}"
+            with _AllToAllCounter() as counter:
+                o = checkpoint(
+                    lambda q, k, v, fp8=fp8: self._attn(fp8, q, k, v, False, pair, ring, relay_group),
+                    *leaves,
+                    use_reentrant=False,
+                    context_fn=lambda: create_selective_checkpoint_contexts(policy),
+                )
+                forward = dict(counter.calls)
+                o.backward(grad)
+                torch.cuda.synchronize()
+            name = relay_group.group_name
+            assert forward == {(name, "functional"): 4}, f"fp8={fp8}: forward ran {forward}"
+            assert counter.calls == {(name, "functional"): 4, (name, "in_place"): 4}, (
+                f"fp8={fp8}: forward and backward ran {counter.calls}"
             )
             got = [o.detach()] + [t.grad for t in leaves]
             for name, ref, g in zip(("out", "dq", "dk", "dv"), uncheckpointed, got):
@@ -397,10 +479,10 @@ class UlyssesRelayA2ATestCase(MultiProcessTestCase):
         cp4, ring4, _ = self._groups(ulysses_degree=4)
         inputs, grad = self._inputs("bshd")
         plain = self._forward_backward(False, inputs, grad, False, (cp4, ring4), None)
-        before = relay_group._get_sequence_number_for_group()
-        relayed = self._forward_backward(False, inputs, grad, False, (cp4, ring4), relay_group)
-        torch.cuda.synchronize()
-        assert relay_group._get_sequence_number_for_group() == before
+        with _AllToAllCounter() as counter:
+            relayed = self._forward_backward(False, inputs, grad, False, (cp4, ring4), relay_group)
+            torch.cuda.synchronize()
+        assert counter.on(relay_group) == 0 and counter.on(cp4, "in_place") == 4, counter.calls
         for name, p, r in zip(("out", "dq", "dk", "dv"), plain, relayed):
             assert torch.equal(p, r), f"CP 4 {name}"
         dist.destroy_process_group()

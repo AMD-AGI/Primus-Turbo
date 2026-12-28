@@ -64,6 +64,11 @@ def _in_selective_checkpoint() -> bool:
     )
 
 
+def _has_functional_all_to_all(group: dist.ProcessGroup) -> bool:
+    """Whether the functional all-to-all can run on ``group``."""
+    return _HAS_FUNCTIONAL_ALL_TO_ALL and bool(getattr(group, "group_name", None))
+
+
 def _all_to_all_forward(
     input: torch.Tensor,
     group: dist.ProcessGroup,
@@ -81,20 +86,21 @@ def _all_to_all_forward(
     the functional op.
 
     With ``relay_group``, a pair's exchange is relayed through it (``usp.relay_a2a``) when possible, in chunks of
-    at most ``relay_chunk_bytes``.
+    at most ``relay_chunk_bytes``. Eagerly, the relay's calls follow the same rule: functional under a selective
+    activation checkpoint, in place otherwise. Under ``torch.compile`` they stay functional, as they were
+    traced before: Dynamo would trace an in-place call into the functional op followed by a copy into its
+    preallocated buffer.
     """
-    if relay_group is not None and relay_applies(input, group, relay_group):
-        return relayed_all_to_all(input, relay_group, functional=True, chunk_bytes=relay_chunk_bytes)
     n = group.size()
     assert input.shape[0] % n == 0, (
         f"all-to-all dim 0 ({input.shape[0]}) is not divisible by the group size ({n})"
     )
-    if (
-        not torch.compiler.is_compiling()
-        and _HAS_FUNCTIONAL_ALL_TO_ALL
-        and getattr(group, "group_name", None)
-        and _in_selective_checkpoint()
-    ):
+    if relay_group is not None and relay_applies(input, group, relay_group):
+        functional = _has_functional_all_to_all(relay_group) and (
+            torch.compiler.is_compiling() or _in_selective_checkpoint()
+        )
+        return relayed_all_to_all(input, relay_group, functional=functional, chunk_bytes=relay_chunk_bytes)
+    if not torch.compiler.is_compiling() and _has_functional_all_to_all(group) and _in_selective_checkpoint():
         splits = [input.shape[0] // n] * n
         out = torch.ops._c10d_functional.all_to_all_single(input, splits, splits, group.group_name)
         return torch.ops._c10d_functional.wait_tensor(out)

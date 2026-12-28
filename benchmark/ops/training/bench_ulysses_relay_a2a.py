@@ -8,10 +8,11 @@
 
 The world is split into pairs of consecutive ranks (2i, 2i + 1), the Ulysses groups of CP 2; the relay group
 is the whole world (``usp.relay_a2a``). For each size (MiB per rank) it times, with the ranks aligned by a
-barrier first, the pair's ``all_to_all_single`` and the relayed exchange in both forms (functional, as in the
-forward, and in place, as in the backward), and reports the max over ranks of each rank's median, the
-speedup, the host time to issue each call, and whether ``relay_applies`` takes the relay at that size
-(``MIN_RELAY_BYTES``). Each relayed result is checked bitwise against the pair's once.
+barrier first, the pair's ``all_to_all_single`` and the relayed exchange in both forms (functional, as in a
+forward under selective activation checkpointing, and in place, as in other forwards and the backward). It
+reports the max over ranks of each rank's median, the speedup, the host time to issue each call, and whether
+``relay_applies`` takes the relay at that size (``MIN_RELAY_BYTES``). Each relayed result is checked bitwise
+against the pair's once.
 
 Example (single node, 8 GPUs):
 
