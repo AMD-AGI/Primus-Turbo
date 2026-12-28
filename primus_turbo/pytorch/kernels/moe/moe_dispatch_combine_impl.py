@@ -56,10 +56,14 @@ class EPBufferConfig:
             Ranks may dispatch different numbers of tokens, but a growth
             waits for every rank to grow; for counts that change per step,
             set this to their maximum.
-        v2_sdma: DeepEP ``v2`` peer copies on the SDMA engines (gfx1250,
-            experimental): a ``primus_turbo.pytorch.deep_ep.V2SdmaConfig``,
+        v2_sdma: DeepEP ``v2`` peer copies on the SDMA engines (gfx1250 and
+            gfx950, experimental): a ``primus_turbo.pytorch.deep_ep.V2SdmaConfig``,
             passed to the in-tree backend's ``Buffer``; ``None`` (default)
-            keeps them on the CUs.
+            takes the architecture's default (combine and dispatch on SDMA
+            with gfx950, on the CUs with gfx1250).
+        intranode_backend: the DeepEP version of the in-tree backend's
+            ``Buffer`` (``"v1"`` or ``"v2"``, see ``Buffer``); ``None``
+            (default) takes this GPU's one.
     """
 
     num_sms: int = 32
@@ -67,6 +71,7 @@ class EPBufferConfig:
     combine_config: Any = None
     num_max_tokens_per_rank: int = 0
     v2_sdma: Any = None
+    intranode_backend: Optional[str] = None
 
 
 _DEFAULT_BUFFER_CONFIG = EPBufferConfig(
@@ -83,6 +88,7 @@ def set_buffer_global_config(
     autotune_config: Optional[tuple] = None,
     num_max_tokens_per_rank: int = 0,
     v2_sdma: Any = None,
+    intranode_backend: Optional[str] = None,
 ) -> None:
     """Store the SM count and optional per-operation configs.
 
@@ -102,6 +108,7 @@ def set_buffer_global_config(
             backend's built-in defaults for the current EP group size.
         num_max_tokens_per_rank: See ``EPBufferConfig``.
         v2_sdma: See ``EPBufferConfig``.
+        intranode_backend: See ``EPBufferConfig``.
     """
     global _buffer_config
     dispatch_cfg, combine_cfg = autotune_config if autotune_config is not None else (None, None)
@@ -111,6 +118,7 @@ def set_buffer_global_config(
         combine_config=combine_cfg,
         num_max_tokens_per_rank=num_max_tokens_per_rank,
         v2_sdma=v2_sdma,
+        intranode_backend=intranode_backend,
     )
     if new_config != _buffer_config:
         for name, backend in _backend_instances.items():
@@ -237,6 +245,10 @@ class _DeepEPLikeBackend:
         """Extra keyword arguments forwarded to ``BufferClass(group, nvl, rdma, **kwargs)``."""
         return {}
 
+    def _size_kwargs(self, config: EPBufferConfig) -> dict:
+        """Extra keyword arguments of ``BufferClass``'s config and buffer-size helpers."""
+        return {}
+
     # ------------------------------------------------------------------
     # EPBackend interface
     # ------------------------------------------------------------------
@@ -256,8 +268,11 @@ class _DeepEPLikeBackend:
 
         BufferClass.set_num_sms(config.num_sms)
 
-        dispatch_config = config.dispatch_config or BufferClass.get_dispatch_config(group.size())
-        combine_config = config.combine_config or BufferClass.get_combine_config(group.size())
+        size_kwargs = self._size_kwargs(config)
+        dispatch_config = config.dispatch_config or BufferClass.get_dispatch_config(
+            group.size(), **size_kwargs
+        )
+        combine_config = config.combine_config or BufferClass.get_combine_config(group.size(), **size_kwargs)
 
         num_nvl_bytes, num_rdma_bytes = 0, 0
         for cfg in (dispatch_config, combine_config):
@@ -279,7 +294,7 @@ class _DeepEPLikeBackend:
             self._num_max_tokens = max(self._num_max_tokens, config.num_max_tokens_per_rank, num_tokens)
             self._num_topk = max(self._num_topk, num_topk)
             num_token_bytes = token_size_hint(
-                self._num_max_tokens, hidden_bytes, group.size(), self._num_topk
+                self._num_max_tokens, hidden_bytes, group.size(), self._num_topk, **size_kwargs
             )
             num_nvl_bytes = max(num_nvl_bytes, num_token_bytes)
 
@@ -313,7 +328,7 @@ class _DeepEPLikeBackend:
                 dist.all_reduce(agreed, op=dist.ReduceOp.MAX, group=group)
                 self._num_max_tokens, self._num_topk = agreed.tolist()
                 num_token_bytes = token_size_hint(
-                    self._num_max_tokens, hidden_bytes, group.size(), self._num_topk
+                    self._num_max_tokens, hidden_bytes, group.size(), self._num_topk, **size_kwargs
                 )
                 num_nvl_bytes = max(num_nvl_bytes, num_token_bytes)
             self._buffer = BufferClass(group, num_nvl_bytes, num_rdma_bytes, **buf_kwargs)
@@ -453,7 +468,13 @@ class TurboEPBackend(_DeepEPLikeBackend):
         return turbo_ep
 
     def _make_buffer_kwargs(self, group: dist.ProcessGroup, config: EPBufferConfig) -> dict:
-        return {} if config.v2_sdma is None else {"v2_sdma": config.v2_sdma}
+        kwargs = {} if config.v2_sdma is None else {"v2_sdma": config.v2_sdma}
+        if config.intranode_backend is not None:
+            kwargs["intranode_backend"] = config.intranode_backend
+        return kwargs
+
+    def _size_kwargs(self, config: EPBufferConfig) -> dict:
+        return {} if config.intranode_backend is None else {"backend": config.intranode_backend}
 
 
 class DeepEPBackend(_DeepEPLikeBackend):
@@ -475,10 +496,11 @@ class DeepEPBackend(_DeepEPLikeBackend):
         return deep_ep
 
     def _make_buffer_kwargs(self, group: dist.ProcessGroup, config: EPBufferConfig) -> dict:
-        if config.v2_sdma is not None:
-            raise ValueError(
-                "set_buffer_global_config(v2_sdma=...) takes the in-tree TURBO backend, not deep_ep"
-            )
+        for name in ("v2_sdma", "intranode_backend"):
+            if getattr(config, name) is not None:
+                raise ValueError(
+                    f"set_buffer_global_config({name}=...) takes the in-tree TURBO backend, not deep_ep"
+                )
         BufferClass = self._get_module().Buffer
         try:
             param = inspect.signature(BufferClass).parameters.get("is_intranode")

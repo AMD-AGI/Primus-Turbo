@@ -22,8 +22,12 @@ The intranode kernels implement the data transfer of the two versions of upstrea
   so it is sized by the token count and is larger than V1's rings.
 
 Both versions take the same `Buffer` API and give bit-identical outputs. Today Primus-Turbo runs V1
-on MI300X / MI325X / MI355X and V2 on MI455X; the version is picked by the GPU, not by the user,
-and `buffer.intranode_backend` reports it (`"v1"` or `"v2"`).
+on MI300X / MI325X / MI355X and V2 on MI455X; by default the version is picked by the GPU,
+and `buffer.intranode_backend` reports it (`"v1"` or `"v2"`). V2 also runs on gfx942 / gfx950,
+experimental, when selected with `Buffer(..., intranode_backend="v2")` (through `moe_dispatch`,
+`set_buffer_global_config(intranode_backend="v2")`; through `DeepEPTokenDispatcher`,
+`deepep_intranode_backend="v2"`): rows move through VGPRs there instead of TDM, and V1 stays the
+default.
 
 ## Support matrix
 
@@ -66,7 +70,8 @@ Full example: [Examples § DeepEP](../examples.md#4-deepep).
 - V1 (MI300X / MI355X): the rings, `Config.get_nvl_buffer_size_hint(hidden_bytes, num_ranks)`.
 - V2 (MI455X): the whole batch, `Buffer.get_token_buffer_size_hint(num_max_tokens_per_rank,
   hidden_bytes, num_ranks, num_topk)` (0 where V1 runs), with the same `num_max_tokens_per_rank`
-  on every rank.
+  on every rank. On MI355X, where V2 is opt-in, pass `backend="v2"` too: without it the hint is 0,
+  and a `Buffer` with `num_nvl_bytes=0` runs V1.
 
 `turbo.ops.moe_dispatch` sizes the buffer from the group's largest first dispatch (an all-reduce at
 allocation, so ranks may dispatch different numbers of tokens) and reallocates it for a larger one,
@@ -100,23 +105,29 @@ See [Environment variables](../env.md):
 - `PRIMUS_TURBO_DEEPEP_DISABLE_CHEAP_FENCE`: use the full memory fence in the intranode channels.
 - `PRIMUS_TURBO_JAX_DEEPEP_MODE`: JAX launch mode.
 
-### V2 peer copies on the SDMA engines (experimental, MI455X)
+### V2 peer copies on the SDMA engines (experimental, MI455X and MI355X)
 
-Off by default. `Buffer(..., v2_sdma=V2SdmaConfig())` (`primus_turbo.pytorch.deep_ep.V2SdmaConfig`;
-through `moe_dispatch` / `moe_combine`, `set_buffer_global_config(v2_sdma=...)`; through the
-`DeepEPTokenDispatcher` module, `deepep_v2_sdma=...`) makes the V2 combine send its rows to the
-other ranks with the SDMA engines instead of the CUs; with `dispatch_chunk_rows` set, the dispatch
-does too. The kernels write the copy packets into one KFD SDMA queue per peer themselves, so there
-is no host round trip.
+`Buffer(..., v2_sdma=V2SdmaConfig(combine_chunk_rows, dispatch_chunk_rows))`
+(`primus_turbo.pytorch.deep_ep.V2SdmaConfig`; through `moe_dispatch` / `moe_combine`,
+`set_buffer_global_config(v2_sdma=...)`; through the `DeepEPTokenDispatcher` module,
+`deepep_v2_sdma=...`) makes the V2 combine and dispatch send their rows to the other ranks with the
+SDMA engines instead of the CUs, each by its own switch. The kernels write the copy packets into one
+KFD SDMA queue per peer themselves, so there is no host round trip.
 
-- `combine_chunk_rows` (default 1024) and `dispatch_chunk_rows` (default 0, the dispatch stays on
-  the CUs) are the rows per completion fence: a receiver sees a peer's rows a chunk at a time. Small
-  chunks mean more fences and a slower kernel. The combine alone, at the default chunk, is the
-  recommended setting.
-- gfx1250 builds only: the queues are created through the KFD thunk that these builds link for
-  ZeroEP. Elsewhere, or on a buffer that does not run `v2`, `v2_sdma` raises.
-- Every rank passes the same config, and the calls that use the queues come from one stream; see
-  [Known limitations](#known-limitations).
+- `combine_chunk_rows` and `dispatch_chunk_rows` are the rows per completion fence: a receiver sees
+  a peer's rows a chunk at a time; 0 leaves that operation on the CUs. Small chunks mean more fences
+  and a slower kernel.
+- Default, without `v2_sdma`: on MI355X both on (`V2SdmaConfig(1024, 512)`; kernel times in
+  [DeepEP V2 on MI355X](../design/deep_ep_v2_mi355.md#performance)), on MI455X both off (there, at
+  64 CUs, the SDMA dispatch took 19% to 95% longer than on the CUs with chunks of 4096 down to 64 rows).
+  `V2SdmaConfig(0, 0)` turns both off. If the queues cannot be made (a build without them, KFD
+  refusing a queue), a default config warns once and the buffer runs on the CUs; a config passed
+  explicitly raises.
+- Builds that include gfx1250 or gfx950 only: the queues are created through the KFD thunk, which
+  those builds link for Zero (a gfx950 build without it leaves Zero and these queues out). On
+  MI355X `v2` itself is opt-in (`intranode_backend="v2"`); the default intranode version there
+  stays `v1`. Elsewhere, or on a buffer that does not run `v2`, `v2_sdma` raises.
+- Every rank passes the same config; see [Known limitations](#known-limitations).
 
 ## Performance
 
@@ -186,17 +197,18 @@ training-step gain not recorded yet.
   dynamic context parallelism): the buffer holds whole batches, and a larger dispatch grows it only
   once every rank of the group grows it.
 - V2 SDMA peer copies (`v2_sdma`), which are experimental:
-  - Every DeepEP call of a process that uses the queues has to come from one stream: the queues
-    have one producer each, and a launch from another stream raises. A second buffer has a comm
-    stream of its own, so with `moe_dispatch` set `num_max_tokens_per_rank` to the largest dispatch
-    (the buffer is then made once), or set `PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM=1`.
-  - Every rank passes the same config: a buffer whose ranks pass different configs raises when it
-    is made, and one that passes a config on only some ranks hangs there.
-  - Here the way out is to leave `v2_sdma` unset.
+  - The queues have one producer at a time: a call from another stream than the last one that used
+    them (a second buffer has a comm stream of its own) first waits for that stream, with a warning,
+    so such calls do not overlap. Calls come from one host thread at a time.
+  - Every rank passes the same config (the same as the default counts): a buffer whose ranks run
+    different configs raises when it is made, and one that has SDMA on for some ranks and off for
+    others (`V2SdmaConfig(0, 0)` or a default that is off) hangs there.
+  - Here the way out is `v2_sdma=V2SdmaConfig(0, 0)`.
 
 In the other cases use the all-to-all (RCCL) token dispatcher; in Primus, `use_turbo_deepep: false`.
 
 ## Further reading
 
 - Design of V2: [DeepEP V2 on MI455X](../design/deep_ep_v2_mi455.md)
+- V2 on gfx950, without TDM: [DeepEP V2 on MI355X](../design/deep_ep_v2_mi355.md)
 - Tests: `tests/pytorch/deep_ep/`
