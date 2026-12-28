@@ -31,7 +31,7 @@ kernels/<operator>/_harness/<name>.py   # the contracts its Cells implement: lay
 kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for source that fits several
   manifest.yaml     # what the Cell is and claims
   src/              # all of its implementation
-  tests/            # against the harness reference, and what only this kernel can get wrong
+  tests/            # the Cell's own tests: its reference, its tolerances, what it claims
   benchmark/bench.py   # data: shapes and baselines; _bench.py is the one driver
   results.jsonl     # recorded runs: appended by --record, never edited
 ```
@@ -58,14 +58,16 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    answers for what ranges cannot say (its request names the architecture where it is known, for a generic Cell
    whose limits differ by architecture), and the kernel refuses everything else. It never computes a
    wrong result and never passes the call to another kernel.
-6. **Its own evidence.** Each Cell is checked against a reference that shares no code with a kernel,
-   and timed with its baselines in one run, by the one driver ([`_bench.py`](_bench.py)): a
+6. **Its own evidence.** A Cell's tests are its own: it chooses the reference, which shares no code with a
+   kernel, and the tolerances, and it need not call the harness's `check`. They are trusted, and read in review.
+   Each Cell is timed with its baselines in one run, after a check against the harness reference, by the one
+   driver ([`_bench.py`](_bench.py)): a
    `bench.py` holds shapes and baselines, not a loop. Records count for the code they were made
    from, never for another Cell; after a change of code, record again. Comments, docstrings and the
    manifest's description, owner and status are not code. They are for review: the dispatch does
    not read them, and auto-tune times the Cells on the machine that runs the call.
-7. **One harness per contract, for all teams.** The Cells of one signature call the same harness,
-   so nobody defines alone what correct means or how time is measured. It holds the signature,
+7. **One harness per contract, for all teams.** The Cells of one signature are benchmarked by the same harness,
+   so nobody defines alone what a benchmark checks or how time is measured. It holds the signature,
    layouts, precisions, reference, bounds and timing; a native Cell binds its C functions to that
    signature in its own `src/bind.py`. Whether a Cell takes a call is `kernels.accepts`. Where
    one product can be asked for in several forms (add to `out`, an fp32 or a transposed `out`), it
@@ -123,6 +125,6 @@ defined by the schema and validator in [`_cell.py`](_cell.py), which names what 
 |---|---|
 | write, change or migrate a kernel | [kernel-develop](../../agent/skills/kernel-develop/SKILL.md) |
 | review a kernel PR | [kernel-review](../../agent/skills/kernel-review/SKILL.md) |
-| know what correct means and how time is measured | the operator's `_harness/`, for the GEMM [`gemm/_harness/`](gemm/_harness/__init__.py) |
+| know what a benchmark checks and how it measures time | the operator's `_harness/`, for the GEMM [`gemm/_harness/`](gemm/_harness/__init__.py) |
 | know what a record holds | [`_records.py`](_records.py) |
 | know how the layers fit and why | [architecture](../../docs/architecture.md) |

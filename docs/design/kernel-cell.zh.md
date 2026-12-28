@@ -38,6 +38,12 @@ Kernels 让开发者能独立发现、调用、验证和比较实现。它可以
 **GPU 由外部执行环境分配。** 给定 GPU、Cell 和 workload，Kernels 验证结果并测量耗时。
 由运行者、CI 或外部调度系统协调任务、监控其他进程、确认设备是否独占，并在冲突时决定等待、换卡或重跑。
 
+**三方库也是 Cell。** hipBLASLt、CK、AITER 这类库和 Turbo 自己的实现一视同仁：一个库的一个契约就是一个 Cell，
+manifest 用 `requires` 写明它调用的库，用 `archs` 写明它在哪些架构上算得对。Kernels 不再单独维护一层库适配。
+
+**测试归 Cell 自己。** Cell 的 `tests/` 由 Cell 提供，不必再经 Harness 包装。Turbo 信任 Cell 的测试，
+由 PR 评审看它是否覆盖了 manifest 的声明。Harness 照旧定义契约的调用词汇，并给 bench 提供参考结果和计时协议。
+
 **Operator 定义语义，Cell 交付实现，Harness 生产证据，Release 发布可选的优化策略。**
 
 | 谁负责 | 决定什么 | 什么时候需要改 |
@@ -63,10 +69,10 @@ Turbo 提供稳定的调用接口、可独立验证的 Cell 和可比较的结�
 
 1. 直接调用当前实现，复现目标负载的结果和耗时。
 2. 修改自己维护的 Cell，或为一条值得独立比较的技术路线新增 Cell。
-3. 用公共 Harness 验证数值、输出写入语义和边界行为。正确性通过后，再与生产基线在同一次运行中交错计时。
+3. 用 Cell 自己的测试验证数值、输出写入语义和边界行为。正确性通过后，再用 bench 与生产基线在同一次运行中交错计时。
 4. 提交实现和可追溯的记录，说明哪些负载受益、哪些退化、哪些只验证了正确性、哪些还没测。
 
-Cell 作者可以补充用例和负载。修改公共容差、必测负载、比较基线或计时协议，必须独立评审。
+测试用例由 Cell 作者自己写，评审时审查。修改 bench 的容差、必测负载、比较基线或计时协议，必须独立评审。
 否则，评审者无法分辨收益来自实现改进，还是来自验收标准变化。
 
 ### 一次尝试不必留下一个长期候选
@@ -87,10 +93,10 @@ Cell 作者可以补充用例和负载。修改公共容差、必测负载、比
 - **训练前端**掌握梯度的生命周期，决定 `main_grad` 中是否已有必须保留的贡献，能否允许覆盖。
 - **算子契约**定义覆盖（`overwrite`）和累加（`add`）：后者的结果是原来的 `out` 加上本次乘积。
 - **Cell** 声明并判断自己能否处理这组精度、布局和写入方式，通过同一入口供生产和验证调用。
-- **Harness** 用非零初始 `out`、空专家和独立参考结果检验累加。只用全零初值，误把累加写成覆盖也能通过。
+- **Cell 的测试**用非零初始 `out`、空专家和独立参考结果检验累加。只用全零初值，误把累加写成覆盖也能通过。
 - **Ops** 无论选择 Torch Cell 还是其他实现，都无权把必须累加的调用改成覆盖。
 
-因此，发现“累加被写成覆盖”时，公共回归用例应让所有同契约的实现受检，生产选择逻辑不必修改。
+因此，发现“累加被写成覆盖”时，在出错的 Cell 里补上测试；把用例加进 Harness，bench 的校验就会让所有同契约的实现受检。生产选择逻辑不必修改。
 另一种训练引擎只要能表达同样的写入需求，也可以复用这些实现。
 
 ## 5. 发布：用负载证据决定替换范围
@@ -126,9 +132,10 @@ Cell 作者可以补充用例和负载。修改公共容差、必测负载、比
 此外，[现有基准工具][bench] 只对 Cell 支持的第一种调用形式计时，其余形式的正确性记录不能证明性能。
 默认使用 Torch Cell、按更窄范围晋升、限制策略内调优候选数和按负载发布对照报告，仍是提议。
 
-[#927][pr927] 之后，库后端（hipBLASLt、CK）也用 `KernelBackend.TAKES` 声明自己执行哪些调用形式，
-`CellDispatcher.takes` 对库给出和 Cell 同样的回答；已按 `block16` 打包的 MXFP8 调用不再交给按 `row_major` 读取的库。
-这些声明是从库的 `can_handle` 推出来的，还没有按契约记录的正确性证据，见[详细设计第 6 节][details-gate]。
+库正在逐个做成 Cell，从 hipBLASLt 的 bf16 GEMM（`gemm/generic/bf16_hipblaslt`）开始。做成 Cell 的库和其他 Cell 一样，
+用 manifest 的 `takes` 声明调用形式，用记录证明正确性；已按 `block16` 打包的 MXFP8 调用不会交给按 `row_major` 读取的库。
+FP4、FP6 的库（hipBLASLt 的 MXFP4，AITER 的 MXFP4、MXFP6）等低精度的架构定型后再做，期间仍是 `libraries/` 里的后端，
+它们的 `can_handle` 还没有按契约记录的正确性证据，见[详细设计第 6 节][details-gate]。
 
 在扩展发布机制之前，先保证选择不会改变一次调用的含义：
 
@@ -168,7 +175,6 @@ Kernel Cell 让实现独立演进，负载证据支撑发布推荐。是否采�
 [key]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/grouped_gemm/dispatch_fp8.py#L760-L788
 [checks]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/grouped_gemm/dispatch_fp8.py#L584-L629
 [notes]: https://github.com/AMD-AGI/Primus-Turbo/blob/0b623941947cf496608ec67d33a002b723ef74d5/docs/design/kernel-cell.zh.md#16-已核验的问题
-[pr927]: https://github.com/AMD-AGI/Primus-Turbo/pull/927
 [details-gate]: kernel-cell-details.zh.md#6-测量边界与发布证据
 [impl-meta]: kernel-cell-implementation.zh.md#31-请求元数据
 [impl-order]: kernel-cell-implementation.zh.md#5-迁移顺序

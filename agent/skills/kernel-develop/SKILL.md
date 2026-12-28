@@ -29,7 +29,7 @@ Decide before writing code, and do one kind per PR. Where each kind of code live
 
 | Kind | Scope | You are done when |
 |---|---|---|
-| **New Cell** | one new directory and nothing else: no README above it lists Cells | the harness passes, it is timed against the baselines in one run, `evidence` says pass |
+| **New Cell** | one new directory and nothing else: no README above it lists Cells | its tests pass, it is timed against the baselines in one run, `evidence` says pass |
 | **Existing Cell** | that Cell's directory, contract unchanged | the same on the final source, plus old against new version in one run, no claimed shape lost. If production runs the Cell, also the public operator's tests |
 | **Legacy migration** | the legacy file, the lines that call it, the Cell | same results and no slower than the old code, which is then deleted. One kernel per PR |
 | **Common component** | `primus_turbo/common/<component>/` | every dependent Cell is validated and recorded again |
@@ -100,11 +100,10 @@ Each step is a question to answer before moving on.
    - The install runs your `build` (and fails when it does not compile); nothing builds a Cell on the
      way. After each edit of native code, `python -m primus_turbo.kernels build <kernel id>` before you
      test: a Cell without a build of its current source does not load.
-6. **Is it correct?** Tests in the Cell, on the Cell's architecture, against an independent
-   reference; through the operator's harness when it has one (its `check` holds the reference
-   and the tolerances: do not define your own, and do not edit it in a Cell PR). The harness
-   covers the common contract only; what is specific to your Cell you test yourself
-   (`kernels/gemm/gfx950/bf16_persistent_triton/` is a worked example). Cover what you claim: range
+6. **Is it correct?** The tests are the Cell's own: in the Cell, on the Cell's architecture, against
+   an independent reference and tolerances you choose and can justify. They need not go through the
+   operator's harness; the reviewer reads them. Calling the harness's `check` is fine where it fits
+   (`kernels/gemm/gfx950/bf16_persistent_triton/` does); do not edit the harness in a Cell PR. Cover what you claim: range
    boundaries, shapes that are not tile multiples, every execution condition, every framework,
    and for stateful Cells the lifecycle. Correctness comes before any timing.
    `python -m primus_turbo.kernels test <kernel id>` runs them; `run <kernel id> m=... --bench`

@@ -189,7 +189,7 @@ another kernel; what a kernel cannot take, it refuses.
 kernels/<operator>/<arch>/<cell>/
   manifest.yaml     # the registration: operator, arch, backend, precision, layout, shapes, contract, entry, owner
   src/              # all of the implementation; entry.py checks the operands and launches
-  tests/            # checks against the harness reference, plus what only this kernel can get wrong
+  tests/            # the Cell's own tests: its reference, its tolerances, what it claims
   benchmark/bench.py   # data only: shapes and baselines; kernels/_bench.py runs it
   results.jsonl     # appended by --record, never edited; each line names commit, shape, command
 ```
@@ -239,7 +239,7 @@ Skills for coding agents walk through each kind of change:
 | Layer | Where | Run |
 |---|---|---|
 | tooling and contracts, no GPU | `tests/pytorch/core/test_kernel_cell.py` and `test_capabilities.py` | `pytest --noconftest tests/pytorch/core/test_kernel_cell.py tests/pytorch/core/test_capabilities.py` |
-| one Cell against its harness | the Cell's `tests/` | `python -m primus_turbo.kernels test KERNEL_ID` |
+| one Cell | the Cell's own `tests/` | `python -m primus_turbo.kernels test KERNEL_ID` |
 | public operators: forward, gradients, accumulation, dispatch | `tests/pytorch/ops`, `tests/pytorch/modules`, `tests/jax` | `pytest tests/pytorch -n 8`; `HIP_VISIBLE_DEVICES=2,3 pytest tests/pytorch -n 2` on some GPUs only |
 
 A Cell's test skips itself on a GPU of another architecture. In `tests/`, a test runs on gfx1250

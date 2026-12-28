@@ -35,9 +35,8 @@ primus_turbo/
     <operator>/                    例如 gemm/ 或 grouped_gemm/
       README.md                    算子范围和契约索引，不列举 Cell
       contracts/<contract>.py   +  调用语义、请求描述、合法性及允许的等价表示
-      libraries/<backend>.py    +  库的支持条件与调用适配，如 CK、hipBLASLt
-      _harness/<contract>.py       独立参考、容差、必测负载和计时协议
-      <arch>/<cell>/               一个可独立替换的实现；<arch> 也可以是 generic
+      _harness/<contract>.py       bench 用的独立参考、容差、必测负载和计时协议
+      <arch>/<cell>/               一个可独立替换的实现；<arch> 也可以是 generic。三方库也是 Cell
 tests/                             公开算子、框架集成和跨实现的行为验证
 benchmark/ops/training/            通过公开算子回放真实模型的形状
 ```
@@ -55,7 +54,18 @@ benchmark/ops/training/            通过公开算子回放真实模型的形状
   gfx950 和 gfx1250 也要分别验证、分别晋升。
 
 保留 `kernels/` 下的相对路径 `<operator>/<arch>/<cell>` 作为稳定 ID，不在中间插入精度、框架、后端或团队目录。
-已有的 CK、hipBLASLt 等直调路径由 `libraries/` 适配。一个实现只保留一个入口，已经作为 Cell 交付的实现不在 `libraries/` 重复注册。
+
+**三方库和其他实现一视同仁。** CK、hipBLASLt、AITER 的每个契约各是一个 Cell，放在 `generic/` 下，
+例如 `gemm/generic/bf16_hipblaslt`、`gemm/generic/fp8_tensorwise_ck`。各部分的写法如下：
+
+- **manifest**：
+  - `requires` 写明调用哪个库。这个安装没有该库时，Cell 不可用，dispatch 不考虑它，pin 它会说明原因。
+  - `archs` 写明库在哪些架构上算得对，`takes` 写明调用形式。
+- **`supports`**：写形状整除、输出大小上限这类条件。
+- **`src/entry.py`**：检查实参，然后调用包在安装时编译好的 launcher。Cell 自己不编译任何东西。
+
+库做成 Cell 后，报告和调优记录里都用 Cell ID，不再有 `legacy/<backend>`。FP4、FP6 的库等低精度的架构定型后再做，
+在此之前留在 `libraries/`，全部迁完后删除这个目录。
 
 **依赖只从 Ops 指向 Kernels。** 不加载 Ops 或任何默认表，仍应能用 [Kernels 的直接接口][direct] 发现 Cell、
 按 ID 查询、检查准入并执行。反过来，Ops 可以引用 ID，但不导入 Cell 私有源码，不复制它的支持条件。
@@ -67,15 +77,15 @@ benchmark/ops/training/            通过公开算子回放真实模型的形状
 这些职责变化的原因不同，不需要按精度各维护一个 dispatcher。
 
 **提议。** 各算子描述请求和参数如何绑定，默认与显式选择统一放在 `dispatch/_select.py`。
-下表中 `api.py`、`policies/` 属于 `dispatch/gemm/`，`contracts/`、`libraries/` 属于 `kernels/gemm/`。
+下表中 `api.py`、`policies/` 属于 `dispatch/gemm/`，`contracts/` 属于 `kernels/gemm/`。
 
 | 现有代码 | 目标归属 |
 |---|---|
 | [dispatch.py][gemm-entry] 的 GEMM 入口、量化前查询和算子组合 | `api.py`。例如 `gemm_fp6(layout="fp4")` 按实际打包格式调用 MXFP4 入口，保留独立加 bias 的语义 |
 | [dispatch_request.py][request] 的逻辑形状、布局和调优键 | 形状与布局由 `contracts/` 统一推导；公共调度从同一份请求元数据生成缓存键，不再独立解析张量 |
-| [dispatch_bf16.py][bf16]、[dispatch_fp8.py][fp8] 的 `calls` 与 `run` | `contracts/` 决定合法表示，`api.py` 给出参数顺序，框架侧绑定操作数、scale 和输出。库专有参数留在 `libraries/` |
-| [dispatch_fp4.py][fp4]、[dispatch_fp6.py][fp6] 的打包格式与限制 | 原始或预重排布局、显式 M/N/K 与缓冲区大小的一致性归契约；某个库的寻址上限归该库适配器 |
-| [dispatch_aiter.py][aiter] 及各精度文件中的库后端 | `libraries/aiter.py`、`hipblaslt.py`、`ck.py`，各自负责准入和调用，包括 AITER 的补齐、分块和版本差异 |
+| [dispatch_bf16.py][bf16]、[dispatch_fp8.py][fp8] 的 `calls` 与 `run` | `contracts/` 决定合法表示，`api.py` 给出参数顺序，框架侧绑定操作数、scale 和输出。库专有参数留在库的 Cell 里 |
+| [dispatch_fp4.py][fp4]、[dispatch_fp6.py][fp6] 的打包格式与限制 | 原始或预重排布局、显式 M/N/K 与缓冲区大小的一致性归契约；某个库的寻址上限归该库的 Cell |
+| [dispatch_aiter.py][aiter] 及各精度文件中的库后端 | 每个库、每个契约一个 Cell，各自负责准入和调用，包括 AITER 的补齐、分块和版本差异 |
 | 各精度的后端表、dispatcher 子类和 `_default` | `policies/` 声明默认 ID 和可选优化策略，公共调度执行选择。新增候选不改全局枚举、调度子类或共享注册表 |
 
 `dispatch/<operator>/api.py` 是内部入口，不替代公开的 `turbo.ops`。它可以组合算子，例如[单专家 grouped GEMM][entry] 调用 dense GEMM，
@@ -96,7 +106,7 @@ grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl/
     supports.py       仅靠元数据判断的额外限制
     config.py         本实现如何按 shape 选择 tile、流水线和调参记录
     kernel.py  ...    算法、私有辅助代码；原生实现的构建与绑定也在 src/ 内
-  tests/              公共正确性检查，以及这个实现独有的回归用例
+  tests/              Cell 自己的正确性测试，不必经 Harness 包装
   benchmark/bench.py  目标负载、补充对照项，复用公共计时流程
   results.jsonl       由测量产生的追加式记录
 ```
@@ -129,16 +139,19 @@ grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl/
 |---|---|---|
 | 请求本身是否合法？ | `contracts/<contract>.py` | 输入共享收缩维，输出形状与分组数和转置要求一致；`add` 必须保留旧值 |
 | 哪些表示与原请求等价？ | `contracts/<contract>.py` | 对允许交换操作数的乘积，可以用交换表达输出转置；不能为适配实现丢掉累加要求 |
-| 实现能否接收这种表示？ | Cell 的声明与 `supports`，或库适配器 | 支持 BF16 不代表支持 FP32 输出的累加；部分实现还要求整 tile |
-| 这个环境能否运行它？ | 加载器或库适配器 | 原生构建是否匹配、依赖是否存在；缺少构建不等于输入非法 |
+| 实现能否接收这种表示？ | Cell 的声明与 `supports` | 支持 BF16 不代表支持 FP32 输出的累加；部分实现还要求整 tile |
+| 这个环境能否运行它？ | 加载器 | 原生构建是否匹配、`requires` 的库是否安装；缺少构建不等于输入非法 |
 | 多个实现都满足时用谁？ | `dispatch/_select.py` 按默认 ID 或显式配置选择 | PyTorch 默认选 Torch Cell，启用优化策略后 gfx950 和 gfx1250 可以选择不同实现 |
-| 怎么证明实现满足承诺？ | `_harness/<contract>.py` | 用非零初值、空专家、带填充的输入和独立参考结果验证 |
+| 怎么证明实现满足承诺？ | Cell 自己的 `tests/`，由评审把关 | 用非零初值、空专家、带填充的输入和独立参考结果验证 |
 
 Ops 定义调用方可观察的语义；其中实现必须遵守的部分写在 `kernels/<operator>/contracts/`，Ops 与 Harness 都引用它。
 例如，何时需要累加由前端决定，`add` 对旧值的承诺只在契约中定义。契约只依赖主机可见的元数据和必要的公共格式定义。
-`FIELDS`、`OPERANDS`、`LAYOUTS`、`PRECISIONS`、`TAKES` 归契约；参考实现、容差、`REQUIRED`、`REQUIRED_FORMS` 和计时协议归 Harness。
+`FIELDS`、`OPERANDS`、`LAYOUTS`、`PRECISIONS`、`TAKES` 归契约；参考实现、容差、`REQUIRED`、`REQUIRED_FORMS` 和计时协议归 Harness，供 bench 使用。
 沿用现有契约名，旧 manifest 的 `harness` 字段作为对应契约的引用，不要求每个 Cell 再填一份同义字段。
-只有库实现的签名也可以有契约，无需创建空 Harness 或占位 Cell。
+
+**测试归 Cell。** Cell 的 `tests/` 自己选参考和容差，不必调用 Harness 的 `check`。Turbo 信任 Cell 的测试，
+评审时看参考是否独立、容差是否有依据、声明的范围是否都测到。还没有 Harness 的契约也可以有 Cell，
+这类 Cell 只靠自己的测试，dispatch 需要的调用词汇写在 `contracts/` 里。
 
 **准入只有一条路径。** 对同一个 Cell，生产和验证都从契约得到标准请求，再由 Kernels 检查框架、架构、布局、精度、调用形式、
 `shapes` 和 `supports`。任何一项不通过都给出原因。直接按 ID 调用跳过的是候选排序，不是这道检查。
@@ -186,7 +199,7 @@ Ops 可以缩小候选范围，不能把 Kernels 拒绝的调用改判为可用�
 默认按对应 Torch Cell 声明支持的格式准备输入。若显式选择其他实现，`api.py` 应根据指定范围内的消费者共同支持的格式回答，
 不能因为仓库里恰好有一个候选就改变答案。
 一旦调用方已经按 `block16` 打包，正式调用只能选择能读该格式的实现，不能回退到把同一缓冲区当 `row_major` 读取的库。
-（现状：[#927][pr927] 起库用 `TAKES` 声明自己读的格式，`block16` 的调用不再交给 `row_major` 的库。）
+（现状：库的 Cell 和其他 Cell 一样用 `takes` 声明自己读的格式，`block16` 的调用不会交给 `row_major` 的库。）
 如果没有共同格式，就在准备输入时说明冲突。包级 [capabilities][capabilities] 只表示存在某项能力，不保证本次调用可用。
 
 ## 4. Ops 默认选择 Torch Cell，其他实现显式选择
@@ -214,7 +227,7 @@ JAX 不使用 PyTorch 的默认 ID，也不加载 Torch Cell。
 前者是两个可用实现之间的取舍，后者还包含一条正确性限制。即使用户显式指定了库，也不能绕过这条限制。
 
 - `backend`、`cells` 决定启用优化策略后优先使用谁，归 Ops。原默认表不能自动成为用户配置。
-- `libraries` 描述库在哪些条件下能正确执行，归 Kernels 的库适配器。允许回退到哪些库、顺序如何，仍由 Ops 决定。
+- `libraries` 描述库在哪些条件下能正确执行，写进库 Cell 的 `archs` 和 `supports`，归 Kernels。允许回退到哪些 Cell、顺序如何，仍由 Ops 决定。
 - `any_shape` 不再作为策略开关。真实支持范围由 Cell 的 manifest 和 `supports` 声明，扩大范围时补边界验证。
 - `gradients_as_nt` 是 Ops 在合法表示之间的偏好。`single` 涉及的候选限制归 Ops；若只有一个合法候选，可以简化选择，但不能跳过准入。
 
@@ -311,8 +324,7 @@ JAX 不使用 PyTorch 的默认 ID，也不加载 Torch Cell。
 比较耗时时才以 Torch Cell 为基线，记录实际 Cell ID 和 PyTorch 版本。
 
 **发布门槛。** CI 对默认 Torch Cell，以及首选、回退和策略内调优集合中的 Cell 和库，逐架构、逐调用形式核对当前版本的正确性记录。
-缺失、不完整或失败都不能通过。库的记录由同一个 Harness 按契约产生，绑定库的版本；库在 `TAKES` 中声明的形式
-（[#927][pr927]）也要有记录，不能只凭 `can_handle` 推断。门槛按架构逐个开启：一个架构的记录全部重录完，就打开它的门槛，不等其他架构。晋升还须评审替换范围内的性能和训练收益，不能仅凭正确性通过就自动晋升。
+缺失、不完整或失败都不能通过。库是 Cell，记录和其他 Cell 一样由 bench 产生，并写明库的版本。门槛按架构逐个开启：一个架构的记录全部重录完，就打开它的门槛，不等其他架构。晋升还须评审替换范围内的性能和训练收益，不能仅凭正确性通过就自动晋升。
 仅有 `overwrite` 的性能数据不能支持 `add` 的加速结论，`generic` 在一个架构的记录也不能替另一个架构背书。
 改动已上线实现或共享组件后，要重新检查受影响的发布范围。若要求只回退策略就能恢复旧行为，必须保留可执行的旧版本；
 在同一 ID 下原地替换源码不具备这个保证。
@@ -393,4 +405,3 @@ JAX 目前仍有[直接启动路径][jax]，不能用 PyTorch 的验证结果宣
 [training]: ../../benchmark/README.md
 [layout]: ../../primus_turbo/kernels/_cell.py
 [jax]: ../../primus_turbo/jax/lax/grouped_gemm_flydsl.py
-[pr927]: https://github.com/AMD-AGI/Primus-Turbo/pull/927

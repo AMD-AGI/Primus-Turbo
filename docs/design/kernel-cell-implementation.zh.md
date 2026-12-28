@@ -66,30 +66,30 @@
 | | | `tune_key` | 删除：键由请求元数据生成（3.1） |
 | `dispatch_bf16.py` | 261 | `calls`、`why_no_call`（L58–L104） | `contracts/` |
 | | | `run`（L106–L129） | 框架侧 |
-| | | `GEMMHipBLASLtBackend`（L139–L183） | `libraries/hipblaslt.py` |
-| | | 后端表、`_signature`、dispatcher 子类（L186–L261） | 删除：候选来自 manifest 和库适配器，顺序来自策略 |
+| | | `GEMMHipBLASLtBackend`（L139–L183） | Cell `gemm/generic/bf16_hipblaslt`（#943） |
+| | | 后端表、`_signature`、dispatcher 子类（L186–L261） | 删除：候选来自 manifest，顺序来自策略 |
 | `dispatch_fp8.py` | 504 | “按 scale 粒度属于哪个契约”、`calls`、`why_no_call` | `api.py` 决定契约，`contracts/` 判断合法性和表示 |
 | | | `run`（L233–L269） | 框架侧 |
-| | | hipBLASLt、CK 两个后端 | `libraries/hipblaslt.py`、`libraries/ck.py` |
+| | | hipBLASLt、CK 两个后端 | 每个库、每个契约一个 Cell，如 `gemm/generic/fp8_tensorwise_ck` |
 | | | `prefers_nt` | `api.py` 的查询接口 |
 | `dispatch_fp4.py` | 317 | raw 和 preshuffled 的区分 | `contracts/` |
-| | | 输出不超过 2³² 字节（hipBLASLt 和 AITER 都有这个上限） | 两个库的适配器；前端要提前知道，由 `api.py` 转述 |
-| | | hipBLASLt、AITER 两个后端 | `libraries/` |
+| | | 输出不超过 2³² 字节（hipBLASLt 和 AITER 都有这个上限） | 两个库的 Cell；前端要提前知道，由 `api.py` 转述 |
+| | | hipBLASLt、AITER 两个后端 | 库的 Cell，低精度的架构定型后再做；在此之前留在 `libraries/` |
 | `dispatch_fp6.py` | 332 | 打包 buffer 和显式 M、N、K 的一致性检查 | `contracts/` |
-| | | AITER 后端 | `libraries/aiter.py` |
-| `dispatch_aiter.py` | 162 | 补齐、2 GiB 以上的输出分块、bias 的尾处理 | `libraries/aiter.py` |
+| | | AITER 后端 | 同上 |
+| `dispatch_aiter.py` | 162 | 补齐、2 GiB 以上的输出分块、bias 的尾处理 | 同上 |
 
 ### 2.3 `kernels/grouped_gemm/` 的 3 个文件
 
 | 现在 | 行数 | 里面的每一块 | 归属 |
 |---|---:|---|---|
 | `dispatch.py` | 674 | 公开入口、默认值的读取、“单个 group 转给 dense GEMM” | `dispatch/grouped_gemm/api.py` |
-| | | CK 和 hipBLASLt 的 4 个后端、work-steal 的计数器（L102–L408） | `libraries/ck.py`、`libraries/hipblaslt.py` |
+| | | CK 和 hipBLASLt 的 4 个后端、work-steal 的计数器（L102–L408） | 库的 Cell，每个库、每个契约一个 |
 | | | 调优时把 `group_lens` 换成均匀分布（`_balanced`） | Ops 的调优；和“按负载测量”的关系见第 6 节 Q6 |
 | | | 两个 dispatcher 子类和 `make_key` | 删除 |
 | `dispatch_cells.py` | 282 | 两个契约的 `calls`、`_unsaid` | `contracts/` |
 | | | 两个 `run`（L91–L99、L207–L238） | 框架侧 |
-| `dispatch_fp8.py` | 949 | 4 个库后端（L76–L392） | `libraries/` |
+| `dispatch_fp8.py` | 949 | 4 个库后端（L76–L392） | 库的 Cell |
 | | | 两个 MX 契约的 `calls`、`_unsaid`，两个 `run` | `contracts/`，框架侧 |
 | | | 公开入口、量化前的查询（`mxfp8_operand_format`、`mxfp8_reads_k_blocked`、`adds_mx_into`） | `api.py` |
 
@@ -101,7 +101,7 @@
 |---|---|---|
 | `backend`、`cells` | dense 的 `cells` 以（技术，契约）为键，grouped 以（技术，契约，布局）为键 | Ops 的发布策略 |
 | `gradients_as_nt`、`single` | 只有 dense 有 | Ops |
-| `libraries` | 哪个库在这个架构上能把哪个契约算对 | Kernels 的库适配器 |
+| `libraries` | 哪个库在这个架构上能把哪个契约算对 | 库 Cell 的 `archs` |
 | `any_shape` | 10 个默认项开着，涉及 8 个 Cell | 取消。这 8 个 Cell 各自放宽声明并补边界验证 |
 
 `Defaults` 和 `DefaultCell` 现在在两个算子里各定义了一遍。搬到 Ops 时合成一个类型。
@@ -121,7 +121,7 @@
 
 - `kernels/` 下的工具（`_cell.py`、`_build.py`、`_records.py`、`_bench.py`、`__main__.py`）都不 import 选择代码。
   `capabilities.py` 只 import `kernels`。所以“不导入 Ops 也能发现、直接运行、验证和测量”现在就成立，迁移不需要先解开什么。
-- Harness 的基线和各 Cell 的 `bench.py` 直接调库的绑定，不经过 `KernelBackend` 子类。库适配器怎么改，都不影响证据。
+- Harness 的基线和各 Cell 的 `bench.py` 直接调库的绑定，不经过 `KernelBackend` 子类。库做成 Cell 不影响已有证据。
 
 ## 3. 接口
 
@@ -135,7 +135,7 @@
 不含 `torch.dtype` 这类框架对象。tensor 里的值（`group_lens`、scale 的内容）不在其中。
 现有的选择代码没有读 tensor 值的地方，所以这条不改变行为。
 
-**规则。** 契约的合法性检查、等价表示的生成、库适配器的准入，参数只有这份元数据，拿不到 tensor。
+**规则。** 契约的合法性检查、等价表示的生成、Cell 的准入，参数只有这份元数据，拿不到 tensor。
 Cell 的准入只看契约给出的表示（[`_supported`][supported] 现在已经是这样）。
 于是“准入结论是缓存键的函数”由函数签名保证，不靠评审去对照两段代码。
 
@@ -179,23 +179,23 @@ def why_none(meta) -> str: ...                    # representations 为空的原
 有的在 `make_key` 的 assert 里失败，有的走完所有后端后报 “No compatible backend”，
 有的会通过库的 `can_handle`（hipBLASLt 的 BF16 后端不看 `b` 在哪个设备上）。
 
-### 3.3 库适配器
+### 3.3 库即 Cell
 
-```python
-# kernels/gemm/libraries/hipblaslt.py（示意）
-ID = "library/hipblaslt"
+库不再有单独的适配层。一个库的一个契约做成一个 `generic/` Cell，#943 的 `gemm/generic/bf16_hipblaslt` 是样板。
+`libraries/` 里每个后端类的各部分去处如下：
 
-def computes(arch: str, contract: str) -> bool: ...   # 现在 defaults 里的 libraries
-def takes(contract: str, meta) -> bool: ...           # 现在的 can_handle
-def why_not(contract: str, meta) -> Optional[str]: ...
-```
+| 后端类里的 | Cell 里的 |
+|---|---|
+| `COMPUTES`：库在哪些架构上把这个契约算对 | manifest 的 `archs` |
+| `TAKES`：调用形式 | manifest 的 `takes` |
+| `can_handle`：dtype、转置组合、形状整除、输出大小上限 | manifest 的 `precision`、`layout`，加上 `src/supports.py` |
+| `build_ck()`、是否装了 hipBLASLt | manifest 的 `requires` |
+| `execute`：调用 launcher | `src/entry.py:run`：检查实参，按契约的参数顺序调用同一个 launcher |
+| `kernel_id()` 返回的 `legacy/<backend>` | Cell ID |
 
-- 现有 14 个后端的 `can_handle` 只读 tensor 的属性（维数、dtype、形状的整除条件、是否连续），可以直接改成读元数据。
-- 限制旁边注明是在哪个架构上测出来的。CK FP8 后端现在已经是这样写的。
-- 库调用在报告和调优记录里的 ID 现在是 `legacy/<backend>`。发布策略要引用库，需要一个稳定的库标识，见第 6 节 Q4。
-- 形式部分已经有了：[#927][pr927] 的 `KernelBackend.TAKES` 按契约列出库执行的调用形式，词汇和 manifest 的 `takes` 相同
-  （`write`、`out`、`operand_format` 等）。搬到适配器时原样带上，`takes(contract, meta)` 只管形式以外的条件：形状的整除、
-  输出大小的上限、对齐。这些声明目前由 `can_handle` 推出，要补按契约的正确性记录（详细设计第 6 节的发布门槛）。
+- 限制旁边注明在哪个架构上测出来的，原样搬进 `supports.py` 或 manifest 的 `contract`。
+- Cell 的测试自己写参考和容差（详细设计第 2 节），不必走 Harness。
+- 后端类接、但 Cell 的契约不接的调用，交给别的 Cell。#943 就是这样处理 TT 和非连续的调用的。
 
 ### 3.4 框架绑定
 
@@ -259,7 +259,9 @@ POLICY = {
 **记录只写当时的 commit。** 不再用源码或 Harness 的 hash 判断记录是否过期，要核对被测代码就检出那个 commit。
 搬移词汇常量、拆分契约文件这类纯搬移不影响已有记录；改了 Cell、组件或 Harness 的行为，由改动的人重录受影响的 Cell。
 
-**库也要有记录。** 门槛覆盖库之后，每个库在每个架构上、它 `TAKES` 声明的每种调用形式，都要有一组由 Harness 产生的正确性记录。
+**库也要有记录。** 库是 Cell，记录和其他 Cell 一样由 bench 产生。
+
+**测试归 Cell。** Cell 的 `tests/` 不必经 Harness 的 `check` 包装，评审时直接读测试。现有 Cell 的测试调用 Harness 的，可以保留，不必改写。
 
 **调优记录会作废一次。** 磁盘上的调优记录带着[选择代码的文件指纹][fingerprint]，文件一搬就全部失效，重新计时即可。它是缓存，不是证据。
 
@@ -268,7 +270,7 @@ POLICY = {
 现在的工具按文件名认算子目录里的东西：
 
 - [`layout_errors`][layout-errors]：算子目录下只允许 `README.md` 和 [`dispatch*.py`][dispatch-re]，非 Cell 目录只允许 `_harness` 和 `defaults`。
-  要改成允许 `contracts`、`libraries`，不再允许 `dispatch*.py` 和 `defaults`。
+  要改成允许 `contracts`，不再允许 `dispatch*.py` 和 `defaults`。`libraries` 在 FP4、FP6 的库做成 Cell 之前暂时允许。
 - [`package_files`][package-files]：算子目录不是 Python 包，打包是按文件列的，新目录要列进去。
 - [`dispatch_import_errors`][dispatch-imports]：现在检查“dispatch 不 import 前端”。改成两条：`kernels/` 不 import `dispatch/` 和前端；`dispatch/` 不 import 前端。
   “依赖只从 Ops 指向 Kernels”由此变成机器检查。
@@ -284,7 +286,7 @@ POLICY = {
 |---|---|:-:|---|
 | 1 | 失败边界（3.6）：命中后不重选；调优时契约错误单独报告 | 否 | 不变 |
 | 2 | 请求元数据（3.1）：一个签名族一个 PR，带调试开关；先测开销 | 否 | 不变 |
-| 3 | 建 `kernels/<op>/libraries/`：14 个后端类和 `dispatch_aiter.py` 搬出来，`libraries` 数据和 `TAKES` 跟过去 | 是 | 不变 |
+| 3 | 库做成 Cell（3.3），一个库一个 PR：先 dense GEMM 的 CK FP8、hipBLASLt FP8，再 grouped GEMM 的 CK、hipBLASLt；FP4、FP6 等低精度的架构定型后再做，之后删掉 `libraries/` | 否 | 新 Cell 各自记录 |
 | 4 | 准入统一：四条路径都走 Kernels 的准入接口；取消 `any_shape`，一个 Cell 一个 PR | 否 | 最多 8 个 Cell 重录 |
 | 5 | 建 `contracts/`：先搬合法性和表示的代码（不动 Harness）；再搬五个词汇常量 | 是 | 不变 |
 | 6a | 建 `dispatch/`，先迁 dense GEMM：公共调度、调优记录、`api.py`、默认表（改为 `policies/`）搬过去，切换调用方，删掉 `kernels/gemm/dispatch*.py` | 是 | 不变；调优记录作废一次 |
@@ -306,7 +308,7 @@ Torch Cell 的合入和设为默认（详细设计第 7 节）各自单独成 PR
 | Q1 | 词汇常量什么时候移出 Harness 文件（4.1） | a：等到下一次本来就要全量重录时一起搬。b：现在单独搬，重录 27 组。c：不搬，规定生产代码只读 Harness 文件开头的这五个常量 | a | 记录改为只写 commit 后，搬常量不再需要重录，随第 5 步搬 |
 | Q2 | 契约的字面量和合法性代码，放在同一个文件里还是分开（3.2） | a：分开，Harness 的 hash 只覆盖字面量文件。b：放一起，改合法性检查就重录这个契约的全部 Cell | a | a |
 | Q3 | `dispatch/` 是否从第一天起就不 import torch（3.4） | a：先整体搬到 `dispatch/`，保留对 torch 的依赖；框架绑定和 JAX 迁移一起做。b：搬的同时就把绑定抽出来 | a。现在只有一个使用者，抽象的形状等第二个使用者来定 | a |
-| Q4 | 库在策略、报告和调优记录里叫什么 | a：`library/<name>`。b：沿用 `legacy/<backend>` | a。库是长期的候选，不是遗留物 | a |
+| Q4 | 库在策略、报告和调优记录里叫什么 | a：`library/<name>`。b：沿用 `legacy/<backend>` | a。库是长期的候选，不是遗留物 | 库做成 Cell，用 Cell ID，如 `gemm/generic/bf16_hipblaslt` |
 | Q5 | `kernels/quantization/dispatch.py`（1016 行，没有 Cell，里面有按架构的分支）去哪 | a：同样搬到 `dispatch/quantization/`。b：这一轮不动 | 先定下来属于 Ops，搬动排在两个 GEMM 之后 | 归 Ops，排在两个 GEMM 之后。量化器按 `operand_format` 选，`QuantizedTensor` 显式带上格式，不再靠只在 gfx1250 上有意义的 shuffle 标志 |
 | Q6 | 调优时把 `group_lens` 换成均匀分布，这和“均衡、热点、含空专家分别测量”是什么关系 | a：在线调优继续只用均匀分布，分布的影响只在发布证据里体现。b：调优也按几种分布计时 | a。b 要先有数据说明值得多花启动时间 | a |
 | Q7 | 内部包叫 `primus_turbo/ops/`，公开算子在 `primus_turbo/pytorch/ops/`，测试和基准也各有一个 `ops/` 目录 | a：就叫 `ops`。b：换一个不重名的名字 | 无强烈倾向。提出来是因为文档里的 “Ops” 会同时指这两个包 | b：内部包叫 `primus_turbo/dispatch/`，统一选择在 `dispatch/_select.py` |

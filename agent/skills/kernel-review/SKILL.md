@@ -54,10 +54,10 @@ an independent review.
 1. **Does the manifest tell the truth?** The contract matches each entry's real signature and
    refusals; architecture, precision, layout, frameworks, ABI and shapes claim no more than the
    code and the tests support; an existing kernel ID keeps its contract.
-2. **Is it correct, and is that shown?** An independent reference that shares no code with any
-   kernel; criteria not loosened to pass; the claimed ranges, conditions and frameworks covered;
-   results on the target hardware present. Where the operator has a harness
-   (`kernels/<operator>/_harness/`), the tests use it unchanged and the PR does not edit it.
+2. **Is it correct, and is that shown?** The tests are the Cell's own and need not use the harness:
+   read them. An independent reference that shares no code with any kernel; tolerances with a
+   reason, not loosened to pass; the claimed ranges, conditions and frameworks covered; results on
+   the target hardware present. A Cell PR does not edit the harness.
 3. **Is it safe?** Bounds and tails, 32-bit overflow, writes outside the operands; work on the
    caller's stream without hidden synchronization; resources released, also after a failure, and
    never while a kernel may still use them; for multi-GPU, no write outside the region the
