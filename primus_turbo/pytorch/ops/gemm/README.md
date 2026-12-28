@@ -5,8 +5,8 @@ kernel, see [`kernels/gemm`](../../../kernels/gemm/README.md); to use the operat
 [`docs/operators/gemm.md`](../../../../docs/operators/gemm.md).
 
 This package is the operator, [`autograd.py`](autograd.py). Which kernel runs a call is the operator's dispatch, in
-[`dispatch/gemm/`](../../../dispatch/gemm/), which imports no front end; what a call is and what each library takes is
-the Kernels side's, in [`kernels/gemm/`](../../../kernels/gemm/):
+[`dispatch/gemm/`](../../../dispatch/gemm/), which imports no front end; what a call is, and the kernels, are the
+Kernels side's, in [`kernels/gemm/`](../../../kernels/gemm/):
 
 | File | Holds |
 |---|---|
@@ -14,12 +14,11 @@ the Kernels side's, in [`kernels/gemm/`](../../../kernels/gemm/):
 | [`dispatch/gemm/api.py`](../../../dispatch/gemm/api.py) | **start here**: one function per kind of call, and `_run`, which hands it to the dispatcher of its precision |
 | [`dispatch/gemm/policies/`](../../../dispatch/gemm/policies/__init__.py) | what runs when nobody asks for anything else, one file per architecture: the only place of the dispatch that names an architecture or a Cell |
 | [`dispatch/gemm/_cells.py`](../../../dispatch/gemm/_cells.py) | what the precisions share of the Cells, and the tuning key |
-| `dispatch/gemm/_bf16.py`, `_fp8.py`, `_fp6.py`, `_fp4.py` | per precision: the Cells' words for a call, the backends, the dispatcher |
+| `dispatch/gemm/_bf16.py`, `_fp8.py` | per precision: the Cells' words for a call, the backends, the dispatcher |
 | [`kernels/gemm/contracts/`](../../../kernels/gemm/contracts/) | what a call is: its request metadata and its words in the harnesses' vocabulary |
-| [`kernels/gemm/libraries/`](../../../kernels/gemm/libraries/__init__.py) | hipBLASLt, CK and AITER: what each takes, where each computes which contract, the launch |
 
-The FP8, FP6 and FP4 operators, with their quantization, are `../gemm_fp8.py`, `../gemm_fp6.py` and `../gemm_fp4.py`. They
-come in through the same `api.py`, and so does one group of the grouped GEMM.
+The FP8 operator, with its quantization, is `../gemm_fp8.py`. It comes in through the same `api.py`, and so does one
+group of the grouped GEMM.
 
 ## One call, followed to the end
 
@@ -66,7 +65,7 @@ a Cell, or `legacy/<backend>` for a kernel that is not one. `source` is why:
 | the same step again | `autotune` | the same | `{'memory': 3}` |
 | the same step in a new process | `autotune` | the same | `{'disk': 3}` |
 
-Only bf16, fp16 and fp32 winners are kept on disk; for FP8, MXFP6 and MXFP4 a new process measures again.
+Only bf16, fp16 and fp32 winners are kept on disk; for FP8 a new process measures again.
 
 A fourth `source`, `fallback`, says that the default did not take the call and another backend ran, with a warning.
 `PRIMUS_TURBO_DISPATCH_REPORT=<file>` writes the choices shape by shape when the process ends, and logs each new one.
@@ -88,9 +87,8 @@ What the dense GEMM's dispatch adds to those rules is small:
 - **The defaults** are in `dispatch/gemm/policies/<arch>.py`, data only: per contract the backend that runs it, the Cell that a backend
   without a kernel of its own runs (TRITON its four Triton Cells, FLYDSL on gfx1250 its two, TURBO on gfx950 its MXFP8
   Cell) and whether it runs it above the shapes its manifest claims (`any_shape`), and the contracts with one kernel.
-  Which libraries compute a contract right there is no choice, and is `COMPUTES` in `kernels/gemm/libraries`. bf16, fp16 and fp32 run hipBLASLt. FP8 follows the scales:
-  hipBLASLt for one per tensor and for MXFP8, Triton per row and per block. MXFP6 runs AITER; MXFP4 hipBLASLt, or AITER
-  for operands already in its layout. gfx1250 has one MXFP8 kernel, a FlyDSL Cell. A new architecture without a file
+  bf16, fp16 and fp32 run hipBLASLt. FP8 follows the scales: hipBLASLt for one per tensor and for MXFP8, Triton per row
+  and per block. gfx1250 has one MXFP8 kernel, a FlyDSL Cell. A new architecture without a file
   has the common backends and no default Cell.
 - **How a call reads in the words of a harness** is `kernels/gemm/contracts/` (`CELLS` in `_bf16.py` and `_fp8.py` ask it): architecture,
   layout, precision, shape, and the form (adding into `out`, the dtype of `out`, a transposed `out`, the operand format).
@@ -98,13 +96,11 @@ What the dense GEMM's dispatch adds to those rules is small:
   file of the dispatch. The words are
   worked out once per call (`dispatch._cells.Worded`). An accumulation that may replace `out` instead
   (`gemm_fp8_add(may_store=True)`, the first fused wgrad of a step) is worded that way first, for the Cells that take
-  it. MXFP6 and MXFP4 have no harness and therefore no Cells.
+  it.
 - **What a front end asks before it quantizes** is answered from the same manifests: `mxfp8_operand_format`, the
   operand format of the kernel that the MXFP8 GEMM runs (the one it quantizes into), and `adds_mx_into`, whether that
-  kernel adds into a given `out`. A library answers from its backend's `TAKES`, the forms it runs in a manifest's
-  words.
-- **What a call must satisfy, whoever runs it**, is checked before the choice (`_fp6.check`). **What one backend cannot
-  do** is its `can_handle`, and its `why_not` for the message. What one Cell cannot do is in that Cell.
+  kernel adds into a given `out`.
+- **What one backend cannot do** is its `can_handle`, and its `why_not` for the message. What one Cell cannot do is in that Cell.
 
 How candidates are found, timed and remembered is the same for all operators and written once, in
 [`dispatch/_cells.py`](../../../dispatch/_cells.py) and [`_tune_store.py`](../../../dispatch/_tune_store.py); what
@@ -128,7 +124,7 @@ contract error, apart from the slow candidates. `GlobalBackendManager.reset()` a
 `set_kernel_cells()` empty `_chosen`, and so does a process that has kept 4096 kinds; auto-tune keeps its winners
 itself and does not use it.
 
-**Adding into an output** (`gemm_add`, and its FP8 and FP4 counterparts) is a request of its own: `out` and
+**Adding into an output** (`gemm_add`, and its FP8 counterpart) is a request of its own: `out` and
 `inplace_add_to_out` are part of it and of the tuning key. Candidates are timed on a scratch buffer, and the one that is
 chosen adds to the real `out` once.
 

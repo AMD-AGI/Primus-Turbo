@@ -27,7 +27,7 @@ AITER's own packer (``aiter.quant_mxfp6_gemm``) with the Hadamard normalised by 
 **Per-direction precision.** The allocating packers take a layout per direction: ``"aiter"`` (the blob, the
 default) or ``"fp4"``, which packs the direction as MXFP4 (E2M1) instead: codes row-major ``[rows, K/2]`` and
 raw E8M0 scales row-major ``[rows, K/32]``, rows padded to 256, the contraction extent a multiple of 256. That
-is the operand layout of the A4W4 GEMMs of ``gemm_fp6_impl(layout="fp4")``. So one read of a tensor gives
+is the operand layout of an A4W4 GEMM. So one read of a tensor gives
 MXFP6 rows for the forward and MXFP4 columns for a backward GEMM (or MXFP4 both ways, a gradient for an A4W4
 dgrad and wgrad). The MXFP4 quantization is AITER's MXFP4 packer's -- the 32-point Hadamard along the
 contraction axis normalised *before* the butterfly, the rotated values rounded to bf16, an RCEIL E8M0 scale

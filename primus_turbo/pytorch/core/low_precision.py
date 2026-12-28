@@ -55,24 +55,6 @@ class Float8QuantConfig(metaclass=OpaqueBaseMeta):
     takes precedence, and a shape the backend cannot run falls back to another one as any
     default does (an error under ``PRIMUS_TURBO_STRICT_DISPATCH=1``). Only the dense FP8
     GEMMs read it; ``grouped_gemm_fp8`` rejects a config that sets it.
-    With an MXFP4 backward (below) it covers the forward GEMM only; the backward GEMMs read
-    ``fp4_backward.default_backend``.
-
-    ``dgrad_format`` / ``wgrad_format`` (``None`` keeps the backward in the forward's format; the
-    mirror of :class:`Float6QuantConfig`'s fields): ``Format.E2M1_X2`` runs ``gemm_fp8``'s backward
-    GEMMs in MXFP4 while the forward keeps its own format. Only on gfx950, and both fields must be
-    equal for now. The MXFP4 recipe follows the forward granularity: with ``MX_BLOCKWISE`` (an
-    MXFP8 forward) it is ``gemm_fp4``'s own backward (same recipes, same kernels); other
-    granularities have no MXFP4 recipe yet and raise ``ValueError``. ``fp4_backward`` configures
-    it: the :class:`Float4QuantConfig` a user passes to ``gemm_fp4`` (gradient stochastic rounding,
-    scale rounding, preshuffle, ``default_backend``). ``None`` means ``Float4QuantConfig()``; it is accepted only together
-    with an ``E2M1_X2`` backward format. ``format=Format.HYBRID`` (E5M2 gradients) is refused with
-    an MXFP4 backward: the gradients are MXFP4, so the E5M2 part would be silently ignored.
-    The MXFP4 backward is read by the dense ``gemm_fp8`` only: ``grouped_gemm_fp8``
-    raises ``ValueError`` for a config that sets any of the three fields, so a
-    config shared between dense and grouped layers cannot give MXFP4 gradients on one and MXFP8 on
-    the other. The operands of the MXFP4 path are bfloat16 or float16 (as for ``gemm_fp4``), where
-    the all-MXFP8 path also takes float32.
     """
 
     format: Format = Format.E4M3
@@ -81,9 +63,6 @@ class Float8QuantConfig(metaclass=OpaqueBaseMeta):
     scale_dtype: ScaleDtype = ScaleDtype.FP32
     block_size: Optional[int] = None  # Default: not used for tensorwise/rowwise
     default_backend: Optional[BackendType] = None
-    dgrad_format: Optional[Format] = None
-    wgrad_format: Optional[Format] = None
-    fp4_backward: Optional["Float4QuantConfig"] = None
 
     def __fx_repr__(self) -> Tuple[str, dict]:
         return quant_config_fx_repr(self)
@@ -92,32 +71,6 @@ class Float8QuantConfig(metaclass=OpaqueBaseMeta):
         assert self.default_backend is None or isinstance(self.default_backend, BackendType), (
             f"default_backend must be a BackendType or None, got {self.default_backend!r}"
         )
-
-        for name in ("dgrad_format", "wgrad_format"):
-            value = getattr(self, name)
-            if value is not None and value != Format.E2M1_X2:
-                raise ValueError(f"Float8QuantConfig {name} must be None or E2M1_X2, got {value!r}")
-        if self.dgrad_format != self.wgrad_format:
-            raise ValueError(
-                "Float8QuantConfig needs dgrad_format == wgrad_format for now, got "
-                f"dgrad_format={self.dgrad_format!r}, wgrad_format={self.wgrad_format!r}"
-            )
-        if self.fp4_backward is not None and not isinstance(self.fp4_backward, Float4QuantConfig):
-            raise ValueError(f"fp4_backward must be a Float4QuantConfig or None, got {self.fp4_backward!r}")
-        if self.mxfp4_backward():
-            if self.granularity != ScalingGranularity.MX_BLOCKWISE:
-                raise ValueError(
-                    "an E2M1_X2 dgrad_format / wgrad_format takes its MXFP4 recipe from the forward "
-                    "granularity, and only MX_BLOCKWISE (gemm_fp4's recipe) has one for now, got "
-                    f"{self.granularity!r}"
-                )
-            if self.format == Format.HYBRID:
-                raise ValueError(
-                    "an E2M1_X2 dgrad_format / wgrad_format cannot be combined with format=HYBRID: the "
-                    "backward is MXFP4, so HYBRID's E5M2 gradients would be ignored. Use E4M3 or E5M2."
-                )
-        elif self.fp4_backward is not None:
-            raise ValueError("fp4_backward is only read when dgrad_format and wgrad_format are E2M1_X2")
 
         if self.granularity == ScalingGranularity.BLOCKWISE:
             assert self.block_size is not None, "block_size must be set when granularity is BLOCKWISE"
@@ -149,41 +102,22 @@ class Float8QuantConfig(metaclass=OpaqueBaseMeta):
     def mxfp8_scaling(self) -> bool:
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0
 
-    def mxfp4_backward(self) -> bool:
-        """True when the backward GEMMs run in MXFP4 (``dgrad_format`` / ``wgrad_format`` are ``E2M1_X2``)."""
-        return self.dgrad_format == Format.E2M1_X2 and self.wgrad_format == Format.E2M1_X2
-
-
-# The backends ``gemm_fp4`` registers: ``Float4QuantConfig.default_backend`` is one of them.
-MXFP4_DEFAULT_BACKENDS = (BackendType.AITER, BackendType.HIPBLASLT)
-
 
 @dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument
 class Float4QuantConfig(metaclass=OpaqueBaseMeta):
-    """MXFP4 quantization settings.
-
-    ``default_backend`` (opt-in, ``None`` keeps the default of ``dispatch/gemm/policies/<arch>.py``:
-    AITER when ``use_preshuffle`` is set, otherwise HIPBLASLT): the backend ``gemm_fp4`` tries first for
-    every GEMM it runs, forward and backward. It is a default, not a pin: a backend set with
-    ``set_gemm_backend()`` / ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still takes
-    precedence, and a shape the backend cannot run falls back to another one as any default
-    does.
-    ``use_preshuffle=True`` accepts ``AITER`` (or ``None``) only: the preshuffled scales are
-    AITER's layout, which hipBLASLt always refuses.
-    """
+    """MXFP4 quantization settings. ``use_preshuffle``: the quantizer shuffles the scales and the data
+    (``ScalingRecipe.shuffle_scale`` and ``shuffle_out``)."""
 
     format: Format = Format.E2M1_X2
     granularity: ScalingGranularity = ScalingGranularity.MX_BLOCKWISE
     strategy: ScalingStrategy = ScalingStrategy.DYNAMIC
     scale_dtype: ScaleDtype = ScaleDtype.E8M0
     block_size: int = 32
-    use_gradient_sr: bool = False
     use_preshuffle: bool = False
     # E8M0 scale exponent bias: 0=half ULP, 1=one ULP, 2=three-eighths ULP.
     # Reference: Jianlin Yu et al., "MXAttention", arXiv:2607.24377.
     # https://arxiv.org/abs/2607.24377
     scale_rounding_mode: int = 0
-    default_backend: Optional[BackendType] = None
 
     def __fx_repr__(self) -> Tuple[str, dict]:
         return quant_config_fx_repr(self)
@@ -199,19 +133,6 @@ class Float4QuantConfig(metaclass=OpaqueBaseMeta):
         )
         assert self.format == Format.E2M1_X2, "Format must be E2M1_X2 for Float4QuantConfig"
         assert self.scale_rounding_mode in (0, 1, 2), "scale_rounding_mode must be 0, 1, or 2"
-        if self.default_backend is not None and not isinstance(self.default_backend, BackendType):
-            raise ValueError(f"default_backend must be a BackendType or None, got {self.default_backend!r}")
-        if self.default_backend is not None and self.default_backend not in MXFP4_DEFAULT_BACKENDS:
-            raise ValueError(
-                f"Float4QuantConfig default_backend must be None or one of "
-                f"{[b.name for b in MXFP4_DEFAULT_BACKENDS]}, got {self.default_backend!r}"
-            )
-        if self.use_preshuffle and self.default_backend == BackendType.HIPBLASLT:
-            raise ValueError(
-                f"Float4QuantConfig default_backend={self.default_backend.name} cannot be combined with "
-                "use_preshuffle=True: the preshuffled operands are in AITER's layout, which "
-                "hipBLASLt always refuses"
-            )
 
         mx_support_scale_dtype = ScaleDtype.E8M0
         assert self.scale_dtype == mx_support_scale_dtype, (
@@ -222,64 +143,10 @@ class Float4QuantConfig(metaclass=OpaqueBaseMeta):
         return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0
 
 
-@dataclass(unsafe_hash=True)  # hashable so it can be an opaque custom-op argument
-class Float6QuantConfig(metaclass=OpaqueBaseMeta):
-    """MXFP6 (OCP MX E2M3) quantization config.
-
-    Narrower than :class:`Float4QuantConfig` on purpose: the 32-point Hadamard rotation is
-    part of the A6W6 operand contract (both operands must carry it for it to cancel) and is
-    always applied by the packer, scaling is per 1x32 block along the contraction axis with
-    E8M0 scales, and the packed layout is the one the GEMM that reads it takes. So there is no
-    rotation, shuffle or stochastic-rounding switch to select between. The A6W6 GEMM is AITER's.
-
-    ``dgrad_format`` / ``wgrad_format``: the precision of the two backward GEMMs, MXFP6 (``E2M3``, the
-    default) or MXFP4 (``E2M1_X2``). An MXFP4 backward GEMM reads MXFP4 directions that the same dual packers
-    write next to the MXFP6 forward ones (the 32-point Hadamard along its contraction axis, AITER's MXFP4
-    quantization, raw E8M0 scales) and runs A4W4 on Turbo's MXFP4 GEMM (``gemm_fp4_impl``; HIPBLASLT by
-    default, the MXFP4 backend setting applies); the forward stays MXFP6.
-    """
-
-    format: Format = Format.E2M3
-    granularity: ScalingGranularity = ScalingGranularity.MX_BLOCKWISE
-    strategy: ScalingStrategy = ScalingStrategy.DYNAMIC
-    scale_dtype: ScaleDtype = ScaleDtype.E8M0
-    block_size: int = MXFP6_BLOCK_SIZE
-    dgrad_format: Format = Format.E2M3
-    wgrad_format: Format = Format.E2M3
-
-    def __fx_repr__(self) -> Tuple[str, dict]:
-        return quant_config_fx_repr(self)
-
-    def __post_init__(self):
-        # Typed exceptions rather than asserts: a bad config must not survive ``python -O``.
-        if self.format != Format.E2M3:
-            raise ValueError(f"Float6QuantConfig format must be E2M3, got {self.format}")
-        if self.granularity != ScalingGranularity.MX_BLOCKWISE:
-            raise ValueError(
-                f"Float6QuantConfig only supports MX_BLOCKWISE granularity, got {self.granularity}"
-            )
-        if self.strategy != ScalingStrategy.DYNAMIC:
-            raise ValueError(f"Float6QuantConfig only supports DYNAMIC scaling, got {self.strategy}")
-        if self.scale_dtype != ScaleDtype.E8M0:
-            raise ValueError(f"Float6QuantConfig scale_dtype must be E8M0, got {self.scale_dtype}")
-        if self.block_size != MXFP6_BLOCK_SIZE:
-            raise ValueError(
-                f"Float6QuantConfig block_size must be {MXFP6_BLOCK_SIZE}, got {self.block_size}"
-            )
-        for name in ("dgrad_format", "wgrad_format"):
-            if getattr(self, name) not in (Format.E2M3, Format.E2M1_X2):
-                raise ValueError(
-                    f"Float6QuantConfig {name} must be E2M3 or E2M1_X2, got {getattr(self, name)}"
-                )
-
-    def mxfp6_scaling(self) -> bool:
-        return self.granularity == ScalingGranularity.MX_BLOCKWISE and self.scale_dtype == ScaleDtype.E8M0
-
-
 # Lets a config travel through a torch.library custom op as a single argument rather
 # than being flattened into scalars. A "value" type is specialized into the compiled
 # graph and guarded on equality, which is what a static recipe wants. Note the schema
 # admits these only as required parameters: neither a default nor an Optional of an
 # opaque type is inferrable.
-for _opaque_cls in (Float8QuantConfig, Float4QuantConfig, Float6QuantConfig):
+for _opaque_cls in (Float8QuantConfig, Float4QuantConfig):
     register_opaque_type(_opaque_cls, typ="value")

@@ -72,11 +72,8 @@
 | | | `run`（L233–L269） | 框架侧 |
 | | | hipBLASLt、CK 两个后端 | 每个库、每个契约一个 Cell，如 `gemm/generic/fp8_tensorwise_ck` |
 | | | `prefers_nt` | `api.py` 的查询接口 |
-| `dispatch_fp4.py` | 317 | raw 和 preshuffled 的区分 | `contracts/` |
-| | | 输出不超过 2³² 字节（hipBLASLt 和 AITER 都有这个上限） | 两个库的 Cell；前端要提前知道，由 `api.py` 转述 |
-| | | hipBLASLt、AITER 两个后端 | 库的 Cell，低精度的架构定型后再做；在此之前留在 `libraries/` |
-| `dispatch_fp6.py` | 332 | 打包 buffer 和显式 M、N、K 的一致性检查 | `contracts/` |
-| | | AITER 后端 | 同上 |
+| `dispatch_fp4.py` | 317 | MXFP4 GEMM 的全部 | 删除，以后以 Cell 的形式重新加回 |
+| `dispatch_fp6.py` | 332 | MXFP6 GEMM 的全部 | 同上 |
 | `dispatch_aiter.py` | 162 | 补齐、2 GiB 以上的输出分块、bias 的尾处理 | 同上 |
 
 ### 2.3 `kernels/grouped_gemm/` 的 3 个文件
@@ -270,7 +267,7 @@ POLICY = {
 现在的工具按文件名认算子目录里的东西：
 
 - [`layout_errors`][layout-errors]：算子目录下只允许 `README.md` 和 [`dispatch*.py`][dispatch-re]，非 Cell 目录只允许 `_harness` 和 `defaults`。
-  要改成允许 `contracts`，不再允许 `dispatch*.py` 和 `defaults`。`libraries` 在 FP4、FP6 的库做成 Cell 之前暂时允许。
+  要改成允许 `contracts`，不再允许 `dispatch*.py`、`defaults` 和 `libraries`。
 - [`package_files`][package-files]：算子目录不是 Python 包，打包是按文件列的，新目录要列进去。
 - [`dispatch_import_errors`][dispatch-imports]：现在检查“dispatch 不 import 前端”。改成两条：`kernels/` 不 import `dispatch/` 和前端；`dispatch/` 不 import 前端。
   “依赖只从 Ops 指向 Kernels”由此变成机器检查。
@@ -286,7 +283,7 @@ POLICY = {
 |---|---|:-:|---|
 | 1 | 失败边界（3.6）：命中后不重选；调优时契约错误单独报告 | 否 | 不变 |
 | 2 | 请求元数据（3.1）：一个签名族一个 PR，带调试开关；先测开销 | 否 | 不变 |
-| 3 | 库做成 Cell（3.3），一个库一个 PR：先 dense GEMM 的 CK FP8、hipBLASLt FP8，再 grouped GEMM 的 CK、hipBLASLt；FP4、FP6 等低精度的架构定型后再做，之后删掉 `libraries/` | 否 | 新 Cell 各自记录 |
+| 3 | 库做成 Cell（3.3），一个库一个 PR：先 dense GEMM 的 CK FP8、hipBLASLt FP8，再 grouped GEMM 的 CK、hipBLASLt；FP4、FP6 的 GEMM 连同 `libraries/` 先删掉，以后以 Cell 的形式重新加回 | 否 | 新 Cell 各自记录 |
 | 4 | 准入统一：四条路径都走 Kernels 的准入接口；取消 `any_shape`，一个 Cell 一个 PR | 否 | 最多 8 个 Cell 重录 |
 | 5 | 建 `contracts/`：先搬合法性和表示的代码（不动 Harness）；再搬五个词汇常量 | 是 | 不变 |
 | 6a | 建 `dispatch/`，先迁 dense GEMM：公共调度、调优记录、`api.py`、默认表（改为 `policies/`）搬过去，切换调用方，删掉 `kernels/gemm/dispatch*.py` | 是 | 不变；调优记录作废一次 |

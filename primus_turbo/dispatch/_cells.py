@@ -433,12 +433,6 @@ class Cells:
         ``defaults/<arch>.py``)."""
         return None
 
-    def library(self, technology: str, arch: str, harness: str) -> bool:
-        """Whether the backend of a technology computes the calls of a harness right on an architecture with a kernel
-        outside Cells, a library's, in the forms of its ``KernelBackend.TAKES``. No decision: what the libraries of the
-        operator say (``kernels/<operator>/libraries``)."""
-        return False
-
     def library_takes(self, library: Type[KernelBackend], request: dict) -> bool:
         """Whether a kernel outside Cells runs a call in a form it names (``KernelBackend.TAKES``), in one of the
         call's wordings. A call that no harness has words for is for its ``can_handle`` alone."""
@@ -939,9 +933,8 @@ class CellDispatcher(AutoKernelDispatcher):
     ) -> Optional[Dict[str, list]]:
         """What the kernel that the calls of a harness and layout run on ``arch`` for what the user ``pinned`` takes,
         auto-tune aside: the ``takes`` of the pinned Cell, else of the Cell that the pinned backend runs by default, else
-        of that of the default backend (``Cells.default_backend``); where that backend runs a library that computes the
-        calls there (``Cells.library``), the library's ``KernelBackend.TAKES``. None where nothing runs them, or the
-        pinned Cell is of another harness. Front ends ask it before they quantize, at every call: the answer is kept,
+        of that of the default backend (``Cells.default_backend``). None where nothing runs them, or the pinned Cell is
+        of another harness. Front ends ask it before they quantize, at every call: the answer is kept,
         manifests, defaults and backends do not change in a process."""
         backend, kernel = getattr(pinned, "backend", None), getattr(pinned, "kernel", None)
         return _takes(cls, arch, harness, layout, backend, kernel)
@@ -1006,9 +999,4 @@ def _takes(dispatcher, arch: str, harness: str, layout: str, backend, kernel) ->
         return None
     technology = entry.impl.technology
     found = cells.default_cell(technology, arch, harness, layout)
-    if found is not None:
-        return _cell(found[0]).takes
-    library = getattr(entry.impl, "existing_kernel", None)
-    if library is None or not cells.library(technology, arch, harness):
-        return None
-    return library.TAKES.get(harness)
+    return None if found is None else _cell(found[0]).takes

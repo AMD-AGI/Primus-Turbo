@@ -32,7 +32,7 @@ Each `bench_*_turbo.py` runs the correctness check first, then profiles with `to
 | `Forward Time (ms)` / `Forward TFLOPS` | `2*M*N*K / time / 1e12` |
 | `Backward Time (ms)` / `Backward TFLOPS` | `2 * forward FLOPs / time / 1e12` |
 
-The in-bench check uses SNR for fp8/fp4 (`check_gemm_correctness_by_snr`; thresholds 25/20/10 — canonical gate doc is [`../verify-accuracy/SKILL.md`](../verify-accuracy/SKILL.md)) and `allclose` for bf16. A `FAIL` row means the number is not trustworthy — fix correctness first.
+The in-bench check uses SNR for fp8 (`check_gemm_correctness_by_snr`; thresholds 25/20 — canonical gate doc is [`../verify-accuracy/SKILL.md`](../verify-accuracy/SKILL.md)) and `allclose` for bf16. A `FAIL` row means the number is not trustworthy — fix correctness first.
 
 ## Shapes from real model configs
 

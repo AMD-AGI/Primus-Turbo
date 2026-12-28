@@ -9,8 +9,9 @@ gemm/<gfx ID>/<cell>/     # a Kernel Cell: manifest.yaml, src/, tests/, benchmar
 gemm/generic/<cell>/      # one whose source fits several architectures; the manifest names them
 gemm/_harness/            # the contracts the Cells implement and are judged by
 gemm/contracts/           # how the dispatch reads a call: its request metadata and its words, one module per family
-gemm/libraries/           # the libraries it launches (hipBLASLt, CK, AITER) and where each computes which contract
 ```
+
+A library (hipBLASLt, CK) is a Cell like any other: `generic/*_hipblaslt`, `generic/*_ck`, `gfx950/mxfp8_hipblaslt`.
 
 Which kernel runs a call of `turbo.ops` is the dispatch's, in `primus_turbo/dispatch/gemm/`: `api.py`, one module per
 precision, and `policies/<arch>.py`, what runs a call on that architecture when nobody asks for anything else.
@@ -45,7 +46,7 @@ an operand, packing and unpacking.
 **Evidence** of a Cell is per architecture: every layout, precision and form it claims, checked on the shapes of the
 harness's `REQUIRED` (in its first form) and `REQUIRED_FORMS` (in the others); `bench` checks them before it times.
 
-MXFP6 and MXFP4 have no harness, so no Cells yet. A new contract is a PR of its own.
+A new contract is a PR of its own.
 
 ## Adding a Cell
 

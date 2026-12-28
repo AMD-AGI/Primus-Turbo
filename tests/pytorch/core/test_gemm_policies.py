@@ -15,13 +15,11 @@ import pytest
 from primus_turbo import kernels
 from primus_turbo.common.backend import BackendType
 from primus_turbo.dispatch import _cells as dispatch_cells
-from primus_turbo.dispatch.gemm import _fp4 as fp4
 from primus_turbo.dispatch.gemm import _fp8 as fp8
 from primus_turbo.dispatch.gemm import policies
-from primus_turbo.kernels.gemm import libraries
 
 ARCHS = sorted(m.name for m in pkgutil.iter_modules(policies.__path__))
-CONTRACTS = {"gemm", *fp8.CONTRACT.values(), fp4.contract_of(False), fp4.contract_of(True), "gemm_mxfp6"}
+CONTRACTS = {"gemm", *fp8.CONTRACT.values()}
 # the backends of a technology: what a default Cell's technology must be for its backend to run it
 TECHNOLOGY = {"triton": BackendType.TRITON, "flydsl": BackendType.FLYDSL, "hip": BackendType.TURBO}
 
@@ -35,7 +33,6 @@ def test_there_is_a_file_for_every_architecture_with_cells():
 def test_every_name_is_a_cell_of_its_architecture_technology_and_contract(arch):
     here = policies.of(arch)
     assert set(here.backend) <= CONTRACTS and here.single <= set(here.backend)
-    assert set(libraries.COMPUTES[arch]) <= CONTRACTS
     assert {"gemm", *fp8.CONTRACT.values()} <= set(here.backend)
     for (technology, contract), default in here.cells.items():
         kernel_id, any_shape = policies.cell(arch, technology, contract)
@@ -50,27 +47,10 @@ def test_every_name_is_a_cell_of_its_architecture_technology_and_contract(arch):
             assert (technology, contract) in here.cells, (arch, contract, backend)
 
 
-def test_the_mxfp4_and_mxfp6_defaults_are_data_and_compute_their_contract_on_gfx950():
-    """hipBLASLt for raw MXFP4 operands, AITER for those in its layout, AITER's MXFP6 GEMM: each listed as computing
-    its contract on gfx950 (``kernels/gemm/libraries``), so that the default runs there and no fallback is needed."""
-    here = policies.of("gfx950")
-    for contract, backend in (
-        (fp4.contract_of(False), BackendType.HIPBLASLT),
-        (fp4.contract_of(True), BackendType.AITER),
-        ("gemm_mxfp6", BackendType.AITER),
-    ):
-        assert here.backend[contract] is backend
-        assert libraries.computes("gfx950", backend.name.lower(), contract)
-    assert not libraries.computes("gfx950", "hipblaslt", fp4.contract_of(True))
-
-
 def test_an_architecture_without_a_file_has_the_common_backends_and_no_cell():
     other = policies.of("gfx000")
     assert other.backend == policies.BACKEND and not other.cells and not other.single
     assert policies.cell("gfx000", "triton", "gemm") is None
-    assert libraries.computes("gfx000", "hipblaslt", "gemm_mxfp4") and not libraries.computes(
-        "gfx000", "ck", "gemm_mxfp8"
-    )
 
 
 def test_a_default_cell_for_any_shape_takes_those_above_its_ranges_that_it_supports():

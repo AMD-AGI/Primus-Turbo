@@ -27,7 +27,6 @@ primus_turbo/
     _library.py                     KernelBackend: the interface of a kernel outside Cells
     <operator>/contracts/           the words of each contract (<contract>.py, literals) and how the dispatch reads a
                                     call in them from its metadata (_<family>.py)
-    <operator>/libraries/           the libraries it launches and where each computes which contract
     <operator>/_harness/            for bench, per contract: the reference, bounds, required shapes and timing
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
@@ -260,27 +259,15 @@ Times of different protocols are not compared; a harness names its protocol in e
 
 Every kernel of Primus-Turbo's own is a Cell. hipBLASLt and Composable Kernel are libraries: their
 calls are the components `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm` and
-`common/hip/ck_grouped_gemm`, which the front end binds as the HIPBLASLT and CK backends. AITER is a
-Python package that a backend imports. The library calls that are not Cells yet, the dense GEMM's MXFP4 and
-MXFP6, are backends in `kernels/gemm/libraries/` (`hipblaslt.py`, `aiter.py`, with how AITER's kernels are
-launched); they import the contracts (`kernels/<operator>/contracts/`) and nothing of the dispatch, which
-`python -m primus_turbo.kernels check` enforces.
+`common/hip/ck_grouped_gemm`, which the front end binds as the HIPBLASLT and CK backends.
 
 A library becomes a Cell like any other kernel: hipBLASLt's bf16 / fp16 / fp32 GEMM is the Cell
 `gemm/generic/bf16_hipblaslt`, which calls the launcher the package builds at install and declares the library it
 needs (`requires: [hipblaslt]`); where the library is missing, the Cell cannot be loaded. So are hipBLASLt's FP8
 GEMMs (`gemm/generic/fp8_tensorwise_hipblaslt`, `gemm/gfx950/mxfp8_hipblaslt`) and CK's
 (`gemm/generic/fp8_{tensorwise,rowwise,blockwise}_ck`, `requires: [ck]`), and the grouped GEMM's of both libraries,
-bf16 / fp16 and FP8 scaled per tensor or per row (`grouped_gemm/generic/*_ck`, `*_hipblaslt`). The library calls
-that are not Cells yet (MXFP4 and MXFP6) are timed beside the Cells under the kernel ID of their backend
-(`legacy/hipblaslt`, `legacy/aiter`).
-
-A library backend says which forms of the calls of each harness it runs, in the words of a Cell's manifest: the
-`TAKES` of its `KernelBackend` (an `out` it adds into, an fp32 one, a transposed one; a field left out is its first
-value, so its operands are `row_major`). The dispatch refuses a call in another form before its `can_handle` is asked,
-and answers what a front end asks about the kernel that will run (`CellDispatcher.takes`: the operand format, whether
-it adds into `main_grad`) from it as from a manifest. Where such a library computes a contract right is `COMPUTES`
-in `kernels/gemm/libraries/__init__.py`; where a library's Cell does is the architectures of its manifest.
+bf16 / fp16 and FP8 scaled per tensor or per row (`grouped_gemm/generic/*_ck`, `*_hipblaslt`). Where a library
+computes a contract right is its Cell's manifest: the architectures it lists and its `supports` function.
 
 ## Why it is built this way
 

@@ -129,12 +129,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_LOG_LEVEL": lambda: os.getenv("PRIMUS_TURBO_LOG_LEVEL", "WARNING").upper(),
     # ================== Backend selection ==================
     # GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a
-    # per-precision list: "FP4:HIPBLASLT,FP6:AITER,FP8:AITER", with "other:<backend>" for the rest. Any slot
+    # per-precision list: "FP8:HIPBLASLT,BF16:TRITON", with "other:<backend>" for the rest. Any slot
     # also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT".
-    # A single backend (no precision) and "other:<backend>" apply to every precision they cover, MXFP6 (FP6)
-    # included: PRIMUS_TURBO_GEMM_BACKEND=hipblaslt or "...,other:hipblaslt" pins MXFP6 to a backend its
-    # dispatcher does not register, so every MXFP6 GEMM then raises; name the precisions you pin
-    # ("FP8:hipblaslt,FP6:AITER") or leave FP6 unset.
     # Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no
     # code-level setting (``GlobalBackendManager.set_gemm_backend``); the five backend variables
     # and PRIMUS_TURBO_AUTO_TUNE are read again after ``GlobalBackendManager.reset()``.
@@ -170,13 +166,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # raises RuntimeError instead of warning and running another registered backend.
     "PRIMUS_TURBO_STRICT_DISPATCH": lambda: os.getenv("PRIMUS_TURBO_STRICT_DISPATCH", "0") == "1",
     # ================== Kernel behavior ==================
-    # "1" lets the dense MXFP6 wgrad (``gemm_fp6`` with a fused bf16 ``main_grad``) overwrite
-    # ``out`` with beta=0 instead of accumulating into it, when no CUDA graph is being captured. It
-    # replaces ``out`` on every write: one write per optimizer step only.
-    # On gfx1250 three fused wgrads into an fp32 ``main_grad`` follow it too, for the first write of
-    # a step alone (``core.grad_ownership.first_write_due``), so several micro-batches per step
-    # still add up: the MXFP8 expert wgrad (``grouped_gemm_fp8``), the dense MXFP8 wgrad
-    # (``gemm_fp8``) and the BF16 ``grouped_gemm`` wgrad.
+    # "1": on gfx1250 three fused wgrads into an fp32 ``main_grad`` overwrite ``out`` with beta=0 instead of
+    # accumulating into it, for the first write of a step alone (``core.grad_ownership.first_write_due``), so
+    # several micro-batches per step still add up: the MXFP8 expert wgrad (``grouped_gemm_fp8``), the dense
+    # MXFP8 wgrad (``gemm_fp8``) and the BF16 ``grouped_gemm`` wgrad.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),

@@ -61,9 +61,9 @@ GEMM_FP8_SHAPES_SMALL = [(512, 1024, 512), (1024, 512, 1024)]
 GEMM_FP8_BLOCKWISE_SHAPES = [(512, 512, 128), (512, 1024, 256), (1024, 4096, 1024), (512, 4096, 4096)]
 GEMM_FP8_BLOCKWISE_SHAPES_SMALL = [(256, 4096, 1024), (1024, 256, 256), (512, 512, 1024)]
 
-# MXFP8 and MXFP4 (NT, m / n / k multiples of 16). Shapes 128-aligned nowhere run on
-# hipBLASLt / AITER / default dispatch only; TURBO needs m / n / k 128-aligned and
-# >= 384, FlyDSL MXFP8 128-aligned and >= 256, FlyDSL MXFP4 64-aligned.
+# MXFP8 (NT, m / n / k multiples of 16). Shapes 128-aligned nowhere run on hipBLASLt and
+# the default dispatch only; TURBO needs m / n / k 128-aligned and >= 384, FlyDSL
+# 128-aligned and >= 256.
 GEMM_MX_SHAPES = [
     (176, 352, 160),
     (256, 256, 128),

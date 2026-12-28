@@ -35,7 +35,8 @@ The ``Choice`` has the implementation (``impl``), its ``backend``, its ``kernel`
 report names is what ran.
 
 What the implementations of a precision are, and what each of them takes, is in the file of the precision:
-``_bf16.py`` (bf16, fp16, fp32), ``_fp8.py`` (FP8, MXFP8), ``_fp6.py`` (MXFP6) and ``_fp4.py`` (MXFP4). ``pytorch/ops/gemm/README.md`` follows one call from end to end.
+``_bf16.py`` (bf16, fp16, fp32) and ``_fp8.py`` (FP8, MXFP8). ``pytorch/ops/gemm/README.md`` follows one call from
+end to end.
 """
 
 from typing import Any, Dict, Optional, Type
@@ -47,23 +48,15 @@ from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity
 from primus_turbo.dispatch import _cells as dispatch_cells
 from primus_turbo.dispatch._select import AutoKernelDispatcher
-from primus_turbo.dispatch.gemm import _fp4 as fp4
-from primus_turbo.dispatch.gemm import _fp6 as fp6
 from primus_turbo.dispatch.gemm import _fp8 as fp8
 from primus_turbo.dispatch.gemm import policies
 from primus_turbo.dispatch.gemm._bf16 import GEMMKernelDispatcher
-from primus_turbo.dispatch.gemm._fp4 import GEMMFP4KernelDispatcher
-from primus_turbo.dispatch.gemm._fp6 import GEMMFP6KernelDispatcher
 from primus_turbo.dispatch.gemm._fp8 import GEMMFP8KernelDispatcher
 
 __all__ = [
     "adds_mx_into",
     "gemm",
     "gemm_add",
-    "gemm_fp4",
-    "gemm_fp4_add",
-    "gemm_fp6",
-    "gemm_fp6_into",
     "gemm_fp8",
     "gemm_fp8_add",
     "mxfp8_operand_format",
@@ -86,7 +79,7 @@ def _run(
 
 
 def _default(contract: str, a: torch.Tensor, preferred: Optional[BackendType] = None) -> BackendType:
-    """The caller's ``preferred`` backend (``Float8QuantConfig.default_backend``, ``Float4QuantConfig``'s), else the
+    """The caller's ``preferred`` backend (``Float8QuantConfig.default_backend``), else the
     default of the contract on the GPU of ``a``. Where a contract has one kernel (``Defaults.single``) nothing else is
     tried first."""
     here = policies.of(arch_of(a.get_device()))
@@ -190,8 +183,7 @@ def gemm_fp8_add(
 
 
 def _mxfp8_takes(arch: str) -> Optional[Dict[str, list]]:
-    """What the kernel that the MXFP8 GEMM runs on ``arch`` for what the user set takes: a Cell's ``takes``, or a
-    library's ``TAKES`` (``CellDispatcher.takes``)."""
+    """What the Cell that the MXFP8 GEMM runs on ``arch`` for what the user set takes (``CellDispatcher.takes``)."""
     pinned = GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)
     return GEMMFP8KernelDispatcher.takes(arch, "gemm_mxfp8", "NT", pinned)
 
@@ -200,124 +192,13 @@ def _mxfp8_takes(arch: str) -> Optional[Dict[str, list]]:
 def mxfp8_operand_format(device_index: int) -> str:
     """How the MXFP8 GEMM of a GPU reads its operands (``common/operand_format/mx.py``), so that a front end
     quantizes into it: the ``operand_format`` of the kernel it runs (:func:`_mxfp8_takes`), the first where it reads
-    several; ``row_major`` for a library, and where nothing runs it. A compiled graph keeps the answer it was traced
+    several; ``row_major`` where nothing runs it. A compiled graph keeps the answer it was traced
     with."""
     return dispatch_cells.operand_formats(_mxfp8_takes(arch_of(device_index)))[0]
 
 
 def adds_mx_into(out: torch.Tensor) -> bool:
     """Whether the MXFP8 GEMM of the GPU of ``out`` (the current GPU for a tensor on the host) adds a product into it
-    in its epilogue, for what the user set: the kernel it runs (:func:`_mxfp8_takes`), a Cell or a library, adds into
-    ``out`` (``_dispatch_cells.adds_into``). False where nothing runs it."""
+    in its epilogue, for what the user set: the Cell it runs (:func:`_mxfp8_takes`) adds into ``out``
+    (``_dispatch_cells.adds_into``). False where nothing runs it."""
     return dispatch_cells.adds_into(_mxfp8_takes(arch_of(out.device.index)), out)
-
-
-# ---- MXFP6 ----
-
-
-def gemm_fp6(
-    a: torch.Tensor,
-    a_scale: torch.Tensor,
-    b: torch.Tensor,
-    b_scale: torch.Tensor,
-    m: int,
-    n: int,
-    k: int,
-    out_dtype: torch.dtype,
-    granularity: ScalingGranularity,
-    bias: Optional[torch.Tensor] = None,
-    layout: str = "aiter",
-) -> torch.Tensor:
-    """``A[M, K] @ B[N, K].T (+ bias[N])`` on packed operands in ``layout``, into a new ``[M, N]`` tensor."""
-    fp6.check(a, a_scale, b, b_scale, m, n, k, out_dtype, granularity, bias, layout)
-    if layout == "fp4":
-        return _gemm_fp6_as_fp4(a, a_scale, b, b_scale, m, n, k, bias)
-    request = dict(a=a, a_scale=a_scale, b=b, b_scale=b_scale, m=m, n=n, k=k, out_dtype=out_dtype)
-    request.update(granularity=granularity, bias=bias, layout=layout)
-    return _run(GEMMFP6KernelDispatcher, _default("gemm_mxfp6", a), PrecisionType.FP6, request)
-
-
-def gemm_fp6_into(
-    a: torch.Tensor,
-    a_scale: torch.Tensor,
-    b: torch.Tensor,
-    b_scale: torch.Tensor,
-    out: torch.Tensor,
-    m: int,
-    n: int,
-    k: int,
-    granularity: ScalingGranularity,
-    bias: Optional[torch.Tensor] = None,
-    layout: str = "aiter",
-) -> None:
-    """``out[M, N] = A[M, K] @ B[N, K].T (+ bias[N])``: every element of ``out`` is replaced, there is no MXFP6 GEMM
-    that adds to it. ``layout="fp4"`` computes into a new tensor and copies it."""
-    fp6.check(a, a_scale, b, b_scale, m, n, k, torch.bfloat16, granularity, bias, layout, out)
-    if layout == "fp4":
-        out.copy_(_gemm_fp6_as_fp4(a, a_scale, b, b_scale, m, n, k, bias))
-        return
-    request = dict(a=a, a_scale=a_scale, b=b, b_scale=b_scale, m=m, n=n, k=k, out_dtype=torch.bfloat16)
-    request.update(granularity=granularity, bias=bias, layout=layout, out=out)
-    _run(GEMMFP6KernelDispatcher, _default("gemm_mxfp6", a), PrecisionType.FP6, request)
-
-
-def _gemm_fp6_as_fp4(a, a_scale, b, b_scale, m: int, n: int, k: int, bias) -> torch.Tensor:
-    """An MXFP6 call whose operands were packed as MXFP4 is an MXFP4 GEMM, chosen as any other. A bias is added in a
-    second pass, rounding twice."""
-    a, a_scale, b, b_scale = fp6.fp4_operands(a, a_scale, b, b_scale, m, n, k)
-    mx = ScalingGranularity.MX_BLOCKWISE
-    out = gemm_fp4(a, a_scale, False, b, b_scale, True, torch.bfloat16, False, mx)
-    if bias is not None:
-        out.add_(bias)
-    return out
-
-
-# ---- MXFP4 ----
-
-
-def gemm_fp4(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool,
-    granularity: ScalingGranularity,
-    preferred: Optional[BackendType] = None,
-    preshuffled: bool = False,
-) -> torch.Tensor:
-    """``op(a) @ op(b)`` of MXFP4 operands in ``out_dtype``, transposed when ``trans_c``. ``preshuffled``: scales and
-    ``b`` are already in AITER's layout."""
-    request = dict(
-        a=a, a_scale_inv=a_scale_inv, trans_a=trans_a, b=b, b_scale_inv=b_scale_inv, trans_b=trans_b
-    )
-    request.update(out_dtype=out_dtype, trans_c=trans_c, granularity=granularity, preshuffled=preshuffled)
-    default = _default(fp4.contract_of(preshuffled), a, preferred)
-    return _run(GEMMFP4KernelDispatcher, default, PrecisionType.FP4, request)
-
-
-def gemm_fp4_add(
-    a: torch.Tensor,
-    a_scale_inv: torch.Tensor,
-    trans_a: bool,
-    b: torch.Tensor,
-    b_scale_inv: torch.Tensor,
-    trans_b: bool,
-    out_dtype: torch.dtype,
-    trans_c: bool,
-    granularity: ScalingGranularity,
-    out: torch.Tensor,
-    preferred: Optional[BackendType] = None,
-    preshuffled: bool = False,
-) -> None:
-    """``out += op(a) @ op(b)`` (transposed when ``trans_c``) in one kernel, its epilogue at beta=1: hipBLASLt's.
-    Another backend does not take the call: pinned, it raises, and auto-tune leaves it out."""
-    request = dict(
-        a=a, a_scale_inv=a_scale_inv, trans_a=trans_a, b=b, b_scale_inv=b_scale_inv, trans_b=trans_b
-    )
-    request.update(out_dtype=out_dtype, trans_c=trans_c, granularity=granularity, preshuffled=preshuffled)
-    request.update(inplace_add_to_out=True, out=out)
-    default = _default(fp4.contract_of(preshuffled), a, preferred)
-    _run(GEMMFP4KernelDispatcher, default, PrecisionType.FP4, request)

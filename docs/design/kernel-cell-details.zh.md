@@ -64,8 +64,8 @@ benchmark/ops/training/            通过公开算子回放真实模型的形状
 - **`supports`**：写形状整除、输出大小上限这类条件。
 - **`src/entry.py`**：检查实参，然后调用包在安装时编译好的 launcher。Cell 自己不编译任何东西。
 
-库做成 Cell 后，报告和调优记录里都用 Cell ID，不再有 `legacy/<backend>`。FP4、FP6 的库等低精度的架构定型后再做，
-在此之前留在 `libraries/`，全部迁完后删除这个目录。
+库做成 Cell 后，报告和调优记录里都用 Cell ID，不再有 `legacy/<backend>`。FP4、FP6 的 GEMM 已连同 `libraries/`
+一起删除，以后以 Cell 的形式重新加回。
 
 **依赖只从 Ops 指向 Kernels。** 不加载 Ops 或任何默认表，仍应能用 [Kernels 的直接接口][direct] 发现 Cell、
 按 ID 查询、检查准入并执行。反过来，Ops 可以引用 ID，但不导入 Cell 私有源码，不复制它的支持条件。
@@ -81,10 +81,10 @@ benchmark/ops/training/            通过公开算子回放真实模型的形状
 
 | 现有代码 | 目标归属 |
 |---|---|
-| [dispatch.py][gemm-entry] 的 GEMM 入口、量化前查询和算子组合 | `api.py`。例如 `gemm_fp6(layout="fp4")` 按实际打包格式调用 MXFP4 入口，保留独立加 bias 的语义 |
+| [dispatch.py][gemm-entry] 的 GEMM 入口、量化前查询和算子组合 | `api.py` |
 | [dispatch_request.py][request] 的逻辑形状、布局和调优键 | 形状与布局由 `contracts/` 统一推导；公共调度从同一份请求元数据生成缓存键，不再独立解析张量 |
 | [dispatch_bf16.py][bf16]、[dispatch_fp8.py][fp8] 的 `calls` 与 `run` | `contracts/` 决定合法表示，`api.py` 给出参数顺序，框架侧绑定操作数、scale 和输出。库专有参数留在库的 Cell 里 |
-| [dispatch_fp4.py][fp4]、[dispatch_fp6.py][fp6] 的打包格式与限制 | 原始或预重排布局、显式 M/N/K 与缓冲区大小的一致性归契约；某个库的寻址上限归该库的 Cell |
+| [dispatch_fp4.py][fp4]、[dispatch_fp6.py][fp6] 的打包格式与限制 | 已删除，以后以 Cell 的形式重新加回 |
 | [dispatch_aiter.py][aiter] 及各精度文件中的库后端 | 每个库、每个契约一个 Cell，各自负责准入和调用，包括 AITER 的补齐、分块和版本差异 |
 | 各精度的后端表、dispatcher 子类和 `_default` | `policies/` 声明默认 ID 和可选优化策略，公共调度执行选择。新增候选不改全局枚举、调度子类或共享注册表 |
 
@@ -352,8 +352,8 @@ JAX 不使用 PyTorch 的默认 ID，也不加载 Torch Cell。
 **先用 dense GEMM 核对职责是否拆干净。** 除了计算入口，还要覆盖[前端直接导入的辅助信息][frontend]：逻辑形状、
 梯度布局偏好、低精度输出大小限制。前端通过 `api.py` 查询，不能改成直接依赖库的内部常量。
 沿用[现有跟踪测试][trace]在入口处观察实际执行的方式，核对前向、输入梯度和权重梯度与报告一致。
-保留报告中的 `GEMMKernelDispatcher` 作为兼容名称，不要求保留同名 Python 类。再覆盖转置输出、FP32 累加，
-以及目前只有库实现的 MXFP4、MXFP6。显式选择库时也走公共选择流程，不要求额外的 dispatcher。
+保留报告中的 `GEMMKernelDispatcher` 作为兼容名称，不要求保留同名 Python 类。再覆盖转置输出和 FP32 累加。
+显式选择库时也走公共选择流程，不要求额外的 dispatcher。
 
 JAX 目前仍有[直接启动路径][jax]，不能用 PyTorch 的验证结果宣称 JAX 已覆盖。跨卡通信和持久上下文的生命周期另议。
 

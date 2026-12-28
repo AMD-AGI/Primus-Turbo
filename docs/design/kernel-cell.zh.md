@@ -134,8 +134,8 @@ Turbo 提供稳定的调用接口、可独立验证的 Cell 和可比较的结�
 
 库正在逐个做成 Cell，从 hipBLASLt 的 bf16 GEMM（`gemm/generic/bf16_hipblaslt`）开始。做成 Cell 的库和其他 Cell 一样，
 用 manifest 的 `takes` 声明调用形式，用记录证明正确性；已按 `block16` 打包的 MXFP8 调用不会交给按 `row_major` 读取的库。
-FP4、FP6 的库（hipBLASLt 的 MXFP4，AITER 的 MXFP4、MXFP6）等低精度的架构定型后再做，期间仍是 `libraries/` 里的后端，
-它们的 `can_handle` 还没有按契约记录的正确性证据，见[详细设计第 6 节][details-gate]。
+FP4、FP6 的 GEMM（hipBLASLt 的 MXFP4，AITER 的 MXFP4、MXFP6）连同 `libraries/` 已删除，以后以 Cell 的形式
+重新加回，和其他 Cell 一样要有按契约记录的正确性证据，见[详细设计第 6 节][details-gate]。
 
 在扩展发布机制之前，先保证选择不会改变一次调用的含义：
 

@@ -1,12 +1,12 @@
 # Dense GEMM
 
-`out = op(a) @ op(b)` for one pair of matrices, forward and backward, in BF16 / FP16 / FP32, FP8,
-MXFP8, MXFP6 and MXFP4. This page says how to call it and how to choose what runs. How a call finds its
+`out = op(a) @ op(b)` for one pair of matrices, forward and backward, in BF16 / FP16 / FP32, FP8 and
+MXFP8. This page says how to call it and how to choose what runs. How a call finds its
 kernel in the code is in [`pytorch/ops/gemm`](../../primus_turbo/pytorch/ops/gemm/README.md); how to write a
 kernel in [`kernels/gemm`](../../primus_turbo/kernels/gemm/README.md).
 
-- [Usage](#usage): [BF16](#bf16--fp16--fp32), [FP8](#fp8), [MXFP8](#mxfp8), [MXFP6](#mxfp6),
-  [MXFP4](#mxfp4), [gradient accumulation](#fused-gradient-accumulation),
+- [Usage](#usage): [BF16](#bf16--fp16--fp32), [FP8](#fp8), [MXFP8](#mxfp8),
+  [gradient accumulation](#fused-gradient-accumulation),
   [torch.compile](#torchcompile-and-checkpointing)
 - [Choosing the kernel](#choosing-the-kernel)
 - [Limits and known problems](#limits-and-known-problems)
@@ -20,14 +20,12 @@ kernel in [`kernels/gemm`](../../primus_turbo/kernels/gemm/README.md).
 | `gemm_fp8` | FP8, one scale per tensor | ✅ | ✅ | ✅ | HIPBLASLT |
 | | FP8, a scale per row or per block | ✅ | ✅ | ✅ | TRITON |
 | | MXFP8 | — | ✅ | ✅ | HIPBLASLT (gfx950), FLYDSL (gfx1250) |
-| `gemm_fp6` | MXFP6 | — | ✅ | — | AITER |
-| `gemm_fp4` | MXFP4 | — | ✅ | — | HIPBLASLT (AITER with `use_preshuffle`) |
 
-All four take the same arguments: `(a, b, trans_a=False, trans_b=False, out_dtype=None, ...)`.
+Both take the same arguments: `(a, b, trans_a=False, trans_b=False, out_dtype=None, ...)`.
 
 - `a` is `[M, K]`, or `[K, M]` with `trans_a=True`.
 - `b` is `[K, N]`, or `[N, K]` with `trans_b=True`: the layout of a `torch.nn.Linear` weight.
-- The result is `[M, N]`. Inputs are 2D tensors on one GPU. All four support autograd.
+- The result is `[M, N]`. Inputs are 2D tensors on one GPU. Both support autograd.
 - The low-precision operators take plain BF16 / FP16 tensors and quantize them, in the forward and
   in the backward. They return BF16 / FP16.
 
@@ -91,31 +89,10 @@ between runs; pin it with `PRIMUS_TURBO_GEMM_BACKEND=FP8:TURBO`, or set
 or more runs on it, as hipBLASLt does not take one; neither takes a call in which `M * K` or `N * K` is
 2^32 or more.
 
-### MXFP6
-
-```python
-y = turbo.ops.gemm_fp6(x, w, trans_b=True)  # bf16 out; M, N and K multiples of 256
-```
-
-Needs the `aiter` package ([AITER](https://github.com/ROCm/aiter)); without it the call raises and says how to install it.
-`Float6QuantConfig` can run the backward GEMMs in MXFP4 (`dgrad_format`, `wgrad_format`); its
-docstring has the details.
-
-### MXFP4
-
-```python
-from primus_turbo.pytorch.core.low_precision import Float4QuantConfig
-
-y = turbo.ops.gemm_fp4(x, w, trans_b=True, config=Float4QuantConfig())
-```
-
-Needs `trans_a=False, trans_b=True`. `b` is the weight: it is quantized in 32 x 32 blocks. The
-recipe and its options are in [MXFP4 training](../features/mxfp4.md).
-
 ### Fused gradient accumulation
 
 With `fuse_bgrad_accum_pattern="megatron"` the backward adds the weight gradient straight into
-`b.main_grad` instead of returning it. All four operators have it; `gemm_fp8` only for `TENSORWISE`
+`b.main_grad` instead of returning it. Both operators have it; `gemm_fp8` only for `TENSORWISE`
 and `MX_BLOCKWISE`.
 
 ```python
@@ -128,10 +105,9 @@ y.square().mean().backward()
 
 ### torch.compile and checkpointing
 
-- `gemm` is traced into the graph. So are `gemm_fp8` (`TENSORWISE`, and `MX_BLOCKWISE` on gfx950)
-  and `gemm_fp4` (without stochastic rounding), for plain BF16 / FP16 tensors without fused
-  accumulation. Any other low-precision call runs as a graph break.
-- For selective activation checkpointing, `turbo.ops.GEMM_FP8_KEPT_OPS` and `GEMM_FP4_KEPT_OPS` name
+- `gemm` is traced into the graph. So is `gemm_fp8` (`TENSORWISE`, and `MX_BLOCKWISE` on gfx950),
+  for plain BF16 / FP16 tensors without fused accumulation. Any other low-precision call runs as a graph break.
+- For selective activation checkpointing, `turbo.ops.GEMM_FP8_KEPT_OPS` names
   the custom ops whose outputs a policy should keep instead of recomputing.
 
 ## Choosing the kernel
@@ -183,8 +159,6 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
 |---|---|
 | `gemm` | HIPBLASLT, TRITON (no FP32), FLYDSL (NT; on gfx950 with auto-tune or `PRIMUS_TURBO_KERNEL_CELLS`), HIPKITTENS (gfx950, NT; likewise, or pinned by its kernel ID) |
 | `gemm_fp8` | HIPBLASLT (`TENSORWISE`; MXFP8 on gfx950), CK (not MXFP8, not gfx1250), TRITON (not MXFP8), TURBO (MXFP8, gfx950), FLYDSL (MXFP8, gfx1250) |
-| `gemm_fp6` | AITER |
-| `gemm_fp4` | HIPBLASLT, AITER |
 
 With `PRIMUS_TURBO_KERNEL_CELLS=1` a backend prefers its kernels from
 [the list below](#kernels-you-can-pin), and FLYDSL also serves NT BF16 / FP16 on gfx950. It changes

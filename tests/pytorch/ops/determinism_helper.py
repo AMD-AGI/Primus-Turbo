@@ -26,12 +26,10 @@ from primus_turbo.dispatch._select import AutoKernelDispatcher
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager
 from primus_turbo.pytorch.core.low_precision import (
     MXFP8_BLOCK_SIZE,
-    Float4QuantConfig,
     Float8QuantConfig,
     Format,
     ScaleDtype,
     ScalingGranularity,
-    check_mxfp4_support,
     check_mxfp8_support,
 )
 from primus_turbo.pytorch.core.utils import get_device_compute_capability
@@ -297,29 +295,12 @@ def require_mxfp8() -> None:
         pytest.skip(reason)
 
 
-def require_mxfp4() -> None:
-    ok, reason = check_mxfp4_support()
-    if not ok:
-        pytest.skip(reason)
-
-
 def mx8_config(fmt: Format = Format.E4M3) -> Float8QuantConfig:
     return Float8QuantConfig(
         granularity=ScalingGranularity.MX_BLOCKWISE,
         format=fmt,
         block_size=MXFP8_BLOCK_SIZE,
         scale_dtype=ScaleDtype.E8M0,
-    )
-
-
-def fp4_config(scale_rounding_mode: int = 0) -> Float4QuantConfig:
-    return Float4QuantConfig(
-        granularity=ScalingGranularity.MX_BLOCKWISE,
-        format=Format.E2M1_X2,
-        block_size=32,
-        scale_dtype=ScaleDtype.E8M0,
-        use_gradient_sr=False,
-        scale_rounding_mode=scale_rounding_mode,
     )
 
 

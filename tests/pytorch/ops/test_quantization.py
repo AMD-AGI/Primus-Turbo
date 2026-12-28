@@ -1782,7 +1782,7 @@ def test_hip_quantize_mxfp4_dual_meta_matches_the_kernel(shape, shuffle):
 
     torch.manual_seed(0)
     x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
-    # the activation recipe (RHT on the column side) and gemm_fp4's preshuffle flags
+    # the activation recipe (RHT on the column side) and the preshuffle flags
     args = (torch.float4_e2m1fn_x2, MXFP4_PADDING_ALIGN_SIZE, False, False, False, False, False, True)
     flags = (shuffle, False, shuffle, shuffle, 0)
     real = torch.ops.primus_turbo_cpp_extension.quantize_mxfp4_dual(x, *args, *flags)

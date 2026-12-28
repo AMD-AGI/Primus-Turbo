@@ -4,8 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The interface of a kernel outside the Kernel Cells, a library's: what an adapter in ``kernels/<operator>/libraries/``
-implements, and what the dispatch runs, times and reports beside the Cells. Importing it imports no framework."""
+"""The interface of a kernel outside the Kernel Cells: what the dispatch runs, times and reports beside the Cells.
+Importing it imports no framework."""
 
 from abc import ABC, abstractmethod
 from typing import Dict, Optional, Type

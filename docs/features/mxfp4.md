@@ -1,47 +1,39 @@
-# MXFP4 training
+# MXFP4 quantization
 
 ## Summary
 
-MXFP4 runs the dense GEMM in 4-bit floating point, forward and backward: values in FP4 (E2M1, two per byte) with one E8M0 scale per block of 32 elements. To keep training accurate
-at 4 bits, `gemm_fp4` quantizes its operands with a fixed recipe, after
-[arXiv:2509.25149](https://arxiv.org/pdf/2509.25149):
+The MXFP4 quantizers write values in FP4 (E2M1, two per byte) with one E8M0 scale per block of 32 elements,
+the operands of an MXFP4 GEMM. Their recipe options, after [arXiv:2509.25149](https://arxiv.org/pdf/2509.25149),
+are in `ScalingRecipe`:
 
-- weights use 32 × 32 blocks (2D block quantization), so a weight and its transpose share scales;
-- the column-wise copy of the activations, which the weight gradient reads, goes through a random
-  Hadamard transform (RHT);
-- gradients can be quantized with stochastic rounding.
+- 32 × 32 blocks (2D block quantization), so a weight and its transpose share scales;
+- a random Hadamard transform (RHT) before quantizing, for the column-wise copy of the activations;
+- stochastic rounding, for gradients.
+
+This branch has no MXFP4 GEMM: `gemm_fp4`, and `gemm_fp8`'s MXFP4 backward, were removed and are to come back as
+kernel implementations of the GEMM operator.
 
 ## Support matrix
 
 | | gfx942 (MI300X / MI325X) | gfx950 (MI350X / MI355X) | gfx1250 (MI455X) |
 |---|:-:|:-:|:-:|
-| `gemm_fp4` | — | ✅ | — |
 | `quantize_fp4` / `quantize_fp4_with_trans`, `dequantize_fp4` | — | ✅ | ✅ |
 | `grouped_quantize_fp4` / `_with_trans`, `grouped_dequantize_fp4` | — | ✅ | ✅ |
 
-These ops need gfx950 or later and raise on gfx942. The grouped quantizers write the operands of a
-grouped MXFP4 GEMM; this branch has no kernel that multiplies them. Frameworks: PyTorch. See
+These ops need gfx950 or later and raise on gfx942. Frameworks: PyTorch. See
 [Supported operators](../supported_ops.md).
 
 ## Usage
 
-Install Primus-Turbo as in [Install](../install.md).
-
-Dense GEMM. Pass bf16 / fp16 operands; the op quantizes them in the forward and backward:
-
 ```python
 import primus_turbo.pytorch as turbo
-from primus_turbo.pytorch.core.low_precision import Float4QuantConfig
+from primus_turbo.pytorch.core.low_precision import ScalingGranularity, float4_e2m1fn_x2
 
-config = Float4QuantConfig()  # E2M1 values, E8M0 scales, MX blocks of 32
-c = turbo.ops.gemm_fp4(a, b, trans_b=True, config=config)  # a [M, K], b [N, K]
+q, scale = turbo.ops.quantize_fp4(x, float4_e2m1fn_x2, ScalingGranularity.MX_BLOCKWISE, block_size=32)
 ```
 
-Already-quantized operands: `gemm_fp4` also takes a `QuantizedTensor` (or a
-`QuantizedTensorPair` with its column-wise copy), and then skips that quantization. This is how a
-framework caches the quantized weights across micro-batches.
-
-Dense GEMM usage and backends: [Dense GEMM](../operators/gemm.md#mxfp4).
+`QuantizedTensor` holds an MXFP4 tensor with its scales (and `QuantizedTensorPair` with its column-wise copy),
+quantized with a `Float4QuantConfig`.
 
 ## Configuration
 
@@ -49,127 +41,12 @@ Dense GEMM usage and backends: [Dense GEMM](../operators/gemm.md#mxfp4).
 
 | Field | Default | Meaning |
 |---|---|---|
-| `use_gradient_sr` | `False` | Quantize gradients with stochastic rounding. |
 | `scale_rounding_mode` | `0` | Bias of the E8M0 scale exponent: 0 = half ULP, 1 = one ULP, 2 = three-eighths ULP ([arXiv:2607.24377](https://arxiv.org/abs/2607.24377)). |
-| `use_preshuffle` | `False` | Keep operands and scales in AITER's shuffled layout. |
-| `default_backend` | `None` | The backend `gemm_fp4` tries first for its forward and backward GEMMs: `BackendType.AITER` or `HIPBLASLT`. `None` keeps the default (AITER with `use_preshuffle=True`, otherwise HIPBLASLT). A default, not a pin: `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND` and auto-tune still take precedence, and a shape the backend cannot run falls back. `HIPBLASLT` with `use_preshuffle=True` raises (the preshuffled scales are AITER's layout). |
+| `use_preshuffle` | `False` | Write operands and scales in AITER's shuffled layout. |
 
 The format (`E2M1_X2`), granularity (`MX_BLOCKWISE`), scale type (`E8M0`) and block size (32) are
 the only supported values; other values raise.
 
-### MXFP8 forward with an MXFP4 backward
-
-`gemm_fp8` can keep its MXFP8 forward and run the two backward GEMMs (dgrad and wgrad) in MXFP4:
-
-```python
-from primus_turbo.pytorch.core.low_precision import (
-    Float4QuantConfig, Float8QuantConfig, Format, ScaleDtype, ScalingGranularity,
-)
-
-config = Float8QuantConfig(
-    granularity=ScalingGranularity.MX_BLOCKWISE, block_size=32, scale_dtype=ScaleDtype.E8M0,
-    dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2,
-    fp4_backward=Float4QuantConfig(use_gradient_sr=True),  # optional; None = Float4QuantConfig()
-)
-c = turbo.ops.gemm_fp8(a, b, trans_b=True, config=config)  # a [M, K], b [N, K]
-```
-
-| Field | Default | Meaning |
-|---|---|---|
-| `dgrad_format`, `wgrad_format` | `None` | `None`: the backward runs in the forward's format. `Format.E2M1_X2`: MXFP4, with the recipe of the forward's granularity; only `MX_BLOCKWISE` has one for now. Both must be equal, and `format=HYBRID` is refused (its E5M2 gradients would be ignored). |
-| `fp4_backward` | `None` | The `Float4QuantConfig` of the MXFP4 backward: gradient stochastic rounding, scale rounding, preshuffle and `default_backend`. Only with an `E2M1_X2` backward format. |
-
-The MXFP4 recipe follows the forward granularity, and only `MX_BLOCKWISE` has one for now. There the
-backward is `gemm_fp4`'s own: the same recipes (RHT on the activation's columns, 2-D weight blocks, the
-gradient's stochastic rounding) and the same kernels, so the gradients are `gemm_fp4`'s bytes. The forward
-quantizes each operand once into an MXFP8 row copy for the GEMM and an MXFP4 column copy, and only the
-MXFP4 copies are kept for backward. The op raises where MXFP4 is not supported instead of falling back to an
-MXFP8 backward (on gfx942 through the MXFP8 support assert).
-
-Constraints of this mode:
-
-- Operands are plain `bfloat16` / `float16` tensors, as for `gemm_fp4` (the all-MXFP8 path also takes `float32`),
-  and not `QuantizedTensor`. They must be contiguous: like `gemm_fp4` (and unlike the all-MXFP8 path, which copies), the op
-  raises on a non-contiguous operand instead of copying it.
-- `Float8QuantConfig.default_backend` covers the forward GEMM only; the backward GEMMs read
-  `fp4_backward.default_backend`.
-- `K` is a multiple of 32 (checked by the quantizer) and `N` a multiple of 32 (the gradient quantizer works in
-  blocks of 32 along it). `N` is checked in forward when a gradient is needed, so `N = 272` raises `ValueError`
-  there and not in backward; under `torch.no_grad()` or when no input requires a gradient, the check is not
-  applied. The remaining limits are the MXFP4 backends' own, as in `gemm_fp4`: a shape `gemm_fp4` cannot run
-  fails in the backward with "No compatible backend".
-- Any token count `M` of at least 1 runs (`M = 0` raises `ValueError`). The MXFP4 backends need `M` in multiples
-  of 16, and the weight gradient sums over it, so the op pads the tokens with
-  zero rows to a multiple of 128 before it quantizes them, and drops them again: the output is copied without
-  them, and dX is a view of the padded gradient's first `M` rows. The zero rows contribute exactly zero, and 128
-  is the length the column quantizer pads the weight gradient's sum to anyway, so the gradients are `gemm_fp4`'s
-  bytes at the same `M` wherever both run the same library.
-- With gradient stochastic rounding, the rounding draws depend on which quantizer kernel runs, not on the padding.
-  With `use_preshuffle` both sides quantize the output gradient with the same kernel, so the gradients are
-  `gemm_fp4`'s bytes under the same seed at any `M`. Without it, `gemm_fp4` quantizes a bf16 output gradient with
-  the FlyDSL quantizer only when `M` and `N` are multiples of 64, and the op's padded `M` always is one. So the bytes
-  match when `M` is a multiple of 64; otherwise the gradients can be another stochastic rounding of the same
-  values.
-- A call whose `M` is already a multiple of 128 is not copied. An unaligned one copies `x`, the output gradient
-  and the output, which costs memory traffic in proportion to their size, and runs the GEMMs on up to 127 extra
-  rows, which matters only for small `M`. Keep token counts multiples of 128 where the model allows it.
-- Size limits: the backward GEMMs write dX (`M * K`, with `M` rounded up to 128) and dW (`N * K`). No MXFP4
-  backend writes an output of 2**32 bytes or more (2**31 elements of `bfloat16` or `float16`, 2**30 of
-  `float32`): hipBLASLt finds no algorithm and AITER writes wrong rows. Such a call is refused in forward (same
-  conditions as above) with `ValueError`, before any kernel runs; for dW with `fuse_bgrad_accum_pattern` the
-  bytes are those of `main_grad`. For example `M = 131072` with `K = 16384` is too large: split the micro-batch
-  (fewer tokens per call), or keep `main_grad` in the output's 16-bit dtype.
-
-  Operand sizes are not limited: the output gradient (`M * N`) past 2**31 elements runs on every backend.
-- The one-read quantizer (`quantize_fp8_with_fp4_trans`, which quantizes `x` and the weight in forward) runs its
-  fused FlyDSL kernel for `bfloat16` inputs on gfx950 whose two dimensions are multiples of 64, without
-  `use_preshuffle` (shuffled recipes). Every other input runs two quantizer calls, the MXFP8 row copy and the
-  MXFP4 column copy, so it reads its input twice; the op logs this once per shape at INFO level.
-- Only the dense `gemm_fp8` reads these fields. `grouped_gemm_fp8` raises `ValueError` for a
-  config that sets them, so a config shared with grouped layers cannot give MXFP4 gradients on dense layers and
-  MXFP8 on experts.
-- `torch.compile`: on plain tensors the forward and the backward are traced into the caller's graph, as for
-  `gemm_fp8`'s MXFP8 path, and `mode="reduce-overhead"` captures them in CUDA graphs. Gradient stochastic
-  rounding keeps the untraced path (a graph break), as in `gemm_fp4`: its seed is host state drawn per call.
-  The backward GEMMs choose their library through `gemm_fp4`'s dispatcher when they run, so
-  `PRIMUS_TURBO_STRICT_DISPATCH=1` holds compiled as well.
-- `gemm_fp4` and this path skip a gradient that autograd does not need (a frozen weight or input). With
-  `fuse_bgrad_accum_pattern="megatron"`, a weight with `requires_grad=False` that carries `main_grad` is still
-  flagged `grad_added_to_main_grad` in forward, but its `main_grad` is no longer accumulated into (it was
-  before, in `gemm_fp4`).
-
-### Gradient accumulation into `main_grad`
-
-`fuse_bgrad_accum_pattern="megatron"` adds the weight gradient straight into the weight's
-`main_grad` in the GEMM epilogue, following Megatron DDP's contract, instead of returning it for the
-framework to add.
-
-### Backends
-
-`gemm_fp4` runs on HIPBLASLT or AITER (gfx950, NT only). Pick one with `PRIMUS_TURBO_GEMM_BACKEND`
-(for example `fp4:aiter`), or let `PRIMUS_TURBO_AUTO_TUNE=1` pick per shape. `PRIMUS_TURBO_DISPATCH_REPORT`
-shows which backend ran for each shape. See [Environment variables](../env.md#backend-selection).
-
-## Performance
-
-No MXFP4-versus-BF16 comparison is published yet. Benchmark for `gemm_fp4`:
-
-```bash
-python benchmark/ops/training/bench_gemm_turbo.py --dtype fp4 --granularity mxfp4
-```
-
-The nightly benchmark machine (MI325X) cannot run MXFP4.
-
-## Known limitations
-
-- The GEMM and quantization ops need gfx950 or later.
-- One format: E2M1 values, E8M0 scales, MX blocks of 32.
-- Weights are NT: `trans_b=True`.
-- An output of 2**32 bytes or more is refused (see the size limits above).
-- On gfx1250 the quantization ops run; the GEMM does not.
-
 ## Further reading
 
-- Usage: [Dense GEMM § MXFP4](../operators/gemm.md#mxfp4)
-- Tests: `tests/pytorch/ops/test_gemm_fp4.py`
-- Benchmark: `benchmark/ops/training/bench_gemm_turbo.py`
+- Tests: `tests/pytorch/ops/test_quantization.py`, `tests/pytorch/ops/test_quantization_mxfp8_mxfp4.py`

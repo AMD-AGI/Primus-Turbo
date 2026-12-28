@@ -8,19 +8,17 @@ from typing import Optional, Tuple, Union
 
 import torch
 
+from primus_turbo.common.backend import BackendType
 from primus_turbo.common.operand_format import mx
 from primus_turbo.dispatch.gemm import api as dispatch
 from primus_turbo.dispatch.gemm._cells import get_gemm_logical_shape
-from primus_turbo.dispatch.gemm._fp4 import FP4_GEMM_MAX_OUT_BYTES
 from primus_turbo.dispatch.gemm._fp8 import prefers_nt
 from primus_turbo.dispatch.quantization import api as quantization_dispatch
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
-    Float4QuantConfig,
     Float8QuantConfig,
     ScalingGranularity,
     ScalingRecipe,
-    check_mxfp4_support,
     check_mxfp8_support,
 )
 from primus_turbo.pytorch.core.quantized_tensor import (
@@ -28,10 +26,8 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensorPair,
     check_quantized_tensor,
 )
-from primus_turbo.pytorch.ops.gemm_fp4 import _FP4_RECIPES, _config_backend, _fp4_mx_backward, _preferred
 from primus_turbo.pytorch.ops.quantization import (
     quantize_fp8,
-    quantize_fp8_with_fp4_trans,
     quantize_fp8_with_trans,
     quantize_mxfp8_impl,
 )
@@ -54,6 +50,15 @@ GEMM_FP8_KEPT_OPS = ("primus_turbo::gemm_fp8_impl",)
 # The products as operators of the "primus_turbo" library: torch.compile traces a call as one node, by the
 # shape its fake function returns, and the choice of a kernel is made when the node runs. ``default_backend``: the
 # ``BackendType`` value of the backend the user's config wants tried first, None for the operator's own default.
+
+
+def _preferred(default_backend: Optional[int]) -> Optional[BackendType]:
+    return None if default_backend is None else BackendType(default_backend)
+
+
+def _config_backend(config) -> Optional[int]:
+    """The backend the config wants tried first, as the custom ops take it."""
+    return None if config.default_backend is None else config.default_backend.value
 
 
 @torch.library.custom_op("primus_turbo::gemm_fp8_impl", mutates_args=(), device_types="cuda")
@@ -649,208 +654,6 @@ class FP8GemmBlockFunction(torch.autograd.Function):
 # fields traced code cannot read, while these module constants can be.
 _MX_ROWS = ScalingRecipe()
 _MX_TILES = ScalingRecipe(use_2d_block=True)
-# ``fp4_backward=None`` means this: built at import, like the recipes, for traced code to read.
-_DEFAULT_FP4_BACKWARD = Float4QuantConfig()
-
-
-# M is a row dimension of the forward and dgrad GEMMs and the contraction of wgrad. The MXFP4 backends need it in
-# multiples of 16 as a row dimension, and the column quantizer zero-pads the
-# activation's and the gradient's columns to a multiple of 128 itself, which is the wgrad contraction every
-# backend gets. So the MXFP4 backward pads the tokens (M) to a multiple of 128 with zero rows before the forward
-# quantizes them, and returns the first M rows. The forward rows and the dgrad rows are computed row by row, the
-# zero rows add nothing to wgrad, and wgrad contracts over the same 128-padded length as in ``gemm_fp4``: 128
-# rather than 16 keeps that length, and so wgrad's summation, the one ``gemm_fp4`` runs.
-# Aligned calls are not copied; an unaligned one copies x in forward, grad_out in backward and the output, and
-# runs the GEMMs on up to 127 extra rows. (K % 32 is checked by the quantizer.)
-_FP4_BACKWARD_TOKEN_ALIGN = 128
-# N is the contraction size of dgrad, and the quantizer of the gradient (``grad_out [M, N]``) takes MXFP4
-# blocks of 32 along it (a multiple of 32, not 16: N = 272 and N = 1008 fail in the backward).
-_FP4_BACKWARD_N_MULTIPLE = 32
-# The backward GEMMs write dX [M, K] (M rounded up to 128) and dW [N, K]. An FP4 GEMM output of 2**32 bytes or more
-# (2**31 elements of a 16-bit output) is refused by every backend (``FP4_GEMM_MAX_OUT_BYTES``), so the op refuses the
-# call in forward instead of failing in backward. Operand sizes are not limited: grad_out [M, N] past 2**31 elements
-# runs on every backend.
-
-
-def _padded_tokens(m):
-    """The token count the MXFP4 backward runs on: ``m`` rounded up to ``_FP4_BACKWARD_TOKEN_ALIGN``."""
-    return (m + _FP4_BACKWARD_TOKEN_ALIGN - 1) // _FP4_BACKWARD_TOKEN_ALIGN * _FP4_BACKWARD_TOKEN_ALIGN
-
-
-def _pad_tokens(t: torch.Tensor, m_pad) -> torch.Tensor:
-    """``t [M, C]`` with zero rows appended up to ``m_pad`` rows (``t`` itself when it has them already)."""
-    if t.shape[0] == m_pad:
-        return t
-    return torch.nn.functional.pad(t, (0, 0, 0, m_pad - t.shape[0]))
-
-
-def _fp4_backward_sr(config: Float8QuantConfig) -> bool:
-    """An MXFP4 backward with stochastic rounding: it draws a host-side seed per call, so, as in ``gemm_fp4``,
-    it stays on the untraced path."""
-    return config.mxfp4_backward() and config.fp4_backward is not None and config.fp4_backward.use_gradient_sr
-
-
-def _check_fp4_backward_call(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    trans_a: bool,
-    trans_b: bool,
-    config: Float8QuantConfig,
-    out_dtype: torch.dtype,
-    fuse_bgrad_accum_pattern: Optional[str] = None,
-) -> None:
-    """The forward-time checks of an MXFP4 backward, for a call that will have a backward (grad mode on and an
-    operand that needs a gradient). Here, not in the autograd function: grad mode is off inside its forward.
-    Eval and no_grad calls have no backward to fail, so they are not held to the backward's shape limits.
-    The shapes are read as a [M, K] and b [N, K] only for that layout (trans_a=False, trans_b=True): the MX
-    function refuses any other with its own message."""
-    if (
-        config.mxfp4_backward()
-        and not trans_a
-        and trans_b
-        and torch.is_grad_enabled()
-        and (getattr(a, "requires_grad", False) or getattr(b, "requires_grad", False))
-        and not isinstance(a, QuantizedTensor)
-        and not isinstance(b, QuantizedTensor)
-    ):
-        main_grad = getattr(b, "main_grad", None) if fuse_bgrad_accum_pattern is not None else None
-        _check_fp4_backward_servable(
-            a,
-            b,
-            accum_dtype=None if main_grad is None else main_grad.dtype,
-            out_dtype=out_dtype,
-        )
-
-
-def _check_fp4_backward_servable(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    accum_dtype: Optional[torch.dtype] = None,
-    out_dtype: Optional[torch.dtype] = None,
-) -> None:
-    """Raise at forward for a shape whose MXFP4 backward cannot run, instead of in backward.
-
-    Only checked when a gradient is needed (the caller decides: grad mode is off inside ``Function.forward``).
-    M is padded to a multiple of ``_FP4_BACKWARD_TOKEN_ALIGN`` (see there), so it needs no check; N must be a
-    multiple of 32. dX [M, K] and dW [N, K] (of ``out_dtype``; dW of ``accum_dtype`` when it is accumulated into a
-    ``main_grad``) must stay below ``FP4_GEMM_MAX_OUT_BYTES``. The dispatcher judges the rest, and raises
-    "No compatible backend" in backward.
-    """
-    m, n, k = a.shape[0], b.shape[0], a.shape[1]
-    if out_dtype is None:
-        out_dtype = torch.promote_types(a.dtype, b.dtype)
-    if n % _FP4_BACKWARD_N_MULTIPLE:
-        raise ValueError(
-            f"gemm_fp8 with an MXFP4 backward needs N to be a multiple of {_FP4_BACKWARD_N_MULTIPLE} "
-            f"(its backward cannot run otherwise), got N={n}"
-        )
-    for name, rows, dtype in (
-        ("dX [M, K]", _padded_tokens(m), out_dtype),
-        ("dW [N, K]", n, accum_dtype or out_dtype),
-    ):
-        if rows * k * dtype.itemsize >= FP4_GEMM_MAX_OUT_BYTES:
-            raise ValueError(
-                f"gemm_fp8 with an MXFP4 backward cannot write its {name} = {(rows, k)}: {rows * k} elements of "
-                f"{dtype}. The FP4 GEMMs write outputs of fewer than {FP4_GEMM_MAX_OUT_BYTES} (2**32) bytes; split "
-                "the micro-batch, or keep main_grad in the output's 16-bit dtype."
-            )
-
-
-def _mx_forward_fp4_backward(
-    ctx,
-    a: Union[torch.Tensor, QuantizedTensor],
-    b: Union[torch.Tensor, QuantizedTensor],
-    out_dtype: torch.dtype,
-    config: Float8QuantConfig,
-    fuse_bgrad_accum_pattern: Union[None, str],
-) -> torch.Tensor:
-    """MXFP8 forward whose backward runs ``gemm_fp4``'s MXFP4 GEMMs (``config.mxfp4_backward()``).
-
-    One read of each operand yields the MXFP8 row copy the forward GEMM uses and the MXFP4 column copy
-    ``gemm_fp4`` would have saved (same recipes, from ``_FP4_RECIPES``); only the MXFP4 columns are kept for
-    backward. The tokens are padded to ``_FP4_BACKWARD_TOKEN_ALIGN`` first (see there). Raises where MXFP4
-    cannot run: there is no fallback to an MXFP8 backward.
-    """
-    supported_mxfp4_backend, reason = check_mxfp4_support()
-    if not supported_mxfp4_backend:
-        raise RuntimeError(f"gemm_fp8 with an MXFP4 backward needs MXFP4 support: {reason}")
-    if isinstance(a, QuantizedTensor) or isinstance(b, QuantizedTensor):
-        raise NotImplementedError(
-            "gemm_fp8 with an MXFP4 backward quantizes its operands itself: pass plain tensors, not QuantizedTensor"
-        )
-    operand_format = dispatch.mxfp8_operand_format(a.device.index)
-    if operand_format != mx.ROW_MAJOR:
-        raise NotImplementedError(
-            f"gemm_fp8 with an MXFP4 backward quantizes the forward's MXFP8 operands row-major, and the MXFP8 GEMM of "
-            f"this GPU reads {operand_format}"
-        )
-    if a.shape[1] != b.shape[1]:
-        raise ValueError(f"a [M, K] and b [N, K] must share K, got {tuple(a.shape)} and {tuple(b.shape)}")
-
-    fp4_config = config.fp4_backward if config.fp4_backward is not None else _DEFAULT_FP4_BACKWARD
-    if fuse_bgrad_accum_pattern is not None and fp4_config.use_preshuffle:
-        raise ValueError(
-            "fuse_bgrad_accum_pattern needs fp4_backward.use_preshuffle=False: the accumulate epilogue "
-            "lives in the hipBLASLt backend, which takes raw (non-preshuffled) scales"
-        )
-
-    # Pad only a contiguous operand: like gemm_fp4, this path refuses a non-contiguous one (the quantizer
-    # raises) rather than copying it, and padding would copy it.
-    m = a.shape[0]
-    if m == 0:
-        raise ValueError("gemm_fp8 with an MXFP4 backward needs at least one token, got a [0, K] activation")
-    m_pad = _padded_tokens(m) if a.is_contiguous() else m
-    a = _pad_tokens(a, m_pad)
-
-    fp8_dtype = _get_fp8_dtype(config.format, True)
-    recipes = _FP4_RECIPES[(fp4_config.use_preshuffle, False)]
-    a_row, a_row_scale, a_col, a_col_scale = quantize_fp8_with_fp4_trans(
-        a,
-        fp8_dtype,
-        config.granularity,
-        block_size=config.block_size,
-        scaling_recipe=_MX_ROWS,
-        scaling_recipe_for_trans=recipes["a_t"],
-        scale_rounding_mode=fp4_config.scale_rounding_mode,
-    )
-    b_row, b_row_scale, b_col, b_col_scale = quantize_fp8_with_fp4_trans(
-        b,
-        fp8_dtype,
-        config.granularity,
-        block_size=config.block_size,
-        scaling_recipe=_MX_TILES,
-        scaling_recipe_for_trans=recipes["b_t"],
-        scale_rounding_mode=fp4_config.scale_rounding_mode,
-    )
-
-    # After the quantizers, which can raise (dtype, K): a failed call must not flag the weight.
-    fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
-
-    # NT layout
-    out = gemm_fp8_impl(
-        a_row,
-        a_row_scale,
-        False,
-        b_row,
-        b_row_scale,
-        True,
-        out_dtype,
-        False,
-        granularity=config.granularity.value,
-        default_backend=_config_backend(config),
-    )
-
-    ctx.save_for_backward(a_col, a_col_scale, b_col, b_col_scale)
-    ctx.out_dtype = out_dtype
-    ctx.config = config
-    ctx.fp4_config = fp4_config
-    ctx.fuse_bgrad_accum = fuse_bgrad_accum
-    ctx.main_grad = main_grad
-    ctx.tokens, ctx.tokens_padded = m, m_pad
-
-    # A copy, not a view: an in-place op on a view made inside a custom Function raises in autograd, and the
-    # padded buffer would otherwise stay alive as long as the output.
-    return out if m_pad == m else out[:m].clone()
 
 
 class FP8GemmMXFunction(torch.autograd.Function):
@@ -871,10 +674,6 @@ class FP8GemmMXFunction(torch.autograd.Function):
         assert supported_mxfp8_backend, reason
 
         assert trans_a == False and trans_b == True, "trans_a has to be False and trans_b has to be True"
-
-        ctx.fp4_config = None  # the MXFP4 backward sets it
-        if config.mxfp4_backward():
-            return _mx_forward_fp4_backward(ctx, a, b, out_dtype, config, fuse_bgrad_accum_pattern)
 
         # an MX GEMM that reads block16 takes these recipes, or NotImplementedError before b is marked
         who, fuse = "gemm_fp8 (MX_BLOCKWISE)", fuse_bgrad_accum_pattern
@@ -967,26 +766,6 @@ class FP8GemmMXFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         a_col, a_col_scale, b_col, b_col_scale = ctx.saved_tensors
-
-        if ctx.fp4_config is not None:
-            # The padded rows' output gradient is zero, so they add nothing to dW; their dX rows are dropped.
-            grad_out = _pad_tokens(grad_out.reshape(ctx.tokens, -1).contiguous(), ctx.tokens_padded)
-            grad_a, grad_b = _fp4_mx_backward(
-                grad_out,
-                a_col,
-                a_col_scale,
-                b_col,
-                b_col_scale,
-                ctx.out_dtype,
-                ctx.fp4_config,
-                need_a=ctx.needs_input_grad[0],
-                need_b=ctx.needs_input_grad[1],
-                fuse_bgrad_accum=ctx.fuse_bgrad_accum,
-                main_grad=ctx.main_grad,
-            )
-            if grad_a is not None and ctx.tokens_padded != ctx.tokens:
-                grad_a = grad_a[: ctx.tokens]
-            return grad_a, grad_b, None, None, None, None, None, None, None
 
         grad_out_dtype = _get_fp8_dtype(ctx.config.format, False)
         # reshape (not view): the dual-cast quant kernel asserts a contiguous input;
@@ -1092,39 +871,12 @@ def gemm_fp8(
         - E4M3
         - E5M2
 
-    MXFP4 backward (``config.dgrad_format == config.wgrad_format == Format.E2M1_X2``, gfx950): the
-    MXFP4 recipe follows the forward granularity, and only MX_BLOCKWISE has one for now. There the forward
-    stays MXFP8, and dgrad / wgrad run as ``gemm_fp4``'s MXFP4 GEMMs with its recipes
-    (16-point RHT on the wgrad columns, 2-D weight blocks, optional gradient stochastic rounding),
-    configured by ``config.fp4_backward``. Only the MXFP4 column copies are saved for backward.
-    Constraints of this mode: operands are plain, contiguous bfloat16 / float16 tensors (not ``QuantizedTensor``,
-    and no float32 as the all-MXFP8 path takes; a non-contiguous operand raises from the
-    quantizer (``ValueError`` here, ``AssertionError`` in ``gemm_fp4``) and is not copied, unlike in the
-    all-MXFP8 path), N a multiple of 32
-    (checked in forward when a gradient is needed; the MXFP4 backward cannot run other sizes), K a multiple
-    of 32. A backward output (dX [M, K], dW [N, K]) of 2**32 bytes or more makes the forward raise.
-    Any M of at least
-    1 runs: a token count off a multiple of 128 is padded with zero
-    rows inside the op; the output is copied back without them, and dX is a view of the padded gradient's
-    first M rows. The zero rows contribute exactly zero, and the gradients equal ``gemm_fp4``'s bytes where
-    both run the same library. With stochastic rounding they match under the same seed with
-    ``use_preshuffle``, and without it for M a multiple of 64: below that ``gemm_fp4`` quantizes a bf16
-    gradient with another kernel than the padded op, and the rounding draws differ.
-    Other shapes ``gemm_fp4`` cannot run still fail in backward with the dispatcher's
-    "No compatible backend". ``config.default_backend`` then covers the forward
-    GEMM only; the backward GEMMs read ``config.fp4_backward.default_backend``. An unsupported device
-    raises instead of falling back to an MXFP8 backward (gfx942: through the MXFP8 support assert).
-    Like ``gemm_fp4``, the backward skips the gradient autograd does not need: with
-    ``fuse_bgrad_accum_pattern="megatron"`` a weight that has ``requires_grad=False`` is still flagged
-    ``grad_added_to_main_grad`` in forward, and its ``main_grad`` is no longer accumulated into.
-
     torch.compile: a TENSORWISE call, and an MX_BLOCKWISE call with bf16 / fp16 operands and
     output where the MXFP8 GEMM reads row-major operands (not gfx1250's), on plain tensors and
-    without ``fuse_bgrad_accum_pattern``, is traced into the caller's graph, with an MXFP4
-    backward too unless it rounds stochastically. Every other call (other granularities,
+    without ``fuse_bgrad_accum_pattern``, is traced into the caller's graph. Every other call (other granularities,
     MX on block16 operands, MX on other operand or output dtypes,
-    ``QuantizedTensor`` / ``QuantizedTensorPair`` inputs, fused gradient accumulation, an MXFP4
-    backward with stochastic rounding) runs outside it, as a graph break.
+    ``QuantizedTensor`` / ``QuantizedTensorPair`` inputs, fused gradient accumulation) runs outside it, as a
+    graph break.
 
     Example::
 
@@ -1161,7 +913,6 @@ def gemm_fp8(
         and a.dtype in (torch.bfloat16, torch.float16)
         and b.dtype in (torch.bfloat16, torch.float16)
         and (out_dtype or torch.promote_types(a.dtype, b.dtype)) in (torch.bfloat16, torch.float16)
-        and not _fp4_backward_sr(config)
         and dispatch.mxfp8_operand_format(a.device.index) == mx.ROW_MAJOR
         and quantization_dispatch.flydsl_dual_runs()
     ):
@@ -1173,7 +924,6 @@ def gemm_fp8(
         assert b.ndim == 2, "Only 2D tensors are supported"
         if out_dtype is None:
             out_dtype = torch.promote_types(a.dtype, b.dtype)
-        _check_fp4_backward_call(a, b, trans_a, trans_b, config, out_dtype)
         return FP8GemmMXFunction.apply(a, b, None, None, trans_a, trans_b, out_dtype, config, None)
 
     return _gemm_fp8_untraced(a, b, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern)
@@ -1217,9 +967,6 @@ def _gemm_fp8_untraced(
             a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern
         )
     elif config.granularity == ScalingGranularity.MX_BLOCKWISE:
-        _check_fp4_backward_call(
-            a_data, b_data, trans_a, trans_b, config, out_dtype, fuse_bgrad_accum_pattern
-        )
         return FP8GemmMXFunction.apply(
             a_data, b_data, a_data_t, b_data_t, trans_a, trans_b, out_dtype, config, fuse_bgrad_accum_pattern
         )

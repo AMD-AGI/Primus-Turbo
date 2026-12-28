@@ -43,7 +43,7 @@ assert pickle.loads(pickle.dumps(gemm)) is gemm
 package = sys.modules["primus_turbo.pytorch.ops.gemm"]
 assert importlib.import_module("primus_turbo.pytorch.ops.gemm") is package
 assert package.gemm is gemm and package.autograd.dispatch is dispatch and isinstance(dispatch, types.ModuleType)
-assert all(isinstance(getattr(turbo.ops, name), types.FunctionType) for name in ("gemm_fp8", "gemm_fp6", "gemm_fp4"))
+assert all(isinstance(getattr(turbo.ops, name), types.FunctionType) for name in ("gemm_fp8",))
 schema = torch.ops.primus_turbo.gemm_impl.default._schema
 assert str(schema) == (
     "primus_turbo::gemm_impl(Tensor a, bool trans_a, Tensor b, bool trans_b, ScalarType out_dtype, "
@@ -74,13 +74,10 @@ def _run(code):
         f"import {_GEMM}.autograd",
         *(
             f"import primus_turbo.dispatch.gemm.{name}"
-            for name in ("api", "_cells", "_bf16", "_fp8", "_fp6", "_fp4", "policies")
+            for name in ("api", "_cells", "_bf16", "_fp8", "policies")
         ),
-        "import primus_turbo.kernels.gemm.libraries.hipblaslt",
         "import primus_turbo.pytorch.ops.utils",
         "from primus_turbo.pytorch.ops.gemm_fp8 import gemm_fp8",
-        "from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6",
-        "from primus_turbo.pytorch.ops.gemm_fp4 import gemm_fp4",
         "from primus_turbo.pytorch.ops.grouped_gemm import grouped_gemm",
         "from primus_turbo.dispatch.grouped_gemm._fp8 import *",
     ],
@@ -96,8 +93,6 @@ def test_the_kernels_side_does_not_load_the_pytorch_front_end():
         "dispatch._cells",
         "dispatch.gemm.api",
         "kernels.gemm._harness.gemm",
-        "kernels.gemm.libraries.aiter",
-        "kernels.gemm.libraries.hipblaslt",
         "kernels.grouped_gemm._harness",
         "kernels.grouped_gemm._harness.grouped_gemm_fp8_rowwise_variable_k",
         "dispatch.grouped_gemm.api",

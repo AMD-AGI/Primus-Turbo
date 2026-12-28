@@ -39,11 +39,10 @@ HARNESS = "_harness"
 # imports it.
 # How the dispatch reads a call of an operator, kernels/<operator>/contracts/: the words of each contract, one module of
 # literals per contract named after it (CONTRACT_CONSTANTS), and the code that reads a call in them, its request metadata
-# and its wordings, one private module per signature family; and the libraries not yet Cells, kernels/<operator>/
-# libraries/. Python modules, held to the rule of the dispatch: no front end.
+# and its wordings, one private module per signature family. Python modules, held to the rule of the dispatch: no front
+# end. A library's kernels (hipBLASLt, CK, AITER) are Cells like any other.
 CONTRACTS = "contracts"
-LIBRARIES = "libraries"
-_OPERATOR_PACKAGES = (HARNESS, CONTRACTS, LIBRARIES)
+_OPERATOR_PACKAGES = (HARNESS, CONTRACTS)
 FRONT_ENDS = ("pytorch", "jax")
 # What a harness may import besides the modules beside it, the standard library and the names
 # primus_turbo.kernels offers; and what would hide an import from the check.
@@ -679,14 +678,14 @@ def native_include_dirs(root=PACKAGE_ROOT):
 
 def package_files(root=PACKAGE_ROOT):
     """What a package of ``root`` must carry besides its Python packages, relative to ``root``: the
-    files of the Cells (their directories are not packages), the operators' dispatch, defaults, contracts, libraries and
+    files of the Cells (their directories are not packages), the operators' dispatch, defaults, contracts and
     harnesses, and
     what a component holds besides modules. File by file, because a build writes beside the sources: what hipify
     generates (``x_hip.h``, ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
     root = Path(root)
     files = [root / KERNELS / "README.md", root / COMMON / "README.md"]
     files += sorted((root / KERNELS).glob("*/README.md"))
-    for package in (HARNESS, CONTRACTS, LIBRARIES):
+    for package in _OPERATOR_PACKAGES:
         files += sorted((root / KERNELS).glob(f"*/{package}/*.py"))
     for manifest in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
         files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
@@ -851,8 +850,8 @@ def _has_files(directory):
 
 def layout_errors(root=PACKAGE_ROOT):
     """What is under ``kernels/`` without being in a Cell: a file at the operator or architecture
-    level (an operator has its README.md, its dispatch and its ``_harness/``, ``defaults/``, ``contracts/`` and
-    ``libraries/`` of Python modules there), a
+    level (an operator has its README.md, its dispatch and its ``_harness/``, ``defaults/`` and ``contracts/`` of
+    Python modules there), a
     directory there that is not named like one, a Cell directory without a manifest, and a manifest inside a Cell. Found by walking the tree, so code cannot avoid the checks by not having
     a manifest. The package's own files directly in ``kernels/`` are not kernels; directories that
     hold nothing but caches are skipped."""
@@ -1280,15 +1279,14 @@ def _absolute(module, level, file, root):
 def dispatch_import_errors(root):
     """The dispatch code that imports a front end: the choice of a kernel belongs to the operator, and what a
     training step does with the result to the front end that calls it. And the Kernels side that imports the dispatch:
-    its tools (``kernels/*.py``), and the contracts and libraries of an operator, say what a call is and what a kernel
+    its tools (``kernels/*.py``), and the contracts of an operator, say what a call is and what a kernel
     takes, whoever chooses. (A Cell imports its own files, components and external libraries only; a harness is held
     to its own rule.)"""
     base, errors = Path(root) / KERNELS, []
     ops = sorted((Path(root) / DISPATCH).rglob("*.py"))
     # what reads a call and runs a library: no front end either (the tools may, for the baselines of a benchmark)
     shared = [*sorted(base.glob("_request.py")), *sorted(base.glob("_library.py"))]
-    for package in (CONTRACTS, LIBRARIES):
-        shared += sorted(base.glob(f"*/{package}/*.py"))
+    shared += sorted(base.glob(f"*/{CONTRACTS}/*.py"))
     kernels_side = sorted(
         {*base.glob("*.py"), *shared}
     )  # a harness is held to its own rule (harness_import_errors)

@@ -69,9 +69,10 @@ def _check_aiter_a6w6() -> Tuple[bool, str]:
 
 
 def check_mxfp6_support(device: Optional[torch.device] = None) -> Tuple[bool, str]:
-    """Return whether ``gemm_fp6`` can run on ``device`` (default: the current device), and why not.
+    """Return whether the MXFP6 packers, and AITER's A6W6 GEMM they pack for, can run on ``device`` (default: the
+    current device), and why not.
 
-    The check ``gemm_fp6`` and the packers run before each call. Unlike ``check_mxfp4_support`` this takes a device,
+    The check the packers run before each call. Unlike ``check_mxfp4_support`` this takes a device,
     so a caller can ask about the device an operand actually lives on. Never raises: an absent aiter or packer is
     an answer.
     """

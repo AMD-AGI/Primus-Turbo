@@ -14,7 +14,6 @@ from primus_turbo.common.device import arch_of
 from primus_turbo.dispatch._cells import Cells, aligned
 from primus_turbo.dispatch.gemm import policies
 from primus_turbo.kernels.gemm.contracts._dense import LAYOUT, get_gemm_logical_shape
-from primus_turbo.kernels.gemm.libraries import computes
 
 __all__ = ["LAYOUT", "GEMMCells", "get_gemm_logical_shape", "tune_key"]
 
@@ -31,9 +30,6 @@ class GEMMCells(Cells):
 
     def default_backend(self, arch: str, harness: str) -> Optional[BackendType]:
         return policies.of(arch).backend.get(harness)
-
-    def library(self, technology: str, arch: str, harness: str) -> bool:
-        return computes(arch, technology, harness)
 
     def why_no_form(self, field: str, value) -> str:
         if field == "write":

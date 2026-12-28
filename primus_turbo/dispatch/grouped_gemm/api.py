@@ -105,7 +105,7 @@ def prefers_merged_writes(group_lens: torch.Tensor) -> bool:
     return group_lens.numel() > 1 and _default_adds(arch_of(group_lens.device.index))
 
 
-# ---- the backends: the libraries' are in libraries/ ----
+# ---- the backends ----
 
 # The FlyDSL Kernel Cells of each harness (``_cells.py``); by default the one ``policies/`` names.
 GroupedGEMMFlyDSLBackend = GROUPED_M.backend("flydsl")

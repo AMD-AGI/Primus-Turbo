@@ -54,7 +54,6 @@ ye = turbo.ops.grouped_gemm(a, we, lens, trans_b=True)                  # [M, N]
 |---|---|:-:|:-:|:-:|
 | **Dense GEMM** | BF16 / FP16 / FP32, FP8 (tensorwise, rowwise, blockwise) | ✅ | ✅ | ✅ |
 | | MXFP8 | — | ✅ | ✅ |
-| | MXFP6, MXFP4 | — | ✅ | — |
 | **Grouped GEMM** (one GEMM per expert) | BF16 / FP16, FP8 tensorwise | ✅ | ✅ | ✅ |
 | | FP8 rowwise | ✅ | ✅ | — |
 | | MXFP8 | — | ✅ | ✅ |
@@ -102,7 +101,7 @@ agent/                 # skills for coding agents: develop, review, optimize a k
 
 - [Install and build](docs/install.md) · [Environment variables](docs/env.md)
 - [Dense GEMM](docs/operators/gemm.md) · [Grouped GEMM](docs/operators/grouped_gemm.md) ·
-  [MXFP4](docs/features/mxfp4.md) · [Supported operators](docs/supported_ops.md)
+  [MXFP4 quantization](docs/features/mxfp4.md) · [Supported operators](docs/supported_ops.md)
 - [Architecture](docs/architecture.md) · [Kernel development](primus_turbo/kernels/README.md) ·
   [Components](primus_turbo/common/README.md)
 - [Contributing](CONTRIBUTING.md) · [History](docs/history.md) · [Acknowledgements](docs/acknowledgements.md)

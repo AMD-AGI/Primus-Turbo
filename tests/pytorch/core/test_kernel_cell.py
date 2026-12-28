@@ -979,12 +979,7 @@ def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, import
     "name, line, imported",
     [
         (
-            "kernels/gemm/libraries/ck.py",
-            "from primus_turbo.dispatch._select import BackendEntry",
-            "primus_turbo.dispatch._select",
-        ),
-        (
-            "kernels/gemm/libraries/__init__.py",
+            "kernels/gemm/contracts/__init__.py",
             "    from primus_turbo.dispatch.gemm import policies  # in a function too",
             "primus_turbo.dispatch.gemm",
         ),
@@ -998,7 +993,7 @@ def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, import
     ],
 )
 def test_nothing_under_kernels_imports_the_dispatch(tmp_path, name, line, imported):
-    """The Kernels side (its tools, a call as the kernels read it, the contracts and libraries of an operator) says
+    """The Kernels side (its tools, a call as the kernels read it, the contracts of an operator) says
     what a call is and what a kernel takes, whoever chooses: it imports nothing of ``primus_turbo.dispatch``."""
     make_cell(tmp_path)
     allowed = (
@@ -2086,10 +2081,9 @@ def test_packaging_covers_every_file_of_the_cells_and_components():
             if not skip and not _cell._generated_by_hipify(path) and path not in covered:
                 missing.append(path.relative_to(root).as_posix())
     harnesses = [p for p in root.glob("kernels/*/_harness/*") if p.name != "__pycache__"]
-    # the modules of an operator directory: its contracts and libraries, and a dispatch not yet in primus_turbo/dispatch/
+    # the modules of an operator directory: its contracts, and a dispatch not yet in primus_turbo/dispatch/
     dispatch = [
         *root.glob("kernels/*/contracts/*.py"),
-        *root.glob("kernels/*/libraries/*.py"),
         *root.glob("kernels/*/*.py"),
     ]
     assert harnesses and dispatch

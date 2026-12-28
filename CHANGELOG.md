@@ -302,6 +302,14 @@ The entries after this section are of `main`; the operators of the branch are in
   until measured there): `bf16_grouped_m_ck` takes n a multiple of 8 and k of 64 (NT) or 2 (NN), `bf16_variable_k_ck`
   m a multiple of 2 and n of 8 (their `supports`). Behaviour: another backend runs those calls; a call pinned to CK
   raises `ValueError`.
+- The MXFP4 and MXFP6 GEMMs are gone, to come back as Kernel Cells: `gemm_fp4`, `gemm_fp6` (with `GEMM_FP4_KEPT_OPS`),
+  their dispatch, the hipBLASLt and AITER backends that were not Cells (`primus_turbo/kernels/gemm/libraries/`), and
+  `gemm_fp8`'s MXFP4 backward (`Float8QuantConfig.dgrad_format`, `wgrad_format`, `fp4_backward`, `mxfp4_backward()`).
+  With them go `Float6QuantConfig`, `Float4QuantConfig.default_backend` and `use_gradient_sr`, `PrecisionType.FP4` and
+  `FP6`, the native op `hipblaslt_gemm_fp4`, and `bench_gemm_turbo.py --dtype fp4`. Behaviour:
+  `PRIMUS_TURBO_GEMM_BACKEND` or `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` naming `fp4` or `fp6` raises. The MXFP4
+  quantizers, `quantize_fp8_with_fp4_trans`, the MXFP6 packers and `QuantizedTensor` in MXFP4 stay.
+  `python -m primus_turbo.kernels check` no longer allows `kernels/<operator>/libraries/`: a library's kernels are Cells.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

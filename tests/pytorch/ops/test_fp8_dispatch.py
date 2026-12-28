@@ -5,9 +5,8 @@
 ###############################################################################
 
 """The operators' choice of a kernel for low-precision operands (``dispatch/gemm/api.py``, ``_fp8.py``,
-``dispatch_fp4.py``, ``dispatch/grouped_gemm/_fp8.py``): the defaults per architecture, what a tuned choice may serve,
-how an MXFP8 grouped call reads in the words of its harnesses, and what the kernel that runs a call takes, a Cell's or a
-library's."""
+``dispatch/grouped_gemm/_fp8.py``): the defaults per architecture, what a tuned choice may serve, how an MXFP8 grouped
+call reads in the words of its harnesses, and what the Cell that runs a call takes."""
 
 import pytest
 import torch
@@ -17,16 +16,12 @@ from primus_turbo.common.device import build_ck, is_gfx1250
 from primus_turbo.common.operand_format import mx
 from primus_turbo.dispatch import _cells as _dispatch_cells
 from primus_turbo.dispatch.gemm import _bf16 as bf16
-from primus_turbo.dispatch.gemm import _fp4 as fp4
-from primus_turbo.dispatch.gemm import _fp6 as fp6
 from primus_turbo.dispatch.gemm import _fp8 as fp8
 from primus_turbo.dispatch.gemm import api as dispatch
 from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_grouped_fp8
 from primus_turbo.dispatch.grouped_gemm import api as dispatch_grouped
 from primus_turbo.kernels import _build
 from primus_turbo.kernels.gemm.contracts import _fp8 as fp8_contract
-from primus_turbo.kernels.gemm.libraries import aiter as aiter_lib
-from primus_turbo.kernels.gemm.libraries import hipblaslt as hipblaslt_lib
 from primus_turbo.kernels.grouped_gemm.contracts import _fp8 as grouped_fp8_contract
 from primus_turbo.pytorch.core.backend import (
     BackendType,
@@ -52,10 +47,10 @@ BLOCKWISE, MX = ScalingGranularity.BLOCKWISE, ScalingGranularity.MX_BLOCKWISE
 
 @pytest.fixture
 def arch(monkeypatch):
-    """Sets the architecture the dispatch and the libraries see, with the CK kernels built."""
+    """Sets the architecture the dispatch sees, with the CK kernels built."""
 
     def fake(name):
-        modules = (dispatch, fp8, fp8_contract, fp4, fp6, aiter_lib, hipblaslt_lib)
+        modules = (dispatch, fp8, fp8_contract)
         monkeypatch.setattr(_build, "_installed", lambda library: True)
         _dispatch_cells._lacks.cache_clear()
         for module in (*modules, dispatch_grouped, dispatch_grouped_fp8, grouped_fp8_contract):
@@ -108,7 +103,6 @@ def test_a_choice_for_a_returning_call_does_not_serve_an_accumulating_one():
     grouped.update(trans_a=True, trans_b=False, trans_c=False, out_dtype=BF16, granularity=TENSORWISE)
     for dispatcher, call, shape in (
         (fp8.GEMMFP8KernelDispatcher, dense, (64, 64)),
-        (fp4.GEMMFP4KernelDispatcher, dense, (64, 64)),
         (dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher, grouped, (2, 64, 64)),
     ):
         fp32, bf16 = torch.zeros(shape), torch.zeros(shape, dtype=BF16)
@@ -342,8 +336,8 @@ def test_the_libraries_take_forms_of_their_harnesses():
 
 @pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])
 def test_what_runs_the_mxfp8_gemms_takes(name):
-    """``CellDispatcher.takes`` answers for the kernel that runs a call: a Cell by its manifest, a library by its
-    ``TAKES`` where it computes the contract there (``libraries``), and nothing (None) where nothing does. So the
+    """``CellDispatcher.takes`` answers for the kernel that runs a call: a Cell by its manifest, and nothing (None)
+    where nothing does. So the
     operand format, and whether the MXFP8 weight gradient adds into a ``main_grad``, are answered on every GPU; what
     the bf16 grouped GEMM merges is not changed by it."""
     dense = fp8.GEMMFP8KernelDispatcher.takes(name, "gemm_mxfp8", "NT")

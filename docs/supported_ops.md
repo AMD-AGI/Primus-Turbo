@@ -19,8 +19,6 @@ Usage and backends: [Dense GEMM](operators/gemm.md).
 | `gemm` | BF16 / FP16 / FP32 | ✅ | ✅ | ✅ |
 | `gemm_fp8` | FP8 tensorwise, rowwise, blockwise | ✅ | ✅ | ✅ |
 | | MXFP8 | — | ✅ | ✅ |
-| `gemm_fp6` | MXFP6 | — | ✅ | — |
-| `gemm_fp4` | MXFP4 | — | ✅ | — |
 
 ### Grouped GEMM
 

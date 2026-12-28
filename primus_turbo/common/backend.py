@@ -19,15 +19,11 @@ __all__ = ["BackendChoice", "BackendType", "GlobalBackendManager", "PrecisionTyp
 
 
 class PrecisionType(Enum):
-    FP4 = auto()
-    FP6 = auto()
     FP8 = auto()
     BF16_FP16_FP32 = auto()
 
 
 _PRECISION_TYPE_MAPPING = {
-    "FP4": PrecisionType.FP4,
-    "FP6": PrecisionType.FP6,
     "FP8": PrecisionType.FP8,
     "BF16": PrecisionType.BF16_FP16_FP32,
     "FP16": PrecisionType.BF16_FP16_FP32,
@@ -105,9 +101,6 @@ class GlobalBackendManager:
 
         Precision types are defined in the _PRECISION_TYPE_MAPPING. Any backend
         slot also accepts "autotune" to auto-tune that precision alone.
-
-        Format 1 and "other" cover every precision of the mapping, FP6 included: a backend the FP6 dispatchers do
-        not register (e.g. HIPBLASLT) pins MXFP6 to it, and the MXFP6 ops then raise. Name the precisions to pin.
         """
         if env_value in cls._env_cache:
             return cls._env_cache[env_value]
@@ -116,7 +109,7 @@ class GlobalBackendManager:
 
         # Parse format 2 & 3
         env_lower = env_value.lower()
-        if any(key_word in env_lower for key_word in ("fp4", "fp6", "fp8", "bf16", "fp16", "fp32", "other")):
+        if any(key_word in env_lower for key_word in ("fp8", "bf16", "fp16", "fp32", "other")):
             precision_backend_pairs = env_value.split(",")
             other_precision_backend = None
             for pair in precision_backend_pairs:

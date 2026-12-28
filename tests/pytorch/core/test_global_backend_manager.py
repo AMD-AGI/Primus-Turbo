@@ -32,21 +32,15 @@ class TestGlobalBackendManagerEnvVar:
         """Format 1: PRIMUS_TURBO_GEMM_BACKEND=ck -> all precisions use CK."""
         monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "ck")
         get_gemm = GlobalBackendManager.get_gemm_backend
-        assert get_gemm(PrecisionType.FP4) == BackendChoice(BackendType.CK)
         assert get_gemm(PrecisionType.FP8) == BackendChoice(BackendType.CK)
         assert get_gemm(PrecisionType.BF16_FP16_FP32) == BackendChoice(BackendType.CK)
 
     def test_gemm_backend_per_precision_format(self, monkeypatch):
-        """Format 2: fp4:hipblaslt,fp8:ck -> per-precision mapping."""
-        monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "fp4:hipblaslt,fp8:ck")
+        """Format 2: bf16:hipblaslt,fp8:ck -> per-precision mapping."""
+        monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "bf16:hipblaslt,fp8:ck")
         get_gemm = GlobalBackendManager.get_gemm_backend
-        assert get_gemm(PrecisionType.FP4) == BackendChoice(BackendType.HIPBLASLT)
+        assert get_gemm(PrecisionType.BF16_FP16_FP32) == BackendChoice(BackendType.HIPBLASLT)
         assert get_gemm(PrecisionType.FP8) == BackendChoice(BackendType.CK)
-
-    def test_gemm_backend_fp6_alone(self, monkeypatch):
-        """A per-precision value naming only fp6 is parsed as format 2, not as a backend name."""
-        monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "fp6:flydsl")
-        assert GlobalBackendManager.get_gemm_backend(PrecisionType.FP6) == BackendChoice(BackendType.FLYDSL)
 
     def test_grouped_gemm_backend_env(self, monkeypatch):
         monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_BACKEND", "hipblaslt")
@@ -66,7 +60,6 @@ class TestGlobalBackendManagerEnvVar:
         monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "fp8:ck,other:hipblaslt")
         get_gemm = GlobalBackendManager.get_gemm_backend
         assert get_gemm(PrecisionType.FP8) == BackendChoice(BackendType.CK)
-        assert get_gemm(PrecisionType.FP4) == BackendChoice(BackendType.HIPBLASLT)
         assert get_gemm(PrecisionType.BF16_FP16_FP32) == BackendChoice(BackendType.HIPBLASLT)
 
     def test_gemm_backend_invalid_precision_raises(self, monkeypatch):
@@ -88,13 +81,12 @@ class TestGlobalBackendManagerEnvVar:
         monkeypatch.setenv("PRIMUS_TURBO_GEMM_BACKEND", "fp8:autotune,other:hipblaslt")
         get_gemm = GlobalBackendManager.get_gemm_backend
         assert get_gemm(PrecisionType.FP8) == BackendChoice(auto_tune=True)
-        assert get_gemm(PrecisionType.FP4) == BackendChoice(BackendType.HIPBLASLT)
         assert get_gemm(PrecisionType.BF16_FP16_FP32) == BackendChoice(BackendType.HIPBLASLT)
 
     def test_autotune_grouped_gemm_backend(self, monkeypatch):
-        monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_BACKEND", "fp4:autotune,other:ck")
+        monkeypatch.setenv("PRIMUS_TURBO_GROUPED_GEMM_BACKEND", "bf16:autotune,other:ck")
         get_grouped = GlobalBackendManager.get_grouped_gemm_backend
-        assert get_grouped(PrecisionType.FP4) == BackendChoice(auto_tune=True)
+        assert get_grouped(PrecisionType.BF16_FP16_FP32) == BackendChoice(auto_tune=True)
         assert get_grouped(PrecisionType.FP8) == BackendChoice(BackendType.CK)
 
     def test_returns_none_when_env_not_set(self):
@@ -116,15 +108,13 @@ class TestGlobalBackendManagerFunction:
         self._init_gemm_backend()
         GlobalBackendManager.set_gemm_backend(BackendType.CK, PrecisionType.FP8)
         assert GlobalBackendManager.get_gemm_backend(PrecisionType.FP8) == BackendChoice(BackendType.CK)
-        assert GlobalBackendManager.get_gemm_backend(PrecisionType.FP4) is None
+        assert GlobalBackendManager.get_gemm_backend(PrecisionType.BF16_FP16_FP32) is None
 
     def test_set_get_gemm_backend_multiple_precisions(self):
         self._init_gemm_backend()
-        GlobalBackendManager.set_gemm_backend(BackendType.HIPBLASLT, PrecisionType.FP4)
         GlobalBackendManager.set_gemm_backend(BackendType.CK, PrecisionType.FP8)
         GlobalBackendManager.set_gemm_backend(BackendType.HIPBLASLT, PrecisionType.BF16_FP16_FP32)
         get_gemm = GlobalBackendManager.get_gemm_backend
-        assert get_gemm(PrecisionType.FP4) == BackendChoice(BackendType.HIPBLASLT)
         assert get_gemm(PrecisionType.FP8) == BackendChoice(BackendType.CK)
         assert get_gemm(PrecisionType.BF16_FP16_FP32) == BackendChoice(BackendType.HIPBLASLT)
 
