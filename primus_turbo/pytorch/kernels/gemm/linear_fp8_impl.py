@@ -13,7 +13,9 @@ its casts nor its GEMM. Two choices follow from that:
 
 * The bias is added inside the operator, so the kept output is the linear's output. A bias added after a kept GEMM
   leaves the GEMM output as an intermediate of the compiled forward, which Inductor's in-place and buffer reuse may
-  overwrite while the policy still holds it.
+  overwrite while the policy still holds it. Reproducer: the ``undeclared_biasless_up`` case of AMD-AGI/Primus#1699's
+  ``tests/unit_tests/backends/automodel/test_keep_policy_inductor_reuse.py``; upstream issue:
+  https://github.com/pytorch/pytorch/issues/201158.
 * The backward casts the input and the weight again, from the high-precision tensors it saves, rather than saving the
   FP8 operands: a kept operator is not run in the recompute, so no FP8 operand made by it would exist there.
 
