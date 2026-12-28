@@ -970,20 +970,14 @@ def test_kernel_source_at_an_illegal_level_is_reported(tmp_path, name, message):
 def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, imported):
     make_cell(tmp_path)
     source = "import torch\n\nfrom primus_turbo.common.backend import BackendType\n"
-    for name in (
-        "kernels/grouped_gemm/dispatch.py",
-        "kernels/grouped_gemm/dispatch_fp8.py",
-        "kernels/_dispatch_cells.py",
-    ):
+    for name in ("dispatch/grouped_gemm/api.py", "dispatch/grouped_gemm/_fp8.py", "dispatch/_cells.py"):
         _write(tmp_path, name, source)
     assert kernels.check(tmp_path) == []
-    listed = _cell.package_files(tmp_path)
-    assert {"kernels/grouped_gemm/dispatch.py", "kernels/grouped_gemm/dispatch_fp8.py"} <= set(listed)
 
     body = f"def f():\n{line}\n" if line.startswith(" ") else f"{line}\n"
-    _write(tmp_path, "kernels/grouped_gemm/dispatch_fp8.py", body)
+    _write(tmp_path, "dispatch/grouped_gemm/_fp8.py", body)
     assert kernels.check(tmp_path) == [
-        f"kernels/grouped_gemm/dispatch_fp8.py: imports {imported}: an operator's dispatch imports no front end"
+        f"dispatch/grouped_gemm/_fp8.py: imports {imported}: an operator's dispatch imports no front end"
     ]
 
 
@@ -992,40 +986,26 @@ def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, import
     [
         (
             "kernels/gemm/libraries/ck.py",
-            "from primus_turbo.kernels._dispatch import KernelBackend",
-            "primus_turbo.kernels._dispatch",
-        ),
-        (
-            "kernels/gemm/libraries/hipblaslt.py",
             "from primus_turbo.dispatch._select import BackendEntry",
             "primus_turbo.dispatch._select",
         ),
         (
-            "kernels/gemm/contracts/_dense.py",
-            "from primus_turbo.dispatch.gemm import api",
+            "kernels/gemm/libraries/__init__.py",
+            "    from primus_turbo.dispatch.gemm import policies  # in a function too",
             "primus_turbo.dispatch.gemm",
         ),
         (
-            "kernels/gemm/libraries/__init__.py",
-            "    from primus_turbo.kernels.gemm import defaults  # in a function too",
-            "primus_turbo.kernels.gemm.defaults",
+            "kernels/gemm/contracts/_dense.py",
+            "from ....dispatch.gemm import api",
+            "primus_turbo.dispatch.gemm",
         ),
-        (
-            "kernels/gemm/contracts/_fp8.py",
-            "from ..dispatch_request import LAYOUT",
-            "primus_turbo.kernels.gemm.dispatch_request",
-        ),
-        ("kernels/_request.py", "from ._dispatch_cells import Call", "primus_turbo.kernels._dispatch_cells"),
-        (
-            "kernels/_library.py",
-            "import primus_turbo.kernels.grouped_gemm.dispatch",
-            "primus_turbo.kernels.grouped_gemm.dispatch",
-        ),
+        ("kernels/_request.py", "from ..dispatch._cells import Call", "primus_turbo.dispatch._cells"),
+        ("kernels/_bench.py", "import primus_turbo.dispatch", "primus_turbo.dispatch"),
     ],
 )
-def test_the_contracts_and_libraries_import_nothing_of_the_choice(tmp_path, name, line, imported):
-    """The Kernels side of an operator (a call as the kernels read it, its contracts, its libraries) says what a call
-    is and what a kernel takes, whoever chooses: it imports none of the dispatch's modules."""
+def test_nothing_under_kernels_imports_the_dispatch(tmp_path, name, line, imported):
+    """The Kernels side (its tools, a call as the kernels read it, the contracts and libraries of an operator) says
+    what a call is and what a kernel takes, whoever chooses: it imports nothing of ``primus_turbo.dispatch``."""
     make_cell(tmp_path)
     allowed = (
         "from primus_turbo.kernels._request import Call\n"
@@ -1041,8 +1021,7 @@ def test_the_contracts_and_libraries_import_nothing_of_the_choice(tmp_path, name
     body = f"def f():\n{line}\n" if line.startswith(" ") else f"{line}\n"
     _write(tmp_path, name, body)
     assert kernels.check(tmp_path) == [
-        f"{name}: imports {imported}: the contracts and the libraries of an operator import nothing of the choice of "
-        "a kernel (primus_turbo.dispatch, _dispatch*, dispatch*.py, defaults/)"
+        f"{name}: imports {imported}: nothing under kernels/ imports the choice of a kernel (primus_turbo.dispatch)"
     ]
 
 
@@ -1060,28 +1039,15 @@ def test_the_ops_package_imports_no_front_end(tmp_path, name):
     ]
 
 
-def test_the_defaults_of_an_operator_are_part_of_its_dispatch(tmp_path):
+def test_an_operator_directory_holds_no_dispatch(tmp_path):
+    """Which kernel runs a call is ``primus_turbo/dispatch``'s: an operator directory holds its README, its Cells,
+    harnesses, contracts and libraries, and no dispatch or defaults of its own."""
     make_cell(tmp_path)
-    source = "from primus_turbo.kernels.gemm.defaults import Defaults\n"
-    for name in ("kernels/gemm/defaults/__init__.py", "kernels/gemm/defaults/gfx950.py"):
-        _write(tmp_path, name, source)
-    assert kernels.check(tmp_path) == []
-    listed = _cell.package_files(tmp_path)
-    assert {"kernels/gemm/defaults/__init__.py", "kernels/gemm/defaults/gfx950.py"} <= set(listed)
-
-    _write(
-        tmp_path, "kernels/gemm/defaults/gfx950.py", "from primus_turbo.pytorch.core.utils import is_gfx950\n"
-    )
-    _write(tmp_path, "kernels/gemm/defaults/data.json")
-    _write(tmp_path, "kernels/gemm/gfx950/defaults_gfx950.py")
-    assert kernels.check(tmp_path) == [
-        "kernels/gemm/defaults/data.json: defaults/ holds Python modules only",
-        "kernels/gemm/gfx950/defaults_gfx950.py: not inside a Cell (a Cell is kernels/<operator>/<arch>/<cell>/)",
-        "kernels/gemm/gfx950/defaults_gfx950.py: the code of one architecture goes in a directory that is "
-        "exactly its gfx ID",
-        "kernels/gemm/defaults/gfx950.py: imports primus_turbo.pytorch.core.utils: an operator's dispatch imports "
-        "no front end",
-    ]
+    _write(tmp_path, "kernels/gemm/dispatch.py", "from primus_turbo.kernels._request import Call\n")
+    _write(tmp_path, "kernels/gemm/defaults/gfx950.py", "DEFAULTS = {}\n")
+    errors = kernels.check(tmp_path)
+    assert any(e.startswith("kernels/gemm/dispatch.py: not inside a Cell") for e in errors), errors
+    assert any(e.startswith("kernels/gemm/defaults/") for e in errors), errors
 
 
 def test_a_function_the_manifest_names_must_be_in_its_file(tmp_path):

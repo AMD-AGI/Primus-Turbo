@@ -229,6 +229,12 @@ The entries after this section are of `main`; the operators of the branch are in
   `_cells.py`, and `defaults/` is `policies/`. The front ends import them from there. `kernels/gemm/` and
   `kernels/grouped_gemm/` now hold their Cells, harnesses, contracts and libraries only. A move: what runs is
   unchanged; the auto-tune winners on disk of the grouped GEMM are timed again once.
+- The quantizers' dispatch moves too: `kernels/quantization/dispatch.py` and its README are
+  `dispatch/quantization/api.py` and `README.md`. So `kernels/` holds no choice of a kernel, and `python -m
+  primus_turbo.kernels check` says so: an operator directory holds its README, Cells, harnesses, contracts and
+  libraries (no `dispatch*.py`, no `defaults/`), and nothing under `kernels/` (its tools, contracts, libraries)
+  imports `primus_turbo.dispatch`; `dispatch/`, contracts and libraries import no front end. A move: what runs is
+  unchanged.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

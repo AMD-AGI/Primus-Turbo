@@ -34,18 +34,15 @@ RESULTS = "results.jsonl"
 # The operator harnesses: kernels/<operator>/_harness/<harness>.py states the shape fields, layouts and
 # precisions of a contract as literal constants, and the Cells that implement it are held to them.
 HARNESS = "_harness"
-# The dispatch of an operator not yet moved to primus_turbo/dispatch/ (the quantizers'), kernels/<operator>/dispatch.py
-# and dispatch_<what>.py: which kernel runs a call. The front ends call it, so it imports none of them. What it runs on
-# an architecture when nobody asks for anything else is data beside it, kernels/<operator>/defaults/<arch>.py, held to
-# the same rule.
-_DISPATCH = re.compile(r"dispatch(_[a-z0-9]+)*\.py")
-DEFAULTS = "defaults"
+# Which kernel runs a call of an operator is not here: it is the dispatch's, primus_turbo/dispatch/<operator>/, with its
+# defaults as data in policies/<arch>.py. The front ends call it, so it imports none of them; nothing under kernels/
+# imports it.
 # How the dispatch reads a call of an operator, kernels/<operator>/contracts/: its request metadata and its words, one
 # module per signature family; and the libraries' adapters, kernels/<operator>/libraries/. Python modules, held to the
 # rule of the dispatch: no front end.
 CONTRACTS = "contracts"
 LIBRARIES = "libraries"
-_OPERATOR_PACKAGES = (HARNESS, DEFAULTS, CONTRACTS, LIBRARIES)
+_OPERATOR_PACKAGES = (HARNESS, CONTRACTS, LIBRARIES)
 FRONT_ENDS = ("pytorch", "jax")
 # What a harness may import besides the modules beside it, the standard library and the names
 # primus_turbo.kernels offers; and what would hide an import from harness_modules.
@@ -669,8 +666,7 @@ def package_files(root=PACKAGE_ROOT):
     root = Path(root)
     files = [root / KERNELS / "README.md", root / COMMON / "README.md"]
     files += sorted((root / KERNELS).glob("*/README.md"))
-    files += sorted((root / KERNELS).glob("*/dispatch*.py"))
-    for package in (DEFAULTS, HARNESS, CONTRACTS, LIBRARIES):
+    for package in (HARNESS, CONTRACTS, LIBRARIES):
         files += sorted((root / KERNELS).glob(f"*/{package}/*.py"))
     for manifest in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
         files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
@@ -856,7 +852,7 @@ def layout_errors(root=PACKAGE_ROOT):
         if not _IDENT.fullmatch(operator):
             errors.append(f"{KERNELS}/{operator}/: an operator directory is a lowercase identifier")
         arch_dirs, files = _children(op_dir)
-        errors += stray(op_dir, [f for f in files if f != FAMILY_README and not _DISPATCH.fullmatch(f)])
+        errors += stray(op_dir, [f for f in files if f != FAMILY_README])
         for arch in arch_dirs:
             arch_dir = op_dir / arch
             if arch in _OPERATOR_PACKAGES:
@@ -894,17 +890,13 @@ def naming_errors(root=PACKAGE_ROOT):
     """Names under ``kernels/`` and ``common/`` that say an architecture in a way nothing else reads. The
     build takes a compile unit for one architecture only by a directory that is the gfx ID or by an ID
     that is a whole part of the file name (``x_gfx950.cu``), so any other spelling is compiled for
-    every architecture. A Python module of one architecture goes in a directory named after it, except an operator's
-    defaults for one (``kernels/<operator>/defaults/<arch>.py``): data that its dispatch reads, never compiled."""
+    every architecture. A Python module of one architecture goes in a directory named after it."""
     errors = []
     for tree in (KERNELS, COMMON):
         for dirpath, dirnames, filenames in os.walk(Path(root) / tree):
             dirnames[:] = sorted(d for d in dirnames if not _ignored(d) and d != "_built")
             where = Path(dirpath).relative_to(root).as_posix()
-            defaults = Path(dirpath).name == DEFAULTS and Path(dirpath).parent.parent == Path(root) / KERNELS
             for name in [*dirnames, *sorted(f for f in filenames if not _ignored(f))]:
-                if defaults and name.endswith(".py") and _ARCH.fullmatch(name[:-3]):
-                    continue
                 parts = re.split(r"[_.]", name)
                 if any(_PRODUCT.fullmatch(part) for part in parts):
                     errors.append(f"{where}/{name}: name an architecture by its gfx ID, not by a product")
@@ -1266,13 +1258,8 @@ def harness_import_errors(root):
 
 # The Ops package: the choice of a kernel for a call, shared by the front ends (dispatch/<operator>/api.py ...).
 DISPATCH = "dispatch"
-# The modules of the choice of a kernel: what the Kernels side (contracts, libraries) never imports.
-_CHOICE = re.compile(
-    rf"{PACKAGE}\.({DISPATCH}|{KERNELS}\.(_dispatch\w*|\w+\.(dispatch\w*|{DEFAULTS})))(\..+)?"
-)
-# What the Kernels side of an operator is beside its Cells and harnesses: a call as the kernels read it
-# (``_request.py``), the interface of a kernel outside Cells (``_library.py``), the contracts and the libraries.
-_KERNELS_SIDE = ("_request.py", "_library.py")
+# What nothing under kernels/ imports: the choice of a kernel.
+_CHOICE = re.compile(rf"{PACKAGE}\.{DISPATCH}(\..+)?")
 
 
 def _absolute(module, level, file, root):
@@ -1286,37 +1273,37 @@ def _absolute(module, level, file, root):
 
 def dispatch_import_errors(root):
     """The dispatch code that imports a front end: the choice of a kernel belongs to the operator, and what a
-    training step does with the result to the front end that calls it. And the Kernels side that imports the choice:
-    the contracts and the libraries of an operator say what a call is and what a kernel takes, whoever chooses."""
+    training step does with the result to the front end that calls it. And the Kernels side that imports the dispatch:
+    its tools (``kernels/*.py``), and the contracts and libraries of an operator, say what a call is and what a kernel
+    takes, whoever chooses. (A Cell imports its own files, components and external libraries only; a harness is held
+    to its own rule.)"""
     base, errors = Path(root) / KERNELS, []
-    files = [f for f in sorted(base.glob("*/*.py")) if _DISPATCH.fullmatch(f.name)]
-    for package in (DEFAULTS, CONTRACTS, LIBRARIES):
-        files += sorted(base.glob(f"*/{package}/*.py"))
-    shared = [f for name in _KERNELS_SIDE for f in sorted(base.glob(name))]
-    kernels_side = [
-        *shared,
-        *(f for package in (CONTRACTS, LIBRARIES) for f in sorted(base.glob(f"*/{package}/*.py"))),
-    ]
     ops = sorted((Path(root) / DISPATCH).rglob("*.py"))
-    for file in [*sorted(base.glob("_dispatch*.py")), *ops, *shared, *files]:
+    # what reads a call and runs a library: no front end either (the tools may, for the baselines of a benchmark)
+    shared = [*sorted(base.glob("_request.py")), *sorted(base.glob("_library.py"))]
+    for package in (CONTRACTS, LIBRARIES):
+        shared += sorted(base.glob(f"*/{package}/*.py"))
+    kernels_side = sorted(
+        {*base.glob("*.py"), *shared}
+    )  # a harness is held to its own rule (harness_import_errors)
+    for file in [*ops, *kernels_side]:
         label = file.relative_to(root).as_posix()
         found, error = _file_imports(file)
         if error:
             errors.append(f"{label}: {error}")
             continue
+        used = [_absolute(m, level, file, root) for m, level in found]
         for front_end in FRONT_ENDS:
             package = f"{PACKAGE}.{front_end}"
-            used = [m if not level else f"{PACKAGE}.{m}" for m, level in found]
-            used = [m for m in used if m == package or m.startswith(package + ".")]
-            if used:
-                errors.append(f"{label}: imports {used[0]}: an operator's dispatch imports no front end")
+            hit = [m for m in used if m == package or m.startswith(package + ".")]
+            if hit and (file in ops or file in shared):
+                errors.append(f"{label}: imports {hit[0]}: an operator's dispatch imports no front end")
         if file in kernels_side:
-            used = [_absolute(m, level, file, root) for m, level in found]
-            used = [m for m in used if _CHOICE.fullmatch(m)]
-            if used:
+            hit = [m for m in used if _CHOICE.fullmatch(m)]
+            if hit:
                 errors.append(
-                    f"{label}: imports {used[0]}: the contracts and the libraries of an operator import nothing of "
-                    "the choice of a kernel (primus_turbo.dispatch, _dispatch*, dispatch*.py, defaults/)"
+                    f"{label}: imports {hit[0]}: nothing under kernels/ imports the choice of a kernel "
+                    "(primus_turbo.dispatch)"
                 )
     return errors
 
