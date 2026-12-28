@@ -224,6 +224,11 @@ The entries after this section are of `main`; the operators of the branch are in
   four, with `HIPBLASLT_WAITS`), and in `__init__.py` `COMPUTES` / `computes()` (the `libraries` field, `LIBRARIES`
   and `library()` of the grouped `defaults/`, the same data), `runs()` and `library_runs()` (from `dispatch.py`) and
   the dtypes the backends take. `dispatch.py` and `dispatch_fp8.py` import them. A move: what runs is unchanged.
+- The grouped GEMM's dispatch moves to `primus_turbo/dispatch/grouped_gemm/` as the dense GEMM's did:
+  `kernels/grouped_gemm/dispatch.py`, `dispatch_fp8.py` and `dispatch_cells.py` are `api.py`, `_fp8.py` and
+  `_cells.py`, and `defaults/` is `policies/`. The front ends import them from there. `kernels/gemm/` and
+  `kernels/grouped_gemm/` now hold their Cells, harnesses, contracts and libraries only. A move: what runs is
+  unchanged; the auto-tune winners on disk of the grouped GEMM are timed again once.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

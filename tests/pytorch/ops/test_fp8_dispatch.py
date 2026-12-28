@@ -5,7 +5,7 @@
 ###############################################################################
 
 """The operators' choice of a kernel for low-precision operands (``dispatch/gemm/api.py``, ``_fp8.py``,
-``dispatch_fp4.py``, ``kernels/grouped_gemm/dispatch_fp8.py``): the defaults per architecture, what a tuned choice may serve,
+``dispatch_fp4.py``, ``dispatch/grouped_gemm/_fp8.py``): the defaults per architecture, what a tuned choice may serve,
 how an MXFP8 grouped call reads in the words of its harnesses, and what the kernel that runs a call takes, a Cell's or a
 library's."""
 
@@ -21,12 +21,12 @@ from primus_turbo.dispatch.gemm import _fp4 as fp4
 from primus_turbo.dispatch.gemm import _fp6 as fp6
 from primus_turbo.dispatch.gemm import _fp8 as fp8
 from primus_turbo.dispatch.gemm import api as dispatch
+from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_grouped_fp8
+from primus_turbo.dispatch.grouped_gemm import api as dispatch_grouped
 from primus_turbo.kernels.gemm.contracts import _fp8 as fp8_contract
 from primus_turbo.kernels.gemm.libraries import aiter as aiter_lib
 from primus_turbo.kernels.gemm.libraries import ck as ck_lib
 from primus_turbo.kernels.gemm.libraries import hipblaslt as hipblaslt_lib
-from primus_turbo.kernels.grouped_gemm import dispatch as dispatch_grouped
-from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch_grouped_fp8
 from primus_turbo.kernels.grouped_gemm import libraries as grouped_libraries
 from primus_turbo.kernels.grouped_gemm.libraries import ck as grouped_ck
 from primus_turbo.kernels.grouped_gemm.libraries import hipblaslt as grouped_hipblaslt
@@ -73,7 +73,7 @@ def arch(monkeypatch):
 def test_the_default_backends(arch, name):
     """The dense GEMM's default follows the scales, and a config may name another one; gfx1250's MXFP8 GEMMs have one
     kernel (``kernels/gemm/defaults``). The grouped GEMM's is CK where it runs and accumulates nothing, and for MXFP8
-    that of ``kernels/grouped_gemm/defaults``: FlyDSL's Cells where an architecture has them."""
+    that of ``dispatch/grouped_gemm/policies``: FlyDSL's Cells where an architecture has them."""
     arch(name)
     a = torch.zeros(1)
     dense = {g: dispatch._default(fp8.CONTRACT[g], a).name for g in ScalingGranularity}

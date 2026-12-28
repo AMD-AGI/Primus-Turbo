@@ -6,7 +6,7 @@
 
 """The Kernel Cells of the grouped GEMM, bf16 / fp16: the words of a call are its contract's
 (``contracts/_grouped.py``), and here is how a call runs a Cell and what a tuned winner is remembered by; the MXFP8 one
-is in ``dispatch_fp8.py``. Which Cell a backend runs by default is in ``defaults/``. How Cells are selected, timed,
+is in ``_fp8.py``. Which Cell a backend runs by default is in ``policies/``. How Cells are selected, timed,
 pinned and run is the same for every operator: ``primus_turbo/dispatch/_cells.py``."""
 
 from typing import Optional, Tuple
@@ -16,8 +16,8 @@ import torch
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.device import arch_of
 from primus_turbo.dispatch._cells import Cells
+from primus_turbo.dispatch.grouped_gemm import policies
 from primus_turbo.kernels._request import Call, dtype_name
-from primus_turbo.kernels.grouped_gemm import defaults
 from primus_turbo.kernels.grouped_gemm.contracts._grouped import (
     _OUT_ALIGNMENT,
     _grouped_m_calls,
@@ -44,10 +44,10 @@ class GroupedCells(Cells):
     def default_cell(
         self, technology: str, arch: str, harness: str, layout: str
     ) -> Optional[Tuple[str, bool]]:
-        return defaults.cell(arch, technology, harness, layout)
+        return policies.cell(arch, technology, harness, layout)
 
     def default_backend(self, arch: str, harness: str) -> Optional[BackendType]:
-        return defaults.of(arch).backend.get(harness)
+        return policies.of(arch).backend.get(harness)
 
     def library(self, technology: str, arch: str, harness: str) -> bool:
         return computes(arch, technology, harness)

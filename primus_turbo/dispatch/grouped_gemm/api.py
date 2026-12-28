@@ -33,15 +33,15 @@ from primus_turbo.dispatch._select import (
     TuneCache,
 )
 from primus_turbo.dispatch.gemm import api as dense
-from primus_turbo.kernels import CellError
-from primus_turbo.kernels.grouped_gemm import defaults
-from primus_turbo.kernels.grouped_gemm.contracts._grouped import grouped_m_meta, variable_k_meta
-from primus_turbo.kernels.grouped_gemm.dispatch_cells import (
+from primus_turbo.dispatch.grouped_gemm import policies
+from primus_turbo.dispatch.grouped_gemm._cells import (
     GROUPED_M,
     VARIABLE_K,
     grouped_m_signature,
     signature,
 )
+from primus_turbo.kernels import CellError
+from primus_turbo.kernels.grouped_gemm.contracts._grouped import grouped_m_meta, variable_k_meta
 from primus_turbo.kernels.grouped_gemm.libraries import computes
 from primus_turbo.kernels.grouped_gemm.libraries.ck import GroupedGEMMCKBackend, GroupedGEMMVariableKCKBackend
 from primus_turbo.kernels.grouped_gemm.libraries.hipblaslt import (
@@ -61,11 +61,11 @@ __all__ = [
 
 
 def _default(a: torch.Tensor, schedule: str, contract: str, accumulate: bool = False) -> BackendChoice:
-    """The default backend of a contract on the GPU of ``a`` (``defaults/``), else the library's. An accumulating
+    """The default backend of a contract on the GPU of ``a`` (``policies/``), else the library's. An accumulating
     call is the library's where the default backend's Cell does not accumulate, and ``schedule="work_steal"`` is CK's
     alone. A call the default does not take falls back to the first backend that does."""
     arch = arch_of(a.device.index)
-    backend = defaults.of(arch).backend.get(contract)
+    backend = policies.of(arch).backend.get(contract)
     if schedule == "work_steal":
         backend = BackendType.CK
     elif backend is None or (accumulate and not _default_adds(arch)):
@@ -94,7 +94,7 @@ def prefers_merged_writes(group_lens: torch.Tensor) -> bool:
 
 # ---- the backends: the libraries' are in libraries/ ----
 
-# The FlyDSL Kernel Cells of each harness (``dispatch_cells.py``); by default the one ``defaults/`` names.
+# The FlyDSL Kernel Cells of each harness (``_cells.py``); by default the one ``policies/`` names.
 GroupedGEMMFlyDSLBackend = GROUPED_M.backend("flydsl")
 GroupedGEMMVariableKFlyDSLBackend = VARIABLE_K.backend("flydsl")
 

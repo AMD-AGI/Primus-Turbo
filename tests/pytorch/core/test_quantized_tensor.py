@@ -9,7 +9,7 @@ from typing import Optional
 import pytest
 import torch
 
-from primus_turbo.kernels.grouped_gemm.dispatch import group_offs_from_lens
+from primus_turbo.dispatch.grouped_gemm.api import group_offs_from_lens
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,

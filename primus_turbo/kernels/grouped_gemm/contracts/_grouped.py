@@ -7,7 +7,7 @@
 """The contracts of the bf16 / fp16 grouped GEMM as the dispatch reads them: the request metadata of a grouped-M and
 of a variable-K call, and their words in the harnesses' vocabulary (``_harness/grouped_gemm.py``,
 ``_harness/grouped_gemm_variable_k.py``), from the metadata alone, with what of a call the harness has no words for.
-The MXFP8 one is worded in ``dispatch_fp8.py``."""
+The MXFP8 one is worded in ``primus_turbo/dispatch/grouped_gemm/_fp8.py``."""
 
 import functools
 from typing import Tuple

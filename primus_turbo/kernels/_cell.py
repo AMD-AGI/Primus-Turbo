@@ -34,9 +34,10 @@ RESULTS = "results.jsonl"
 # The operator harnesses: kernels/<operator>/_harness/<harness>.py states the shape fields, layouts and
 # precisions of a contract as literal constants, and the Cells that implement it are held to them.
 HARNESS = "_harness"
-# The operator's dispatch, kernels/<operator>/dispatch.py and dispatch_<what>.py: which kernel runs a call. The
-# front ends call it, so it imports none of them. What it runs on an architecture when nobody asks for anything else
-# is data beside it, kernels/<operator>/defaults/<arch>.py, held to the same rule.
+# The dispatch of an operator not yet moved to primus_turbo/dispatch/ (the quantizers'), kernels/<operator>/dispatch.py
+# and dispatch_<what>.py: which kernel runs a call. The front ends call it, so it imports none of them. What it runs on
+# an architecture when nobody asks for anything else is data beside it, kernels/<operator>/defaults/<arch>.py, held to
+# the same rule.
 _DISPATCH = re.compile(r"dispatch(_[a-z0-9]+)*\.py")
 DEFAULTS = "defaults"
 # How the dispatch reads a call of an operator, kernels/<operator>/contracts/: its request metadata and its words, one

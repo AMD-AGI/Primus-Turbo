@@ -323,7 +323,7 @@ class QuantizedTensor(torch.Tensor):
             assert group_lens is not None, "group_lens must be provided for grouped tensors"
             assert group_lens.is_cuda, "group_lens must be on CUDA"
 
-            from primus_turbo.kernels.grouped_gemm.dispatch import group_offs_from_lens
+            from primus_turbo.dispatch.grouped_gemm.api import group_offs_from_lens
 
             if granularity in [
                 ScalingGranularity.TENSORWISE,
@@ -969,7 +969,7 @@ def _mxfp8_expert_weight_k_blocked(weight, dest_dtype, quant_config, need_weight
     reads that layout for what the user set (``dispatch_fp8.mxfp8_reads_k_blocked``). Both copies are
     then B operands of gfx950's FlyDSL MXFP8 grouped NT GEMM, which contracts over 256 and up; the
     one-launch dual quant that writes the layout takes a 16-bit input."""
-    from primus_turbo.kernels.grouped_gemm import dispatch_fp8
+    from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_fp8
 
     return (
         need_weight_transpose_cache
@@ -998,7 +998,7 @@ def _mxfp8_weight_block16(weight, quant_config) -> bool:
     if weight.dim() == 2:
         from primus_turbo.dispatch.gemm import api as dispatch
     else:
-        from primus_turbo.kernels.grouped_gemm import dispatch_fp8 as dispatch
+        from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch
     return dispatch.mxfp8_operand_format(weight.device.index) == mx.BLOCK16
 
 

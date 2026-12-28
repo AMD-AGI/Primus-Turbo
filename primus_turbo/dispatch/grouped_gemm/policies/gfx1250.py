@@ -7,7 +7,7 @@
 """The defaults of the grouped GEMM on gfx1250."""
 
 from primus_turbo.common.backend import BackendType
-from primus_turbo.kernels.grouped_gemm.defaults import DefaultCell, Defaults
+from primus_turbo.dispatch.grouped_gemm.policies import DefaultCell, Defaults
 
 DEFAULTS = Defaults(
     backend={

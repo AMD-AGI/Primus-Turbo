@@ -56,7 +56,7 @@ How a call reaches a kernel, and what each directory is for: [docs/architecture.
 | a new kernel, or a faster one for some shapes | a new Kernel Cell, `primus_turbo/kernels/<operator>/<arch>/<cell>/` | [Kernel Cell rules](primus_turbo/kernels/README.md), [kernel-develop](agent/skills/kernel-develop/SKILL.md) |
 | a fix or tuning of an existing kernel | that Cell's directory only | the same |
 | code several kernels are built from | a component, in a PR of its own | [components](primus_turbo/common/README.md) |
-| which kernel an operator runs: default, limits, fallback | `primus_turbo/dispatch/<operator>/` (the grouped GEMM: `primus_turbo/kernels/grouped_gemm/dispatch*.py`) | [develop-feature](agent/skills/primus-turbo-develop/develop-feature/SKILL.md) |
+| which kernel an operator runs: default, limits, fallback | `primus_turbo/dispatch/<operator>/` | [develop-feature](agent/skills/primus-turbo-develop/develop-feature/SKILL.md) |
 | an operator's arguments or autograd | `primus_turbo/pytorch/ops` | the same |
 | what correct means or how time is measured | `primus_turbo/kernels/<operator>/_harness/`, in a PR of its own | [Kernel Cell rules](primus_turbo/kernels/README.md) |
 
@@ -80,8 +80,7 @@ python -m primus_turbo.kernels bench <kernel id> --record
   reports any other spelling, which the build would compile for every architecture.
 * **Dispatch files** are `primus_turbo/dispatch/<operator>/api.py` and `_<family>.py`, where `<family>` is
   the dtype family the dispatcher handles (`fp8` covers tensorwise, rowwise, blockwise and MX-blockwise),
-  with the defaults in `policies/<arch>.py`; the grouped GEMM's are still
-  `primus_turbo/kernels/grouped_gemm/dispatch.py` and `dispatch_<family>.py`. They import no front end.
+  with the defaults in `policies/<arch>.py`. They import no front end.
 * **Tuning tables and the rule that picks a row** are `src/config.py` of the Cell.
 * **Names looked up at run time** (FlyDSL kernel names, `torch.library` op names, environment
   variables) keep the architecture in the name.

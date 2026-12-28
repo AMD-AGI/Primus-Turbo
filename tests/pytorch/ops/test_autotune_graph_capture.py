@@ -18,7 +18,7 @@ from primus_turbo.dispatch import _cells as dispatch_cells
 from primus_turbo.dispatch import _tune_store as tune_store
 from primus_turbo.dispatch.gemm._bf16 import GEMMKernelDispatcher
 from primus_turbo.dispatch.gemm._fp8 import GEMMFP8KernelDispatcher
-from primus_turbo.kernels.grouped_gemm.dispatch import GroupedGEMMKernelDispatcher
+from primus_turbo.dispatch.grouped_gemm.api import GroupedGEMMKernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,

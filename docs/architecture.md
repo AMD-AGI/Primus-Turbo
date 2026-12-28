@@ -25,8 +25,6 @@ primus_turbo/
     _library.py                     KernelBackend: the interface of a kernel outside Cells
     <operator>/contracts/           how the dispatch reads a call: its metadata and its words (dense GEMM; grouped bf16)
     <operator>/libraries/           the libraries it launches and where each computes which contract
-    grouped_gemm/dispatch*.py       the grouped GEMM's dispatch, until it moves to dispatch/ as the dense GEMM's did
-    grouped_gemm/defaults/<arch>.py its defaults, the same
     <operator>/_harness/            what correct means and how time is measured, per call signature
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
@@ -45,7 +43,7 @@ Every source file has one owner, and it is changed in its owner's directory:
 | a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
 | source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
 | registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
-| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator's dispatch: `dispatch/<operator>/`, with its defaults as data in `dispatch/<operator>/policies/<arch>.py` (the dense GEMM; the grouped GEMM's is still `kernels/grouped_gemm/dispatch*.py` and `defaults/`) |
+| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator's dispatch: `dispatch/<operator>/`, with its defaults as data in `dispatch/<operator>/policies/<arch>.py` (the dense and the grouped GEMM) |
 | the public API, autograd, what a gradient is written to | the front end: `pytorch/ops`, `pytorch/modules`, `jax/lax` |
 
 There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,
@@ -133,9 +131,9 @@ gemm_nt(a, w, out_fp32, write="add")                  # a form the manifest list
 | Step | Where |
 |---|---|
 | public operator, autograd | `primus_turbo/pytorch/ops/grouped_gemm.py` |
-| the operator's entry, and its default backend | `grouped_gemm` and `_default` in `primus_turbo/kernels/grouped_gemm/dispatch.py` |
-| the call in the words of the harness | `GROUPED_M` in `primus_turbo/kernels/grouped_gemm/dispatch_cells.py` |
-| the Cell the FlyDSL backend runs by default | `primus_turbo/kernels/grouped_gemm/defaults/gfx950.py`, data only |
+| the operator's entry, and its default backend | `grouped_gemm` and `_default` in `primus_turbo/dispatch/grouped_gemm/api.py` |
+| the call in the words of the harness | `primus_turbo/kernels/grouped_gemm/contracts/_grouped.py`, which `GROUPED_M` in `primus_turbo/dispatch/grouped_gemm/_cells.py` asks |
+| the Cell the FlyDSL backend runs by default | `primus_turbo/dispatch/grouped_gemm/policies/gfx950.py`, data only |
 | the Cell it runs | `grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`, entry `src/entry.py:run` |
 | the kernel and the shapes it takes | the Cell's `src/kernel.py` and `src/supports.py` |
 | its tests | the Cell's `tests/test_correctness.py`: `python -m primus_turbo.kernels test grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl` |
@@ -169,7 +167,7 @@ The two sides of that call divide the work, and neither knows the other's part:
 So a new variable-K Cell changes `kernels/grouped_gemm/` only, and a new rule for merging or owning
 `main_grad` changes `pytorch/ops` only. MXFP8 operands are quantized before the call, pre-quantized weights in the
 public API included, so the front end asks the operator first which format its kernels read (`mxfp8_operand_format`
-of `dispatch/gemm/api.py` and `kernels/grouped_gemm/dispatch_fp8.py`, from the manifest of the Cell, or the
+of `dispatch/gemm/api.py` and `dispatch/grouped_gemm/_fp8.py`, from the manifest of the Cell, or the
 `TAKES` of the library, that runs the call) and quantizes into it; the recipes of `block16` are `mx1250_recipes` in
 `pytorch/ops/utils.py`. `mx_wgrad_accum_supported`, which frameworks ask before they let the weight gradient be added
 into `main_grad`, is answered the same way (`adds_mx_into`), on every GPU. The quantizers follow the same split:
