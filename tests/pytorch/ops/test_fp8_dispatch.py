@@ -108,6 +108,22 @@ def test_a_choice_for_a_returning_call_does_not_serve_an_accumulating_one():
         assert len(set(keys)) == 4, dispatcher.__name__
 
 
+def test_the_key_of_an_fp8_call_holds_its_scales():
+    """The key of a dense FP8 call is its request metadata: scales that differ in what the words of the call read
+    (shape, dtype, contiguity) make another kind of call, as do equal ones of another layout. The key held the rank
+    of the scales alone before."""
+    a = torch.zeros(64, 32, dtype=float8_e4m3)
+    rows = torch.ones(64)
+    call = dict(a=a, b=a, a_scale_inv=rows, b_scale_inv=rows, trans_a=False, trans_b=True, trans_c=False)
+    call.update(out_dtype=BF16, granularity=ROWWISE)
+    scales = (rows, rows.view(64, 1), rows.to(BF16), torch.ones(64, 2)[:, 0])
+    keys = [fp8.GEMMFP8KernelDispatcher.make_key(**{**call, "a_scale_inv": scale}) for scale in scales]
+    assert len(set(keys)) == len(scales)
+    assert (
+        fp8.GEMMFP8KernelDispatcher.make_key(**call) == keys[0]
+    )  # (a clone on the host may be aligned otherwise)
+
+
 @needs_gpu
 @pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
 def test_auto_tune_keeps_a_fused_gradient(monkeypatch, grouped):
