@@ -36,6 +36,7 @@ from primus_turbo.dispatch._cells import (
 )
 from primus_turbo.dispatch._select import BackendEntry, KernelBackend, TuneCache, written_buffer_key
 from primus_turbo.kernels.grouped_gemm import defaults
+from primus_turbo.kernels.grouped_gemm.contracts._grouped import cap_cu
 from primus_turbo.kernels.grouped_gemm.dispatch import (
     HIPBLASLT_WAITS,
     GroupedDispatcher,
@@ -43,7 +44,7 @@ from primus_turbo.kernels.grouped_gemm.dispatch import (
     library_runs,
     pinned_for,
 )
-from primus_turbo.kernels.grouped_gemm.dispatch_cells import GroupedCells, cap_cu, int64
+from primus_turbo.kernels.grouped_gemm.dispatch_cells import GroupedCells, int64
 
 __all__ = [
     "GROUPED_M_MX",

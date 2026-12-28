@@ -23,7 +23,7 @@ primus_turbo/
   kernels/                          Kernel Cells and the tools that read them; imports nothing of dispatch/
     _request.py                     a call as the kernels read it: request metadata, Call
     _library.py                     KernelBackend: the interface of a kernel outside Cells
-    <operator>/contracts/           how the dispatch reads a call: its metadata and its words (the dense GEMM so far)
+    <operator>/contracts/           how the dispatch reads a call: its metadata and its words (dense GEMM; grouped bf16)
     <operator>/libraries/           the libraries it launches and where each computes which contract (dense GEMM)
     grouped_gemm/dispatch*.py       the grouped GEMM's dispatch, until it moves to dispatch/ as the dense GEMM's did
     grouped_gemm/defaults/<arch>.py its defaults, the same

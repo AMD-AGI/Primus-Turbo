@@ -24,7 +24,7 @@ are properties of a Cell, never directories.
 kernels/<operator>/README.md            # scope, how to find its Cells, their contract
 kernels/_request.py                     # a call as the kernels read it: request metadata, Call
 kernels/_library.py                     # KernelBackend: the interface of a kernel outside Cells
-kernels/<operator>/contracts/           # what a call is: its metadata and its words (the dense GEMM so far)
+kernels/<operator>/contracts/           # what a call is: its metadata and its words (dense GEMM; grouped bf16)
 kernels/<operator>/libraries/           # the libraries it launches and where each computes which contract
 kernels/<operator>/_harness/<name>.py   # the contracts its Cells implement: layouts, reference, bounds, timing
 kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for source that fits several

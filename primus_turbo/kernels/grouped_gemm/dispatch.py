@@ -41,13 +41,12 @@ from primus_turbo.dispatch._select import (
 from primus_turbo.dispatch.gemm import api as dense
 from primus_turbo.kernels import CellError
 from primus_turbo.kernels.grouped_gemm import defaults
+from primus_turbo.kernels.grouped_gemm.contracts._grouped import grouped_m_meta, variable_k_meta
 from primus_turbo.kernels.grouped_gemm.dispatch_cells import (
     GROUPED_M,
     VARIABLE_K,
-    grouped_m_meta,
     grouped_m_signature,
     signature,
-    variable_k_meta,
 )
 
 __all__ = [
