@@ -124,7 +124,7 @@ B384_DEFER_S = 2
 # (SCHED_WG_DEFER) the plain 256-wide K step: the same deferral for the operand its four quadrants span. Its last
 # quadrant takes that operand's fragment groups one after the other (not round robin), so each group dies this many
 # WMMAs before the seed read that overwrites it; the last group, which the next step reads first, is read by that
-# step itself this many WMMAs in. (Defined here, not in the configs: arms whose configs predate it load this kernel.)
+# step itself this many WMMAs in. (Defined here, not in the configs: older config tables load this kernel too.)
 WG_DEFER = 3
 SCHED_WG_DEFER = 1 << 56
 # (with SCHED_WG_DEFER and SCHED_ONE_ORDER) the spanning operand's last fragment group in two register sets by K-step
@@ -148,7 +148,7 @@ P384_DUMMY = (
 P384_TOP = 122880
 P384_ROW = 192 * 2 + 16  # a staged row of a wave's 192 columns
 P384_PIECE = 32 * P384_ROW
-# a37 PL (bits 726 / 727): SCHED_P384's LDS by 64 KiB read partition. A workgroup's waves 0 / 2 share one LDS read port,
+# PL (bits 726 / 727): SCHED_P384's LDS by 64 KiB read partition. A workgroup's waves 0 / 2 share one LDS read port,
 # waves 1 / 3 the other (256 B/clk each); the ports read different 64 KiB partitions in the same cycle but take turns on
 # one. Waves are (wave_m, wave_n) = (wave // 2, wave % 2), so one port reads a B slot's first half, the other its second
 # half, both read A. PL1: offsets only (P384_TOP and the staging rounds as they are). PL2: every B slot centred on a
@@ -224,7 +224,7 @@ def _pl_check(off, dummy, stg):
 assert _pl_check(P384_OFF, P384_DUMMY, None) and _pl_check(PL1_OFF, PL1_DUMMY, None)
 assert _pl_check(PL2_OFF, PL2_DUMMY, PL2_STG)
 assert _pl_check(PL3_OFF, PL3_DUMMY, PL3_STG) and _pl_check(PL4_OFF, PL4_DUMMY, PL4_STG)
-# a37 RN (bit 735): PL2's plan with round 0 on round 3's pieces (free LDS) and round 3 on the same pieces again, once the
+# RN (bit 735): PL2's plan with round 0 on round 3's pieces (free LDS) and round 3 on the same pieces again, once the
 # wave's own round-0 store has read them: no piece over the first two slots, which the last K steps load
 RN_STG = (PL2_STG[3], PL2_STG[1], PL2_STG[2], PL2_STG[3])
 
@@ -253,44 +253,44 @@ assert _rn_check(PL2_OFF, PL2_DUMMY, RN_STG)
 # (SCHED_WG_OVL) the variable-K 256 x 384 wgrad write-back on SCHED_P384's LDS plan: the whole C tile leaves the LDS
 # in four rounds of TDM stores staged over the slots the next tile does not need yet, while that tile's first slot
 # and its second slot's A and scales (all below P384_TOP) are already in flight. Static slots, so every tile starts
-# at slot 0 whatever its runtime K step count. (Defined here, not in the configs: arms whose configs predate it
-# load this kernel.)
+# at slot 0 whatever its runtime K step count. (Defined here, not in the configs: older config tables
+# load this kernel too.)
 SCHED_WG_OVL = 1 << 45
 # (SCHED_P384) the steady loop's first K step writes A0's first scale VGPR through an empty asm ahead of its first read
 # group. LLVM's waitcnt pass (expert scheduling mode) makes any VA_VDST wait in K step 0 a full-pipe one: the zero-init
 # VALU moves before the loop and the loop's WMMAs are two event classes it takes as completing out of order. Its first
 # pass over the loop sees only the zero-init path, where the first read group needs no wait and the first wait comes
 # 20 WMMAs on; it keeps that wait in its later passes. The asm needs one at the first read group in every pass.
-# (Defined here, not in the configs: arms whose configs predate it load this kernel.)
+# (Defined here, not in the configs: older config tables load this kernel too.)
 SCHED_HEAD_TIE = 1 << 54
 # (SCHED_P384) the write-back's four rounds pipelined: round r + 1 is staged before round r's TDM store waits for its
 # staging (DScnt retires in order: the wait leaves round r + 1's writes in flight), so a round's LDS write latency
-# hides behind the next round's conversions instead of stalling the wave (mm1210/att1215: ~60-180 cycles a round).
-# (Defined here, not in the configs: arms whose configs predate it load this kernel.)
+# hides behind the next round's conversions instead of stalling the wave.
+# (Defined here, not in the configs: older config tables load this kernel too.)
 SCHED_SEAM_PIPE = 1 << 60
 # (SCHED_P384) the decode two tiles ahead runs inside the write-back, past round 3's staging (its table loads go out at
 # the write-back's start), so its scalar chain overlaps round 3's staging and the seam's waits instead of running after
-# them with the matrix pipe idle (mm1210/att1215: ~700-1,100 cycles a tile, serial ahead of the next tile's barriers).
+# them with the matrix pipe idle, serially ahead of the next tile's barriers.
 SCHED_SEAM_DECODE = 1 << 61
 # (SCHED_P384) slot 2's loads go out early: its scale slots (never staged over) with the next tile's first slots at the
 # write-back's start; its A / B (staged over by rounds 1 and 2) past an extra barrier after step 0's second quadrant, once
 # every wave's own s1 / s2 stores are done, instead of past step 0's own barrier ~1,200 cycles before step 1 waits for
-# them (mm1210/att1215 STATUS 8.1: step 1 runs 490-980 cycles long on it); round 2's store goes out ahead of the decode.
+# them; round 2's store goes out ahead of the decode.
 SCHED_SLOT3_EARLY = 1 << 34
 # (any tile) WMMA operand-reuse hints (CDNA5 ISA 7.12): a WMMA whose quadrant's next WMMA reads the same weight
 # (activation) fragment sets matrix_a_reuse (matrix_b_reuse), so the next one takes that operand from the matrix core
 # instead of reading its 16 VGPRs again. The hint is for the next matrix instruction whatever it is: never across
-# quadrants. (Defined here, not in the configs: arms whose configs predate it load this kernel.)
+# quadrants. (Defined here, not in the configs: older config tables load this kernel too.)
 SCHED_MMA_REUSE = 1 << 46
 # (persistent variable-K, epi_priv) the tile loop's shape terms as the call's constants: M, N and ldc are constexprs (the
 # decode's divisors, the launch grid's cluster count and the C addressing fold), the four operand row strides are the K
 # argument they equal, and each wave's operand pointer and multicast mask are picked once ahead of the tile loop. The SGPRs
 # this frees were spilled to VGPR lanes and reloaded (~18 cycles each) on the matrix-idle path between two tiles.
-# (Defined here, not in the configs: arms whose configs predate it load this kernel.)
+# (Defined here, not in the configs: older config tables load this kernel too.)
 SCHED_W5_CONST = 1 << 42
 # (refill_next, SCHED_RING_NO_BARRIER) the next tile's first seeds stay from the last drain step, which reads them from the
 # slot the ring loaded with that tile's first K step; the prologue reads them only for a tile that did not come in on the
-# ring. (Defined here, not in the configs: arms whose configs predate it load this kernel.)
+# ring. (Defined here, not in the configs: older config tables load this kernel too.)
 SCHED_W5_SEEDS = 1 << 43
 SCHED_WR_SEED = 1 << 49
 SCHED_PB_NEAR = 1 << 35
@@ -298,7 +298,7 @@ SCHED_PB_DIMS__PTR = 1 << 50
 SCHED_PB_SYNC1 = 1 << 55
 SCHED_WA_TINY = 1 << 26
 SCHED_WA_QUAD = 1 << 47
-# 50、55 按编译期 mode 分域；VARIABLE_K 不得读出 GROUPED_M 的开关，反之亦然。
+# Bits 50 and 55 are split by the compile-time mode: VARIABLE_K never reads a GROUPED_M switch, nor the reverse.
 SCHED_WC_LOOK = SCHED_PB_SYNC1
 SCHED_WC_LIGHT = 1 << 33
 SCHED_WC_FUSED = SCHED_PB_DIMS__PTR
@@ -518,7 +518,7 @@ def _launch_gemm_mxfp8(
     assert not sched & SCHED_NP_FIRST_SETS_C or not (persist or sched & SCHED_IDLE_DEAD_WAVES)
     G, NB, KPAIR = n_groups, num_buffers, kpair
     # (SCHED_TDM_COUNT) the TDM op queued between a tile's ring loads and its first refill: the previous epilogue's store
-    # a37 KTS (bit 731): the grouped-M epi_priv ring: a wave's last N_PRIV row blocks leave by one TDM store from its
+    # KTS (bit 731): the grouped-M epi_priv ring: a wave's last N_PRIV row blocks leave by one TDM store from its
     # private LDS blocks (clipped to the tile's rows / columns) instead of the staged read-back + VMEM stores; the
     # next tile's TENSORcnt waits count that store as SCHED_TDM_COUNT's
     KTS = bool(sched & (1 << 731))
@@ -576,7 +576,7 @@ def _launch_gemm_mxfp8(
     BASE = (STAGE[1] if slot_major else NB * STAGE[1], 0, NB * PITCH, NB * (PITCH + STAGE[2]))
     STAGE = (PITCH, PITCH, STAGE[2], STAGE[3]) if slot_major else STAGE
     if sched & SCHED_WA_QUAD:
-        # B[0:4]、A[0:3]、SA[0:3]、SB[0:3]；C 留下五块。
+        # B[0:4], A[0:3], SA[0:3], SB[0:3]; C keeps five blocks.
         assert all(
             (
                 W5C,
@@ -646,7 +646,7 @@ def _launch_gemm_mxfp8(
         )
         TAB_WAVE = (320 + (128 if cluster_m == 4 else 64)) * 16
 
-    # a37 XW (bits 640..719): a static per-XCD split of the persistent tile loop. The dispatcher puts cluster c on XCD
+    # XW (bits 640..719): a static per-XCD split of the persistent tile loop. The dispatcher puts cluster c on XCD
     # slot c % 8 and the XCDs run at different clocks under the power cap, so with equal shares the fast XCDs idle
     # until the slowest one ends. Per slot s: bits 10s..10s+2 a partner slot, 10s+3..10s+9 a signed weight w in 1/1024
     # of a cluster's share of tiles. A slot with w < 0 leaves the last k = share * |w| / 1024 tiles of each of its
@@ -664,14 +664,14 @@ def _launch_gemm_mxfp8(
             XW_W[XW_P[s]] == -XW_W[s] and XW_P[XW_P[s]] == s and XW_P[s] != s for s in range(8) if XW_W[s]
         )
         assert all(XW_P[s] == 0 for s in range(8) if not XW_W[s])
-    # a37 XA (bit 720): variable-K tile order by XCD. The plain order hands the tiles of one expert to all clusters, so
+    # XA (bit 720): variable-K tile order by XCD. The plain order hands the tiles of one expert to all clusters, so
     # every XCD reads that expert's A and B (each XCD through its own cache). XA: slot s = cluster % 8 runs the experts
     # e % 8 == s, its clusters taking that list's tiles in turn: an expert's operands are read on one XCD only.
     XA = bool(sched & (1 << 720))
     if XA:
         assert persist and mode == VARIABLE_K and n_groups % 8 == 0
         assert not sched & (SCHED_WA_TINY | SCHED_WA_QUAD | SCHED_OPERAND_REUSE)
-    # a37 XA_NF (bit 721, with XA): within an expert the n tile runs fastest (the XCD cycles the expert's B, not its A)
+    # XA_NF (bit 721, with XA): within an expert the n tile runs fastest (the XCD cycles the expert's B, not its A)
     XA_NF = bool(sched & (1 << 721))
     assert XA or not XA_NF
     TAB_BASE = (ARENA + 15) // 16 * 16
@@ -733,7 +733,7 @@ def _launch_gemm_mxfp8(
     )
     WA_TINY = bool(sched & SCHED_WA_TINY)
     assert not (WA_TINY and WA_QUAD)
-    # a37 XA (bit 720): variable-K tile order by XCD. The plain order hands the tiles of one expert to all clusters, so
+    # XA (bit 720): variable-K tile order by XCD. The plain order hands the tiles of one expert to all clusters, so
     # every XCD reads that expert's A and B (each XCD through its own cache). XA: slot s = cluster % 8 (the XCD the
     # dispatcher puts the cluster on) runs the experts e % 8 == s, its clusters taking that list's tiles in turn: an
     # expert's operands are read on one XCD only. XA_NF (bit 721): within the expert the n tile runs fastest.
@@ -743,12 +743,12 @@ def _launch_gemm_mxfp8(
         assert persist and mode == VARIABLE_K and n_groups % 8 == 0
         assert not sched & (SCHED_WA_TINY | SCHED_WA_QUAD | SCHED_OPERAND_REUSE)
     assert XA or not XA_NF
-    # a37 XQ (bit 722, WA_QUAD): cluster c's run j of six tiles (an n column of an expert) is, of the runs of the experts
+    # XQ (bit 722, WA_QUAD): cluster c's run j of six tiles (an n column of an expert) is, of the runs of the experts
     # e % 8 == c % 8 in order, number (c >> 3) + 2 j: an expert's three columns (each reads all of its A) run on the
     # two clusters of one XCD slot, not on three slots
     XQ = bool(sched & (1 << 722))
     assert WA_QUAD or not XQ
-    # a37 XG (bit 723, P384 grouped-M with 16 clusters): cluster c's tile it is the cluster tile along M
+    # XG (bit 723, P384 grouped-M with 16 clusters): cluster c's tile it is the cluster tile along M
     # 2 * (8 * (it // ntg) + c % 8) + (c >> 3), n cluster tile it % ntg: where every expert is two cluster tiles along M
     # (the even route at 2048 rows) the two clusters of an XCD slot take the two halves of one expert at the same n
     # cluster tile, so its B is read on one XCD, not on two (any table whose cluster tiles along M are a multiple of
@@ -811,7 +811,7 @@ def _launch_gemm_mxfp8(
     assert not HEAD_TIE or P384
     S3E = bool(sched & SCHED_SLOT3_EARLY)
     assert not S3E or P384
-    # a37 PL (bits 726 / 727, P384 grouped-M): the LDS plan by 64 KiB read partition (see PL1_OFF / PL2_OFF)
+    # PL (bits 726 / 727, P384 grouped-M): the LDS plan by 64 KiB read partition (see PL1_OFF / PL2_OFF)
     PL = (
         1
         if sched & (1 << 726)
@@ -821,7 +821,7 @@ def _launch_gemm_mxfp8(
     p384_off = (P384_OFF, PL1_OFF, PL2_OFF, PL3_OFF, PL4_OFF)[PL]
     p384_dummy = (P384_DUMMY, PL1_DUMMY, PL2_DUMMY, PL3_DUMMY, PL4_DUMMY)[PL]
     pl_stg = (None, None, PL2_STG, PL3_STG, PL4_STG)[PL]
-    # a37 B1L (bit 730): the next tile's second B slot is loaded in that tile's prologue, past its seed reads (the
+    # B1L (bit 730): the next tile's second B slot is loaded in that tile's prologue, past its seed reads (the
     # seam ends with the round-3 stores: its wait for the round-0 stores overlaps the prologue's scalar work and seeds)
     B1L = bool(sched & (1 << 730))
     assert not B1L or (
@@ -841,7 +841,7 @@ def _launch_gemm_mxfp8(
             NB == 3,
         )
     )
-    # a37 RN (bit 735): the tile's last K steps load the next tile's first two slots (as refills, behind their barriers);
+    # RN (bit 735): the tile's last K steps load the next tile's first two slots (as refills, behind their barriers);
     # the seam is the stores alone, round 3 staged on the wave's own round-0 piece once that store has read it
     RN = bool(sched & (1 << 735))
     assert not RN or (
@@ -1238,7 +1238,7 @@ def _launch_gemm_mxfp8(
             o_ptr = (wave == 3).select(fx.Int64(fx.ptrtoint(arg_sb)), o_ptr)
             o_mask = (wave_n == 1).select(fx.Int32(b_mask), fx.Int32(a_mask))
         if const_expr(KQ31_19_569):
-            # 每波唯一一类输入；不要让两条路径各自持有四个指针、四个行步长。
+            # One input kind per wave: the two paths must not each hold four pointers and four row strides.
             ld31 = (wave == 1).select(i32_ldb, i32_lda)
             ld31 = (wave == 2).select(i32_ldsa, ld31)
             ld31 = (wave == 3).select(i32_ldsb, ld31)
@@ -1293,12 +1293,12 @@ def _launch_gemm_mxfp8(
                 rows, inner = rows // 32, SUPER_K
                 step, total, row0 = SUPER_K, (klen + 127) // 128 * 128, blk // 32
                 if const_expr(KQ31_19_569 and w == 2):
-                    # 304 的奇数块从 32 行 scale 面板中部开始，仍不超过 10 个面板。
+                    # An odd 304-row block starts mid-way through a 32-row scale panel, still within 10 panels.
                     rows_valid = rows_valid + (blk & 16)
                 rows_valid, kb = (rows_valid + 31) // 32, k0
             ext1 = (rows_valid > zero).select(rows_valid, zero)
             if const_expr(WA_TINY or KQ31_ROW3):
-                ext1 = fx.Int32(rows)  # 两个输出维度均整除 256
+                ext1 = fx.Int32(rows)  # both output dimensions are multiples of 256
             addr = (
                 (o_ptr if const_expr(KQ31_19_569 or W5C or PB_DIMS) else fx.Int64(fx.ptrtoint(ptr)))
                 + eoff
@@ -1344,7 +1344,7 @@ def _launch_gemm_mxfp8(
                 outer = raw.select(nr, nr >> 1)
                 total = raw.select(i32_k << 4, i32_k)
                 ld = i32_k
-                # 原始数据按 16 行成组，两个起点均在 32 行边界上。
+                # The raw data is grouped by 16 rows; both start rows sit on a 32-row boundary.
                 ix = raw.select(row, row >> 5)
                 addr = o_ptr + fx.Int64(ix) * fx.Int64(ld)
                 stride = raw.select(ld << 4, ld)
@@ -1360,7 +1360,7 @@ def _launch_gemm_mxfp8(
                     mslot = raw.select(fx.Int32(p384_off[0][j]), fx.Int32(p384_off[2][j]))
                     nslot = raw.select(fx.Int32(p384_off[1][j]), fx.Int32(p384_off[3][j]))
                     loc.append(lds0 + is_b.select(nslot, mslot))
-                # K 整除 128、K 起点 0，P384 不读半步字段。
+                # K is a multiple of 128 and starts at 0, so P384 does not read the half-step fields.
                 return [
                     *_addr_words(addr),
                     loc[0],
@@ -1377,7 +1377,7 @@ def _launch_gemm_mxfp8(
                     loc[2],
                 ]
             if const_expr(R22C_124):
-                # 四个物理槽，完整 256 行；K 尾宽、空专家和轮转仍由原 _prepare 处理。
+                # Four physical slots, full 256 rows; K tail, empty experts and rotation stay with _prepare.
                 raw = wave < 2
                 row = (wave_n == 0).select(dec[0], dec[3])
                 ix = raw.select(row, row >> 5)
@@ -1407,8 +1407,8 @@ def _launch_gemm_mxfp8(
                     step << 16,
                 ]
             if const_expr(WA_QUAD):
-                # 256×256 整块，A/B 的面板各 16 行、scale 的面板各 8 行。
-                # 每波的槽和步长在本次调用不变，更新全局偏移和 K 有效区即可。
+                # Whole 256 x 256 tiles; A / B panels are 16 rows each, scale panels 8 rows each.
+                # A wave's slots and strides are fixed for the call: only the global offset and valid K range change.
                 raw = wave < 2
                 row = (wave_n == 0).select(dec[0], dec[3])
                 idx = raw.select(row, row >> 5) * i32_k + raw.select(dec[6] << 4, dec[6])
@@ -1512,8 +1512,8 @@ def _launch_gemm_mxfp8(
                         total = use.select(d_n[5], t_total)
                     w2 = w4 << 16
                 elif const_expr(KQ31_ROW3 and nxt is not None):
-                    # 各波行数、掩码、行步长均恒定；K 界、A/B 起址及总宽仍从动态专家表取得。
-                    # 非环在 _loads_next 等 0 后完全覆盖首槽，回填的副本不被消费。
+                    # Per-wave rows, masks, row strides fixed; K bound, A / B bases, total width from the expert table.
+                    # Off the ring, _loads_next overwrites slot 0 after its wait for 0; the refilled copy is unused.
                     if const_expr(True):
                         d_n, follow31 = nxt[:2]
                         if const_expr(drain_past):
@@ -1528,8 +1528,8 @@ def _launch_gemm_mxfp8(
                         a_hi = use31.select(d_n[1], t_hi)
                         total = use31.select(d_n[5], t_total)
                 elif const_expr(KQ31_WRAP5 and nxt is not None):
-                    # 不改 to_next：末块仍走 _loads_next 的最终排空，且全簇都用旧的掩码。
-                    # 每步在原读完屏障之后回填本物理槽。最后三笔不再写到同一个槽里。
+                    # to_next unchanged: the last tile keeps _loads_next's final drain, the cluster the old mask.
+                    # Each step refills its slot past the read-done barrier; the last three no longer hit one slot.
                     if const_expr(True):
                         d_n = nxt[0]
                         cross31 = delta >= fx.Int32(28) * t_step
@@ -1537,7 +1537,7 @@ def _launch_gemm_mxfp8(
                         a_lo, a_hi = cross31.select(d_n[0], t_lo), cross31.select(d_n[1], t_hi)
                         w0, w2 = cross31.select(d_n[6], w0), cross31.select(d_n[7], w2)
                 elif const_expr(KQ31_FULL and nxt is not None and not drain_past):
-                    # 仅稳态。排空段仍使用原始 next/last 分支。
+                    # Steady state only; the drain keeps the original next / last branches.
                     past = None
                 elif const_expr(R22C_124 and nxt is not None):
                     d_n, to_next = nxt[:2]
@@ -1547,7 +1547,7 @@ def _launch_gemm_mxfp8(
                         a_lo, a_hi = to_next.select(d_n[0], t_lo), to_next.select(d_n[1], t_hi)
                         total = to_next.select(d_n[5], t_total)
                     elif const_expr(slot != 0):
-                        # 回填非排空圈的槽 0 总在当前专家内，其他槽可能跨界。
+                        # A refill's slot 0 outside the drain stays within the current expert; other slots may cross it.
                         jn = past & to_next
                         a_lo, a_hi = jn.select(d_n[0], t_lo), jn.select(d_n[1], t_hi)
                         total = jn.select(d_n[5], t_total)
@@ -1574,8 +1574,8 @@ def _launch_gemm_mxfp8(
                         jn.select(d_n[6 + i], v) for i, v in enumerate((w0, w2, w3, w4, w5))
                     ]
                     if const_expr(WA_TINY and drain_past):
-                        # 非环 drain 在最后一步的原地址重复加载同样内容。只重写首 16 字节，
-                        # 真正的新块加载仍由 _loads_next 在排空和簇屏障后完成。
+                        # Off the ring, the drain's last step reloads the same bytes; only the first 16 B are rewritten;
+                        # the real next-tile loads stay with _loads_next after the drain and the cluster barrier.
                         w3 = jn.select(d_n[8], fx.Int32(16 << 16))
                         w4 = jn.select(d_n[9], fx.Int32(1))
                 else:
@@ -1585,7 +1585,7 @@ def _launch_gemm_mxfp8(
                 if const_expr(persist):
                     slot = _phys(slot, rot)
                 if const_expr(WA_QUAD and nxt is not None):
-                    # 只对 B wave 和齐深轮生效。有效 delta 已归到 0..3（B 每步 2048 字节）。
+                    # B waves on full-depth rounds only; delta is already reduced to 0..3 (B is 2048 bytes a step).
                     slot = wa_bc.select(delta >> 11, slot)
                 lo, hi = tdm_ops.add_addr_with_carry(a_lo, a_hi, delta)
                 g0 = Vec.from_elements(
@@ -1880,16 +1880,16 @@ def _launch_gemm_mxfp8(
                 to_next = more_tiles & (supers >= NB) & (nd[8] >= NB)
                 d_next = _desc(nd)
                 if const_expr(WA_TINY):
-                    # 四步时 rot_n == rot；本轮未变一侧的数据、scale 四个槽都已就位。
-                    # 只重取各槽原址头 16 B，队列计数、地址和多播掩码不变。
+                    # At four steps rot_n == rot; the data and scale slots of the unchanged side are all in place.
+                    # Only each slot's first 16 B are refetched; queue counts, addresses and multicast masks stay.
                     fixed_side = (nd[3] == dec[3]).select(fx.Int32(1), zero)
-                    # 1..3 步时前后都从物理 0 槽开头重装，同列的有效 B/SB 槽仍可保留。
+                    # At 1..3 steps both tiles reload from physical slot 0; valid B / SB slots of the same column stay.
                     keep = more_tiles & (supers <= 4) & (nd[5] == dec[5]) & (wave_n == fixed_side)
                     d_next[8] = keep.select(fx.Int32(16 << 16), d_next[8])
                     d_next[9] = keep.select(fx.Int32(1), d_next[9])
                 if const_expr(WA_QUAD):
-                    # 本块前三槽在上块后三步装入；第 4 槽在本块首步才装。
-                    # 因此复用判据分别指向下一块是否同行与本块是否为续块。
+                    # This tile's first three slots load in the last tile's last three steps; slot 4 in its first step.
+                    # So the reuse tests ask whether the next tile is in the same row and whether this one continues.
                     keep3 = wa_bc & (dec[0] >= 1024)
                     keep0 = wa_bc & (dec[0] < 5120) & more_tiles
                     d_next[8] = keep0.select(fx.Int32(16 << 16), d_next[8])
@@ -1899,7 +1899,7 @@ def _launch_gemm_mxfp8(
                     pnxt = (d_next, to_next)
             skip = None
             if const_expr(R23_176):
-                # 与前后都非环、需要保留原短步行为的 1..3 步分开。
+                # Kept apart from the 1..3-step tiles off the ring on both sides, which keep the short-step behaviour.
                 skip = keep & (supers == 4)
             if const_expr(sched & SCHED_OPERAND_REUSE):
                 # a tile of <= NB K steps whose next one is the same expert's on this wave's operand rows (A: the
@@ -1919,8 +1919,8 @@ def _launch_gemm_mxfp8(
             else:
                 addr_a, addr_b, addr_sa, addr_sb = _stage_addrs(rot)
                 if const_expr(short31):
-                    # A0..8 为每对波私有的 144 行；A9 由四波共享，每波只做其 64 列。
-                    # 下排波交换 B 的两半，故共享行只需 Q4，所有波都剪去 Q5 最后 4 笔。
+                    # A0..8: 144 rows private to a wave pair; A9 is shared by four waves, each doing 64 columns.
+                    # The lower waves swap B's halves, so shared rows need only Q4; every wave drops the last 4 of Q5.
                     _half31 = fx.index_cast(T.index, wave_m * 4 * GEO[0])
                     _scale31 = fx.index_cast(T.index, wave_m * 2 * SUPER_K)
                     last31 = fx.index_cast(T.index, wave_m * 10 * GEO[0])
@@ -1979,7 +1979,7 @@ def _launch_gemm_mxfp8(
             def _wa_b_addr(st, actual):
                 if const_expr(R21W_PIN and actual % 3 == st):
                     return r21_bases[actual]
-                # 齐深时 B 的物理槽就是 K 序号，其余沿用三槽环。
+                # At full depth B's physical slot is the K index; otherwise the three-slot ring.
                 slot = wa_four.select(fx.Int32(actual), _phys(st, rot))
                 return _planar(BASE[1], b_byte + slot * STAGE[1])
 
@@ -2027,7 +2027,7 @@ def _launch_gemm_mxfp8(
                 if const_expr(short31):
                     b_base = raw31_0[stage]
                 if const_expr(WA_QUAD):
-                    # 序言和末步投下块 B0；其余三步依次投 B1、B2、B3。
+                    # The prologue and the last step issue the next tile's B0; the other three steps B1, B2, B3.
                     actual = 0 if full or wa_end else (3 if stage == 0 else stage)
                     b_base = _wa_b_addr(stage, actual)
                 b_th = [
@@ -2163,8 +2163,8 @@ def _launch_gemm_mxfp8(
                     for pos in range_constexpr(len(act) * len(wt)):
                         i, j = pos % len(act), pos // len(act)
                         if const_expr(TURN):
-                            # j 慢变；列内硬件 A 复用，列交界处同一行则硬件 B 复用。
-                            # Q4/Q5 末列不逆序：保留 A0 的跨步读位，避免 W95 处额外的全排空。
+                            # j varies slowest; A reuse within a column, B reuse across a column seam on one row.
+                            # Q4 / Q5's last column not reversed: keeps A0's cross-step read, no extra drain at W95.
                             straight_end = wn0 == 8
                             if const_expr(j == 1 or (j == 3 and not straight_end)):
                                 i = 3 - i
@@ -2229,13 +2229,13 @@ def _launch_gemm_mxfp8(
                             if fence_if:
                                 _fence()
                         if const_expr(RV_SPLIT and drain_past and stage == 0):
-                            # 本轮首次多播之前必须会合；通知前 WG 屏障和 1 次簇通知不变。
+                            # Meet before the round's first multicast; WG barrier and single cluster notify unchanged.
                             cluster.cluster_wait()
                         rocdl.s_barrier_signal(_WG_BARRIER)
                     elif const_expr(boundary and has_next):
                         if more:
                             if const_expr(WC_FUSED and stage == 1):
-                                # 第三步只需 X2；当前 tile 之后的 X0 可以继续飞。
+                                # The third step needs only X2; the X0 after the current tile may stay in flight.
                                 if more_tiles:
                                     tdm_ops.tensor_wait(1)
                                 else:
@@ -2261,13 +2261,13 @@ def _launch_gemm_mxfp8(
                         if const_expr(refill and skip is None):
                             tdm_ops.tensor_load_2d(prepared)
                         elif const_expr(R23_176 and refill and stage == 0):
-                            # 只等本波的旧输入或 C；下一次跨波使用之前还有对应的 WG 屏障。
+                            # Wait only for this wave's old inputs or C; a WG barrier precedes the next cross-wave use.
                             if skip:
                                 tdm_ops.tensor_wait(1)
                             else:
                                 tdm_ops.tensor_load_2d(prepared)
                         elif const_expr(R23_176 and refill and stage == 3):
-                            # 只等本波的旧输入或 C；下一次跨波使用之前还有对应的 WG 屏障。
+                            # Wait only for this wave's old inputs or C; a WG barrier precedes the next cross-wave use.
                             if skip:
                                 tdm_ops.tensor_wait(0)
                             else:
@@ -2291,8 +2291,8 @@ def _launch_gemm_mxfp8(
                     q2[11] = [_sig]
                 for i, t in enumerate(early):  # Q2 after the slack, then the front of Q3 ...
                     if const_expr(WQG):
-                        # 原 8 条 b32 逐一夹在 WMMA 37..44 后；同侧四条读一组，可配成 2addr。
-                        # 4 个 A0 和双缓冲的 B3 提到 39、39、40、40、41 后。B0..2 仍按 WAR 延后。
+                        # The 8 b32 reads were one per WMMA 37..44; four per side as a group pair up as 2addr.
+                        # The 4 A0 and double-buffered B3 move behind 39, 39, 40, 40, 41; B0..2 stay behind WAR.
                         p = slack + (i // 4 if i < 8 else 2 + (i - 8) // 2)
                     else:
                         p = slack + i
@@ -2506,7 +2506,7 @@ def _launch_gemm_mxfp8(
                     if const_expr(not OWN2):
                         _chain(q0, WG_DEFER + 1, _own)
                     if const_expr(WQP):
-                        # _sig 在 Q1 末必须等 LDS 清空。A1 与本步 A0 不别名，挪到 Q0，B1 仍先发。
+                        # _sig waits for an empty LDS at Q1's end; A1 (no alias with A0) moves to Q0, B1 still first.
                         for jx, reads in _mk("a", "a1").items():
                             _chain(q0, (4 + jx if const_expr(R22B_132) else 8 + 2 * jx), reads[0])
                         _quad(0, 0, a0, b0, q0, False)
@@ -2617,7 +2617,7 @@ def _launch_gemm_mxfp8(
                 tdm_ops.tensor_wait(NB - 1 + TDM_ADJ)
             seeds0 = [t for grp in _seed_thunks(0, full=True) for t in grp] if const_expr(W5S) else None
             if const_expr(WR_SEED):
-                # 首读和对应的 wait / barrier 已在外层循环解码前一起发出。
+                # The first reads and their wait / barrier went out together before the outer loop's decode.
                 rocdl.sched_barrier(0)
             elif const_expr(sched & SCHED_RING_NO_BARRIER):
                 if tn_prev == zero:  # (else the last drain stage's barrier came after these loads landed)
@@ -2656,7 +2656,7 @@ def _launch_gemm_mxfp8(
                 rocdl.sched_barrier(0)
 
             if const_expr(PB_NEAR):
-                # 只读已在本 WG 到齐的槽 0；下一轮多播前所有波仍等簇。
+                # Reads only slot 0, already in this WG; all waves still wait for the cluster before the next multicast.
                 rocdl.sched_barrier(0)
                 cluster.cluster_wait()
             n_full = (supers + (NB - 1)) // NB - 1
@@ -3380,7 +3380,7 @@ def _launch_gemm_mxfp8(
                 if const_expr(WC_FUSED):
                     early_x = more_tiles & (n_drain > 1)
                     if early_x:
-                        # 当前 tile 全部 TDM 已排空，唯一容许保留的是下轮 X0。
+                        # All of the current tile's TDM has drained; only the next round's X0 may remain.
                         tdm_ops.tensor_wait(1)
                     else:
                         tdm_ops.tensor_wait(0)
@@ -3496,7 +3496,7 @@ def _launch_gemm_mxfp8(
                             for i in range_constexpr(NB):
                                 tdm_ops.tensor_load_2d(prep_n(i, fx.Int32(i) * t_step_n))
                             if const_expr(WC_LIGHT):
-                                # 非环：在 C 的 TDM 写以前等到新 X0。
+                                # Off the ring: wait for the new X0 before C's TDM stores.
                                 tdm_ops.tensor_wait(NB - 1)
                                 gpu.barrier()
                     else:
@@ -3514,7 +3514,7 @@ def _launch_gemm_mxfp8(
                     c_addr = rocdl.readfirstlane(T.i64, c_addr)
                     m_ext = fx.Int32(tile_m)
                 if const_expr(WA_QUAD):
-                    # 两种写都始终引用整张 C 的基址。整块、无掩码，所有偏移小于 2^31。
+                    # Both stores always address from C's base: whole tiles, no mask, every offset below 2^31.
                     c_all = fx.Int64(fx.ptrtoint(arg_c))
                     wa_b = fx.Int32(c_addr - c_all)
                     c_res = create_buffer_resource_from_addr(c_all, num_records_bytes=G * w5_m * w5_ldc * OB)
@@ -3561,7 +3561,7 @@ def _launch_gemm_mxfp8(
                         if const_expr(sched & SCHED_ASYNC_STORES and sched & SCHED_KEEP_STORE_REGS):
                             held += [v, off]
                 if const_expr(short31):
-                    # 共享片的 4×16 个 16B 块：每次读四行，四次恰好覆盖 16 行 × 64 列。
+                    # The shared piece's 4 x 16 16-B blocks: four rows a read, four reads cover 16 rows x 64 columns.
                     mid31 = C_BASE + PRIV_BLK
                     for wn31 in range_constexpr(4):
                         h31 = accs[9 * n_rep + wn31].to(fx.BFloat16)
@@ -3660,7 +3660,7 @@ def _launch_gemm_mxfp8(
                             fx.ptr_store(h.bitcast(fx.Int8), base_ptr + own + at)
 
                     def _pack31(wm):
-                        # 原有 32 位逐行偏移，原有 64 位 c_uni，绝不把非零位移塞进异步指令。
+                        # The original 32-bit row offsets and 64-bit c_uni; no async instruction gets a nonzero shift.
                         addrs = []
                         for i in range_constexpr(8):
                             x = _head_tie(lane_b + (wm * 16 + 2 * i) * ldc_b)
@@ -3701,7 +3701,7 @@ def _launch_gemm_mxfp8(
                         for wm in range_constexpr(n_sync, m_rep):
                             _stage_blk(wm)
                         if const_expr(R22B_132):
-                            # 私区暂存先于下一轮的 32 个 b128 与 scale 读。
+                            # The private staging goes ahead of the next round's 32 b128 and scale reads.
                             rocdl.sched_barrier(0)
                             rv_dst = (
                                 c_uni + (fx.Int64(wmb + n_sync * 16) * fx.Int64(k_ldc) + fx.Int64(wnb)) * OB
@@ -3712,7 +3712,7 @@ def _launch_gemm_mxfp8(
                         rocdl.s_wait_dscnt(0)
                         rows_t = N_PRIV * 16
                         if const_expr(WA_TINY):
-                            # 常量描述字不必跨 K 循环保留，写回局部重建。
+                            # Constant descriptor words need not live across the K loop; the write-back rebuilds them.
                             wa_wave = _opq(wave)
                             wa_row = (wa_wave // 2) * WM + n_sync * 16
                             wa_col = (wa_wave % 2) * WN
@@ -4077,19 +4077,19 @@ def _launch_gemm_mxfp8(
                     if const_expr(WA_TINY):
                         xg, yg, wa_expert = zero, zero, zero
                         if wa_short:
-                            # 齐深：沿 M 扫列，折返时留 A，否则留 B。每条带 6 列。
+                            # Full depth: sweep columns along M, keeping A at a turn and B otherwise; 6 columns a strip.
                             it = tau >> 4
                             run = (it // 36) * 16 + (tau & 15)
                             if const_expr(R21W_PHASE):
-                                # 每簇沿闭合折返循环错开两块，专家号仍由原 it 决定。
+                                # Each cluster shifts two tiles along the closed loop; the expert still comes from it.
                                 it = it + (tau & 15) * 2
                             local_y = (it % 36) // 6
                             xg = ((local_y & 1) == 0).select(it % 6, 5 - it % 6)
                             yg = (run % 1) * 6 + local_y
                             wa_expert = run // 1
                         else:
-                            # 每个专家的 36 个簇块按 q%16 分成四条三连、十二条二连。
-                            # 相邻两个迭代的 q、q+16 若在同一专家，B/SB 不变，A/SA 改变。
+                            # An expert's 36 cluster tiles split by q % 16 into four runs of three and twelve of two.
+                            # If q and q + 16 of adjacent iterations are in one expert, B / SB stay and A / SA change.
                             q = tau % 36
                             r = q & 15
                             v = (r < 4).select(zero, r - 4)
@@ -4206,7 +4206,7 @@ def _launch_gemm_mxfp8(
                         bad31 = zero
                         for ch31 in range_constexpr(7):
                             v31 = tab[0][ch31]
-                            # 完整 4 组，使 j 与 lxp 同奇偶；304 不增加块数，不改任务顺序。
+                            # Whole groups of 4 so j and lxp share parity; 304 adds no blocks and keeps the task order.
                             skip31 = ((v31[1] & 3) != 0) | (v31[2] > v31[1] * 304) | ((v31[3] & 31) != 0)
                             bad31 = bad31 | fx.Int32(rocdl.ballot(T.i32, skip31))
                         ok31 = fx.Int32(rocdl.readfirstlane(T.i32, bad31)) == zero
@@ -4232,10 +4232,10 @@ def _launch_gemm_mxfp8(
                         expert = lane + ch * WAVE
                         first, count = vals[:2]
                         if const_expr(sched & SCHED_EXPERT_GROUPS):
-                            # 先投放属于当前 lxp 的整簇位置，每个整簇每 WG 恰一条。
+                            # First place the whole-cluster positions of the current lxp, one per whole cluster per WG.
                             for j in range(count >> 2):
                                 _put25(vals[5] + j, j * 4 + lxp, fx.Int32(15), vals, expert)
-                            # 任一专家的余项至多 3 个；与本工作组同余的至多一个。
+                            # An expert has at most 3 left over, at most one congruent with this workgroup.
                             r0 = first - vals[5] * 4
                             rem = count & 3
                             delta = (lxp - r0) & 3
@@ -4255,7 +4255,7 @@ def _launch_gemm_mxfp8(
                                 together = (local >= lxp) & (local - lxp + 2 <= count)
                                 share = together.select(fx.Int32(1), zero)
                                 _put25(((first + delta) >> 1) + j, local, share, vals, expert)
-                    # 所有 lane 已重新会合，第一次同波跨 lane 读取前排空散写。
+                    # All lanes have met again; drain the scattered writes before the first cross-lane read in a wave.
                     rocdl.s_wait_dscnt(0)
                     if const_expr(KQ31_19_569):
                         return (None, tab[1], ok31)
@@ -4271,7 +4271,7 @@ def _launch_gemm_mxfp8(
                 rem = n_mg - full
                 rem = (rem > zero).select(rem, fx.Int32(1))
 
-                # 本波所有持久轮次的任务单：各 lane 在入口计算若干次，以后只按 it 加载。
+                # The wave's task list for all persistent rounds: lanes compute it at entry, then load by it.
                 if const_expr(KQ25_MAP):
                     for batch25 in range_constexpr(4 if cluster_m == 4 else 2):
                         iter25 = lane + batch25 * WAVE
@@ -4497,7 +4497,7 @@ def _launch_gemm_mxfp8(
                     if wave == 3:
                         _c_pre_load(d0)
                 if const_expr(WC_LIGHT):
-                    # 第一次预装后有一个 16B 占位，原等待不变。
+                    # One 16-B stand-in after the first preload; the original wait stays.
                     tdm_ops.tensor_wait(NB - 1 + TDM_ADJ)
                     gpu.barrier()
                 rot = zero
@@ -4510,12 +4510,12 @@ def _launch_gemm_mxfp8(
                         _wr_seed(rot & (NB - 1))
                         rocdl.sched_barrier(0)
                         if it != zero:
-                            # 首读共 32 次 b128 加 scale；只保留末 32 次便可提交上轮暂存。
+                            # First reads: 32 b128 + scales; with the last 32 in flight, the prior staging can commit.
                             _rv_put(rv_dst, 32)
                         ahead = (it + 2 < n_iter).select(c_id + (it + 2) * n_cl, c_id)
                         rot, nn, rv_dst = _tile(cur, rot, (nd, more_tiles), ahead)
                         cur, nd = nd, nn
-                    # 最后一轮没有后继首读；有效 WG 必有至少一轮。
+                    # The last round has no following first reads; a live WG always has at least one round.
                     _rv_put(rv_dst, 0)
                 elif const_expr(WSD):
                     cur = d0
@@ -4523,7 +4523,7 @@ def _launch_gemm_mxfp8(
                     for it in range(n_iter):
                         more_tiles = it + 1 < n_iter
                         if const_expr(WR_SEED):
-                            # 过环后先投下一轮首读，再解码描述符和展开下轮分支。
+                            # Past the ring: the next round's first reads, then its descriptor decode and branches.
                             if const_expr(not WC_LIGHT):
                                 tdm_ops.tensor_wait(NB - 1 + TDM_ADJ)
                                 if const_expr(sched & SCHED_RING_NO_BARRIER):
@@ -4531,7 +4531,7 @@ def _launch_gemm_mxfp8(
                                         gpu.barrier()
                                 else:
                                     gpu.barrier()
-                            # 环尾 W28 通知前已经等到 X0，W36 跨波同步完成。
+                            # X0 was awaited before the ring tail's W28 notify, and W36's cross-wave sync is done.
                             _wr_seed(rot & (NB - 1))
                             rocdl.sched_barrier(0)
                         ahead = (it + 2 < n_iter).select(c_id + (it + 2) * n_cl, c_id)
@@ -4575,7 +4575,7 @@ def _launch_gemm_mxfp8(
                             more_tiles = it + 1 < n_iter
                             nxt_tau = more_tiles.select(tau + n_cl, tau)
                         if const_expr(WR_SEED):
-                            # 过环后先投下一轮首读，再解码描述符和展开下轮分支。
+                            # Past the ring: the next round's first reads, then its descriptor decode and branches.
                             if const_expr(not WC_LIGHT):
                                 tdm_ops.tensor_wait(NB - 1 + TDM_ADJ)
                                 if const_expr(sched & SCHED_RING_NO_BARRIER):
@@ -4583,7 +4583,7 @@ def _launch_gemm_mxfp8(
                                         gpu.barrier()
                                 else:
                                     gpu.barrier()
-                            # 环尾 W28 通知前已经等到 X0，W36 跨波同步完成。
+                            # X0 was awaited before the ring tail's W28 notify, and W36's cross-wave sync is done.
                             _wr_seed(rot & (NB - 1))
                             rocdl.sched_barrier(0)
                         if const_expr(KQ25_MAP):
@@ -5045,7 +5045,7 @@ def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1, ldc=0) -> tuple:
         and not sched & (SCHED_TDM_STORES | SCHED_ASYNC_STORES)
     ):
         sched &= ~(1 << 569)
-    # a37 XW (bits 640..719): the per-XCD split; the plain variable-K order or the KQ25 task list only
+    # XW (bits 640..719): the per-XCD split; the plain variable-K order or the KQ25 task list only
     if not (
         persist
         and ep
@@ -5061,7 +5061,7 @@ def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1, ldc=0) -> tuple:
         )
     ):
         sched &= ~(((1 << 80) - 1) << 640)
-    # a37 XA / XA_NF (bits 720, 721): the XCD-affine order; the plain variable-K order only
+    # XA / XA_NF (bits 720, 721): the XCD-affine order; the plain variable-K order only
     if not (
         persist
         and ep
@@ -5074,11 +5074,11 @@ def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1, ldc=0) -> tuple:
         sched &= ~(1 << 720)
     if not sched & (1 << 720):
         sched &= ~(1 << 721)
-    if not sched & SCHED_WA_QUAD:  # a37 XQ
+    if not sched & SCHED_WA_QUAD:  # XQ
         sched &= ~(1 << 722)
     if not (
         persist and mode == GROUPED_M and sched & SCHED_P384 and n_cus == 256 and (cm, cn) == (4, 4)
-    ):  # a37 XG
+    ):  # XG
         sched &= ~(1 << 723)
     if not (
         persist
@@ -5088,7 +5088,7 @@ def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1, ldc=0) -> tuple:
         and not sched & SCHED_WG_OVL
         and cfg[2] == 3
         and cfg[3] == 1
-    ):  # a37 PL
+    ):  # PL
         sched &= ~((1 << 726) | (1 << 727) | (1 << 728) | (1 << 729))
     for _b in (726, 727, 728):  # (one plan: the lowest bit)
         if sched & (1 << _b):
@@ -5102,7 +5102,7 @@ def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1, ldc=0) -> tuple:
         and not sched & SCHED_WG_OVL
         and cfg[2] == 3
         and cfg[3] == 1
-    ):  # a37 B1L
+    ):  # B1L
         sched &= ~(1 << 730)
     if not (
         persist
@@ -5115,7 +5115,7 @@ def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1, ldc=0) -> tuple:
         and not sched & (SCHED_WG_OVL | SCHED_R21F_68 | (1 << 730))
         and cfg[2] == 3
         and cfg[3] == 1
-    ):  # a37 RN
+    ):  # RN
         sched &= ~(1 << 735)
     if not (
         ep
@@ -5127,7 +5127,7 @@ def constexprs(mode, cfg, M, N, G, k_tail, out_f32, beta1, ldc=0) -> tuple:
         and not beta1
         and not sched & (SCHED_ASYNC_STORES | SCHED_TDM_STORES | SCHED_TDM_COUNT | SCHED_P384 | SCHED_WG_OVL)
         and not sched & (1 << 569)
-    ):  # a37 KTS
+    ):  # KTS
         sched &= ~(1 << 731)
     return (
         *cfg[:4],
@@ -5174,7 +5174,7 @@ def _sig(t):
     return t.shape, t.is_contiguous(), t.dtype, t.get_device()
 
 
-# a37 (12-25) X0: the GPU process runs without XNACK (target id gfx1250:xnack-), so no memory access is ever replayed
+# X0: the GPU process runs without XNACK (target id gfx1250:xnack-), so no memory access is ever replayed
 # and the registers of an issued load / store need not be kept until it is acknowledged. FlyDSL's target carries no
 # xnack feature ("any"), and its LLVM then keeps them with s_wait_xcnt unless this variable says otherwise. The
 # variable is part of FlyDSL's cache key for gfx1250; it is set for this module's own compile only, and only for a
@@ -5323,7 +5323,7 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
             elif cfg.sched & (1 << (_expected + 3)):
                 _special = 1 << (_expected + 3)
         cfg = cfg._replace(sched=(cfg.sched & ~(63 << 236)) | _special)
-    # 只有完整的三槽圈才可删除稳态回填的越界分支。手传配置也需检查真实 K。
+    # Only a full three-slot ring may drop the steady refill's out-of-range branch; hand-made configs check K too.
     if cfg.sched & (1 << 226) and K % (3 * WMMA_K):
         cfg = cfg._replace(sched=cfg.sched & ~(1 << 226))
     if cfg.sched & (1 << 273) and K != 28 * WMMA_K:

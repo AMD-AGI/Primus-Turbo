@@ -402,8 +402,8 @@ _W4_LONG = _or(_W4_C44, _LONG | _WG_ALL | _WG_DEF | SCHED_Q1_SIGNAL)
 _W4_LONG_FC1 = _or(_W4_LONG, SCHED_CARRY_DECODE | SCHED_EPI_DECODE)
 _VK = SCHED_VK384 | SCHED_VK384_LATE | SCHED_STATIC_SLOTS | SCHED_NT_STORES | SCHED_PIN_LOADS
 _W384 = C(256, 384, 3, 1, 4, 4, persist=True, epi_priv=True, sched=_VK | _WG_ALL | SCHED_NO_XDL_ARB_STALL)
-# The final tuned entries (this table and _GROUPED_EXACT): MiniMax-M3's as measured on the arm MF13, Kimi K3.1
-# Pro's on the arm KT46F (the named configs above are the entries they replaced, kept for reference).
+# The tuned entries for MiniMax-M3 and Kimi K3.1 Pro (this table and _GROUPED_EXACT); the named configs above
+# are the entries they replaced, kept for reference.
 _GROUPED_TABLE: dict = {
     # Kimi K3.1 Pro: fc1 fwd
     (GROUPED_M, 6144, 3584): [
@@ -1034,7 +1034,7 @@ _GROUPED_TABLE: dict = {
     ],
 }
 # Kimi K3.1 Pro at 224 local experts: entries for one exact call each, (mode, N, K, M) as pick_grouped_config's
-# key and M, ahead of the rows-per-expert table (KT46F's measured cells: 585 / 1170 rows per expert)
+# key and M, ahead of the rows-per-expert table (the tuned calls: 585 / 1170 rows per expert)
 _GROUPED_EXACT: dict = {
     (VARIABLE_K, 3072, 290816, 3584): C(
         256,
