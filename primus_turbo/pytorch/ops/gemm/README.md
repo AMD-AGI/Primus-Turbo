@@ -111,7 +111,10 @@ a user sees of it is in [`docs/operators/gemm.md`](../../../../docs/operators/ge
 `CellDispatcher.dispatch` keeps the `Choice` of the first call of a kind, and what its Cell was given, in the
 dispatcher's `_chosen`, keyed by the default, the user's pin,
 `PRIMUS_TURBO_STRICT_DISPATCH`, the Cell switch and the dispatcher's `make_key`, which holds everything that decides
-which implementation can run a call. Later calls of that
+which implementation can run a call. In the dense GEMMs that key is the call's request metadata
+(`CellDispatcher.request_meta`: of each tensor its shape, dtype, strides, the alignment of its data and its GPU, and the
+other arguments), worked out once per call: the words of the call and the admission of its libraries are functions of
+that metadata alone and are kept per metadata, so the key holds what they read by construction. Later calls of that
 kind run it without asking a `can_handle` or a manifest again, except a call that writes into a tensor of the caller's
 (`out`: an addition, the first store into `main_grad`): it is checked against the kept choice first, chosen in full
 where that does not take it, and then handed to one kernel once. A failure after that is raised, never run again on

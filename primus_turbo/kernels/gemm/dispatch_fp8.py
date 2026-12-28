@@ -12,6 +12,7 @@ The operands come quantized, as codes and inverse scales. The shape of the scale
 decides which harness a call belongs to and which kernels can read it.
 """
 
+import functools
 from typing import Optional, Tuple
 
 import torch
@@ -21,16 +22,17 @@ from primus_turbo.common.device import arch_of, build_ck
 from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, float8_e5m2
 from primus_turbo.common.operand_format import mx
 from primus_turbo.kernels._dispatch import BackendEntry, KernelBackend, TuneCache
-from primus_turbo.kernels._dispatch_cells import Call, CellDispatcher, dtype_name
-from primus_turbo.kernels.gemm import defaults
-from primus_turbo.kernels.gemm.dispatch_request import (
-    LAYOUT,
-    GEMMCells,
-    get_gemm_logical_shape,
-    tune_key,
+from primus_turbo.kernels._dispatch_cells import (
+    Call,
+    CellDispatcher,
+    dtype_name,
+    meta_contiguous,
+    tensor_meta,
 )
+from primus_turbo.kernels.gemm import defaults
+from primus_turbo.kernels.gemm.dispatch_request import LAYOUT, GEMMCells
 
-__all__ = ["CELLS", "CONTRACT", "GEMMFP8KernelDispatcher", "prefers_nt"]
+__all__ = ["CELLS", "CONTRACT", "GEMMFP8KernelDispatcher", "prefers_nt", "request_meta"]
 
 # The contract of a call (its harness, kernels/gemm/_harness), told by how its operands are scaled.
 CONTRACT = {
@@ -52,13 +54,14 @@ _FORMAT = {float8_e4m3: "e4m3", float8_e5m2: "e5m2"}
 _BLOCK, _MX_BLOCK = 128, 32  # elements of the contraction that share a scale
 
 
-def _scale_shapes(granularity: ScalingGranularity, layout: str, m: int, n: int, k: int):
-    """The shapes of the two scale tensors as the harness of a granularity has them; None where it has no such call."""
-    if granularity == ScalingGranularity.TENSORWISE:
+def _scale_shapes(granularity: str, layout: str, m: int, n: int, k: int):
+    """The shapes of the two scale tensors as the harness of a granularity (by its name) has them; None where it has no
+    such call."""
+    if granularity == "TENSORWISE":
         return (1,), (1,)
-    if granularity == ScalingGranularity.ROWWISE:
+    if granularity == "ROWWISE":
         return (m,), (n,)
-    if granularity == ScalingGranularity.BLOCKWISE:
+    if granularity == "BLOCKWISE":
         kb, nb = -(-k // _BLOCK), -(-n // _BLOCK)
         shapes = {"NT": ((m, kb), (nb, kb)), "NN": ((m, kb), (kb, nb)), "TN": ((kb, m), (kb, n))}
         return shapes.get(layout)
@@ -111,89 +114,10 @@ class _GEMMFP8Cells(GEMMCells):
     def _precision(harness: str, a: torch.Tensor, b: torch.Tensor) -> Optional[str]:
         return _PRECISION.get((harness == "gemm_mxfp8", a.dtype, b.dtype))
 
-    def calls(
-        self,
-        a,
-        a_scale_inv,
-        trans_a,
-        b,
-        b_scale_inv,
-        trans_b,
-        out_dtype,
-        trans_c,
-        granularity,
-        inplace_add_to_out=False,
-        out=None,
-        may_store=False,
-        **kwargs,
-    ) -> Tuple[Call, ...]:
-        """None for a call no harness has words for: operands off the GPU, a format, a transposition, scales or an
-        output that no harness names, and accumulation where the contract has none. An accumulation that may store
-        (``dispatch.gemm_fp8_add``) is worded with ``out`` replaced first, for the Cells that take that."""
-        # Every call of the GEMM passes here: written for the time of the host (one read of each tensor attribute).
-        device = a.get_device()
-        if device < 0 or a.ndim != 2 or b.ndim != 2:
-            return ()
-        harness = contract_of(granularity)
-        form = _FORMS.get((harness, out.dtype if inplace_add_to_out else out_dtype, inplace_add_to_out))
-        if form is None:
-            return ()
-        if (
-            harness == "gemm_fp8_blockwise"
-        ):  # its two operands are scaled differently: a transposed output is a form
-            sa, sb = a_scale_inv, b_scale_inv
-            if trans_c:
-                form = form + (("trans_c", True),)
-        elif trans_c:  # the same product with a plain output: (A B)^T = B^T A^T
-            a, sa, trans_a, b, sb, trans_b = b, b_scale_inv, not trans_b, a, a_scale_inv, not trans_a
-        else:
-            sa, sb = a_scale_inv, b_scale_inv
-        precision = _PRECISION.get((harness == "gemm_mxfp8", a.dtype, b.dtype))
-        if (
-            precision is None
-            or b.get_device() != device
-            or sa.get_device() != device
-            or sb.get_device() != device
-        ):
-            return ()
-        sa_shape, sb_shape = a.shape, b.shape
-        m, k = (sa_shape[1], sa_shape[0]) if trans_a else (sa_shape[0], sa_shape[1])
-        n, b_k = (sb_shape[0], sb_shape[1]) if trans_b else (sb_shape[1], sb_shape[0])
-        if b_k != k or m < 1 or n < 1 or k < 1:
-            return ()
-        contiguous = a.is_contiguous() and b.is_contiguous()
-        if inplace_add_to_out:
-            if out.shape != (m, n):
-                return ()
-            contiguous = contiguous and out.is_contiguous()
-        layout = LAYOUT[trans_a, trans_b]
-        if (
-            harness == "gemm_mxfp8" and sa.ndim == 4
-        ):  # the packed scales of block16 (common/operand_format/mx.py)
-            if layout != "NT" or not mx.is_block16(a, sa, b, sb):
-                return ()
-            if inplace_add_to_out and out.data_ptr() % mx.ALIGNMENT:
-                return ()
-            form = _BLOCK16 + form
-        else:
-            shapes = _scale_shapes(granularity, layout, m, n, k)
-            if shapes is None:
-                return ()
-            want = torch.float8_e8m0fnu if harness == "gemm_mxfp8" else torch.float32
-            for scale, shape in ((sa, shapes[0]), (sb, shapes[1])):
-                # a scale per tensor or per row may come with dimensions of 1 more: run() takes them away
-                same = scale.shape == shape if len(shape) == 2 else scale.numel() == shape[0]
-                if not same or scale.dtype != want or not scale.is_contiguous():
-                    return ()
-        shape = (("m", m), ("n", n), ("k", k))
-        call = _new(Call, (arch_of(device), layout, precision, shape, contiguous, form, (), harness))
-        if not may_store:
-            return (call,)
-        stored = tuple(field for field in form if field != ("write", "add"))
-        return (
-            _new(Call, (arch_of(device), layout, precision, shape, contiguous, stored, (), harness)),
-            call,
-        )
+    def calls(self, _meta=None, **kwargs) -> Tuple[Call, ...]:
+        """The words of a call (:func:`_calls_of`), from the metadata the dispatch worked out (``_meta``), else from the
+        arguments."""
+        return _calls_of(_meta if _meta is not None else request_meta(**kwargs))
 
     def why_no_call(
         self,
@@ -269,6 +193,133 @@ class _GEMMFP8Cells(GEMMCells):
 
 CELLS = _GEMMFP8Cells()
 
+_NAME = {
+    dtype: dtype_name(dtype)
+    for dtype in (torch.bfloat16, torch.float16, torch.float32, float8_e4m3, float8_e5m2, torch.float8_e4m3fn)
+}
+# _FORMS and _PRECISION by the names of the dtypes, as the request metadata has them
+_FORMS_BY_NAME = {(c, _NAME[w], add): form for (c, w, add), form in _FORMS.items()}
+_PRECISION_BY_NAME = {(mx_, _NAME[da], _NAME[db]): p for (mx_, da, db), p in _PRECISION.items()}
+_SCALE_DTYPE = {True: dtype_name(torch.float8_e8m0fnu), False: "float32"}  # MX or not
+_E4M3FN = _NAME[torch.float8_e4m3fn]  # the codes of block16
+
+
+def _meta_of(t: Optional[torch.Tensor]) -> Optional[tuple]:
+    return None if t is None else tensor_meta(t)
+
+
+def request_meta(
+    a,
+    a_scale_inv,
+    trans_a,
+    b,
+    b_scale_inv,
+    trans_b,
+    out_dtype,
+    trans_c,
+    granularity,
+    inplace_add_to_out=False,
+    out=None,
+    may_store=False,
+    **kwargs,
+) -> tuple:
+    """The request metadata of a call (``_dispatch_cells.tensor_meta``; None for a scale not given): all that its words,
+    the admission of its libraries and its keys read. The architecture leads, worked out from the GPU of ``a``."""
+    a_meta = tensor_meta(a)
+    device = a_meta[4]
+    return (
+        arch_of(device) if device >= 0 else "",
+        a_meta,
+        _meta_of(a_scale_inv),
+        bool(trans_a),
+        tensor_meta(b),
+        _meta_of(b_scale_inv),
+        bool(trans_b),
+        _NAME.get(out_dtype) or dtype_name(out_dtype),
+        bool(trans_c),
+        granularity._name_,
+        bool(inplace_add_to_out),
+        tensor_meta(out) if inplace_add_to_out and out is not None else None,
+        bool(may_store),
+    )
+
+
+def _numel(shape) -> int:
+    n = 1
+    for size in shape:
+        n *= size
+    return n
+
+
+def _block16(a, sa, b, sb) -> bool:
+    """``mx.is_block16`` of the metadata of a dense pair: E4M3FN codes at the alignment of the format, ``n`` in blocks,
+    ``k`` in steps, the packed scales of ``mx.scale_shape``."""
+    k = a[0][-1]
+    ok = b[0][-1] == k and k % mx.K_STEP == 0 and b[0][-2] % mx.BLOCK == 0
+    ok = ok and meta_contiguous(a[0], a[2]) and meta_contiguous(b[0], b[2])
+    for t, scale in ((a, sa), (b, sb)):
+        ok = ok and t[1] == _E4M3FN and t[3] >= mx.ALIGNMENT and meta_contiguous(scale[0], scale[2])
+        ok = ok and tuple(scale[0]) == mx.scale_shape(t[0][-2], k, mx.BLOCK16)
+    return ok
+
+
+@functools.lru_cache(maxsize=4096)
+def _calls_of(meta: tuple) -> Tuple[Call, ...]:
+    """The words of a call from its request metadata alone (:func:`request_meta`); none for a call no harness has words
+    for: operands off the GPU or on two, a format, a transposition, scales or an output that no harness names, and
+    accumulation where the contract has none. An accumulation that may store (``dispatch.gemm_fp8_add``) is worded with
+    ``out`` replaced first, for the Cells that take that."""
+    arch, a, sa, trans_a, b, sb, trans_b, out_dtype, trans_c, granularity, add, into, may_store = meta
+    device = a[4]
+    if device < 0 or len(a[0]) != 2 or len(b[0]) != 2 or sa is None or sb is None or (add and into is None):
+        return ()
+    harness = _CONTRACT[granularity]
+    form = _FORMS_BY_NAME.get((harness, into[1] if add else out_dtype, add))
+    if form is None:
+        return ()
+    if (
+        harness == "gemm_fp8_blockwise"
+    ):  # its two operands are scaled differently: a transposed output is a form
+        if trans_c:
+            form = form + (("trans_c", True),)
+    elif trans_c:  # the same product with a plain output: (A B)^T = B^T A^T
+        a, sa, trans_a, b, sb, trans_b = b, sb, not trans_b, a, sa, not trans_a
+    mx_ = harness == "gemm_mxfp8"
+    precision = _PRECISION_BY_NAME.get((mx_, a[1], b[1]))
+    if precision is None or b[4] != device or sa[4] != device or sb[4] != device:
+        return ()
+    m, k = (a[0][1], a[0][0]) if trans_a else (a[0][0], a[0][1])
+    n, b_k = (b[0][0], b[0][1]) if trans_b else (b[0][1], b[0][0])
+    if b_k != k or m < 1 or n < 1 or k < 1:
+        return ()
+    contiguous = meta_contiguous(a[0], a[2]) and meta_contiguous(b[0], b[2])
+    if add:
+        if into[0] != (m, n):
+            return ()
+        contiguous = contiguous and meta_contiguous(into[0], into[2])
+    layout = LAYOUT[trans_a, trans_b]
+    if mx_ and len(sa[0]) == 4:  # the packed scales of block16 (common/operand_format/mx.py)
+        if layout != "NT" or not _block16(a, sa, b, sb):
+            return ()
+        if add and into[3] < mx.ALIGNMENT:
+            return ()
+        form = _BLOCK16 + form
+    else:
+        shapes = _scale_shapes(granularity, layout, m, n, k)
+        if shapes is None:
+            return ()
+        for scale, shape in ((sa, shapes[0]), (sb, shapes[1])):
+            # a scale per tensor or per row may come with dimensions of 1 more: run() takes them away
+            same = scale[0] == shape if len(shape) == 2 else _numel(scale[0]) == shape[0]
+            if not same or scale[1] != _SCALE_DTYPE[mx_] or not meta_contiguous(scale[0], scale[2]):
+                return ()
+    shape = (("m", m), ("n", n), ("k", k))
+    call = _new(Call, (arch, layout, precision, shape, contiguous, form, (), harness))
+    if not may_store:
+        return (call,)
+    stored = tuple(field for field in form if field != ("write", "add"))
+    return (_new(Call, (arch, layout, precision, shape, contiguous, stored, (), harness)), call)
+
 
 # ---- the backends: what each technology runs outside its Cells, or for the calls no harness has words for ----
 
@@ -287,6 +338,83 @@ _HYBRID_SUPPORTED_DTYPES = (
 )
 
 
+_ITEMSIZE = {"float32": 4, "bfloat16": 2, "float16": 2}
+_LIBRARY_DTYPES = {
+    (_NAME[a], _NAME[b], _NAME[c]) for a, b, c in _COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES
+}
+
+
+@functools.lru_cache(maxsize=4096)
+def _hipblaslt_takes(meta: tuple) -> bool:
+    """Whether hipBLASLt runs a call, from its request metadata alone (where it computes the contract is
+    ``defaults.library``, asked apart)."""
+    _, a, _, trans_a, b, _, trans_b, out_dtype, trans_c, granularity, add, into, _ = meta
+    if len(a[0]) != 2 or len(b[0]) != 2:
+        return False
+    supported = True
+    # the binding takes contiguous operands, and NN, NT or TN once trans_c has exchanged them
+    exchanged = (not trans_b, not trans_a) if trans_c else (trans_a, trans_b)
+    supported &= meta_contiguous(a[0], a[2]) and meta_contiguous(b[0], b[2]) and exchanged != (True, True)
+    if granularity == "MX_BLOCKWISE":
+        # NT, or the same with the operands exchanged, in whole blocks: the binding refuses the rest
+        supported &= not trans_a and trans_b
+        m, k = (a[0][1], a[0][0]) if trans_a else (a[0][0], a[0][1])
+        n = b[0][0] if trans_b else b[0][1]
+        supported &= m % 16 == 0 and n % 16 == 0 and k % 128 == 0
+        # it finds no algorithm for an output of 2**32 bytes or more
+        written = into[1] if add and into is not None else out_dtype
+        supported &= m * n * _ITEMSIZE.get(written, 4) < 1 << 32
+    supported &= granularity in ("TENSORWISE", "MX_BLOCKWISE")
+    supported &= (a[1], b[1], out_dtype) in _LIBRARY_DTYPES
+    if add:
+        supported &= into is not None and meta_contiguous(into[0], into[2])
+        supported &= into is not None and into[1] in _ITEMSIZE
+    return supported
+
+
+@functools.lru_cache(maxsize=4096)
+def _ck_takes(meta: tuple) -> bool:
+    """Whether CK runs a call, from its request metadata alone (whether it is built, and where it computes the
+    contract, are asked apart)."""
+    _, a, _, trans_a, b, _, trans_b, out_dtype, trans_c, granularity, add, _, _ = meta
+    # This backend has no beta=1 accumulate epilogue.
+    if add or len(a[0]) != 2 or len(b[0]) != 2:
+        return False
+    supported = granularity in ("TENSORWISE", "ROWWISE", "BLOCKWISE")
+    supported &= (a[1], b[1], out_dtype) in _LIBRARY_DTYPES
+    if trans_c:
+        lhs, rhs = b[0], a[0]
+        trans_lhs, trans_rhs = (not trans_b), (not trans_a)
+    else:
+        lhs, rhs = a[0], b[0]
+        trans_lhs, trans_rhs = trans_a, trans_b
+    k = lhs[0] if trans_lhs else lhs[1]
+    n = rhs[0] if trans_rhs else rhs[1]
+    # Measured on gfx950: outside these limits the kernel writes wrong or no values for part of
+    # the output, and other ones from run to run.
+    supported &= n % 8 == 0
+    if trans_lhs:
+        supported &= lhs[1] % 4 == 0
+    # Both operands transposed: no instance, it raises at run time.
+    supported &= not (trans_lhs and trans_rhs)
+    # NT / NN layout (transA == False): the contraction dim k must be a multiple of 32.
+    if not trans_lhs:
+        supported &= k % 32 == 0
+    if granularity == "BLOCKWISE":
+        # n in whole blocks of 128 in every layout: TN with any other n is wrong on gfx942 and gfx950 (about 8 to
+        # 18 dB), NT and NN refuse it. k too, for NT and NN.
+        supported &= n % 128 == 0
+        if not trans_lhs:
+            supported &= k % 128 == 0
+        # BLOCKWISE runs CK's ABQuant CompV3 pipeline built with its default
+        # HasHotLoop = true, TailNum = Full variant, which computes at least two
+        # K tiles (K_Tile = 128 in every BLOCKWISE tile config). With a single
+        # K tile (k <= 128) it adds a second, out-of-range tile: wrong results
+        # in the NT layout. Leave those shapes to another backend.
+        supported &= k > 128
+    return supported
+
+
 class GEMMFP8HipBLASLtBackend(KernelBackend):
     # row-major operands; an fp32 out only to add into
     TAKES = {
@@ -298,56 +426,42 @@ class GEMMFP8HipBLASLtBackend(KernelBackend):
     def kernel_id(**kwargs) -> str:
         return "legacy/hipblaslt"
 
-    SUPPORTED_GRANULARITIES = {
-        ScalingGranularity.TENSORWISE,
-        ScalingGranularity.MX_BLOCKWISE,
-    }
-
-    # (a_dtype, b_dtype, c_dtype)
-    SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
-
     @staticmethod
     def can_handle(
-        a: torch.Tensor,
-        a_scale_inv: torch.Tensor,
-        trans_a: bool,
-        b: torch.Tensor,
-        b_scale_inv: torch.Tensor,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        trans_c: bool,
-        granularity: ScalingGranularity,
-        inplace_add_to_out: bool = False,
-        out: torch.Tensor | None = None,
+        a,
+        a_scale_inv,
+        trans_a,
+        b,
+        b_scale_inv,
+        trans_b,
+        out_dtype,
+        trans_c,
+        granularity,
+        inplace_add_to_out=False,
+        out=None,
+        _meta=None,
         **kwargs,
     ) -> bool:
-        supported = True
-        supported &= defaults.library(arch_of(a.device.index), "hipblaslt", CONTRACT[granularity])
-        # the binding takes contiguous operands, and NN, NT or TN once trans_c has exchanged them
-        exchanged = (not trans_b, not trans_a) if trans_c else (trans_a, trans_b)
-        supported &= a.is_contiguous() and b.is_contiguous() and exchanged != (True, True)
-        if granularity == ScalingGranularity.MX_BLOCKWISE:
-            # NT, or the same with the operands exchanged, in whole blocks: the binding refuses the rest
-            supported &= not trans_a and trans_b
-            m, n, k = get_gemm_logical_shape(a, b, trans_a, trans_b)
-            supported &= m % 16 == 0 and n % 16 == 0 and k % 128 == 0
-            # it finds no algorithm for an output of 2**32 bytes or more
-            written = out.dtype if inplace_add_to_out and out is not None else out_dtype
-            supported &= m * n * written.itemsize < 1 << 32
-        # check ScalingGranularity
-        supported &= granularity in GEMMFP8HipBLASLtBackend.SUPPORTED_GRANULARITIES
-        # check dtype
-        supported &= (a.dtype, b.dtype, out_dtype) in GEMMFP8HipBLASLtBackend.SUPPORTED_DTYPES
-
-        if inplace_add_to_out:
-            supported &= out is not None and out.is_contiguous()
-            supported &= out is not None and out.dtype in (
-                torch.float32,
-                torch.bfloat16,
-                torch.float16,
+        if _meta is None:
+            _meta = request_meta(
+                a,
+                a_scale_inv,
+                trans_a,
+                b,
+                b_scale_inv,
+                trans_b,
+                out_dtype,
+                trans_c,
+                granularity,
+                inplace_add_to_out,
+                out,
             )
-
-        return supported
+        arch = _meta[0]
+        return (
+            bool(arch)
+            and defaults.library(arch, "hipblaslt", _CONTRACT[_meta[9]])
+            and _hipblaslt_takes(_meta)
+        )
 
     @staticmethod
     def execute(
@@ -391,75 +505,41 @@ class GEMMFP8CKBackend(KernelBackend):
     def kernel_id(**kwargs) -> str:
         return "legacy/ck"
 
-    SUPPORTED_GRANULARITIES = {
-        ScalingGranularity.TENSORWISE,
-        ScalingGranularity.ROWWISE,
-        ScalingGranularity.BLOCKWISE,
-    }
-
-    SUPPORTED_DTYPES = set(_COMMON_SUPPORTED_DTYPES + _HYBRID_SUPPORTED_DTYPES)
-
     @staticmethod
     def can_handle(
-        a: torch.Tensor,
-        a_scale_inv: torch.Tensor,
-        trans_a: bool,
-        b: torch.Tensor,
-        b_scale_inv: torch.Tensor,
-        trans_b: bool,
-        out_dtype: torch.dtype,
-        trans_c: bool,
-        granularity: ScalingGranularity,
-        inplace_add_to_out: bool = False,
+        a,
+        a_scale_inv,
+        trans_a,
+        b,
+        b_scale_inv,
+        trans_b,
+        out_dtype,
+        trans_c,
+        granularity,
+        inplace_add_to_out=False,
+        out=None,
+        _meta=None,
         **kwargs,
     ) -> bool:
-        supported = True
-        # This backend has no beta=1 accumulate epilogue.
-        supported &= not inplace_add_to_out
-        # check the CK backend was compiled into this build
-        supported &= build_ck()
-        supported &= defaults.library(arch_of(a.device.index), "ck", CONTRACT[granularity])
-        # check ScalingGranularity
-        supported &= granularity in GEMMFP8CKBackend.SUPPORTED_GRANULARITIES
-        # check dtype
-        supported &= (a.dtype, b.dtype, out_dtype) in GEMMFP8CKBackend.SUPPORTED_DTYPES
-
-        if trans_c:
-            lhs, rhs = b, a
-            trans_lhs, trans_rhs = (not trans_b), (not trans_a)
-        else:
-            lhs, rhs = a, b
-            trans_lhs, trans_rhs = trans_a, trans_b
-
-        k = lhs.shape[0] if trans_lhs else lhs.shape[1]
-        n = rhs.shape[0] if trans_rhs else rhs.shape[1]
-
-        # Measured on gfx950: outside these limits the kernel writes wrong or no values for part of
-        # the output, and other ones from run to run.
-        supported &= n % 8 == 0
-        if trans_lhs:
-            supported &= lhs.shape[1] % 4 == 0
-        # Both operands transposed: no instance, it raises at run time.
-        supported &= not (trans_lhs and trans_rhs)
-
-        # NT / NN layout (transA == False): the contraction dim k must be a
-        # multiple of 32.
-        if not trans_lhs:
-            supported &= k % 32 == 0
-        if granularity == ScalingGranularity.BLOCKWISE:
-            # n in whole blocks of 128 in every layout: TN with any other n is wrong on gfx942 and gfx950 (about 8 to
-            # 18 dB), NT and NN refuse it. k too, for NT and NN.
-            supported &= n % 128 == 0
-            if not trans_lhs:
-                supported &= k % 128 == 0
-            # BLOCKWISE runs CK's ABQuant CompV3 pipeline built with its default
-            # HasHotLoop = true, TailNum = Full variant, which computes at least two
-            # K tiles (K_Tile = 128 in every BLOCKWISE tile config). With a single
-            # K tile (k <= 128) it adds a second, out-of-range tile: wrong results
-            # in the NT layout. Leave those shapes to another backend.
-            supported &= k > 128
-
-        return supported
+        if _meta is None:
+            _meta = request_meta(
+                a,
+                a_scale_inv,
+                trans_a,
+                b,
+                b_scale_inv,
+                trans_b,
+                out_dtype,
+                trans_c,
+                granularity,
+                inplace_add_to_out,
+                out,
+            )
+        arch = _meta[0]
+        # the CK backend compiled into this build, and computing the contract right here
+        if not arch or not build_ck() or not defaults.library(arch, "ck", _CONTRACT[_meta[9]]):
+            return False
+        return _ck_takes(_meta)
 
     @staticmethod
     def execute(
@@ -507,10 +587,46 @@ class GEMMFP8KernelDispatcher(CellDispatcher):
     _cache = TuneCache(1024)
 
     @classmethod
-    def make_key(cls, a, b, trans_a, trans_b, trans_c, out_dtype, granularity, **kwargs):
-        m, n, k = get_gemm_logical_shape(a, b, trans_a, trans_b)
-        # The scales of one granularity come in more than one layout (gfx1250's are 4-D).
-        scales = tuple(kwargs[s].ndim for s in ("a_scale_inv", "b_scale_inv") if s in kwargs)
-        key = (m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity, scales)
-        # a call that may store is worded differently (``_GEMMFP8Cells.calls``)
-        return key + tune_key(a, b, **kwargs) + (kwargs.get("may_store", False),)
+    def request_meta(
+        cls,
+        a,
+        a_scale_inv,
+        trans_a,
+        b,
+        b_scale_inv,
+        trans_b,
+        out_dtype,
+        trans_c,
+        granularity,
+        inplace_add_to_out=False,
+        out=None,
+        may_store=False,
+        **kwargs,
+    ) -> tuple:
+        meta = request_meta(
+            a,
+            a_scale_inv,
+            trans_a,
+            b,
+            b_scale_inv,
+            trans_b,
+            out_dtype,
+            trans_c,
+            granularity,
+            inplace_add_to_out,
+            out,
+            may_store,
+        )
+        a_shape, b_shape = meta[1][0], meta[4][0]
+        # two matrices over one contraction, as get_gemm_logical_shape asserts
+        assert len(a_shape) == 2 and len(b_shape) == 2, (
+            f"Expected both a and b to be 2D tensors, but got a.ndim={len(a_shape)}, b.ndim={len(b_shape)}"
+        )
+        ka, kb = a_shape[0 if trans_a else 1], b_shape[1 if trans_b else 0]
+        assert ka == kb, f"GEMM K mismatch: a has K={ka}, b has K={kb}"
+        return meta
+
+    @classmethod
+    def make_key(cls, _meta=None, **kwargs):
+        # The request metadata: the words of a call, the admission of its libraries and its keys read nothing else.
+        return _meta if _meta is not None else cls.request_meta(**kwargs)
