@@ -24,6 +24,12 @@ the backward GEMM reads (:class:`~primus_turbo.pytorch.kernels.gemm.gemm_fp8_h16
 payloads are uint8, which FSDP2 copies out of the gathered buffer with torch's own all-gather output function, for scale rows of ``ns / 32``
 bytes of any length: nothing is installed on the group.
 
+A torch without ``AllGatherInput`` cannot concatenate along dim 1: ``FP8H16ShardPacker(..., col_layout="rank_major")`` returns the three payloads as flat
+bf16 views of their bytes instead, which any FSDP2 gathers (the 64-row rule of the A6W4 bf16 payloads does not apply: the bytes of each payload are
+even for every shard of whole 32-row MX blocks). The gathered column planes are then stacked ``[world, K, ns/2]`` and ``[world, K, ns/32]``, and
+:func:`fp8_h16_col_regroup` writes the K-major planes from them (two copies of pure data movement, so the bytes are the K-major gather's, bit for
+bit); the gathered weight calls it where the data gradient reads the planes.
+
 The global amax is the abs-max of the weight rounded to bf16, which is what the gather quantizes (rounding is monotonic, so
 ``bf16(max|w|) = max|bf16(w)|``): :func:`fp8_weight_amax` computes it for many weights with one fused norm and one all-reduce. It
 is computed once per optimizer step, after the step and before the next forward, never inside a pre-all-gather hook.
@@ -53,11 +59,17 @@ from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
 )
 
 __all__ = [
+    "COL_LAYOUTS",
     "FP8H16ShardPacker",
+    "fp8_h16_col_regroup",
     "fp8_h16_shard_unsupported",
     "fp8_weight_amax",
     "quantize_fp8_h16_weight_shard",
 ]
+
+#: how the gathered column planes arrive: concatenated along dim 1 by the gather (``"k_major"``, FSDP2's ``AllGatherInput(dim=1)``) or stacked by
+#: rank (``"rank_major"``, a gather of flat payloads)
+COL_LAYOUTS = ("k_major", "rank_major")
 
 #: ``N`` and ``K`` of the weight must be multiples of this (the packers' and the backward GEMMs' tiles)
 WEIGHT_ALIGN = FP8_H16_COL_ALIGN
@@ -81,6 +93,70 @@ def fp8_h16_shard_unsupported(n: int, k: int, world: int) -> Optional[str]:
             "shard's column pack is a slab of the full pack)"
         )
     return None
+
+
+def _regroup_error(g_col_q, g_col_s, n: int, k: int, world: int) -> Optional[str]:
+    """Why ``fp8_h16_col_regroup`` cannot take these operands, or ``None`` (shapes, dtypes and strides only: fake tensors have no pointers)."""
+    reason = fp8_h16_shard_unsupported(n, k, world)
+    if reason is not None:
+        return reason
+    ns = n // world
+    for name, t, nbytes in (
+        ("g_col_q", g_col_q, world * k * ns // 2),
+        ("g_col_s", g_col_s, world * k * ns // 32),
+    ):
+        if t.numel() * t.element_size() != nbytes or not t.is_contiguous() or t.dim() != 1:
+            return (
+                f"{name} must be a flat contiguous tensor of {nbytes} bytes (the {world} ranks' [{k}, ...] slabs gathered rank-major) for a "
+                f"[{n}, {k}] weight, got {t.dtype} {tuple(t.shape)}"
+            )
+    if g_col_q.device != g_col_s.device:
+        return "the column planes must share one device"
+    return None
+
+
+def _regroup_impl(g_col_q: torch.Tensor, g_col_s: torch.Tensor, n: int, k: int, world: int):
+    ns = n // world
+    out_q = g_col_q.new_empty((k, n // 2), dtype=torch.uint8)
+    out_s = g_col_s.new_empty((k, n // 32), dtype=torch.uint8)
+    src_q, src_s = g_col_q.view(torch.uint8), g_col_s.view(torch.uint8)
+    word = torch.int64.itemsize
+    if src_q.data_ptr() % word == 0 and out_q.data_ptr() % word == 0 and (ns // 2) % word == 0:
+        # a code slab row is ns/2 bytes, a multiple of 16: whole 8-byte words, an eighth of the copy's elements
+        out_q.view(torch.int64).view(k, world, ns // 2 // word).copy_(
+            src_q.view(torch.int64).view(world, k, ns // 2 // word).transpose(0, 1)
+        )
+    else:
+        out_q.view(k, world, ns // 2).copy_(src_q.view(world, k, ns // 2).transpose(0, 1))
+    # a scale slab row is ns/32 bytes (3 for ns = 96): bytes
+    out_s.view(k, world, ns // 32).copy_(src_s.view(world, k, ns // 32).transpose(0, 1))
+    return out_q, out_s
+
+
+@torch.library.custom_op("primus_turbo::fp8_h16_col_regroup", mutates_args=())
+def fp8_h16_col_regroup(
+    g_col_q: torch.Tensor, g_col_s: torch.Tensor, n: int, k: int, world: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The K-major column planes of an ``[n, k]`` weight from its ranks' column slabs gathered rank-major (``FP8H16ShardPacker(...,
+    col_layout="rank_major")``): ``g_col_q`` (``world * k * ns/2`` bytes, ``[world, k, ns/2]``) and ``g_col_s`` (``world * k * ns/32`` bytes,
+    ``[world, k, ns/32]``), flat, contiguous, any dtype (read as bytes). Returns new uint8 tensors ``col_q [k, n/2]`` and ``col_s [k, n/32]``: rank
+    ``r``'s slab is columns ``[r * ns/2, (r + 1) * ns/2)`` of the codes and ``[r * ns/32, (r + 1) * ns/32)`` of the scales, which is the concatenation
+    along dim 1 that ``AllGatherInput(dim=1)`` makes. Pure data movement (the code plane in 8-byte words when its buffers are aligned for them)."""
+    err = _regroup_error(g_col_q, g_col_s, n, k, world)
+    if err is not None:
+        raise ValueError(f"FP8 pre-quantized gather, rank-major regroup: {err}")
+    return _regroup_impl(g_col_q, g_col_s, n, k, world)
+
+
+@fp8_h16_col_regroup.register_fake
+def _fp8_h16_col_regroup_fake(g_col_q: torch.Tensor, g_col_s: torch.Tensor, n: int, k: int, world: int):
+    err = _regroup_error(g_col_q, g_col_s, n, k, world)
+    if err is not None:
+        raise ValueError(f"FP8 pre-quantized gather, rank-major regroup: {err}")
+    return (
+        g_col_q.new_empty((k, n // 2), dtype=torch.uint8),
+        g_col_s.new_empty((k, n // 32), dtype=torch.uint8),
+    )
 
 
 def _check_amax(amax: Optional[torch.Tensor], like: torch.Tensor) -> None:
@@ -174,12 +250,18 @@ class FP8H16ShardPacker:
     ``__call__(shard, amax)`` returns ``(fp8, col_q, col_s, scale_inv)``: the FP8 rows flat, ``ns * k`` bytes (a plain payload, concatenated by
     the gather), the two column payloads 2-D, ``[k, ns/2]`` and ``[k, ns/32]``, so that a gather can concatenate them along dim 1 into the
     K-major ``[k, n/2]`` and ``[k, n/32]`` packs (``AllGatherInput(dim=1)``), all uint8, and the 0-d float32 ``scale_inv`` (not gathered: the
-    weight's scale is the same on every rank, ``FP8H16PrequantizedWeight.gather`` takes it as it is). ``amax`` is this weight's global abs-max, a one-element slice of
+    weight's scale is the same on every rank, ``FP8H16PrequantizedWeight.gather`` takes it as it is). ``col_layout="rank_major"`` (a torch without
+    ``AllGatherInput``): the three payloads are flat bf16 views of the same bytes (every shard this packer takes has an even byte count in each), which a
+    plain all-gather stacks by rank and ``FP8H16PrequantizedWeight.gather(..., col_layout="rank_major")`` regroups. ``amax`` is this weight's global abs-max, a one-element slice of
     :func:`fp8_weight_amax`; a call without one raises. :func:`fp8_h16_shard_unsupported` says which shards the packer takes."""
 
-    __slots__ = ("n", "k", "world", "ns", "_shape", "_dtype", "_device")
+    __slots__ = ("n", "k", "world", "ns", "col_layout", "_shape", "_dtype", "_device")
 
-    def __init__(self, n: int, k: int, world: int, dtype: torch.dtype, device) -> None:
+    def __init__(
+        self, n: int, k: int, world: int, dtype: torch.dtype, device, *, col_layout: str = "k_major"
+    ) -> None:
+        if col_layout not in COL_LAYOUTS:
+            raise ValueError(f"col_layout must be one of {COL_LAYOUTS}, got {col_layout!r}")
         reason = fp8_h16_shard_unsupported(n, k, world)
         if reason is not None:
             raise ValueError(f"FP8 pre-quantized gather: {reason}")
@@ -193,6 +275,7 @@ class FP8H16ShardPacker:
         if device.type != "cuda" or not is_gfx950_device(device):
             raise RuntimeError(f"the FP8 + MXFP4 H16 packers are FlyDSL kernels of gfx950, got {device}")
         self.n, self.k, self.world, self.ns = n, k, world, n // world
+        self.col_layout = col_layout
         self._shape = torch.Size((self.ns, k))
         self._dtype, self._device = dtype, device
 
@@ -207,6 +290,8 @@ class FP8H16ShardPacker:
         self._check(x)
         _check_amax(amax, x)
         fp8, col_q, col_s, scale_inv = quantize_fp8_h16_weight_shard_impl(x, amax)
+        if self.col_layout == "rank_major":
+            return tuple(t.view(-1).view(torch.bfloat16) for t in (fp8, col_q, col_s)) + (scale_inv,)
         return fp8.view(-1), col_q, col_s, scale_inv
 
 
