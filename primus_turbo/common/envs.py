@@ -309,11 +309,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # accumulating into it, when the caller allows it and no CUDA graph is being captured. The
     # dense MXFP6 wgrad (``gemm_fp6`` with a fused ``main_grad``) follows the same switch for a
     # bf16 ``main_grad``. Both replace ``out`` on every write: one write per optimizer step only.
-    # On gfx1250 three fused wgrads into an fp32 ``main_grad`` follow it too, for the first write of
-    # a step alone (``core.grad_ownership.first_write_due``), so several micro-batches per step
-    # still add up: the MXFP8 expert wgrad (``grouped_mlp_fp8``), the dense MXFP8 wgrad
-    # (``gemm_fp8``), the BF16 ``grouped_gemm`` wgrad with its backend pinned
-    # (``PRIMUS_TURBO_GROUPED_GEMM_BACKEND``) and the BF16 Mega MoE's dW1 / dW2 into an fp32 ``main_grad``.
+    # On gfx1250 the fused wgrads into an fp32 or bf16 ``main_grad`` follow it too (into bf16 the
+    # store rounds the fp32 sums once, the bits of an add into a cleared ``main_grad``), for the
+    # first write of a step alone (``core.grad_ownership.first_write_due``), so several
+    # micro-batches per step still add up: the MXFP8 expert wgrad (``grouped_mlp_fp8``), the dense
+    # MXFP8 wgrad (``gemm_fp8``), the BF16 ``grouped_gemm`` wgrad with its backend pinned
+    # (``PRIMUS_TURBO_GROUPED_GEMM_BACKEND``), the BF16 Mega MoE's dW1 / dW2 into an fp32
+    # ``main_grad`` and the MXFP8 Mega MoE's dW1 / dW2 into a bf16 one.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),

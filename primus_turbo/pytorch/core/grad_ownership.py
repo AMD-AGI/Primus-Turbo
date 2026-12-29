@@ -111,15 +111,17 @@ def first_write_due(main_grad: torch.Tensor) -> bool:
 def first_write_stores(main_grad: torch.Tensor, allow_overwrite: bool) -> bool:
     """Whether a fused wgrad stores into ``main_grad`` (beta=0) instead of adding to it.
 
-    Needs the caller's ``allow_overwrite``, an fp32 ``main_grad``,
+    Needs the caller's ``allow_overwrite``, an fp32 or bf16 ``main_grad``,
     ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``, no CUDA graph capture (the ownership
     record is a Python side effect a replay would not repeat) and :func:`first_write_due`:
     only the first write after the consumer's ``begin_step`` replaces ``main_grad``, so a
-    step of several micro-batches still sums them.
+    step of several micro-batches still sums them. Into a bf16 ``main_grad`` the store rounds
+    the fp32 sums once, as the add into a cleared one does (``round(0 + x) == round(x)``): the
+    same bits, a ``-0.0`` sum aside, which the add turns into ``+0.0``.
     """
     return bool(
         allow_overwrite
-        and main_grad.dtype == torch.float32
+        and main_grad.dtype in (torch.float32, torch.bfloat16)
         and envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT
         and not AutoKernelDispatcher._is_graph_capturing()
         and first_write_due(main_grad)

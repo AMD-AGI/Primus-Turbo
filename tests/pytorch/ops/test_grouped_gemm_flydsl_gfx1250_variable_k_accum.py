@@ -292,10 +292,11 @@ def test_first_write_reads_nothing_of_out(out_m, out_n, counts, impl):
     assert torch.equal(stored, added)
 
 
-def test_backend_stores_the_first_write_of_a_step(first_write):
-    """After the consumer's ``begin_step`` the first write a caller allows replaces an fp32 ``out``, whatever it
-    held, and is logged as a first-write slice; the next one accumulates. Without a consumer, or without the
-    caller's ``allow_overwrite``, every write accumulates."""
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+def test_backend_stores_the_first_write_of_a_step(first_write, out_dtype):
+    """After the consumer's ``begin_step`` the first write a caller allows replaces an fp32 or bf16 ``out``,
+    whatever it held, and is logged as a first-write slice; the next one accumulates. Without a consumer, or
+    without the caller's ``allow_overwrite``, every write accumulates."""
     from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
         GroupedGEMMVariableKFlyDSLBackend as backend,
     )
@@ -306,7 +307,7 @@ def test_backend_stores_the_first_write_of_a_step(first_write):
     def write(out, **extra):
         backend.execute(x, dy, lens, offs, **kw, out=out, **extra)
 
-    once = torch.zeros(NUM_EXPERTS, LATENT, LATENT, device="cuda")
+    once = torch.zeros(NUM_EXPERTS, LATENT, LATENT, device="cuda", dtype=out_dtype)
     write(once)
     twice = once.clone()
     write(twice)

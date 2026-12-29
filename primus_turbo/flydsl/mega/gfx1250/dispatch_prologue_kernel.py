@@ -736,6 +736,33 @@ def _compiled_dispatch_prologue(
     )
 
 
+# The remaining tensor arguments have fixed layouts and dtypes. The stream is a runtime
+# argument; the two grid constants are supplied by the autotuner for the shared shape.
+_PROLOGUE_LAUNCHERS = {}
+
+
+def _launch_dispatch_prologue(**kwargs):
+    if torch.cuda.is_current_stream_capturing():
+        return _compiled_dispatch_prologue(**kwargs)
+    idx = kwargs["topk_idx_flat"]
+    key = (
+        idx.device,
+        idx.dtype,
+        kwargs["sym_buffer"].__cache_signature__(),
+        kwargs["num_tokens"],
+        kwargs["num_topk"],
+        kwargs["num_experts"],
+        kwargs["num_ranks"],
+        kwargs["rank"],
+        kwargs["num_experts_per_rank"],
+        kwargs["block_m"],
+        kwargs["num_max_pool_tokens"],
+        kwargs["hidden"],
+        kwargs["num_max_tokens_per_rank"],
+    )
+    _compiled_dispatch_prologue.launch_cached(_PROLOGUE_LAUNCHERS, key, **kwargs)
+
+
 class LaunchedDispatchPrologue(NamedTuple):
     """A dispatch prologue queued on the stream, before its host step (:func:`finish_dispatch_prologue`): the routing
     tables it fills, and its pool row count on the way to pinned host memory behind it."""
@@ -778,7 +805,7 @@ def launch_dispatch_prologue(symm, topk_idx, topk_weight) -> LaunchedDispatchPro
     else:
         topk_weight_flat = torch.zeros(num_tokens * num_topk, dtype=torch.float32, device=dev)
 
-    _compiled_dispatch_prologue(
+    _launch_dispatch_prologue(
         topk_idx_flat=topk_idx_flat,
         scratch=scratch,
         sym_buffer=symm.get_sym_buffer(),

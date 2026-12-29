@@ -672,16 +672,18 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
             # group_offs and masked_k apply unchanged either way.
             lhs, rhs = (b, a) if trans_c else (a, b)
             if inplace_add_to_out:
-                # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's
-                # slice becomes zero) without reading it back; the later ones accumulate.
+                # The first fused write of a step stores the whole ``out`` (an empty expert's slice
+                # becomes zero) without reading it back: the fp32 store (2), or into an ``out`` of the
+                # operands' dtype the plain GEMM (0); the later ones accumulate.
                 overwrite = grad_ownership.first_write_stores(out, kwargs.get("allow_overwrite", False))
+                store = 2 if out.dtype == torch.float32 else 0
                 result = grouped_gemm_bf16_variable_k_flydsl_kernel(
                     lhs,
                     rhs,
                     group_offs,
                     masked_k=group_lens,
                     out=out,
-                    accumulate=2 if overwrite else 1,
+                    accumulate=store if overwrite else 1,
                 )
                 if overwrite:
                     # Recorded at the producer, after the launch: the consumer skips clearing only

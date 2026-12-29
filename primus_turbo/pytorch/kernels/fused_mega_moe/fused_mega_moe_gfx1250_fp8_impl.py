@@ -43,6 +43,7 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
 )
 from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
+from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import _version_keyed_weight_prep
 
 # The quantizer's ``layout``: both copies in 16x16 blocks, the MX GEMM's operand layout (MX_A / MX_B).
@@ -147,11 +148,20 @@ def _grouped(a, sa, w, sw, handle: DispatchHandle) -> torch.Tensor:
 
 def _wgrad(a, b, handle: DispatchHandle, out: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
     """``dW[e] = a[:, T_e] @ b[:, T_e]^T`` over the column copies (expert e's pool tokens; padding columns are 0),
-    added into ``out`` when given (and None returned)."""
-    dw = grouped_gemm_mxfp8_variable_k_gfx1250(
-        a[0], a[1], b[0], b[1], handle.num_tokens_per_expert_prefix, out=out, accumulate=out is not None
+    added into ``out`` when given (and None returned). ``out`` is the experts' ``main_grad``, which only this wgrad
+    writes: under the gradient-buffer ownership contract the step's first write stores instead (an expert without
+    tokens: zero)."""
+    offs = handle.num_tokens_per_expert_prefix
+    if out is None:
+        return grouped_gemm_mxfp8_variable_k_gfx1250(a[0], a[1], b[0], b[1], offs)
+    store = grad_ownership.first_write_stores(out, True)
+    grouped_gemm_mxfp8_variable_k_gfx1250(
+        a[0], a[1], b[0], b[1], offs, out_dtype=out.dtype, out=out, accumulate=not store
     )
-    return None if out is not None else dw
+    if store:
+        # Recorded after the launch: the consumer skips clearing only the slices that were really replaced.
+        grad_ownership.record_overwrite(out, first_write=True)
+    return None
 
 
 def stage1_forward(x, w1, group, topk_idx, topk_weights, save_bwd: bool = True):
