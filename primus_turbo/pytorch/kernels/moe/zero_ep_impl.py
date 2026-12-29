@@ -642,13 +642,11 @@ class ZeroEPPool:
         r = transfer.routing
         if not transfer.chunks or r.layout is None:
             raise RuntimeError(f"placed_join({transfer.epoch}) before its placed_recv")
-        pp = None
+        pp = inv = None
         if not transfer.is_replay:
             pp = torch.empty(self.capacity, dtype=torch.float32, device=self.device)
-            r.layout.inv = torch.empty(self.capacity, dtype=torch.int32, device=self.device)
-        self._impl.placed_join(
-            transfer.epoch, r.epoch, r.buf, r.gen, transfer.buf, transfer.gen, pp, r.layout.inv
-        )
+            inv = r.layout.inv = torch.empty(self.capacity, dtype=torch.int32, device=self.device)
+        self._impl.placed_join(transfer.epoch, r.epoch, r.buf, r.gen, transfer.buf, transfer.gen, pp, inv)
         r.waited |= not transfer.is_replay
         transfer.src = None
         transfer.waited = True
@@ -663,6 +661,16 @@ class ZeroEPPool:
         if not transfer.waited or transfer.staging_released:
             raise RuntimeError(f"release_staging({transfer.epoch}): not joined, or already released")
         self._release_staging(transfer)
+
+    def placed_layout(self, transfer: ZeroEPTransfer):
+        """(group_lens, group_offs, tiles, info) of the placed dispatch whose routing ``transfer`` follows
+        (after that dispatch's ``placed_recv``): what the grouped GEMMs of its combines and replays run
+        over once its staging buffer is gone."""
+        self._check(transfer)
+        lay = transfer.routing.layout
+        if lay is None:
+            raise RuntimeError(f"placed_layout({transfer.epoch}) before its dispatch's placed_recv")
+        return lay.lens, lay.offs, lay.tiles, lay.info
 
     def placed_counters(self) -> torch.Tensor:
         """The m-block counters a placed combine's GEMM bumps (int64 [max_tiles]; each placed combine
