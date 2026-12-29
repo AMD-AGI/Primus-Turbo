@@ -31,11 +31,11 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import ArithValue
 from flydsl.expr.utils.arith import _to_raw as _raw
 from flydsl.runtime.device import get_rocm_arch as get_hip_arch
-from flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
 
 from primus_turbo.flydsl.utils import buffer_ops
 from primus_turbo.flydsl.utils.gemm_helper import xcd_remap_pid
 from primus_turbo.flydsl.utils.launch_cache import run_launcher_cached
+from primus_turbo.flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
 
 _LOG2E = host_math.log2(host_math.e)
 _DO_STRIDED = _os.environ.get("FLUX_ATTN_DO_STRIDED", "0") == "1"

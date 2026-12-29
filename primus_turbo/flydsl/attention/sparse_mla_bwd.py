@@ -28,10 +28,10 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import ArithValue
 from flydsl.expr.utils.arith import _to_raw as _raw
 from flydsl.runtime.device import get_rocm_arch as get_hip_arch
-from flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
 
 from primus_turbo.flydsl.utils import buffer_ops
 from primus_turbo.flydsl.utils.gemm_helper import make_bf16_rebased_rsrc
+from primus_turbo.flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
 
 # ---- shared physical constants ----
 _LOG2E = 1.4426950408889634
