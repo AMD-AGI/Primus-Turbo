@@ -76,7 +76,7 @@ def _default(a: torch.Tensor, schedule: str, contract: str, accumulate: bool = F
     """The default backend of a contract on the GPU of ``a`` (``policies/``), else the library's. An accumulating
     call is the library's where the default backend's Cell does not accumulate. A call the default does not take falls
     back to the first backend that does. Only the static schedule is run: every Cell refuses another one, with the
-    reason (CK's work-stealing kernels are no Cell)."""
+    reason."""
     arch = arch_of(a.device.index)
     backend = policies.of(arch).backend.get(contract)
     if backend is None or (accumulate and not _default_adds(arch)):

@@ -19,6 +19,7 @@ contract: >-
   (n a multiple of 8, k of 64 in NT and of 2 in NN).
 entry: src/entry.py:run
 supports: src/supports.py:supports
+explain: src/tiles.py:explain
 takes:
   cap_cu: [false, true]
 requires: [ck]
@@ -28,8 +29,8 @@ benchmarks: [benchmark/bench.py]
 common_deps: [hip/ck_grouped_gemm]
 description: >-
   Composable Kernel's grouped-M GEMM of bf16 and fp16 operands, as a Cell: the CK backend of the grouped GEMM runs it
-  (dispatch/grouped_gemm/policies). It builds nothing: it calls the launcher the package compiles at install, and needs
-  a package built with CK (requires).
+  (dispatch/grouped_gemm/policies). It builds nothing: it chooses the tile configuration of the shape (src/tiles.py)
+  and calls the launcher the package compiles at install with it, and needs a package built with CK (requires).
 provenance:
   kind: migrated
   upstream: Primus-Turbo
@@ -37,6 +38,6 @@ provenance:
   upstream_paths: [primus_turbo/kernels/grouped_gemm/libraries/ck.py]
   changes: >-
     the bf16 / fp16 library backend of Composable Kernel becomes a Cell of the harness grouped_gemm: its forms are the
-    manifest's takes, its admission the manifest and supports; the launcher and its arguments are unchanged. The
-    work-stealing schedule is left out. New: the shapes CK computes wrong (measured on gfx950), which the library
-    backend ran, are refused.
+    manifest's takes, its admission the manifest and supports; the launcher is unchanged but for the tile
+    configuration, which the Cell chooses by the rule the launcher had (src/tiles.py). The work-stealing schedule is
+    left out. New: the shapes CK computes wrong (measured on gfx950), which the library backend ran, are refused.

@@ -12,6 +12,8 @@ import functools
 
 import torch
 
+from .tiles import tile
+
 _FP8 = (torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz)
 
 
@@ -88,6 +90,7 @@ def run(a, a_scale_inv, b, b_scale_inv, group_offs, out, *, layout, cap_cu=0):
         layout == "NT",
         out.dtype,
         _GRANULARITY,
+        tile(_arch(a.device.index), a.dtype != b.dtype, out.shape[1]),
         int(cap_cu),
     )
     out.copy_(product)

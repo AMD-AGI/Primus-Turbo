@@ -8,7 +8,11 @@
 dispatch/gemm/contracts/gemm_fp8_tensorwise.py. The kernels are CK's: this calls the launcher the package builds at install with CK, which
 the PyTorch extension registers, and copies its result into ``out``."""
 
+import functools
+
 import torch
+
+from .tiles import tile
 
 _TRANS = {"NT": (False, True), "NN": (False, False), "TN": (True, False)}
 _FP8 = {torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz}
@@ -42,9 +46,14 @@ def _common(a, b, out, scales, layout, outs):
     return _mnk(a, b, layout)
 
 
+@functools.lru_cache(maxsize=None)
+def _arch(index):
+    return torch.cuda.get_device_properties(index).gcnArchName.split(":")[0]
+
+
 def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
     """``out`` = the product of the scaled ``op(a)`` and ``op(b)``."""
-    m, n, _ = _common(a, b, out, (a_scale_inv, b_scale_inv), layout, {torch.bfloat16, torch.float16})
+    m, n, k = _common(a, b, out, (a_scale_inv, b_scale_inv), layout, {torch.bfloat16, torch.float16})
     if a.dtype != b.dtype:
         raise ValueError(
             f"a and b are of one FP8 format, not {a.dtype} and {b.dtype}: CK computes one of each wrong"
@@ -58,6 +67,14 @@ def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
     trans_a, trans_b = _TRANS[layout]
     lhs, rhs, lhs_scale, rhs_scale, trans_lhs, trans_rhs = a, b, a_scale_inv, b_scale_inv, trans_a, trans_b
     product = torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8(
-        lhs, rhs, lhs_scale, rhs_scale, trans_lhs, trans_rhs, out.dtype, "TENSORWISE"
+        lhs,
+        rhs,
+        lhs_scale,
+        rhs_scale,
+        trans_lhs,
+        trans_rhs,
+        out.dtype,
+        "TENSORWISE",
+        tile(_arch(a.device.index), n, k),
     )
     out.copy_(product)

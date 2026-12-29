@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <string>
 
 namespace primus_turbo {
 
@@ -30,6 +31,9 @@ struct CKGemmFP8Params {
     int32_t k = 0;
 
     hipStream_t stream = nullptr;
+
+    // The tile configuration to run, chosen by the caller (ck_gemm_kernel_instance_factory.cu).
+    std::string tile;
 };
 
 } // namespace primus_turbo

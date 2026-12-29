@@ -19,6 +19,7 @@ contract: >-
   outside this; the shapes CK computes wrong are refused by supports.
 entry: src/entry.py:run
 supports: src/supports.py:supports
+explain: src/tiles.py:explain
 takes:
   out: [bf16, fp16]
 requires: [ck]
@@ -28,14 +29,15 @@ benchmarks: [benchmark/bench.py]
 common_deps: [hip/ck_gemm]
 description: >-
   Composable Kernel's FP8 GEMM with tensorwise scales, as a Cell: the CK backend of turbo.ops.gemm_fp8 runs it
-  (dispatch/gemm/policies). It builds nothing: it calls the launcher the package compiles at install, and needs a
-  package built with CK (requires).
+  (dispatch/gemm/policies). It builds nothing: it chooses the tile configuration of the shape (src/tiles.py) and calls
+  the launcher the package compiles at install with it, and needs a package built with CK (requires).
 provenance:
   kind: migrated
   upstream: Primus-Turbo
   upstream_revision: 5f8365cc
   upstream_paths: [primus_turbo/kernels/gemm/libraries/ck.py]
   changes: >-
-    the tensorwise part of the library backend GEMMFP8CKBackend becomes a Cell of the harness gemm_fp8_tensorwise:
-    its forms are the manifest's takes, its admission (the limits measured on gfx942 and gfx950) supports; the
-    launcher and its arguments are unchanged, and its result is copied into the out the harness gives.
+    the tensorwise part of the library backend GEMMFP8CKBackend becomes a Cell of the harness gemm_fp8_tensorwise: its
+    forms are the manifest's takes, its admission (the limits measured on gfx942 and gfx950) supports; the launcher is
+    unchanged but for the tile configuration, which the Cell chooses by the rule the launcher had (src/tiles.py), and
+    its result is copied into the out the harness gives.

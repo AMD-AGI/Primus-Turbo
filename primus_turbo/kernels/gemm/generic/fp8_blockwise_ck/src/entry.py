@@ -8,10 +8,15 @@
 dispatch/gemm/contracts/gemm_fp8_blockwise.py. The kernels are CK's: this calls the launcher the package builds at install with CK, which
 the PyTorch extension registers, and copies its result into ``out``."""
 
+import functools
+
 import torch
 
 _TRANS = {"NT": (False, True), "NN": (False, False), "TN": (True, False)}
 _FP8 = {torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz}
+# The tile configuration of the component hip/ck_gemm (ck_gemm_kernel_instance_factory.cu) per architecture: one
+# for every shape.
+_TILE = {"gfx942": "128x128x128_32x32x32_2x2x1", "gfx950": "128x128x128_16x16x128_1x4x1"}
 
 
 def _mnk(a, b, layout):
@@ -42,6 +47,11 @@ def _common(a, b, out, scales, layout, outs):
     return _mnk(a, b, layout)
 
 
+@functools.lru_cache(maxsize=None)
+def _arch(index):
+    return torch.cuda.get_device_properties(index).gcnArchName.split(":")[0]
+
+
 def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
     """``out`` = the product of the scaled ``op(a)`` and ``op(b)``."""
     m, n, _ = _common(a, b, out, (a_scale_inv, b_scale_inv), layout, {torch.bfloat16, torch.float16})
@@ -60,6 +70,14 @@ def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
     trans_a, trans_b = _TRANS[layout]
     lhs, rhs, lhs_scale, rhs_scale, trans_lhs, trans_rhs = a, b, a_scale_inv, b_scale_inv, trans_a, trans_b
     product = torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8(
-        lhs, rhs, lhs_scale, rhs_scale, trans_lhs, trans_rhs, out.dtype, "BLOCKWISE"
+        lhs,
+        rhs,
+        lhs_scale,
+        rhs_scale,
+        trans_lhs,
+        trans_rhs,
+        out.dtype,
+        "BLOCKWISE",
+        _TILE[_arch(a.device.index)],
     )
     out.copy_(product)

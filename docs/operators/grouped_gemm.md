@@ -44,8 +44,7 @@ b = torch.randn(G, N, K, device="cuda", dtype=torch.bfloat16, requires_grad=True
 c = turbo.ops.grouped_gemm(a, b, group_lens, trans_b=True)   # [128, 256]
 ```
 
-`schedule="static"` is the only schedule: `"work_steal"` (CK's work-stealing kernels) is not a Kernel Cell and raises
-`ValueError`. `num_cu` is a hint to the kernel: how many compute units a launch
+`schedule="static"` is the only schedule: another one, such as `"work_steal"`, raises `ValueError`. `num_cu` is a hint to the kernel: how many compute units a launch
 uses is the kernel's own business, and one that has no such limit ignores it.
 
 ### FP8

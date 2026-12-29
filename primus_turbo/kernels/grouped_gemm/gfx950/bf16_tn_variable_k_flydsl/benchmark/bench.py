@@ -11,7 +11,8 @@
 One GPU (gfx950). For each shape and precision the Cell is checked against the reference on every split, then
 timed on ragged groups in one interleaved run with the baselines:
 
-  ck                  Composable Kernel, the fallback of the public op, with the copy into ``out`` it needs
+  ck                  the Cell grouped_gemm/generic/bf16_variable_k_ck (Composable Kernel, the fallback of the public
+                      op), with the copy into ``out`` it needs
   hipblaslt           hipBLASLt, one call per group, with the copy into ``out`` it needs
 
 ``--record`` appends a validate and a bench record per shape to the Cell's results.jsonl.
@@ -20,6 +21,7 @@ timed on ragged groups in one interleaved run with the baselines:
 import primus_turbo.pytorch  # noqa: F401  registers the ops of the baselines
 from primus_turbo.dispatch.grouped_gemm.contracts import _baselines
 from primus_turbo.kernels import _bench
+from primus_turbo.kernels.grouped_gemm.generic.bf16_variable_k_ck.src.entry import run as ck
 
 PRECISIONS = ("bf16", "fp16")
 SHAPES = [  # (g, m, n, k)
@@ -35,7 +37,7 @@ SHAPES = [  # (g, m, n, k)
 
 FORM_SHAPES = SHAPES[4:]  # transposed, and on a part of the CUs
 
-BASELINES = {"ck": _baselines.ck_variable_k, "hipblaslt": _baselines.hipblaslt_variable_k}
+BASELINES = {"ck": ck, "hipblaslt": _baselines.hipblaslt_variable_k}
 
 BASELINE_MAY_FAIL = ("padded",)
 

@@ -232,8 +232,8 @@ def grouped_gemm(
         trans_b (bool): If True, treat each b[g] as transposed.
         num_cu (int | None): A hint to the kernel to use at most this many CUs; one without such a limit
             ignores it. None = default.
-        schedule (str): Persistent-loop scheduling: ``"static"`` only. ``"work_steal"`` (CK's
-            work-stealing kernels) is not supported: it is not a Kernel Cell, and raises ``ValueError``.
+        schedule (str): Persistent-loop scheduling: ``"static"`` only. Another one, such as
+            ``"work_steal"``, raises ``ValueError``.
         fuse_bgrad_accum_pattern (str | None): Enables fusing the weight-gradient
             accumulation into the wgrad GEMM epilogue, so backward writes
             ``b.main_grad`` directly instead of returning a gradient the framework

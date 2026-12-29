@@ -16,8 +16,8 @@ Code shared across Primus-Turbo. Two kinds of things live here:
 | `flydsl/prims` | Device-side primitives for FlyDSL kernels: clock and spin timeout, casts, memory fence and L2 invalidate, atomics, global and LDS load/store through element pointers, integer division helpers, wave-level DPP reductions and lane reads, wait counters and the LDS barrier |
 | `flydsl/quantization` | The FlyDSL quantizers whose outputs are the operands of the MXFP8 and MXFP4 GEMMs, dense and per expert; gfx1250/ holds the ones of MI455X |
 | `hip/base` | Basics every HIP kernel source needs: the GPU architecture of the build and of the current device (arch.h), the check and error macros (macros.h) and the host / device function qualifiers (platform.h) |
-| `hip/ck_gemm` | The FP8 GEMM of the Composable Kernel (ck_tile): tile configurations, instance selection per shape and launch, for gfx942 and gfx950 (ck_gemm.h, ck_gemm_fp8_run) |
-| `hip/ck_grouped_gemm` | The grouped GEMM of the Composable Kernel (ck_tile), bf16 / fp16 and FP8, with groups along M and with a variable K, and its work-stealing kernel (ck_grouped_gemm.h) |
+| `hip/ck_gemm` | The FP8 GEMM of the Composable Kernel (ck_tile): tile configurations, the instance of a tile by name and launch, for gfx942 and gfx950 (ck_gemm.h, ck_gemm_fp8_run); which tile a shape runs is the Cell's |
+| `hip/ck_grouped_gemm` | The grouped GEMM of the Composable Kernel (ck_tile), bf16 / fp16 and FP8, with groups along M and with a variable K: tile configurations, the instance of a tile by name and launch (ck_grouped_gemm.h); which tile a shape runs is the Cell's |
 | `hip/device` | Device-side instruction wrappers for hand-written MFMA kernels: buffer resource descriptors and global / LDS loads with wait counters (memory.cuh), the MFMA instructions (mfma.cuh), and pinned VGPR / AGPR access (register.cuh) |
 | `hip/dtype` | The scalar types of HIP kernels: FP8 E4M3 / E5M2 / E8M0, FP4, and the fp16 / bf16 aliases, with their conversions |
 | `hip/group_offsets` | The offset of each group from the group lengths, computed on the device (group_offsets.h) |

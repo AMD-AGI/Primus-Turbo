@@ -4,10 +4,11 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Baselines the grouped-GEMM benchmarks share: the other backends of ``turbo.ops.grouped_gemm`` with the kernel
-signatures of the harnesses, and, for MXFP8, which no other backend runs, the same product in bf16.
+"""Baselines the grouped-GEMM benchmarks share: hipBLASLt, the backend of ``turbo.ops.grouped_gemm`` that is no Cell,
+with the kernel signatures of the harnesses, and, for MXFP8, which no other backend runs, the same product in bf16. A
+backend that is a Cell is a baseline through its entry, which the benchmark imports.
 
-The backends allocate their result, so the baseline has the copy into ``out`` that the public op does not need.
+hipBLASLt allocates its result, so the baseline has the copy into ``out`` that the public op does not need.
 """
 
 import torch
@@ -35,15 +36,6 @@ def _lens(offs):
     return _last[1]
 
 
-def ck(trans_b):
-    """Composable Kernel, grouped-M (``grouped_gemm``). Not on gfx1250, which CK has no kernels for."""
-
-    def run(a, b, offs, out):
-        out.copy_(_ops().ck_grouped_gemm(a, b, _lens(offs), offs, False, trans_b, 0, False, None, 0))
-
-    return run
-
-
 def hipblaslt(trans_b):
     """hipBLASLt, one call per group, which reads the lengths on the host (``grouped_gemm``)."""
 
@@ -51,11 +43,6 @@ def hipblaslt(trans_b):
         out.copy_(_ops().hipblaslt_grouped_gemm(a, b, _lens(offs), offs, False, trans_b, False))
 
     return run
-
-
-def ck_variable_k(a, b, offs, lens, out):
-    """Composable Kernel (``grouped_gemm_variable_k``)."""
-    out.copy_(_ops().ck_grouped_gemm_variable_k(a, b, lens, offs, True, False, 0, False, None, 0))
 
 
 def hipblaslt_variable_k(a, b, offs, lens, out):

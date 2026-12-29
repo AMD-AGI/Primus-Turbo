@@ -21,6 +21,7 @@ contract: >-
   supports.
 entry: src/entry.py:run
 supports: src/supports.py:supports
+explain: src/tiles.py:explain
 takes:
   out: [bf16, fp16]
   trans_c: [false, true]
@@ -33,7 +34,8 @@ common_deps: [hip/ck_grouped_gemm]
 description: >-
   Composable Kernel's variable-K (the weight gradient) GEMM of FP8 operands with one scale per output row and per
   output column, as a Cell: the CK backend of the grouped GEMM runs it (dispatch/grouped_gemm/policies). It builds
-  nothing: it calls the launcher the package compiles at install, and needs a package built with CK (requires).
+  nothing: it chooses the tile configuration of the shape (src/tiles.py) and calls the launcher the package compiles
+  at install with it, and needs a package built with CK (requires).
 provenance:
   kind: migrated
   upstream: Primus-Turbo
@@ -41,5 +43,5 @@ provenance:
   upstream_paths: [primus_turbo/kernels/grouped_gemm/libraries/ck.py]
   changes: >-
     the FP8 library backend of Composable Kernel, scaled per row, becomes a Cell of the harness
-    grouped_gemm_fp8_rowwise_variable_k: its forms are the manifest's takes, its admission the manifest; the
-    launcher and its arguments are unchanged.
+    grouped_gemm_fp8_rowwise_variable_k: its forms are the manifest's takes, its admission the manifest; the launcher
+    is unchanged but for the tile configuration, which the Cell chooses by the rule the launcher had (src/tiles.py).

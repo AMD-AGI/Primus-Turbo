@@ -8,7 +8,11 @@
 dispatch/grouped_gemm/contracts/grouped_gemm_variable_k.py. The kernels are Composable Kernel's: this calls the launcher the package builds at install,
 which the PyTorch extension registers."""
 
+import functools
+
 import torch
+
+from .tiles import tile
 
 _DTYPES = (torch.bfloat16, torch.float16)
 
@@ -48,11 +52,15 @@ def _check(a, b, group_offs, group_lens, out, trans_c, outs):
     _offsets(group_offs, g, a.device)
 
 
+@functools.lru_cache(maxsize=None)
+def _arch(index):
+    return torch.cuda.get_device_properties(index).gcnArchName.split(":")[0]
+
+
 def run(a, b, group_offs, group_lens, out, *, cap_cu=0):
     """``out[i] = a[rows of i].T @ b[rows of i]``."""
     _check(a, b, group_offs, group_lens, out, False, (a.dtype,))
     ops = torch.ops.primus_turbo_cpp_extension
-    product = ops.ck_grouped_gemm_variable_k(
-        a, b, group_lens, group_offs, True, False, int(cap_cu), False, None, 0
-    )
+    config = tile(_arch(a.device.index), b.shape[1])
+    product = ops.ck_grouped_gemm_variable_k(a, b, group_lens, group_offs, True, False, config, int(cap_cu))
     out.copy_(product)

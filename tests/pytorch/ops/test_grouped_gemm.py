@@ -385,7 +385,7 @@ def test_grouped_gemm_empty_groups_match_reference(group_lens_list, trans_b, bac
 # ---------------------------------------------------------------------------
 # The work-stealing schedule
 #
-# CK's work-stealing kernels are not a Kernel Cell: ``schedule="work_steal"`` is refused, by name.
+# There is no work-stealing kernel: ``schedule="work_steal"`` is refused, by name.
 # ---------------------------------------------------------------------------
 
 

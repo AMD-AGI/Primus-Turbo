@@ -8,17 +8,19 @@
 
     python -m primus_turbo.kernels bench gemm/gfx950/fp8_rowwise_persistent_triton [--record] [--layout NT]
 
-Baseline: the production CK FP8 GEMM. Its binding allocates its result; the copy into the output is part
-of what is timed for it and not for the Cell. CK takes no k off a multiple of 32: there the Cell is timed alone.
+Baseline: the production CK FP8 GEMM, the Cell gemm/generic/fp8_rowwise_ck. It copies the result its binding
+allocates into the output; the copy is part of what is timed for it and not for this Cell. CK takes no k off a
+multiple of 32: there the Cell is timed alone.
 Every kernel is checked against the harness reference first and only timed when it passes. Needs one
 gfx950 GPU that nothing else uses. ``--record`` appends a validate and a bench record per shape, layout
 and precision to the Cell's results.jsonl.
 """
 
-import torch
+import functools
 
 import primus_turbo.pytorch  # noqa: F401  loads the extension that provides the baselines
 from primus_turbo.kernels import _bench
+from primus_turbo.kernels.gemm.generic.fp8_rowwise_ck.src.entry import run as ck_rowwise
 
 PRECISIONS = ("fp8_e4m3",)  # timed; the others are checked on the shapes the harness requires
 CHECK_ONLY_PRECISIONS = ("fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
@@ -32,7 +34,6 @@ SHAPES = [  # (m, n, k)
     (256, 256, 256),  # small: launch overhead dominates
     (1000, 3000, 500),  # no dimension a multiple of a tile
 ]
-_TRANS = {"NT": (False, True), "NN": (False, False), "TN": (True, False), "TT": (True, True)}
 
 
 def baselines(layout, shape):
@@ -40,13 +41,7 @@ def baselines(layout, shape):
         return {}
     if layout == "TT":  # no production FP8 GEMM takes it: the Cell is timed alone
         return {}
-    trans_a, trans_b = _TRANS[layout]
-    ops = torch.ops.primus_turbo_cpp_extension
-
-    def production_ck(a, a_scale_inv, b, b_scale_inv, out):
-        out.copy_(ops.ck_gemm_fp8(a, b, a_scale_inv, b_scale_inv, trans_a, trans_b, out.dtype, "ROWWISE"))
-
-    return {"production_ck_plus_copy": production_ck}
+    return {"production_ck_plus_copy": functools.partial(ck_rowwise, layout=layout)}
 
 
 if __name__ == "__main__":

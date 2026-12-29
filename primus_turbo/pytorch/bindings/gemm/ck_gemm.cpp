@@ -17,7 +17,8 @@ template <typename AType, typename BType, typename CType, typename ACCType>
 inline CKGemmFP8Params<AType, BType, CType, ACCType>
 make_ck_gemm_fp8_params(const at::Tensor &a, const at::Tensor &b, at::Tensor &c,
                         const at::Tensor &a_scales, const at::Tensor &b_scales, bool transA,
-                        bool transB, int32_t m, int32_t n, int32_t k, hipStream_t stream) {
+                        bool transB, int32_t m, int32_t n, int32_t k, hipStream_t stream,
+                        const std::string &tile) {
     CKGemmFP8Params<AType, BType, CType, ACCType> params;
     params.a_ptr  = reinterpret_cast<const AType *>(a.data_ptr());
     params.b_ptr  = reinterpret_cast<const BType *>(b.data_ptr());
@@ -30,12 +31,13 @@ make_ck_gemm_fp8_params(const at::Tensor &a, const at::Tensor &b, at::Tensor &c,
     params.n      = n;
     params.k      = k;
     params.stream = stream;
+    params.tile   = tile;
     return params;
 }
 
 at::Tensor ck_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::Tensor &b_scales,
                        const bool transA, const bool transB, at::ScalarType out_dtype,
-                       const std::string &granularity) {
+                       const std::string &granularity, const std::string &tile) {
 
     // Check
     PRIMUS_TURBO_CHECK(is_8bit_floating_point_dtype(a.scalar_type()));
@@ -91,7 +93,7 @@ at::Tensor ck_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::T
                     static_cast<const BType *>(b.data_ptr()), static_cast<CType *>(c.data_ptr()),
                     static_cast<const float *>(aq_tensor.data_ptr()),
                     static_cast<const float *>(bq_tensor.data_ptr()), transA, transB, m, n, k,
-                    stream);
+                    stream, tile);
                 if (granularity == "TENSORWISE")
                     ck_gemm_fp8_impl<AType, BType, CType, float, ck_tile::QuantType::TensorQuant>(
                         params);
@@ -109,7 +111,7 @@ at::Tensor ck_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::T
 
 at::Tensor ck_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::Tensor &b_scales,
                        const bool transA, const bool transB, at::ScalarType out_dtype,
-                       const std::string &granularity) {
+                       const std::string &granularity, const std::string &tile) {
     PRIMUS_TURBO_ERROR("ck_gemm_fp8 is unavailable: CK backend not built (disabled via "
                        "PRIMUS_TURBO_BUILD_CK, or unsupported on gfx1250). "
                        "Rebuild on a supported architecture with PRIMUS_TURBO_BUILD_CK=1.");

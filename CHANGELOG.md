@@ -47,6 +47,13 @@ The entries after this section are of `main`; the operators of the branch are in
     - `grouped_gemm_variable_k_impl` and `grouped_gemm_variable_k_accum_impl`: those, and `trans_b`;
     - `grouped_gemm_fp8_impl`: `default_backend`, `maybe_pre_sync`, `n_real`;
     - `grouped_gemm_fp8_variable_k_impl` and `grouped_gemm_fp8_variable_k_accum_impl`: those, and `m_real`.
+  - The Composable Kernel ops of the extension take the tile configuration to run, by name, which the calling Cell
+    chooses (its `src/tiles.py`) and no longer the launcher: `ck_gemm_fp8(..., granularity, tile)`,
+    `ck_grouped_gemm(..., transA, transB, tile, num_cu=None)` and `ck_grouped_gemm_variable_k` alike,
+    `ck_grouped_gemm_fp8(..., granularity, tile, num_cu)` and `ck_grouped_gemm_fp8_variable_k` alike. The JAX
+    binding keeps the choice it had. `ck_grouped_gemm` and `ck_grouped_gemm_variable_k` no longer take `work_steal`,
+    `ws_counter` and `ws_local_per_xcd`: CK's work-stealing kernel is gone, which nothing ran since
+    `schedule="work_steal"` raises, with `primus_turbo.common.hip.ck_grouped_gemm.work_steal`.
   - `Float4QuantConfig.use_contention_aware_launch` is gone.
   - `AutoKernelDispatcher`, `KernelBackend`, `TuneCache` and `BackendEntry` are no longer in
     `primus_turbo.pytorch.core.backend`: they are internals of `primus_turbo.dispatch`.

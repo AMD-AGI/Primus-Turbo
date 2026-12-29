@@ -21,7 +21,7 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
           "ScalarType out_dtype, bool transA, bool transB, bool transC, str granularity,"
           "float beta=0.0, Tensor(a!)? out=None) -> Tensor");
     m.def("ck_gemm_fp8(Tensor a, Tensor b, Tensor a_scales, Tensor b_scales, bool transA,"
-          "bool transB, ScalarType out_dtype, str granularity) -> Tensor");
+          "bool transB, ScalarType out_dtype, str granularity, str tile) -> Tensor");
 
     // ********* Quantization *********
     m.def("quantize_fp8_tensorwise(Tensor input, ScalarType dest_dtype, Tensor? scale_opt=None, "
@@ -105,17 +105,15 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
 
     // ********* Grouped Gemm *********
     m.def("ck_grouped_gemm(Tensor a, Tensor b, Tensor group_lens, Tensor group_offs, bool transA, "
-          "bool transB, int? num_cu=None, bool work_steal=False, Tensor? ws_counter=None, "
-          "int ws_local_per_xcd=0) -> Tensor");
+          "bool transB, str tile, int? num_cu=None) -> Tensor");
     m.def("ck_grouped_gemm_variable_k(Tensor a, Tensor b, Tensor group_lens, Tensor group_offs, "
-          "bool transA, bool transB, int? num_cu=None, bool work_steal=False, "
-          "Tensor? ws_counter=None, int ws_local_per_xcd=0) -> Tensor");
+          "bool transA, bool transB, str tile, int? num_cu=None) -> Tensor");
     m.def("ck_grouped_gemm_fp8(Tensor a, Tensor b, Tensor a_scales, Tensor b_scales, "
           "Tensor group_lens, Tensor group_offs, bool transA, bool transB, "
-          "ScalarType out_dtype, str granularity, int? num_cu) -> Tensor");
+          "ScalarType out_dtype, str granularity, str tile, int? num_cu) -> Tensor");
     m.def("ck_grouped_gemm_fp8_variable_k(Tensor a, Tensor b, Tensor a_scales, Tensor b_scales, "
           "Tensor group_lens, Tensor group_offs, bool transA, bool transB, "
-          "ScalarType out_dtype, str granularity, int? num_cu) -> Tensor");
+          "ScalarType out_dtype, str granularity, str tile, int? num_cu) -> Tensor");
     m.def("hipblaslt_grouped_gemm(Tensor a, Tensor b, Tensor group_lens, Tensor group_offs, "
           "bool transA, bool transB, bool pre_sync,"
           "float beta=0.0, Tensor(a!)? out=None) -> Tensor");

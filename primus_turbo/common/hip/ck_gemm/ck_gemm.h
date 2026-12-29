@@ -4,9 +4,9 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// One FP8 GEMM on the Composable Kernel (ck_tile) quantized GEMM: select the instance for the
-// shape, fill its arguments, launch it. The production backend calls it from ck_gemm_fp8.cu,
-// beside this file.
+// One FP8 GEMM on the Composable Kernel (ck_tile) quantized GEMM: take the instance of the tile
+// the caller names, fill its arguments, launch it. The production backend calls it from
+// ck_gemm_fp8.cu, beside this file.
 #pragma once
 
 #include <memory>
@@ -48,13 +48,13 @@ void ck_gemm_fp8_run(const CKGemmFP8Params<ADataType, BDataType, CDataType, AccD
     std::unique_ptr<CKGemmRunnerInterFace> runner;
     if (!params.transA && !params.transB) { // NN
         runner = get_ck_gemm_instance<ADataType, BDataType, CDataType, AccDataType, RowMajor,
-                                      RowMajor, RowMajor, QuantMode>(params.m, params.n, params.k);
+                                      RowMajor, RowMajor, QuantMode>(params.tile);
     } else if (!params.transA && params.transB) { // NT
         runner = get_ck_gemm_instance<ADataType, BDataType, CDataType, AccDataType, RowMajor,
-                                      ColMajor, RowMajor, QuantMode>(params.m, params.n, params.k);
+                                      ColMajor, RowMajor, QuantMode>(params.tile);
     } else if (params.transA && !params.transB) { // TN
         runner = get_ck_gemm_instance<ADataType, BDataType, CDataType, AccDataType, ColMajor,
-                                      RowMajor, RowMajor, QuantMode>(params.m, params.n, params.k);
+                                      RowMajor, RowMajor, QuantMode>(params.tile);
     } else {
         PRIMUS_TURBO_CHECK(false, "CK Gemm only support NN, TN and NT");
     }
