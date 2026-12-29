@@ -81,7 +81,7 @@ class GroupedGEMMFP4TritonBackend(KernelBackend):
         if granularity == ScalingGranularity.MX_BLOCKWISE:
             supported &= not is_gfx942()
         supported &= a.dtype == float4_e2m1fn_x2 and b.dtype == float4_e2m1fn_x2
-        supported &= out_dtype in (torch.float16, torch.bfloat16)
+        supported &= out_dtype in (torch.float16, torch.bfloat16, torch.float32)
         # NT only: the kernel infers the contraction from the packed last dim.
         supported &= trans_b and not trans_a
         return supported
@@ -975,7 +975,8 @@ def grouped_gemm_fp4_impl_meta(
     assert out_dtype in (
         torch.float16,
         torch.bfloat16,
-    ), f"out_dtype must be float16 or bfloat16, got {out_dtype}"
+        torch.float32,
+    ), f"out_dtype must be float16, bfloat16 or float32, got {out_dtype}"
     assert trans_a == False, "Only trans_a=False is supported."
 
     # MX over-allocates to the padded input rows; group_offs_out maps each group

@@ -24,6 +24,7 @@ import torch
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
     MXFP4_BLOCK_SIZE,
+    MXFP4_PADDING_ALIGN_SIZE,
     Float4QuantConfig,
     ScalingGranularity,
     ScalingRecipe,
@@ -33,7 +34,6 @@ from primus_turbo.pytorch.core.low_precision import (
 from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensor,
     QuantizedTensorPair,
-    check_quantized_tensor,
 )
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp4_impl import (
     grouped_gemm_fp4_impl,
@@ -99,6 +99,41 @@ def _bgrad_grouped_gemm_fp4_impl_wrapper(
     return _get_dummy_wgrad(out.shape, out_dtype)
 
 
+def _check_quantized_operand(
+    quantized: QuantizedTensor, config: Float4QuantConfig, axis: int, scaling_recipe: ScalingRecipe
+) -> None:
+    """Hold an operand quantized elsewhere to what the GEMMs read, not to how it was quantized.
+
+    The GEMMs read E2M1 codes with one E8M0 scale per 32 elements along ``axis``, unshuffled and
+    zero-padded to a multiple of 128 there (they contract in steps of 128 and would drop a shorter
+    tail), and the RHT cancels only between contracted operands that both carry it, so those must
+    match the op's own ``scaling_recipe``. How the scales were chosen leaves that layout as it is: 2-D blocks
+    or 1 x 32 (as inference engines store MoE weights), stochastic or nearest rounding, any
+    ``scale_rounding_mode``. So those are not compared, and the operand is used as it comes.
+    """
+    assert quantized.granularity == config.granularity, (
+        f"QuantizedTensor granularity {quantized.granularity} does not match config "
+        f"granularity {config.granularity}"
+    )
+    assert quantized.block_size == config.block_size, (
+        f"QuantizedTensor block_size {quantized.block_size} does not match config "
+        f"block_size {config.block_size}"
+    )
+    assert quantized.quantized_axis == axis % quantized.qdata.ndim, (
+        f"QuantizedTensor quantized_axis {quantized.quantized_axis} does not match axis={axis}"
+    )
+    assert quantized.qdata.shape[-1] * 2 % MXFP4_PADDING_ALIGN_SIZE == 0, (
+        f"QuantizedTensor contraction ({quantized.qdata.shape[-1] * 2} packed elements) must be zero-padded "
+        f"to a multiple of {MXFP4_PADDING_ALIGN_SIZE}"
+    )
+    ignored = dict(use_2d_block=False, use_sr=False)
+    recipe = quantized.scaling_recipe
+    assert recipe is not None and recipe._replace(**ignored) == scaling_recipe._replace(**ignored), (
+        f"QuantizedTensor scaling_recipe {recipe} does not match {scaling_recipe} in use_rht, "
+        "shuffle_scale or shuffle_out"
+    )
+
+
 class FP4GroupedGemmMXFunc(torch.autograd.Function):
     """MXFP4 grouped GEMM autograd (MX_BLOCKWISE, NT-only, Triton backend)."""
 
@@ -116,12 +151,19 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
         config: Float4QuantConfig,
         num_cu: int | None,
         fuse_bgrad_accum_pattern: Union[None, str] = None,
+        needs_backward: bool = True,
     ):
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
         assert config.granularity == ScalingGranularity.MX_BLOCKWISE
         assert a.ndim == 2 and b.ndim == 3
-        assert out_dtype in (torch.float16, torch.bfloat16)
+        assert out_dtype in (torch.float16, torch.bfloat16, torch.float32)
+        # The backward quantizes the gradient from 16 bits and its GEMMs store 16 bits, so the
+        # gradients of an FP32 output come back in the inputs' dtype.
+        grad_dtype = torch.promote_types(a.dtype, b.dtype) if out_dtype == torch.float32 else out_dtype
+        assert grad_dtype in (torch.float16, torch.bfloat16), (
+            f"An FP32 output takes float16 or bfloat16 inputs of one dtype, got {a.dtype} and {b.dtype}."
+        )
         assert trans_b, "MXFP4 grouped GEMM only supports trans_b=True (NT layout)."
         assert not config.use_preshuffle, "Triton MXFP4 grouped GEMM does not use preshuffle."
         supported, reason = check_mxfp4_support()
@@ -156,10 +198,14 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
             )
         else:
             quantized_a = a
-            check_quantized_tensor(quantized_a, config, axis=-1, scaling_recipe=a_scaling_recipe)
+            _check_quantized_operand(quantized_a, config, axis=-1, scaling_recipe=a_scaling_recipe)
             a_row, a_row_scale = quantized_a.qdata, quantized_a.scale_inv
             group_offs_padded_rowwise = quantized_a.group_offs
-            if a_t is None:
+            if a_t is not None:
+                assert isinstance(a_t, QuantizedTensor)
+                _check_quantized_operand(a_t, config, axis=-2, scaling_recipe=a_t_scaling_recipe)
+                a_col, a_col_scale = a_t.qdata, a_t.scale_inv
+            elif needs_backward:
                 quantized_a_t = QuantizedTensor.quantize(
                     quantized_a.dequantize(),
                     quantized_a.real_dtype,
@@ -170,11 +216,7 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
                     group_lens=group_lens,
                     scale_rounding_mode=config.scale_rounding_mode,
                 )
-            else:
-                assert isinstance(a_t, QuantizedTensor)
-                quantized_a_t = a_t
-                check_quantized_tensor(quantized_a_t, config, axis=-2, scaling_recipe=a_t_scaling_recipe)
-            a_col, a_col_scale = quantized_a_t.qdata, quantized_a_t.scale_inv
+                a_col, a_col_scale = quantized_a_t.qdata, quantized_a_t.scale_inv
 
         # --- B: 3D weight (G, N, K). row-wise (rht=F) is the fwd operand; col-wise
         b_scaling_recipe = ScalingRecipe(use_2d_block=True)
@@ -191,9 +233,14 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
             )
         else:
             quantized_b = b
-            check_quantized_tensor(quantized_b, config, axis=-1, scaling_recipe=b_scaling_recipe)
+            _check_quantized_operand(quantized_b, config, axis=-1, scaling_recipe=b_scaling_recipe)
+            b_row, b_row_scale = quantized_b.qdata, quantized_b.scale_inv
 
-            if b_t is None:
+            if b_t is not None:
+                assert isinstance(b_t, QuantizedTensor)
+                _check_quantized_operand(b_t, config, axis=-2, scaling_recipe=b_t_scaling_recipe)
+                b_col, b_col_scale = b_t.qdata, b_t.scale_inv
+            elif needs_backward:
                 quantized_b_t = QuantizedTensor.quantize(
                     quantized_b.dequantize(),
                     quantized_b.real_dtype,
@@ -203,13 +250,7 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
                     scaling_recipe=b_t_scaling_recipe,
                     scale_rounding_mode=config.scale_rounding_mode,
                 )
-            else:
-                assert isinstance(b_t, QuantizedTensor)
-                quantized_b_t = b_t
-                check_quantized_tensor(quantized_b_t, config, axis=-2, scaling_recipe=b_t_scaling_recipe)
-
-            b_row, b_row_scale = quantized_b.qdata, quantized_b.scale_inv
-            b_col, b_col_scale = quantized_b_t.qdata, quantized_b_t.scale_inv
+                b_col, b_col_scale = quantized_b_t.qdata, quantized_b_t.scale_inv
 
         total_m = int(a.size(0))
         out = grouped_gemm_fp4_impl(
@@ -224,15 +265,17 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
             out_dtype=out_dtype,
             granularity=ScalingGranularity.MX_BLOCKWISE.value,
             num_cu=num_cu,
-            default_backend=BackendType.FLYDSL.value,
+            # FlyDSL stores 16 bits only
+            default_backend=(BackendType.TRITON if out_dtype == torch.float32 else BackendType.FLYDSL).value,
             group_offs_out=group_offs,
         )
         out = out[:total_m]
 
-        ctx.save_for_backward(a_col, a_col_scale, b_col, b_col_scale, group_lens, group_offs)
+        if needs_backward:
+            ctx.save_for_backward(a_col, a_col_scale, b_col, b_col_scale, group_lens, group_offs)
         ctx.total_m = total_m
         ctx.config = config
-        ctx.out_dtype = out_dtype
+        ctx.grad_dtype = grad_dtype
         ctx.num_cu = num_cu
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
@@ -240,6 +283,8 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
+        if grad_out.dtype not in (torch.float16, torch.bfloat16):
+            grad_out = grad_out.to(ctx.grad_dtype)
         grad_out = _ensure_contiguous_grad_out(grad_out)
         a_col, a_col_scale, b_col, b_col_scale, group_lens, group_offs = ctx.saved_tensors
 
@@ -282,7 +327,7 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
             group_offs_padded_rowwise,
             trans_a=False,
             trans_b=True,
-            out_dtype=ctx.out_dtype,
+            out_dtype=ctx.grad_dtype,
             granularity=ScalingGranularity.MX_BLOCKWISE.value,
             num_cu=ctx.num_cu,
             default_backend=BackendType.FLYDSL.value,
@@ -301,7 +346,7 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
             trans_a=False,
             trans_b=True,
             trans_c=False,
-            out_dtype=ctx.out_dtype,
+            out_dtype=ctx.grad_dtype,
             granularity=ScalingGranularity.MX_BLOCKWISE.value,
             num_cu=ctx.num_cu,
             default_backend=BackendType.FLYDSL.value,
@@ -321,6 +366,7 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
             None,  # config
             None,  # num_cu
             None,  # fuse_bgrad_accum_pattern
+            None,  # needs_backward
         )
 
 
@@ -345,6 +391,15 @@ def grouped_gemm_fp4(
 ) -> torch.Tensor:
     """Grouped GEMM with MXFP4 (E2M1) quantization, supporting autograd.
 
+    Pre-quantized operands are used as they come, held only to what the GEMMs read: MX
+    blocks of 32 along the contraction, zero-padded there to a multiple of 128, the RHT on
+    ``a``'s col-wise ``data_t`` and on no other operand, no shuffled layout. Their scales
+    may come from another recipe: ``b`` and its ``data_t`` quantized 1 x 32, as inference
+    engines store MoE weights, rather than in the 32 x 32 blocks the op uses for a
+    high-precision weight; stochastic rounding; any ``scale_rounding_mode``. When no
+    backward follows (grad mode off, or no operand requiring grad), a missing ``data_t`` is
+    not derived.
+
     Args:
         a: Activation [total_m, K] (float16 / bfloat16), grouped along M. Can also
             be a pre-quantized grouped :class:`QuantizedTensor`, or a
@@ -355,7 +410,10 @@ def grouped_gemm_fp4(
         group_lens: Per-group row counts [G] (int64).
         group_offs: Optional per-group offsets [G+1]; derived from group_lens if None.
         trans_b: Must be True (NT).
-        out_dtype: Output dtype (defaults to promote(a, b)).
+        out_dtype: Output dtype (defaults to promote(a, b)): float16 / bfloat16, or float32 for
+            the FP32 accumulators unrounded, which runs on the TRITON backend (FLYDSL stores 16
+            bits). The gradients of a float32 output come back in the dtype of ``a`` and ``b``,
+            which must then both be float16 or both bfloat16.
         config: Float4QuantConfig (MX_BLOCKWISE). use_preshuffle must be False.
         num_cu: Optional cap on compute units for the persistent grid.
         fuse_bgrad_accum_pattern: Enables fusing the weight-gradient accumulation
@@ -395,6 +453,9 @@ def grouped_gemm_fp4(
 
     assert a_data.ndim == 2, "a must be 2D [total_m, K]"
     assert b_data.ndim == 3, "b must be 3D [G, N, K]"
+    needs_backward = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (a_data, b_data, a_data_t, b_data_t)
+    )
 
     if config.granularity == ScalingGranularity.MX_BLOCKWISE:
         return FP4GroupedGemmMXFunc.apply(
@@ -409,5 +470,6 @@ def grouped_gemm_fp4(
             config,
             num_cu,
             fuse_bgrad_accum_pattern,
+            needs_backward,
         )
     raise ValueError(f"Unsupported FP4 ScalingGranularity: {config.granularity}")
