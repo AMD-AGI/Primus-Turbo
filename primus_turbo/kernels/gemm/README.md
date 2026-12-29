@@ -1,8 +1,8 @@
-# Dense GEMM kernels
+# gemm
 
-The kernels that compute `out[m, n] = op(a) @ op(b)` for one pair of matrices, in every operand format. This page is
-for writing one. How a PyTorch call reaches a kernel is in [`pytorch/ops/gemm`](../../pytorch/ops/gemm/README.md), the
-rules for the kernels of every operator in [`kernels/README.md`](../README.md).
+This page is for writing a Cell of `gemm`. How a PyTorch call reaches a Cell is in
+[`pytorch/ops/gemm`](../../pytorch/ops/gemm/README.md), the rules for the Cells of every operator in
+[`kernels/README.md`](../README.md).
 
 ```text
 gemm/<gfx ID>/<cell>/     # a Kernel Cell: manifest.yaml, src/, tests/, benchmark/, results.jsonl
@@ -38,9 +38,8 @@ field of `TAKES` it takes more than the default of (`run(a, b, out, *, layout, w
 `operand_format`; `check` holds the signature of `run` to them. A native Cell has a C symbol per layout, which its own
 `src/bind.py` binds to the entry in the default form.
 
-**Operand formats** are defined once, in [`common/operand_format`](../../common/operand_format/mx.py): `block16`, the
-order gfx1250's MXFP8 GEMMs read and its quantizers write, with the shape of its scales, its alignment, the storage after
-an operand, packing and unpacking.
+**Operand formats** are defined once, in [`common/operand_format`](../../common/operand_format/mx.py): each with the
+shape of its scales, its alignment, the storage after an operand, packing and unpacking.
 
 **Evidence** of a Cell is per architecture: every layout, precision and form it claims, checked on the shapes of the
 contract's `REQUIRED` (in its first form) and `REQUIRED_FORMS` (in the others); `bench` checks them before it times.

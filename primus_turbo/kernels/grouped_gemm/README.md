@@ -1,7 +1,7 @@
-# Grouped GEMM kernels
+# grouped_gemm
 
 The kernels that compute one GEMM per group (expert) in one launch, where the length of each group is
-known on the GPU only. Not here: the dense GEMM ([`gemm/`](../gemm/README.md)), and grouped GEMMs fused
+known on the GPU only. Not here: [`gemm`](../gemm/README.md), and grouped GEMMs fused
 with an activation, with quantization of the output or with communication; each would be an operator
 of its own.
 
@@ -39,8 +39,8 @@ is the harness that judges a Cell. What decides the module:
 
 - **the family**, as above;
 - **the precision.** FP8 operands come with their scales, so their calls have more operands than those of
-  bf16 / fp16; the FP8 contracts are split by the granularity of the scales (per tensor, per row, MXFP8), as the
-  dense GEMM's are;
+  bf16 / fp16; the FP8 contracts are split by the granularity of the scales (per tensor, per row, MXFP8), as `gemm`'s
+  are;
 - **which offsets there are.** bf16 grouped-M has one table; MXFP8 grouped-M reads padded rows and writes tight
   ones, with a table for each; bf16 variable-K has offsets and true lengths.
 
@@ -70,8 +70,8 @@ operator ([`dispatch/_cells.py`](../../dispatch/_cells.py)). A Cell is a candida
 (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`, `FP8:<kernel ID>`), by its directory alone; its
 `results.jsonl` is not read. What a backend runs when nobody asks for anything else is in
 [`dispatch/grouped_gemm/policies/<arch>.py`](../../dispatch/grouped_gemm/policies/__init__.py), data only: making a
-Cell the default is a line there, in a PR of its own. Without auto-tune a call is worded and checked once per kind, as the
-dense GEMM's is (`CellDispatcher.dispatch`). The front end quantizes MXFP8 operands before the call, so it asks first how the Cells that will run read them:
+Cell the default is a line there, in a PR of its own. Without auto-tune a call is worded and checked once per kind, as
+`gemm`'s is (`CellDispatcher.dispatch`). The front end quantizes MXFP8 operands before the call, so it asks first how the Cells that will run read them:
 `mxfp8_operand_format`, `mxfp8_reads_k_blocked` and `adds_mx_into` of `dispatch/grouped_gemm/_fp8.py` answer from the manifest of
 the Cell that the pin or the default names.
 
