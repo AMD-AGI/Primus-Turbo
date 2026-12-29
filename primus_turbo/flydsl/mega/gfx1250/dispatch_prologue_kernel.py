@@ -408,8 +408,9 @@ def _make_dispatch_prologue(
                         )
                         source_offset = source_offset + count_value
                         comm_task_counter = comm_task_counter + 1
-            if thread_index < fx.Int32(num_experts_per_rank):
-                local_expert_idx = thread_index
+            # With replica slots, a rank can have more physical experts than threads.
+            local_expert_idx = thread_index
+            while local_expert_idx < fx.Int32(num_experts_per_rank):
                 expert_pool_base = load_scratch(
                     SCRATCH_POOL_BASE + rank * num_experts_per_rank, local_expert_idx
                 )
@@ -477,6 +478,7 @@ def _make_dispatch_prologue(
                         num_tokens_per_expert_prefix_resource,
                         fx.Int32(num_experts_per_rank),
                     )
+                local_expert_idx = local_expert_idx + fx.Int32(block_threads)
 
         grid_sync(workspace, thread_index, block_index, grid_blocks, rank, "dispatch_prologue/C:table-built")
 
@@ -860,7 +862,9 @@ def dispatch_prologue_flydsl_kernel(symm, topk_idx, topk_weight):
 def launch_run_dispatch_prologue(num_tokens, hidden, w1, group, topk_idx, topk_weights):
     """Activate the symm buffer for ``num_tokens`` rows of ``hidden`` and launch the prologue on it: the prologue
     needs the routing and the shapes, not the tokens, so it can run ahead of the work that makes them."""
-    num_experts_per_rank = w1.shape[0]
+    segs = [w1] if isinstance(w1, torch.Tensor) else list(w1)
+    num_experts_per_rank = sum(s.shape[0] for s in segs)
+    w1 = segs[0]
     symm = get_symm_buffer_for_mega_moe(
         group,
         num_experts=num_experts_per_rank * group.size(),
