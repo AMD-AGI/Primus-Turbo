@@ -11,7 +11,9 @@ M × K and `B` as N × K. The result is written to `out`; a Cell that supports a
 
 ## Test and benchmark a Cell
 
-The GEMM harness checks a chosen Cell for correctness and compares its performance with the baselines:
+The GEMM harness checks a chosen Cell for correctness and compares its performance with the baselines. The baselines
+call the compiled package, so build the checkout in place first (`pip install --no-build-isolation -e .`, see
+[Install](../../../docs/install.md#2-development)):
 
 ```bash
 python -m primus_turbo.kernels list --operator gemm --arch gfx950
