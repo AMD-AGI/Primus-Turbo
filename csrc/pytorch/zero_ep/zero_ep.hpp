@@ -45,13 +45,13 @@ public:
     void wait(int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t sbuf,
               int64_t sgen, at::Tensor &group_lens, at::Tensor &group_offs, at::Tensor &out,
               const at::Tensor &x);
-    int64_t    received_rows(int64_t route_epoch, int64_t rbuf, int64_t rgen);
-    void       permuted_probs(int64_t route_epoch, int64_t rbuf, int64_t rgen, at::Tensor &out);
-    void       combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rbuf, int64_t rgen,
-                            int64_t seq, bool weighted,
-                            const std::optional<at::Tensor> &grad_permuted_probs);
-    void       combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t seq,
-                             at::Tensor &out, const std::optional<at::Tensor> &grad_probs);
+    int64_t received_rows(int64_t route_epoch, int64_t rbuf, int64_t rgen);
+    void    permuted_probs(int64_t route_epoch, int64_t rbuf, int64_t rgen, at::Tensor &out);
+    void    combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rbuf, int64_t rgen,
+                         int64_t seq, bool weighted,
+                         const std::optional<at::Tensor> &grad_permuted_probs);
+    void    combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t seq,
+                          at::Tensor &out, const std::optional<at::Tensor> &grad_probs);
     // Placed transfers and combines (see zero_ep.h).
     void placed_layout(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t chunks,
                        at::Tensor &group_lens, at::Tensor &group_offs, at::Tensor &tiles,
@@ -63,15 +63,15 @@ public:
     void placed_combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rbuf, int64_t rgen,
                              int64_t seq, const at::Tensor &tiles, const at::Tensor &info,
                              const std::optional<at::Tensor> &counters, int64_t target,
-                             const at::Tensor &inv,
+                             const at::Tensor                &inv,
                              const std::optional<at::Tensor> &grad_permuted_probs);
     void placed_combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t seq,
                               at::Tensor &out, bool weighted,
                               const std::optional<at::Tensor> &grad_probs);
-    void       release(const std::vector<int64_t> &routing_buffers,
-                       const std::vector<int64_t> &routing_gens,
-                       const std::vector<int64_t> &staging_buffers,
-                       const std::vector<int64_t> &staging_gens);
+    void release(const std::vector<int64_t> &routing_buffers,
+                 const std::vector<int64_t> &routing_gens,
+                 const std::vector<int64_t> &staging_buffers,
+                 const std::vector<int64_t> &staging_gens);
     at::Tensor overflow_flag() const;
     void       destroy();
 

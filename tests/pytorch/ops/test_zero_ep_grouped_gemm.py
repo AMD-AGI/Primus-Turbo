@@ -159,10 +159,12 @@ def _check_h(failures, tag, w, fwd, x, topk, probs, T_max):
             ref += float(want.norm() ** 2)
             start += n
         if start != int(offs[e + 1]):
-            failures.append(f"{tag}: expert {w.lo + e}: {int(offs[e + 1]) - int(offs[e])} rows, want {start - int(offs[e])}")
+            failures.append(
+                f"{tag}: expert {w.lo + e}: {int(offs[e + 1]) - int(offs[e])} rows, want {start - int(offs[e])}"
+            )
             return
     if not err**0.5 <= _TOL * ref**0.5 + 1e-6:
-        failures.append(f"{tag}: h |err| {err ** 0.5:.4g} vs |ref| {ref ** 0.5:.4g}")
+        failures.append(f"{tag}: h |err| {err**0.5:.4g} vs |ref| {ref**0.5:.4g}")
 
 
 def check_layer(group, pool, failures, E, K, H, Fh, max_tokens, weighted, trans_b, chunks, seed):
@@ -259,7 +261,13 @@ def check_overflow(group, failures, E, K, H, Fh, max_tokens):
     out.float().sum().backward()
     if not zero_ep_overflow_check(group):
         failures.append(f"{tag}: capacity {pool.capacity} did not overflow")
-    for name, t in (("output", out), ("grad x", x.grad), ("grad probs", probs.grad), ("grad w1", w.w1.grad), ("grad w2", w.w2.grad)):
+    for name, t in (
+        ("output", out),
+        ("grad x", x.grad),
+        ("grad probs", probs.grad),
+        ("grad w1", w.w1.grad),
+        ("grad w2", w.w2.grad),
+    ):
         if t is None or not bool((t == 0).all()):
             failures.append(f"{tag}: overflowed {name} is not zero")
     if not pool.idle():
@@ -275,7 +283,9 @@ def run_suite():
     for i, (E, K, H, Fh, max_tokens) in enumerate(shapes):
         pool = ZeroEPPool(group, E, K, H, max_tokens, num_queues=8)
         for weighted in (False, True):
-            check_layer(group, pool, failures, E, K, H, Fh, max_tokens, weighted, True, 8, seed=E + H + weighted)
+            check_layer(
+                group, pool, failures, E, K, H, Fh, max_tokens, weighted, True, 8, seed=E + H + weighted
+            )
         if i == 1:
             check_layer(group, pool, failures, E, K, H, Fh, max_tokens, False, False, 8, seed=5)
             check_layer(group, pool, failures, E, K, H, Fh, max_tokens, True, True, 3, seed=6)
@@ -288,7 +298,9 @@ def run_suite():
     dist.all_gather_object(gathered, failures, group=group)
     if group.rank() == 0:
         all_failures = [f"rank {r}: {f}" for r, fs in enumerate(gathered) for f in fs]
-        print("\n".join(all_failures) if all_failures else f"zero ep grouped gemm: all cases passed (n={world})")
+        print(
+            "\n".join(all_failures) if all_failures else f"zero ep grouped gemm: all cases passed (n={world})"
+        )
     return not any(gathered)
 
 

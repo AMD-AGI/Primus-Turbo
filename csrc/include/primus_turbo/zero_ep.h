@@ -126,13 +126,13 @@ int  num_staging_buffers(const Engine *engine);
 // and overflow_flag is set.
 // chunks > 0 (gfx1250, at most kMaxChunks): a placed dispatch (see placed_layout).
 void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *topk_idx,
-              const float *probs, const void *x, int num_tokens, uint64_t epoch,
-              hipStream_t stream, int chunks = 0);
+              const float *probs, const void *x, int num_tokens, uint64_t epoch, hipStream_t stream,
+              int chunks = 0);
 
 // Moves the rows of x ([T][hidden], T of the dispatch route_epoch whose routing buffer this is)
 // along that dispatch's routing into the next generation of `staging`: its wait puts every row
-// where the dispatch's put the same (token, k). Any unreleased dispatch can be replayed. chunks > 0:
-// a placed replay (of a placed dispatch or not).
+// where the dispatch's put the same (token, k). Any unreleased dispatch can be replayed. chunks >
+// 0: a placed replay (of a placed dispatch or not).
 void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int num_tokens,
             uint64_t epoch, uint64_t route_epoch, hipStream_t stream, int chunks = 0);
 
@@ -197,8 +197,8 @@ void placed_layout(Engine *engine, Buffer routing, uint64_t route_epoch, int chu
                    int max_tiles, hipStream_t stream);
 
 // Waits on `stream` until every row (and, for a dispatch, the routing metadata) of the placed
-// dispatch or replay `epoch` arrived in `staging`; the staging buffer may be released after its last
-// reader. For a dispatch, also writes per row here its prob (permuted_probs, fp32) and its
+// dispatch or replay `epoch` arrived in `staging`; the staging buffer may be released after its
+// last reader. For a dispatch, also writes per row here its prob (permuted_probs, fp32) and its
 // source << 27 | token * topk + k (inv, int32; a placed combine needs it), each if given.
 void placed_join(Engine *engine, Buffer routing, Buffer staging, uint64_t epoch,
                  uint64_t route_epoch, float *permuted_probs, int32_t *inv, hipStream_t stream);

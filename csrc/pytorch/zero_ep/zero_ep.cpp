@@ -212,9 +212,8 @@ void Engine::combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int6
 namespace {
 
 void check_rows(const at::Tensor &t, at::ScalarType type, int64_t rows, const char *what) {
-    PRIMUS_TURBO_CHECK(t.is_cuda() && t.scalar_type() == type && t.is_contiguous() &&
-                           t.numel() >= rows,
-                       what);
+    PRIMUS_TURBO_CHECK(
+        t.is_cuda() && t.scalar_type() == type && t.is_contiguous() && t.numel() >= rows, what);
 }
 void check_tiles(const at::Tensor &tiles, const at::Tensor &info) {
     PRIMUS_TURBO_CHECK(tiles.is_cuda() && tiles.scalar_type() == at::kInt && tiles.dim() == 2 &&
@@ -277,7 +276,8 @@ void Engine::placed_combine_post(const at::Tensor &y, int64_t route_epoch, int64
                            y.size(1) == hidden && y.is_contiguous(),
                        "y: contiguous bf16 [rows, hidden]");
     check_tiles(tiles, info);
-    check_rows(inv, at::kInt, std::max<int64_t>(1, y.size(0)), "inv: contiguous int32, one per row");
+    check_rows(inv, at::kInt, std::max<int64_t>(1, y.size(0)),
+               "inv: contiguous int32, one per row");
     int64_t *ctr = nullptr;
     if (counters.has_value()) {
         check_rows(*counters, at::kLong, tiles.size(0), "counters: contiguous int64 [max_tiles]");

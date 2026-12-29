@@ -424,10 +424,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("reset_staging_buffers", &zero_ep::Engine::reset_staging_buffers)
         .def("num_routing_buffers", &zero_ep::Engine::num_routing_buffers)
         .def("num_staging_buffers", &zero_ep::Engine::num_staging_buffers)
-        .def("dispatch", &zero_ep::Engine::dispatch, pybind11::arg("x"),
-             pybind11::arg("topk_idx"), pybind11::arg("probs"), pybind11::arg("epoch"),
-             pybind11::arg("rbuf"), pybind11::arg("rgen"), pybind11::arg("sbuf"),
-             pybind11::arg("sgen"), pybind11::arg("chunks") = 0)
+        .def("dispatch", &zero_ep::Engine::dispatch, pybind11::arg("x"), pybind11::arg("topk_idx"),
+             pybind11::arg("probs"), pybind11::arg("epoch"), pybind11::arg("rbuf"),
+             pybind11::arg("rgen"), pybind11::arg("sbuf"), pybind11::arg("sgen"),
+             pybind11::arg("chunks") = 0)
         .def("replay", &zero_ep::Engine::replay, pybind11::arg("x"), pybind11::arg("epoch"),
              pybind11::arg("route_epoch"), pybind11::arg("rbuf"), pybind11::arg("rgen"),
              pybind11::arg("sbuf"), pybind11::arg("sgen"), pybind11::arg("chunks") = 0)

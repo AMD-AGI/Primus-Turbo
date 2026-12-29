@@ -619,7 +619,10 @@ class ZeroEPPool:
         symm = self._schunks[transfer.buf // _STAGING_CHUNK]
         j = transfer.buf % _STAGING_CHUNK
         rows = symm.get_buffer(
-            self.rank, (self.capacity, self.hidden), self.dtype, storage_offset=j * self.capacity * self.hidden
+            self.rank,
+            (self.capacity, self.hidden),
+            self.dtype,
+            storage_offset=j * self.capacity * self.hidden,
         )[: r.rows]
         words = symm.get_signal_pad(
             self.rank,
@@ -628,7 +631,9 @@ class ZeroEPPool:
             storage_offset=(j * self._signal_bytes + self._chunk_offset) // 8,
         )
         lay = r.layout
-        return ZeroEPPlaced(transfer.epoch, transfer.gen, rows, words, lay.lens, lay.offs, lay.tiles, lay.info)
+        return ZeroEPPlaced(
+            transfer.epoch, transfer.gen, rows, words, lay.lens, lay.offs, lay.tiles, lay.info
+        )
 
     def placed_join(self, transfer: ZeroEPTransfer, release_staging: bool = True) -> Optional[torch.Tensor]:
         """Make the stream wait until every row of a placed transfer landed (after the work that reads
@@ -713,7 +718,16 @@ class ZeroEPPool:
         self._slot_buffers()
         lay = r.layout
         self._impl.placed_combine_post(
-            y, r.epoch, r.buf, r.gen, self._seq + 1, lay.tiles, lay.info, counters, target, lay.inv,
+            y,
+            r.epoch,
+            r.buf,
+            r.gen,
+            self._seq + 1,
+            lay.tiles,
+            lay.info,
+            counters,
+            target,
+            lay.inv,
             grad_permuted_probs,
         )
         self._seq += 1

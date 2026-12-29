@@ -56,9 +56,13 @@ class ZeroEPGroupedGemmHandle:
         self.x: Optional[torch.Tensor] = None  # between the two halves of the dispatch
         self.differentiable = False
         self.token: Optional[torch.Tensor] = None  # links the two halves of a dispatch or combine
-        self.permuted_probs: Optional[torch.Tensor] = None  # the dispatch's, the weights of a weighted combine
+        self.permuted_probs: Optional[torch.Tensor] = (
+            None  # the dispatch's, the weights of a weighted combine
+        )
         self.weighted = False
-        self.y: Optional[torch.Tensor] = None  # the combine's GEMM output, read by the copy engines until the final
+        self.y: Optional[torch.Tensor] = (
+            None  # the combine's GEMM output, read by the copy engines until the final
+        )
         self.grad: Optional[ZeroEPTransfer] = None  # the replay of the output gradient (combine backward)
         self.replay: Optional[ZeroEPTransfer] = None  # the replay of x (dispatch backward)
         self.grad_x: Optional[torch.Tensor] = None  # the dgrad of the dispatch backward, read until the final
@@ -104,7 +108,9 @@ class _DispatchWait(torch.autograd.Function):
         need_in, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[2]
         rows = t.routing.rows
         if grad_h is None:
-            grad_h = torch.zeros(rows, w.shape[1] if ctx.trans_b else w.shape[2], dtype=pool.dtype, device=w.device)
+            grad_h = torch.zeros(
+                rows, w.shape[1] if ctx.trans_b else w.shape[2], dtype=pool.dtype, device=w.device
+            )
         grad_h = grad_h.to(pool.dtype).contiguous()
         if need_w:
             # first, so the rows of x land while the dgrad GEMM runs
@@ -230,7 +236,9 @@ def zero_ep_dispatch_grouped_gemm_post(
     return handle
 
 
-def zero_ep_dispatch_grouped_gemm_wait(handle: ZeroEPGroupedGemmHandle, w1: torch.Tensor, trans_b: bool = True):
+def zero_ep_dispatch_grouped_gemm_wait(
+    handle: ZeroEPGroupedGemmHandle, w1: torch.Tensor, trans_b: bool = True
+):
     """Second half of ``zero_ep_dispatch_grouped_gemm``: returns (h, permuted_probs, group_lens, group_offs)."""
     pool = handle.pool
     x, handle.x = handle.x, None
@@ -279,7 +287,9 @@ def zero_ep_grouped_gemm_combine_post(
         a.requires_grad or w2.requires_grad or (pp is not None and pp.requires_grad)
     ):
         if not handle.differentiable:
-            raise RuntimeError("zero_ep_grouped_gemm_combine needs grad through x, probs or w1 of its dispatch")
+            raise RuntimeError(
+                "zero_ep_grouped_gemm_combine needs grad through x, probs or w1 of its dispatch"
+            )
         handle.token = _CombinePost.apply(a, w2, pp, handle, trans_b)
         return
     handle.y = gemm_combine_post(pool, handle.transfer, a.contiguous(), w2, b_nn=not trans_b)

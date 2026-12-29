@@ -64,7 +64,9 @@ def grouped_gemm(
     )
 
     if b.size(0) != pool.num_local_experts:
-        raise ValueError(f"weight of {b.size(0)} experts, the pool has {pool.num_local_experts} local experts")
+        raise ValueError(
+            f"weight of {b.size(0)} experts, the pool has {pool.num_local_experts} local experts"
+        )
     gate = {}
     if placed is not None:
         gate = dict(

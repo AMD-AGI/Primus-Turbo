@@ -85,8 +85,9 @@ struct RoutingLayout {
 // apart (the last generation each rank released), then (gfx950) progress [kMaxRanks][kMaxQueues] of
 // uint32: generation << 24 | tokens the (source, queue) has walked in this use
 // (ep/gfx950/queues.cuh). From the next page, the chunk words of placed transfers (ep/placed.cuh):
-// [kMaxRanks][kMaxChunks][kMaxQueues] of uint64, (source, chunk, queue)'s holding the last generation
-// whose rows of that chunk the queue delivered here (an engine FENCE writes its low 32 bits).
+// [kMaxRanks][kMaxChunks][kMaxQueues] of uint64, (source, chunk, queue)'s holding the last
+// generation whose rows of that chunk the queue delivered here (an engine FENCE writes its low 32
+// bits).
 constexpr uint64_t kStagingCons     = (uint64_t) kMaxRanks * kMaxQueues * 8;
 constexpr uint64_t kStagingProgress = kStagingCons + kMaxRanks * kWordStride;
 constexpr uint64_t kStagingChunks   = (kStagingCons + kMaxRanks * kWordStride + 4095) / 4096 * 4096;
@@ -164,10 +165,10 @@ struct Args {
     int          weighted; // combine: scale by the dispatch's probs (else sum)
     const float *gpp;      // combine: per-row gradients of the permuted probs to send back
     float       *gprobs;   // combine: their [T][K] sums at the source
-    // Placed transfers and combines (ep/placed.cuh). C: chunks of a placed dispatch or replay (0: not
-    // placed). slot_peer: every rank's slot buffer, [2][Tmax * K] rows, slot t * K + k of buffers
-    // cseq & 1 holding the expert output of its (token, k). inv: per row here, its source <<
-    // kSlotBits | t * K + k.
+    // Placed transfers and combines (ep/placed.cuh). C: chunks of a placed dispatch or replay (0:
+    // not placed). slot_peer: every rank's slot buffer, [2][Tmax * K] rows, slot t * K + k of
+    // buffers cseq & 1 holding the expert output of its (token, k). inv: per row here, its source
+    // << kSlotBits | t * K + k.
     int             C;
     uint64_t        slot_peer[kMaxRanks];
     const uint32_t *inv;
@@ -226,12 +227,13 @@ __device__ __forceinline__ uint64_t arrive_peer(const Args &a, int g, int i) {
 }
 // Address of (source me, chunk c, queue i)'s chunk word in rank g's signals of the staging buffer.
 __device__ __forceinline__ uint64_t chunk_peer(const Args &a, int g, int c, int i) {
-    return a.ssig_peer[g] + kStagingChunks + (((uint64_t) a.me * kMaxChunks + c) * kMaxQueues + i) * 8;
+    return a.ssig_peer[g] + kStagingChunks +
+           (((uint64_t) a.me * kMaxChunks + c) * kMaxQueues + i) * 8;
 }
-// The chunks of a placed transfer to one receiver: chunk c holds its local experts [xb[c], xb[c + 1]).
-// With pre(x) the rows it receives (from every source) of its experts below x, xb[c] is the first x
-// with C pre(x) >= c pre(El): every rank computes the same bounds from the count matrix. rows: the
-// receiver's [El] totals; one thread.
+// The chunks of a placed transfer to one receiver: chunk c holds its local experts [xb[c], xb[c +
+// 1]). With pre(x) the rows it receives (from every source) of its experts below x, xb[c] is the
+// first x with C pre(x) >= c pre(El): every rank computes the same bounds from the count matrix.
+// rows: the receiver's [El] totals; one thread.
 __device__ __forceinline__ void chunk_bounds(const uint32_t *rows, int El, int C, uint32_t *xb) {
     uint64_t total = 0;
     for (int x = 0; x < El; x++)

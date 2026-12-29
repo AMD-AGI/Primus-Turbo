@@ -6,14 +6,14 @@
 
 // How a placed dispatch's or replay's queue sends its rows on gfx1250 (MI455X): every entry, a
 // token's repeats on a rank and this rank's own rows included, goes as COPY_LINEAR straight to its
-// row in the receiver's staging buffer, so a receiver's staging rows are the grouped GEMM's A as they
-// stand (ep/placed.cuh). The rows go chunk by chunk (chunk_bounds: chunk c of a receiver is a range of
-// its local experts, the same on every rank): for c = 0, 1, .. queue i walks the ranks from me + i on
-// and sends its slice (i + e) % Q of the rows of every expert e of the receiver's chunk c, each
-// followed by a FENCE of the staging buffer's generation into the receiver's chunk word
-// (me, c, i). Then the metadata copies of a dispatch and the arrivals at every rank, as post_rows
-// sends them when rows do not expand early. Write pointer and doorbell after the first kThreads rows
-// and again at the end. Included by ep/dispatch.cuh.
+// row in the receiver's staging buffer, so a receiver's staging rows are the grouped GEMM's A as
+// they stand (ep/placed.cuh). The rows go chunk by chunk (chunk_bounds: chunk c of a receiver is a
+// range of its local experts, the same on every rank): for c = 0, 1, .. queue i walks the ranks
+// from me + i on and sends its slice (i + e) % Q of the rows of every expert e of the receiver's
+// chunk c, each followed by a FENCE of the staging buffer's generation into the receiver's chunk
+// word (me, c, i). Then the metadata copies of a dispatch and the arrivals at every rank, as
+// post_rows sends them when rows do not expand early. Write pointer and doorbell after the first
+// kThreads rows and again at the end. Included by ep/dispatch.cuh.
 #pragma once
 
 #if !defined(PRIMUS_TURBO_ZERO_GFX1250)
@@ -47,7 +47,7 @@ __device__ __forceinline__ void post_rows_placed(const Args &a, const int i, con
         uint32_t o = 0;
         for (int u = 0; u < U; u++) {
             const int c = u / a.NR, g = walk_rank(a, a.me, i, u % a.NR);
-            ubeg[u]     = o;
+            ubeg[u] = o;
             o += xb[g][c + 1] - xb[g][c];
         }
         ubeg[U] = o;
@@ -106,9 +106,9 @@ __device__ __forceinline__ void post_rows_placed(const Args &a, const int i, con
     for (int g = 0; g < a.NR; g++)
         nmeta += meta_chunks(g);
     if (threadIdx.x == 0) {
-        start_dw = reserve(q, ((uint64_t) rows + nmeta) * kCopyDwords * 4 +
-                                  (uint64_t) U * kFenceDwords * 4 +
-                                  (uint64_t) a.NR * kAtomicDwords * 4);
+        start_dw =
+            reserve(q, ((uint64_t) rows + nmeta) * kCopyDwords * 4 +
+                           (uint64_t) U * kFenceDwords * 4 + (uint64_t) a.NR * kAtomicDwords * 4);
         while (__hip_atomic_load(a.listed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < a.routed)
             spin_pause();
         if (!a.replay)
@@ -124,7 +124,8 @@ __device__ __forceinline__ void post_rows_placed(const Args &a, const int i, con
     for (int u = threadIdx.x; u < U; u += kThreads) {
         const int c = u / a.NR, g = walk_rank(a, a.me, i, u % a.NR);
         put_fence(q.ring,
-                  start_dw + (uint64_t) pre[ubeg[u + 1]] * kCopyDwords + (uint64_t) u * kFenceDwords,
+                  start_dw + (uint64_t) pre[ubeg[u + 1]] * kCopyDwords +
+                      (uint64_t) u * kFenceDwords,
                   mask, chunk_peer(a, g, c, i), (uint32_t) a.sgen);
     }
     for (uint32_t j0 = 0; j0 < rows; j0 += kThreads) {
@@ -133,10 +134,10 @@ __device__ __forceinline__ void post_rows_placed(const Args &a, const int i, con
             const int      o = pos_of(j), e = eat[o];
             const uint32_t k = j - pre[o];
             const uint32_t t = a.idx[(size_t) e * a.Tmax + lo[e] + k] & ~kRepeat;
-            put_copy_linear(q.ring,
-                            start_dw + (uint64_t) j * kCopyDwords +
-                                (uint64_t) unit_of(o) * kFenceDwords,
-                            mask, a.src + (uint64_t) t * a.row, dst[e] + (uint64_t) k * a.row, a.row);
+            put_copy_linear(
+                q.ring,
+                start_dw + (uint64_t) j * kCopyDwords + (uint64_t) unit_of(o) * kFenceDwords, mask,
+                a.src + (uint64_t) t * a.row, dst[e] + (uint64_t) k * a.row, a.row);
         }
         // The first step gets its own doorbell: the engine copies it while the block writes the
         // rest. Its end is where row kThreads goes.
@@ -148,9 +149,11 @@ __device__ __forceinline__ void post_rows_placed(const Args &a, const int i, con
     if (threadIdx.x == 0) {
         const uint64_t src = (uint64_t) meta_of(a, a.me);
         for (int g = 0; g < a.NR; g++)
-            for (uint64_t o = 0; meta_chunks(g) && o < mbytes; o += kMaxCopyBytes, end += kCopyDwords)
-                put_copy_linear(q.ring, end, mask, src + o, src - a.ctrl_peer[a.me] + a.ctrl_peer[g] + o,
-                                (uint32_t) (mbytes - o < kMaxCopyBytes ? mbytes - o : kMaxCopyBytes));
+            for (uint64_t o = 0; meta_chunks(g) && o < mbytes;
+                 o += kMaxCopyBytes, end += kCopyDwords)
+                put_copy_linear(
+                    q.ring, end, mask, src + o, src - a.ctrl_peer[a.me] + a.ctrl_peer[g] + o,
+                    (uint32_t) (mbytes - o < kMaxCopyBytes ? mbytes - o : kMaxCopyBytes));
     }
     end = start_dw + (uint64_t) rows * kCopyDwords + (uint64_t) U * kFenceDwords +
           (uint64_t) nmeta * kCopyDwords;

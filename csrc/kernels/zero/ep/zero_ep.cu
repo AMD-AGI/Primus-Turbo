@@ -381,8 +381,8 @@ void check_chunks(int chunks, bool needed) {
 } // namespace
 
 void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *topk_idx,
-              const float *probs, const void *x, int num_tokens, uint64_t epoch,
-              hipStream_t stream, int chunks) {
+              const float *probs, const void *x, int num_tokens, uint64_t epoch, hipStream_t stream,
+              int chunks) {
     check_chunks(chunks, false);
     PRIMUS_TURBO_CHECK(num_tokens >= 0 && num_tokens <= engine->cfg.max_tokens, "num_tokens ",
                        num_tokens, " > max_tokens ", engine->cfg.max_tokens);

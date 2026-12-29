@@ -183,7 +183,7 @@ pool = ZeroEPPool.get(group, num_experts=256, num_topk=8, hidden=7168, max_token
 
 # w1 [El, 2F, H]（trans_b=True）或 [El, H, 2F]（trans_b=False），与 turbo.ops.grouped_gemm 一致
 h, permuted_probs, group_lens, group_offs, handle = zero_ep_dispatch_grouped_gemm(
-    pool, x, topk_idx, probs, w1, trans_b=True)
+    pool, x, topk_idx, probs, w1, trans_b=True, chunks=8)
 a = activation(h) * permuted_probs[:, None]      # 用户自己的 expert 中间部分（Megatron 风格：probs 在这里乘）
 out = zero_ep_grouped_gemm_combine(a, w2, handle, trans_b=True)   # [T, H]；weighted=True 时 final 乘 probs
 ```
@@ -270,6 +270,11 @@ SDMA   :            (POLL m-block 0) |== m-block 0 的行 ==|== 1 ==| ...       
 
 replay 复用 dispatch 的 routing、tile 表和逆映射，不需要再走 route 和 layout。
 
+实现细节：`x` 的 replay 用 `chunks=1`（dW1 在 join 之后才读，不需要分 chunk，省掉 FENCE）。`weighted=True` 时
+`dY_perm = pp ⊙ dY'`（`dY'` 是 replay 来的输出梯度），按行缩放与 GEMM 可交换：`grad_a = pp ⊙ (dY' @ w2)`，
+`dW2` 用 `pp ⊙ a` 与 `dY'` 算，`grad_pp = <dY', y> = <dY' @ w2, a>`，不需要保存 `y`；`grad_pp` 与用户对
+`permuted_probs` 的梯度相加后，随 dispatch 反向的 combine（gp 通道）回到 `probs`。
+
 ## 5. 内存
 
 | buffer | 大小（T = 4096，H = 7168，K = 8，EP4） | 说明 |
@@ -340,6 +345,12 @@ replay 复用 dispatch 的 routing、tile 表和逆映射，不需要再走 rout
 | M3 | autograd：两个 NN 融合、gp、wgrad、反向重放 `x` | 梯度测试 |
 | M4 | 性能迭代（chunk 数与大小、队列走法、tile 顺序、本 rank 行走 SDMA / CU、final 变体），按 `kernel-optimize` skill | 基准 + MoE 层步时 |
 | M5 | 文档、CHANGELOG | `docs/features/zero.md` |
+
+状态（第一个 PR）：M0–M3 完成。`tests/pytorch/ops/test_zero_ep_grouped_gemm.py` 在 1 / 2 / 4 rank 通过（h 逐行、
+forward、四个梯度对 fp32 参考，相对误差 3–7e-3；两层在途、no_grad、overflow）。一层 fc1 + SwiGLU + fc2
+（`bench_zero_ep_grouped_gemm.py`，EP4，E = 256，K = 8，H = 7168，F = 2048）对 ZeroEP + Turbo grouped GEMM：
+forward 0.77 / 0.71 / 0.72×，forward + backward 0.90 / 0.88 / 0.84×（T = 2048 / 4096 / 8192）。反向的收益
+（5–11%）小于 forward，M4 先拆反向各段（NN dgrad、`x` replay 与 GEMM 的干扰、wgrad）。
 
 ## 10. 风险
 
