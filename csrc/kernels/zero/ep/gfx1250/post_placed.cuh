@@ -7,9 +7,10 @@
 // How a placed dispatch's or replay's queue sends its rows on gfx1250 (MI455X): every entry, a
 // token's repeats on a rank and this rank's own rows included, goes as COPY_LINEAR straight to its
 // row in the receiver's staging buffer, so a receiver's staging rows are the grouped GEMM's A as
-// they stand (ep/placed.cuh). The own rows of a replay with cu_local are the exception: the
-// engines bound a replay a GEMM is gated on (~1 TB/s), so local_copy_kernel copies them right after
-// it (replay, zero_ep.cu) and this rank's chunk words go out with no rows before them. The rows go
+// they stand (ep/placed.cuh). The own rows of a placed dispatch and of a replay with cu_local are
+// the exception: the engines bound a transfer a GEMM is gated on (~1 TB/s), so local_copy_kernel
+// copies them right after it (dispatch / replay, zero_ep.cu) and this rank's chunk words go out
+// with no rows before them. The rows go
 // chunk by chunk (chunk_bounds: chunk c of a receiver is a range of its local experts, the same on
 // every rank): for c = 0, 1, .. queue i walks the ranks from me + i on and sends its slice
 // (i + e) % Q of the rows of every expert e of the receiver's chunk c, each followed by a FENCE of

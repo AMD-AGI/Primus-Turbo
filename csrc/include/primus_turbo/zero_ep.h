@@ -124,7 +124,8 @@ int  num_staging_buffers(const Engine *engine);
 // in use until the wait of this epoch (it copies this rank's rows to itself). If some rank would
 // receive more than capacity rows, no rank sends any: wait reports zero rows, combine returns zeros
 // and overflow_flag is set.
-// chunks > 0 (gfx1250, at most kMaxChunks): a placed dispatch (see placed_layout).
+// chunks > 0 (gfx1250, at most kMaxChunks): a placed dispatch (see placed_layout); its rows from
+// this rank to itself go by a CU copy on `stream`, as a replay's with cu_local.
 void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *topk_idx,
               const float *probs, const void *x, int num_tokens, uint64_t epoch, hipStream_t stream,
               int chunks = 0);

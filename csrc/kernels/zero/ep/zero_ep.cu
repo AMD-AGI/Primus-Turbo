@@ -401,11 +401,20 @@ void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *top
     a.T     = num_tokens;
     a.epoch = a.rtag = epoch;
     a.C              = chunks;
+    a.cu_local       = chunks > 0;
     const int nb     = std::max(1, (num_tokens + kThreads - 1) / kThreads);
     a.routed         = engine->routed += nb;
     order(*engine->pool, stream);
     dispatch_kernel<<<std::max(nb, a.Q), kThreads, 0, stream>>>(a, nb);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    // The own rows of a placed dispatch, which its queues skip as a replay's with cu_local: the
+    // GEMM after this on the stream is gated on the rows the engines deliver.
+    if (a.cu_local) {
+        a.out = a.stage_peer[a.me];
+        local_copy_kernel<<<local_copy_blocks(engine, (uint64_t) num_tokens * a.K), kWaitThreads, 0,
+                            stream>>>(a);
+        PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    }
 }
 
 void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int num_tokens,
