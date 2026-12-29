@@ -157,47 +157,67 @@ __global__ void __launch_bounds__(kThreads) placed_pgrad_kernel(Args a, const in
 // last, a FENCE of cseq into word (me, 0, i) of every rank, this one last. Writes the counters of
 // its m-blocks zero before the doorbell, so the GEMM that bumps them must run after this kernel.
 // The whole post must fit the ring: the engine stops at a POLL until the GEMM runs, so it cannot
-// free ring space for the rest meanwhile.
+// free ring space for the rest meanwhile. A thread per m-block sizes the post; then, kThreads
+// m-blocks at a time (one round unless the queue has more), a scan places each m-block's packets
+// and its thread writes its POLL; then, kPostGroup m-blocks at a time, every thread loads its row's
+// inv in each (all in flight at once) and writes its row's copy. The loads must not wait on each
+// other or on the stores: the ring pointer and the slot buffers are read once, not per packet.
+constexpr int   kPostGroup = 8;
 __global__ void __launch_bounds__(kThreads)
     placed_combine_kernel(Args a, uint64_t y, const uint4 *tiles, const int *info,
                           uint64_t *counters, uint32_t target) {
-    __shared__ uint64_t start_dw;
+    __shared__ uint64_t start_dw, slot_peer[kMaxRanks];
+    __shared__ uint32_t dw[kThreads], off[kThreads + 1];
+    __shared__ uint4    mt[kThreads]; // per m-block of the round: row0, rows, own rows [l0, l1)
     const int           i    = blockIdx.x;
     DeviceQueue        &q    = a.dq[i];
+    uint32_t *const     ring = q.ring;
     const uint64_t      mask = q.ring_bytes / 4 - 1;
     const int           nt   = info[0];
-    // Every rank finished combine c - 2, whose slot buffers and prob gradients this one reuses.
-    if (a.cseq > 2 && threadIdx.x < a.NR)
-        while (load_sys((const uint64_t *) (a.cctrl_peer[a.me] + kCombineDone +
-                                            threadIdx.x * kWordStride)) < a.cseq - 2)
-            spin_pause();
-    if (counters)
-        for (int j = i + threadIdx.x * a.Q; j < nt; j += kThreads * a.Q)
-            counters[j] = 0;
-    auto gp_copies = [&](int s) -> uint32_t {
+    const int           nl   = nt > i ? (nt - i + a.Q - 1) / a.Q : 0; // m-blocks i + l * Q
+    // Every rank finished combine c - 2, whose slot buffers and prob gradients the engines of this
+    // one write: read now, waited for before the doorbell.
+    const uint64_t *done_word =
+        (const uint64_t *) (a.cctrl_peer[a.me] + kCombineDone + threadIdx.x * kWordStride);
+    const bool wait_done = a.cseq > 2 && threadIdx.x < a.NR;
+    uint64_t   done      = wait_done ? load_sys(done_word) : 0;
+    auto       gp_copies = [&](int s) -> uint32_t {
         if (!a.gpp || s == a.me || s % a.Q != i)
             return 0;
         const uint64_t bytes = (uint64_t) a.ctok[s] * a.K * 4;
         return (uint32_t) ((bytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
     };
-    // Rows [l0, l1) of m-block t are this rank's own (sources stack in rank order in an expert).
-    auto own = [&](const uint4 &t, uint32_t &l0, uint32_t &l1) {
-        const uint32_t b = a.cbase[(size_t) a.me * a.El + t.x];
-        const uint32_t e = b + a.ccnt[(size_t) a.me * a.El + t.x];
-        l0               = max(t.y, b);
-        l1               = max(l0, min(t.y + t.z, e));
+    // m-block j as (row0, rows, l0, l1), rows [l0, l1) this rank's own (sources stack in rank order
+    // in an expert); the dwords of its packets: a POLL and a copy per other row, or none.
+    auto mblock = [&](int j, uint4 &m) -> uint32_t {
+        const uint4    t  = tiles[j];
+        const uint32_t b  = a.cbase[(size_t) a.me * a.El + t.x];
+        const uint32_t e  = b + a.ccnt[(size_t) a.me * a.El + t.x];
+        const uint32_t l0 = max(t.y, b), l1 = max(l0, min(t.y + t.z, e));
+        const uint32_t n = t.z - (l1 - l0);
+        m                = make_uint4(t.y, t.z, l0, l1);
+        return n ? (counters ? kPollDwords : 0) + n * kCopyDwords : 0;
     };
+    if (threadIdx.x < a.NR)
+        slot_peer[threadIdx.x] = a.slot_peer[threadIdx.x];
+    const bool one  = nl <= kThreads; // one round: this pass places it
+    uint32_t   mine = 0;
+    for (int l = threadIdx.x; l < nl; l += kThreads) {
+        uint4 m;
+        mine += mblock(i + l * a.Q, m);
+        if (one)
+            mt[threadIdx.x] = m;
+        if (counters)
+            counters[i + l * a.Q] = 0;
+    }
+    dw[threadIdx.x] = mine;
+    __syncthreads();
+    block_exclusive_scan(dw, off, kThreads);
+    uint32_t gp = 0;
+    for (int s = 0; s < a.NR; s++)
+        gp += gp_copies(s) * kCopyDwords;
     if (threadIdx.x == 0) {
-        uint64_t dwords = (uint64_t) a.NR * kFenceDwords;
-        for (int s = 0; s < a.NR; s++)
-            dwords += (uint64_t) gp_copies(s) * kCopyDwords;
-        for (int j = i; j < nt; j += a.Q) {
-            uint32_t l0, l1;
-            own(tiles[j], l0, l1);
-            const uint32_t n = tiles[j].z - (l1 - l0);
-            if (n)
-                dwords += (counters ? kPollDwords : 0) + (uint64_t) n * kCopyDwords;
-        }
+        const uint64_t dwords = (uint64_t) a.NR * kFenceDwords + gp + off[kThreads];
         if (dwords * 4 > q.ring_bytes)
             __builtin_trap();
         start_dw = reserve(q, dwords * 4);
@@ -211,38 +231,58 @@ __global__ void __launch_bounds__(kThreads)
         for (uint32_t k = 0; k < gp_copies(s); k++, at += kCopyDwords)
             if (threadIdx.x == 0)
                 put_copy_linear(
-                    q.ring, at, mask, from + (uint64_t) k * kMaxCopyBytes,
+                    ring, at, mask, from + (uint64_t) k * kMaxCopyBytes,
                     to + (uint64_t) k * kMaxCopyBytes,
                     (uint32_t) min<uint64_t>(kMaxCopyBytes, bytes - (uint64_t) k * kMaxCopyBytes));
     }
     const uint64_t slots = (uint64_t) (a.cseq & 1) * a.Tmax * a.K;
-    for (int j = i; j < nt; j += a.Q) {
-        const uint4 t = tiles[j];
-        uint32_t    l0, l1;
-        own(t, l0, l1);
-        const uint32_t n = t.z - (l1 - l0);
-        if (!n)
-            continue;
-        if (counters) {
-            if (threadIdx.x == 0)
-                put_poll_regmem(q.ring, at, mask, (uint64_t) (counters + j), target, ~0u,
-                                kPollGreaterEqual, kTilePollInterval);
-            at += kPollDwords;
+    const uint32_t first = counters ? kPollDwords : 0;
+    for (int r0 = 0; r0 < nl; r0 += kThreads) {
+        const int nr = min(kThreads, nl - r0), j = i + (r0 + (int) threadIdx.x) * a.Q;
+        if (!one) {
+            uint32_t d = 0;
+            if ((int) threadIdx.x < nr)
+                d = mblock(j, mt[threadIdx.x]);
+            dw[threadIdx.x] = d;
+            __syncthreads();
+            block_exclusive_scan(dw, off, nr);
         }
-        const uint32_t row = t.y + threadIdx.x;
-        if (threadIdx.x < t.z && (row < l0 || row >= l1)) {
-            const uint32_t v = a.inv[row], p = row < l0 ? threadIdx.x : threadIdx.x - (l1 - l0);
-            put_copy_linear(q.ring, at + (uint64_t) p * kCopyDwords, mask,
-                            y + (uint64_t) row * a.row,
-                            a.slot_peer[v >> kSlotBits] + (slots + (v & kSlotMask)) * a.row, a.row);
+        if (dw[threadIdx.x] && counters)
+            put_poll_regmem(ring, at + off[threadIdx.x], mask, (uint64_t) (counters + j), target,
+                            ~0u, kPollGreaterEqual, kTilePollInterval);
+        for (int g0 = 0; g0 < nr; g0 += kPostGroup) {
+            uint32_t v[kPostGroup];
+#pragma unroll
+            for (int u = 0; u < kPostGroup; u++) {
+                const uint4 t = mt[min(g0 + u, nr - 1)];
+                v[u]          = a.inv[t.x + min((uint32_t) threadIdx.x, max(t.y, 1u) - 1)];
+            }
+#pragma unroll
+            for (int u = 0; u < kPostGroup; u++) {
+                const uint4    t   = mt[min(g0 + u, nr - 1)];
+                const uint32_t row = t.x + threadIdx.x;
+                if (g0 + u < nr && threadIdx.x < t.y && (row < t.z || row >= t.w)) {
+                    const uint32_t p = row < t.z ? threadIdx.x : threadIdx.x - (t.w - t.z);
+                    put_copy_linear(
+                        ring, at + off[g0 + u] + first + (uint64_t) p * kCopyDwords, mask,
+                        y + (uint64_t) row * a.row,
+                        slot_peer[v[u] >> kSlotBits] + (slots + (v[u] & kSlotMask)) * a.row, a.row);
+                }
+            }
         }
-        at += (uint64_t) n * kCopyDwords;
+        at += off[nr];
+        __syncthreads();
     }
     if (threadIdx.x < a.NR) {
         const int r = (a.me + 1 + threadIdx.x) % a.NR;
-        put_fence(q.ring, at + threadIdx.x * kFenceDwords, mask, carrive_of(a, r, a.me, 0, i),
+        put_fence(ring, at + threadIdx.x * kFenceDwords, mask, carrive_of(a, r, a.me, 0, i),
                   (uint32_t) a.cseq);
     }
+    if (wait_done)
+        while (done < a.cseq - 2) {
+            spin_pause();
+            done = load_sys(done_word);
+        }
     at += (uint64_t) a.NR * kFenceDwords;
     commit(q, at, true, true);
 }
