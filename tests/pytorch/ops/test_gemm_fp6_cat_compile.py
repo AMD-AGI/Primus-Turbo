@@ -8,14 +8,17 @@
 ``gemm_fp6_cat_out_impl`` (the op) and ``_gemm_tilescale_cat_out`` (the private kernel op behind its FLYDSL_HYBRID
 entry). Both write ``out`` and ``h`` and return nothing.
 
-Host only (CPU / meta tensors, no GPU): the schema declares exactly ``out`` and ``h`` as written, the fakes accept
-every argument of the real op and leave the tensors they are given as they were, and a function that allocates
+Host only (CPU / meta tensors, no GPU): the schema declares exactly ``out`` and ``h`` as written, the registered
+fakes have the real ops' signatures, the ops accept every argument under FakeTensorMode and leave the tensors they are
+given as they were, and a function that allocates
 ``out`` and ``h`` and calls the op traces with ``fullgraph=True`` and runs through the functionalized graph (on meta
 tensors, whose kernel is the fake).
 
 gfx950 (skipped elsewhere): the compiled run writes what the eager run writes, bit for bit, for the FLYDSL entry on
 AITER's layout, the FLYDSL_HYBRID entry on tilescale operands and the kernel op itself.
 """
+
+import inspect
 
 import pytest
 import torch
@@ -71,6 +74,21 @@ def test_the_op_writes_out_and_h_and_nothing_else(name):
     written = [arg.name for arg in schema.arguments if arg.alias_info is not None and arg.alias_info.is_write]
     assert written == ["out", "h"]
     assert len(schema.returns) == 0
+
+
+@pytest.mark.parametrize("name", OP_NAMES)
+def test_the_fake_has_the_signature_of_the_real_op(name):
+    """``register_fake`` was given a function with the real op's parameters, defaults included. The ops return nothing,
+    so torch supplies a fake of its own when none is registered and no behaviour tells the two apart: the registered
+    function is compared with the real one directly. The test is stricter than torch, which passes every argument of
+    the schema and only fails on a parameter the fake lacks or names differently."""
+    op = {
+        "gemm_fp6_cat_out_impl": cat.gemm_fp6_cat_out_impl,
+        "_gemm_tilescale_cat_out": impl._gemm_tilescale_cat_out,
+    }
+    real = inspect.signature(op[name]._init_fn).parameters.values()
+    fake = inspect.signature(op[name]._abstract_fn).parameters.values()
+    assert [(p.name, p.default) for p in fake] == [(p.name, p.default) for p in real]
 
 
 @pytest.mark.parametrize("name", OP_NAMES)
