@@ -342,7 +342,8 @@ def _cat_launch(m: int, n: int, k: int, k2: int, batch: int):
             umod(q, 2) * fx.Int32(128 * k2_1) + wave * fx.Int32(32 * k2_1) + l8,
         ]
         ins = rd + mb + vo + rs + [sa_rsrc, sb_rsrc, scv, wA, wB, srC] + vc + [slot, slot] + unused_l2pf
-        # epilogue: x, the gate table (batch rows at row stride ldg from the gate column of row 0), bias, h
+        # epilogue: x, the gate table (batch rows at row stride ldg from the gate column of row 0), bias, h. The gate's
+        # byte size and its row offsets are Int32 here: ``_select_cat`` refuses a gate that spans more than an Int32.
         ins = ins + [_srd(X, m * n * 2), _srd(G, (fx.Int32(batch - 1) * ldg + fx.Int32(n)) * fx.Int32(2)),
                      _srd(Bias, n * 2), _srd(H, m * n * 2)]  # fmt: skip
         ins = ins + [_cat_gate_row(ln, batch) * (ldg * fx.Int32(2)) + col0 * fx.Int32(2), col0 * fx.Int32(2)]
@@ -414,13 +415,16 @@ def cat_args(
     a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k: int, k2: int
 ) -> tuple:
     """Launch arguments of ``ts_gemm_a6w6_cat`` (without the stream); the gate from its row 0, rows at its row
-    stride ``gate.stride(0)``."""
+    stride ``gate.stride(0)`` (for a one-row gate N stands in for it)."""
     m, n = out.shape
     pa, pb, pb2 = a.data_ptr(), b.data_ptr(), b2.data_ptr()
+    # one gate row: the kernel reads no row stride, and the stride of a size-1 dimension is not constrained (it is an
+    # Int32 argument), so N stands in for it
+    ldg = gate.stride(0) if gate.shape[0] > 1 else n
     return (
         pa, pa + m * k // 2, pb, pb + n * k // 2, out.data_ptr(), a_scale.data_ptr(), b_scale.data_ptr(), m, n,
         a2.data_ptr(), pb2, pb2 + n * k2 // 2, a2_scale.data_ptr(), b2_scale.data_ptr(), x.data_ptr(),
-        gate.data_ptr(), bias.data_ptr(), h.data_ptr(), gate.stride(0),
+        gate.data_ptr(), bias.data_ptr(), h.data_ptr(), ldg,
     )  # fmt: skip
 
 

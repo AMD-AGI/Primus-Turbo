@@ -241,6 +241,75 @@ def test_validation_runs_before_the_launch():
         impl._select_cat(*bad)
 
 
+_SMALL = (256, 256, 768, 768, 8)  # (M, N, K, K2, gate rows): the smallest shape both segments allow
+_OPERANDS = ("a", "a_scale", "b", "b_scale", "a2", "a2_scale", "b2", "b2_scale")
+
+
+def _beside(nbytes, m, n, shared):
+    """A byte buffer of ``nbytes`` and a bf16 [m, n] that begins ``shared`` bytes before the buffer's end: they overlap
+    by ``shared`` bytes (none: the target begins where the buffer ends). Both start on a 16-byte boundary."""
+    raw = torch.zeros(nbytes - shared + m * n * 2, dtype=torch.uint8)
+    return raw[:nbytes], raw[nbytes - shared :].view(torch.bfloat16).view(m, n)
+
+
+@pytest.mark.parametrize("target", ["out", "h"])
+@pytest.mark.parametrize("operand", _OPERANDS)
+def test_an_operand_must_not_overlap_out_or_h(operand, target):
+    """Finished tiles write ``out`` and ``h`` while the other tiles still read every operand: an operand buffer or
+    scale slab sharing a byte with either is refused; one that ends where the target begins is not."""
+    m, n, k, k2, b = _SMALL
+    i, t = _OPERANDS.index(operand), 11 if target == "out" else 12
+    ops = _cpu_operands(m, n, k, k2, b)
+    ops[i], ops[t] = _beside(impl._nbytes(ops[i]), m, n, 0)
+    impl._select_cat(*ops)  # adjacent
+    ops[i], ops[t] = _beside(impl._nbytes(ops[i]), m, n, 16)
+    local = operand.replace("2", "")  # the message names a segment's operands a, a_scale, b, b_scale
+    with pytest.raises(ValueError, match=rf"operand {local} \(segment {i // 4}\) must not overlap out or h"):
+        impl._select_cat(*ops)
+
+
+def test_the_gate_span_is_checked_against_int32():
+    """The kernel forms the gate descriptor's byte size, ``((batch - 1) * ldg + N) * 2``, and the gate's row offsets in
+    32-bit arithmetic; the op keeps that span inside the signed Int32 range. A table past the limit is refused, one
+    that spans exactly the limit is taken (the limit is lowered to the span of a small table to test the edge; the
+    real one is checked below)."""
+    m, n, k, k2, b = _SMALL
+    ops = _cpu_operands(m, n, k, k2, b, ldg=3 * n)
+    span = ((b - 1) * 3 * n + n) * 2
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(impl, "_MAX_INT32", span)
+        impl._select_cat(*ops)
+        mp.setattr(impl, "_MAX_INT32", span - 1)
+        with pytest.raises(ValueError, match=f"gate spans {span} bytes"):
+            impl._select_cat(*ops)
+    assert impl._MAX_INT32 == 2**31 - 1
+
+
+def test_a_gate_spanning_more_than_int32_is_refused():
+    """A real table past the limit (a row stride that puts the span just beyond it; the allocation is not touched)."""
+    m, n, k, k2, b = _SMALL
+    ldg = (2**31 // 2 // (b - 1)) // 8 * 8 + 8
+    try:
+        table = torch.empty_strided((b, n), (ldg, 1), dtype=torch.bfloat16)
+    except RuntimeError:
+        pytest.skip("cannot reserve the table")
+    ops = _cpu_operands(m, n, k, k2, b)
+    ops[10] = table
+    with pytest.raises(ValueError, match="gate spans"):
+        impl._select_cat(*ops)
+
+
+def test_a_one_row_gate_ignores_its_row_stride():
+    """With one gate row the kernel reads no row stride: a view whose size-1 dimension has any stride is taken, and the
+    launch passes N (the stride is an Int32 argument)."""
+    K = pytest.importorskip("primus_turbo.flydsl.gemm.tilescale.ts_gemm_hybrid_kernel")
+    m, n, k, k2, _ = _SMALL
+    ops = _cpu_operands(m, n, k, k2, 1)
+    ops[10] = torch.zeros(1, n, dtype=torch.bfloat16).as_strided((1, n), (2**40, 1))
+    assert impl._select_cat(*ops).name == tilescale_cat_kernel_for(m, n, k, k2, 1).name
+    assert K.cat_args(*ops)[-1] == n
+
+
 # ── gfx950 ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 

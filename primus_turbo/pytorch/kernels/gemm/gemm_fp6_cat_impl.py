@@ -353,7 +353,9 @@ def gemm_fp6_cat_out_impl(
     (``layout="tilescale"``: see ``gemm_tilescale_impl`` for the shapes and buffers) or in AITER's layout
     (``layout="aiter"``: ``a`` / ``a2`` packed as the ``"aiter"`` A pack, ``b`` / ``b2`` as its B pack); the packs'
     tags are checked (``tag_mxfp6_pack``). The two-GEMM entries need ``M`` a multiple of ``gate.shape[0]``. ``out``,
-    ``h`` and ``x`` must not overlap on either layout (``out`` is not ``x``: the update is not in place).
+    ``h`` and ``x`` must not overlap on either layout (``out`` is not ``x``: the update is not in place); the
+    two-segment kernel also refuses an operand buffer or scale slab that overlaps ``out`` or ``h`` (they are written
+    while the other tiles still read the operands).
 
     The tilescale kernel is compiled per shape, ``M`` included, on the first call of each (see ``ts_gemm_a6w6_cat``): a
     variable-``M`` workload, or a CUDA graph capture, needs a warm-up call per ``M`` first.

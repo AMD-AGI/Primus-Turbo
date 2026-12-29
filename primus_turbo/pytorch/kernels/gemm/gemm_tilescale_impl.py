@@ -45,6 +45,11 @@ _ALIGN = 16  # every buffer the kernels read with dwordx4 loads
 # The kernels address each buffer through a buffer resource with a 32-bit byte range; a larger buffer would be
 # read or written only in part, so the op refuses it.
 _MAX_BUFFER_BYTES = (1 << 32) - 1
+# The two-segment kernel forms the gate descriptor's byte size, ((batch - 1) * ldg + N) * 2, and the gate's row offsets
+# in 32-bit arithmetic from the gate's row stride. A span past 32 bits wraps and the rows past the wrapped size read as
+# zero. The op keeps the span inside the non-negative Int32 range, so that no step depends on how the size is widened;
+# the limit is conservative, real gate tables are tiny.
+_MAX_INT32 = (1 << 31) - 1
 
 
 def _nbytes(t: torch.Tensor) -> int:
@@ -106,8 +111,18 @@ def _select_cat(a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gat
         raise ValueError(
             "tilescale cat GEMM out, h and x must not overlap (out and h are written while x is read)"
         )
-    if batch > 1 and (ldg < n or ldg % 8):
-        raise ValueError(f"tilescale cat GEMM gate row stride must be >= {n} and a multiple of 8, got {ldg}")
+    if batch > 1:
+        if ldg < n or ldg % 8:
+            raise ValueError(
+                f"tilescale cat GEMM gate row stride must be >= {n} and a multiple of 8, got {ldg}"
+            )
+        gate_bytes = ((batch - 1) * ldg + n) * gate.element_size()
+        if gate_bytes > _MAX_INT32:
+            raise ValueError(
+                f"tilescale cat GEMM gate spans {gate_bytes} bytes ({batch} rows at row stride {ldg}); at most "
+                f"{_MAX_INT32} (the kernel forms the gate's size and offsets in 32-bit arithmetic and the host "
+                "keeps them inside the signed range)"
+            )
     if gate.device != device or gate.data_ptr() % _ALIGN:
         raise ValueError(f"tilescale cat GEMM gate must be {_ALIGN}-byte aligned on {device}")
     if bias.dtype != torch.bfloat16 or bias.ndim != 1 or bias.numel() != n or not bias.is_contiguous():
@@ -129,6 +144,13 @@ def _select_cat(a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gat
             if _nbytes(t) > _MAX_BUFFER_BYTES:
                 raise ValueError(
                     f"tilescale cat GEMM {name} (segment {seg}) is {_nbytes(t)} bytes; at most 4 GiB"
+                )
+        # a finished tile writes out and h while the other tiles still read every operand
+        for name, t in (("a", ta), ("a_scale", tsa), ("b", tb), ("b_scale", tsb)):
+            if _overlap(t, out) or _overlap(t, h):
+                raise ValueError(
+                    f"tilescale cat GEMM operand {name} (segment {seg}) must not overlap out or h "
+                    "(read while they are written)"
                 )
     return kernel
 
@@ -159,8 +181,10 @@ def _gemm_tilescale_cat_out(
     Internal: run by the FLYDSL_HYBRID entry of ``gemm_fp6_cat_out_impl`` for the shapes of ``tilescale_cat_shape_ok``
     (see the module); any other call raises. A / B (over ``k``) and A2 / B2 (over ``k2``) are A6W6 tilescale buffers (B's scales at
     interleave 0), ``bias`` bf16 [N], ``x`` / ``out`` / ``h`` contiguous bf16 [M, N] in sbhd rows, none
-    overlapping and none overlapping ``gate`` / ``bias``; ``gate`` bf16 [batch, N] with unit column stride and a row
-    stride that is a multiple of 8 (a chunk of a modulation table is taken as is). M, N from ``out``."""
+    overlapping and none overlapping ``gate`` / ``bias`` or any operand buffer or scale slab (``out`` and ``h`` are
+    written while the other tiles still read them); ``gate`` bf16 [batch, N] with unit column stride and a row stride
+    that is a multiple of 8 (a chunk of a modulation table is taken as is) and whose byte span fits a signed 32-bit
+    value (the kernel forms the gate's size and offsets in 32-bit arithmetic). M, N from ``out``."""
     _select_cat(a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k, k2)
     if not is_gfx950_device(out.device):
         raise RuntimeError(f"tilescale GEMMs require gfx950, got {out.device}")
