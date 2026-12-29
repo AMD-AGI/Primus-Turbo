@@ -31,8 +31,10 @@ Two optional hooks connect it to the copy engines:
   the m-block's counter, which reaches the number of n-blocks when the m-block is done. The engines
   poll that counter (``ZeroEPPool.placed_combine_post``), as in the GEMM-RS fusion.
 
-The grid covers ``max_tiles`` m-blocks; those past the layout's count run as dead tiles (every
-extent 0), as in Mega.
+The grid covers ``min(max_tiles, rows // 256 + G)`` m-blocks, the most a layout of ``rows`` rows over
+``G`` experts has (each expert's rows make ceil(rows / 256)); those past the layout's count run as dead
+tiles (every extent 0), as in Mega. Dead workgroups are not free: each holds a CU's LDS while it
+launches and exits.
 """
 
 from __future__ import annotations
@@ -106,7 +108,7 @@ def _launch_zero_ep_ggemm(
     stream: fx.Stream,
     i32_k: fx.Int32,
     i32_n: fx.Int32,
-    MAX_TILES: Constexpr[int],
+    i32_grid: fx.Int32,
     N_BLOCKS_N: Constexpr[int],
     LDA: Constexpr[int],
     LDB: Constexpr[int],
@@ -216,13 +218,13 @@ def _launch_zero_ep_ggemm(
 
     kernel_zero_ep_ggemm(
         arg_c, arg_a, arg_b, arg_tiles, arg_info, i64_words, i64_sgen, i64_counters, i32_k, i32_n
-    ).launch(grid=(MAX_TILES * N_BLOCKS_N, 1, 1), block=(block, 1, 1), stream=stream)
+    ).launch(grid=(i32_grid, 1, 1), block=(block, 1, 1), stream=stream)
 
 
 _launch_zero_ep_ggemm.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-mode": True}
 
 _COMPILED: dict = {}
-_CONSTEXPR0 = 11
+_CONSTEXPR0 = 12
 
 
 def zero_ep_grouped_gemm_gfx1250(
@@ -249,8 +251,9 @@ def zero_ep_grouped_gemm_gfx1250(
 ) -> torch.Tensor:
     """``out[p] = a[p] @ b[x].T`` (``@ b[x]`` with ``b_nn``) for every row p of each m-block of
     ``tiles`` (int32 ``[max_tiles, 4]``: local expert x, first row, rows, chunk; the first ``info[0]``
-    are computed). ``b`` is ``[G, N, K]``, or ``[G, K, N]`` with ``b_nn``; ``a`` and ``out`` have a row per
-    row of the layout (``out`` rows beyond the m-blocks are left alone).
+    are computed, at most ``a.shape[0] // 256 + G`` as the layout makes them). ``b`` is ``[G, N, K]``, or
+    ``[G, K, N]`` with ``b_nn``; ``a`` and ``out`` have a row per row of the layout (``out`` rows beyond
+    the m-blocks are left alone).
 
     ``chunk_words`` (int64, ``[ranks][max_chunks][max_queues]`` of the staging buffer ``a`` lives in):
     wait for ``generation`` in the words of every m-block's chunk, sources ``< num_ranks`` and queues
@@ -281,6 +284,7 @@ def zero_ep_grouped_gemm_gfx1250(
     if counters is not None:
         assert counters.dtype == torch.int64 and counters.numel() >= tiles.shape[0]
         ctr = counters.data_ptr()
+    n_blocks_n = (N + tile_n - 1) // tile_n
     args = (
         _as_ptr(out),
         _as_ptr(a),
@@ -293,8 +297,8 @@ def zero_ep_grouped_gemm_gfx1250(
         torch.cuda.current_stream(),
         K,
         N,
-        tiles.shape[0],
-        (N + tile_n - 1) // tile_n,
+        min(tiles.shape[0], a.shape[0] // TILE_M + G) * n_blocks_n,
+        n_blocks_n,
         K,
         N if b_nn else K,
         N,
