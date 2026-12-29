@@ -196,7 +196,7 @@ def _block(nb: int, *, bias: bool = False, cat: Optional[TsCat] = None) -> Hybri
         )
     generic = cat is None
     unit_gate = False  # two-segment: each store unit loads its own gate row (set below)
-    if cat:
+    if cat is not None:
         if not cat_gate_rows_ok(cat.batch):
             raise ValueError(
                 f"the two-segment epilogue reads a power-of-two gate table of at most {CAT_MAX_GATE_ROWS} rows, "
@@ -244,13 +244,13 @@ def _block(nb: int, *, bias: bool = False, cat: Optional[TsCat] = None) -> Hybri
     onA0, onA1, onB0, onB1 = take(4)  # tile bases
     ot0, ot1, ot2 = take(3)  # temps
     (okc,) = take(1)  # K-loop counter
-    if cat:
+    if cat is not None:
         # epilogue soffsets: bn * 512, bn * 512 + 16 gate rows (per-unit gate rows: the unit's row)
         oEB, oEG1 = take(2)
     n_sout = n[0]
     # Two-segment: A's DMA voffsets are rewritten for segment 1 (seg1_dma_switch), so they are in / out operands,
     # each output tied to its input.
-    o_vo = take(NS_A0 + NS_A1) if cat else []
+    o_vo = take(NS_A0 + NS_A1) if cat is not None else []
     o_slot = take(2)
     n_out = n[0]
     # inputs
@@ -269,7 +269,7 @@ def _block(nb: int, *, bias: bool = False, cat: Optional[TsCat] = None) -> Hybri
         i_bsrd, i_bvo = take(2)  # bias SRD; this lane's column byte offset in a tile
     if generic:  # shape: C0 / C1 tile strides, B's right-half offsets, scale and C tile strides, K-loop trips
         gTS0, gTS1, gBR0, gBR1, gSCT, gLDC, gLK = take(7)
-    if cat:
+    if cat is not None:
         i_exs, i_egs, i_ebs, i_eps = take(4)  # x, gate (at its column), bias, h SRDs
         # gate voffset (the lane's gate row * ldg * 2 + col0 * 2), bias voffset (col0 * 2)
         i_egvo, i_ebvo = take(2)
@@ -335,7 +335,7 @@ def _block(nb: int, *, bias: bool = False, cat: Optional[TsCat] = None) -> Hybri
             f"s_mul_i32 ${ot2}, ${ot1}, 512",
             f"s_add_u32 ${osC}, ${osC}, ${ot2}",
         ]
-        if cat:
+        if cat is not None:
             L += [f"s_mov_b32 ${oEB}, ${ot2}", f"s_add_u32 ${oEG1}, ${ot2}, ${i_cg16}"]
         return L
 
@@ -381,14 +381,14 @@ def _block(nb: int, *, bias: bool = False, cat: Optional[TsCat] = None) -> Hybri
     def dma_ops(stage, tag):
         """The LDS-DMA instructions filling ``stage`` with the K128 block of ``tag``, as (M0 write, load, tag)."""
         rs = i_rs
-        if cat and tag[2] >= cat.nb0:  # a segment-1 block
+        if cat is not None and tag[2] >= cat.nb0:  # a segment-1 block
             rs = dict(a0=i_cA, a1=i_cA, b0=i_cB0, b1=i_cB1)
-        vo = (i_voa0, i_voa1) + ((i_voa0, i_voa1) if cat else (i_vob0, i_vob1))
+        vo = (i_voa0, i_voa1) + ((i_voa0, i_voa1) if cat is not None else (i_vob0, i_vob1))
         return [(m0, ld, tag) for m0, ld in dma_pairs(stage, i_mb, vo, rs, dma_so)]
 
     def sc_load(L, setidx, sA, sB, tag):
         a = VSC + 8 * setidx
-        srA, srB = (i_cSA, i_cSB) if cat and tag[2] >= cat.nb0 // 2 else (i_srA, i_srB)
+        srA, srB = (i_cSA, i_cSB) if cat is not None and tag[2] >= cat.nb0 // 2 else (i_srA, i_srB)
         cnt.issue(L, f"buffer_load_dwordx4 v[{a}:{a + 3}], ${i_scv}, ${srA}, {sA} offen", tag)
         cnt.issue(L, f"buffer_load_dwordx4 v[{a + 4}:{a + 7}], ${i_scv}, ${srB}, {sB} offen", tag)
 
@@ -484,7 +484,7 @@ def _block(nb: int, *, bias: bool = False, cat: Optional[TsCat] = None) -> Hybri
         sl, rem = divmod(qq, NQ)
         ii, ji = divmod(rem, NTB)
         bank[0] ^= 1
-        if not cat:
+        if cat is None:
             if ji == 1:
                 fl_prev.append(P)
                 return
@@ -554,7 +554,7 @@ def _block(nb: int, *, bias: bool = False, cat: Optional[TsCat] = None) -> Hybri
 
     # ---- tile entry: block 0's fragments ----
     E = tile_entry()
-    if cat:
+    if cat is not None:
         e_pre(E)
     if bias:  # this tile's 32 bias columns per lane, packed bf16 (s[ot2] = bn * 512 from tile_entry)
         for sl in range(2):
@@ -631,11 +631,11 @@ def _block(nb: int, *, bias: bool = False, cat: Optional[TsCat] = None) -> Hybri
         L = []
         p, s = divmod(b, 2)
         tset = p % 2
-        if cat and b == cat.nb0 - NSTAGE:
+        if cat is not None and b == cat.nb0 - NSTAGE:
             sw = seg1_dma_switch()
             push(_COST_SALU * len(sw), lambda L, sw=sw: L.extend(sw))
         if s == 0 and p + 1 < kp:  # the next pair's scales into the other set
-            if cat and p + 1 == cat.nb0 // 2:
+            if cat is not None and p + 1 == cat.nb0 // 2:
                 sw = seg1_sc_switch()
                 push(_COST_SALU * len(sw), lambda L, sw=sw: L.extend(sw))
             push(
@@ -651,7 +651,7 @@ def _block(nb: int, *, bias: bool = False, cat: Optional[TsCat] = None) -> Hybri
         cur_dma = b + NSTAGE < nb
         ops = dma_ops(b % NSTAGE, (0, "g2s", b + NSTAGE)) if cur_dma else []
         stq = []  # (ready MFMA, accumulator) store queue of the last step
-        if cat and b == nb - _E_PRE:
+        if cat is not None and b == nb - _E_PRE:
             for u in range(_E_UNITS):
                 e_load_x(L, u)
         for mi, (ii, sl, ji) in enumerate(cells):
@@ -709,9 +709,9 @@ def _block(nb: int, *, bias: bool = False, cat: Optional[TsCat] = None) -> Hybri
     # ---- hardware K loop: the longest run of 12-periodic steps ----
     txt = ["\n".join(p) for p in steps]
     # (emitted steps, first looped step, trips); a short two-segment GEMM may have no loop at all
-    emitted, r, trips = find_kloop(txt, nb, nb if cat else KLOOP_PERIOD)
+    emitted, r, trips = find_kloop(txt, nb, nb if cat is not None else KLOOP_PERIOD)
     if trips < 2:  # a short two-segment GEMM: no step repeats twice, every step is emitted once
-        if not cat:
+        if cat is None:
             raise ValueError(f"no steady-state K loop at {nb} K128 steps")
         cons = _constraints(n_sout, o_vo, o_slot, bias, cat)
         text = "\n".join(finish(PRO + E + sum(steps, []) + [cnt.exit_wait()], cons))
@@ -752,7 +752,7 @@ def _constraints(n_sout: int, o_vo: List[int], o_slot: List[int], bias: bool, ca
         + ["=s"] * 2
         + ["v"] * 4
         + ["s"] * 4
-        + ([str(o) for o in o_vo] if cat else ["v"] * (NS_A0 + NS_A1))
+        + ([str(o) for o in o_vo] if cat is not None else ["v"] * (NS_A0 + NS_A1))
         + ["v"] * (NS_B0 + NS_B1)
         + ["s"] * 4
         + ["s", "s", "v", "s", "s", "s"]
@@ -761,9 +761,9 @@ def _constraints(n_sout: int, o_vo: List[int], o_slot: List[int], bias: bool, ca
         + ["v"] * 4
         + (["s", "v"] if bias else [])
         + (["s"] * 7 if generic else [])
-        + ((["s"] * 4 + ["v", "v"] + ["s"] * 7) if cat else [])
+        + ((["s"] * 4 + ["v", "v"] + ["s"] * 7) if cat is not None else [])
         + ["v", "v"]
-        + clobbers(range(_ET, 256) if cat else ())
+        + clobbers(range(_ET, 256) if cat is not None else ())
     )
     return ",".join(cons)
 
