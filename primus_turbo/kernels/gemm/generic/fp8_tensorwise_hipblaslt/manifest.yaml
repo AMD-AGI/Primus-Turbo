@@ -28,6 +28,7 @@ requires: [hipblaslt]
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
+common_deps: [hip/hipblaslt_matmul]
 description: >-
   hipBLASLt's FP8 GEMM with one scale per tensor, as a Cell: the HIPBLASLT backend of turbo.ops.gemm_fp8 runs it by
   default for tensorwise scales (dispatch/gemm/policies). It builds nothing: it calls the launcher the package

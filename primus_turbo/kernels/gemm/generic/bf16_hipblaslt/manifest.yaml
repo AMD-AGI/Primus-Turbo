@@ -28,6 +28,7 @@ requires: [hipblaslt]
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
+common_deps: [hip/hipblaslt_matmul]
 description: >-
   hipBLASLt's GEMM of bf16, fp16 and fp32 operands, as a Cell: the HIPBLASLT backend of turbo.ops.gemm
   runs it by default (dispatch/gemm/policies). It builds nothing: it calls the hipBLASLt launcher that

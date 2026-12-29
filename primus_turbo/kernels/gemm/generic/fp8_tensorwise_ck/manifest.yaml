@@ -25,6 +25,7 @@ requires: [ck]
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
+common_deps: [hip/ck_gemm]
 description: >-
   Composable Kernel's FP8 GEMM with tensorwise scales, as a Cell: the CK backend of turbo.ops.gemm_fp8 runs it
   (dispatch/gemm/policies). It builds nothing: it calls the launcher the package compiles at install, and needs a

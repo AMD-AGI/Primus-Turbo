@@ -25,6 +25,7 @@ requires: [hipblaslt]
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
+common_deps: [hip/hipblaslt_matmul]
 description: >-
   hipBLASLt's MXFP8 GEMM on row-major operands, as a Cell: the HIPBLASLT backend of turbo.ops.gemm_fp8 runs it by
   default for MX scales on gfx950 (dispatch/gemm/policies). It builds nothing: it calls the launcher the package

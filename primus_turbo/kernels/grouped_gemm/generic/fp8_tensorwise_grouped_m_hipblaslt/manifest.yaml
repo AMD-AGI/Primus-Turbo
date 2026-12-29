@@ -25,6 +25,7 @@ requires: [hipblaslt]
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
+common_deps: [hip/hipblaslt_matmul]
 description: >-
   hipBLASLt's grouped-M GEMM of FP8 operands with per-tensor scales, as a Cell: the HIPBLASLT backend of the grouped
   GEMM runs it (dispatch/grouped_gemm/policies). It builds nothing: it calls the launcher the package compiles at

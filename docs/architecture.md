@@ -267,7 +267,8 @@ calls are the components `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm` and
 
 A library becomes a Cell like any other kernel: hipBLASLt's bf16 / fp16 / fp32 GEMM is the Cell
 `gemm/generic/bf16_hipblaslt`, which calls the launcher the package builds at install and declares the library it
-needs (`requires: [hipblaslt]`); where the library is missing, the Cell cannot be loaded. So are hipBLASLt's FP8
+needs (`requires: [hipblaslt]`) and the component of the launcher (`common_deps: [hip/hipblaslt_matmul]`, so a
+change of the launcher is one of the Cell); where the library is missing, the Cell cannot be loaded. So are hipBLASLt's FP8
 GEMMs (`gemm/generic/fp8_tensorwise_hipblaslt`, `gemm/gfx950/mxfp8_hipblaslt`) and CK's
 (`gemm/generic/fp8_{tensorwise,rowwise,blockwise}_ck`, `requires: [ck]`), and the grouped GEMM's of both libraries,
 bf16 / fp16 and FP8 scaled per tensor or per row (`grouped_gemm/generic/*_ck`, `*_hipblaslt`). Where a library
