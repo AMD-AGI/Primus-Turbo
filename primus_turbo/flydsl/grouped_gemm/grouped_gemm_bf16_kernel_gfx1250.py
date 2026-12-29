@@ -888,6 +888,8 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
 
     # Nearest tuned tier for DeepSeek-V3 (config/knob selection only; the reduction length stays M_total).
     _avg_m = _dsv3_key_avg_m(OUT_M, OUT_N, max(1, M_total // max(G, 1)))
+    if not accumulate:
+        _avg_m = _dsv3_vk_floor_avg_m(OUT_M, OUT_N, _avg_m)
     _keyed = not (BLOCK_M or BLOCK_N)
     # The group as the call left it; anything but -1 in here turns the whole lookup off.
     _passed = (
@@ -1460,6 +1462,21 @@ def _dsv3_key_avg_m(a: int, b: int, avg_m: int) -> int:
         return avg_m
     near = _nearest_avg_m(avg_m, _DSV3_TUNED_AVG_M)
     return near if near is not None else avg_m
+
+
+# Below the reach of the lowest tier the variable-K overwrite still keys on it, down to experts of one
+# 64-deep k-tile: there its persistent stack runs 1.2-1.5x the untuned default (94-255 rows per expert;
+# DeepSeek-V3 at EP4 and 2048 tokens a rank has ~255), at ~64 rows it is a wash and at ~32 it loses.
+_VK_DSV3_FLOOR_AVG_M = 64
+
+
+def _dsv3_vk_floor_avg_m(out_m: int, out_n: int, avg_m: int) -> int:
+    """``_dsv3_key_avg_m``'s result for a variable-K overwrite, raised to the lowest tier when it is out of
+    reach below it and above ``_VK_DSV3_FLOOR_AVG_M``. Selection only, like ``_dsv3_key_avg_m``."""
+    low = min(_DSV3_TUNED_AVG_M)
+    if (out_m, out_n) in _DSV3_NK and _VK_DSV3_FLOOR_AVG_M < avg_m < low:
+        return low
+    return avg_m
 
 
 _VK_DEEP_RING_KEYS = _dsv3_mirror_set(_VK_DEEP_RING_KEYS)
