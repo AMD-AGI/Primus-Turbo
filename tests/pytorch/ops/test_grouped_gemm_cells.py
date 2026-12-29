@@ -177,6 +177,7 @@ def test_a_cell_is_pinned_in_the_environment(monkeypatch):
     "kernel, call, reason",
     [
         ("grouped_gemm/gfx950/no_such_cell", {}, "no Kernel Cell has this ID"),
+        ("gemm/gfx950/bf16_persistent_triton", {}, "it is a Cell of gemm (gemm)"),
         ("grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl", {}, "it is for gfx1250, this GPU is gfx950"),
         (CELL, {"m": 191}, "its supports function refuses"),
         (CELL, {"lens": (1,) * 65}, "is outside its shapes"),

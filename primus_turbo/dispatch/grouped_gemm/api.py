@@ -240,15 +240,18 @@ class GroupedGEMMVariableKKernelDispatcher(CellDispatcher, GroupedDispatcher):
 
 def pinned_for(harness: str, precision: PrecisionType = PrecisionType.BF16_FP16_FP32) -> BackendChoice | None:
     """What the user pinned for the calls of a harness, of the grouped GEMMs of ``precision``. The grouped-M and the
-    variable-K GEMM share the setting, and no Cell runs both: a pinned Cell is that of the calls of its own harness, and
-    the others go on as if nothing was."""
+    variable-K GEMM of one signature share the setting, and no Cell runs both: a pinned Cell is that of the calls of its
+    own harness, and those of the other go on as if nothing was. A Cell of any other harness stays pinned, and the
+    dispatcher refuses it."""
     pinned = GlobalBackendManager.get_grouped_gemm_backend(precision)
     if pinned is None or pinned.kernel is None:
         return pinned
     try:
-        return pinned if cell_of(pinned.kernel).harness == harness else None
+        own = cell_of(pinned.kernel).harness
     except CellError:
         return pinned  # no such Cell: the dispatcher says so
+    pair = own != harness and own.removesuffix("_variable_k") == harness.removesuffix("_variable_k")
+    return None if pair else pinned
 
 
 def _may_change(pinned: BackendChoice | None) -> bool:

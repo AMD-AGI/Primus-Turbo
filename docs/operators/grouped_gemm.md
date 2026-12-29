@@ -118,8 +118,9 @@ For bf16 / fp16 and MXFP8, one kernel can be pinned by its ID, as for `gemm`:
 `PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:grouped_gemm/gfx950/bf16_tn_variable_k_flydsl` or
 `FP8:grouped_gemm/gfx950/mxfp8_nt_grouped_m_flydsl`, or `set_grouped_gemm_backend(kernel=..., precision=...)`. A
 kernel runs one family: a variable-K kernel the gradient of `b`, a grouped-M kernel (`..._nt_grouped_m_...`,
-`..._nn_grouped_m_...`) the forward or the gradient of `a`, as its layout says; the other calls are chosen as if
-nothing was pinned. A call it does not take raises with the reason. Auto-tune times every kernel that takes the
+`..._nn_grouped_m_...`) the forward or the gradient of `a`, as its layout says; the calls of the other family are
+chosen as if nothing was pinned. A call it does not take raises with the reason, and so does every call when it is a
+kernel of another operator or another FP8 scaling. Auto-tune times every kernel that takes the
 call. For bf16 / fp16 it keeps the winner [on disk](gemm.md#auto-tune-of-gemm), in `grouped_gemm.json` and
 `grouped_gemm_variable_k.json`; the group lengths are not part of the key, the total number of rows is. For FP8 the
 winner is kept for the process.

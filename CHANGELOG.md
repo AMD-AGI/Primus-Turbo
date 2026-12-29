@@ -391,6 +391,9 @@ The entries after this section are of `main`; the operators of the branch are in
   it and can be loaded here, and any other Cell runs when it is pinned by its kernel ID. `1` (a backend preferred the
   narrowest Cell of its technology), `0` (auto-tune timed the default Cells alone) and a list of kernel IDs have no
   replacement. Tests that change the Cells under a running process call `primus_turbo.dispatch._cells.forget_cells()`.
+- A kernel pinned for the grouped GEMM that is of another operator or another FP8 scaling raises at every call, with
+  the reason; it was ignored, and the default ran. A grouped-M kernel still leaves the variable-K calls to their
+  default, and the reverse.
 
 ### New features
 
