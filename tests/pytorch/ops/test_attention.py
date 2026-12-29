@@ -44,6 +44,7 @@ from primus_turbo.triton.attention.sparse_mla import (
     sparse_mla_bwd_triton,
     sparse_mla_fwd_triton,
 )
+from tests.pytorch.ops.attention_helper import pinned_backend_takes
 
 # Pytest discovers the imported fixtures in this test module.
 from tests.pytorch.ops.gluon_helper import (  # noqa: F401
@@ -70,7 +71,7 @@ from tests.pytorch.ref.attention_ref import (
     attention_vanilla_forward_pytorch_ref_impl,
     attention_with_sink_ref_impl,
 )
-from tests.pytorch.test_utils import compute_snr, pinned_backend_takes
+from tests.pytorch.test_utils import compute_snr
 
 
 def test_gluon_resolve_unpinned_uses_aiter_before_gluon(mock_gfx950_properties, monkeypatch):

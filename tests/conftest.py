@@ -145,6 +145,12 @@ def pytest_addoption(parser):
         default=False,
         help="Print the generated-asm digests of test_mxfp6_asm_digest.py (to refresh its table)",
     )
+    parser.addoption(
+        "--store-triton-picks",
+        action="store_true",
+        default=False,
+        help="Store the autotune picks of the blockwise FP8 Triton GEMMs in Triton's cache and reuse stored ones",
+    )
 
 
 def pytest_configure(config):
@@ -200,6 +206,19 @@ def pytest_collection_modifyitems(config, items):
             )
         elif is_deterministic and not deterministic_only:
             item.add_marker(pytest.mark.skip(reason="Deterministic test, run with --deterministic-only"))
+
+
+def pytest_collection_finish(session):
+    """``--store-triton-picks``. A race of these kernels times each of up to 144 configs for about 0.1 s, per shape and
+    process. Triton keys a stored pick by the kernel's source, the configs, the shape and its own build. Its switch for
+    every kernel, ``TRITON_CACHE_AUTOTUNING``, fails on the Gluon attention: configs holding tuples cannot be read back.
+    """
+    if session.config.getoption("--store-triton-picks"):
+        import primus_turbo.pytorch  # noqa: F401 -- a cycle keeps the kernel module from being imported first
+        from primus_turbo.triton.gemm import gemm_fp8_kernel as kernels
+
+        for name in ("_blockwise_fp8_nt_kernel", "_blockwise_fp8_nn_kernel", "_blockwise_fp8_tn_kernel"):
+            getattr(kernels, name).cache_results = True
 
 
 def _is_distributed_test(item):

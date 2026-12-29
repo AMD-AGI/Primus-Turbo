@@ -1,0 +1,340 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""tools/ci/select_tests.py, which picks the test files CI runs for a PR. Host-only."""
+
+import ast
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tools.ci import select_tests
+from tools.ci.select_tests import FULL, Graph, select
+
+ROOT = Path(__file__).resolve().parents[3]
+OPS = "primus_turbo/pytorch/ops"
+KERNELS = "primus_turbo/flydsl"
+HELPER = f"{KERNELS}/utils/helper.py"
+ENVS = "primus_turbo/common/envs.py"
+CONFTEST = "tests/conftest.py"
+INCLUDE = "csrc/include/primus_turbo"
+BINDINGS = "csrc/pytorch/bindings_pytorch.cpp"
+
+TREE = {
+    "primus_turbo/__init__.py": "",
+    "primus_turbo/pytorch/__init__.py": "import primus_turbo.pytorch.ops\nfloat8 = 1\n",
+    f"{OPS}/__init__.py": "from .attention import *\nfrom .gemm import *\nfrom .rope import rope\n",
+    f"{OPS}/attention/__init__.py": "from .interface import flash_attn\n",
+    f"{OPS}/attention/interface.py": "def flash_attn():\n    from primus_turbo.flydsl.attn import run\n    run()\n",
+    f"{OPS}/gemm.py": "from primus_turbo.flydsl import gemm_kernel\ndef gemm():\n    gemm_kernel.launch()\n",
+    f"{OPS}/rope.py": "def rope(): pass\n",
+    f"{OPS}/fp4.py": "import torch\ndef fp4(x):\n    return torch.ops.primus_turbo_cpp_extension.quant_fp4(x)\n",
+    f"{OPS}/fp8.py": "import torch\ndef fp8(x):\n    return torch.ops.primus_turbo_cpp_extension.quant_fp8(x)\n",
+    "primus_turbo/pytorch/kernels/quant.py": """
+@custom_op("primus_turbo::quantize")
+def quantize_impl(): pass
+@quantize_impl.register_fake
+def _fake(): return 0
+""",
+    ENVS: """
+def __getattr__(name):
+    return environment_variables[name]()
+def _flag(name):
+    return lambda: name
+environment_variables = {
+    "TURBO_ATTN": lambda: 1,
+    "TURBO_GEMM": _flag("TURBO_GEMM"),
+}
+def reset_cache(): pass
+""",
+    f"{KERNELS}/__init__.py": "",
+    f"{KERNELS}/attn.py": """
+import primus_turbo.common.envs as envs
+from .utils.helper import TILE, swizzle
+def run():
+    return envs.TURBO_ATTN, swizzle(TILE)
+""",
+    f"{KERNELS}/gemm_kernel.py": """
+import primus_turbo.common.envs as envs
+from .utils import helper
+TABLE = {}
+def launch():
+    return envs.TURBO_GEMM, helper.barrier(), TABLE
+def _fill(table): pass
+TABLE.update(a=1)
+""",
+    HELPER: """
+TILE = 64  # rows
+def _shift(x):
+    return x + 1
+def swizzle(x):
+    '''Moves x.'''
+    return _shift(x)
+def barrier(): pass
+def layout_a(): pass
+""",
+    f"{KERNELS}/unused.py": "def f(): pass\n",
+    f"{KERNELS}/from_fixture.py": "def fly(): pass\n",
+    f"{KERNELS}/plugins/__init__.py": "",
+    f"{KERNELS}/plugins/a.py": "def load(): pass\n",
+    CONFTEST: """
+import pytest
+import primus_turbo.common.envs as envs
+@pytest.fixture(autouse=True)
+def fresh_envs():
+    envs.reset_cache()
+@pytest.fixture
+def ledger(): pass
+@pytest.fixture
+def kernel():
+    from primus_turbo.flydsl import from_fixture
+    return from_fixture
+def pytest_configure(config): pass
+""",
+    "tests/pytorch/ref/gemm_ref.py": "def reference(): pass\n",
+    "tests/pytorch/test_attention.py": "import primus_turbo.pytorch as turbo\ndef test(): turbo.ops.flash_attn()\n",
+    "tests/pytorch/test_gemm.py": """
+from gemm_ref import reference
+from primus_turbo.pytorch.ops import gemm
+def test(ledger): assert gemm() == reference()
+""",
+    "tests/pytorch/test_rope.py": 'CODE = """\n    from primus_turbo.pytorch import ops\n    ops.rope()\n"""\n',
+    "tests/pytorch/test_plugins.py": 'import_module(f"primus_turbo.flydsl.plugins.{name}").load()\n',
+    "tests/pytorch/test_layouts.py": """
+from primus_turbo.flydsl.utils import helper
+def test(kind): getattr(helper, f"layout_{kind}")()
+""",
+    "tests/pytorch/test_quant.py": "import primus_turbo.pytorch\ntorch.ops.primus_turbo.quantize(x)\n",
+    "tests/pytorch/test_fp4.py": "from primus_turbo.pytorch.ops.fp4 import fp4\ndef test(): fp4(1)\n",
+    "tests/pytorch/test_fp8.py": "from primus_turbo.pytorch.ops.fp8 import fp8\ndef test(): fp8(1)\n",
+    "tests/pytorch/test_fixture.py": "def test(kernel): kernel.fly()\n",
+    "tests/pytorch/test_exports.py": "from primus_turbo.pytorch import ops\nassert hasattr(ops, name)\n",
+    "tests/pytorch/test_sources.py": 'SOURCES = Path(__file__).parents[2] / "primus_turbo"\n',
+    "tests/pytorch/dist/test_never_collected.py": "",
+    f"{INCLUDE}/fp4.h": "namespace turbo {\nvoid quant_fp4_impl(int *x);\n} // namespace turbo\n",
+    f"{INCLUDE}/fp8.h": "namespace turbo {\nvoid quant_fp8_impl(int *x);\n} // namespace turbo\n",
+    f"{INCLUDE}/pack.cuh": """
+#define PACK_BITS 4
+template <typename T>
+inline T pack(T x) {
+    return x;
+}
+inline int unused_pack() { return 0; }
+""",
+    "csrc/kernels/fp4.cu": """
+#include "primus_turbo/fp4.h"
+#include "primus_turbo/pack.cuh"
+namespace turbo {
+__global__ void fp4_kernel(int *x) {
+#if PACK_BITS == 4
+    x[0] = pack<int>(x[0]);
+#endif
+}
+void quant_fp4_impl(int *x) { fp4_kernel(x); }
+} // namespace turbo
+""",
+    "csrc/kernels/fp8.cu": """
+#include "primus_turbo/fp8.h"
+#include "primus_turbo/pack.cuh"
+namespace turbo {
+void quant_fp8_impl(int *x) { x[0] = pack<int>(x[0]); }
+} // namespace turbo
+""",
+    BINDINGS: """
+#include "primus_turbo/fp4.h"
+#include "primus_turbo/fp8.h"
+TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
+    m.def("quant_fp4(Tensor x) -> Tensor");
+    m.def("quant_fp8(Tensor x) -> Tensor");
+    m.impl("quant_fp4", quant_fp4_impl);
+    m.impl("quant_fp8", quant_fp8_impl);
+}
+""",
+}
+ALWAYS = {"exports", "sources"}
+
+
+def write(root, files):
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+
+
+@pytest.fixture
+def change(tmp_path):
+    """The tests selected, besides ALWAYS, when files of TREE become these texts; None removes one."""
+
+    def run(files):
+        write(tmp_path, {**TREE, **{name: text for name, text in files.items() if text is not None}})
+        for name in (name for name, text in files.items() if text is None):
+            (tmp_path / name).unlink()
+        selected = select(list(files), tmp_path, {name: TREE.get(name) for name in files})
+        return selected if selected == [FULL] else {Path(p).stem[len("test_") :] for p in selected} - ALWAYS
+
+    return run
+
+
+def edit(name, old, new):
+    assert TREE[name].count(old) == 1
+    return {name: TREE[name].replace(old, new)}
+
+
+@pytest.mark.parametrize(
+    "files, tests",
+    [
+        # Through imports, re-exporting packages, child-process code, and names completed at run time.
+        (edit(f"{KERNELS}/attn.py", "swizzle(TILE)", "swizzle(1)"), {"attention"}),
+        (edit(f"{OPS}/rope.py", "pass", "return 1"), {"rope"}),
+        (edit(f"{KERNELS}/plugins/a.py", "pass", "return 1"), {"plugins"}),
+        (edit("primus_turbo/pytorch/kernels/quant.py", "pass", "return 1"), {"quant"}),
+        (edit("primus_turbo/pytorch/kernels/quant.py", "return 0", "return 1"), {"quant"}),
+        (edit("tests/pytorch/ref/gemm_ref.py", "pass", "return 1"), {"gemm"}),
+        (edit("tests/pytorch/test_fp4.py", "fp4(1)", "fp4(2)"), {"fp4"}),
+        # A shared file: only what uses the function or constant that changed, through others too.
+        (edit(HELPER, "x + 1", "x + 2"), {"attention"}),
+        (edit(HELPER, "TILE = 64", "TILE = 32"), {"attention"}),
+        (edit(HELPER, "def barrier(): pass", "def barrier(): return 1"), {"gemm"}),
+        (edit(HELPER, "def layout_a(): pass", "def layout_a(): return 1"), {"layouts"}),
+        (edit(HELPER, "def barrier(): pass\n", ""), {"gemm"}),
+        (edit(HELPER, "def barrier(): pass", "def barrier(): pass\ndef fence(): pass"), set()),
+        # Only comments, docstrings and layout.
+        (edit(HELPER, "# rows", "# columns"), set()),
+        (edit(HELPER, "'''Moves x.'''", "'''Moves x\n    around.'''"), set()),
+        # A statement that changes a variable, and one that may do anything.
+        (edit(f"{KERNELS}/gemm_kernel.py", "a=1", "a=2"), {"gemm"}),
+        ({HELPER: TREE[HELPER] + "import sys\nsys.path.insert(0, '')\n"}, {"attention", "gemm", "layouts"}),
+        # Environment variables: the readers of the one that changed.
+        (edit(ENVS, "lambda: 1", "lambda: 2"), {"attention"}),
+        (edit(ENVS, "lambda: name", "lambda: name * 2"), {"gemm"}),
+        # An import is no change for others that use the imported name themselves.
+        (edit(f"{KERNELS}/attn.py", "import primus_turbo.common.envs as envs\n", ""), {"attention"}),
+        # Files no test uses, and files that are not code.
+        (edit(f"{KERNELS}/unused.py", "pass", "return 1"), set()),
+        ({f"{KERNELS}/new_kernel.py": "def f(): pass\n"}, set()),
+        ({"LICENSE": "new\n"}, set()),
+        ({"tools/check_license.py": "print()\n"}, set()),
+        # Removed, and renamed with its user.
+        ({f"{KERNELS}/plugins/a.py": None}, {"plugins"}),
+        (
+            {
+                HELPER: None,
+                f"{KERNELS}/utils/moved.py": TREE[HELPER],
+                **edit(f"{KERNELS}/attn.py", ".utils.helper", ".utils.moved"),
+            },
+            {"attention", "gemm", "layouts"},
+        ),
+        # Fixtures by name, and names of the module one returns.
+        (edit(f"{KERNELS}/from_fixture.py", "pass", "return 1"), {"fixture"}),
+        (edit(CONFTEST, "def ledger(): pass", "def ledger(): return 1"), {"gemm"}),
+        # C++: the operators of the function, of a header's function, of a macro, and a new registration.
+        (edit("csrc/kernels/fp4.cu", "fp4_kernel(x); }", "fp4_kernel(x + 1); }"), {"fp4"}),
+        (edit("csrc/kernels/fp4.cu", "pack<int>(x[0])", "pack<int>(x[1])"), {"fp4"}),
+        (edit(f"{INCLUDE}/pack.cuh", "    return x;", "    return x + 1;"), {"fp4", "fp8"}),
+        (edit(f"{INCLUDE}/pack.cuh", "PACK_BITS 4", "PACK_BITS 8"), {"fp4"}),
+        (edit(BINDINGS, "quant_fp8(Tensor x)", "quant_fp8(Tensor x, int y)"), {"fp8"}),
+        (edit("csrc/kernels/fp4.cu", "namespace turbo {\n", "namespace turbo { // fp4\n"), set()),
+    ],
+)
+def test_runs_the_tests_that_use_the_change(change, files, tests):
+    assert change(files) == tests
+
+
+def test_changes_add_up(change):
+    assert change(
+        {**edit(HELPER, "TILE = 64", "TILE = 32"), **edit(f"{OPS}/rope.py", "pass", "return 1")}
+    ) == {
+        "attention",
+        "rope",
+    }
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"setup.py": "", **edit(f"{OPS}/rope.py", "pass", "return 1")},
+        {"3rdparty/hipkittens": ""},
+        {".github/workflows/ci.yaml": ""},
+        {"tools/ci/run_pytest.py": ""},
+        {"primus_turbo/kernels/gemm/manifest.yaml": ""},
+        {"csrc/kernels/mla/k_delta.hip": ""},
+        edit(CONFTEST, "(config): pass", "(config): return 1"),  # a hook
+        edit(CONFTEST, "envs.reset_cache()", "envs.reset_cache(1)"),  # an autouse fixture
+        edit(ENVS, "def reset_cache(): pass", "def reset_cache(): return 1"),  # which uses this
+        edit(ENVS, "variables[name]()", "variables[name]"),  # what the conftest imports, in any way
+        edit(f"{INCLUDE}/pack.cuh", "return 0", "return 1"),  # no operator depends on it
+        {},
+    ],
+)
+def test_runs_the_whole_suite(change, files):
+    assert change(files) == [FULL]
+
+
+def test_a_file_in_neither_version_runs_the_whole_suite(tmp_path):
+    write(tmp_path, TREE)
+    assert select(["primus_turbo/gone.py"], tmp_path, {"primus_turbo/gone.py": None}) == [FULL]
+
+
+def test_command_line(tmp_path):
+    """The old versions come from the commit given; without it there is no selection, which CI runs as all."""
+    script = "tools/ci/select_tests.py"
+    write(tmp_path, {**TREE, script: (ROOT / script).read_text()})
+
+    def git(*args):
+        identity = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
+        subprocess.run(["git", *identity, *args], cwd=tmp_path, check=True, capture_output=True)
+
+    def run(base):
+        command = [sys.executable, script, base]
+        return subprocess.run(command, cwd=tmp_path, input=f"{HELPER}\n", capture_output=True, text=True)
+
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    write(tmp_path, edit(HELPER, "x + 1", "x + 2"))
+    git("commit", "-qam", "change")
+    done = run("HEAD^1")
+    assert done.stdout.split() == [f"tests/pytorch/test_{t}.py" for t in ("attention", "exports", "sources")]
+    assert f"{HELPER}:_shift" in done.stderr  # why
+    failed = run("HEAD^2")
+    assert failed.returncode and not failed.stdout
+
+
+@pytest.fixture(scope="module")
+def graph():
+    return Graph(ROOT, {})
+
+
+def test_facades_only_reexport():
+    """A package that defines something itself is not one whose import may be ignored."""
+    for package in select_tests.FACADES:
+        body = ast.parse((ROOT / package.replace(".", "/") / "__init__.py").read_bytes()).body
+        assert not [n for n in body if isinstance(n, (ast.FunctionDef, ast.ClassDef))], package
+
+
+@pytest.mark.parametrize(
+    "file, name, test",
+    [
+        ("primus_turbo/pytorch/ops/gemm_fp8.py", "gemm_fp8", "ops/test_gemm_fp8.py"),
+        ("primus_turbo/pytorch/ops/gemm_fp8.py", "gemm_fp8", "modules/test_linear_fp8.py"),
+        ("primus_turbo/common/envs.py", "PRIMUS_TURBO_ATTN_BACKEND", "ops/test_attention.py"),
+        ("tests/pytorch/test_utils.py", "compute_snr", "ops/test_grouped_gemm_fp8.py"),
+    ],
+)
+def test_names_of_this_repository(graph, file, name, test):
+    tests = graph.tests & set(graph.reach({(file, name)}))
+    assert f"{FULL}/{test}" in tests
+    assert len(tests) < len(graph.tests)
+
+
+def test_operators_of_this_repository():
+    bindings = "csrc/pytorch/bindings_pytorch.cpp"
+    graph = Graph(ROOT, {bindings: (ROOT / bindings).read_text()})
+    reached = graph.reach({("csrc/kernels/shuffle/shuffle.cu", "shuffle_weight")})
+    assert (select_tests.EXTENSION, "shuffle_weight") in reached
+    assert f"{FULL}/ops/test_quantization.py" in reached
+    assert (select_tests.EXTENSION, "hipblaslt_gemm") not in reached
