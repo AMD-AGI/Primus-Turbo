@@ -13,6 +13,43 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 The entries after this section are of `main`; the operators of the branch are in
 [Supported operators](./docs/supported_ops.md).
 
+- Removed: every operator family but the GEMMs and their quantizers. They are on `main`, to come back as Kernel
+  Cells; code that uses one stays on `main` until then.
+  - `primus_turbo.pytorch.ops`, 110 names: attention (`flash_attn_*`, `flex_attention*` with their masks and score
+    mods, `sparse_mla_func`, the Ulysses ones), RoPE (`dit_qk_norm_rope`, `fused_qkv_rope`, `fused_qkv_rmsnorm_rope`,
+    `linear_qk_norm_rope`, `qk_rmsnorm_rope_across_heads`), normalization and modulation (`rmsnorm*`, `adaln_*`,
+    `ln_modulate`, `gated_residual_adaln`, `ffn_down_gated_residual`), activations (`swiglu_with_probs`,
+    `geglu_with_probs`, `linear_gelu`), `cross_entropy`, `weight_deosc_*`, MoE (`moe_permute`, `moe_unpermute`,
+    `moe_dispatch`, `moe_combine`, `fused_mega_moe*`, the fused router, `tokens_per_expert_to_mask`, ZeroEP
+    `zero_ep_*`), the Zero collectives and collective GEMMs (`zero_*`), async-TP (`fused_all_gather_matmul`,
+    `fused_all_gather_scaled_matmul`, `fused_matmul_reduce_scatter`), `adaln_gemm_*`, `mlp_fp4`, `mlp_fp6`,
+    `grouped_mlp_fp4`, `gemm_fp4`, `gemm_fp6` and `grouped_gemm_fp4`.
+  - `primus_turbo.pytorch.modules`: `TurboAttention`, `RMSNorm`, `TokenDispatcher`, `DeepEPTokenDispatcher` and
+    `ZeroEPTokenDispatcher` with their configurations. `primus_turbo.pytorch.core`: `TurboStream`, `SymmetricMemory`,
+    `get_symm_mem_workspace`, and the modules `tilescale` and `attention_config`.
+  - Packages: `primus_turbo.pytorch.deep_ep`, `primus_turbo.pytorch.dist` and `primus_turbo.gluon`; in JAX
+    `primus_turbo.jax.deep_ep`, `jax.modules`, `jax.lax.moe`, `jax.lax.rmsnorm`, `jax.lax.attention_flydsl` and the
+    `moe` and `normalization` primitives.
+  - `GlobalBackendManager.set_attn_backend`, `set_sparse_attn_backend` and `set_moe_dispatch_combine_backend` and
+    their getters.
+  - The environment variables of those operators, which are ignored if set: `PRIMUS_TURBO_ATTN_*`,
+    `PRIMUS_FLYDSL_ATTN_*`, `PRIMUS_TURBO_FLEX_ATTENTION_*`, `PRIMUS_TURBO_MLA_*`, `PRIMUS_TURBO_SPARSE_ATTN_BACKEND`,
+    `PRIMUS_TURBO_DEEPEP_*`, `PRIMUS_TURBO_JAX_DEEPEP_MODE`, `PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM`,
+    `PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND`, `PRIMUS_TURBO_ZERO_*`, `PRIMUS_TURBO_ODC_GDA_*`, `PT_MEGA_FP8_*`,
+    `PRIMUS_TURBO_DGATE_ACC_ATOMIC`, `PRIMUS_TURBO_FUSED_GEMM_CONFIG`, `PRIMUS_FLYDSL_NN`, `PRIMUS_FLYDSL_NT`,
+    `PRIMUS_FLYDSL_WG` and `PRIMUS_MXFP4_BIAS_FOLD`.
+- Changed signatures of what stays:
+  - `grouped_quantize_fp8_with_trans` and `grouped_quantize_fp4_with_trans` no longer take `dest2src`,
+    `permuted_probs` and `total_m`.
+  - Arguments the registered ops no longer take:
+    - `gemm_impl`: `default_backend`;
+    - `grouped_gemm_impl`: `trans_a`, `default_backend`, `maybe_pre_sync`;
+    - `grouped_gemm_variable_k_impl` and `grouped_gemm_variable_k_accum_impl`: those, and `trans_b`;
+    - `grouped_gemm_fp8_impl`: `default_backend`, `maybe_pre_sync`, `n_real`;
+    - `grouped_gemm_fp8_variable_k_impl` and `grouped_gemm_fp8_variable_k_accum_impl`: those, and `m_real`.
+  - `Float4QuantConfig.use_contention_aware_launch` is gone.
+  - `AutoKernelDispatcher`, `KernelBackend`, `TuneCache` and `BackendEntry` are no longer in
+    `primus_turbo.pytorch.core.backend`: they are internals of `primus_turbo.dispatch`.
 - `primus_turbo/flydsl/`, `primus_turbo/triton/` and `csrc/` are gone. Every kernel of Primus-Turbo's
   own is a Kernel Cell in `primus_turbo/kernels/`; what several are built from is in
   `primus_turbo/common/`.
@@ -20,33 +57,34 @@ The entries after this section are of `main`; the operators of the branch are in
   - `grouped_gemm_fp4`; the BLOCKWISE granularity of `grouped_gemm_fp8`, and ROWWISE on gfx1250;
     the weights of `grouped_gemm` as a list of segments;
   - the TRITON backends of grouped GEMM, and the FLYDSL backends of the gfx950 dense GEMM (FP8, MXFP8,
-    MXFP6, MXFP4) and of the tensorwise grouped FP8 GEMM. `gemm_fp6` runs on AITER only;
+    MXFP6, MXFP4) and of the tensorwise grouped FP8 GEMM;
   - in JAX, the FlyDSL path of `grouped_gemm_fp8`, with `PRIMUS_FP8_BWD` and `PRIMUS_FP8_ROW_QUANT`.
 - Default backends: `grouped_gemm` FLYDSL on gfx950 and gfx1250 and CK on gfx942 (was TRITON);
   `grouped_gemm_fp8` tensorwise and rowwise CK, hipBLASLt on gfx1250 (was FLYDSL and TRITON); dense
   MXFP8 on gfx950 hipBLASLt (was FLYDSL).
 - `primus_turbo.arch` and `tools/check_arch_layout.py` are gone: no list of an architecture's kernels
-  is kept beside the Cells' manifests. `primus_turbo.capabilities` answers from those, with the same
-  features and answers, and now also checks that the entries and components a feature needs are there.
+  is kept beside the Cells' manifests. `primus_turbo.capabilities` answers from those for the features of the
+  GEMMs (`gemm.flydsl.bf16`, `gemm.flydsl.mxfp8`, `grouped_gemm.flydsl.bf16.wgrad_accum`), and now also checks
+  that the entries and components a feature needs are there. The features of the removed operators
+  (`attention.*`, `deep_ep.*`, `mega_moe.*`, `fused_collective_gemm.zero`) answer False, as any name it does not
+  know.
   `normalize_arch` and `device_arch` are in `primus_turbo.common.device`. `pyyaml` is a dependency of
   the package.
 - `primus_turbo/pytorch/kernels/` is gone. Which kernel runs a call is decided in
   `primus_turbo/dispatch/<operator>/`; `primus_turbo/pytorch/ops` keeps the operators, their
-  autograd and the registered ops, and `primus_turbo.pytorch.core.backend` the settings. The paths of
-  `primus_turbo.pytorch.ops`, `.modules` and `.core` are unchanged; code that imported the internal modules
-  changes as follows:
+  autograd and the registered ops, and `primus_turbo.pytorch.core.backend` the settings. What
+  `primus_turbo.pytorch.ops`, `.modules` and `.core` keep is at the same path (what they lost is listed above); code
+  that imported the internal modules changes as follows:
 
   | Was in `primus_turbo.pytorch.kernels` | Is in |
   |---|---|
   | `gemm.gemm_impl`: `gemm_impl` | `primus_turbo.pytorch.ops.gemm` |
   | `gemm.gemm_fp8_impl`: `gemm_fp8_impl`, `gemm_fp8_accum_impl` | `primus_turbo.pytorch.ops.gemm.fp8`; `default_backend` is a `BackendType` value or `None` for the operator's default |
-  | `gemm.gemm_fp4_impl`: `gemm_fp4_impl`, `gemm_fp4_accum_impl` | `primus_turbo.pytorch.ops.gemm_fp4`, likewise |
-  | `gemm.gemm_fp4_impl`: `_gemm_fp4_impl_eager` | `primus_turbo.kernels.gemm.dispatch.gemm_fp4` |
-  | `gemm.gemm_fp6_impl`: `gemm_fp6_impl`, `gemm_fp6_out_impl`, `mxfp6_linear_plan` | `primus_turbo.pytorch.ops.gemm_fp6` |
+  | `gemm.gemm_fp4_impl`, `gemm.gemm_fp6_impl` | gone with `gemm_fp4` and `gemm_fp6` (below) |
   | `grouped_gemm.grouped_gemm_impl`, `grouped_gemm_fp8_impl`: the registered ops | `primus_turbo.pytorch.ops.grouped_gemm`, `grouped_gemm_fp8` |
   | `grouped_gemm.grouped_gemm_utils`: `group_offs_from_lens` | `primus_turbo.dispatch.grouped_gemm.api` |
   | `quantization.quantization_impl`: `*_impl` | `primus_turbo.pytorch.ops.quantization` |
-  | `quantization.quantization_fp6_impl`: the packers | `primus_turbo.pytorch.ops.quantization_fp6` |
+  | `quantization.quantization_fp6_impl`: the packers | `primus_turbo.pytorch.ops.quantization_fp6`; the fused ones (`quantize_mxfp6_fused_dual`, `quantize_mxfp6_qk_norm_rope_bwd`, `quantize_mxfp6_gate_mul`, `mxfp6_col_sum_rows`) are gone |
   | `quantization.quantization_fp6_impl`: sizes, layouts, `check_mxfp6_support` | `primus_turbo.common.mxfp6` |
   | the backends and dispatchers of any of them | `primus_turbo.dispatch.<operator>`; dense GEMM: `primus_turbo.dispatch.gemm` (`api`, `_bf16`, `_fp8`) |
 
@@ -60,6 +98,11 @@ The entries after this section are of `main`; the operators of the branch are in
   found; it ran the default backend, whatever the warm-up had chosen. This holds for every GEMM with
   auto-tune. Nothing is timed, read from the tuning file or written to it during a capture; a call that was not
   run before the capture is not tuned.
+- New, on whenever auto-tune is: auto-tune keeps the winners it finds on disk, so that another process with the same
+  Primus-Turbo commit, GPU and libraries runs them without timing again. So far the bf16 / fp16 / fp32 `gemm` and
+  both bf16 / fp16 grouped GEMMs (`gemm.json`, `grouped_gemm.json`, `grouped_gemm_variable_k.json`), under
+  `~/.cache/primus_turbo/autotune` (`PRIMUS_TURBO_AUTOTUNE_CACHE`; `0` or `off`: nothing is read or written, and
+  every process tunes for itself). `PRIMUS_TURBO_AUTOTUNE_FORCE=1` times every signature again once per run.
 - Auto-tune with a backend pinned: `gemm` asks that backend's Kernel Cells whether they take the call, without
   `PRIMUS_TURBO_KERNEL_CELLS`. HIPKITTENS and, on gfx950, FLYDSL raised `cannot handle the given inputs` although
   their Cell takes it. The error for a call that none takes now says why, Cell by Cell.
@@ -345,17 +388,12 @@ The entries after this section are of `main`; the operators of the branch are in
   source is not loaded. After an edit in a checkout, `python -m primus_turbo.kernels build [KERNEL_ID]`
   rebuilds it. `PRIMUS_TURBO_BUILD_KERNEL_CELLS`, `PRIMUS_TURBO_KERNEL_CACHE`, `build --force` and
   `build --into-package` are gone.
-- `torch.compile` with MXFP4: code that Inductor cached with an earlier version calls the MXFP4 GEMM with
-  an argument that is gone (`expected at most 11 argument(s)`). Clear the Inductor cache after updating.
 - Calls that no remaining kernel takes raise in the forward: MXFP8 `gemm_fp8` on gfx950 with M or N
-  not a multiple of 16 (the FLYDSL backend took them); an MXFP4 backward whose output has 2**32
-  bytes or more, `grouped_gemm_fp8` ROWWISE with `fuse_bgrad_accum_pattern`, and an MXFP8 grouped
-  weight on gfx1250 outside its MX layout.
+  not a multiple of 16 (the FLYDSL backend took them), `grouped_gemm_fp8` ROWWISE with
+  `fuse_bgrad_accum_pattern`, and an MXFP8 grouped weight on gfx1250 outside its MX layout.
 - MXFP8 `gemm_fp8` on gfx950 with an output of 4 GiB or more runs on the TURBO backend
   instead of the default, hipBLASLt, which has no kernel for it. TURBO does not accumulate and needs K
   of 384 or more; other such calls raise.
-- The AITER backend of `gemm_fp4` takes bf16 outputs only, which is what AITER writes; other outputs
-  run on hipBLASLt, and with `use_preshuffle`, which only AITER takes, raise.
 - A harness only judges and times Cells; the operators no longer ask it anything. Whether a Cell takes a call is
   `primus_turbo.kernels.accepts(cell, request)`, with the request from `primus_turbo.kernels.request(cell, shape, ...)`;
   the harness functions `request` and `supported` are gone. A native Cell binds its C functions to the entry itself,
@@ -365,10 +403,6 @@ The entries after this section are of `main`; the operators of the branch are in
   a new one by its directory alone. `results.jsonl` and `python -m primus_turbo.kernels evidence` are the author's
   data, for review. `PRIMUS_TURBO_AUTOTUNE_FORCE=1` times every signature again once per run instead of using the
   winner on disk.
-- The defaults of the MXFP4 and MXFP6 GEMMs are data in `defaults/<arch>.py` too: hipBLASLt for raw MXFP4 operands
-  (`gemm_mxfp4`), AITER for those already in its layout (`gemm_mxfp4_preshuffled`) and for MXFP6 (`gemm_mxfp6`). What
-  runs is unchanged. AITER's launch moved from `primus_turbo/common/aiter_gemm.py` to
-  `primus_turbo/kernels/gemm/dispatch_aiter.py`, beside the two backends that use it.
 - Fixed: the hipBLASLt backend of `gemm_fp8` took calls its binding refuses: TT, NN with a transposed output, and
   operands that are not contiguous. They raised at run time, and now another backend runs them.
 - `gemm_fp8` with MX_BLOCKWISE quantizes into the operand format of the Cell that the MXFP8 GEMM runs
