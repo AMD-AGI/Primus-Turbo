@@ -268,6 +268,20 @@ def is_set(name: str) -> bool:
     return name in os.environ
 
 
+def set_env(name: str, value: str | None) -> None:
+    """Write ``name`` into ``os.environ`` (``None`` removes it) and drop its cached value.
+
+    The next read of ``envs.<name>`` parses the new value. C++ sees the write only if it has not
+    read and cached the variable yet.
+    """
+    _check_declared(name)
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
+    _cache.pop(name, None)
+
+
 def reset_cache(*names: str) -> None:
     """Drop the cached values of ``names`` (all variables if none are given).
 
@@ -279,3 +293,16 @@ def reset_cache(*names: str) -> None:
     for name in names:
         _check_declared(name)
         _cache.pop(name, None)
+
+
+def disable_envs_cache() -> None:
+    """Read every variable from the environment on each access, until ``enable_envs_cache()``."""
+    global _cache_enabled
+    _cache_enabled = False
+    _cache.clear()
+
+
+def enable_envs_cache() -> None:
+    """Go back to the default: cache each variable at its first read."""
+    global _cache_enabled
+    _cache_enabled = True
