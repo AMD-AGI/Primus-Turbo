@@ -26,6 +26,7 @@ from primus_turbo.pytorch.core.quantized_tensor import (
 from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp8_impl import (
     grouped_gemm_fp8_dglu_impl,
+    grouped_gemm_fp8_direct,
     grouped_gemm_fp8_glu_impl,
     grouped_gemm_fp8_impl,
     grouped_gemm_fp8_variable_k_accum_impl,
@@ -677,7 +678,7 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
 
         # act_row shares x_row's padded rows, so it reads under ``offs_row`` and writes
         # tight; the output is over-allocated to those padded rows and sliced back.
-        out = grouped_gemm_fp8_impl(
+        out = grouped_gemm_fp8_direct(
             act_row,
             w2_row,
             act_row_scale,
@@ -816,7 +817,7 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
         )
         # grad_x = grad_l1 @ w1_col^T, contracting 2I. grad_l1 reuses gradO's tables --
         # the two have the same M and group_lens.
-        grad_x = grouped_gemm_fp8_impl(
+        grad_x = grouped_gemm_fp8_direct(
             gl_row,
             w1_col,
             gl_row_scale,
