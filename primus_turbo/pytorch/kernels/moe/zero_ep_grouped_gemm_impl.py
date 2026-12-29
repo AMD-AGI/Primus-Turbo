@@ -41,6 +41,8 @@ from primus_turbo.pytorch.kernels.moe.zero_ep_impl import (
 __all__ = ["dispatch_gemm", "gemm_combine_post", "grouped_gemm", "replay_gemm", "wgrad"]
 
 TILE_N = 256
+# m-blocks of <= 128 rows (expert tails) on a 128-row tile with a 3-deep k ring; 4 does not fit the LDS
+SHORT_BUFFERS = 3
 
 
 def _out_cols(b: torch.Tensor, b_nn: bool) -> int:
@@ -92,6 +94,7 @@ def grouped_gemm(
         tile_n=TILE_N,
         m_warp=warps[0],
         n_warp=warps[1],
+        short_buffers=SHORT_BUFFERS,
         **gate,
     )
 

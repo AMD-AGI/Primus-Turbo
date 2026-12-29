@@ -18,7 +18,9 @@
 in row order. One workgroup computes one ``256 x tile_n`` block with the Mega tile
 (``primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile.nt_gemm_tile``), A read densely by TDM from the
 m-block's first row and bounded by its rows: it never reads a row of another m-block, which may not
-have landed yet.
+have landed yet. With ``short_buffers`` an m-block of at most 128 rows (an expert's tail) takes a
+``128 x tile_n`` tile on a deeper k ring instead: at half the rows the matrix work of a k-tile no longer
+covers the next load, so the 2-deep ring of the full tile would stall on it.
 
 Two optional hooks connect it to the copy engines:
 
@@ -95,6 +97,16 @@ def _bump(tid, live, i64_counters, block_m):
         atomic_add(i64_counters, block_m, fx.Int64(1), scope="sys")
 
 
+@ASTRewriter.transform
+def _tile(base_ptr, rows, kw, SHORT_BUFFERS):
+    # an m-block of at most half a tile of rows: a half-height tile, on a deeper ring (its matrix work per
+    # k-tile no longer covers one load)
+    if (rows > fx.Int32(0)) & (rows <= fx.Int32(TILE_M // 2)):
+        nt_gemm_tile(base_ptr, tile_m=TILE_M // 2, num_buffers=SHORT_BUFFERS, **kw)
+    else:
+        nt_gemm_tile(base_ptr, tile_m=TILE_M, **kw)
+
+
 @flyc.jit
 def _launch_zero_ep_ggemm(
     arg_c: fx.Pointer,
@@ -126,9 +138,14 @@ def _launch_zero_ep_ggemm(
     MAX_QUEUES: Constexpr[int],
     BUMP: Constexpr[int],
     RANK: Constexpr[int],
+    SHORT_BUFFERS: Constexpr[int],
 ):
     block = m_warp * n_warp * WAVE
     arena_bytes = tile_geometry(TILE_M, tile_n, tile_k, bool(b_nn))[3]
+    if SHORT_BUFFERS:
+        arena_bytes = max(
+            arena_bytes, tile_geometry(TILE_M // 2, tile_n, tile_k, bool(b_nn), SHORT_BUFFERS)[3]
+        )
     if arena_bytes > GFX1250_LDS_BYTES:
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
     if WAITERS > block:
@@ -185,8 +202,7 @@ def _launch_zero_ep_ggemm(
         c_addr = fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_c))) + (
             fx.Int64(row0) * fx.Int64(LDC) + fx.Int64(blk_n)
         ) * fx.Int64(EB)
-        nt_gemm_tile(
-            base_ptr,
+        kw = dict(
             gA_base=gA,
             lda=LDA,
             a_row0=row0,
@@ -203,7 +219,6 @@ def _launch_zero_ep_ggemm(
             n_valid=i32_n - blk_n,
             i32_k=i32_k,
             live=live,
-            tile_m=TILE_M,
             tile_n=tile_n,
             tile_k=tile_k,
             m_warp=m_warp,
@@ -213,6 +228,10 @@ def _launch_zero_ep_ggemm(
             i32_n=i32_n,
             c_cache_modifier=CPOL_SYSTEM_STREAM if BUMP else 0,
         )
+        if const_expr(SHORT_BUFFERS > 0):
+            _tile(base_ptr, rows, kw, SHORT_BUFFERS)
+        else:
+            nt_gemm_tile(base_ptr, tile_m=TILE_M, **kw)
         if const_expr(BUMP):
             _bump(tid, live, i64_counters, block_m)
 
@@ -248,6 +267,7 @@ def zero_ep_grouped_gemm_gfx1250(
     m_warp: int = 4,
     n_warp: int = 2,
     group_m: int = 16,
+    short_buffers: int = 0,
 ) -> torch.Tensor:
     """``out[p] = a[p] @ b[x].T`` (``@ b[x]`` with ``b_nn``) for every row p of each m-block of
     ``tiles`` (int32 ``[max_tiles, 4]``: local expert x, first row, rows, chunk; the first ``info[0]``
@@ -259,7 +279,8 @@ def zero_ep_grouped_gemm_gfx1250(
     wait for ``generation`` in the words of every m-block's chunk, sources ``< num_ranks`` and queues
     ``< num_queues``. ``counters`` (int64 ``[max_tiles]``): add 1 per n-block of m-block j to
     ``counters[j]`` once its stores are visible to the copy engines.
-    ``tile_k`` 0 is 128 when it divides K, else 64.
+    ``tile_k`` 0 is 128 when it divides K, else 64. ``short_buffers`` (0: off) runs the m-blocks of at most
+    128 rows on a 128-row tile with a ring of that many k-tiles, when K has as many.
     """
     _require_gfx1250(a.device)
     G, N, K = b.shape
@@ -270,6 +291,8 @@ def zero_ep_grouped_gemm_gfx1250(
     assert a.dtype == b.dtype == out.dtype == torch.bfloat16
     assert a.dim() == 2 and a.shape[1] == K and out.shape[1] == N
     assert K % tile_k == 0 and K // tile_k >= NUM_BUFFERS, "K must be a whole number of >= 2 k-tiles"
+    if K // tile_k < short_buffers:
+        short_buffers = 0
     assert a.is_contiguous() and b.is_contiguous() and out.is_contiguous()
     assert tiles.dtype == torch.int32 and tiles.dim() == 2 and tiles.shape[1] == 4 and tiles.is_contiguous()
     assert info.dtype == torch.int32 and info.numel() >= 2
@@ -315,6 +338,7 @@ def zero_ep_grouped_gemm_gfx1250(
         max_queues,
         int(counters is not None),
         rank,
+        short_buffers,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
