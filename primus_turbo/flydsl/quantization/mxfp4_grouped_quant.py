@@ -35,8 +35,6 @@ rule ``_permute_kernel`` applies) instead of gathering it -- an OOB
 existing live predicate for free. See ``grouped_quant_mxfp4_raw``.
 """
 
-import gc
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm as _llvm
@@ -60,7 +58,7 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     _readfirstlane_i32,
     make_row_band_resource,
     xcd_remap_pid,
-    xcd_remap_pid_blocked,
+    xcd_remap_pid_blocked_dyn,
 )
 
 MB = 32  # MXFP4 microblock (elems per E8M0)
@@ -108,14 +106,11 @@ def _half_to_f32bits(raw16, is_fp16):
 
 
 def compile_grouped_mxfp4_qdual(
-    total_M,
     N,
     G,
-    M_pad_col,
     N_pad,
     row_rht,
     col_rht,
-    src_M=0,
     gather=False,
     zero_rule=False,
     nt_load=True,
@@ -129,7 +124,11 @@ def compile_grouped_mxfp4_qdual(
     row_sr=False,
     col_sr=False,
 ):
-    """Compile the fused grouped mxfp4 dual quant. Shapes/recipes are baked.
+    """Compile the fused grouped mxfp4 dual quant. The N-side shapes and the recipes are
+    baked; the row counts are not. The launcher takes the padded-M block count ``n_bm``
+    (``M_pad_col // bm``), the destination row count ``total_m`` and, under ``gather``, the
+    source row count ``src_m`` as arguments, so one compiled kernel serves every per-step
+    token count.
 
     Prologue chain (one @flyc.jit stub, no host metadata ops / D2H):
       1) ``pad`` (1 thread): tight GO -> 512-aligned col lens/offs (LC/OC);
@@ -140,8 +139,8 @@ def compile_grouped_mxfp4_qdual(
     tile stays within one group).
 
     ``gather`` (the routing/permute fusion): when True, ``X`` is the SOURCE
-    ``[src_M, N]`` pre-permutation activation instead of the already-permuted
-    ``[total_M, N]`` tensor, and the tile read gathers row ``D2S[row]`` instead
+    ``[src_m, N]`` pre-permutation activation instead of the already-permuted
+    ``[total_m, N]`` tensor, and the tile read gathers row ``D2S[row]`` instead
     of reading row ``row`` directly. ``zero_rule`` additionally zero-fills a
     destination row whose ``PP[row]`` (permuted prob) is exactly 0.0, matching
     ``_permute_kernel``'s routing_map-padding convention -- free, since an OOB
@@ -181,14 +180,14 @@ def compile_grouped_mxfp4_qdual(
     _NCOLT = (_NCOLP + HALF - 1) // HALF  # pairs per COL-half thread
     _NLOAD = (_NW + nth * 4 - 1) // (nth * 4)  # vec4 i32 loads/thread
     _CWIT = (LDSC_DW + nth * 4 - 1) // (nth * 4)  # col write-back vec4 iters
-    NBM = M_pad_col // BM  # padded-M blocks (col layout)
     NBK = (N_pad + BK - 1) // BK  # N blocks (ceil; BK may overshoot 128-aligned N_pad)
     ROW_SC_N = N_pad // 32  # rowwise scale cols
-    COL_SC_N = M_pad_col // 32  # colwise scale cols
     ROW_OUT_W = N_pad // 8  # rowwise fp4 i32 words per row
+    # The padded-M extent follows the token count, so it is not baked: the launch passes
+    # n_bm = M_pad_col // BM, and the kernel derives the colwise widths from it as
+    # n_bm * _RMB scale cols (M_pad_col / 32) and n_bm * DWPC fp4 i32 words (M_pad_col / 8).
 
     _MW = 2  # int32 slots per META entry: (in_rebase, in_end)
-    COL_OUT_W = M_pad_col // 8  # colwise fp4 i32 words per col
 
     # ---- LDS tile bank swizzle -------------------------------------------------
     # Measured on the champion (artifacts/PROFILE.md): SQ_LDS_BANK_CONFLICT was 74.7% of
@@ -228,8 +227,8 @@ def compile_grouped_mxfp4_qdual(
         key = ((row >> fx.Int32(5)) ^ (row & fx.Int32(7))) * fx.Int32(4)
         return (p & fx.Int32(~(_TCW - 1))) + ((p + key) & fx.Int32(_TCW - 1))
 
-    def _remap(bid):
-        """Contiguous-slice (xcd_remap_pid) vs band-cyclic (xcd_remap_pid_blocked).
+    def _remap(bid, n_tiles):
+        """Contiguous-slice (xcd_remap_pid) vs band-cyclic (xcd_remap_pid_blocked_dyn).
 
         For a fixed destination block `bt` the NBK column tiles all read the SAME
         BM source rows (256 x 2880 x 2 = 1.47 MB), which fits one XCD's 4 MB private
@@ -238,16 +237,18 @@ def compile_grouped_mxfp4_qdual(
         Band-cyclic with xcd_blk >= NBK keeps a whole bt run on one XCD and makes
         that reuse L2-private while every XCD still samples the entire token range.
         Contiguous slices are measured dead for grouped/MoE kernels.
+
+        ``n_tiles`` (the launched grid) is a runtime value, hence the ``_dyn`` variant
+        of the band-cyclic remap.
         """
-        I32 = fx.Int32
         if xcd_blk > 1:
-            return xcd_remap_pid_blocked(bid, I32(NBM * NBK), num_xcd, xcd_blk)
-        return xcd_remap_pid(bid, I32(NBM * NBK), num_xcd)
+            return xcd_remap_pid_blocked_dyn(bid, n_tiles, num_xcd, xcd_blk)
+        return xcd_remap_pid(bid, n_tiles, num_xcd)
 
     _CM_LOAD = 2 if nt_load else 0
     _CM_STORE = 2 if nt_store else 0
 
-    def _decode_tile(pid):
+    def _decode_tile(pid, n_bm):
         """Tile id -> (padded-M block, N block).
 
         Destination-major (production): consecutive ids share one bt, so the same
@@ -255,17 +256,17 @@ def compile_grouped_mxfp4_qdual(
         cross-expert top-k reuse is long range, so the WHOLE source has to stay
         LLC-resident for it to pay.
         Column-major: consecutive ids sweep every bt within one column band, so the
-        live source slice is only src_M*BK*2 bytes. MEASURED AND REFUTED in round 2
+        live source slice is only src_m*BK*2 bytes. MEASURED AND REFUTED in round 2
         (25-30% worse at every non-zero LLC pressure); kept only as a knob.
         """
         I32 = fx.Int32
         if col_major:
-            bkc = pid // I32(NBM)
-            return pid - bkc * I32(NBM), bkc
+            bkc = pid // n_bm
+            return pid - bkc * n_bm, bkc
         bt = pid // I32(NBK)
         return bt, pid - bt * I32(NBK)
 
-    def _mk_src_rsrc(X, in_rebase, in_end):
+    def _mk_src_rsrc(X, in_rebase, in_end, src_m):
         """SRD for the tile read. Band-rebased per group (contiguous) or whole-tensor
         over the source tokens (gather), where the row is an arbitrary token."""
         if not gather:
@@ -273,15 +274,15 @@ def compile_grouped_mxfp4_qdual(
                 buffer_ops.extract_base_index(X), in_rebase, in_end, fx.Int32(N >> 1), 4
             )
         return make_row_band_resource(
-            buffer_ops.extract_base_index(X), fx.Int32(0), fx.Int32(src_M), fx.Int32(N >> 1), 4
+            buffer_ops.extract_base_index(X), fx.Int32(0), src_m, fx.Int32(N >> 1), 4
         )
 
-    def _mk_idx_rsrc(D2S, PP):
+    def _mk_idx_rsrc(D2S, PP, total_m):
         if not gather:
             return None, None
-        dr = buffer_ops.create_buffer_resource(D2S, max_size=False, num_records_bytes=fx.Int32(total_M * 4))
+        dr = buffer_ops.create_buffer_resource(D2S, max_size=False, num_records_bytes=total_m * fx.Int32(4))
         pr = (
-            buffer_ops.create_buffer_resource(PP, max_size=False, num_records_bytes=fx.Int32(total_M * 4))
+            buffer_ops.create_buffer_resource(PP, max_size=False, num_records_bytes=total_m * fx.Int32(4))
             if zero_rule
             else None
         )
@@ -314,16 +315,16 @@ def compile_grouped_mxfp4_qdual(
         ldsc: fx.Array[fx.Int32, LDSC_DW, 16]
 
     _PRE_BLK = 256
-    _PRE_GRID = (NBM + _PRE_BLK - 1) // _PRE_BLK
 
     @flyc.kernel(name="mxfp4_grouped_quant_meta", known_block_size=[_PRE_BLK, 1, 1])
     def pre(
         GO: fx.Tensor,  # tight per-group offs (int32 view of int64 [G+1])
         LC: fx.Tensor,  # OUT: 512-aligned per-group lens (int64 [G])
         OC: fx.Tensor,  # OUT: 512-aligned per-group offs (int64 [G+1])
-        META: fx.Tensor,  # OUT: int32 [NBM, 2] = (in_rebase, in_end) per padded-M block
+        META: fx.Tensor,  # OUT: int32 [n_bm, 2] = (in_rebase, in_end) per padded-M block
+        n_bm: fx.Int32,  # padded-M blocks, M_pad_col // BM
     ):
-        """Per-padded-M-block group metadata, computed ONCE (NBM = 576 threads) instead of
+        """Per-padded-M-block group metadata, computed ONCE (n_bm = 576 threads) instead of
         once per workgroup x wave inside the main kernel.
 
         Hardware counters on C8 (artifacts/PROFILE_C8.md): the inline O(G) 512-aligned
@@ -374,22 +375,25 @@ def compile_grouped_mxfp4_qdual(
         buffer_ops.buffer_store(z, lc_r, 2 * tid + I32(1))
         buffer_ops.buffer_store(cap_off, oc_r, 2 * tid)
         buffer_ops.buffer_store(z, oc_r, 2 * tid + I32(1))
-        m_r = buffer_ops.create_buffer_resource(META, max_size=False, num_records_bytes=I32(NBM * _MW * 4))
+        m_r = buffer_ops.create_buffer_resource(META, max_size=False, num_records_bytes=n_bm * I32(_MW * 4))
         buffer_ops.buffer_store(in_rebase, m_r, _MW * tid)
         buffer_ops.buffer_store(in_end, m_r, _MW * tid + I32(1))
 
     @flyc.kernel(name="mxfp4_grouped_quant_dual", known_block_size=[nth, 1, 1])
     def kern(
-        X: fx.Tensor,  # int32 view of bf16/fp16 [src_M, N] when gather else [total_M, N]
-        D2S: fx.Tensor,  # int32 [total_M] dest row -> source row (gather only)
-        PP: fx.Tensor,  # float32 [total_M] permuted probs (zero_rule only)
-        ROW_OUT: fx.Tensor,  # int32 view fp4 [total_M, N_pad/8]
-        ROW_SC: fx.Tensor,  # uint8 [total_M, N_pad/32]
+        X: fx.Tensor,  # int32 view of bf16/fp16 [src_m, N] when gather else [total_m, N]
+        D2S: fx.Tensor,  # int32 [total_m] dest row -> source row (gather only)
+        PP: fx.Tensor,  # float32 [total_m] permuted probs (zero_rule only)
+        ROW_OUT: fx.Tensor,  # int32 view fp4 [total_m, N_pad/8]
+        ROW_SC: fx.Tensor,  # uint8 [total_m, N_pad/32]
         COL_OUT: fx.Tensor,  # int32 view fp4 [N, M_pad_col/8]
         COL_SC: fx.Tensor,  # uint8 [N, M_pad_col/32]
-        META: fx.Tensor,  # int32 [NBM, 2] = (in_rebase, in_end), filled by ``pre``
+        META: fx.Tensor,  # int32 [n_bm, 2] = (in_rebase, in_end), filled by ``pre``
         SR_SEED: fx.Int32,  # per-launch stochastic-rounding seed (0 when SR off)
         SCALE_ROUNDING_BIAS: fx.Int32,
+        n_bm: fx.Int32,  # padded-M blocks, M_pad_col // BM
+        total_m: fx.Int32,  # destination rows (the D2S / PP length under gather)
+        src_m: fx.Int32,  # source rows of X under gather
     ):
         # Fused dual tile (one BM x BK tile / WG, one microblock/thread). The per-tile
         # group metadata (in_rebase = abs input row of local 0, in_end = group input end)
@@ -403,12 +407,14 @@ def compile_grouped_mxfp4_qdual(
         tid = fx.thread_idx.x
         # XCD-aware tile remap: spread WGs across the XCDs for L2 locality + full CU
         # occupancy (the linear pid map left ~40% of CUs idle -> memory-bound lever).
-        pid = _remap(fx.block_idx.x)
-        bt, bkc = _decode_tile(pid)  # padded-M block (one tile -> one group), N block
+        pid = _remap(fx.block_idx.x, n_bm * I32(NBK))
+        bt, bkc = _decode_tile(pid, n_bm)  # padded-M block (one tile -> one group), N block
 
         # bt is workgroup-uniform, so both dwords come off the scalar unit through the
         # constant cache: two s_buffer_load in place of the whole scan.
-        meta_r = buffer_ops.create_buffer_resource(META, max_size=False, num_records_bytes=I32(NBM * _MW * 4))
+        meta_r = buffer_ops.create_buffer_resource(
+            META, max_size=False, num_records_bytes=n_bm * I32(_MW * 4)
+        )
         in_rebase = fx.Int32(
             buffer_ops.buffer_load(meta_r, bt * I32(_MW), vec_width=1, dtype=T.i32, is_scalar=True)
         )
@@ -435,10 +441,10 @@ def compile_grouped_mxfp4_qdual(
         # loads issued first for read MLP; past-group rows / >=N cols -> 0); when
         # ``gather``, X[D2S[in_rebase + tr], ...] instead (arbitrary source row) ----
         # Re-base the SRD at this group's row band [in_rebase, in_end) in i64 so the
-        # int32 offset only spans the band (X's flat total_M*N/2 exceeds 2^31), or
-        # (gather) at the whole source [0, src_M) since the gathered row is arbitrary.
-        rsrc = _mk_src_rsrc(X, in_rebase, in_end)
-        d2s_r, pp_r = _mk_idx_rsrc(D2S, PP)
+        # int32 offset only spans the band (X's flat total_m*N/2 exceeds 2^31), or
+        # (gather) at the whole source [0, src_m) since the gathered row is arbitrary.
+        rsrc = _mk_src_rsrc(X, in_rebase, in_end, src_m)
+        d2s_r, pp_r = _mk_idx_rsrc(D2S, PP, total_m)
         c0w = bkc * I32(_TCW)
         _vecs = []
         for chunk in range_constexpr(_NLOAD):
@@ -465,21 +471,21 @@ def compile_grouped_mxfp4_qdual(
 
         # Re-base each output SRD in i64 at this WG's band so the int32 store offset stays
         # small: ROW_* over the group row band [in_rebase, in_end); COL_* over the N-feature
-        # band [bkc*BK, N). The whole-tensor total_M*N_pad/8 (row) and N*M_pad_col/8 (col)
-        # spans both exceed 2^31 for large total_M.
+        # band [bkc*BK, N). The whole-tensor total_m*N_pad/8 (row) and N*M_pad_col/8 (col)
+        # spans both exceed 2^31 for large total_m.
         orsrc = make_row_band_resource(
             buffer_ops.extract_base_index(ROW_OUT), in_rebase, in_end, I32(ROW_OUT_W), 4
         )
         rscrsrc = make_row_band_resource(
             buffer_ops.extract_base_index(ROW_SC), in_rebase, in_end, I32(ROW_SC_N), 1
         )
+        col_sc_n = n_bm * I32(_RMB)  # colwise scale cols, M_pad_col / 32
+        col_out_w = n_bm * I32(DWPC)  # colwise fp4 i32 words per col, M_pad_col / 8
         col_base = bkc * I32(BK)
         corsrc = make_row_band_resource(
-            buffer_ops.extract_base_index(COL_OUT), col_base, I32(N), I32(COL_OUT_W), 4
+            buffer_ops.extract_base_index(COL_OUT), col_base, I32(N), col_out_w, 4
         )
-        cscrsrc = make_row_band_resource(
-            buffer_ops.extract_base_index(COL_SC), col_base, I32(N), I32(COL_SC_N), 1
-        )
+        cscrsrc = make_row_band_resource(buffer_ops.extract_base_index(COL_SC), col_base, I32(N), col_sc_n, 1)
 
         # Concurrent halves: ROW half (tid<HALF) casts tight-M + 128B-coalesced store;
         # COL half (tid>=HALF) casts the transpose + stages fp4 to ldsc (c-major). The
@@ -546,7 +552,7 @@ def compile_grouped_mxfp4_qdual(
                     gcol = bkc * I32(BK) + c_col
                     # grid-unique col-microblock seed = its colwise-scale linear index
                     # (salted apart from row)
-                    cseed = _sr_hash((SR_SEED ^ _SR_COL_SALT) ^ (gcol * COL_SC_N + gmmb)) if col_sr else None
+                    cseed = _sr_hash((SR_SEED ^ _SR_COL_SALT) ^ (gcol * col_sc_n + gmmb)) if col_sr else None
                     cwords = _cvt_microblock_to_fp4(cvf, arith.bitcast(T.f32, cnative), cseed)
                     _lds_store_vec4(
                         lds.ldsc.ptr,
@@ -556,7 +562,7 @@ def compile_grouped_mxfp4_qdual(
                     buffer_ops.buffer_store(
                         arith.trunci(T.i8, cbiased & 0xFF),
                         cscrsrc,
-                        c_col * I32(COL_SC_N) + gmmb,  # band-local (bkc*BK folded into SRD)
+                        c_col * col_sc_n + gmmb,  # band-local (bkc*BK folded into SRD)
                         mask=gcol < I32(N),
                     )
         fx.barrier()
@@ -567,7 +573,7 @@ def compile_grouped_mxfp4_qdual(
             dwi0 = lo - cc * I32(DWPC)  # i32 within feature's M-run
             v4 = _lds_load_vec4(lds.ldsc.ptr, lo)
             gcol = bkc * I32(BK) + cc
-            cob = cc * I32(COL_OUT_W) + bt * I32(DWPC) + dwi0  # band-local (bkc*BK folded into SRD)
+            cob = cc * col_out_w + bt * I32(DWPC) + dwi0  # band-local (bkc*BK folded into SRD)
             buffer_ops.buffer_store(
                 v4, corsrc, (gcol < I32(N)).select(cob, I32(_OOB)), cache_modifier=_CM_STORE
             )
@@ -587,20 +593,37 @@ def compile_grouped_mxfp4_qdual(
         META: fx.Tensor,
         SR_SEED: fx.Int32,
         SCALE_ROUNDING_BIAS: fx.Int32,
+        n_bm: fx.Int32,
+        total_m: fx.Int32,
+        src_m: fx.Int32,
         stream: fx.Stream,
     ):
-        # ``pre`` (NBM threads, ~3 workgroups) does the O(G) padded-offset scan once per
+        # ``pre`` (n_bm threads, ~3 workgroups) does the O(G) padded-offset scan once per
         # padded-M block and emits the padded lens/offs; ``kern`` reads two dwords of it.
-        pre(GO, LC, OC, META).launch(grid=(_PRE_GRID, 1, 1), block=(_PRE_BLK, 1, 1), stream=stream)
-        kern(X, D2S, PP, ROW_OUT, ROW_SC, COL_OUT, COL_SC, META, SR_SEED, SCALE_ROUNDING_BIAS).launch(
-            grid=(NBM * NBK, 1, 1), block=(nth, 1, 1), stream=stream
-        )
+        pre_grid = (n_bm + fx.Int32(_PRE_BLK - 1)) // fx.Int32(_PRE_BLK)
+        pre(GO, LC, OC, META, n_bm).launch(grid=(pre_grid, 1, 1), block=(_PRE_BLK, 1, 1), stream=stream)
+        kern(
+            X,
+            D2S,
+            PP,
+            ROW_OUT,
+            ROW_SC,
+            COL_OUT,
+            COL_SC,
+            META,
+            SR_SEED,
+            SCALE_ROUNDING_BIAS,
+            n_bm,
+            total_m,
+            src_m,
+        ).launch(grid=(n_bm * fx.Int32(NBK), 1, 1), block=(nth, 1, 1), stream=stream)
 
     return launch
 
 
+# One compiled quant per static shape and recipe: the row counts are launch arguments, so the
+# per-step token count never reaches the key.
 _GQ_MXFP4_CACHE: dict = {}
-_GQ_MXFP4_CACHE_CAP = 64  # bound the per-(total_M) compiled-quant cache (broad-sweep OOM guard)
 
 
 def grouped_quant_mxfp4_raw(
@@ -673,6 +696,7 @@ def grouped_quant_mxfp4_raw(
     assert N % MB == 0, f"N must be a multiple of {MB}"
     N_pad = (N + 127) // 128 * 128
     M_pad_col = (total_M + G * 256 + 255) // 256 * 256  # current-main producer/consumer contract
+    n_bm = (M_pad_col + bm - 1) // bm  # padded-M blocks, the launch's tile rows
 
     dev = x.device
     row_out = torch.empty(total_M, N_pad // 2, dtype=torch.uint8, device=dev)
@@ -682,7 +706,7 @@ def grouped_quant_mxfp4_raw(
     lens_col = torch.empty(G, dtype=torch.int64, device=dev)
     offs_col = torch.empty(G + 1, dtype=torch.int64, device=dev)
     # per-padded-M-block (in_rebase, in_end), filled by the ``pre`` prologue kernel
-    meta = torch.empty(((M_pad_col + bm - 1) // bm) * 2, dtype=torch.int32, device=dev)
+    meta = torch.empty(n_bm * 2, dtype=torch.int32, device=dev)
 
     # int32 views of the int64 [G+1] offs (low word carries the value; token offsets
     # < 2^31). The kernel reads GO and fills the 512-aligned col lens/offs (lc/oc) on-device.
@@ -696,11 +720,8 @@ def grouped_quant_mxfp4_raw(
     pp_arg = pp if pp is not None else go.view(torch.float32)
 
     key = (
-        total_M,
-        src_M,
         N,
         G,
-        M_pad_col,
         N_pad,
         bool(row_rht),
         bool(col_rht),
@@ -725,14 +746,11 @@ def grouped_quant_mxfp4_raw(
     coi = col_out.view(torch.int32)
     if comp is None:
         launch = compile_grouped_mxfp4_qdual(
-            total_M,
             N,
             G,
-            M_pad_col,
             N_pad,
             bool(row_rht),
             bool(col_rht),
-            src_M=src_M,
             gather=gather,
             zero_rule=zero_rule,
             nt_load=bool(nt_load),
@@ -761,14 +779,11 @@ def grouped_quant_mxfp4_raw(
             meta,
             0,
             1 << 21,
+            n_bm,
+            total_M,
+            src_M,
             stream,
         )
-        # The cache key includes total_M (a per-step token count), so a broad shape sweep
-        # accumulates many compiled quant kernels -> bound it (the live ``comp`` is kept by
-        # the local ref, so dropping the dict frees the rest). Real workloads stay under it.
-        if len(_GQ_MXFP4_CACHE) >= _GQ_MXFP4_CACHE_CAP:
-            _GQ_MXFP4_CACHE.clear()
-            gc.collect()
         _GQ_MXFP4_CACHE[key] = comp
     sr_seed = _next_sr_seed() if (row_sr or col_sr) else 0
     comp(
@@ -785,6 +800,9 @@ def grouped_quant_mxfp4_raw(
         meta,
         sr_seed,
         _mxfp4_scale_rounding_bias(scale_rounding_mode),
+        n_bm,
+        total_M,
+        src_M,
         stream,
     )
 

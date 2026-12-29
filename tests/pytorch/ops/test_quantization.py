@@ -1165,6 +1165,80 @@ def test_mxfp4_scale_rounding_hip_rejects_invalid_mode():
         )
 
 
+def _hip_grouped_quantize_mxfp4_dual(x, group_lens, group_offs, use_rht, scale_rounding_mode=0):
+    """The HIP grouped dual quant, the FlyDSL grouped quant's byte-exact oracle for bf16 input."""
+    return torch.ops.primus_turbo_cpp_extension.grouped_quantize_mxfp4_dual(
+        x,
+        group_lens,
+        group_offs,
+        turbo.float4_e2m1fn_x2,
+        False,
+        False,
+        use_rht,
+        False,
+        False,
+        use_rht,
+        scale_rounding_mode,
+    )
+
+
+def _assert_grouped_mxfp4_matches_hip(fly, hip, group_lens, group_offs, group_lens_values):
+    """FlyDSL's 6-tuple against HIP's 8-tuple: the same row-wise bytes, and per group the same
+    col-wise bytes over HIP's 128-aligned span of FlyDSL's 256-aligned one, which is zero beyond."""
+    fly_lens = [((length + 255) // 256) * 256 for length in group_lens_values]
+    hip_lens = [((length + 127) // 128) * 128 for length in group_lens_values]
+    fly_offs, hip_offs = [0], [0]
+    for fly_length, hip_length in zip(fly_lens, hip_lens):
+        fly_offs.append(fly_offs[-1] + fly_length)
+        hip_offs.append(hip_offs[-1] + hip_length)
+
+    _assert_byte_exact(fly[:2], hip[:2])
+    torch.testing.assert_close(hip[4], group_lens, rtol=0, atol=0)
+    torch.testing.assert_close(hip[5], group_offs, rtol=0, atol=0)
+    torch.testing.assert_close(fly[4], torch.tensor(fly_lens, device="cuda"), rtol=0, atol=0)
+    torch.testing.assert_close(fly[5], torch.tensor(fly_offs, device="cuda"), rtol=0, atol=0)
+    torch.testing.assert_close(hip[6], torch.tensor(hip_lens, device="cuda"), rtol=0, atol=0)
+    torch.testing.assert_close(hip[7], torch.tensor(hip_offs, device="cuda"), rtol=0, atol=0)
+
+    fly_col, fly_scale = fly[2].view(torch.uint8), fly[3].view(torch.uint8)
+    hip_col, hip_scale = hip[2].view(torch.uint8), hip[3].view(torch.uint8)
+    for fly_start, fly_length, hip_start, hip_length in zip(fly_offs, fly_lens, hip_offs, hip_lens):
+        torch.testing.assert_close(
+            fly_col[:, fly_start // 2 : (fly_start + hip_length) // 2],
+            hip_col[:, hip_start // 2 : (hip_start + hip_length) // 2],
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            fly_scale[
+                :,
+                fly_start // MXFP4_BLOCK_SIZE : (fly_start + hip_length) // MXFP4_BLOCK_SIZE,
+            ],
+            hip_scale[
+                :,
+                hip_start // MXFP4_BLOCK_SIZE : (hip_start + hip_length) // MXFP4_BLOCK_SIZE,
+            ],
+            rtol=0,
+            atol=0,
+        )
+        assert (
+            torch.count_nonzero(
+                fly_col[:, (fly_start + hip_length) // 2 : (fly_start + fly_length) // 2]
+            ).item()
+            == 0
+        )
+        assert (
+            torch.count_nonzero(
+                fly_scale[
+                    :,
+                    (fly_start + hip_length) // MXFP4_BLOCK_SIZE : (fly_start + fly_length)
+                    // MXFP4_BLOCK_SIZE,
+                ]
+            ).item()
+            == 0
+        )
+
+
 def test_grouped_mxfp4_scale_rounding_flydsl_matches_hip():
     """Irregular and empty K=256 groups preserve HIP bytes with and without RHT."""
     _load_mxfp4_flydsl_kernel(require_gfx950=True)
@@ -1178,18 +1252,6 @@ def test_grouped_mxfp4_scale_rounding_flydsl_matches_hip():
     torch.manual_seed(42)
     x = torch.randn((sum(group_lens_values), 256), device="cuda", dtype=torch.bfloat16)
 
-    fly_lens = [((length + 255) // 256) * 256 for length in group_lens_values]
-    hip_lens = [((length + 127) // 128) * 128 for length in group_lens_values]
-    fly_offs, hip_offs = [0], [0]
-    for fly_length, hip_length in zip(fly_lens, hip_lens):
-        fly_offs.append(fly_offs[-1] + fly_length)
-        hip_offs.append(hip_offs[-1] + hip_length)
-
-    expected_fly_lens = torch.tensor(fly_lens, device="cuda", dtype=torch.int64)
-    expected_fly_offs = torch.tensor(fly_offs, device="cuda", dtype=torch.int64)
-    expected_hip_lens = torch.tensor(hip_lens, device="cuda", dtype=torch.int64)
-    expected_hip_offs = torch.tensor(hip_offs, device="cuda", dtype=torch.int64)
-
     for use_rht in (False, True):
         # The FlyDSL colwise layout is 256-aligned per group; HIP uses 128 alignment.
         fly = mxfp4_grouped_quant.grouped_quant_mxfp4_raw(
@@ -1201,65 +1263,103 @@ def test_grouped_mxfp4_scale_rounding_flydsl_matches_hip():
             use_rht,
             scale_rounding_mode=scale_rounding_mode,
         )
-        hip = torch.ops.primus_turbo_cpp_extension.grouped_quantize_mxfp4_dual(
-            x,
-            group_lens,
-            group_offs,
-            turbo.float4_e2m1fn_x2,
-            False,
-            False,
-            use_rht,
-            False,
-            False,
-            use_rht,
-            scale_rounding_mode,
+        hip = _hip_grouped_quantize_mxfp4_dual(x, group_lens, group_offs, use_rht, scale_rounding_mode)
+        _assert_grouped_mxfp4_matches_hip(fly, hip, group_lens, group_offs, group_lens_values)
+
+
+# Token counts of one MoE layer across steps: every one pads M to a different extent.
+_GROUPED_TOKEN_COUNTS = (
+    (0, 1, 255, 257, 511, 513),
+    (300, 0, 0, 1024, 7, 64),
+    (512, 512, 512, 512, 512, 512),
+    (1, 1, 1, 1, 1, 1),
+    (2000, 0, 3, 5, 0, 129),
+)
+
+
+def _count_quant_builds(monkeypatch, module):
+    """Start ``module``'s compiled-quant cache empty and record each launcher it builds."""
+    builds = []
+    build = module.compile_grouped_mxfp4_qdual
+
+    def counting_build(*args, **kwargs):
+        builds.append(kwargs.get("gather", False))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(module, "_GQ_MXFP4_CACHE", {})
+    monkeypatch.setattr(module, "compile_grouped_mxfp4_qdual", counting_build)
+    return builds
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("use_rht", [False, True])
+def test_grouped_mxfp4_quant_compiles_once_for_all_token_counts(monkeypatch, dtype, use_rht):
+    """The grouped quant takes its row counts at launch, so the token counts of successive
+    MoE steps reuse one compiled kernel. A count that compiled again, or a count served by a
+    kernel built for another one (which the old cache key prevented by recompiling), shows
+    up here: bf16 must match HIP byte for byte at every count."""
+    _load_mxfp4_flydsl_kernel(require_gfx950=True)
+    from primus_turbo.flydsl.quantization import mxfp4_grouped_quant
+
+    builds = _count_quant_builds(monkeypatch, mxfp4_grouped_quant)
+    torch.manual_seed(7)
+    for group_lens_values in _GROUPED_TOKEN_COUNTS:
+        group_lens = torch.tensor(group_lens_values, device="cuda", dtype=torch.int64)
+        group_offs = torch.cat([group_lens.new_zeros(1), group_lens.cumsum(0)])
+        x = torch.randn((sum(group_lens_values), 256), device="cuda", dtype=dtype)
+        fly = mxfp4_grouped_quant.grouped_quant_mxfp4_raw(
+            x, group_lens, group_offs, turbo.float4_e2m1fn_x2, use_rht, use_rht
         )
+        if dtype == torch.bfloat16:
+            hip = _hip_grouped_quantize_mxfp4_dual(x, group_lens, group_offs, use_rht)
+            _assert_grouped_mxfp4_matches_hip(fly, hip, group_lens, group_offs, group_lens_values)
+    assert len(builds) == 1
+    assert len(mxfp4_grouped_quant._GQ_MXFP4_CACHE) == 1
 
-        _assert_byte_exact(fly[:2], hip[:2])
-        torch.testing.assert_close(hip[4], group_lens, rtol=0, atol=0)
-        torch.testing.assert_close(hip[5], group_offs, rtol=0, atol=0)
-        torch.testing.assert_close(fly[4], expected_fly_lens, rtol=0, atol=0)
-        torch.testing.assert_close(fly[5], expected_fly_offs, rtol=0, atol=0)
-        torch.testing.assert_close(hip[6], expected_hip_lens, rtol=0, atol=0)
-        torch.testing.assert_close(hip[7], expected_hip_offs, rtol=0, atol=0)
 
-        fly_col, fly_scale = fly[2].view(torch.uint8), fly[3].view(torch.uint8)
-        hip_col, hip_scale = hip[2].view(torch.uint8), hip[3].view(torch.uint8)
-        for fly_start, fly_length, hip_start, hip_length in zip(fly_offs, fly_lens, hip_offs, hip_lens):
-            torch.testing.assert_close(
-                fly_col[:, fly_start // 2 : (fly_start + hip_length) // 2],
-                hip_col[:, hip_start // 2 : (hip_start + hip_length) // 2],
-                rtol=0,
-                atol=0,
-            )
-            torch.testing.assert_close(
-                fly_scale[
-                    :,
-                    fly_start // MXFP4_BLOCK_SIZE : (fly_start + hip_length) // MXFP4_BLOCK_SIZE,
-                ],
-                hip_scale[
-                    :,
-                    hip_start // MXFP4_BLOCK_SIZE : (hip_start + hip_length) // MXFP4_BLOCK_SIZE,
-                ],
-                rtol=0,
-                atol=0,
-            )
-            assert (
-                torch.count_nonzero(
-                    fly_col[:, (fly_start + hip_length) // 2 : (fly_start + fly_length) // 2]
-                ).item()
-                == 0
-            )
-            assert (
-                torch.count_nonzero(
-                    fly_scale[
-                        :,
-                        (fly_start + hip_length) // MXFP4_BLOCK_SIZE : (fly_start + fly_length)
-                        // MXFP4_BLOCK_SIZE,
-                    ]
-                ).item()
-                == 0
-            )
+def test_grouped_mxfp4_gather_quant_compiles_once_for_all_token_counts(monkeypatch):
+    """The routing/permute -> MXFP4 gather also takes its destination and source row counts at
+    launch: one compiled kernel for every count, each matching the quant of the gather done
+    beforehand, including the rows a zero probability blanks."""
+    _load_mxfp4_flydsl_kernel(require_gfx950=True)
+    from primus_turbo.flydsl.quantization import mxfp4_grouped_quant
+    from primus_turbo.pytorch.ops.quantization import grouped_quantize_fp4_with_trans
+
+    builds = _count_quant_builds(monkeypatch, mxfp4_grouped_quant)
+    recipes = dict(scaling_recipe=ScalingRecipe(), scaling_recipe_for_trans=ScalingRecipe(use_rht=True))
+    torch.manual_seed(11)
+    for src_m, group_lens_values in zip((257, 1031, 64), _GROUPED_TOKEN_COUNTS):
+        group_lens = torch.tensor(group_lens_values, device="cuda", dtype=torch.int64)
+        group_offs = torch.cat([group_lens.new_zeros(1), group_lens.cumsum(0)])
+        total_m = sum(group_lens_values)
+        source = torch.randn((src_m, 512), device="cuda", dtype=torch.bfloat16)
+        dest2src = torch.randint(0, src_m, (total_m,), device="cuda", dtype=torch.int32)
+        probs = torch.rand(total_m, device="cuda")
+        probs[::7] = 0
+        gathered = source.index_select(0, dest2src.long())
+        gathered[probs == 0] = 0
+
+        args = (turbo.float4_e2m1fn_x2, ScalingGranularity.MX_BLOCKWISE, group_lens, group_offs)
+        fused = grouped_quantize_fp4_with_trans(
+            source,
+            *args,
+            block_size=MXFP4_BLOCK_SIZE,
+            dest2src=dest2src,
+            permuted_probs=probs,
+            total_m=total_m,
+            **recipes,
+        )
+        explicit = grouped_quantize_fp4_with_trans(gathered, *args, block_size=MXFP4_BLOCK_SIZE, **recipes)
+        # Col-wise rows past the padded total are never written; compare up to it.
+        used = int(explicit[7][-1].item())
+        for index, (actual, expected) in enumerate(zip(fused, explicit)):
+            if index in (0, 1, 2, 3):
+                actual, expected = actual.view(torch.uint8), expected.view(torch.uint8)
+            if index in (2, 3):
+                divisor = 2 if index == 2 else MXFP4_BLOCK_SIZE
+                actual, expected = actual[:, : used // divisor], expected[:, : used // divisor]
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert builds.count(True) == 1 and builds.count(False) == 1
 
 
 def test_mxfp4_scale_rounding_sr_scale_parity():
