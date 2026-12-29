@@ -126,7 +126,18 @@ class Timer:
         self.side = torch.cuda.Stream()
         self.main = torch.cuda.current_stream()
         self.flush = torch.empty(512 << 20, device="cuda", dtype=torch.uint8)
-        self.data = [generate(args.tokens, args.seed + 1000 * i + dist.get_rank()) for i in range(args.sets)]
+        stride = 1000 if args.experts == "weight" else 991
+        self.data = [
+            generate(args.tokens, args.seed + stride * i + dist.get_rank()) for i in range(args.sets)
+        ]
+
+        self.expert = weight
+        self.references = None
+        if args.experts != "weight":
+            from expert_mlp import ExpertMLP
+
+            self.expert = ExpertMLP(args.experts, args.weight_seed, E, H)
+            self.references = [self.expert.reference(s, gather) for s in self.data]
 
         def matrix(m, n):
             return torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
@@ -140,6 +151,17 @@ class Timer:
         for j in range(4):
             a, b, c = self.matrices[(i + j) % 8]
             torch.mm(a, b, out=c)
+
+    def check_experts(self, op, index):
+        y = op.token_combine(self.expert(dispatch(op, self.data[index])))
+        ref = self.references[index]
+        diff = y.float() - ref
+        norm = diff.norm() / ref.norm().clamp_min(1e-10)
+        peak = (diff.norm(dim=1) / ref.norm(dim=1).clamp_min(1e-10)).max()
+        errors = gather_object((float(norm), float(peak)))
+        if not all(0 <= e < 0.01 and 0 <= p < 0.01 for e, p in errors):
+            raise RuntimeError(f"Expert output failed validation: {errors}")
+        return errors
 
     def measure(self, op, mode):
         # Bracket setup and teardown outside the isolated intervals. For joint
@@ -178,7 +200,7 @@ class Timer:
                 elif mode == "raw_combine":
                     op.send(packed)
                 elif mode in ("pair", "joint"):
-                    op.token_combine(weight(dispatch(op, sample)))
+                    op.token_combine(self.expert(dispatch(op, sample)))
                 if mode in ("gemm", "joint"):
                     self.main.wait_event(end)
                 stop.record()
@@ -206,7 +228,17 @@ def run(args, gate=None):
         len(
             set(
                 gather_object(
-                    (args.tokens, args.cases, args.seed, args.sets, args.iters, args.rounds, args.check_only)
+                    (
+                        args.tokens,
+                        args.cases,
+                        args.seed,
+                        args.sets,
+                        args.iters,
+                        args.rounds,
+                        args.check_only,
+                        args.experts,
+                        args.weight_seed,
+                    )
                 )
             )
         )
@@ -219,7 +251,7 @@ def run(args, gate=None):
         comm = connect()
     timer = Timer(args)
     sync()
-    report = dict(world=world, args=vars(args), measurements=[], checks=[], settings={})
+    report = dict(world=world, args=vars(args), measurements=[], checks=[], settings={}, expert_checks=[])
     for rep, seq in enumerate([tags, tags[::-1]]):
         for tag in ["-"] + seq:
             modes = ["dispatch", "combine", "pair", "joint"]
@@ -256,8 +288,12 @@ def run(args, gate=None):
                     else:
                         raise RuntimeError("Validation accepted a duplicate")
             if op is not None:
-                for sample in timer.data:
+                if timer.references is not None:
+                    modes = [mode for mode in modes if mode in ("pair", "joint")]
+                for index, sample in enumerate(timer.data):
                     report["checks"].append((tag, rep, check(op, sample)))
+                    if timer.references is not None:
+                        report["expert_checks"].append((tag, rep, timer.check_experts(op, index)))
             sync()
             if not args.check_only:
                 for attempt in range(3):
@@ -273,6 +309,8 @@ def run(args, gate=None):
                     print(rep, tag, {k: round(statistics.mean(v), 2) for k, v in rows.items()}, flush=True)
             if op is not None:
                 report["checks"].append((tag, rep, check(op, timer.data[0])))
+                if timer.references is not None:
+                    report["expert_checks"].append((tag, rep, timer.check_experts(op, 0)))
                 sync()
             if tag.startswith("M"):
                 op.op.close()
@@ -288,8 +326,15 @@ def run(args, gate=None):
 
 def main(gate=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--experts",
+        choices=("weight", "separate", "fused"),
+        default="weight",
+        help="Row weighting only, or a bias-free SwiGLU MLP with separate or fused weighting",
+    )
     parser.add_argument("--tokens", type=int, default=8192)
     parser.add_argument("--cases", default="AA,Dj,auto,auto_joint")
+    parser.add_argument("--weight-seed", type=int, default=91018)
     parser.add_argument("--seed", type=int, default=28193)
     parser.add_argument("--sets", type=int, default=8)
     parser.add_argument("--iters", type=int, default=30)
@@ -301,8 +346,16 @@ def main(gate=None):
 
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl", device_id=torch.device("cuda", torch.cuda.current_device()))
-    run(args, gate)
-    dist.destroy_process_group()
+    try:
+        if args.experts == "weight":
+            run(args, gate)
+        else:
+            from expert_mlp import isolated_compile
+
+            with isolated_compile():
+                run(args, gate)
+    finally:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

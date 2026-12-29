@@ -1,8 +1,8 @@
 # Choosing a DeepEP V2 layout and transport on MI455X
 
-This is a single-node BF16 **forward benchmark** on top of #873. The application defaults, training dispatcher and wheel build do not select these variants. The standalone extension uses the existing V2 symmetric heap, queues and expert layout. It supports EP2 and EP4, equal lengths up to 8192 per rank, hidden size 7168, 256 experts and top-8. Use one current stream, one outstanding dispatch per instance, no capture, no autograd. All ranks must use the same settings, legal distinct indices and collective order. No expert MLP or training step is measured.
+This is a single-node BF16 **forward benchmark** on top of #873. The application defaults, training dispatcher and wheel build do not select these variants. The standalone extension uses the existing V2 symmetric heap, queues and expert layout. It supports EP2 and EP4, equal lengths up to 8192 per rank, hidden size 7168, 256 experts and top-8. Use one current stream, one outstanding dispatch per instance, no capture, no autograd. All ranks must use the same settings, legal distinct indices and collective order. The default proxy measures row weighting. The optional expert benchmark includes two grouped GEMMs and SwiGLU. Neither measures a training step.
 
-For **8192 tokens per rank with EP4**, the measured preset uses fused TDM for both directions. The standalone schedule uses 64 payload blocks. Pass `concurrent=True` for the 128-block schedule when overlapping the tested GEMMs. The three-seed comparison is in [Choosing the preset](#choosing-the-preset).
+For **2048 tokens per rank with EP4**, both presets use fused SDMA dispatch and fused TDM combine. See [short sequences and real expert computation](#short-sequences-and-real-expert-computation). For **8192 tokens per rank with EP4**, the measured preset uses fused TDM for both directions. The standalone schedule uses 64 payload blocks. Pass `concurrent=True` for the 128-block schedule when overlapping the tested GEMMs. The three-seed comparison is in [Choosing the preset](#choosing-the-preset).
 
 ## Reproduce
 
@@ -48,16 +48,55 @@ with torch.no_grad():
 op.close()
 ~~~
 
-Omit `config` for the measured profile. `auto` selects solo and `auto_joint` selects the concurrent preset. Other shapes within the supported domain fall back to AA. Call `close()` collectively before rebuilding. Mixed layouts translate the route in combine. A compact dispatch carries the rank prefixes and source row indices into the expert reducer. The reverse direction counts distinct destination ranks per token and builds a bounded compact map before native unpermutation. One return region is reused only after consumption of the previous generation.
+Omit `config` for the measured profile. `auto` selects solo and `auto_joint` selects the concurrent preset. The two EP4 presets cover 2048 and 8192 tokens. Other supported shapes fall back to AA. Call `close()` collectively before rebuilding. Mixed layouts translate the route in combine. A compact dispatch carries the rank prefixes and source row indices into the expert reducer. The reverse direction counts distinct destination ranks per token and builds a bounded compact map before native unpermutation. One return region is reused only after consumption of the previous generation.
 
 ## Method
 
 Each case starts with the same BF16 activations, int64 top-8 global indices and dense FP32 probabilities. Inputs rotate without route reuse. Generate normal logits per rank, apply sigmoid, keep four of eight groups by the sum of each group's two best scores, and scale the selected weights to sum to 2.5. Check the entire expert and source-token multiset, every BF16 row and FP32 weight. Combine a different scaling per expert and require relative L2 error against FP32 below 1%.
 
-- Dispatch ends with contiguous expert rows, CPU counts and per-row probabilities. Combine starts with weighted expert rows. The **pair** includes dispatch, a BF16 row-wise weight multiplication and combine. Separate measurements need not sum to the pair.
-- **Joint** starts four independent BF16 GEMMs on another stream, each with M = 8192, N = K = 4096 at the measured shape, and ends after both streams finish. This measures contention and overlap under one synthetic load.
+- Dispatch ends with contiguous expert rows, CPU counts and per-row probabilities. Combine starts with weighted expert rows. The default **pair** includes dispatch, a BF16 row-wise weight multiplication and combine. Separate measurements need not sum to the pair.
+- **Joint** starts four independent BF16 GEMMs on another stream, each with M equal to the number of tokens per rank and N = K = 4096, and ends after both streams finish. This measures contention and overlap under one synthetic load.
 - MORI returns a token once per destination rank. The adapter charges the int32 cast, weight gather, receive count, expert remapping, Turbo permutation, reverse permutation and any required staging to their respective windows. It uses the current dispatch handle for every combine. Raw intervals use precomputed top-k inputs or already packed BF16 rows and leave expert conversion outside. Do not compare a raw MORI interval to an expert-layout interval as a transport speedup.
 - Before each sample, write a 512 MiB buffer and synchronize ranks. Use stream events, three warmups per round and the maximum rank time per iteration. Report the mean of round medians over both orders. The recorded runs used NUMA interleaving across the two local memory nodes. Timing gates on the final runs checked host KFD eviction counters for every worker before and after each window.
+
+## Short sequences and real expert computation
+
+The automatic preset is keyed by EP size, tokens **per rank**, hidden size, expert count and top-k. At 2048 tokens the previous fallback was AA. Both new entries select `blend2b` (fused SDMA dispatch, fused TDM return). It uses parallel route validation, a regular progress interval plus tail fences and a two-step SDMA doorbell interval. The 8192 entries still select `w64p1f` and `w128p1f`. Other supported shapes still fall back to AA. The numbers in the w-prefixed names refer to payload blocks **at 8192 tokens**. For example, w128p1f has a 64-token tile, so 2048 tokens launch 32 payload blocks.
+
+With the original row-weighting proxy at 2048 tokens, a 28-case screen was followed by two new seeds (19193 and 49217), eight rotating samples, both orders and three rounds of 30 iterations. The mean pair and joint times for blend2b were 484.73 and 663.54 us. The corresponding blend and blend4b means were within 0.5 us. A third seed (139311) measured these paths after the profile update.
+
+| 2048 tokens, row weighting (us) | Dispatch | Combine | Pair | Joint |
+|---|---:|---:|---:|---:|
+| Previous fallback (AA) | 662.39 | 182.29 | 898.99 | 1039.77 |
+| Current auto / auto_joint | 269.28 | 122.59 | 483.59 | 663.04 |
+| MORI HIP 256 | 397.80 | 172.68 | 651.81 | 863.27 |
+
+### Optional SwiGLU MLP
+
+The default `--experts weight` keeps the previous elementwise proxy. Two opt-in modes run native BF16 grouped GEMMs with an intermediate width of 2048. Both validate against independent per-expert PyTorch matmuls and a collective sum in source-token order. They report pair and joint time only, plus the standalone GEMM control. All communication paths use the same expert function. In joint mode the independent stream runs four GEMMs with M equal to the token count and N = K = 4096.
+
+- `separate` computes SwiGLU and the down projection, then scales each row in FP32 before casting to BF16.
+- `fused` calls `swiglu_with_probs` after the first projection and feeds the weighted intermediate to the second projection. The scalar weight commutes with the **bias-free** down projection. Moving the multiply changes BF16 rounding. Never apply the weight again in combine.
+
+On gfx1250 a prior run with Triton 3.8.0 and its default expert scheduling faulted in the BF16 grouped GEMM. For the MLP modes set `TRITON_HIP_USE_EXPERT_SCHEDULING=0` before launching Python. This benchmark also uses a new local Triton cache for each process. These are benchmark precautions for [the gfx1250 scheduling issue](https://github.com/AMD-AGI/Primus-Turbo/issues/577). They do not change the installed library or establish the exact faulting instruction.
+
+~~~bash
+# Run in a new process after the setup above. AA reproduces the old fallback.
+TRITON_HIP_USE_EXPERT_SCHEDULING=0 torchrun --standalone --nproc-per-node=4 "$bench/bench.py" \
+  --tokens 2048 --cases AA,auto,auto_joint,Dj,w128p1f,M192,M256 \
+  --experts fused --seed 221751 --weight-seed 91018 --sets 5 --rounds 3 --iters 15 \
+  --output experts-2048.json
+~~~
+
+For paired comparisons use the same seeds and change only `--experts`. Repeat with (315781, 185048) and (407717, 276984). Input seeds advance by 991 per rotating set in MLP mode and 1000 in the original weighting proxy. The local rank is added to both the input and weight seeds.
+
+| BF16 expert forward, mean pair (us) | 2048 | 8192 |
+|---|---:|---:|
+| AA, fused activation and weighting | 2583.13 | |
+| Measured preset, fused activation and weighting | 2159.08 | 5915.92 |
+| MORI 256, same fused expert | 2336.30 | 6060.74 |
+
+These are means over three input/weight seed pairs, both orders, five rotating inputs and three rounds of 15 samples per order. Use the native rows at 2048 and the activation rows at 8192 in expert_results.csv. The native rows at 8192 are a separate single-seed cross-check. The 8192 comparison used the same pre-existing preset throughout. At 8192 the separate path took 6995.54 us with the preset and 7123.16 us with MORI 256. Fusing the expert weighting saved 15.43% and 14.91% respectively. The advantage attributable to the **complete dispatcher paths under the same fused expert** is 2.39% at 8192 and 7.59% at 2048. These measurements exclude router generation, backward and optimizer work. See [individual measurements](expert_results.csv).
 
 ## Earlier experiments
 
@@ -143,7 +182,7 @@ See the `EXPERIMENTS` table in [build.py](build.py) for exact flags. A schedule 
 
 ## Choosing the preset
 
-The tables below use only explicitly selected cases present in **all three** confirmation runs. Each seed gets equal weight. Each order includes three rounds of 30 iterations with eight rotating inputs. The 990 correctness checks across all cases in these runs had a maximum relative L2 error below 0.218%. All 116 timed windows had stable KFD eviction counters. Counter values sometimes changed between cases during setup or warmup.
+The following 8192-token tables use only explicitly selected cases present in **all three** confirmation runs. Each seed gets equal weight. Each order includes three rounds of 30 iterations with eight rotating inputs. The 990 correctness checks across all cases in these runs had a maximum relative L2 error below 0.218%. All 116 timed windows had stable KFD eviction counters. Counter values sometimes changed between cases during setup or warmup.
 
 | Case (us) | Dispatch | Combine | Pair | Joint |
 |---|---:|---:|---:|---:|
