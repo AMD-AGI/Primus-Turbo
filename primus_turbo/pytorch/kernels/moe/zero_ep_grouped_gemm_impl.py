@@ -29,6 +29,7 @@ import torch
 
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
+    GroupedGEMMVariableKFlyDSLBackend,
     grouped_gemm_variable_k_impl,
 )
 from primus_turbo.pytorch.kernels.moe.zero_ep_impl import (
@@ -145,18 +146,17 @@ def wgrad(
     trans_b: bool,
 ) -> torch.Tensor:
     """Weight gradient of ``out = a @ w[x].T`` (``trans_b``, w [G, N, K]) or ``a @ w[x]`` (w [G, K, N]) per
-    expert-contiguous group: the variable-K grouped GEMM ``a^T @ grad_out`` (transposed for ``trans_b``)."""
+    expert-contiguous group: the variable-K grouped GEMM ``a^T @ grad_out`` (transposed for ``trans_b``), on
+    the FlyDSL gfx1250 kernel when it takes the shape (2-3.4x the Triton one at the MoE layer's shapes, the
+    most under skewed expert loads), else on Triton."""
     if a.size(0) == 0:
         shape = (grad_out.size(1), a.size(1)) if trans_b else (a.size(1), grad_out.size(1))
         return a.new_zeros(group_lens.numel(), *shape)
+    kwargs = dict(
+        trans_a=True, trans_b=False, trans_c=trans_b, num_cu=None, maybe_pre_sync=False, schedule="static"
+    )
+    flydsl = GroupedGEMMVariableKFlyDSLBackend.can_handle(a, grad_out, group_lens, group_offs, **kwargs)
+    backend = BackendType.FLYDSL if flydsl else BackendType.TRITON
     return grouped_gemm_variable_k_impl(
-        a,
-        grad_out,
-        group_lens,
-        group_offs,
-        trans_a=True,
-        trans_b=False,
-        trans_c=trans_b,
-        num_cu=None,
-        default_backend=BackendType.TRITON.value,
+        a, grad_out, group_lens, group_offs, **kwargs, default_backend=backend.value
     )
