@@ -97,7 +97,7 @@ What the dense GEMM's dispatch adds to those rules is small:
   file of the dispatch. The words are
   worked out once per call (`dispatch._cells.Worded`). An accumulation that may replace `out` instead
   (`gemm_fp8_add(may_store=True)`, the first fused wgrad of a step) is worded that way first, for the Cells that take
-  it.
+  it, where the choice is pinned (`_select.stores_allowed`): the dispatcher's own could change between two steps.
 - **What a front end asks before it quantizes** is answered from the same manifests: `mxfp8_operand_format`, the
   operand format of the kernel that the MXFP8 GEMM runs (the one it quantizes into), and `adds_mx_into`, whether that
   kernel adds into a given `out`.

@@ -338,7 +338,7 @@ The entries after this section are of `main`; the operators of the branch are in
 - `grouped_gemm`, bf16 weight gradient: the FLYDSL backend of gfx950 no longer takes a call whose transposed
   output has 4 GiB or more, which its 32-bit offsets do not reach. The first write of a step into `main_grad`
   (`grad_ownership.begin_step`) stores instead of adding only where the kernel cannot change between two writes: with
-  a pinned kernel, or a pinned backend while auto-tune and `PRIMUS_TURBO_KERNEL_CELLS` are off.
+  a pinned kernel, or a pinned backend while auto-tune is off.
 - Native Cells are compiled when the package is installed, each by the `build` commands of its manifest, in
   parallel, and ship in it (`<cell>/_built/`); a Cell that does not compile fails the install. Nothing compiles
   a Cell at run time: the machine that runs one needs no `hipcc`, and a Cell without a build of its current
@@ -394,6 +394,14 @@ The entries after this section are of `main`; the operators of the branch are in
 - A kernel pinned for the grouped GEMM that is of another operator or another FP8 scaling raises at every call, with
   the reason; it was ignored, and the default ran. A grouped-M kernel still leaves the variable-K calls to their
   default, and the reverse.
+- The first fused weight gradient of a step into an fp32 `main_grad` (`PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT`)
+  stores instead of adding only under a pinned choice, for the FP8 GEMMs as for the bf16 grouped GEMM: a pinned
+  kernel, or a pinned backend while auto-tune is off (`dispatch._select.stores_allowed`). The dispatcher's own choice
+  can change from one step to the next, and a kernel that adds would then add into a `main_grad` its consumer left
+  uncleared for a store. On gfx1250 the dense MXFP8 and the grouped FP8 weight gradients stored under the default
+  backend as well; `PRIMUS_TURBO_GEMM_BACKEND=FP8:FLYDSL` and `PRIMUS_TURBO_GROUPED_GEMM_BACKEND=FP8:FLYDSL` keep
+  that. The write a step allowed to store is its first even where its kernel added, and the later writes add
+  (`grad_ownership.first_write_stores`): a later one stored over what the first had added.
 
 ### New features
 

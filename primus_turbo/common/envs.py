@@ -168,7 +168,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "1": on gfx1250 three fused wgrads into an fp32 ``main_grad`` overwrite ``out`` with beta=0 instead of
     # accumulating into it, for the first write of a step alone (``core.grad_ownership.first_write_due``), so
     # several micro-batches per step still add up: the MXFP8 expert wgrad (``grouped_gemm_fp8``), the dense
-    # MXFP8 wgrad (``gemm_fp8``) and the BF16 ``grouped_gemm`` wgrad.
+    # MXFP8 wgrad (``gemm_fp8``) and the BF16 ``grouped_gemm`` wgrad. Under a pinned choice only: a pinned kernel,
+    # or a pinned backend while auto-tune is off (``dispatch._select.stores_allowed``), e.g.
+    # PRIMUS_TURBO_GEMM_BACKEND=FP8:FLYDSL and PRIMUS_TURBO_GROUPED_GEMM_BACKEND=FP8:FLYDSL,BF16:FLYDSL.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),

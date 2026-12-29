@@ -18,8 +18,9 @@ that is abandoned without communication (for example, synthetic-warmup
 cleanup) is safely discarded by the next :func:`begin_step`.
 
 A producer that writes one ``main_grad`` several times per step (one wgrad per
-micro-batch) asks :func:`first_write_due` before each write. Only the first write
-after :func:`begin_step` replaces the slice; the later ones accumulate into it. Such a
+micro-batch) asks :func:`first_write_stores` before each write. Only the first write
+after :func:`begin_step` replaces the slice; the later ones accumulate into it, also
+after a first write that added (its kernel could not store). Such a
 producer records its replacement with ``first_write=True``, which tells the consumer
 that the slice may stay uncleared in a step of any number of micro-batches
 (:func:`first_write_slices`). Without a consumer that calls :func:`begin_step`, no
@@ -62,6 +63,8 @@ _previous: FrozenSet[Slice] = frozenset()
 # write of a step only.
 _first_write: Set[Slice] = set()
 _previous_first_write: FrozenSet[Slice] = frozenset()
+# The slices whose first write of the current step was allowed to store, whether it did or added.
+_claimed: Set[Slice] = set()
 _ever_recorded = False
 _step_begun = False
 # Writes each slice gets in the current step (the consumer's micro-batch count), and the
@@ -101,11 +104,13 @@ def first_write_due(main_grad: torch.Tensor) -> bool:
     """Whether the next write of ``main_grad`` is the first one of the current step.
 
     True between the consumer's :func:`begin_step`, which says that every gradient buffer
-    was cleared or left for its producer to replace, and the first replacement recorded
-    for this slice. A producer for which it is True may store its wgrad (beta=0) and then
-    calls ``record_overwrite(main_grad, first_write=True)``; otherwise it accumulates.
+    was cleared or left for its producer to replace, and the first write of this slice:
+    a replacement recorded, or a write :func:`first_write_stores` allowed to store. A
+    producer for which it is True may store its wgrad (beta=0) and then calls
+    ``record_overwrite(main_grad, first_write=True)``; otherwise it accumulates.
     """
-    return _step_begun and _key(main_grad) not in _written
+    key = _key(main_grad)
+    return _step_begun and key not in _written and key not in _claimed
 
 
 def first_write_stores(main_grad: torch.Tensor, allow_overwrite: bool) -> bool:
@@ -116,14 +121,21 @@ def first_write_stores(main_grad: torch.Tensor, allow_overwrite: bool) -> bool:
     record is a Python side effect a replay would not repeat) and :func:`first_write_due`:
     only the first write after the consumer's ``begin_step`` replaces ``main_grad``, so a
     step of several micro-batches still sums them.
+
+    True claims that first write: ask right before the write, once. Whether the kernel
+    then stores or adds, the later writes of the step add, so a store never replaces what
+    an earlier micro-batch added.
     """
-    return bool(
+    stores = bool(
         allow_overwrite
         and main_grad.dtype == torch.float32
         and envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT
         and not AutoKernelDispatcher._is_graph_capturing()
         and first_write_due(main_grad)
     )
+    if stores:
+        _claimed.add(_key(main_grad))
+    return stores
 
 
 def note_skipped(slices: Iterable[Slice]) -> None:
@@ -157,12 +169,13 @@ def begin_step(writes_per_step: int = 1) -> FrozenSet[Slice]:
     that never read its buffers and are dropped with it.
     """
     global _written, _skipped, _previous, _first_write, _previous_first_write, _step_begun
-    global _writes_per_step
+    global _writes_per_step, _claimed
     _previous = frozenset(_written)
     _previous_first_write = frozenset(_first_write)
     _written = set()
     _skipped = set()
     _first_write = set()
+    _claimed = set()
     _step_begun = True
     _held.clear()
     _writes_per_step = max(int(writes_per_step), 1)

@@ -109,6 +109,18 @@ def written_buffer_key(inplace_add_to_out: bool = False, out: Optional[torch.Ten
     return out.dtype, out.is_contiguous(), out.data_ptr() % 16 == 0
 
 
+def stores_allowed(asked: bool, pinned: Optional[BackendChoice]) -> bool:
+    """Whether an accumulation the caller lets store into ``out`` (``asked``: ``out`` holds nothing it needs) may: only
+    where every write of one ``out`` runs the same choice, a pinned kernel or a pinned backend without auto-tune. The
+    dispatcher's own choice can change from one write to the next, and a buffer the consumer left uncleared for a
+    store would then be added into."""
+    if not asked or pinned is None:
+        return False
+    return pinned.kernel is not None or (
+        pinned.backend is not None and not GlobalBackendManager.auto_tune_enabled()
+    )
+
+
 def _format_kwargs(kwargs: Dict[str, Any]) -> str:
     def _format_value(v):
         if isinstance(v, torch.Tensor):

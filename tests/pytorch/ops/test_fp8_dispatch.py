@@ -23,6 +23,7 @@ from primus_turbo.kernels import _build
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
+    PrecisionType,
     dispatch_report,
     reset_dispatch_report,
 )
@@ -168,6 +169,47 @@ def test_auto_tune_keeps_a_fused_gradient(monkeypatch, grouped):
         GlobalBackendManager.reset()
     assert returned.abs().max() > 1
     assert (fused - returned).norm() < 1e-2 * returned.norm()
+
+
+@needs_gpu
+@pytest.mark.parametrize("grouped", [False, True], ids=["dense", "grouped"])
+def test_only_a_pinned_choice_may_store(monkeypatch, grouped):
+    """The caller's leave to store into ``out`` reaches the dispatcher of an MXFP8 wgrad only where every write of one
+    ``out`` runs the same choice: a pinned kernel, or a pinned backend while auto-tune is off. The dispatcher's own
+    choice can change from one step to the next, and would then add into a ``main_grad`` left uncleared for a store."""
+    if grouped:
+        dispatcher = dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher
+        kernel, backend = "grouped_gemm/gfx950/mxfp8_nt_variable_k_flydsl", BackendType.FLYDSL
+        pin = GlobalBackendManager.set_grouped_gemm_backend
+    else:
+        dispatcher = fp8.GEMMFP8KernelDispatcher
+        kernel, backend = "gemm/gfx950/mxfp8_nt_4wave_hip", BackendType.TURBO
+        pin = GlobalBackendManager.set_gemm_backend
+    monkeypatch.setattr(
+        dispatcher, "dispatch", classmethod(lambda cls, *choices, **kw: kw.get("may_store", False))
+    )
+    a = torch.zeros(64, 256, dtype=float8_e4m3, device="cuda")
+    scales = torch.zeros(64, 8, dtype=torch.uint8, device="cuda")
+    out = torch.zeros(64, 64, device="cuda")
+    lens, offs = torch.tensor([64], device="cuda"), torch.tensor([0, 64], device="cuda")
+
+    def stores(auto_tune=False, **pinned):
+        GlobalBackendManager.reset()
+        GlobalBackendManager.set_auto_tune(auto_tune)
+        if pinned:
+            pin(precision=PrecisionType.FP8, **pinned)
+        if grouped:
+            return dispatch_grouped_fp8.grouped_gemm_fp8_variable_k_into(
+                a, a, scales, scales, lens, offs, True, False, False, BF16, MX, out, may_store=True
+            )
+        return dispatch.gemm_fp8_add(a, scales, False, a, scales, True, BF16, False, MX, out, may_store=True)
+
+    try:
+        assert not stores()
+        assert stores(backend=backend) and stores(kernel=kernel)
+        assert not stores(auto_tune=True, backend=backend) and stores(auto_tune=True, kernel=kernel)
+    finally:
+        GlobalBackendManager.reset()
 
 
 def _mx_grouped(n=32, k=256, block16=False, groups=2, rows=64):

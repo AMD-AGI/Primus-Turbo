@@ -42,7 +42,7 @@ from primus_turbo.dispatch._cells import (
     shape_meta,
     tensor_meta,
 )
-from primus_turbo.dispatch._select import BackendEntry, TuneCache
+from primus_turbo.dispatch._select import BackendEntry, TuneCache, stores_allowed
 from primus_turbo.dispatch.grouped_gemm import policies
 from primus_turbo.dispatch.grouped_gemm._cells import GroupedCells, cap_cu, int64
 from primus_turbo.dispatch.grouped_gemm.api import GroupedDispatcher, library_default, pinned_for
@@ -741,12 +741,13 @@ def grouped_gemm_fp8_variable_k_into(
 
     ``may_store``: ``out`` holds nothing the caller needs, so a kernel may store the product instead, which saves
     reading ``out``. Returns whether it did: ``True`` says that every element of ``out`` was replaced, ``False``
-    that the product was added to what was there. An MXFP8 Cell stores into an fp32 ``out`` where its harness's
-    ``write`` form says it can; no other backend takes MXFP8 operands, so every write of one ``out`` runs on Cells."""
+    that the product was added to what was there. A pinned MXFP8 Cell stores into an fp32 ``out`` where its
+    harness's ``write`` form says it can (``_select.stores_allowed``)."""
     harness = _harness(granularity, True)
+    pinned = pinned_for(harness, PrecisionType.FP8)
     return GroupedGEMMFP8VariableKKernelDispatcher.dispatch(
         _default(a, harness, accumulate=True),
-        pinned_for(harness, PrecisionType.FP8),
+        pinned,
         a=a,
         b=b,
         a_scales=a_scales,
@@ -761,5 +762,5 @@ def grouped_gemm_fp8_variable_k_into(
         num_cu=num_cu,
         inplace_add_to_out=True,
         out=out,
-        may_store=may_store,
+        may_store=stores_allowed(may_store, pinned),
     )

@@ -32,6 +32,7 @@ from primus_turbo.dispatch._select import (
     AutoKernelDispatcher,
     BackendEntry,
     TuneCache,
+    stores_allowed,
 )
 from primus_turbo.dispatch.gemm import api as dense
 from primus_turbo.dispatch.grouped_gemm import policies
@@ -254,15 +255,6 @@ def pinned_for(harness: str, precision: PrecisionType = PrecisionType.BF16_FP16_
     return None if pair else pinned
 
 
-def _may_change(pinned: BackendChoice | None) -> bool:
-    """Whether two calls on one ``out`` may run different kernels: unless one is pinned, or a backend that has no choice."""
-    if pinned is None:
-        return True
-    if pinned.kernel is not None:
-        return False
-    return pinned.backend is None or GlobalBackendManager.auto_tune_enabled()
-
-
 def group_offs_from_lens(group_lens: torch.Tensor) -> torch.Tensor:
     """``[G + 1]``: where each group starts when they follow each other without gaps, computed on the GPU."""
     assert group_lens.is_cuda, "group_lens must be on CUDA"
@@ -346,8 +338,7 @@ def grouped_gemm_variable_k_into(
 
     ``may_store``: ``out`` holds nothing the caller needs, so a kernel may store the product instead, which saves
     reading ``out``. Returns whether it did: ``True`` says that every element of ``out`` was replaced, ``False``
-    that the product was added to what was there. Only a pinned kernel, or a pinned backend that has no choice, is
-    allowed to store: another choice can change between the writes of one ``out``."""
+    that the product was added to what was there. Only a pinned choice stores (``_select.stores_allowed``)."""
     if group_lens.numel() == 1:
         if a.size(0):
             dense.gemm_add(a, True, b, False, a.dtype, trans_c, out.squeeze(0))
@@ -367,5 +358,5 @@ def grouped_gemm_variable_k_into(
         schedule=schedule,
         inplace_add_to_out=True,
         out=out,
-        may_store=may_store and not _may_change(pinned),
+        may_store=stores_allowed(may_store, pinned),
     )

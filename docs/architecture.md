@@ -164,8 +164,9 @@ The two sides of that call divide the work, and neither knows the other's part:
   there because it is the first of the step. It passes operands, the tensor to write and `may_store`. It
   names no architecture and no Cell.
 - **The operator** knows the kernels: the default on this device, what each takes, the pin of the user,
-  auto-tune, the fallback, and that a single group is a dense GEMM. It answers what it did, for example that it
-  stored into the tensor instead of adding, and the front end records that. It imports no front end
+  auto-tune, the fallback, and that a single group is a dense GEMM. It stores only under a pinned choice, which
+  cannot change between two steps, and answers what it did, for example that it stored into the tensor instead of
+  adding, and the front end records that. It imports no front end
   (`python -m primus_turbo.kernels check` refuses it).
 
 So a new variable-K Cell changes `kernels/grouped_gemm/` only, and a new rule for merging or owning

@@ -126,7 +126,9 @@ def grad_ownership_log(monkeypatch):
     """``core.grad_ownership`` with a fresh log that no consumer has begun a step on."""
     from primus_turbo.pytorch.core import grad_ownership
 
-    fresh = dict(_written=set(), _skipped=set(), _first_write=set(), _held={}, _writes_per_step=1)
+    fresh = dict(
+        _written=set(), _skipped=set(), _first_write=set(), _claimed=set(), _held={}, _writes_per_step=1
+    )
     fresh.update(_previous=frozenset(), _previous_first_write=frozenset())
     fresh.update(_step_begun=False, _ever_recorded=False)
     for name, value in fresh.items():

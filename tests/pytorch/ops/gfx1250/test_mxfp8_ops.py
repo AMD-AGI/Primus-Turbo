@@ -202,7 +202,8 @@ def test_custom_ops_and_dispatcher(monkeypatch):
 def test_wgrad_first_write_stores(first_write):
     """After the consumer's ``begin_step`` the fused wgrad's first write replaces an fp32 main_grad, whatever it
     held, with the bits of an add into zeros, and is logged as a first-write slice; the next one accumulates.
-    Without a consumer every write accumulates."""
+    Without a consumer every write accumulates. Only a pinned backend stores (``_select.stores_allowed``)."""
+    GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, PrecisionType.FP8)
     x, w, dy = _dense_data(512, 768, 384)
 
     def write(main_grad):
@@ -470,6 +471,19 @@ def test_wgrad_first_write_rule(first_write, monkeypatch, allow, begun, env, dty
     assert not first_write.first_write_stores(main_grad, True)
 
 
+def test_wgrad_first_write_is_claimed_when_allowed(first_write):
+    """The write ``first_write_stores`` allows is the step's first whether its kernel stores or adds: the later
+    writes of the step add, so none replaces what an earlier micro-batch added. The next step claims it again."""
+    main_grad = torch.empty(4, dtype=torch.float32)
+    first_write.begin_step()
+    assert first_write.first_write_stores(main_grad, True)  # its kernel adds: nothing recorded
+    assert not first_write.first_write_due(main_grad)
+    assert not first_write.first_write_stores(main_grad, True)
+    first_write.begin_step()
+    assert first_write.first_write_stores(main_grad, True)
+    assert first_write.first_write_slices() == frozenset()
+
+
 def _param(*shape, main_grad_dtype=torch.float32, offset=0):
     """A weight with a main_grad to add into: a view ``offset`` elements into its buffer (16-byte aligned at 0)."""
     p = torch.nn.Parameter(_empty(*shape))
@@ -652,9 +666,10 @@ def test_grouped_front_end_quantizes_as_its_cells_read(arch, monkeypatch):
 
 @on_gfx1250
 def test_a_call_that_may_store_is_worded_with_out_replaced(monkeypatch):
-    """``gemm_fp8_add(may_store=True)`` runs the Cell with ``out`` replaced, the harness's default write, and says
-    so; the next accumulation of the same kind is worded with ``write="add"`` again (the kinds the dispatcher keeps
-    its choices by tell the two apart)."""
+    """``gemm_fp8_add(may_store=True)`` runs the pinned Cell with ``out`` replaced, the harness's default write, and
+    says so; the next accumulation of the same kind is worded with ``write="add"`` again (the kinds the dispatcher
+    keeps its choices by tell the two apart)."""
+    GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL, PrecisionType.FP8)
     monkeypatch.setattr(gemm_fp8_kernels.GEMMFP8KernelDispatcher, "_chosen", {})
     ran = []
     monkeypatch.setattr(

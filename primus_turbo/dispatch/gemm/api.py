@@ -47,7 +47,7 @@ from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBacken
 from primus_turbo.common.device import arch_of
 from primus_turbo.common.low_precision import ScalingGranularity
 from primus_turbo.dispatch import _cells as dispatch_cells
-from primus_turbo.dispatch._select import AutoKernelDispatcher
+from primus_turbo.dispatch._select import AutoKernelDispatcher, stores_allowed
 from primus_turbo.dispatch.gemm import _fp8 as fp8
 from primus_turbo.dispatch.gemm import policies
 from primus_turbo.dispatch.gemm._bf16 import GEMMKernelDispatcher
@@ -168,14 +168,15 @@ def gemm_fp8_add(
     leaves it out.
 
     ``may_store``: ``out`` holds nothing the caller needs, so a Cell that also takes the call with ``out`` replaced
-    may store the product instead, which saves reading ``out``. Returns whether it did: ``True`` says that every
-    element of ``out`` was replaced, ``False`` that the product was added to what was there."""
+    may store the product instead, which saves reading ``out``; only a pinned choice does
+    (``_select.stores_allowed``). Returns whether it did: ``True`` says that every element of ``out`` was replaced,
+    ``False`` that the product was added to what was there."""
     request = dict(
         a=a, a_scale_inv=a_scale_inv, trans_a=trans_a, b=b, b_scale_inv=b_scale_inv, trans_b=trans_b
     )
     request.update(out_dtype=out_dtype, trans_c=trans_c, granularity=granularity)
     request.update(inplace_add_to_out=True, out=out)
-    if may_store:
+    if stores_allowed(may_store, GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)):
         request["may_store"] = True
     default = _default(fp8.contract_of(granularity), a, preferred)
     return _run(GEMMFP8KernelDispatcher, default, PrecisionType.FP8, request)
