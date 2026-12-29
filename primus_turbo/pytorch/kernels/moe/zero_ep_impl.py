@@ -516,11 +516,15 @@ class ZeroEPPool:
         self._live += 1
         return t
 
-    def replay(self, x: torch.Tensor, transfer: ZeroEPTransfer, chunks: int = 0) -> ZeroEPTransfer:
+    def replay(
+        self, x: torch.Tensor, transfer: ZeroEPTransfer, chunks: int = 0, cu_local: bool = True
+    ) -> ZeroEPTransfer:
         """Queue the rows of x [T, hidden] (T of the transfer's dispatch) to where that dispatch sent the
         same (token, k), in a new transfer. Any unreleased dispatch (or one of
         its replays, for the same routing) can be replayed. Nothing may write ``x`` before the new
-        transfer's ``wait``. ``chunks`` > 0: a placed replay (``placed_recv``)."""
+        transfer's ``wait``. ``chunks`` > 0: a placed replay (``placed_recv``); with ``cu_local`` its rows
+        from this rank to itself go by a CU copy on the stream instead of the copy engines, which pays when a
+        GEMM is gated on the replay's delivery and costs stream time when nothing waits on it soon."""
         self._check(transfer)
         self._check_chunks(chunks)
         routing = transfer.routing
@@ -530,7 +534,7 @@ class ZeroEPPool:
         self._epoch += 1
         g = ZeroEPTransfer(self, self._epoch, routing, p, self._sgen[p], True, x, chunks)
         try:
-            self._impl.replay(x, g.epoch, routing.epoch, routing.buf, routing.gen, p, g.gen, chunks)
+            self._impl.replay(x, g.epoch, routing.epoch, routing.buf, routing.gen, p, g.gen, chunks, cu_local)
         except Exception:
             self._epoch -= 1
             self._untake(self._sfree, self._sgen, p)

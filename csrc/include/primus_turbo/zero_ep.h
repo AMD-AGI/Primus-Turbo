@@ -132,10 +132,12 @@ void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *top
 // Moves the rows of x ([T][hidden], T of the dispatch route_epoch whose routing buffer this is)
 // along that dispatch's routing into the next generation of `staging`: its wait puts every row
 // where the dispatch's put the same (token, k). Any unreleased dispatch can be replayed. chunks >
-// 0: a placed replay (of a placed dispatch or not), whose rows from this rank to itself a CU copy
-// on `stream` writes (the copy engines send the others).
+// 0: a placed replay (of a placed dispatch or not). With cu_local its rows from this rank to
+// itself go by a CU copy on `stream` (time on the stream, for less on the copy engines: for a
+// replay a GEMM is gated on); without, on the copy engines like the others.
 void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int num_tokens,
-            uint64_t epoch, uint64_t route_epoch, hipStream_t stream, int chunks = 0);
+            uint64_t epoch, uint64_t route_epoch, hipStream_t stream, int chunks = 0,
+            bool cu_local = true);
 
 // Waits on `stream` until every row of `epoch` (routed by route_epoch: the epoch itself for a
 // dispatch) has arrived in `staging` and writes the per-local-expert row counts (int64

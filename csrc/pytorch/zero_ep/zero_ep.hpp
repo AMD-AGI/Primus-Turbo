@@ -41,7 +41,7 @@ public:
                   int64_t epoch, int64_t rbuf, int64_t rgen, int64_t sbuf, int64_t sgen,
                   int64_t chunks);
     void replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen,
-                int64_t sbuf, int64_t sgen, int64_t chunks);
+                int64_t sbuf, int64_t sgen, int64_t chunks, bool cu_local);
     void wait(int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t sbuf,
               int64_t sgen, at::Tensor &group_lens, at::Tensor &group_offs, at::Tensor &out,
               const at::Tensor &x);

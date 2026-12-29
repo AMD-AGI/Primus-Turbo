@@ -113,8 +113,9 @@ class _DispatchWait(torch.autograd.Function):
             )
         grad_h = grad_h.to(pool.dtype).contiguous()
         if need_w:
-            # first, so the rows of x land while the dgrad GEMM runs
-            hd.replay = pool.replay(x, t, chunks=1)
+            # first, so the rows of x land while the dgrad GEMM runs; all on the copy engines, as
+            # nothing waits on them before the wgrad
+            hd.replay = pool.replay(x, t, chunks=1, cu_local=False)
         if need_in:
             if grad_pp is None:
                 grad_pp = torch.zeros(rows, dtype=torch.float32, device=w.device)

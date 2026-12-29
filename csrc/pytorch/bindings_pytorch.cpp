@@ -430,7 +430,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              pybind11::arg("chunks") = 0)
         .def("replay", &zero_ep::Engine::replay, pybind11::arg("x"), pybind11::arg("epoch"),
              pybind11::arg("route_epoch"), pybind11::arg("rbuf"), pybind11::arg("rgen"),
-             pybind11::arg("sbuf"), pybind11::arg("sgen"), pybind11::arg("chunks") = 0)
+             pybind11::arg("sbuf"), pybind11::arg("sgen"), pybind11::arg("chunks") = 0,
+             pybind11::arg("cu_local") = true)
         .def("wait", &zero_ep::Engine::wait)
         .def("received_rows", &zero_ep::Engine::received_rows)
         .def("permuted_probs", &zero_ep::Engine::permuted_probs)

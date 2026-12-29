@@ -409,7 +409,7 @@ void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *top
 }
 
 void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int num_tokens,
-            uint64_t epoch, uint64_t route_epoch, hipStream_t stream, int chunks) {
+            uint64_t epoch, uint64_t route_epoch, hipStream_t stream, int chunks, bool cu_local) {
     check_chunks(chunks, false);
     const Engine::RoutingBuffer &rs = engine->routed_by(routing, route_epoch);
     Engine::StagingBuffer       &ps = engine->staging(staging);
@@ -424,14 +424,15 @@ void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int n
     a.T      = num_tokens;
     a.epoch  = epoch;
     a.rtag   = route_epoch;
-    a.replay = 1;
-    a.C      = chunks;
+    a.replay   = 1;
+    a.C        = chunks;
+    a.cu_local = chunks > 0 && cu_local;
     order(*engine->pool, stream);
     replay_kernel<<<a.Q, kThreads, 0, stream>>>(a);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
-    // A placed replay's own rows, which its queues skip: into the staging rows here, so the GEMM
-    // after this on the stream reads them complete.
-    if (chunks > 0) {
+    // The own rows of a placed replay with cu_local, which its queues skip: into the staging rows
+    // here, so the GEMM after this on the stream reads them complete.
+    if (a.cu_local) {
         a.out = a.stage_peer[a.me];
         local_copy_kernel<<<local_copy_blocks(engine, (uint64_t) num_tokens * a.K), kWaitThreads,
                             0, stream>>>(a);

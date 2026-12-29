@@ -168,8 +168,10 @@ struct Args {
     // Placed transfers and combines (ep/placed.cuh). C: chunks of a placed dispatch or replay (0:
     // not placed). slot_peer: every rank's slot buffer, [2][Tmax * K] rows, slot t * K + k of
     // buffers cseq & 1 holding the expert output of its (token, k). inv: per row here, its source
-    // << kSlotBits | t * K + k.
+    // << kSlotBits | t * K + k. cu_local: a placed replay's own rows go by local_copy_kernel after
+    // it, not on its queues.
     int             C;
+    int             cu_local;
     uint64_t        slot_peer[kMaxRanks];
     const uint32_t *inv;
 };

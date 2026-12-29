@@ -116,14 +116,14 @@ void Engine::dispatch(const at::Tensor &x, const at::Tensor &topk_idx, const at:
 }
 
 void Engine::replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch, int64_t rbuf,
-                    int64_t rgen, int64_t sbuf, int64_t sgen, int64_t chunks) {
+                    int64_t rgen, int64_t sbuf, int64_t sgen, int64_t chunks, bool cu_local) {
     check();
     PRIMUS_TURBO_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous() &&
                            x.size(1) * x.element_size() == config_.row_bytes,
                        "x: contiguous [T, H] rows of the engine's row size");
     ep::replay(engine_, buffer(rbuf, rgen), buffer(sbuf, sgen), x.data_ptr(), (int) x.size(0),
                (uint64_t) epoch, (uint64_t) route_epoch, at::cuda::getCurrentCUDAStream(),
-               (int) chunks);
+               (int) chunks, cu_local);
 }
 
 namespace {
