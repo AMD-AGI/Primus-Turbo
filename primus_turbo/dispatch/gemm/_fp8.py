@@ -7,7 +7,7 @@
 """The FP8 GEMM (tensorwise, rowwise, blockwise and MXFP8 scales): which contract the scales of a call make it, its
 request metadata, how a call reads in the words of its contract (``contracts/gemm_fp8_*.py``, ``gemm_mxfp8.py``), the
 backends, and the dispatcher that has them. ``api.py`` chooses among them. A new Cell needs no change here
-(``primus_turbo/kernels/gemm/README.md``).
+(``primus_turbo/kernels/README.md``).
 
 The operands come quantized, as codes and inverse scales. The shape of the scales, not only the shape of the operands,
 decides which contract a call belongs to and which kernels can read it.

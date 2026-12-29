@@ -1,12 +1,13 @@
 # Dense GEMM in PyTorch: from a call to its kernel
 
-How `turbo.ops.gemm(x, w)`, forward and backward, ends in one kernel, and how to find out which and why. To write a
-kernel, see [`kernels/gemm`](../../../kernels/gemm/README.md); to use the operators,
+How `turbo.ops.gemm(x, w)`, forward and backward, ends in one kernel, and how to find out which and why. To test and
+benchmark a kernel, see [`kernels/gemm`](../../../kernels/gemm/README.md); to write one,
+[`kernels/README.md`](../../../kernels/README.md); to use the operators,
 [`docs/operators/gemm.md`](../../../../docs/operators/gemm.md).
 
-This package is the operator, [`autograd.py`](autograd.py). Which kernel runs a call is the operator's dispatch, in
-[`dispatch/gemm/`](../../../dispatch/gemm/), which imports no front end; what a call is, and the kernels, are the
-Kernels side's, in [`kernels/gemm/`](../../../kernels/gemm/):
+This package is the operator, [`autograd.py`](autograd.py). What a call is and which kernel runs it are the operator's
+dispatch, in [`dispatch/gemm/`](../../../dispatch/gemm/), which imports no front end; the kernels are the Cells in
+[`kernels/gemm/`](../../../kernels/gemm/README.md):
 
 | File | Holds |
 |---|---|

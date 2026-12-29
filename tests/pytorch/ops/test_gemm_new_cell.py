@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""A Kernel Cell for one shape joins the dense GEMM by its directory alone, as ``kernels/gemm/README.md`` says.
+"""A Kernel Cell for one shape joins the dense GEMM by its directory alone, as ``kernels/README.md`` says.
 
 Add a bf16 NT Cell for gfx1250 that takes only M = 128 to a copy of the package. A fresh process imports
 the copy and calls the GEMM. We fake the architecture (``torch.cuda.get_device_properties``) and the timer

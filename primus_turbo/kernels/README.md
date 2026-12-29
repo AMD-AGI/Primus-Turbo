@@ -45,7 +45,7 @@ timing.
   part only where it helps: `bf16_persistent_triton`, `bf16_nt_hipkittens`, `mxfp8_nt_4wave_hip`.
 - A manifest is the whole registration, and the only place where a kernel's properties are written. A
   new Cell edits nothing outside its directory: no list, no `__init__.py`, no README. Only a new
-  operator adds its `README.md`, which routes to its Cells, a row above, and its contracts.
+  operator adds its `README.md` and a row above.
 
 ## Rules
 

@@ -6,7 +6,7 @@
 
 """The bf16 / fp16 / fp32 GEMM: its request metadata, how a call reads in the words of its contract
 (``contracts/gemm.py``), the backends, and the dispatcher that has them. ``api.py`` chooses among them. A new Cell needs
-no change here (``primus_turbo/kernels/gemm/README.md``)."""
+no change here (``primus_turbo/kernels/README.md``)."""
 
 import functools
 from typing import Tuple

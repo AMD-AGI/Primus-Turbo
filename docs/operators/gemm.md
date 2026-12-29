@@ -2,8 +2,8 @@
 
 `out = op(a) @ op(b)` for one pair of matrices, forward and backward, in BF16 / FP16 / FP32, FP8 and
 MXFP8. This page says how to call it and how to choose what runs. How a call finds its
-kernel in the code is in [`pytorch/ops/gemm`](../../primus_turbo/pytorch/ops/gemm/README.md); how to write a
-kernel in [`kernels/gemm`](../../primus_turbo/kernels/gemm/README.md).
+kernel in the code is in [`pytorch/ops/gemm`](../../primus_turbo/pytorch/ops/gemm/README.md); how to test and
+benchmark a kernel in [`kernels/gemm`](../../primus_turbo/kernels/gemm/README.md).
 
 - [Usage](#usage): [BF16](#bf16--fp16--fp32), [FP8](#fp8), [MXFP8](#mxfp8),
   [gradient accumulation](#fused-gradient-accumulation),

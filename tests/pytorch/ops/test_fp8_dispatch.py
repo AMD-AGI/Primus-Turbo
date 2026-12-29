@@ -65,7 +65,7 @@ def arch(monkeypatch):
 @pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])
 def test_the_default_backends(arch, name):
     """The dense GEMM's default follows the scales, and a config may name another one; gfx1250's MXFP8 GEMMs have one
-    kernel (``kernels/gemm/defaults``). The grouped GEMM's is CK where it runs and accumulates nothing, and for MXFP8
+    kernel (``dispatch/gemm/policies``). The grouped GEMM's is CK where it runs and accumulates nothing, and for MXFP8
     that of ``dispatch/grouped_gemm/policies``: FlyDSL's Cells where an architecture has them."""
     arch(name)
     a = torch.zeros(1)
