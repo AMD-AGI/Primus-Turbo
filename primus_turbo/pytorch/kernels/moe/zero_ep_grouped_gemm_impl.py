@@ -43,6 +43,8 @@ __all__ = ["dispatch_gemm", "gemm_combine_post", "grouped_gemm", "replay_gemm", 
 TILE_N = 256
 # m-blocks of <= 128 rows (expert tails) on a 128-row tile with a 3-deep k ring; 4 does not fit the LDS
 SHORT_BUFFERS = 3
+# gfx1250's 8 XCDs each take 32 consecutive tiles of the GEMM, which then share that XCD's L2
+NUM_XCD, XCD_BAND = 8, 32
 
 
 def _out_cols(b: torch.Tensor, b_nn: bool) -> int:
@@ -97,6 +99,8 @@ def grouped_gemm(
         short_buffers=SHORT_BUFFERS,
         issue_first=1,
         lds_cosched=-1,
+        num_xcd=NUM_XCD,
+        xcd_band=XCD_BAND,
         **gate,
     )
 

@@ -142,6 +142,8 @@ def _launch_zero_ep_ggemm(
     SHORT_BUFFERS: Constexpr[int],
     ISSUE_FIRST: Constexpr[int],
     LDS_COSCHED: Constexpr[int],
+    NUM_XCD: Constexpr[int],
+    XCD_BAND: Constexpr[int],
 ):
     block = m_warp * n_warp * WAVE
     cos_full = resolve_lds_cosched(LDS_COSCHED, ISSUE_FIRST, TILE_M, tile_n, m_warp, n_warp)
@@ -178,6 +180,13 @@ def _launch_zero_ep_ggemm(
         pid = fx.Int32(fx.block_idx.x)
         real_tiles = rocdl.readfirstlane(T.i32, _i32_table(arg_info)[fx.Int32(0)])
         live = pid < real_tiles * fx.Int32(N_BLOCKS_N)
+        if const_expr(NUM_XCD > 1):
+            # workgroups go round-robin over the XCDs: XCD_BAND consecutive tiles to one XCD's L2
+            span = fx.Int32(XCD_BAND * NUM_XCD)
+            n_full = real_tiles * fx.Int32(N_BLOCKS_N) // span * span
+            r = pid % span
+            banded = pid // span * span + r % fx.Int32(NUM_XCD) * fx.Int32(XCD_BAND) + r // fx.Int32(NUM_XCD)
+            pid = rocdl.readfirstlane(T.i32, (pid < n_full).select(banded, pid))
         num_pid_in_group = fx.Int32(group_m * N_BLOCKS_N)
         first_pid_m = (pid // num_pid_in_group) * fx.Int32(group_m)
         remaining_m = real_tiles - first_pid_m
@@ -276,6 +285,8 @@ def zero_ep_grouped_gemm_gfx1250(
     short_buffers: int = 0,
     issue_first: int = 0,
     lds_cosched: int = 0,
+    num_xcd: int = 1,
+    xcd_band: int = 32,
 ) -> torch.Tensor:
     """``out[p] = a[p] @ b[x].T`` (``@ b[x]`` with ``b_nn``) for every row p of each m-block of
     ``tiles`` (int32 ``[max_tiles, 4]``: local expert x, first row, rows, chunk; the first ``info[0]``
@@ -289,7 +300,8 @@ def zero_ep_grouped_gemm_gfx1250(
     ``counters[j]`` once its stores are visible to the copy engines.
     ``tile_k`` 0 is 128 when it divides K, else 64. ``short_buffers`` (0: off) runs the m-blocks of at most
     128 rows on a 128-row tile with a ring of that many k-tiles, when K has as many. ``issue_first`` and
-    ``lds_cosched`` (-1: on where the tile allows it) are ``nt_gemm_tile``'s k-loop schedule.
+    ``lds_cosched`` (-1: on where the tile allows it) are ``nt_gemm_tile``'s k-loop schedule. ``num_xcd`` > 1
+    hands each run of ``xcd_band`` consecutive tiles to one of that many XCDs.
     """
     _require_gfx1250(a.device)
     G, N, K = b.shape
@@ -350,6 +362,8 @@ def zero_ep_grouped_gemm_gfx1250(
         short_buffers,
         int(issue_first),
         int(lds_cosched),
+        num_xcd,
+        xcd_band,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
