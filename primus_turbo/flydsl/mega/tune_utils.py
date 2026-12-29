@@ -24,7 +24,7 @@ from flydsl.autotune import Autotuner as _BaseAutotuner
 from flydsl.compiler.jit_function import JitFunction
 from flydsl.compiler.kernel_function import CompilationContext
 
-from primus_turbo.flydsl.utils.launch_cache import bind_args, run_launcher
+from primus_turbo.flydsl.utils.launch_cache import bind_args, run_compiled, run_launcher
 
 try:
     import fcntl  # POSIX advisory file lock for the shared config cache
@@ -110,6 +110,26 @@ class Autotuner(_BaseAutotuner):
         opts = config.compiler_opts()
         with CompilationContext.compile_hints(opts) if opts else nullcontext():
             run_launcher(self.fn, *launch_args)
+
+    def launch_cached(self, cache, key, **kwargs):
+        """Run a caller-keyed specialization of a stateless JIT kernel.
+
+        The caller owns the cache and covers all constexpr arguments and layouts.
+        Keep the ordinary autotuner key (shared by ranks) for configuration lookup.
+        """
+        entry = cache.get(key)
+        if entry is None:
+            config = self.cache.get(self._make_key((), kwargs))
+            if config is None:
+                with _suppress_stdout_stderr():
+                    config = self.resolve_config(**kwargs)
+            if self.reset_to_zero or config.compiler_opts() or not isinstance(self.fn, JitFunction):
+                return self(**kwargs)
+            # Keep only the launcher's specialization, never the tensors from its first call.
+            entry = cache[key] = (config.all_kwargs(), {})
+        injected, compiled = entry
+        kwargs.update(injected)
+        run_compiled(compiled, key, self.fn, *(kwargs[name] for name in self.arg_names))
 
     def _lock_file(self):
         return self._cache_file.with_suffix(".lock")
