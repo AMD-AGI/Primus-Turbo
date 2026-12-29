@@ -77,6 +77,7 @@ from primus_turbo.pytorch.core.pyhip_runtime_wrapper import get_hip_runtime_lib
 from primus_turbo.pytorch.core.symm_mem import SymmetricMemory
 
 __all__ = [
+    "ZeroEPPlaced",
     "ZeroEPPool",
     "ZeroEPRecv",
     "ZeroEPTransfer",
@@ -137,16 +138,43 @@ class ZeroEPRecv:
     group_offs: torch.Tensor  # int64 [num_local_experts + 1], on the device
 
 
+@dataclass
+class ZeroEPPlaced:
+    """The rows of a placed dispatch or replay here, where they land: the grouped GEMM's A."""
+
+    epoch: int
+    gen: int  # the staging buffer's generation, which its chunk words reach
+    # [rows, hidden] view of the staging buffer: rows group_offs[x] .. group_offs[x + 1] belong to local
+    # expert x; valid once their chunk words hold gen (or after placed_join).
+    x: torch.Tensor
+    chunk_words: torch.Tensor  # int64 [max_ranks * max_chunks * max_queues] of the staging buffer
+    group_lens: torch.Tensor
+    group_offs: torch.Tensor
+    tiles: torch.Tensor  # int32 [max_tiles, 4]: the grouped GEMM's m-blocks (expert, row0, rows, chunk)
+    info: torch.Tensor  # int32 [2]: m-blocks, rows
+
+
+class _Layout:
+    """A placed dispatch's layout here (placed_layout), and its join's row -> (source, token, k) map."""
+
+    __slots__ = ("lens", "offs", "tiles", "info", "inv")
+
+    def __init__(self, lens, offs, tiles, info):
+        self.lens, self.offs, self.tiles, self.info = lens, offs, tiles, info
+        self.inv: Optional[torch.Tensor] = None
+
+
 class _Routing:
     """A dispatch's routing buffer, shared with its replays; released with the last of them."""
 
-    __slots__ = ("buf", "gen", "epoch", "tokens", "refs", "waited", "rows")
+    __slots__ = ("buf", "gen", "epoch", "tokens", "refs", "waited", "rows", "layout")
 
     def __init__(self, buf: int, gen: int, epoch: int, tokens: int):
         self.buf, self.gen, self.epoch, self.tokens = buf, gen, epoch, tokens
         self.refs = 1
         self.waited = False
         self.rows = 0  # rows the dispatch delivered to this rank, known after its wait
+        self.layout: Optional[_Layout] = None  # a placed dispatch's
 
 
 class ZeroEPTransfer:
@@ -160,6 +188,7 @@ class ZeroEPTransfer:
         "buf",
         "gen",
         "is_replay",
+        "chunks",
         "src",
         "waited",
         "released",
@@ -167,9 +196,12 @@ class ZeroEPTransfer:
         "__weakref__",
     )
 
-    def __init__(self, pool, epoch: int, routing: _Routing, buf: int, gen: int, is_replay: bool, src):
+    def __init__(
+        self, pool, epoch: int, routing: _Routing, buf: int, gen: int, is_replay: bool, src, chunks: int = 0
+    ):
         self.pool, self.epoch, self.routing = pool, epoch, routing
         self.buf, self.gen, self.is_replay = buf, gen, is_replay
+        self.chunks = chunks  # > 0: a placed transfer
         # The copy engines read the rows until the wait: keep them out of the allocator until then.
         self.src: Optional[torch.Tensor] = src
         # Not the received rows: an autograd node keeps its transfer until its graph is freed, and a
@@ -367,6 +399,10 @@ class ZeroEPPool:
         )
         self._routing_bytes = module.Engine.routing_buffer_bytes(world, num_experts, max_tokens, num_topk)
         self._signal_bytes = module.Engine.staging_signal_bytes()
+        self.max_chunks, self.max_queues = module.Engine.max_chunks(), module.Engine.max_queues()
+        self._chunk_offset = module.Engine.staging_chunk_offset()
+        self._slots = None  # placed combines' slot buffers, allocated by the first
+        self._counters: Optional[torch.Tensor] = None
         self._rchunks, self._rfree, self._rgen = [], [], []
         self._schunks, self._sfree, self._sgen = [], [], []
         self._epoch = 0  # last dispatch or replay
@@ -440,23 +476,37 @@ class ZeroEPPool:
             if t.released:
                 raise RuntimeError(f"transfer of epoch {t.epoch} already released")
 
-    def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, probs: torch.Tensor) -> ZeroEPTransfer:
+    def _check_chunks(self, chunks: int) -> None:
+        if chunks == 0:
+            return
+        if not 1 <= chunks <= self.max_chunks:
+            raise ValueError(f"chunks {chunks}: 1 .. {self.max_chunks}")
+        if zero_ep_arch() != "gfx1250":
+            raise RuntimeError("placed transfers need gfx1250")
+        if self.row_bytes % 256:
+            # a row sharing a cache line with the next chunk's first row would pull it in before it landed
+            raise ValueError(f"placed transfers need rows of a multiple of 256 bytes, got {self.row_bytes}")
+
+    def dispatch(
+        self, x: torch.Tensor, topk_idx: torch.Tensor, probs: torch.Tensor, chunks: int = 0
+    ) -> ZeroEPTransfer:
         """Queue the dispatch of x [T, hidden] by topk_idx [T, num_topk] (int64; -1 = no expert).
 
         probs (fp32 [T, num_topk]) are the combine weights. The copy engines and the wait read ``x``
         until the transfer's ``wait``: the transfer holds it until then, and nothing may write it in
         between. Hold the returned transfer until its replays and combines are done, then ``release``
-        it.
+        it. ``chunks`` > 0 (gfx1250): a placed dispatch, see ``placed_recv``.
         """
         self._check()
+        self._check_chunks(chunks)
         if x.size(0) > self.max_tokens:
             raise ValueError(f"{x.size(0)} tokens > max_tokens {self.max_tokens}")
         r, p = self._take_routing(), self._take_staging()
         self._epoch += 1
         routing = _Routing(r, self._rgen[r], self._epoch, x.size(0))
-        t = ZeroEPTransfer(self, self._epoch, routing, p, self._sgen[p], False, x)
+        t = ZeroEPTransfer(self, self._epoch, routing, p, self._sgen[p], False, x, chunks)
         try:
-            self._impl.dispatch(x, topk_idx, probs, t.epoch, r, routing.gen, p, t.gen)
+            self._impl.dispatch(x, topk_idx, probs, t.epoch, r, routing.gen, p, t.gen, chunks)
         except Exception:
             self._epoch -= 1
             self._untake(self._rfree, self._rgen, r)
@@ -465,20 +515,21 @@ class ZeroEPPool:
         self._live += 1
         return t
 
-    def replay(self, x: torch.Tensor, transfer: ZeroEPTransfer) -> ZeroEPTransfer:
+    def replay(self, x: torch.Tensor, transfer: ZeroEPTransfer, chunks: int = 0) -> ZeroEPTransfer:
         """Queue the rows of x [T, hidden] (T of the transfer's dispatch) to where that dispatch sent the
         same (token, k), in a new transfer. Any unreleased dispatch (or one of
         its replays, for the same routing) can be replayed. Nothing may write ``x`` before the new
-        transfer's ``wait``."""
+        transfer's ``wait``. ``chunks`` > 0: a placed replay (``placed_recv``)."""
         self._check(transfer)
+        self._check_chunks(chunks)
         routing = transfer.routing
         if x.size(0) != routing.tokens:
             raise ValueError(f"replay of epoch {routing.epoch} needs {routing.tokens} rows, got {x.size(0)}")
         p = self._take_staging()
         self._epoch += 1
-        g = ZeroEPTransfer(self, self._epoch, routing, p, self._sgen[p], True, x)
+        g = ZeroEPTransfer(self, self._epoch, routing, p, self._sgen[p], True, x, chunks)
         try:
-            self._impl.replay(x, g.epoch, routing.epoch, routing.buf, routing.gen, p, g.gen)
+            self._impl.replay(x, g.epoch, routing.epoch, routing.buf, routing.gen, p, g.gen, chunks)
         except Exception:
             self._epoch -= 1
             self._untake(self._sfree, self._sgen, p)
@@ -494,6 +545,8 @@ class ZeroEPPool:
         self._check(transfer)
         if transfer.waited:
             raise RuntimeError(f"epoch {transfer.epoch} already waited for")
+        if transfer.chunks:
+            raise RuntimeError(f"epoch {transfer.epoch} is placed: placed_recv / placed_join, not wait")
         routing = transfer.routing
         if transfer.is_replay and not routing.waited:
             raise RuntimeError(f"wait for a replay of epoch {routing.epoch} before the wait of that dispatch")
@@ -532,6 +585,149 @@ class ZeroEPPool:
         out = torch.empty(self.capacity, dtype=torch.float32, device=self.device)
         self._impl.permuted_probs(r.epoch, r.buf, r.gen, out)
         return out[: r.rows]
+
+    # Placed transfers (gfx1250): every (token, k)'s row lands straight at its row of the layout above in
+    # the staging buffer, which is the grouped GEMM's A as it stands; each chunk of local experts is
+    # signalled as it lands. A placed dispatch's routing serves placed combines (and replays).
+
+    @property
+    def max_tiles(self) -> int:
+        """m-blocks of the placed layout's tile table: enough for any dispatch of capacity rows."""
+        return -(-self.capacity // 256) + self.num_local_experts
+
+    def placed_recv(self, transfer: ZeroEPTransfer) -> ZeroEPPlaced:
+        """The rows of a placed transfer, where they land. For a dispatch, first its layout: group_lens /
+        offs and the grouped GEMM's m-blocks (blocks the host until the dispatch kernel has every rank's
+        counts, without a stream sync); a replay's are its dispatch's (placed_recv of the dispatch
+        first). The staging buffer stays the transfer's until ``placed_join`` (or ``release``)."""
+        self._check(transfer)
+        if not transfer.chunks:
+            raise RuntimeError(f"placed_recv({transfer.epoch}): not a placed transfer")
+        if transfer.staging_released:
+            raise RuntimeError(f"placed_recv({transfer.epoch}) after its staging buffer was released")
+        r = transfer.routing
+        if r.layout is None:
+            if transfer.is_replay:
+                raise RuntimeError(f"placed_recv of a replay of epoch {r.epoch} before that dispatch's")
+            lens = torch.empty(self.num_local_experts, dtype=torch.int64, device=self.device)
+            offs = torch.empty(self.num_local_experts + 1, dtype=torch.int64, device=self.device)
+            tiles = torch.empty(self.max_tiles, 4, dtype=torch.int32, device=self.device)
+            info = torch.empty(2, dtype=torch.int32, device=self.device)
+            self._impl.placed_layout(r.epoch, r.buf, r.gen, transfer.chunks, lens, offs, tiles, info)
+            r.rows = self._impl.received_rows(r.epoch, r.buf, r.gen)
+            r.layout = _Layout(lens, offs, tiles, info)
+        symm = self._schunks[transfer.buf // _STAGING_CHUNK]
+        j = transfer.buf % _STAGING_CHUNK
+        rows = symm.get_buffer(
+            self.rank, (self.capacity, self.hidden), self.dtype, storage_offset=j * self.capacity * self.hidden
+        )[: r.rows]
+        words = symm.get_signal_pad(
+            self.rank,
+            (self.world * self.max_chunks * self.max_queues,),
+            torch.int64,
+            storage_offset=(j * self._signal_bytes + self._chunk_offset) // 8,
+        )
+        lay = r.layout
+        return ZeroEPPlaced(transfer.epoch, transfer.gen, rows, words, lay.lens, lay.offs, lay.tiles, lay.info)
+
+    def placed_join(self, transfer: ZeroEPTransfer, release_staging: bool = True) -> Optional[torch.Tensor]:
+        """Make the stream wait until every row of a placed transfer landed (after the work that reads
+        them, e.g. the grouped GEMM); then the transfer no longer holds its source rows and, with
+        ``release_staging``, gives back its staging buffer (nothing may read ``placed_recv(...).x``
+        after). For a dispatch returns its permuted probs (fp32 [rows]) and keeps the row -> (source,
+        token, k) map the placed combines need."""
+        self._check(transfer)
+        if transfer.waited:
+            raise RuntimeError(f"epoch {transfer.epoch} already joined")
+        r = transfer.routing
+        if not transfer.chunks or r.layout is None:
+            raise RuntimeError(f"placed_join({transfer.epoch}) before its placed_recv")
+        pp = None
+        if not transfer.is_replay:
+            pp = torch.empty(self.capacity, dtype=torch.float32, device=self.device)
+            r.layout.inv = torch.empty(self.capacity, dtype=torch.int32, device=self.device)
+        self._impl.placed_join(
+            transfer.epoch, r.epoch, r.buf, r.gen, transfer.buf, transfer.gen, pp, r.layout.inv
+        )
+        r.waited |= not transfer.is_replay
+        transfer.src = None
+        transfer.waited = True
+        if release_staging:
+            self._release_staging(transfer)
+        return None if pp is None else pp[: r.rows]
+
+    def release_staging(self, transfer: ZeroEPTransfer) -> None:
+        """Give back a joined transfer's staging buffer (``placed_join(..., release_staging=False)``), on
+        the stream of its last reader."""
+        self._check(transfer)
+        if not transfer.waited or transfer.staging_released:
+            raise RuntimeError(f"release_staging({transfer.epoch}): not joined, or already released")
+        self._release_staging(transfer)
+
+    def placed_counters(self) -> torch.Tensor:
+        """The m-block counters a placed combine's GEMM bumps (int64 [max_tiles]; each placed combine
+        zeroes its own m-blocks' before the GEMM)."""
+        if self._counters is None or self._counters.numel() < self.max_tiles:
+            self._counters = torch.zeros(self.max_tiles, dtype=torch.int64, device=self.device)
+        return self._counters
+
+    def _slot_buffers(self) -> None:
+        if self._slots is None:
+            # every rank's: written by the engines, read by the final (uncached, as the combine buffers)
+            self._slots = SymmetricMemory(
+                self.group,
+                2 * self.max_tokens * self.num_topk * self.row_bytes,
+                signal_pad_size=0,
+                uncached_buffer=True,
+            )
+            self._impl.set_slot_buffers(self._slots.buffer_ptrs)
+
+    def placed_combine_post(
+        self,
+        y: torch.Tensor,
+        transfer: ZeroEPTransfer,
+        counters: Optional[torch.Tensor] = None,
+        target: int = 0,
+        grad_permuted_probs: Optional[torch.Tensor] = None,
+    ) -> None:
+        """First half of a placed combine over the routing of ``transfer`` (its placed dispatch joined):
+        queue the copies of y (bf16 [rows, hidden], a row per row of the layout) to every (token, k)'s
+        slot at its source, each m-block once ``counters[j]`` reaches ``target`` (counters from
+        ``placed_counters``, zeroed here: the GEMM that writes y and bumps them runs after this);
+        without counters y is complete. With grad_permuted_probs (fp32, one per row) the final also
+        returns grad_probs. No other combine of this pool may start before ``placed_combine_final``."""
+        self._check(transfer)
+        if self._posted is not None:
+            raise RuntimeError(f"combine of epoch {self._posted[0].epoch} is not finished")
+        r = transfer.routing
+        if r.layout is None or r.layout.inv is None:
+            raise RuntimeError(f"placed combine of epoch {transfer.epoch} before its dispatch's placed_join")
+        self._slot_buffers()
+        lay = r.layout
+        self._impl.placed_combine_post(
+            y, r.epoch, r.buf, r.gen, self._seq + 1, lay.tiles, lay.info, counters, target, lay.inv,
+            grad_permuted_probs,
+        )
+        self._seq += 1
+        self._posted = (transfer, self._seq, grad_permuted_probs is not None)
+
+    def placed_combine_final(self, transfer: ZeroEPTransfer, weighted: bool = False):
+        """Second half of a placed combine: out[t] = sum over k of w[t][k] * (expert output of (t, k))
+        (bf16 [T, hidden]; w the dispatch's probs if ``weighted``, else 1), summed in fp32 in order of k;
+        (out, grad_probs) with grad_permuted_probs at the post."""
+        if self._posted is None or self._posted[0] is not transfer:
+            raise RuntimeError(f"placed_combine_final({transfer.epoch}) without its placed_combine_post")
+        _, seq, with_grad = self._posted
+        self._posted = None
+        r = transfer.routing
+        out = torch.empty(r.tokens, self.hidden, dtype=self.dtype, device=self.device)
+        grad_probs = (
+            torch.empty(r.tokens, self.num_topk, dtype=torch.float32, device=self.device)
+            if with_grad
+            else None
+        )
+        self._impl.placed_combine_final(r.epoch, r.buf, r.gen, seq, out, weighted, grad_probs)
+        return (out, grad_probs) if with_grad else out
 
     def combine(
         self,
@@ -666,9 +862,13 @@ class ZeroEPPool:
             "routing_buffer_bytes": self._routing_bytes,
             "routing_buffers": len(self._rgen),
             "combine_bytes": 2 * self._combine_bytes,
+            "slot_bytes": self._slots.buffer_size if self._slots is not None else 0,
         }
         stats["total_bytes"] = (
-            staging * len(self._sgen) + self._routing_bytes * len(self._rgen) + stats["combine_bytes"]
+            staging * len(self._sgen)
+            + self._routing_bytes * len(self._rgen)
+            + stats["combine_bytes"]
+            + stats["slot_bytes"]
         )
         return stats
 
@@ -680,9 +880,9 @@ class ZeroEPPool:
         self.group.barrier()
         self._impl.destroy()
         self._impl = None
-        for symm in [*self._rchunks, *self._schunks, self._csymm]:
+        for symm in [*self._rchunks, *self._schunks, self._csymm, *([self._slots] if self._slots else [])]:
             symm.destroy(barrier=True)
-        self._rchunks, self._schunks = [], []
+        self._rchunks, self._schunks, self._slots = [], [], None
         if self._part_mem is not None:
             get_hip_runtime_lib().hipFree(self._part_mem)
             self._part_mem = None

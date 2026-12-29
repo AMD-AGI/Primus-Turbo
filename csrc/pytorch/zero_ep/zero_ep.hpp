@@ -38,9 +38,10 @@ public:
     int64_t num_staging_buffers() const;
 
     void dispatch(const at::Tensor &x, const at::Tensor &topk_idx, const at::Tensor &probs,
-                  int64_t epoch, int64_t rbuf, int64_t rgen, int64_t sbuf, int64_t sgen);
+                  int64_t epoch, int64_t rbuf, int64_t rgen, int64_t sbuf, int64_t sgen,
+                  int64_t chunks);
     void replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen,
-                int64_t sbuf, int64_t sgen);
+                int64_t sbuf, int64_t sgen, int64_t chunks);
     void wait(int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t sbuf,
               int64_t sgen, at::Tensor &group_lens, at::Tensor &group_offs, at::Tensor &out,
               const at::Tensor &x);
@@ -51,6 +52,22 @@ public:
                             const std::optional<at::Tensor> &grad_permuted_probs);
     void       combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t seq,
                              at::Tensor &out, const std::optional<at::Tensor> &grad_probs);
+    // Placed transfers and combines (see zero_ep.h).
+    void placed_layout(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t chunks,
+                       at::Tensor &group_lens, at::Tensor &group_offs, at::Tensor &tiles,
+                       at::Tensor &info);
+    void placed_join(int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t sbuf,
+                     int64_t sgen, const std::optional<at::Tensor> &permuted_probs,
+                     const std::optional<at::Tensor> &inv);
+    void set_slot_buffers(const std::vector<int64_t> &slot_ptrs);
+    void placed_combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rbuf, int64_t rgen,
+                             int64_t seq, const at::Tensor &tiles, const at::Tensor &info,
+                             const std::optional<at::Tensor> &counters, int64_t target,
+                             const at::Tensor &inv,
+                             const std::optional<at::Tensor> &grad_permuted_probs);
+    void placed_combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t seq,
+                              at::Tensor &out, bool weighted,
+                              const std::optional<at::Tensor> &grad_probs);
     void       release(const std::vector<int64_t> &routing_buffers,
                        const std::vector<int64_t> &routing_gens,
                        const std::vector<int64_t> &staging_buffers,
@@ -62,6 +79,11 @@ public:
                                         int64_t num_topk);
     static int64_t staging_signal_bytes();
     static int64_t combine_ctrl_bytes();
+    // The chunk words of a staging buffer's signals: byte offset, and the strides of their
+    // [kMaxRanks][kMaxChunks][kMaxQueues] (max_chunks, max_queues).
+    static int64_t staging_chunk_offset();
+    static int64_t max_chunks();
+    static int64_t max_queues();
     // The KFD node of the current device, the build's architecture, whether the staging rows and
     // the partial buffer must be uncached, and the SDMA queues an Engine may have (see zero_ep.h).
     static int64_t     kfd_node();

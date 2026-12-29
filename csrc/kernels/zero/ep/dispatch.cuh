@@ -103,9 +103,11 @@ __device__ void route(const Args &a, const int b, const int nb) {
 } // namespace
 } // namespace primus_turbo::zero_ep
 
-// post_rows: how a queue writes its rows and signals their arrival.
+// post_rows: how a queue writes its rows and signals their arrival; post_rows_placed (gfx1250): the
+// same for a placed transfer (ep/placed.cuh).
 #if defined(PRIMUS_TURBO_ZERO_GFX1250)
 #include "kernels/zero/ep/gfx1250/post.cuh"
+#include "kernels/zero/ep/gfx1250/post_placed.cuh"
 #else
 #include "kernels/zero/ep/gfx950/post.cuh"
 #endif
@@ -176,6 +178,10 @@ __device__ void post(const Args &a, const int i) {
         }
     }
     __syncthreads();
+#if defined(PRIMUS_TURBO_ZERO_GFX1250)
+    if (a.C)
+        return post_rows_placed(a, i, tot, base, below, mine, ovf);
+#endif
     post_rows(a, i, base, below, mine, ovf);
 }
 

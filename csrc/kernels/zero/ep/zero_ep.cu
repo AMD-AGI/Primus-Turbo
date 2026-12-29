@@ -14,9 +14,11 @@
 //   ep/dispatch.cuh        route; post (count matrix, overflow); the wait's local copy
 //   ep/wait.cuh            wait_kernel (expand), counts, permuted probs
 //   ep/combine.cuh         combine reduce and post, combine final
+//   ep/placed.cuh          placed transfers and combines (layout, join, combine for a fused GEMM)
 //   ep/<arch>/tuning.cuh   every tuning knob of the architecture: block sizes, CU shares, steps
 //   ep/<arch>/queues.cuh   the queue model (which queues serve which ranks) and queue creation
 //   ep/<arch>/post.cuh     how a queue sends its rows and signals them (dispatch, replay)
+//   ep/gfx1250/post_placed.cuh  the same for a placed dispatch or replay
 //   ep/<arch>/expand.cuh   how the wait finds the rows that landed and copies them out
 //   common/arch/arch.cuh, common/arch/<arch>/arch.cuh, common/sdma/<arch>/packets.cuh:
 //                          wave width, waits, cache behavior, SDMA packets
@@ -104,6 +106,7 @@
 #include "kernels/zero/ep/combine.cuh"
 #include "kernels/zero/ep/common.cuh"
 #include "kernels/zero/ep/dispatch.cuh"
+#include "kernels/zero/ep/placed.cuh"
 #include "kernels/zero/ep/wait.cuh"
 
 #include <algorithm>
@@ -367,9 +370,20 @@ int num_staging_buffers(const Engine *engine) {
     return (int) engine->stagings.size();
 }
 
+namespace {
+
+void check_chunks(int chunks, bool needed) {
+    PRIMUS_TURBO_CHECK(chunks >= (needed ? 1 : 0) && chunks <= kMaxChunks, "chunks ", chunks,
+                       ": at most ", kMaxChunks);
+    PRIMUS_TURBO_CHECK(chunks == 0 || !zero_arch::kGfx950, "placed transfers need gfx1250");
+}
+
+} // namespace
+
 void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *topk_idx,
               const float *probs, const void *x, int num_tokens, uint64_t epoch,
-              hipStream_t stream) {
+              hipStream_t stream, int chunks) {
+    check_chunks(chunks, false);
     PRIMUS_TURBO_CHECK(num_tokens >= 0 && num_tokens <= engine->cfg.max_tokens, "num_tokens ",
                        num_tokens, " > max_tokens ", engine->cfg.max_tokens);
     PRIMUS_TURBO_CHECK(epoch >= 1 && epoch < (1ull << 32), "epoch ", epoch);
@@ -386,6 +400,7 @@ void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *top
     a.src   = (uint64_t) x;
     a.T     = num_tokens;
     a.epoch = a.rtag = epoch;
+    a.C              = chunks;
     const int nb     = std::max(1, (num_tokens + kThreads - 1) / kThreads);
     a.routed         = engine->routed += nb;
     order(*engine->pool, stream);
@@ -394,7 +409,8 @@ void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *top
 }
 
 void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int num_tokens,
-            uint64_t epoch, uint64_t route_epoch, hipStream_t stream) {
+            uint64_t epoch, uint64_t route_epoch, hipStream_t stream, int chunks) {
+    check_chunks(chunks, false);
     const Engine::RoutingBuffer &rs = engine->routed_by(routing, route_epoch);
     Engine::StagingBuffer       &ps = engine->staging(staging);
     PRIMUS_TURBO_CHECK(num_tokens == rs.tokens, "a replay of ", route_epoch, " moves ", rs.tokens,
@@ -409,6 +425,7 @@ void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int n
     a.epoch  = epoch;
     a.rtag   = route_epoch;
     a.replay = 1;
+    a.C      = chunks;
     order(*engine->pool, stream);
     replay_kernel<<<a.Q, kThreads, 0, stream>>>(a);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
@@ -510,6 +527,101 @@ void combine(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t seq,
              float *grad_probs, hipStream_t stream) {
     combine_post(engine, routing, route_epoch, seq, y, weighted, grad_permuted_probs, stream);
     combine_final(engine, routing, route_epoch, seq, num_tokens, out, grad_probs, stream);
+}
+
+size_t staging_chunk_offset() {
+    return kStagingChunks;
+}
+
+void placed_layout(Engine *engine, Buffer routing, uint64_t route_epoch, int chunks,
+                   int64_t *group_lens, int64_t *group_offs, int32_t *tiles, int32_t *info,
+                   int max_tiles, hipStream_t stream) {
+    check_chunks(chunks, true);
+    engine->routed_by(routing, route_epoch);
+    const int64_t need = (engine->cfg.capacity + kTileM - 1) / kTileM + engine->a.El;
+    PRIMUS_TURBO_CHECK(max_tiles >= need && (uint64_t) tiles % 16 == 0, "placed_layout needs ",
+                       need, " 16-byte aligned tiles, got ", max_tiles);
+    Args a  = engine->bind(routing, {-1, 0});
+    a.epoch = a.rtag = route_epoch;
+    a.C              = chunks;
+    layout_kernel<<<1, kThreads, 0, stream>>>(a, group_lens, group_offs, (uint4 *) tiles, info,
+                                              max_tiles);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void placed_join(Engine *engine, Buffer routing, Buffer staging, uint64_t epoch,
+                 uint64_t route_epoch, float *permuted_probs, int32_t *inv, hipStream_t stream) {
+    engine->routed_by(routing, route_epoch);
+    PRIMUS_TURBO_CHECK(engine->staging(staging).gen == staging.gen, "staging buffer ",
+                       staging.index, " moved on from generation ", staging.gen);
+    PRIMUS_TURBO_CHECK(epoch >= route_epoch, "epoch ", epoch, " of ", route_epoch);
+    const bool rows = permuted_probs || inv;
+    PRIMUS_TURBO_CHECK(!rows || epoch == route_epoch,
+                       "permuted probs and inv come from the join of a dispatch");
+    Args a   = engine->bind(routing, staging);
+    a.epoch  = epoch;
+    a.rtag   = route_epoch;
+    a.replay = epoch != route_epoch;
+    const dim3 grid(rows ? (a.Tmax * a.K + kThreads - 1) / kThreads : 1, a.NR);
+    join_kernel<<<grid, kThreads, 0, stream>>>(a, permuted_probs, (uint32_t *) inv);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void set_slot_buffers(Engine *engine, const uint64_t *slot_ptrs) {
+    check_chunks(1, true);
+    const Config &c = engine->cfg;
+    PRIMUS_TURBO_CHECK((uint64_t) c.max_tokens * c.num_topk <= kSlotMask + 1ull,
+                       "placed combines need max_tokens * topk <= 2^", kSlotBits);
+    for (int g = 0; g < c.num_ranks; g++)
+        engine->a.slot_peer[g] = slot_ptrs[g];
+}
+
+void placed_combine_post(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t seq,
+                         const void *y, const int32_t *tiles, const int32_t *info,
+                         int64_t *counters, uint32_t target, const int32_t *inv,
+                         const float *grad_permuted_probs, hipStream_t stream) {
+    engine->routed_by(routing, route_epoch);
+    PRIMUS_TURBO_CHECK(engine->a.slot_peer[engine->a.me], "placed combines need set_slot_buffers");
+    PRIMUS_TURBO_CHECK(seq == engine->posted + 1 && engine->finished == engine->posted &&
+                           seq < (1ull << 31),
+                       "combine ", seq, " out of order (last posted ", engine->posted,
+                       ", finished ", engine->finished, ")");
+    PRIMUS_TURBO_CHECK(tiles && info && inv && (uint64_t) tiles % 16 == 0,
+                       "placed_combine_post needs tiles (16-byte aligned), info and inv");
+    engine->posted = seq;
+    Args a         = engine->bind(routing, {-1, 0});
+    a.epoch = a.rtag = route_epoch;
+    a.cseq           = seq;
+    a.gpp            = grad_permuted_probs;
+    a.inv            = (const uint32_t *) inv;
+    if (grad_permuted_probs) {
+        const int64_t nb = (engine->cfg.capacity + kThreads - 1) / kThreads;
+        placed_pgrad_kernel<<<(int) nb, kThreads, 0, stream>>>(a, info);
+        PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    }
+    order(*engine->pool, stream);
+    placed_combine_kernel<<<a.Q, kThreads, 0, stream>>>(a, (uint64_t) y, (const uint4 *) tiles,
+                                                        info, (uint64_t *) counters, target);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+}
+
+void placed_combine_final(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t seq,
+                          int num_tokens, void *out, bool weighted, float *grad_probs,
+                          hipStream_t stream) {
+    const Engine::RoutingBuffer &rs = engine->routed_by(routing, route_epoch);
+    PRIMUS_TURBO_CHECK(num_tokens == rs.tokens, "combine of ", route_epoch, " returns ", rs.tokens,
+                       " tokens, got room for ", num_tokens);
+    PRIMUS_TURBO_CHECK(seq == engine->posted && engine->finished + 1 == seq, "combine_final ", seq,
+                       " without its combine_post (last posted ", engine->posted, ")");
+    engine->finished = seq;
+    Args a           = engine->bind(routing, {-1, 0});
+    a.epoch = a.rtag = route_epoch;
+    a.cseq           = seq;
+    a.weighted       = weighted;
+    a.gprobs         = grad_probs;
+    const int nb     = std::max(1, (num_tokens + kFinalTok - 1) / kFinalTok);
+    placed_combine_final_kernel<<<nb, kFinalThreads, 0, stream>>>(a, (uint4 *) out, num_tokens);
+    PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 
 void release(Engine *engine, const Buffer *routing, int num_routing, const Buffer *staging,

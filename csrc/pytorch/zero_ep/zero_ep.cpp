@@ -96,7 +96,8 @@ int64_t Engine::num_staging_buffers() const {
 }
 
 void Engine::dispatch(const at::Tensor &x, const at::Tensor &topk_idx, const at::Tensor &probs,
-                      int64_t epoch, int64_t rbuf, int64_t rgen, int64_t sbuf, int64_t sgen) {
+                      int64_t epoch, int64_t rbuf, int64_t rgen, int64_t sbuf, int64_t sgen,
+                      int64_t chunks) {
     check();
     PRIMUS_TURBO_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous(), "x: contiguous [T, H]");
     PRIMUS_TURBO_CHECK(x.size(1) * x.element_size() == config_.row_bytes, "x row is ",
@@ -111,17 +112,18 @@ void Engine::dispatch(const at::Tensor &x, const at::Tensor &topk_idx, const at:
                        "probs: contiguous fp32 [T, num_topk]");
     ep::dispatch(engine_, buffer(rbuf, rgen), buffer(sbuf, sgen), topk_idx.data_ptr<int64_t>(),
                  probs.data_ptr<float>(), x.data_ptr(), (int) x.size(0), (uint64_t) epoch,
-                 at::cuda::getCurrentCUDAStream());
+                 at::cuda::getCurrentCUDAStream(), (int) chunks);
 }
 
 void Engine::replay(const at::Tensor &x, int64_t epoch, int64_t route_epoch, int64_t rbuf,
-                    int64_t rgen, int64_t sbuf, int64_t sgen) {
+                    int64_t rgen, int64_t sbuf, int64_t sgen, int64_t chunks) {
     check();
     PRIMUS_TURBO_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous() &&
                            x.size(1) * x.element_size() == config_.row_bytes,
                        "x: contiguous [T, H] rows of the engine's row size");
     ep::replay(engine_, buffer(rbuf, rgen), buffer(sbuf, sgen), x.data_ptr(), (int) x.size(0),
-               (uint64_t) epoch, (uint64_t) route_epoch, at::cuda::getCurrentCUDAStream());
+               (uint64_t) epoch, (uint64_t) route_epoch, at::cuda::getCurrentCUDAStream(),
+               (int) chunks);
 }
 
 namespace {
@@ -207,6 +209,115 @@ void Engine::combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int6
                       (int) out.size(0), out.data_ptr(), gp, at::cuda::getCurrentCUDAStream());
 }
 
+namespace {
+
+void check_rows(const at::Tensor &t, at::ScalarType type, int64_t rows, const char *what) {
+    PRIMUS_TURBO_CHECK(t.is_cuda() && t.scalar_type() == type && t.is_contiguous() &&
+                           t.numel() >= rows,
+                       what);
+}
+void check_tiles(const at::Tensor &tiles, const at::Tensor &info) {
+    PRIMUS_TURBO_CHECK(tiles.is_cuda() && tiles.scalar_type() == at::kInt && tiles.dim() == 2 &&
+                           tiles.size(1) == 4 && tiles.is_contiguous(),
+                       "tiles: contiguous int32 [max_tiles, 4]");
+    PRIMUS_TURBO_CHECK(info.is_cuda() && info.scalar_type() == at::kInt && info.numel() >= 2 &&
+                           info.is_contiguous(),
+                       "info: contiguous int32 [2]");
+}
+
+} // namespace
+
+void Engine::placed_layout(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t chunks,
+                           at::Tensor &group_lens, at::Tensor &group_offs, at::Tensor &tiles,
+                           at::Tensor &info) {
+    check();
+    check_counts(group_lens, group_offs, config_.num_experts / config_.num_ranks);
+    check_tiles(tiles, info);
+    ep::placed_layout(engine_, buffer(rbuf, rgen), (uint64_t) route_epoch, (int) chunks,
+                      group_lens.data_ptr<int64_t>(), group_offs.data_ptr<int64_t>(),
+                      tiles.data_ptr<int32_t>(), info.data_ptr<int32_t>(), (int) tiles.size(0),
+                      at::cuda::getCurrentCUDAStream());
+}
+
+void Engine::placed_join(int64_t epoch, int64_t route_epoch, int64_t rbuf, int64_t rgen,
+                         int64_t sbuf, int64_t sgen,
+                         const std::optional<at::Tensor> &permuted_probs,
+                         const std::optional<at::Tensor> &inv) {
+    check();
+    float   *pp = nullptr;
+    int32_t *iv = nullptr;
+    if (permuted_probs.has_value()) {
+        check_rows(*permuted_probs, at::kFloat, config_.capacity,
+                   "permuted_probs: contiguous fp32 [capacity]");
+        pp = permuted_probs->data_ptr<float>();
+    }
+    if (inv.has_value()) {
+        check_rows(*inv, at::kInt, config_.capacity, "inv: contiguous int32 [capacity]");
+        iv = inv->data_ptr<int32_t>();
+    }
+    ep::placed_join(engine_, buffer(rbuf, rgen), buffer(sbuf, sgen), (uint64_t) epoch,
+                    (uint64_t) route_epoch, pp, iv, at::cuda::getCurrentCUDAStream());
+}
+
+void Engine::set_slot_buffers(const std::vector<int64_t> &slot_ptrs) {
+    check();
+    PRIMUS_TURBO_CHECK((int64_t) slot_ptrs.size() == config_.num_ranks, "one slot buffer per rank");
+    const std::vector<uint64_t> slots = as_ptrs(slot_ptrs);
+    ep::set_slot_buffers(engine_, slots.data());
+}
+
+void Engine::placed_combine_post(const at::Tensor &y, int64_t route_epoch, int64_t rbuf,
+                                 int64_t rgen, int64_t seq, const at::Tensor &tiles,
+                                 const at::Tensor &info, const std::optional<at::Tensor> &counters,
+                                 int64_t target, const at::Tensor &inv,
+                                 const std::optional<at::Tensor> &grad_permuted_probs) {
+    check();
+    const int64_t hidden = config_.row_bytes / 2;
+    PRIMUS_TURBO_CHECK(y.is_cuda() && y.scalar_type() == at::kBFloat16 && y.dim() == 2 &&
+                           y.size(1) == hidden && y.is_contiguous(),
+                       "y: contiguous bf16 [rows, hidden]");
+    check_tiles(tiles, info);
+    check_rows(inv, at::kInt, std::max<int64_t>(1, y.size(0)), "inv: contiguous int32, one per row");
+    int64_t *ctr = nullptr;
+    if (counters.has_value()) {
+        check_rows(*counters, at::kLong, tiles.size(0), "counters: contiguous int64 [max_tiles]");
+        ctr = counters->data_ptr<int64_t>();
+    }
+    PRIMUS_TURBO_CHECK(target >= 0 && target < (1ll << 32), "target ", target);
+    const float *gpp = nullptr;
+    if (grad_permuted_probs.has_value()) {
+        check_rows(*grad_permuted_probs, at::kFloat, y.size(0),
+                   "grad_permuted_probs: contiguous fp32, one per row");
+        gpp = grad_permuted_probs->data_ptr<float>();
+    }
+    ep::placed_combine_post(engine_, buffer(rbuf, rgen), (uint64_t) route_epoch, (uint64_t) seq,
+                            y.data_ptr(), tiles.data_ptr<int32_t>(), info.data_ptr<int32_t>(), ctr,
+                            (uint32_t) target, inv.data_ptr<int32_t>(), gpp,
+                            at::cuda::getCurrentCUDAStream());
+}
+
+void Engine::placed_combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t seq,
+                                  at::Tensor &out, bool weighted,
+                                  const std::optional<at::Tensor> &grad_probs) {
+    check();
+    const int64_t hidden = config_.row_bytes / 2;
+    PRIMUS_TURBO_CHECK(out.is_cuda() && out.scalar_type() == at::kBFloat16 && out.dim() == 2 &&
+                           out.size(1) == hidden && out.is_contiguous(),
+                       "out: contiguous bf16 [T, hidden]");
+    float *gp = nullptr;
+    if (grad_probs.has_value()) {
+        PRIMUS_TURBO_CHECK(grad_probs->is_cuda() && grad_probs->scalar_type() == at::kFloat &&
+                               grad_probs->is_contiguous() && grad_probs->dim() == 2 &&
+                               grad_probs->size(0) == out.size(0) &&
+                               grad_probs->size(1) == config_.num_topk,
+                           "grad_probs: contiguous fp32 [T, num_topk]");
+        gp = grad_probs->data_ptr<float>();
+    }
+    ep::placed_combine_final(engine_, buffer(rbuf, rgen), (uint64_t) route_epoch, (uint64_t) seq,
+                             (int) out.size(0), out.data_ptr(), weighted, gp,
+                             at::cuda::getCurrentCUDAStream());
+}
+
 void Engine::release(const std::vector<int64_t> &routing_buffers,
                      const std::vector<int64_t> &routing_gens,
                      const std::vector<int64_t> &staging_buffers,
@@ -242,6 +353,18 @@ int64_t Engine::staging_signal_bytes() {
 
 int64_t Engine::combine_ctrl_bytes() {
     return (int64_t) ep::combine_ctrl_bytes();
+}
+
+int64_t Engine::staging_chunk_offset() {
+    return (int64_t) ep::staging_chunk_offset();
+}
+
+int64_t Engine::max_chunks() {
+    return ep::kMaxChunks;
+}
+
+int64_t Engine::max_queues() {
+    return ep::kMaxQueues;
 }
 
 int64_t Engine::kfd_node() {

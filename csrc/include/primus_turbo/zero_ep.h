@@ -40,6 +40,7 @@ namespace primus_turbo::zero_ep {
 constexpr int kMaxRanks   = 8;
 constexpr int kMaxExperts = 1024;
 constexpr int kMaxQueues  = 32;
+constexpr int kMaxChunks  = 8; // chunks of a placed dispatch or replay
 
 struct Config {
     int     rank;
@@ -123,15 +124,17 @@ int  num_staging_buffers(const Engine *engine);
 // in use until the wait of this epoch (it copies this rank's rows to itself). If some rank would
 // receive more than capacity rows, no rank sends any: wait reports zero rows, combine returns zeros
 // and overflow_flag is set.
+// chunks > 0 (gfx1250, at most kMaxChunks): a placed dispatch (see placed_layout).
 void dispatch(Engine *engine, Buffer routing, Buffer staging, const int64_t *topk_idx,
               const float *probs, const void *x, int num_tokens, uint64_t epoch,
-              hipStream_t stream);
+              hipStream_t stream, int chunks = 0);
 
 // Moves the rows of x ([T][hidden], T of the dispatch route_epoch whose routing buffer this is)
 // along that dispatch's routing into the next generation of `staging`: its wait puts every row
-// where the dispatch's put the same (token, k). Any unreleased dispatch can be replayed.
+// where the dispatch's put the same (token, k). Any unreleased dispatch can be replayed. chunks > 0:
+// a placed replay (of a placed dispatch or not).
 void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int num_tokens,
-            uint64_t epoch, uint64_t route_epoch, hipStream_t stream);
+            uint64_t epoch, uint64_t route_epoch, hipStream_t stream, int chunks = 0);
 
 // Waits on `stream` until every row of `epoch` (routed by route_epoch: the epoch itself for a
 // dispatch) has arrived in `staging` and writes the per-local-expert row counts (int64
@@ -173,6 +176,52 @@ void combine_post(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t
                   bool weighted, const float *grad_permuted_probs, hipStream_t stream);
 void combine_final(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t seq,
                    int num_tokens, void *out, float *grad_probs, hipStream_t stream);
+
+// Placed transfers (gfx1250), for a grouped GEMM that reads the received rows where they land and
+// writes its outputs where the copy engines take them from. A placed dispatch or replay sends
+// every (token, k)'s row straight to its row in the receiver's staging buffer, at the rows above
+// (wait is not used): the staging rows are the GEMM's A. Each receiver's local experts are cut into
+// `chunks` ranges of about equal rows, the same on every rank; as each arrives, every (source,
+// queue) writes the generation into the staging buffer's chunk word (source, chunk, queue): uint64
+// [kMaxRanks][kMaxChunks][kMaxQueues] at staging_chunk_offset() of its signals here. A GEMM m-block
+// of chunk c may read its rows once those words of chunk c (every source, the first num_queues
+// queues) hold the generation.
+size_t staging_chunk_offset();
+
+// After a placed dispatch route_epoch (enqueued after it, does not wait for any row): group_lens
+// and group_offs as wait writes them, the GEMM's m-blocks of the rows here in row order, tiles
+// (int32 [max_tiles][4]: local expert, first row, rows (at most 256), chunk), and info (int32
+// [2]: m-blocks, rows; zero after an overflow). max_tiles >= capacity / 256 + E / num_ranks.
+void placed_layout(Engine *engine, Buffer routing, uint64_t route_epoch, int chunks,
+                   int64_t *group_lens, int64_t *group_offs, int32_t *tiles, int32_t *info,
+                   int max_tiles, hipStream_t stream);
+
+// Waits on `stream` until every row (and, for a dispatch, the routing metadata) of the placed
+// dispatch or replay `epoch` arrived in `staging`; the staging buffer may be released after its last
+// reader. For a dispatch, also writes per row here its prob (permuted_probs, fp32) and its
+// source << 27 | token * topk + k (inv, int32; a placed combine needs it), each if given.
+void placed_join(Engine *engine, Buffer routing, Buffer staging, uint64_t epoch,
+                 uint64_t route_epoch, float *permuted_probs, int32_t *inv, hipStream_t stream);
+
+// Every rank's slot buffer (2 * max_tokens * topk rows, uncached where rows_uncached()), for the
+// placed combines.
+void set_slot_buffers(Engine *engine, const uint64_t *slot_ptrs);
+
+// Placed combine seq (numbered with the combines above), the copies of y (bf16, a row per row
+// here, in the layout of placed_layout over route_epoch) back to the sources: every m-block of
+// tiles / info once counters[j] (int64 [max_tiles]; the GEMM writing y adds 1 per n-block of
+// m-block j, at system scope, after its stores) reaches target; the counters are zeroed here, so
+// that GEMM runs after this on the stream. counters null: y is complete. inv from placed_join.
+// With grad_permuted_probs (fp32 per row here) placed_combine_final also returns grad_probs.
+void placed_combine_post(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t seq,
+                         const void *y, const int32_t *tiles, const int32_t *info,
+                         int64_t *counters, uint32_t target, const int32_t *inv,
+                         const float *grad_permuted_probs, hipStream_t stream);
+// out[t] = sum over k of w[t][k] * (expert output of (t, k)), w the dispatch's probs if weighted
+// and 1 otherwise; grad_probs as combine's.
+void placed_combine_final(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t seq,
+                          int num_tokens, void *out, bool weighted, float *grad_probs,
+                          hipStream_t stream);
 
 // Release the current generation of buffers, on the stream of their last reader (a routing buffer:
 // after the last replay, wait and combine over it; a staging buffer: after its wait). The other

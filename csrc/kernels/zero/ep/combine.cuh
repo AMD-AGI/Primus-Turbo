@@ -539,21 +539,10 @@ __device__ __forceinline__ void combine_final_tokens(const Args &a, uint4 *out, 
         }
     }
 }
-// The last block to finish tells every rank this one is done with combine c: its buffers c & 1
-// may take combine c + 2.
-template <int R>
-__global__ void __launch_bounds__(kFinalThreads) combine_final_kernel(Args a, uint4 *out, int T) {
+// Every block of a combine final once its tokens are done: the last one tells every rank this one
+// is done with combine c, so its buffers c & 1 may take combine c + 2.
+__device__ __forceinline__ void combine_done(const Args &a) {
     __shared__ bool last;
-    if constexpr (kFinalLoops) {
-        // At most final_cus blocks (tuning), each taking token groups b, b + gridDim.x, ... in
-        // order.
-        for (int b = blockIdx.x; b < (T + kFinalTok - 1) / kFinalTok; b += gridDim.x) {
-            combine_final_tokens<R>(a, out, T, b);
-            __syncthreads(); // the next group rewrites meta
-        }
-    } else {
-        combine_final_tokens<R>(a, out, T, blockIdx.x);
-    }
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
@@ -568,6 +557,20 @@ __global__ void __launch_bounds__(kFinalThreads) combine_final_kernel(Args a, ui
     if (threadIdx.x < a.NR)
         store_sys((uint64_t *) (a.cctrl_peer[threadIdx.x] + kCombineDone + a.me * kWordStride),
                   a.cseq);
+}
+template <int R>
+__global__ void __launch_bounds__(kFinalThreads) combine_final_kernel(Args a, uint4 *out, int T) {
+    if constexpr (kFinalLoops) {
+        // At most final_cus blocks (tuning), each taking token groups b, b + gridDim.x, ... in
+        // order.
+        for (int b = blockIdx.x; b < (T + kFinalTok - 1) / kFinalTok; b += gridDim.x) {
+            combine_final_tokens<R>(a, out, T, b);
+            __syncthreads(); // the next group rewrites meta
+        }
+    } else {
+        combine_final_tokens<R>(a, out, T, blockIdx.x);
+    }
+    combine_done(a);
 }
 
 } // namespace
