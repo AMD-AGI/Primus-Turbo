@@ -86,6 +86,44 @@ dispatch 的搬运能完全藏在 fc1 后面；combine 的搬运和 fc2 的 GEMM
 训练的反向需要 NN（dgrad：`da = dy @ w2`，`dx = dh @ w1`）；每步把全部 expert 权重（EP4 每层约 5.6 GB）转置
 一次不可接受。
 
+### 1.5 M0 实测（4× MI455X，EP4，E = 256，K = 8，H = 7168，F = 2048，uniform 路由）
+
+**单卡 GEMM**（每个 expert 恰好 T·K/64 行，256 的倍数）：Mega tile fc1 2.3–2.6 PFLOPS、fc2 2.1–2.2 PFLOPS，
+Turbo grouped GEMM 1.3–1.65 PFLOPS；NN 与 NT 同档。D2 确认。
+
+**4 卡、真实路由**（`scripts/zep_ggemm/m0_placed_bench.py`：串行逐步，各路径在每轮里轮流跑以抵消时钟漂移，
+7 轮中位数，取各 rank 最大值；单位 µs）。随机路由下每个 expert 的行数不是 256 的倍数，T = 2048 时平均每 expert
+257 行、101 个 m-block（理想 64.3），所以 GEMM 只有 1.2–1.7 PFLOPS，两个 GEMM 后端吃同样的尾部。
+
+| T（每 rank 收到的行） | 2048（16 464） | 4096（33 042） | 8192（65 612） |
+| --- | ---: | ---: | ---: |
+| ZeroEP dispatch + wait | 132 | 209 | 363 |
+| placed dispatch + join，C = 1 / 2 / 4 / 8 | 235 / 270 / 321 / 444 | 385 / 421 / 497 / 612 | 673 / 718 / 806 / 981 |
+| fc1 tile alone | 774 | 1207 | 2278 |
+| ZeroEP d + w + tile | 861 | 1415 | 2537 |
+| ZeroEP d + w + Turbo grouped GEMM | 1312 | 2070 | 3564 |
+| **融合 dispatch + tile**，C = 1 / 2 / 4 / 8 | 950 / 882 / 848 / **847** | 1473 / 1365 / 1303 / **1264** | 2627 / 2410 / 2593 / **2218** |
+| ZeroEP combine | 113 | 169 | 278 |
+| placed combine | 296 | 485 | 802 |
+| fc2 tile alone | 584 | 792 | 1336 |
+| tile + ZeroEP combine | 701 | 972 | 1538 |
+| Turbo grouped GEMM + ZeroEP combine | 720 | 1178 | 2166 |
+| **融合 tile + combine** | **648** | **864** | **1333** |
+
+结论：
+
+- placed 搬运本身比 ZeroEP 慢：dispatch 1.8–1.9×、combine 2.6–2.9×，与 D1 多出的字节（EP4 约 2.2×）相符。
+- 每个 chunk FENCE 会排空队列的拷贝流水，约 7–10 µs 一个（C = 8 比 C = 1 多 28 个 / 队列，多 210–310 µs）。
+  但搬运藏在 GEMM 后面，chunk 越多 GEMM 越早开始，融合路径仍是 C = 8 最好，默认 C = 8。
+- 融合 dispatch 相对 tile alone 的额外开销：74 / 57 / ≈0 µs，ZeroEP 串行是 88 / 209 / 259 µs。拆开看
+  （T = 2048 / 8192）：SDMA 与 GEMM 抢 HBM 约 +55 / +120 µs（独立 GEMM 旁边跑 placed 搬运），首 chunk 启动与
+  chunk 间等待约 20 / 60–85 µs，门控本身（数据全到时）≤ 2%。T = 2048 时 ZeroEP 还多一份好处：wait kernel 用 CU
+  刚写完的 `recv_x` 还在 cache 里，GEMM 读旧 buffer 时慢 40–64 µs。
+- 融合 combine 相对 tile alone 的额外开销 65 / 72 / ≈0 µs，ZeroEP 串行是 117 / 180 / 202 µs。原先担心的 combine
+  侧暴露（§10 第一条）没有出现，第一期不加"去重 / 预归约"模式。
+- 对现有路径（ZeroEP + Turbo grouped GEMM），一层 forward：dispatch 侧 −35% / −39% / −38%，combine 侧
+  −10% / −27% / −38%；对同一个 FlyDSL tile 加 ZeroEP 串行，−2% / −11% / −13% 与 −8% / −11% / −13%。
+
 ## 2. 核心设计决策
 
 ### D1 数据放置：每个 (token, k) 一次 SDMA，直接放到最终位置（已定）
@@ -159,8 +197,13 @@ out = zero_ep_grouped_gemm_combine(a, w2, handle, trans_b=True)   # [T, H]；wei
   - `zero_ep_grouped_gemm_combine_final(handle) -> out`
 - autograd：对 `x`、`probs`（经 `permuted_probs`）、`w1`、`a`、`w2` 求导；规则同 ZeroEP：每个 handle 要么反向一次，
   要么在 `no_grad` 下，routing buffer 在 dispatch 的反向末尾释放。
-- 非 autograd 的积木挂在 pool 上：`pool.dispatch(..., placed=True)`、`pool.wait_gemm(...)`、
-  `pool.gemm_combine_post(...)`、`pool.gemm_combine_final(...)`。
+- 非 autograd 的积木挂在 pool 上（GEMM 是单独的 FlyDSL launch，积木只管搬运和协议）：
+  - `pool.dispatch(x, topk_idx, probs, chunks=C)` / `pool.replay(x, transfer, chunks=C)`：`chunks > 0` 是 placed transfer；
+  - `pool.placed_recv(transfer) -> ZeroEPPlaced`：staging 视图 `x`（`[rows, H]`）、chunk 字、`group_lens` / `group_offs`、
+    tile 表和 `info`，给门控 GEMM 用（dispatch 第一次调用时跑 layout，host 等 `received_rows`）；
+  - `pool.placed_join(transfer)`：等所有行落地，写 `permuted_probs` 和逆映射，默认释放 staging；
+  - `pool.placed_combine_post(y, transfer, counters=None, target=0, grad_permuted_probs=None)` /
+    `pool.placed_combine_final(transfer, weighted=False)`。
 
 ## 4. 数据流与协议
 
@@ -178,9 +221,9 @@ GEMM   :                                          |-- c0 --|-- c1 --| ...       
    - 不跳过 `kRepeat`，本 rank 自己的行（`g == me`）也作为本卡 `COPY_LINEAR` 发；
    - 外层循环按 chunk，内层按 walk 顺序遍历接收端（保留 `me + i` 起步，让各队列分散在不同接收端上），每个 expert
      仍拿第 `(i + e) % Q` 片保持负载均衡；
-   - 发完 (g, c) 后写 `FENCE (me, c, i) = sgen` 到 g；每个 chunk 敲一次 doorbell；
-   - metadata 的拷贝放在 meta 队列最前面，后跟一个 `FENCE meta(me) = sgen`（final 和 `permuted_probs` 要用，GEMM 不用）；
-   - 队列最后写一个本 rank 的 `done(i) = sgen`，用于 join（`x` 的最后一次读完成）。
+   - 发完 (g, c) 后写 `FENCE (me, c, i) = sgen` 到 g（chunk 字在 staging 信号页的 `kStagingChunks` 偏移）；
+   - metadata 的拷贝在 meta 队列的行之后，每个队列最后给每个 rank 的到达字 `(me, i)` 做一次 ATOMIC add，与
+     ZeroEP 相同；join 等的就是这些到达字（实现时没有另加 meta / done 字）。
 3. **layout kernel**（新，1–2 个 block）：只读 count matrix（post 时已经齐了），写 `group_lens` / `group_offs`、combine
    需要的 `cbase` / `ccnt` / `ctok`（现在由 `wait` 的 block 0 写）、chunk 边界，以及按 chunk 顺序排的 tile 表
    `tile -> (expert, mb)`。
@@ -260,10 +303,9 @@ replay 复用 dispatch 的 routing、tile 表和逆映射，不需要再走 rout
 | 文件 | 内容 |
 | --- | --- |
 | `csrc/kernels/zero/ep/gfx1250/post_placed.cuh` | placed post：按 chunk 的队列走法、FENCE |
-| `csrc/kernels/zero/ep/placed.cuh` | layout kernel（tile 表、chunk 边界、combine 元数据）、epilogue kernel（`permuted_probs`、逆映射、join） |
-| `csrc/kernels/zero/ep/combine_placed.cuh` | POLL 门控的逐行 combine post、K 槽位 final |
-| `csrc/kernels/zero/ep/zero_ep.cu`、`common.cuh` | Engine：新 buffer（`crecv2`、计数器、信号页）、launch、Args 字段 |
-| `csrc/include/primus_turbo/zero_ep.h`、`csrc/pytorch/zero_ep/` | C++ API 与绑定：`dispatch_placed`、`layout`、`wait_placed`、`combine_placed_post` / `_final` |
+| `csrc/kernels/zero/ep/placed.cuh` | layout kernel（tile 表、chunk 边界、combine 元数据）、join kernel（`permuted_probs`、逆映射）、POLL 门控的逐行 combine post、K 槽位 final |
+| `csrc/kernels/zero/ep/zero_ep.cu`、`common.cuh` | Engine：槽位 buffer、chunk 字偏移、launch、Args 字段（`C`、`slot_peer`、`inv`） |
+| `csrc/include/primus_turbo/zero_ep.h`、`csrc/pytorch/zero_ep/` | C++ API 与绑定：`dispatch` / `replay` 的 `chunks`、`placed_layout`、`placed_join`、`set_slot_buffers`、`placed_combine_post` / `_final` |
 | `primus_turbo/flydsl/zero_ep/gfx1250/grouped_gemm_kernel.py` | GEMM launch：tile 表、等到达字、计数 epilogue，复用 `nt_gemm_tile` |
 | `primus_turbo/pytorch/kernels/moe/zero_ep_impl.py` | `ZeroEPPool`：placed transfer、`crecv2` 与计数器的懒分配 |
 | `primus_turbo/pytorch/kernels/moe/zero_ep_grouped_gemm_impl.py` | 两个融合算子的编排（非 autograd） |
@@ -311,7 +353,8 @@ replay 复用 dispatch 的 routing、tile 表和逆映射，不需要再走 rout
 
 ## 11. 已确认的决定
 
-1. D1：逐 (token, k) 放置；M0 实测 combine 侧带宽后再决定是否加"去重 / 预归约"模式。
+1. D1：逐 (token, k) 放置；M0 实测 combine 侧带宽后再决定是否加"去重 / 预归约"模式（§1.5：融合 combine 已比
+   ZeroEP 串行快，第一期不加）。
 2. D2：第一期 GEMM 后端用 FlyDSL Mega tile；HIP Zero tile 以后作为第二后端。
 3. D4：反向重放 `x`，不持有 forward 的 staging。
 4. 第一个 PR 的范围：M0 实测 + forward + backward（M0 到 M3）。
