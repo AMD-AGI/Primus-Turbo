@@ -70,9 +70,7 @@ operator ([`dispatch/_cells.py`](../../dispatch/_cells.py)). A Cell is a candida
 (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`, `FP8:<kernel ID>`), by its directory alone; its
 `results.jsonl` is not read. What a backend runs when nobody asks for anything else is in
 [`dispatch/grouped_gemm/policies/<arch>.py`](../../dispatch/grouped_gemm/policies/__init__.py), data only: making a
-Cell the default is a line there, in a PR of its own. CK and hipBLASLt are Cells like the others (`generic/*_ck`,
-`generic/*_hipblaslt`): they call the launchers the package builds at install, name the library in `requires`, and
-compute a contract right on the architectures of their manifests, so the dispatch names no architecture. Without auto-tune a call is worded and checked once per kind, as the
+Cell the default is a line there, in a PR of its own. Without auto-tune a call is worded and checked once per kind, as the
 dense GEMM's is (`CellDispatcher.dispatch`). The front end quantizes MXFP8 operands before the call, so it asks first how the Cells that will run read them:
 `mxfp8_operand_format`, `mxfp8_reads_k_blocked` and `adds_mx_into` of `dispatch/grouped_gemm/_fp8.py` answer from the manifest of
 the Cell that the pin or the default names.

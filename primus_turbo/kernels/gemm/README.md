@@ -9,8 +9,6 @@ gemm/<gfx ID>/<cell>/     # a Kernel Cell: manifest.yaml, src/, tests/, benchmar
 gemm/generic/<cell>/      # one whose source fits several architectures; the manifest names them
 ```
 
-A library (hipBLASLt, CK) is a Cell like any other: `generic/*_hipblaslt`, `generic/*_ck`, `gfx950/mxfp8_hipblaslt`.
-
 What a Cell implements, and which kernel runs a call of `turbo.ops`, are the operator's, in `primus_turbo/dispatch/gemm/`:
 `contracts/`, one module per contract; `api.py` and one module per precision, which word a call in the contracts; and
 `policies/<arch>.py`, what runs a call on that architecture when nobody asks for anything else.
