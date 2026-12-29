@@ -59,6 +59,7 @@ from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile import (
     NUM_BUFFERS,
     WAVE,
     nt_gemm_tile,
+    resolve_lds_cosched,
     tile_geometry,
 )
 from primus_turbo.flydsl.mega.gfx1250.ep_intranode import spin_until_flag_reaches
@@ -98,13 +99,13 @@ def _bump(tid, live, i64_counters, block_m):
 
 
 @ASTRewriter.transform
-def _tile(base_ptr, rows, kw, SHORT_BUFFERS):
+def _tile(base_ptr, rows, kw, SHORT_BUFFERS, COS_FULL, COS_SHORT):
     # an m-block of at most half a tile of rows: a half-height tile, on a deeper ring (its matrix work per
     # k-tile no longer covers one load)
     if (rows > fx.Int32(0)) & (rows <= fx.Int32(TILE_M // 2)):
-        nt_gemm_tile(base_ptr, tile_m=TILE_M // 2, num_buffers=SHORT_BUFFERS, **kw)
+        nt_gemm_tile(base_ptr, tile_m=TILE_M // 2, num_buffers=SHORT_BUFFERS, lds_cosched=COS_SHORT, **kw)
     else:
-        nt_gemm_tile(base_ptr, tile_m=TILE_M, **kw)
+        nt_gemm_tile(base_ptr, tile_m=TILE_M, lds_cosched=COS_FULL, **kw)
 
 
 @flyc.jit
@@ -139,8 +140,12 @@ def _launch_zero_ep_ggemm(
     BUMP: Constexpr[int],
     RANK: Constexpr[int],
     SHORT_BUFFERS: Constexpr[int],
+    ISSUE_FIRST: Constexpr[int],
+    LDS_COSCHED: Constexpr[int],
 ):
     block = m_warp * n_warp * WAVE
+    cos_full = resolve_lds_cosched(LDS_COSCHED, ISSUE_FIRST, TILE_M, tile_n, m_warp, n_warp)
+    cos_short = resolve_lds_cosched(-1 if cos_full else 0, ISSUE_FIRST, TILE_M // 2, tile_n, m_warp, n_warp)
     arena_bytes = tile_geometry(TILE_M, tile_n, tile_k, bool(b_nn))[3]
     if SHORT_BUFFERS:
         arena_bytes = max(
@@ -227,11 +232,12 @@ def _launch_zero_ep_ggemm(
             b_nn=bool(b_nn),
             i32_n=i32_n,
             c_cache_modifier=CPOL_SYSTEM_STREAM if BUMP else 0,
+            issue_first=bool(ISSUE_FIRST),
         )
         if const_expr(SHORT_BUFFERS > 0):
-            _tile(base_ptr, rows, kw, SHORT_BUFFERS)
+            _tile(base_ptr, rows, kw, SHORT_BUFFERS, bool(cos_full), bool(cos_short))
         else:
-            nt_gemm_tile(base_ptr, tile_m=TILE_M, **kw)
+            nt_gemm_tile(base_ptr, tile_m=TILE_M, lds_cosched=bool(cos_full), **kw)
         if const_expr(BUMP):
             _bump(tid, live, i64_counters, block_m)
 
@@ -268,6 +274,8 @@ def zero_ep_grouped_gemm_gfx1250(
     n_warp: int = 2,
     group_m: int = 16,
     short_buffers: int = 0,
+    issue_first: int = 0,
+    lds_cosched: int = 0,
 ) -> torch.Tensor:
     """``out[p] = a[p] @ b[x].T`` (``@ b[x]`` with ``b_nn``) for every row p of each m-block of
     ``tiles`` (int32 ``[max_tiles, 4]``: local expert x, first row, rows, chunk; the first ``info[0]``
@@ -280,7 +288,8 @@ def zero_ep_grouped_gemm_gfx1250(
     ``< num_queues``. ``counters`` (int64 ``[max_tiles]``): add 1 per n-block of m-block j to
     ``counters[j]`` once its stores are visible to the copy engines.
     ``tile_k`` 0 is 128 when it divides K, else 64. ``short_buffers`` (0: off) runs the m-blocks of at most
-    128 rows on a 128-row tile with a ring of that many k-tiles, when K has as many.
+    128 rows on a 128-row tile with a ring of that many k-tiles, when K has as many. ``issue_first`` and
+    ``lds_cosched`` (-1: on where the tile allows it) are ``nt_gemm_tile``'s k-loop schedule.
     """
     _require_gfx1250(a.device)
     G, N, K = b.shape
@@ -339,6 +348,8 @@ def zero_ep_grouped_gemm_gfx1250(
         int(counters is not None),
         rank,
         short_buffers,
+        int(issue_first),
+        int(lds_cosched),
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)

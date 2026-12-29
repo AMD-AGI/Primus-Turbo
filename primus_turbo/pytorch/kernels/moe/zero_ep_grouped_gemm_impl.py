@@ -95,6 +95,8 @@ def grouped_gemm(
         m_warp=warps[0],
         n_warp=warps[1],
         short_buffers=SHORT_BUFFERS,
+        issue_first=1,
+        lds_cosched=-1,
         **gate,
     )
 
