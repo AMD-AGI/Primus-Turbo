@@ -7,13 +7,15 @@
 // How a placed dispatch's or replay's queue sends its rows on gfx1250 (MI455X): every entry, a
 // token's repeats on a rank and this rank's own rows included, goes as COPY_LINEAR straight to its
 // row in the receiver's staging buffer, so a receiver's staging rows are the grouped GEMM's A as
-// they stand (ep/placed.cuh). The rows go chunk by chunk (chunk_bounds: chunk c of a receiver is a
-// range of its local experts, the same on every rank): for c = 0, 1, .. queue i walks the ranks
-// from me + i on and sends its slice (i + e) % Q of the rows of every expert e of the receiver's
-// chunk c, each followed by a FENCE of the staging buffer's generation into the receiver's chunk
-// word (me, c, i). Then the metadata copies of a dispatch and the arrivals at every rank, as
-// post_rows sends them when rows do not expand early. Write pointer and doorbell after the first
-// kThreads rows and again at the end. Included by ep/dispatch.cuh.
+// they stand (ep/placed.cuh). A replay's own rows are the exception: the engines bound a replay
+// (~1 TB/s), so local_copy_kernel copies them right after it (replay, zero_ep.cu) and this rank's
+// chunk words go out with no rows before them. The rows go chunk by chunk (chunk_bounds: chunk c
+// of a receiver is a range of its local experts, the same on every rank): for c = 0, 1, .. queue i
+// walks the ranks from me + i on and sends its slice (i + e) % Q of the rows of every expert e of
+// the receiver's chunk c, each followed by a FENCE of the staging buffer's generation into the
+// receiver's chunk word (me, c, i). Then the metadata copies of a dispatch and the arrivals at
+// every rank, as post_rows sends them when rows do not expand early. Write pointer and doorbell
+// after the first kThreads rows and again at the end. Included by ep/dispatch.cuh.
 #pragma once
 
 #if !defined(PRIMUS_TURBO_ZERO_GFX1250)
@@ -60,7 +62,7 @@ __device__ __forceinline__ void post_rows_placed(const Args &a, const int i, con
             break;
         const int      g = e / a.El, x = e % a.El, c = chunk_of(xb[g], a.C, x);
         const uint32_t o = ubeg[c * a.NR + walk_pos(a, a.me, i, g)] + x - xb[g][c];
-        const uint32_t m = ovf ? 0 : mine[u];
+        const uint32_t m = ovf || (a.replay && g == a.me) ? 0 : mine[u];
         // Slice (i + e) % Q of the expert's rows, as post_rows takes them.
         const uint32_t slice = (qloc(a, i) + e) % qg(a);
         lo[e]                = (uint32_t) ((uint64_t) m * slice / qg(a));

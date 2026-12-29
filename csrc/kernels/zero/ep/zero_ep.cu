@@ -429,6 +429,14 @@ void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int n
     order(*engine->pool, stream);
     replay_kernel<<<a.Q, kThreads, 0, stream>>>(a);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    // A placed replay's own rows, which its queues skip: into the staging rows here, so the GEMM
+    // after this on the stream reads them complete.
+    if (chunks > 0) {
+        a.out = a.stage_peer[a.me];
+        local_copy_kernel<<<local_copy_blocks(engine, (uint64_t) num_tokens * a.K), kWaitThreads,
+                            0, stream>>>(a);
+        PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
+    }
 }
 
 void wait(Engine *engine, Buffer routing, Buffer staging, uint64_t epoch, uint64_t route_epoch,
