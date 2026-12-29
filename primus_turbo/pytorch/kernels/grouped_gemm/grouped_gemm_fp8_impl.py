@@ -1065,6 +1065,21 @@ def grouped_gemm_fp8_impl(
     return out
 
 
+def grouped_gemm_fp8_direct(*args, **kwargs):
+    """:func:`grouped_gemm_fp8_impl` called as a plain function where torch.library's per-call dispatch has nothing
+    to do: eager (not under torch.compile), plain tensors (no subclass, e.g. fake tensors) and nothing for autograd
+    to record. The same kernels and results otherwise; there the custom op runs. A torch dispatch mode over real
+    tensors and a profiler's op rows see the custom op only where it runs."""
+    tensors = [t for t in (*args, *kwargs.values()) if isinstance(t, torch.Tensor)]
+    if (
+        torch.compiler.is_compiling()
+        or any(type(t) is not torch.Tensor for t in tensors)
+        or (torch.is_grad_enabled() and any(t.requires_grad for t in tensors))
+    ):
+        return grouped_gemm_fp8_impl(*args, **kwargs)
+    return grouped_gemm_fp8_impl._init_fn(*args, **kwargs)
+
+
 @_torch_custom_op_wrapper(
     "primus_turbo::grouped_gemm_fp8_variable_k_impl", mutates_args=(), device_types="cuda"
 )
@@ -1990,7 +2005,7 @@ def grouped_gemm_mxfp8_glu_gfx1250(
     quant_dtype = _get_fp8_dtype(config.format, glu)
     offs = torch.zeros(group_lens.shape[0] + 1, device=a.device, dtype=torch.int64)
     torch.cumsum(group_lens, 0, out=offs[1:])  # the tight offsets; group_offs: a's padded rows
-    out = grouped_gemm_fp8_impl(
+    out = grouped_gemm_fp8_direct(
         a,
         b,
         a_scales,
