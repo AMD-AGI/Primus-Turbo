@@ -16,7 +16,7 @@ python -m primus_turbo.kernels run   <kernel id> m=... n=... k=... --bench     #
 
 The shapes and baselines are data in the Cell; the loop, the correctness checks and the record
 format are `primus_turbo/kernels/_bench.py`. `--record` appends to the Cell's `results.jsonl`, each
-line with the source hash, shape, environment and command. Run it with nothing else on the GPU.
+line with the commit, shape, environment and command. Run it with nothing else on the GPU.
 
 ## Model shapes through the public operators
 

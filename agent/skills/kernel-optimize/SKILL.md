@@ -7,7 +7,7 @@ description: AI-driven operator performance optimization framework. Defines the 
 
 This skill defines the **general-purpose operator optimization loop**, driving the agent to autonomously iterate toward hardware limits. It covers the prerequisite interface contract, campaign directory layout, the high-level loop, knowledge routing, and general principles for logging and stagnation handling.
 
-Project-specific source paths and build/test/benchmark commands live in the corresponding project skill; runtime profiling lives in the profiling skill. Operator-, hardware-, and backend-level tuning knowledge lives in this skill's in-repo knowledge base under [`knowledge/`](knowledge/); route into it by `target_op` / `target_gpu` / `target_lang` during ANALYZE (see the Knowledge Reference Table). It currently covers GEMM and Attention (`knowledge/ops/`), gfx942 and gfx950 (`knowledge/hardware/`), and the FlyDSL backend (`knowledge/backend/`); for targets not yet covered there, draw on the agent's own knowledge.
+Project-specific source paths and build/test/benchmark commands live in the corresponding project skill; runtime profiling lives in the profiling skill. Operator-, hardware-, and backend-level tuning knowledge lives in this skill's in-repo knowledge base under [`knowledge/`](knowledge/); route into it by `target_op` / `target_gpu` / `target_lang` during ANALYZE (see the Knowledge Reference Table). It currently covers GEMM (`knowledge/ops/`), gfx942 and gfx950 (`knowledge/hardware/`), and the FlyDSL backend (`knowledge/backend/`); for targets not yet covered there, draw on the agent's own knowledge.
 
 ## Prerequisite Information
 

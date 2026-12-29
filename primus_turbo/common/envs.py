@@ -127,12 +127,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # An unknown name falls back to WARNING. Read once, when the logger singleton is created.
     "PRIMUS_TURBO_LOG_LEVEL": lambda: os.getenv("PRIMUS_TURBO_LOG_LEVEL", "WARNING").upper(),
     # ================== Backend selection ==================
-    # GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a
+    # GEMM backend, e.g. HIPBLASLT, TRITON. Either one backend for every precision or a
     # per-precision list: "FP8:HIPBLASLT,BF16:TRITON", with "other:<backend>" for the rest. Any slot
     # also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT".
     # Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no
-    # code-level setting (``GlobalBackendManager.set_gemm_backend``); the five backend variables
-    # and PRIMUS_TURBO_AUTO_TUNE are read again after ``GlobalBackendManager.reset()``.
+    # code-level setting (``GlobalBackendManager.set_gemm_backend``); both backend variables and
+    # PRIMUS_TURBO_AUTO_TUNE are read again after ``GlobalBackendManager.reset()``.
     "PRIMUS_TURBO_GEMM_BACKEND": backend_spec("PRIMUS_TURBO_GEMM_BACKEND"),
     # Grouped GEMM backend. Same format as PRIMUS_TURBO_GEMM_BACKEND.
     "PRIMUS_TURBO_GROUPED_GEMM_BACKEND": backend_spec("PRIMUS_TURBO_GROUPED_GEMM_BACKEND"),
@@ -143,8 +143,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_AUTO_TUNE": lambda: os.getenv("PRIMUS_TURBO_AUTO_TUNE", "0") == "1",
     # Directory where auto-tune keeps the winners it found, so that another process with the same
     # Primus-Turbo commit, GPU model and libraries runs them without timing again (so far the bf16 / fp16 /
-    # fp32 GEMM and the bf16 / fp16 weight gradient of the grouped GEMM). Below it:
-    # <commit>/<device profile>/<runtime profile>/gemm.json and grouped_gemm_variable_k.json.
+    # fp32 GEMM and both bf16 / fp16 grouped GEMMs). Below it: <commit>/<device profile>/<runtime
+    # profile>/gemm.json, grouped_gemm.json and grouped_gemm_variable_k.json.
     # Unset: "$PRIMUS_TURBO_CACHE/autotune" (~/.cache/primus_turbo/autotune). "0" or "off": nothing
     # is read or written, and every process tunes for itself. Read at the first tuning.
     "PRIMUS_TURBO_AUTOTUNE_CACHE": lambda: os.getenv("PRIMUS_TURBO_AUTOTUNE_CACHE") or None,

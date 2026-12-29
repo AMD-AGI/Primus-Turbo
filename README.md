@@ -19,15 +19,15 @@ one per call.
 </p>
 
 Each operator registers several kernel backends — Primus-Turbo's own kernels (HIP C++, FlyDSL,
-Triton) or libraries such as hipBLASLt, CK, and AITER — and picks one per call: the backend pinned
+Triton) or the libraries hipBLASLt and CK — and picks one per call: the backend pinned
 in code or via environment variables, the fastest one under AutoTune, or the default, falling back
 when a backend cannot handle the input. See [Architecture](docs/architecture.md) for implementation
 details.
 
 ## Quick start
 
-Needs ROCm 7.0 or later, Python 3.10 or later, and a ROCm build of PyTorch 2.6 or later. FlyDSL and
-AITER are the packages behind the FLYDSL and AITER backends.
+Needs ROCm 7.0 or later, Python 3.10 or later, and a ROCm build of PyTorch 2.6 or later. FlyDSL is
+the package behind the FLYDSL backend; AITER is optional, for the MXFP6 packers.
 
 ```bash
 git clone --recursive -b refactor/kernel-cell https://github.com/AMD-AGI/Primus-Turbo.git && cd Primus-Turbo
@@ -86,8 +86,9 @@ through the public operators: [`benchmark/`](benchmark/README.md).
 
 ```text
 primus_turbo/
-  pytorch/   jax/      # public operators, autograd, backend dispatch, framework bindings (C++)
-  kernels/             # kernels: <operator>/<arch>/<kernel>/, and each operator's harness
+  pytorch/   jax/      # public operators, autograd, framework bindings (C++)
+  dispatch/            # which kernel runs a call: per operator its backends, defaults and contracts
+  kernels/             # kernels: <operator>/<arch>/<kernel>/, with their tests and benchmarks
   common/              # components several kernels are built from, and package utilities
   capabilities.py      # what an installed Primus-Turbo has, for other repositories to ask
 tools/  setup.py       # build: compiles kernels and common components

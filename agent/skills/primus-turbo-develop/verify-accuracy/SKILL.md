@@ -15,7 +15,7 @@ Copy the structure of an existing test rather than writing one from scratch:
 |-----------|-----------|
 | Dense fwd+bwd, parametrized shapes/dtypes/layouts | `tests/pytorch/ops/test_gemm.py` |
 | Low-precision (SNR gate, backend parametrize) | `tests/pytorch/ops/test_gemm_fp8.py` |
-| Determinism (bitwise) | `test_gemm.py::test_gemm_deterministic` |
+| Determinism (bitwise) | `test_gemm.py::test_det_*` |
 | Grouped (groups, variable-K backward) | `tests/pytorch/ops/test_grouped_gemm.py`, `test_grouped_gemm_fp8.py` |
 
 Rules those tests follow: seed with `torch.manual_seed(42)`; clone a `_ref` input with its own `requires_grad_()` so grads stay independent; normalize sensitive inputs (`a = a / a.abs().max()`); reset `a.grad = None` between reuses; `pytest.skip` unsupported combos instead of failing.
@@ -41,7 +41,7 @@ The SNR thresholds (25 / 20 / 10) are **not** returned by `get_tolerances`; they
 
 ## FP8 / FP4: state the encoding
 
-Encoding is arch-dependent and chosen in `core/low_precision.py`: `gfx942` → **FNUZ**, `gfx950` → **OCP** (MXFP8/MXFP4 require gfx950). Build the config with `Float8QuantConfig` / `Float4QuantConfig`; gate with `check_fp8_support()` / `check_mxfp8_support()` / `check_mxfp4_support()` before running (MXFP6: `check_mxfp6_support(device)`, the check `gemm_fp6` runs itself). Separate conversion errors from scale errors from kernel-math errors — never label a failure only as "fp8".
+Encoding is arch-dependent and chosen in `core/low_precision.py`: `gfx942` → **FNUZ**, `gfx950` → **OCP** (MXFP8/MXFP4 require gfx950). Build the config with `Float8QuantConfig` / `Float4QuantConfig`; gate with `check_fp8_support()` / `check_mxfp8_support()` / `check_mxfp4_support()` before running (MXFP6: `check_mxfp6_support(device)`, before the MXFP6 packers). Separate conversion errors from scale errors from kernel-math errors — never label a failure only as "fp8".
 
 ## Running tests
 

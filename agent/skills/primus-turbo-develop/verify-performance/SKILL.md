@@ -65,7 +65,7 @@ Use the **geometric mean** of `Combined Step TFLOPS` across shapes as the single
 
 ## End-to-end
 
-For module/model-level impact (a real training step), use `benchmark/pretrain/pytorch/` (entry `pretrain_main.py`, model defs in `models/turbo_llama.py`) — confirm a microbench gain transfers to training.
+For module/model-level impact (a real training step), no benchmark here runs one: `benchmark/ops/` times the operators at model shapes ([`benchmark/README.md`](../../../../benchmark/README.md)), and the training step runs in the framework that calls them (Primus) — confirm a microbench gain transfers to training there.
 
 ## Going further
 
