@@ -44,6 +44,7 @@ import triton
 import triton.language as tl
 
 from primus_turbo.pytorch.core.utils import get_num_cus, is_gfx950
+from primus_turbo.triton.utils.direct_launch import direct_launch
 from primus_turbo.triton.utils.origami import origama_select_params
 
 # ===============================================================================
@@ -302,6 +303,7 @@ def _swizzle_tile(
 # ===============================================================================
 
 
+@direct_launch
 @triton.jit
 def _grouped_gemm_output_tail_kernel(
     C,

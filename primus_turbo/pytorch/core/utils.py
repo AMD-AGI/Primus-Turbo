@@ -5,7 +5,7 @@
 ###############################################################################
 
 import functools
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -16,9 +16,17 @@ def _get_device_compute_capability(device: torch.device) -> Tuple[int, int]:
     return (props.major, props.minor)
 
 
+@functools.lru_cache(maxsize=1)
+def _uniform_compute_capability() -> Optional[Tuple[int, int]]:
+    """The compute capability all visible GPUs share, or None (no GPU, or GPUs of several archs)."""
+    caps = {_get_device_compute_capability(i) for i in range(torch.cuda.device_count())}
+    return caps.pop() if len(caps) == 1 else None
+
+
 def get_device_compute_capability() -> Tuple[int, int]:
     """CUDA compute capability of current GPU"""
-    return _get_device_compute_capability(torch.cuda.current_device())
+    # called several times per op: without asking for the current device when every GPU has the same arch
+    return _uniform_compute_capability() or _get_device_compute_capability(torch.cuda.current_device())
 
 
 def is_gfx950() -> bool:

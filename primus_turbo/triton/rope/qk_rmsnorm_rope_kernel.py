@@ -17,6 +17,8 @@ one row per program, reduced by the caller in a fixed order.
 import triton
 import triton.language as tl
 
+from primus_turbo.triton.utils.direct_launch import direct_launch
+
 
 @triton.jit
 def _r(x):
@@ -104,6 +106,7 @@ def _norm_rope_rows_bwd(gsrc, xsrc, dst, rows, valid, j, g_lo, g_hi, cos_lo, cos
     return tl.sum(dlo * ulo, axis=0), tl.sum(dhi * uhi, axis=0)
 
 
+@direct_launch
 @triton.jit
 def qk_rmsnorm_rope_fwd_kernel(
     QKV, QG, KG, COS, SIN, QO, KO, VO, B, eps,
@@ -135,6 +138,7 @@ def qk_rmsnorm_rope_fwd_kernel(
         tl.store(VO + (sb * NG + g) * D + d, tl.load(base + KOFF + D + d))
 
 
+@direct_launch
 @triton.jit
 def qk_rmsnorm_rope_bwd_kernel(
     QKV, DQ, DK, DGATE, DV, QG, KG, COS, SIN, DQKV, DQG, DKG, B, eps,
