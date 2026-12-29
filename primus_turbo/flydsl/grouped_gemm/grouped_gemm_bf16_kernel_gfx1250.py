@@ -268,6 +268,10 @@ _TBL_COMPILED: dict = {}
 _ETAB_COMPILED: dict = {}
 
 
+# the same name as primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils.M_TILES_MEMO
+M_TILES_MEMO = "_flydsl_m_tiles"
+
+
 def _tbl_ok(t: torch.Tensor, G: int) -> bool:
     return 1 <= G <= _TBL_MAX_G and t.dtype in (torch.int32, torch.int64) and t.is_contiguous() and t.is_cuda
 
@@ -279,7 +283,22 @@ def _tbl_ptr(t: torch.Tensor):
 
 def _m_tile_tables(group_offs, block_m: int, upper: int) -> torch.Tensor:
     """``build_m_tile_map(group_offs, block_m)`` for ``upper == 0``, else ``build_m_tile_tt`` of it for ``upper``
-    m-tiles: the same int32 words, from one launch on the current stream."""
+    m-tiles: the same int32 words, from one launch on the current stream. Offsets that carry a table memo
+    (``M_TILES_MEMO``: set by their creator, which nothing writes after) get each table built once per in-place
+    version, ``block_m`` and ``upper``: an expert MLP's forward and dgrad GEMMs share their offsets."""
+    memo = getattr(group_offs, M_TILES_MEMO, None)
+    if memo is None:
+        return _build_m_tile_tables(group_offs, block_m, upper)
+    key = (group_offs._version, block_m, upper)
+    out = memo.get(key)
+    if out is None:
+        if any(k[0] != key[0] for k in memo):
+            memo.clear()
+        out = memo[key] = _build_m_tile_tables(group_offs, block_m, upper)
+    return out
+
+
+def _build_m_tile_tables(group_offs, block_m: int, upper: int) -> torch.Tensor:
     G = group_offs.numel() - 1
     if not _tbl_ok(group_offs, G):
         m_map = build_m_tile_map(group_offs, block_m)

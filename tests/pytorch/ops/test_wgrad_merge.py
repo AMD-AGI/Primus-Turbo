@@ -61,6 +61,25 @@ def test_merge_grouped_rows(device):
     assert merge_grouped_rows(sets)[3].tolist() == [0, 4, 8, 19, 24]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
+@pytest.mark.parametrize("k", [1, 2, 3, 6, 8])
+@pytest.mark.parametrize("groups", [4, 64, 100])
+def test_rows_plan_from_one_launch_matches_the_host_plan(k, groups):
+    """The device plan of ``merge_grouped_rows`` (one launch) against the host ``_Plan``: empty experts, and spare
+    rows behind each micro-batch's last expert (operands allocated for the worst case)."""
+    from primus_turbo.pytorch.ops.wgrad_merge import _Plan
+
+    g = torch.Generator().manual_seed(k * 1000 + groups)
+    lens = torch.randint(0, 40, (k, groups), generator=g)
+    lens[:, ::7] = 0
+    sizes = [int(n) + int(torch.randint(0, 30, (1,), generator=g)) for n in lens.sum(1)]
+    ref = _Plan(lens, lens.cumsum(1) - lens, sizes)
+    got = _Plan.of_rows(lens.cuda(), sizes)
+    assert got.sizes == ref.sizes
+    for name in ("lens", "offs", "ends", "shifts"):
+        assert torch.equal(getattr(got, name).cpu(), getattr(ref, name)), name
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_merge_padded_rows(device):
     """Two micro-batches in a padded pool layout (each expert's rows padded to 4, empty experts included, rows past

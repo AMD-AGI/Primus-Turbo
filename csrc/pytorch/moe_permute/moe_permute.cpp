@@ -106,13 +106,25 @@ permute_preprocessing(torch::Tensor expert_map, int64_t num_local_experts, int64
 // optional to skip them.
 // -----------------------------------------------------------------------------
 
+// The caller's one-element int32 row count, or nullptr: the kernels then take the host default.
+static const int *dispatched_bound_ptr(const c10::optional<at::Tensor> &t, const char *op) {
+    if (!t.has_value()) {
+        return nullptr;
+    }
+    PRIMUS_TURBO_CHECK(
+        t->is_cuda() && t->scalar_type() == at::kInt && t->is_contiguous() && t->numel() == 1, op,
+        ": num_dispatched_tokens must be a contiguous one-element int32 CUDA tensor");
+    return t->data_ptr<int>();
+}
+
 void permute(torch::Tensor tokens, torch::Tensor output_tokens,
              c10::optional<torch::Tensor> scaling_factor,
              c10::optional<torch::Tensor> output_scaling_factor, c10::optional<torch::Tensor> probs,
              c10::optional<torch::Tensor> output_probs, torch::Tensor row_id_map,
-             torch::Tensor num_dispatched_token_tensor, int64_t pad_multiple,
+             c10::optional<torch::Tensor> num_dispatched_token_tensor, int64_t pad_multiple,
              int64_t num_local_experts, int64_t hidden_size, int64_t scales_per_token, bool use_fp8,
-             bool with_probs, int64_t num_permuted_token, int64_t probs_stride) {
+             bool with_probs, int64_t num_permuted_token, int64_t probs_stride,
+             int64_t num_dispatched_tokens_default) {
     PRIMUS_TURBO_CHECK(num_permuted_token >= 0, "num_permuted_token must be >= 0");
     if (num_permuted_token == 0) {
         return; // nothing to do
@@ -133,12 +145,7 @@ void permute(torch::Tensor tokens, torch::Tensor output_tokens,
     PRIMUS_TURBO_CHECK(row_id_map.is_cuda() && row_id_map.scalar_type() == at::kInt &&
                            row_id_map.is_contiguous(),
                        "permute: row_id_map must be contiguous int32 CUDA tensor");
-    PRIMUS_TURBO_CHECK(num_dispatched_token_tensor.is_cuda() &&
-                           num_dispatched_token_tensor.scalar_type() == at::kInt &&
-                           num_dispatched_token_tensor.is_contiguous() &&
-                           num_dispatched_token_tensor.numel() == 1,
-                       "permute: num_dispatched_token_tensor must be contiguous int32 CUDA tensor "
-                       "with exactly one element");
+    const int *bound_ptr = dispatched_bound_ptr(num_dispatched_token_tensor, "permute");
 
     if (use_fp8) {
         PRIMUS_TURBO_CHECK(tokens.element_size() == 1 && output_tokens.element_size() == 1,
@@ -190,10 +197,10 @@ void permute(torch::Tensor tokens, torch::Tensor output_tokens,
             opt_data_ptr<const float>(scaling_factor), opt_data_ptr<float>(output_scaling_factor),
             with_probs ? opt_data_ptr<const float>(probs) : nullptr,
             with_probs ? opt_data_ptr<float>(output_probs) : nullptr, row_id_map.data_ptr<int>(),
-            num_dispatched_token_tensor.data_ptr<int>(), static_cast<int>(pad_multiple),
-            static_cast<int>(num_local_experts), static_cast<int>(hidden_size),
-            static_cast<int>(scales_per_token), num_dispatched_max, static_cast<int>(probs_stride),
-            stream);
+            bound_ptr, static_cast<int>(num_dispatched_tokens_default),
+            static_cast<int>(pad_multiple), static_cast<int>(num_local_experts),
+            static_cast<int>(hidden_size), static_cast<int>(scales_per_token), num_dispatched_max,
+            static_cast<int>(probs_stride), stream);
     } else {
         PRIMUS_TURBO_CHECK(hidden_size % 8 == 0,
                            "permute (16-bit): hidden_size must be a multiple of 8");
@@ -203,10 +210,10 @@ void permute(torch::Tensor tokens, torch::Tensor output_tokens,
             /*scaling_factor=*/nullptr, /*permuted_scaling_factor=*/nullptr,
             with_probs ? opt_data_ptr<const float>(probs) : nullptr,
             with_probs ? opt_data_ptr<float>(output_probs) : nullptr, row_id_map.data_ptr<int>(),
-            num_dispatched_token_tensor.data_ptr<int>(), static_cast<int>(pad_multiple),
-            static_cast<int>(num_local_experts), static_cast<int>(hidden_size),
-            static_cast<int>(scales_per_token), num_dispatched_max, static_cast<int>(probs_stride),
-            stream);
+            bound_ptr, static_cast<int>(num_dispatched_tokens_default),
+            static_cast<int>(pad_multiple), static_cast<int>(num_local_experts),
+            static_cast<int>(hidden_size), static_cast<int>(scales_per_token), num_dispatched_max,
+            static_cast<int>(probs_stride), stream);
     }
 }
 
@@ -226,7 +233,8 @@ static int64_t permute_routed_amax_num_partials(const at::Tensor &tokens) {
 }
 
 at::Tensor permute_routed_amax(at::Tensor tokens, at::Tensor row_id_map,
-                               at::Tensor num_dispatched_token_tensor, int64_t num_local_experts) {
+                               c10::optional<at::Tensor> num_dispatched_token_tensor,
+                               int64_t num_local_experts, int64_t num_dispatched_tokens_default) {
     PRIMUS_TURBO_CHECK(tokens.is_cuda() && tokens.is_contiguous() && tokens.dim() == 2,
                        "permute_routed_amax: tokens must be a contiguous 2D CUDA tensor");
     PRIMUS_TURBO_CHECK(tokens.scalar_type() == at::kBFloat16 || tokens.scalar_type() == at::kHalf,
@@ -236,11 +244,7 @@ at::Tensor permute_routed_amax(at::Tensor tokens, at::Tensor row_id_map,
                            row_id_map.size(1) == 2 * num_local_experts + 1,
                        "permute_routed_amax: row_id_map must be a contiguous int32 CUDA tensor "
                        "of shape [*, 2 * num_local_experts + 1]");
-    PRIMUS_TURBO_CHECK(num_dispatched_token_tensor.is_cuda() &&
-                           num_dispatched_token_tensor.scalar_type() == at::kInt &&
-                           num_dispatched_token_tensor.numel() == 1,
-                       "permute_routed_amax: num_dispatched_token_tensor must be a one-element "
-                       "int32 CUDA tensor");
+    const int *bound_ptr = dispatched_bound_ptr(num_dispatched_token_tensor, "permute_routed_amax");
 
     const int64_t num_partials = permute_routed_amax_num_partials(tokens);
     auto          partials     = at::empty({num_partials}, tokens.options().dtype(at::kFloat));
@@ -254,20 +258,23 @@ at::Tensor permute_routed_amax(at::Tensor tokens, at::Tensor row_id_map,
     if (tokens.scalar_type() == at::kBFloat16) {
         permute_routed_amax_impl<bfloat16>(
             reinterpret_cast<const bfloat16 *>(tokens.data_ptr()), row_id_map.data_ptr<int>(),
-            num_dispatched_token_tensor.data_ptr<int>(), static_cast<int>(num_local_experts),
-            hidden_size, static_cast<int>(num_partials), partials.data_ptr<float>(), stream);
+            bound_ptr, static_cast<int>(num_dispatched_tokens_default),
+            static_cast<int>(num_local_experts), hidden_size, static_cast<int>(num_partials),
+            partials.data_ptr<float>(), stream);
     } else {
         permute_routed_amax_impl<float16>(
             reinterpret_cast<const float16 *>(tokens.data_ptr()), row_id_map.data_ptr<int>(),
-            num_dispatched_token_tensor.data_ptr<int>(), static_cast<int>(num_local_experts),
-            hidden_size, static_cast<int>(num_partials), partials.data_ptr<float>(), stream);
+            bound_ptr, static_cast<int>(num_dispatched_tokens_default),
+            static_cast<int>(num_local_experts), hidden_size, static_cast<int>(num_partials),
+            partials.data_ptr<float>(), stream);
     }
     return partials;
 }
 
 at::Tensor permute_routed_amax_meta(at::Tensor tokens, at::Tensor /*row_id_map*/,
-                                    at::Tensor /*num_dispatched_token_tensor*/,
-                                    int64_t /*num_local_experts*/) {
+                                    c10::optional<at::Tensor> /*num_dispatched_token_tensor*/,
+                                    int64_t /*num_local_experts*/,
+                                    int64_t /*num_dispatched_tokens_default*/) {
     return at::empty({permute_routed_amax_num_partials(tokens)},
                      tokens.options().dtype(at::kFloat).device(at::kMeta));
 }
@@ -283,8 +290,9 @@ at::Tensor permute_routed_amax_meta(at::Tensor tokens, at::Tensor /*row_id_map*/
 void unpermute(torch::Tensor permuted_tokens, torch::Tensor output_tokens,
                c10::optional<torch::Tensor> permuted_probs,
                c10::optional<torch::Tensor> output_probs, torch::Tensor row_id_map,
-               torch::Tensor num_dispatched_tokens_tensor, int64_t num_local_experts,
-               int64_t hidden_size, bool with_probs, int64_t probs_stride) {
+               c10::optional<torch::Tensor> num_dispatched_tokens_tensor, int64_t num_local_experts,
+               int64_t hidden_size, bool with_probs, int64_t probs_stride,
+               int64_t num_dispatched_tokens_default) {
     PRIMUS_TURBO_CHECK(probs_stride >= 0, "probs_stride must be >= 0");
     PRIMUS_TURBO_CHECK(permuted_tokens.is_cuda() && output_tokens.is_cuda(),
                        "unpermute: tensors must be CUDA");
@@ -296,10 +304,7 @@ void unpermute(torch::Tensor permuted_tokens, torch::Tensor output_tokens,
     PRIMUS_TURBO_CHECK(hidden_size % 8 == 0, "unpermute: hidden_size must be a multiple of 8");
     PRIMUS_TURBO_CHECK(row_id_map.is_cuda() && row_id_map.scalar_type() == at::kInt,
                        "unpermute: row_id_map must be int32 CUDA tensor");
-    PRIMUS_TURBO_CHECK(
-        num_dispatched_tokens_tensor.is_cuda() &&
-            num_dispatched_tokens_tensor.scalar_type() == at::kInt,
-        "unpermute_launcher: num_dispatched_tokens_tensor must be int32 CUDA tensor");
+    const int *bound_ptr = dispatched_bound_ptr(num_dispatched_tokens_tensor, "unpermute");
     if (with_probs) {
         PRIMUS_TURBO_CHECK(permuted_probs.has_value() && permuted_probs->defined(),
                            "unpermute_launcher: with_probs but permuted_probs is empty");
@@ -328,18 +333,18 @@ void unpermute(torch::Tensor permuted_tokens, torch::Tensor output_tokens,
             reinterpret_cast<bfloat16 *>(output_tokens.data_ptr()),
             with_probs ? opt_data_ptr<const float>(permuted_probs) : nullptr,
             with_probs ? opt_data_ptr<float>(output_probs) : nullptr, row_id_map.data_ptr<int>(),
-            num_dispatched_tokens_tensor.data_ptr<int>(), static_cast<int>(num_local_experts),
-            static_cast<int>(hidden_size), num_dispatched_max, static_cast<int>(probs_stride),
-            stream);
+            bound_ptr, static_cast<int>(num_dispatched_tokens_default),
+            static_cast<int>(num_local_experts), static_cast<int>(hidden_size), num_dispatched_max,
+            static_cast<int>(probs_stride), stream);
     } else {
         unpermute_impl<float16, float>(
             reinterpret_cast<const float16 *>(permuted_tokens.data_ptr()),
             reinterpret_cast<float16 *>(output_tokens.data_ptr()),
             with_probs ? opt_data_ptr<const float>(permuted_probs) : nullptr,
             with_probs ? opt_data_ptr<float>(output_probs) : nullptr, row_id_map.data_ptr<int>(),
-            num_dispatched_tokens_tensor.data_ptr<int>(), static_cast<int>(num_local_experts),
-            static_cast<int>(hidden_size), num_dispatched_max, static_cast<int>(probs_stride),
-            stream);
+            bound_ptr, static_cast<int>(num_dispatched_tokens_default),
+            static_cast<int>(num_local_experts), static_cast<int>(hidden_size), num_dispatched_max,
+            static_cast<int>(probs_stride), stream);
     }
 }
 

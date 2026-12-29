@@ -23,11 +23,12 @@ from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
 )
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
     group_offs_from_lens,
+    shared_group_offs,
 )
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 from primus_turbo.pytorch.ops.wgrad_merge import merge_group, merge_grouped_rows
 
-__all__ = ["grouped_gemm"]
+__all__ = ["grouped_gemm", "shared_group_offs"]
 
 
 def _merged_bgrad(main_grad: torch.Tensor, held: list, wgrad: dict) -> None:

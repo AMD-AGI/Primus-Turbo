@@ -190,15 +190,16 @@ def _triton_fwd(qkv, q_gamma, k_gamma, freqs, npg, D, gated, eps):
     gp = _groups_per_prog(NG)
     q = torch.empty(S, B, NG * npg, D, device=qkv.device, dtype=qkv.dtype)
     k = torch.empty(S, B, NG, D, device=qkv.device, dtype=qkv.dtype)
+    v = torch.empty_like(k)
     cos, sin = _cos_sin(freqs) if freqs is not None else (qkv, qkv)
     has_w = q_gamma is not None
     with torch.cuda.device(qkv.device):
         qk_rmsnorm_rope_fwd_kernel[(S * B * NG // gp,)](
-            qkv, q_gamma if has_w else qkv, k_gamma if has_w else qkv, cos, sin, q, k, B, float(eps),
+            qkv, q_gamma if has_w else qkv, k_gamma if has_w else qkv, cos, sin, q, k, v, B, float(eps),
             NG=NG, NPG=npg, NPG_P2=triton.next_power_of_2(npg), D=D, HALF=D // 2, GATED=gated, HAS_W=has_w,
             ROT=freqs is not None, GP=gp, num_warps=_TRITON_NUM_WARPS,
         )  # fmt: skip
-    return q, k
+    return q, k, v
 
 
 def _rows_ready(t, shape, like):
@@ -249,8 +250,7 @@ def qk_rmsnorm_rope_fwd_impl(qkv, q_gamma, k_gamma, freqs, split_sizes, eps, bac
             qkv, q_gamma, k_gamma, freqs.float().contiguous(), split_sizes, eps
         )
         return chosen, q, k, v, None, (q_rstd, k_rstd)
-    q, k = _triton_fwd(qkv, q_gamma, k_gamma, freqs, npg, D, gated, eps)
-    v = qkv[..., -D:]
+    q, k, v = _triton_fwd(qkv, q_gamma, k_gamma, freqs, npg, D, gated, eps)
     gate = qkv[..., npg * D : 2 * npg * D] if gated else None
     return chosen, q, k, v, gate, ()
 
