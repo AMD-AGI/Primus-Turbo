@@ -6,12 +6,17 @@
 
 """Config selection of the gfx1250 MXFP8 routed-expert GEMMs (``pick_grouped_config``), host only: the measured
 Kimi K3.1 Pro and MiniMax-M3 configs serve their six expert GEMMs by rows per expert (Kimi at any expert count,
-MiniMax up to 3072 rows with at most 32 local experts), and every other call keeps the rule's pick."""
+MiniMax up to 3072 rows with at most 32 local experts), Kimi's exact-call entries (``_GROUPED_EXACT``) serve only
+their own call at 224 local experts, and every other call keeps the rule's pick."""
 
 import pytest
 
 from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
+    _GROUPED_EXACT,
+    _GROUPED_TABLE,
     GROUPED_M,
+    SCHED_MMA_REUSE,
+    SCHED_XNACK_OFF_CODEGEN,
     VARIABLE_K,
     pick_grouped_config,
 )
@@ -64,6 +69,20 @@ def _rule(mode, N, K, bf16, M):
     return pick_grouped_config(mode, N, K, bf16, M)
 
 
+def _exact(mode, N, K, M, g):
+    """Whether a call is one of Kimi's exact-call entries (224 local experts, that exact M)."""
+    return g == 224 and (mode, N, K, M) in _GROUPED_EXACT
+
+
+def _table(mode, N, K, M, g):
+    """The pick into bf16 without accumulation as if there were no exact-call entries: the rows-per-expert table's
+    entry where it has one (Kimi's keys have no expert limit), else the rule's."""
+    if not _exact(mode, N, K, M, g):
+        return pick_grouped_config(mode, N, K, True, M, G=g)
+    key, rows = ((mode, N, K), M // g) if mode == GROUPED_M else ((mode, M, N), K // g)
+    return next(c for bound, c in _GROUPED_TABLE[key] if rows <= bound)
+
+
 @pytest.mark.parametrize("g, proj, rows", TABLED.values(), ids=TABLED)
 def test_tabled_linears_take_the_table(g, proj, rows):
     """Each tabled expert GEMM into bf16 without accumulation takes its measured config, the same one for the least
@@ -72,7 +91,11 @@ def test_tabled_linears_take_the_table(g, proj, rows):
     for i, (mode, N, K, M) in enumerate(calls[:3]):
         cfg = pick_grouped_config(mode, N, K, True, M, G=g)
         assert (cfg != _rule(mode, N, K, True, M)) == _served(g, mode, N, K, rows)
+        if _exact(mode, N, K, M, g):
+            assert cfg == _GROUPED_EXACT[(mode, N, K, M)]
+            cfg = _table(mode, N, K, M, g)
         mode_p, N_p, K_p, M_p = calls[3 + i]
+        assert not _exact(mode_p, N_p, K_p, M_p, g)
         assert pick_grouped_config(mode_p, N_p, K_p, True, M_p, G=g) == cfg
 
 
@@ -91,11 +114,37 @@ def test_table_any_expert_count(g, proj, rows):
     """The entry follows the rows per expert: half as many experts (Kimi: 112, 448 at EP 4, or one GPU), one fewer
     or twice as many take the config of the measured count, but MiniMax with more than 32 experts takes the rule's
     pick."""
-    at_g = [pick_grouped_config(mode, N, K, True, M, G=g) for mode, N, K, M in _calls(*proj, rows, g)]
+    at_g = [_table(mode, N, K, M, g) for mode, N, K, M in _calls(*proj, rows, g)]
     for g2 in (g // 2, g - 1, 2 * g):
         calls = _calls(*proj, rows, g2)
         want = [_rule(*c[:3], True, c[3]) if g == MM_G and g2 > 32 else cfg for cfg, c in zip(at_g, calls)]
         assert [pick_grouped_config(mode, N, K, True, M, G=g2) for mode, N, K, M in calls] == want
+
+
+@pytest.mark.parametrize("g, proj, rows", TABLED.values(), ids=TABLED)
+def test_tabled_linears_ask_for_operand_reuse(g, proj, rows):
+    """Every tabled expert GEMM asks for the WMMA operand-reuse hints. MiniMax-M3's entries have had them since
+    #870 (``_STEP384`` and ``_WG_ALL``); Kimi K3.1 Pro's never set them, so all six of its GEMMs left the hint on
+    the table. The hint needs no entry of its own in the kernel -- the same bit already drives MiniMax -- and it
+    costs nothing where the operands do not in fact repeat, so an entry without it is an oversight, not a choice.
+    Calls the table does not serve keep the rule's pick, which carries no sched bits at all."""
+    served = 0
+    for mode, N, K, M in _calls(*proj, rows, g):
+        cfg = pick_grouped_config(mode, N, K, True, M, G=g)
+        if cfg == _rule(mode, N, K, True, M):
+            continue
+        served += 1
+        assert cfg.sched & SCHED_MMA_REUSE, f"{mode} {N}x{K} at {rows} rows per expert lost the hint"
+    assert served, (
+        f"the table served none of {rows} rows per expert -- this test would pass on an empty table"
+    )
+
+
+def test_the_rule_carries_no_operand_reuse():
+    """The control for the test above: the rule's picks set no sched bits, so finding the hint on a call means the
+    table served it."""
+    for mode, N, K, M in _calls(*FC1, 1170) + _calls(*MM_FC1, 2048, MM_G):
+        assert not _rule(mode, N, K, True, M).sched & SCHED_MMA_REUSE
 
 
 @pytest.mark.parametrize("g", [33, 64, 128, 256])
@@ -142,13 +191,14 @@ BOUNDS = {
     "kimi-fc1-dgrad": ((GROUPED_M, FC1[1], FC1[0]), G, (384, 768, 1536)),
     "kimi-fc2-fwd": ((GROUPED_M, *FC2), G, (384, 768, 1536)),
     "kimi-fc2-dgrad": ((GROUPED_M, FC2[1], FC2[0]), G, (384, 768, 1536)),
-    "kimi-fc1-wgrad": ((VARIABLE_K, *FC1), G, (512, 768)),  # out [G, 6144, 3584]
+    "kimi-fc1-wgrad": ((VARIABLE_K, *FC1), G, (512, 768, 1536)),  # out [G, 6144, 3584]
     "kimi-fc2-wgrad": ((VARIABLE_K, *FC2), G, (512, 1536)),  # out [G, 3584, 3072]
     "minimax-fc1-fwd-dgrad": ((GROUPED_M, *MM_FC1), MM_G, (768, 1536, MM_LAST)),
     "minimax-fc2-fwd": ((GROUPED_M, *MM_FC2), MM_G, (768, 1536, MM_LAST)),
     "minimax-fc2-dgrad": ((GROUPED_M, MM_FC2[1], MM_FC2[0]), MM_G, (768, 1536, MM_LAST)),
     "minimax-fc1-wgrad": ((VARIABLE_K, *MM_FC1), MM_G, (768, 1536, MM_LAST)),  # out [G, 6144, 6144]
-    "minimax-fc2-wgrad": ((VARIABLE_K, *MM_FC2), MM_G, (768, 1536, MM_LAST)),  # out [G, 6144, 3072]
+    # (its 1024- and 2048-row entries are the same config)
+    "minimax-fc2-wgrad": ((VARIABLE_K, *MM_FC2), MM_G, (768, MM_LAST)),  # out [G, 6144, 3072]
 }
 
 
@@ -160,12 +210,62 @@ def test_row_bounds(gemm, g, bounds):
     1536). MiniMax: the 512-row entries up to 768 rows, the 1024-row entries up to 1536, the 2048-row entries up to
     3072, the rule's pick above."""
 
-    def pick(rows):
+    def pick(rows):  # (the exact-call entries aside: test_exact_entries)
         mode, a, b = gemm
         if mode == GROUPED_M:
-            return pick_grouped_config(mode, a, b, True, g * rows, G=g)
-        return pick_grouped_config(mode, b, g * rows, True, a, G=g)
+            return _table(mode, a, b, g * rows, g)
+        return _table(mode, b, g * rows, a, g)
 
     picks = [pick(r) for r in range(1, 2 * MM_LAST)]
     changes = [r + 1 for r in range(1, len(picks)) if picks[r] != picks[r - 1]]
     assert changes == [b + 1 for b in bounds]
+
+
+# Kimi K3.1 Pro's measured calls served by an exact-call entry: (mode, N, K, M) at 224 local experts
+EXACT_CALLS = {
+    f"{op}-{rows}": key
+    for rows in (585, 1170)
+    for op, key in (
+        ("fc1-fwd", (GROUPED_M, *FC1, G * rows)),
+        ("fc1-dgrad", (GROUPED_M, FC1[1], FC1[0], G * rows)),
+        ("fc2-fwd", (GROUPED_M, *FC2, G * rows)),
+        ("fc2-dgrad", (GROUPED_M, FC2[1], FC2[0], G * rows)),
+    )
+}
+
+
+@pytest.mark.parametrize("key", EXACT_CALLS.values(), ids=EXACT_CALLS)
+def test_exact_entries(key):
+    """An exact-call entry serves its own call at 224 local experts into bf16 without accumulation, and nothing
+    else: one row more or less, another expert count, an fp32 out or beta = 1 take the table or the rule."""
+    mode, N, K, M = key
+    cfg = pick_grouped_config(mode, N, K, True, M, G=G)
+    assert cfg == _GROUPED_EXACT[key] != _table(mode, N, K, M, G)
+    for M2 in (M - 1, M + 1, M + G):
+        assert pick_grouped_config(mode, N, K, True, M2, G=G) == _table(mode, N, K, M2, G)
+    for g2 in (G // 2, G - 1, 2 * G):
+        assert pick_grouped_config(mode, N, K, True, M, G=g2) != cfg
+    assert pick_grouped_config(mode, N, K, False, M, G=G) == _rule(mode, N, K, False, M)
+    assert pick_grouped_config(mode, N, K, True, M, G=G, beta1=True) == _rule(mode, N, K, True, M)
+
+
+def test_exact_entries_are_kimi_calls():
+    """Every exact-call entry is one of Kimi K3.1 Pro's linears (an N x K of fc1 / fc2, either way round) at
+    224 local experts: M a multiple of 224 for grouped-M, the out [G, M, N] of a Kimi wgrad for variable-K."""
+    linears = {FC1, FC2, FC1[::-1], FC2[::-1]}
+    for mode, N, K, M in _GROUPED_EXACT:
+        if mode == GROUPED_M:
+            assert (N, K) in linears and M % G == 0
+        else:
+            assert mode == VARIABLE_K and (M, N) in (FC1, FC2)
+
+
+def test_xnack_codegen_flag_on_kimi_entries_only():
+    """Kimi K3.1 Pro's entries (a 3584 dimension, and every exact-call entry) were measured compiled with LLVM's
+    XNACK codegen off and ask for it; MiniMax-M3's were not and do not. The rule never does."""
+    for key, rows in _GROUPED_TABLE.items():
+        for _, cfg in rows:
+            assert bool(cfg.sched & SCHED_XNACK_OFF_CODEGEN) == (3584 in key[1:]), key
+    assert all(cfg.sched & SCHED_XNACK_OFF_CODEGEN for cfg in _GROUPED_EXACT.values())
+    for mode, N, K, M in _calls(*FC1, 1170) + _calls(*MM_FC1, 2048, MM_G):
+        assert not _rule(mode, N, K, True, M).sched & SCHED_XNACK_OFF_CODEGEN

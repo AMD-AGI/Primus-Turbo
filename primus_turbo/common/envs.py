@@ -66,6 +66,8 @@ if TYPE_CHECKING:
     PT_MEGA_FP8_COMBINE_TUNE_REPS: int = 3
     PT_MEGA_FP8_L1_COMBINE_CU: int | None = None
     PT_MEGA_FP8_L2_COMBINE_CU: int | None = None
+    PRIMUS_TURBO_MEGA_DISPATCH_TDM: bool = True
+    PRIMUS_TURBO_MEGA_COMBINE_TDM: bool = True
     PRIMUS_TURBO_DEEPEP_CPU_TIMEOUT: int = 300
     PRIMUS_TURBO_DEEPEP_DISABLE_CHEAP_FENCE: bool = False
     PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD: str = "off"
@@ -307,18 +309,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # accumulating into it, when the caller allows it and no CUDA graph is being captured. The
     # dense MXFP6 wgrad (``gemm_fp6`` with a fused ``main_grad``) follows the same switch for a
     # bf16 ``main_grad``. Both replace ``out`` on every write: one write per optimizer step only.
-    # On gfx1250 three fused wgrads into an fp32 ``main_grad`` follow it too, for the first write of
-    # a step alone (``core.grad_ownership.first_write_due``), so several micro-batches per step
-    # still add up: the MXFP8 expert wgrad (``grouped_mlp_fp8``), the dense MXFP8 wgrad
-    # (``gemm_fp8``) and the BF16 ``grouped_gemm`` wgrad with its backend pinned
-    # (``PRIMUS_TURBO_GROUPED_GEMM_BACKEND``).
+    # On gfx1250 the fused wgrads into an fp32 or bf16 ``main_grad`` follow it too (into bf16 the
+    # store rounds the fp32 sums once, the bits of an add into a cleared ``main_grad``), for the
+    # first write of a step alone (``core.grad_ownership.first_write_due``), so several
+    # micro-batches per step still add up: the MXFP8 expert wgrad (``grouped_mlp_fp8``), the dense
+    # MXFP8 wgrad (``gemm_fp8``), the BF16 ``grouped_gemm`` wgrad with its backend pinned
+    # (``PRIMUS_TURBO_GROUPED_GEMM_BACKEND``), the BF16 Mega MoE's dW1 / dW2 into an fp32
+    # ``main_grad`` and the MXFP8 Mega MoE's dW1 / dW2 into a bf16 one.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),
     # The most micro-batches whose fused expert wgrads run as one GEMM over all their rows, so
     # that ``main_grad`` is read and written once for them instead of once per micro-batch (0 and
     # 1: off). On gfx1250 the BF16 ``grouped_gemm`` follows it where it derives the group offsets
-    # itself (``group_offs=None``), and so does the fused MXFP8 ``grouped_mlp_fp8``. It needs a
+    # itself (``group_offs=None``), and so do the fused MXFP8 ``grouped_mlp_fp8`` and the BF16 Mega MoE's dW1 /
+    # dW2 into an fp32 ``main_grad``. It needs a
     # consumer that gives ``core.grad_ownership.begin_step`` the step's micro-batch count and calls
     # ``flush_held`` before it reads a gradient buffer (Primus's gradient-buffer ownership patch);
     # without one nothing is merged. Every micro-batch that is held keeps its wgrad operands alive
@@ -381,6 +386,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PT_MEGA_FP8_L2_COMBINE_CU": env_positive_int(
         "PT_MEGA_FP8_L2_COMBINE_CU", None, "the combine CU split must be a positive block count"
     ),
+    # ================== Mega MoE (FlyDSL BF16, gfx1250) ==================
+    # The dispatch moves its token rows to the peer GPUs with TDM (a CU copy to a peer GPU is much
+    # slower on gfx1250). "0" keeps the per-warp copy, for comparison. Read once, at import of
+    # ``primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel``.
+    "PRIMUS_TURBO_MEGA_DISPATCH_TDM": lambda: os.getenv("PRIMUS_TURBO_MEGA_DISPATCH_TDM", "1") == "1",
+    # The combine moves its rows to the peer GPUs with TDM. "0" keeps the per-lane stores, for
+    # comparison. Read once, at import of ``primus_turbo.flydsl.mega.gfx1250.bf16.gemm_combine_kernel``.
+    "PRIMUS_TURBO_MEGA_COMBINE_TDM": lambda: os.getenv("PRIMUS_TURBO_MEGA_COMBINE_TDM", "1") == "1",
     # ================== JAX grouped GEMM (hipBLASLt / FlyDSL) ==================
     # Directory for the FlyDSL FFI trampoline library (libflydsl_launch.so), built with hipcc on
     # first use. Read when the trampoline is first built.
