@@ -48,7 +48,6 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_AUTO_TUNE: bool = False
     PRIMUS_TURBO_AUTOTUNE_CACHE: str | None = None
     PRIMUS_TURBO_AUTOTUNE_FORCE: bool = False
-    PRIMUS_TURBO_KERNEL_CELLS: str | None = None
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
@@ -233,17 +232,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_HB_GG_PICK_TN": env_clamped_int("PRIMUS_TURBO_HB_GG_PICK_TN", 0, -(2**31), 2**31 - 1),
     # Set (to any value): log the plans and tuning of the hipBLASLt grouped GEMM.
     "PRIMUS_TURBO_HB_GG_VERBOSE": lambda: os.getenv("PRIMUS_TURBO_HB_GG_VERBOSE") is not None,
-    # ================== Kernel Cells ==================
-    # Kernel Cells (primus_turbo/kernels) in the dispatch. Unset: each Cell that can run a call is an
-    # auto-tune candidate of its own, with a backend pinned too, and without auto-tune every backend
-    # runs its default Cell. "0": the default Cells alone, in auto-tune too. "1": also without auto-tune
-    # a backend (HIPBLASLT, TRITON, FLYDSL, HIPKITTENS) runs the Cells of its technology before its
-    # default Cell. In both, only Cells that can be loaded here; their results.jsonl is not read. A
-    # comma-separated list of kernel IDs: only those Cells, as named. One Cell
-    # is pinned with its kernel ID in PRIMUS_TURBO_GEMM_BACKEND ("BF16:<kernel id>") or
-    # PRIMUS_TURBO_GROUPED_GEMM_BACKEND, which needs no switch and never falls back to another kernel.
-    # So far for the dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the grouped GEMM (bf16, fp16, MXFP8).
-    "PRIMUS_TURBO_KERNEL_CELLS": lambda: os.getenv("PRIMUS_TURBO_KERNEL_CELLS") or None,
 }
 
 

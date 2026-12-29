@@ -759,7 +759,7 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         )
 
         # 2. The backend the user pinned. With auto-tune on, its implementations compete, and only they. They may take
-        # calls that the backend's own choice does not: a Cell competes without being turned on.
+        # calls that the backend's own choice does not: every Cell of its technology competes.
         if user is not None and user.backend is not None:
             if user.backend not in cls._backends:
                 raise ValueError(

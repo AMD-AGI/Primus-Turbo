@@ -24,7 +24,7 @@ Variables owned by other projects (FlyDSL, Triton, and the launcher's `RANK` / `
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_GEMM_BACKEND` | `str \| None` | unset | GEMM backend, e.g. HIPBLASLT, TRITON. Either one backend for every precision or a per-precision list: "FP8:HIPBLASLT,BF16:TRITON", with "other:&lt;backend&gt;" for the rest. Any slot also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT". Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no code-level setting (`GlobalBackendManager.set_gemm_backend`); the five backend variables and PRIMUS_TURBO_AUTO_TUNE are read again after `GlobalBackendManager.reset()`. |
+| `PRIMUS_TURBO_GEMM_BACKEND` | `str \| None` | unset | GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a per-precision list: "FP8:HIPBLASLT,BF16:TRITON", with "other:&lt;backend&gt;" for the rest. Any slot also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT". Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no code-level setting (`GlobalBackendManager.set_gemm_backend`); the five backend variables and PRIMUS_TURBO_AUTO_TUNE are read again after `GlobalBackendManager.reset()`. |
 | `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` | `str \| None` | unset | Grouped GEMM backend. Same format as PRIMUS_TURBO_GEMM_BACKEND. |
 
 ### Auto-tune
@@ -46,7 +46,7 @@ Variables owned by other projects (FlyDSL, Triton, and the launcher's `RANK` / `
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT` | `bool` | `False` | "1" lets three fused wgrads into an fp32 `main_grad` on gfx1250 overwrite `out` with beta=0 instead of accumulating into it, when no CUDA graph is being captured, for the first write of a step alone (`core.grad_ownership.first_write_due`), so several micro-batches per step still add up: the MXFP8 expert wgrad (`grouped_gemm_fp8`), the dense MXFP8 wgrad (`gemm_fp8`) and the BF16 `grouped_gemm` wgrad. |
+| `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT` | `bool` | `False` | "1": on gfx1250 three fused wgrads into an fp32 `main_grad` overwrite `out` with beta=0 instead of accumulating into it, for the first write of a step alone (`core.grad_ownership.first_write_due`), so several micro-batches per step still add up: the MXFP8 expert wgrad (`grouped_gemm_fp8`), the dense MXFP8 wgrad (`gemm_fp8`) and the BF16 `grouped_gemm` wgrad. |
 | `PRIMUS_TURBO_WGRAD_ACCUM_MERGE` | `int` | `0` | The most micro-batches whose fused expert wgrads run as one GEMM over all their rows, so that `main_grad` is read and written once for them instead of once per micro-batch (0 and 1: off). On gfx1250 the BF16 `grouped_gemm` follows it where it derives the group offsets itself (`group_offs=None`), and so does the MXFP8 `grouped_gemm_fp8`. It needs a consumer that gives `core.grad_ownership.begin_step` the step's micro-batch count and calls `flush_held` before it reads a gradient buffer (Primus's gradient-buffer ownership patch); without one nothing is merged. Every micro-batch that is held keeps its wgrad operands alive until the merged GEMM, and an operand that arrives in the storage of one still held raises. A value that is not a non-negative integer raises ValueError. |
 
 ### JAX grouped GEMM (hipBLASLt / FlyDSL)
@@ -73,12 +73,6 @@ JAX hipBLASLt grouped GEMM (primus_turbo/jax/bindings/grouped_gemm/hipblaslt_gro
 | `PRIMUS_TURBO_HB_GG_HOST_ROWS` | `str \| None` | unset | "max" sizes the launch for M rows per group instead of ceil(M/G) plus one macro tile. |
 | `PRIMUS_TURBO_HB_GG_PICK_NN`<br>`PRIMUS_TURBO_HB_GG_PICK_NT`<br>`PRIMUS_TURBO_HB_GG_PICK_TN` | `int` | `0` | k: use the k-th supported heuristic candidate for the forward (NN), input-gradient (NT) or weight-gradient (TN) product instead of the first (kernel sweeps). C++ reads it at every call. |
 | `PRIMUS_TURBO_HB_GG_VERBOSE` | `bool` | `False` | Set (to any value): log the plans and tuning of the hipBLASLt grouped GEMM. |
-
-### Kernel Cells
-
-| Variable | Type | Default | Description |
-|---|---|---|---|
-| `PRIMUS_TURBO_KERNEL_CELLS` | `str \| None` | unset | Kernel Cells (primus_turbo/kernels) in the dispatch. Unset: each Cell that can run a call is an auto-tune candidate of its own, with a backend pinned too, and without auto-tune every backend runs its default Cell. "0": the default Cells alone, in auto-tune too. "1": also without auto-tune a backend (HIPBLASLT, TRITON, FLYDSL, HIPKITTENS) runs the Cells of its technology before its default Cell. In both, only Cells that can be loaded here; their results.jsonl is not read. A comma-separated list of kernel IDs: only those Cells, as named. One Cell is pinned with its kernel ID in PRIMUS_TURBO_GEMM_BACKEND ("BF16:&lt;kernel id&gt;") or PRIMUS_TURBO_GROUPED_GEMM_BACKEND, which needs no switch and never falls back to another kernel. So far for the dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the grouped GEMM (bf16, fp16, MXFP8). |
 
 ## Build-time variables
 

@@ -15,7 +15,6 @@ import pytest
 import torch
 
 import primus_turbo.pytorch as turbo
-from primus_turbo.dispatch._cells import set_kernel_cells
 from primus_turbo.dispatch.gemm._bf16 import _GEMM_BACKENDS
 from primus_turbo.pytorch.core.backend import (
     BackendType,
@@ -43,7 +42,6 @@ GUARD = 3  # NaN rows on either side of ``out``
 def _backend_state():
     GlobalBackendManager.reset()
     yield
-    set_kernel_cells(None)
     GlobalBackendManager.reset()
 
 
@@ -104,12 +102,10 @@ def test_op_pinned(M, N, K):
     assert torch.equal(out, direct)
 
 
-@pytest.mark.parametrize("cells", [None, (KERNEL,)], ids=["cells_off", "cells_on"])
-def test_pins_of_the_kernel(cells):
-    """The backend pin and the kernel pin run the same Cell, with the Cells switch on or off. An operand that is not
-    16-byte aligned is refused by the backend; the Cell, when it is named, copies it."""
+def test_pins_of_the_kernel():
+    """The backend pin and the kernel pin run the same Cell. An operand that is not 16-byte aligned is refused by the
+    backend; the Cell, when it is named, copies it."""
     a, b = _randn_operands(300, 520, 192)
-    set_kernel_cells(cells)
     outs = []
     for pin in ({"backend": BackendType.FLYDSL}, {"kernel": KERNEL}):
         GlobalBackendManager.set_gemm_backend(**pin, precision=PrecisionType.BF16_FP16_FP32)

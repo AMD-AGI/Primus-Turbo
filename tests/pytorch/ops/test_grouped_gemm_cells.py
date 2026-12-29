@@ -48,11 +48,10 @@ DISPATCHER = dispatch.GroupedGEMMVariableKKernelDispatcher
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
-    monkeypatch.delenv("PRIMUS_TURBO_KERNEL_CELLS", raising=False)
     monkeypatch.delenv("PRIMUS_TURBO_AUTO_TUNE", raising=False)
 
     def reset():
-        dispatch_cells.set_kernel_cells(None)
+        dispatch_cells.forget_cells()
         GlobalBackendManager.reset()
         reset_dispatch_report()
 
@@ -224,9 +223,9 @@ def test_auto_tune_times_the_cell_and_keeps_the_winner_on_disk(timings, trans_c)
 def test_a_cell_competes_in_each_form_it_takes_whatever_is_on_record(monkeypatch):
     """Its records are the Cell's own data: the dispatch does not read them."""
     monkeypatch.setattr(records, "evidence", lambda *a, **k: pytest.fail("the dispatch read the records"))
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     for trans_c in (False, True):
-        assert tuple(VARIABLE_K.candidates(True, "flydsl", _calls(trans_c))) == (CELL,)
+        assert VARIABLE_K._competing("flydsl", _calls(trans_c)) == [CELL]
 
 
 def test_who_may_store(monkeypatch):
@@ -248,9 +247,6 @@ def test_who_may_store(monkeypatch):
     assert may_store(backend=BackendType.FLYDSL) and may_store(kernel=CELL)
     assert not may_store(kernel=OTHER)  # a Cell of the grouped-M harness: nothing is pinned for these calls
     GlobalBackendManager.set_auto_tune(True)
-    assert not may_store(backend=BackendType.FLYDSL) and may_store(kernel=CELL)
-    GlobalBackendManager.set_auto_tune(False)
-    dispatch_cells.set_kernel_cells(True)
     assert not may_store(backend=BackendType.FLYDSL) and may_store(kernel=CELL)
 
 

@@ -10,26 +10,19 @@ The unit that competes is the implementation, not the technology. The dispatcher
 one implementation, records it, and runs it. There are three ways to select, and each has one rule
 about what may run:
 
-- **Auto** (nothing pinned): any Cell that takes the call.
-  With auto-tune on, every one of them is timed by itself and the fastest is cached; otherwise the
-  default backend runs, and another backend only when the default one does not take the call.
-- **Backend pin** (``PRIMUS_TURBO_GEMM_BACKEND="BF16:TRITON"``): a Cell of that backend, those the
-  switch turns on (as named, or the narrowest declared shapes first) before its default Cell. With
-  auto-tune on they are all timed, and nothing of another backend is. A call none of them takes raises.
-- **Kernel pin** (``"BF16:<kernel id>"`` or ``set_gemm_backend(kernel=...)``): that Cell. A call it
-  does not take raises. Needs no switch.
+- **Auto** (nothing pinned): without auto-tune the default backend runs its default Cell (the operator's
+  ``policies/<arch>.py``), and another backend its own only when that one does not take the call. With auto-tune
+  on, every Cell that takes the call and can be loaded here is timed by itself, and the fastest is cached.
+- **Backend pin** (``PRIMUS_TURBO_GEMM_BACKEND="BF16:TRITON"``): that backend's default Cell. With auto-tune on,
+  the Cells of its technology are all timed, and nothing of another backend is. A call none of them takes raises.
+- **Kernel pin** (``"BF16:<kernel id>"`` or ``set_gemm_backend(kernel=...)``): that Cell. A call it does not take
+  raises.
 
 What an implementation takes is known before it runs: architecture, layout, precision, ``shapes`` and
 form (``takes``) from the manifest, then the Cell's ``supports(request)``. A Cell that refuses a call
 after that contradicts its own contract: this is an error (``RuntimeError``), never a silent run of
-another kernel, so a timing or a report is always of the implementation it names.
-
-``PRIMUS_TURBO_KERNEL_CELLS`` (or :func:`set_kernel_cells`) makes Cells candidates of the first two
-modes: ``1`` for every Cell that can be loaded here, or a comma-separated list of kernel IDs, which are
-taken as named. While it is off (the default) a backend is its default Cell and
-nothing else, outside auto-tune: auto-tune takes those Cells without the switch, and leaves them out only
-when the switch says ``0`` or the code ``set_kernel_cells(False)`` (:func:`tune_selection`). A Cell's
-``results.jsonl`` is its own data: the dispatch does not read it.
+another kernel, so a timing or a report is always of the implementation it names. A Cell's ``results.jsonl`` is
+its own data: the dispatch does not read it.
 
 An operator joins with a :class:`Cells`, which says how a call of its dispatcher reads in the words of a harness,
 and a dispatcher derived from :class:`CellDispatcher`. Neither names a Cell or an architecture: a new Cell joins by
@@ -38,8 +31,7 @@ without auto-tune checked against the Cells' contracts once per kind of call.
 """
 
 import functools
-import math
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple, Type, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type
 
 import torch
 
@@ -69,62 +61,21 @@ __all__ = [
     "aligned",
     "cell_of",
     "dtype_name",
-    "kernel_cells",
+    "forget_cells",
     "meta_contiguous",
     "operand_formats",
-    "set_kernel_cells",
     "shape_meta",
     "source_fingerprint",
     "tensor_meta",
-    "tune_selection",
 ]
 
-_OFF, _ALL = ("", "0", "off", "false", "no"), ("1", "on", "true", "yes", "all")
-_UNSET = object()
-_setting = _UNSET
 
-
-# ---- the switch ----
-
-
-def set_kernel_cells(cells: Union[None, bool, Iterable[str]]) -> None:
-    """Turn Kernel Cells on or off for this process: ``True`` for every Cell found, ``False`` for
-    none, kernel IDs for only those (tried in that order within a backend), ``None`` to return
-    to ``PRIMUS_TURBO_KERNEL_CELLS``."""
-    global _setting
-    if cells is None:
-        _setting = _UNSET
-    elif isinstance(cells, bool):
-        _setting = True if cells else None
-    else:
-        _setting = tuple(cells) or None
+def forget_cells() -> None:
+    """Forget what this process has read of the Cells (their manifests, whether each loads, what each takes) and the
+    choices made from it: for a process whose Cells change under it, as in tests."""
     for cached in (_cell, _kind, _lacks, _load, _entry, _of_backend, _supported, _taken_above, _technologies):
         getattr(cached, "cache_clear", lambda: None)()
-    AutoKernelDispatcher.clear_all_caches()  # a tuned winner may be a Cell that is no longer on
-
-
-def tune_selection() -> Union[None, bool, Tuple[str, ...]]:
-    """The Cells auto-tune times: those of :func:`kernel_cells` when the switch is set, and every Cell
-    that can be loaded here (``True``) when it is not. ``None`` only
-    when the switch turns them off explicitly (``PRIMUS_TURBO_KERNEL_CELLS=0``, ``set_kernel_cells(False)``)."""
-    if _setting is _UNSET and envs.PRIMUS_TURBO_KERNEL_CELLS is None:
-        return True
-    return kernel_cells()
-
-
-def kernel_cells() -> Union[None, bool, Tuple[str, ...]]:
-    """What is in force: ``None`` (off), ``True`` (every Cell) or the kernel IDs named."""
-    if _setting is not _UNSET:
-        return _setting
-    value = envs.PRIMUS_TURBO_KERNEL_CELLS
-    if value is None:  # the default, and the path every call takes while Cells are off
-        return None
-    value = value.strip()
-    if value.lower() in _OFF:
-        return None
-    if value.lower() in _ALL:
-        return True
-    return tuple(item.strip() for item in value.split(",") if item.strip()) or None
+    AutoKernelDispatcher.clear_all_caches()
 
 
 # ---- one call, one Cell ----
@@ -174,14 +125,6 @@ def cell_of(kernel_id: str):
     return _cell(kernel_id)
 
 
-def _span(cell) -> float:
-    """How much of the shape space a Cell declares: the narrower, the more specialized."""
-    return sum(
-        math.prod(float(want[1] - want[0] + 1) if isinstance(want, list) else 1.0 for want in item.values())
-        for item in cell.shapes
-    )
-
-
 def _usable(cell, arch: str) -> bool:
     """Whether a Cell can be called here on this architecture, whatever the call."""
     return arch in cell.archs and cell.status == "active" and "pytorch" in cell.frameworks
@@ -189,8 +132,8 @@ def _usable(cell, arch: str) -> bool:
 
 @functools.lru_cache(maxsize=None)
 def _lacks(kernel_id: str) -> Optional[str]:
-    """Why a Cell is a candidate only when it is named, or None for one that is without: its native code, if any, is
-    built for its current source."""
+    """Why a Cell competes only when it is pinned, or None for one that competes without: it calls no library this
+    installation lacks, and its native code, if any, is built for its current source."""
     from primus_turbo import kernels
 
     cell = _cell(kernel_id)
@@ -203,7 +146,7 @@ def _lacks(kernel_id: str) -> Optional[str]:
 
 
 def _automatic(kernel_id: str) -> bool:
-    """Whether a Cell may be a candidate without being named."""
+    """Whether a Cell may compete without being pinned."""
     reason = _lacks(kernel_id)
     if reason is not None:
         logger.warning(f"Kernel Cell {kernel_id} is not a candidate: {reason}.", once=True)
@@ -211,27 +154,21 @@ def _automatic(kernel_id: str) -> bool:
 
 
 @functools.lru_cache(maxsize=None)
-def _of_backend(selection, operator: str, harness: str, backend: str, arch: str) -> Tuple[str, ...]:
-    """Kernel IDs of the usable Cells of one contract, technology and architecture, in the order the
-    backend offers them: as named, or the narrowest declared shapes first."""
-    return tuple(
-        c.kernel_id for c in _of_contract(selection, operator, harness, arch) if c.backend == backend
-    )
+def _of_backend(operator: str, harness: str, backend: str, arch: str) -> Tuple[str, ...]:
+    """Kernel IDs of the usable Cells of one contract, technology and architecture."""
+    return tuple(c.kernel_id for c in _of_contract(operator, harness, arch) if c.backend == backend)
 
 
 @functools.lru_cache(maxsize=None)
-def _technologies(selection, operator: str, harness: str, arch: str) -> Tuple[str, ...]:
+def _technologies(operator: str, harness: str, arch: str) -> Tuple[str, ...]:
     """The technologies that have a usable Cell of one contract and architecture."""
-    return tuple(dict.fromkeys(c.backend for c in _of_contract(selection, operator, harness, arch)))
+    return tuple(dict.fromkeys(c.backend for c in _of_contract(operator, harness, arch)))
 
 
-def _of_contract(selection, operator, harness, arch):
+def _of_contract(operator, harness, arch):
     from primus_turbo import kernels
 
-    if selection is True:
-        cells = sorted(kernels.discover(operator=operator)[0], key=lambda cell: (_span(cell), cell.kernel_id))
-    else:
-        cells = [_cell(kernel_id) for kernel_id in selection]
+    cells = sorted(kernels.discover(operator=operator)[0], key=lambda cell: cell.kernel_id)
     return [c for c in cells if (c.operator, c.harness) == (operator, harness) and _usable(c, arch)]
 
 
@@ -305,7 +242,7 @@ def _taken_above(kernel_id: str, call: Call) -> bool:
 @functools.lru_cache(maxsize=None)
 def _load(kernel_id: str, layout: str) -> Tuple[Optional[Callable], Optional[Exception]]:
     """``(entry, None)`` of a Cell, imported or loaded; ``(None, why)`` when that failed. Tried once per process;
-    ``set_kernel_cells`` forgets it."""
+    :func:`forget_cells` forgets it."""
     from primus_turbo import kernels
 
     try:
@@ -404,7 +341,7 @@ class Cells:
         self, technology: str, arch: str, harness: str, layout: str
     ) -> Optional[Tuple[str, bool]]:
         """The Cell that the backend of a technology runs for the calls of a harness and layout on an architecture
-        while Cells are off, and whether it does so for shapes above the ranges its manifest claims too; None: it has
+        without auto-tune, and whether it does so for shapes above the ranges its manifest claims too; None: it has
         none. A decision of the operator (its ``policies/<arch>.py``)."""
         return None
 
@@ -470,23 +407,17 @@ class Cells:
             words.memo[key] = found
         return found
 
-    def candidates(self, selection, backend: str, calls: Tuple[Call, ...]) -> Iterator[str]:
-        """Kernel IDs of the Cells of a technology that take a call, in the backend's order. Those that are not named
-        have to load."""
-        if selection is None or not calls:
-            return
-        harness, arch = self.harness_of(calls[0]), calls[0].arch
-        for kernel_id in _of_backend(selection, self.operator, harness, backend, arch):
+    def _competing(self, backend: str, calls: Tuple[Call, ...]) -> List[str]:
+        """Kernel IDs of the Cells of a technology that auto-tune times for a call: they take it, compete without being
+        pinned (:func:`_automatic`) and load."""
+        if not calls:
+            return []
+        harness, arch, found = self.harness_of(calls[0]), calls[0].arch, []
+        for kernel_id in _of_backend(self.operator, harness, backend, arch):
             call = self.wording(kernel_id, calls)
-            if call is None:
-                continue
-            if selection is not True or (_automatic(kernel_id) and _loads(kernel_id, call.layout)):
-                yield kernel_id
-
-    def _competing(self, selection, backend: str, calls: Tuple[Call, ...]) -> List[str]:
-        """The :meth:`candidates` that auto-tune can time: a named one that does not load is left out as well."""
-        found = self.candidates(selection, backend, calls)
-        return [k for k in found if selection is True or _loads(k, self.wording(k, calls).layout)]
+            if call is not None and _automatic(kernel_id) and _loads(kernel_id, call.layout):
+                found.append(kernel_id)
+        return found
 
     def cell_backend(self, kernel_id: str) -> Type[KernelBackend]:
         """One Cell as an implementation the dispatcher can time, record and run."""
@@ -528,27 +459,17 @@ class Cells:
         return _Cell
 
     def backend(self, technology: str) -> Type[KernelBackend]:
-        """The backend of one technology: its Cells in a fixed order, then what it runs while Cells are off, the Cell
-        that :meth:`default_cell` names, a decision of the operator."""
+        """The backend of one technology: the Cell that :meth:`default_cell` names for a call, a decision of the
+        operator. Auto-tune times the other Cells of its technology beside it."""
         cells, backend_technology = self, technology
 
         class _Backend(KernelBackend):
             technology = backend_technology
 
-            @staticmethod
-            def always(**kwargs) -> Optional[Type[KernelBackend]]:
-                """What runs a call while Cells are off, or None: it competes in auto-tune whatever the switch says."""
-                kernel_id = cells.default_for(technology, kwargs)
-                return None if kernel_id is None else cells.cell_backend(kernel_id)
-
             @classmethod
             def select(cls, **kwargs) -> Optional[Type[KernelBackend]]:
-                selection = kernel_cells()
-                if selection is not None:
-                    found = next(cells.candidates(selection, technology, cells.worded(kwargs)), None)
-                    if found is not None:
-                        return cells.cell_backend(found)
-                return cls.always(**kwargs)
+                kernel_id = cells.default_for(technology, kwargs)
+                return None if kernel_id is None else cells.cell_backend(kernel_id)
 
             @classmethod
             def can_handle(cls, **kwargs) -> bool:
@@ -574,31 +495,26 @@ class Cells:
         return _Backend
 
     def tune_candidates(self, backends, pinned=False, **kwargs) -> List[Type[KernelBackend]]:
-        """What auto-tune times for a call: every implementation that takes it, once and by itself. What each backend
-        runs while Cells are off, and each Cell of :func:`tune_selection`, those of a technology without a backend
-        included. What a backend runs that is a Cell already in the race is not timed a second time; it stays when that
-        Cell is not in the race here (it cannot be loaded). ``pinned``: ``backends`` is the one backend the user
-        pinned, which competes alone and whatever its ``autotune`` flag."""
-        selection = tune_selection()
-        calls = self.worded(kwargs) if selection is not None else ()
+        """What auto-tune times for a call: every Cell that takes it and can be loaded here, once and by itself, those
+        of a technology without a backend included, and the default Cell of each backend. A default Cell that is in the
+        race already is not timed a second time; it stays when it is not in the race here (it cannot be loaded).
+        ``pinned``: ``backends`` is the one backend the user pinned, which competes alone and whatever its
+        ``autotune`` flag."""
+        calls = self.worded(kwargs)
         candidates = []
         for entry in backends.values():
             if not entry.autotune and not pinned:
                 continue
-            found = self._competing(selection, entry.impl.technology, calls)
-            always = entry.impl.always(**kwargs)
-            if always is not None and always.kernel_id(**kwargs) not in found:
-                candidates.append(always)
+            found = self._competing(entry.impl.technology, calls)
+            default = entry.impl.select(**kwargs)
+            if default is not None and default.kernel_id(**kwargs) not in found:
+                candidates.append(default)
             candidates += [self.cell_backend(kernel_id) for kernel_id in found]
         if calls and not pinned:
             registered = {entry.impl.technology for entry in backends.values()}
-            for technology in _technologies(
-                selection, self.operator, self.harness_of(calls[0]), calls[0].arch
-            ):
+            for technology in _technologies(self.operator, self.harness_of(calls[0]), calls[0].arch):
                 if technology not in registered:
-                    candidates += [
-                        self.cell_backend(k) for k in self._competing(selection, technology, calls)
-                    ]
+                    candidates += [self.cell_backend(k) for k in self._competing(technology, calls)]
         return candidates
 
     # ---- why not ----
@@ -650,7 +566,7 @@ class Cells:
         return None
 
     def why_no_default(self, technology: str, **kwargs) -> Optional[str]:
-        """Why the backend of a technology does not run a call while Cells are off, for an error message."""
+        """Why the backend of a technology does not run a call without auto-tune, for an error message."""
         calls = self.calls(**kwargs)
         found = (self.default_cell(technology, c.arch, self.harness_of(c), c.layout) for c in calls)
         found = next(filter(None, found), None)
@@ -660,30 +576,20 @@ class Cells:
 
     def why_no_cell(self, backend: str, **kwargs) -> str:
         """Why no Cell of the technology ``backend`` competes for this call when auto-tune times that backend
-        alone: one sentence for the switch, or one reason for each of its Cells."""
+        alone: one reason for each of its Cells."""
         from primus_turbo import kernels
 
-        selection = tune_selection()
-        if selection is None:
-            return (
-                "Its Kernel Cells are turned off (PRIMUS_TURBO_KERNEL_CELLS=0 or set_kernel_cells(False)), and no "
-                "other kernel of it takes the call."
-            )
-        if selection is True:
-            harnesses = self._harnesses(self.calls(**kwargs))
-            cells = [c for c in kernels.discover(operator=self.operator)[0] if c.harness in harnesses]
-        else:
-            cells = [_cell(kernel_id) for kernel_id in selection]
-        cells = [cell for cell in cells if cell.backend == backend]
+        harnesses = self._harnesses(self.calls(**kwargs))
+        found = kernels.discover(operator=self.operator)[0]
+        cells = [c for c in found if c.harness in harnesses and c.backend == backend]
         if not cells:
-            named = "" if selection is True else f" among those named ({', '.join(selection)})"
-            return f"It has no Kernel Cell for this operator{named}."
+            return "It has no Kernel Cell for this operator."
         reasons = []
         for cell in cells:
             reason = self.refusal(cell.kernel_id, **kwargs)
             if reason is None:
                 call = self.wording(cell.kernel_id, self.calls(**kwargs))
-                reason = _lacks(cell.kernel_id) if selection is True else None
+                reason = _lacks(cell.kernel_id)
                 error = None if reason else _load(cell.kernel_id, call.layout)[1]
                 reason = reason or (
                     f"it cannot be loaded: {type(error).__name__}: {error}" if error else None
@@ -717,8 +623,8 @@ _KINDS = 4096  # kinds of call whose choice a dispatcher keeps; a process with m
 
 
 class CellDispatcher(AutoKernelDispatcher):
-    """A dispatcher whose backends are made by ``Cells.backend``. Auto-tune times every implementation that takes a
-    call, the Kernel Cells included (:func:`tune_selection`), and with a backend pinned that backend's alone. A
+    """A dispatcher whose backends are made by ``Cells.backend``. Auto-tune times every Cell that takes a call, and
+    with a backend pinned those of that backend alone. A
     subclass sets ``_cells``, ``_backends`` and, to keep the winners on disk, ``_store`` and ``_signature``. Its
     ``make_key`` holds everything that decides which implementation can run a call and how the call is worded: a
     choice is kept by it (:meth:`dispatch`)."""
@@ -818,7 +724,7 @@ class CellDispatcher(AutoKernelDispatcher):
     def _call_kind(
         cls, default: BackendChoice, user: Optional[BackendChoice], request: dict
     ) -> Optional[tuple]:
-        """What the choice of a call is kept by: ``make_key``, and what the user set (a pin, the Cells switched on,
+        """What the choice of a call is kept by: ``make_key``, and what the user set (a pin,
         ``PRIMUS_TURBO_STRICT_DISPATCH``, which makes a fallback an error). None, nothing kept, with auto-tune on and
         while a graph is compiled."""
         if default.auto_tune or (user is not None and user.auto_tune):
@@ -832,7 +738,6 @@ class CellDispatcher(AutoKernelDispatcher):
             default.backend,
             pinned,
             strict,
-            kernel_cells(),
             meta if meta is not None else cls.make_key(**request),
         )
 

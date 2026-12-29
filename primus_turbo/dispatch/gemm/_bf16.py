@@ -162,15 +162,13 @@ class _GEMMCells(GEMMCells):
 CELLS = _GEMMCells()
 
 
-# ---- the backends: each runs the Kernel Cells of its technology, hipBLASLt's included ----
+# ---- the backends: each runs the Cell that policies/<arch>.py names for it, and auto-tune times the others ----
 
 _GEMM_BACKENDS = {
-    # Outside auto-tune, Cells are off unless PRIMUS_TURBO_KERNEL_CELLS turns them on; a backend then runs the Cell that
-    # policies/<arch>.py names for it (see dispatch/_cells.py).
     BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt")),
     BackendType.TRITON: BackendEntry(CELLS.backend("triton")),
     BackendType.FLYDSL: BackendEntry(CELLS.backend("flydsl")),
-    # Cells only: with neither auto-tune nor the switch it handles nothing. Last: the fallback order above is unchanged.
+    # no default Cell: without auto-tune it handles nothing. Last: the fallback order above is unchanged.
     BackendType.HIPKITTENS: BackendEntry(CELLS.backend("hipkittens")),
 }
 
@@ -218,8 +216,7 @@ def _signature(
 
 
 class GEMMKernelDispatcher(CellDispatcher):
-    """The bf16 / fp16 / fp32 GEMM. Auto-tune times every implementation that takes a call, the Kernel
-    Cells included (``_dispatch_cells.tune_selection``), keeps the winner in this process and in the tuning
+    """The bf16 / fp16 / fp32 GEMM. Auto-tune times every Kernel Cell that takes a call, keeps the winner in this process and in the tuning
     file (``tune_store``, ``PRIMUS_TURBO_AUTOTUNE_CACHE``), and with a backend pinned times that
     backend's implementations alone."""
 

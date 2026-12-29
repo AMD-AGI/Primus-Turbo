@@ -37,11 +37,11 @@ M, N, K = 512, 1024, 256
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
-    for name in ("PRIMUS_TURBO_KERNEL_CELLS", "PRIMUS_TURBO_AUTO_TUNE", "PRIMUS_TURBO_GEMM_BACKEND"):
+    for name in ("PRIMUS_TURBO_AUTO_TUNE", "PRIMUS_TURBO_GEMM_BACKEND"):
         monkeypatch.delenv(name, raising=False)
 
     def reset():
-        dispatch_cells.set_kernel_cells(None)
+        dispatch_cells.forget_cells()
         GlobalBackendManager.reset()
         reset_dispatch_report()
 
@@ -72,7 +72,7 @@ def ran(monkeypatch):
         finally:
             timing.pop()
 
-    @functools.lru_cache(maxsize=None)  # set_kernel_cells clears it
+    @functools.lru_cache(maxsize=None)  # forget_cells clears it
     def watched_entry(kernel_id, layout):
         return watched(kernel_id, entry(kernel_id, layout))
 

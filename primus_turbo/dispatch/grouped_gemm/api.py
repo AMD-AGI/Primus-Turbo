@@ -27,7 +27,7 @@ from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBacken
 from primus_turbo.common.device import arch_of
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
 from primus_turbo.dispatch import _tune_store as tune_store
-from primus_turbo.dispatch._cells import CellDispatcher, cell_of, kernel_cells
+from primus_turbo.dispatch._cells import CellDispatcher, cell_of
 from primus_turbo.dispatch._select import (
     AutoKernelDispatcher,
     BackendEntry,
@@ -257,7 +257,7 @@ def _may_change(pinned: BackendChoice | None) -> bool:
         return True
     if pinned.kernel is not None:
         return False
-    return pinned.backend is None or GlobalBackendManager.auto_tune_enabled() or kernel_cells() is not None
+    return pinned.backend is None or GlobalBackendManager.auto_tune_enabled()
 
 
 def group_offs_from_lens(group_lens: torch.Tensor) -> torch.Tensor:

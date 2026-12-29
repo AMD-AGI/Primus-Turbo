@@ -38,15 +38,14 @@ M, N, K = 512, 1024, 256
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
-    monkeypatch.delenv("PRIMUS_TURBO_KERNEL_CELLS", raising=False)
     monkeypatch.delenv("PRIMUS_TURBO_AUTO_TUNE", raising=False)
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     GlobalBackendManager.reset()
     reset_dispatch_report()
     torch.cuda.set_device(0)
     yield
     torch.cuda.set_device(0)
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     GlobalBackendManager.reset()
     reset_dispatch_report()
 

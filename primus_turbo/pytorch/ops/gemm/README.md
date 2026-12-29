@@ -85,9 +85,9 @@ The pinned Kernel Cell gemm/gfx950/bf16_nt_hipkittens cannot handle this call: i
 
 What the dense GEMM's dispatch adds to those rules is small:
 
-- **The defaults** are in `dispatch/gemm/policies/<arch>.py`, data only: per contract the backend that runs it, the Cell that a backend
-  without a kernel of its own runs (TRITON its four Triton Cells, FLYDSL on gfx1250 its two, TURBO on gfx950 its MXFP8
-  Cell) and whether it runs it above the shapes its manifest claims (`any_shape`), and the contracts with one kernel.
+- **The defaults** are in `dispatch/gemm/policies/<arch>.py`, data only: per contract the backend that runs it, the
+  Cell each backend runs (hipBLASLt and CK their libraries' Cells, TRITON its four Triton Cells, FLYDSL on gfx1250 its
+  two, TURBO on gfx950 its MXFP8 Cell) and whether it runs it above the shapes its manifest claims (`any_shape`), and the contracts with one kernel.
   bf16, fp16 and fp32 run hipBLASLt. FP8 follows the scales: hipBLASLt for one per tensor and for MXFP8, Triton per row
   and per block. gfx1250 has one MXFP8 kernel, a FlyDSL Cell. A new architecture without a file
   has the common backends and no default Cell.
@@ -110,7 +110,7 @@ a user sees of it is in [`docs/operators/gemm.md`](../../../../docs/operators/ge
 **Without auto-tune a call is checked once per kind**, in the dense and the grouped GEMMs alike.
 `CellDispatcher.dispatch` keeps the `Choice` of the first call of a kind, and what its Cell was given, in the
 dispatcher's `_chosen`, keyed by the default, the user's pin,
-`PRIMUS_TURBO_STRICT_DISPATCH`, the Cell switch and the dispatcher's `make_key`, which holds everything that decides
+`PRIMUS_TURBO_STRICT_DISPATCH` and the dispatcher's `make_key`, which holds everything that decides
 which implementation can run a call. In the dense GEMMs that key is the call's request metadata
 (`CellDispatcher.request_meta`: of each tensor its shape, dtype, strides, the alignment of its data and its GPU, and the
 other arguments), worked out once per call: the words of the call are a function of that metadata alone and are kept
@@ -121,9 +121,8 @@ where that does not take it, and then handed to one kernel once. A failure after
 another kernel, whatever the exception says about what was written. A Cell that refuses a call whose result the
 dispatch allocates (`CellRefused`) has the entry dropped and the call checked in full and run again: the refused run
 wrote nothing of the caller's. Under auto-tune, a Cell that refuses a call its contract accepts is reported as a
-contract error, apart from the slow candidates. `GlobalBackendManager.reset()` and
-`set_kernel_cells()` empty `_chosen`, and so does a process that has kept 4096 kinds; auto-tune keeps its winners
-itself and does not use it.
+contract error, apart from the slow candidates. `GlobalBackendManager.reset()` empties `_chosen`, and so does a
+process that has kept 4096 kinds; auto-tune keeps its winners itself and does not use it.
 
 **Adding into an output** (`gemm_add`, and its FP8 counterpart) is a request of its own: `out` and
 `inplace_add_to_out` are part of it and of the tuning key. Candidates are timed on a scratch buffer, and the one that is

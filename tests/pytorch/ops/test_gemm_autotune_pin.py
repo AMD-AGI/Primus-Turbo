@@ -5,7 +5,7 @@
 ###############################################################################
 
 """A pinned backend with auto-tune on, through the public GEMM: the Kernel Cells of that backend decide whether it takes a
-call, without ``PRIMUS_TURBO_KERNEL_CELLS``. On gfx950 two backends take a bf16 GEMM through a Cell only."""
+call. On gfx950 two backends take a bf16 GEMM through a Cell only."""
 
 import gc
 import json
@@ -44,13 +44,12 @@ CELL_ONLY = [
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
-    monkeypatch.delenv("PRIMUS_TURBO_KERNEL_CELLS", raising=False)
     monkeypatch.delenv("PRIMUS_TURBO_AUTO_TUNE", raising=False)
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     GlobalBackendManager.reset()
     reset_dispatch_report()
     yield
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     GlobalBackendManager.reset()
     reset_dispatch_report()
     gc.collect()  # a graph that is garbage ends the process when it is collected while another one is captured
@@ -181,31 +180,11 @@ def test_a_cell_that_is_not_built_is_named_as_the_reason(ran, monkeypatch):
     from primus_turbo import kernels
 
     monkeypatch.setattr(kernels, "available", lambda cell: False)
-    dispatch_cells.set_kernel_cells(None)  # forget the candidates found so far
+    dispatch_cells.forget_cells()  # forget the candidates found so far
     pin(BackendType.HIPKITTENS)
     said = refused(ValueError, *operands(), trans_b=True)
     assert f"{HIPKITTENS}: its native code is not built for its current source" in said
     assert ran == []
-
-
-@gfx950
-def test_the_switch_and_the_list_keep_their_meaning(ran, monkeypatch):
-    a, b = operands()
-    pin(BackendType.HIPKITTENS)
-    monkeypatch.setenv("PRIMUS_TURBO_KERNEL_CELLS", "0")
-    GlobalBackendManager.reset()
-    dispatch_cells.set_kernel_cells(None)
-    pin(BackendType.HIPKITTENS)
-    assert "Its Kernel Cells are turned off" in refused(ValueError, a, b, trans_b=True)
-    dispatch_cells.set_kernel_cells(False)
-    assert "Its Kernel Cells are turned off" in refused(ValueError, a, b, trans_b=True)
-    dispatch_cells.set_kernel_cells([FLYDSL])
-    said = refused(ValueError, a, b, trans_b=True)
-    assert f"It has no Kernel Cell for this operator among those named ({FLYDSL})" in said
-    assert ran == [] and records() == []
-    dispatch_cells.set_kernel_cells([HIPKITTENS])
-    close(turbo.ops.gemm(a, b, trans_b=True), a.double() @ b.double().T)
-    assert set(ran) == {HIPKITTENS}
 
 
 @pytest.mark.parametrize("backend, kernel", CELL_ONLY[:1])

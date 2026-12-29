@@ -203,7 +203,7 @@ def test_a_call_is_checked_once_per_kind(monkeypatch):
     if policies.cell(here, "flydsl", "grouped_gemm", "NT") is None:
         pytest.skip("the grouped GEMM runs no Cell by default on this GPU")
     GlobalBackendManager.reset()
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     reset_dispatch_report()
     worded, real = [], dispatch.GROUPED_M.calls
     monkeypatch.setattr(dispatch.GROUPED_M, "calls", lambda **kw: worded.append(1) or real(**kw))

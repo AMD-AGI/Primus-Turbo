@@ -396,7 +396,7 @@ KITTENS = BackendChoice(backend=BackendType.HIPKITTENS)
 
 @pytest.fixture
 def cell_only(monkeypatch):
-    """HIPKITTENS without a kernel of its own (``can_handle`` is False, as while Cells are not turned on), and its Cell,
+    """HIPKITTENS without a kernel of its own (``can_handle`` is False, as without a default Cell), and its Cell,
     the slowest candidate of all. Returns what runs, by kernel ID, timings included."""
 
     class Existing(KernelBackend):

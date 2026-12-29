@@ -386,6 +386,11 @@ The entries after this section are of `main`; the operators of the branch are in
   a setting a backend runs its default Cell, as it did.
 - Fixed: the dummy weight gradient that `gemm_fp8` returns when the gradient went into `main_grad` had the dtype of the
   GEMM's output instead of the weight's, so autograd cast it into a copy of the weight's size.
+- `PRIMUS_TURBO_KERNEL_CELLS` and `set_kernel_cells` are gone: what ran with the variable unset is what runs. Without
+  auto-tune a backend runs the Cell that `policies/<arch>.py` names for the call, auto-tune times every Cell that takes
+  it and can be loaded here, and any other Cell runs when it is pinned by its kernel ID. `1` (a backend preferred the
+  narrowest Cell of its technology), `0` (auto-tune timed the default Cells alone) and a list of kernel IDs have no
+  replacement. Tests that change the Cells under a running process call `primus_turbo.dispatch._cells.forget_cells()`.
 
 ### New features
 

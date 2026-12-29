@@ -120,7 +120,6 @@ To choose, use an environment variable or code; code wins.
 | let every shape find its fastest kernel, and keep it on disk (`gemm`) | `PRIMUS_TURBO_AUTO_TUNE=1` (every operator), or `PRIMUS_TURBO_GEMM_BACKEND=autotune` | `set_auto_tune(True)`, or `set_gemm_backend(auto_tune=True)` |
 | pin a backend | `PRIMUS_TURBO_GEMM_BACKEND=BF16:TRITON,FP8:CK` | `set_gemm_backend(BackendType.TRITON, PrecisionType.BF16_FP16_FP32)` |
 | pin one kernel (`gemm`, `gemm_fp8`) | `PRIMUS_TURBO_GEMM_BACKEND=BF16:gemm/gfx950/bf16_persistent_triton` | `set_gemm_backend(kernel="gemm/gfx950/bf16_persistent_triton", precision=...)` |
-| let the backends run [these kernels](#kernels-you-can-pin) (`gemm`, `gemm_fp8`; auto-tune times them anyway) | `PRIMUS_TURBO_KERNEL_CELLS=1`, or a list of kernel IDs | `primus_turbo.dispatch._cells.set_kernel_cells(True)` |
 
 ```python
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager, PrecisionType, dispatch_report
@@ -133,7 +132,7 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
 
 - **A pin is strict.** A call the pinned backend or kernel does not take raises; nothing else runs
   in its place. With auto-tune on, a pinned backend of `gemm` takes every call that one of its
-  [kernels](#kernels-you-can-pin) or its own kernel takes, and the error gives the reason for each.
+  [kernels](#kernels-you-can-pin) takes, and the error gives the reason for each.
 - **A pin also covers the backward**, which has other layouts: with `trans_b=True` the forward is NT,
   the gradient of `a` NN and that of `b` TN. A kernel for NT only, such as
   `gemm/gfx950/bf16_nt_hipkittens`, can therefore be pinned for a forward but not for a training
@@ -157,12 +156,11 @@ GlobalBackendManager.reset()  # back to the defaults, and forget what auto-tune 
 
 | Operator | Backends |
 |---|---|
-| `gemm` | HIPBLASLT, TRITON (no FP32), FLYDSL (NT; on gfx950 with auto-tune or `PRIMUS_TURBO_KERNEL_CELLS`), HIPKITTENS (gfx950, NT; likewise, or pinned by its kernel ID) |
+| `gemm` | HIPBLASLT, TRITON (no FP32), FLYDSL (NT; on gfx950 with auto-tune only), HIPKITTENS (gfx950, NT; likewise) |
 | `gemm_fp8` | HIPBLASLT (`TENSORWISE`; MXFP8 on gfx950), CK (not MXFP8, not gfx1250), TRITON (not MXFP8), TURBO (MXFP8, gfx950), FLYDSL (MXFP8, gfx1250) |
 
-With `PRIMUS_TURBO_KERNEL_CELLS=1` a backend prefers its kernels from
-[the list below](#kernels-you-can-pin), and FLYDSL also serves NT BF16 / FP16 on gfx950. It changes
-`gemm` and `gemm_fp8`, and not their fused gradient accumulation.
+Without auto-tune a backend runs the one kernel that is its default for the call on this GPU; the other kernels of
+[the list below](#kernels-you-can-pin) run when auto-tune chooses them or when they are pinned by their kernel ID.
 
 ### Auto-tune of `gemm`
 
@@ -176,8 +174,7 @@ GlobalBackendManager.set_auto_tune(True)        # or PRIMUS_TURBO_AUTO_TUNE=1
 The first call of each signature times every implementation that takes it, each by itself:
 hipBLASLt (`gemm/generic/bf16_hipblaslt`), the Triton kernel, and every kernel of
 [the list below](#kernels-you-can-pin) that can be loaded here, shape-specialized ones included. The
-`results.jsonl` of a kernel is its author's data and is not read. No other setting is needed;
-`PRIMUS_TURBO_KERNEL_CELLS=0` or `set_kernel_cells(False)` leaves those kernels out. The fastest
+`results.jsonl` of a kernel is its author's data and is not read. No other setting is needed. The fastest
 runs. Its kernel ID is kept in the process and written to a file, where a later process with the
 same Primus-Turbo commit, GPU model and libraries finds it without timing anything:
 

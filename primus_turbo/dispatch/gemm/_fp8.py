@@ -316,8 +316,7 @@ class GEMMFP8KernelDispatcher(CellDispatcher):
     keeps the winner in this process, and with a backend pinned times that backend's implementations alone."""
 
     _cells = CELLS
-    # Each backend offers the Kernel Cells of its technology before its own kernel, as in _bf16.py. TURBO is the
-    # hand-tuned HIP Cells, and like TRITON and FLYDSL it is Cells only.
+    # each runs the Cell that policies/<arch>.py names for it, as in _bf16.py; TURBO is the hand-tuned HIP Cells
     _backends = {
         BackendType.TURBO: BackendEntry(CELLS.backend("hip")),
         BackendType.HIPBLASLT: BackendEntry(CELLS.backend("hipblaslt")),

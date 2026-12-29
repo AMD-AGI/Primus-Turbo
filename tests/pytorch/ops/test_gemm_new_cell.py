@@ -163,7 +163,7 @@ def run(a, b, out):
 def _python(root, *args):
     env = dict(os.environ, PYTHONPATH=f"{root}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
     env["PRIMUS_TURBO_AUTOTUNE_CACHE"] = str(root / "tuned")
-    for name in ("PRIMUS_TURBO_KERNEL_CELLS", "PRIMUS_TURBO_GEMM_BACKEND", "PRIMUS_TURBO_AUTO_TUNE"):
+    for name in ("PRIMUS_TURBO_GEMM_BACKEND", "PRIMUS_TURBO_AUTO_TUNE"):
         env.pop(name, None)
     run = subprocess.run([sys.executable, *args], cwd=root, env=env, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr[-4000:]

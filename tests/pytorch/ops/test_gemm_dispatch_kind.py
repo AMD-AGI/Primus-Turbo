@@ -32,11 +32,11 @@ BF16 = PrecisionType.BF16_FP16_FP32
 @pytest.fixture(autouse=True)
 def clean():
     GlobalBackendManager.reset()
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     reset_dispatch_report()
     yield
     GlobalBackendManager.reset()
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     reset_dispatch_report()
 
 
@@ -179,7 +179,7 @@ def test_auto_tune_keeps_its_own_winners(monkeypatch):
     GlobalBackendManager.set_gemm_backend(BackendType.TRITON, BF16)
     dispatch.gemm(a, False, b, True, torch.bfloat16)
     assert len(bf16.GEMMKernelDispatcher._chosen) == 1
-    dispatch_cells.set_kernel_cells(True)  # the switch of the Cells clears it too
+    dispatch_cells.forget_cells()  # and so does forgetting the Cells
     assert not bf16.GEMMKernelDispatcher._chosen
 
 

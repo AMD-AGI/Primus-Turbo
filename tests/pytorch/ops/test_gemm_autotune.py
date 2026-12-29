@@ -46,13 +46,12 @@ _CHECKOUT = Path(__file__).resolve().parents[3]
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
-    monkeypatch.delenv("PRIMUS_TURBO_KERNEL_CELLS", raising=False)
     monkeypatch.delenv("PRIMUS_TURBO_AUTO_TUNE", raising=False)
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     GlobalBackendManager.reset()
     reset_dispatch_report()
     yield
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     GlobalBackendManager.reset()
     reset_dispatch_report()
 
@@ -166,7 +165,7 @@ def test_a_pinned_cell_that_cannot_be_loaded_raises(monkeypatch, timings):
 
 
 def test_auto_tune_alone_times_the_cells_and_keeps_the_winner(timings):
-    """Without PRIMUS_TURBO_KERNEL_CELLS: the Cells that take the call compete with hipBLASLt."""
+    """The Cells that take the call compete with hipBLASLt."""
     GlobalBackendManager.set_auto_tune(True)
     a, b = operands(512, 1024, 256)
     close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
@@ -255,17 +254,6 @@ def test_a_pinned_backend_tunes_its_own_implementations_only(timings):
     assert (row["source"], row["backend"], row["kernel"]) == ("user", "TRITON", record["winner"])
 
 
-def test_cells_turned_off_are_not_timed(timings):
-    dispatch_cells.set_kernel_cells(False)
-    GlobalBackendManager.set_auto_tune(True)
-    a, b = operands(512, 1024, 256)
-    close(turbo.ops.gemm(a, b, trans_b=True), reference(a, b))
-    assert set(timings) == {
-        "gemm/generic/bf16_hipblaslt",
-        TRITON,
-    }  # the Triton backend's own kernel is its Cell
-
-
 # ---- Cells that specialize, with a timer the test controls ----
 
 WIDE, NARROW = "gemm/gfx950/fake_bf16_wide_triton", "gemm/gfx950/fake_bf16_narrow_triton"
@@ -280,7 +268,7 @@ def two_triton_cells(monkeypatch):
         NARROW: [{"m": [1, 1024], "n": [1, 16384], "k": [1, 16384]}],
     }
 
-    @functools.lru_cache(maxsize=None)  # set_kernel_cells clears it
+    @functools.lru_cache(maxsize=None)  # forget_cells clears it
     def cell(kernel_id):
         if kernel_id not in fake:
             return real_cell(kernel_id)
@@ -301,17 +289,17 @@ def two_triton_cells(monkeypatch):
             covers=lambda s: all(lo <= s[f] <= hi for f, (lo, hi) in shapes[0].items()),
         )
 
-    @functools.lru_cache(maxsize=None)  # set_kernel_cells clears it
+    @functools.lru_cache(maxsize=None)  # forget_cells clears it
     def load(kernel_id, layout):
         if kernel_id not in fake:
             return real_load(kernel_id, layout)
         return (lambda a, b, out: out.copy_(a @ b.T)), None
 
-    @functools.lru_cache(maxsize=None)  # set_kernel_cells clears it
-    def of_backend(selection, operator, harness, backend, arch):
+    @functools.lru_cache(maxsize=None)  # forget_cells clears it
+    def of_backend(operator, harness, backend, arch):
         return (NARROW, WIDE) if backend == "triton" else ()
 
-    @functools.lru_cache(maxsize=None)  # set_kernel_cells clears it
+    @functools.lru_cache(maxsize=None)  # forget_cells clears it
     def supported(kernel_id, call):
         if kernel_id not in fake:
             return real_supported(kernel_id, call)

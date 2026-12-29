@@ -37,7 +37,7 @@ class _Turbo(KernelBackend):
         return CELL
 
     @classmethod
-    def always(cls, **kwargs):
+    def select(cls, **kwargs):
         return cls
 
 
@@ -55,13 +55,13 @@ def build(monkeypatch):
     monkeypatch.setattr(kernels, "entry", entry)
     cell = SimpleNamespace(backend="hip", harness="gemm_mxfp8")
     monkeypatch.setattr(dispatch_cells, "_cell", lambda k: SimpleNamespace(kernel_id=k, **vars(cell)))
-    monkeypatch.setattr(dispatch_cells, "_of_backend", lambda *a: (CELL,) if a[3] == "hip" else ())
+    monkeypatch.setattr(dispatch_cells, "_of_backend", lambda *a: (CELL,) if a[2] == "hip" else ())
     monkeypatch.setattr(dispatch_cells, "_technologies", lambda *a: ("hip",))
     monkeypatch.setattr(dispatch_cells, "_supported", lambda kernel_id, call: True)
     monkeypatch.setattr(dispatch_cells, "_automatic", lambda kernel_id: True)
-    dispatch_cells.set_kernel_cells(True)
+    dispatch_cells.forget_cells()
     yield state, asked
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
 
 
 def test_a_cell_that_does_not_load_is_tried_once(build):
@@ -70,7 +70,7 @@ def test_a_cell_that_does_not_load_is_tried_once(build):
     with pytest.raises(RuntimeError, match="the build failed"):  # where it was to run, the error
         dispatch_cells._entry(CELL, "NT")
     assert asked == ["NT"]
-    dispatch_cells.set_kernel_cells(True)  # forgets it
+    dispatch_cells.forget_cells()
     state["fails"] = False
     assert dispatch_cells._loads(CELL, "NT") and asked == ["NT", "NT"]
 
@@ -80,7 +80,7 @@ def test_the_backend_runs_its_own_kernel_when_the_cell_does_not_load(build):
     words, backends = _Words(), {"TURBO": BackendEntry(_Turbo)}
     assert words.tune_candidates(backends) == [_Turbo]
     assert words.tune_candidates(backends) == [_Turbo] and asked == ["NT"]
-    dispatch_cells.set_kernel_cells(True)
+    dispatch_cells.forget_cells()
     state["fails"] = False
     found = words.tune_candidates(backends)  # the Cell competes, and the same kernel is not timed twice
     assert len(found) == 1 and found[0] is not _Turbo and found[0].kernel == CELL

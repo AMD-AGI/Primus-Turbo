@@ -34,13 +34,12 @@ BF16 = PrecisionType.BF16_FP16_FP32
 
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
-    monkeypatch.delenv("PRIMUS_TURBO_KERNEL_CELLS", raising=False)
     monkeypatch.delenv("PRIMUS_TURBO_AUTO_TUNE", raising=False)
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     GlobalBackendManager.reset()
     reset_dispatch_report()
     yield
-    dispatch_cells.set_kernel_cells(None)
+    dispatch_cells.forget_cells()
     GlobalBackendManager.reset()
     reset_dispatch_report()
     gc.collect()  # a graph that is garbage ends the process when it is collected while another one is captured
