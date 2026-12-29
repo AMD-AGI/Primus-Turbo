@@ -245,6 +245,54 @@ def pick_config(M: int, N: int, K: int, beta1: bool = False) -> MXGemmConfig:
 _GROUPED_M_C22 = frozenset({(8192, 4096), (4096, 4096)})
 
 
+# Bits of the final MiniMax-M3 / Kimi K3.1 Pro configs below that the rest of this table does not use, under
+# their development names (the kernel defines and documents each where it reads it). Several are specialized to
+# the measured shapes (SCHED_MM31_RING4, SCHED_K24_CONST, the SCHED_KQ* bits): the kernel clears them elsewhere.
+SCHED_EPI_HOLD = 1 << 29
+SCHED_NP_NT_STORES = 1 << 6
+SCHED_OPERAND_REUSE = 1 << 15
+SCHED_XDL_LOCK = SCHED_NO_XDL_ARB_STALL
+SCHED_WA_TINY = 1 << 26
+SCHED_WC_LIGHT = 1 << 33
+SCHED_PB_NEAR = 1 << 35
+SCHED_WA_QUAD = 1 << 47
+SCHED_WR_SEED = 1 << 49
+SCHED_PB_DIMS__PTR = 1 << 50
+SCHED_WC_ROW = 1 << 53
+SCHED_PB_SYNC1 = 1 << 55
+SCHED_R21F_68 = 1 << 68
+SCHED_R21W_PIN = 1 << 75
+SCHED_RV_SPLIT = 1 << 83
+SCHED_R22C_M121 = 1 << 121
+SCHED_R22C_124 = 1 << 124
+SCHED_R22B_132 = 1 << 132
+SCHED_R23_137 = 1 << 137
+SCHED_R23_170 = 1 << 170
+SCHED_K24_CONST = 1 << 196
+SCHED_KQ25_MAP = 1 << 203
+SCHED_KQ27_PINW = 1 << 207
+SCHED_KQ31_FULL = 1 << 226
+SCHED_MM31_RING4 = 1 << 242
+SCHED_KQ31_WRAP5 = 1 << 273
+SCHED_KQ31_ROW3 = 1 << 323
+SCHED_KQ31_C0_376_28 = 1 << 376
+SCHED_XA = 1 << 720
+SCHED_XA_NF = 1 << 721
+SCHED_XQ = 1 << 722
+SCHED_XG = 1 << 723
+SCHED_PL2 = 1 << 727
+SCHED_PL4 = 1 << 729
+SCHED_KTS = 1 << 731
+SCHED_RN = 1 << 735
+# (host side) compile the call with LLVM's XNACK codegen off, as Kimi K3.1 Pro's configs were measured; the
+# kernel takes this bit out of the sched word before the kernel key
+SCHED_XNACK_OFF_CODEGEN = 1 << 1000
+
+
+def _bits(*positions):
+    return sum(1 << p for p in positions)
+
+
 def _or(c, bits):
     return c._replace(sched=c.sched | bits)
 
@@ -354,33 +402,786 @@ _W4_LONG = _or(_W4_C44, _LONG | _WG_ALL | _WG_DEF | SCHED_Q1_SIGNAL)
 _W4_LONG_FC1 = _or(_W4_LONG, SCHED_CARRY_DECODE | SCHED_EPI_DECODE)
 _VK = SCHED_VK384 | SCHED_VK384_LATE | SCHED_STATIC_SLOTS | SCHED_NT_STORES | SCHED_PIN_LOADS
 _W384 = C(256, 384, 3, 1, 4, 4, persist=True, epi_priv=True, sched=_VK | _WG_ALL | SCHED_NO_XDL_ARB_STALL)
+# The tuned entries for MiniMax-M3 and Kimi K3.1 Pro (this table and _GROUPED_EXACT); the named configs above
+# are the entries they replaced, kept for reference.
 _GROUPED_TABLE: dict = {
     # Kimi K3.1 Pro: fc1 fwd
-    (GROUPED_M, 6144, 3584): [(384, _R192), (768, _R320), (1536, _R320_C44), (_ANY_ROWS, _S320)],
-    (GROUPED_M, 3584, 6144): [(384, _R320_C18), (768, _R320_NF), (1536, _R320_C44)],  # fc1 dgrad
-    (GROUPED_M, 3584, 3072): [(384, _R320_C18), (768, _R320), (1536, _R320_C44)],  # fc2 fwd
-    (GROUPED_M, 3072, 3584): [(384, _R320_C18), (768, _R320), (1536, _R320_C44)],  # fc2 dgrad
-    (VARIABLE_K, 6144, 3584): [(512, _W293_FC1), (768, _W3_NT_P), (_ANY_ROWS, _W4_C42)],  # fc1 wgrad
-    (VARIABLE_K, 3584, 3072): [(512, _W293_FC2), (1536, _W3_C24_NT_P), (_ANY_ROWS, _W3_C24)],  # fc2 wgrad
+    (GROUPED_M, 6144, 3584): [
+        (
+            384,
+            C(
+                192,
+                256,
+                4,
+                1,
+                2,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 9, 11, 12, 13, 46, 1000),
+            ),
+        ),
+        (
+            768,
+            C(
+                320,
+                256,
+                3,
+                1,
+                2,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 10, 46, 1000),
+            ),
+        ),
+        (
+            1536,
+            C(
+                320,
+                256,
+                3,
+                1,
+                4,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 10, 12, 13, 46, 1000),
+            ),
+        ),
+        (_ANY_ROWS, C(320, 256, 3, 1, 2, 4, persist=True, epi_priv=True, sched=_bits(7, 10, 46, 1000))),
+    ],
+    # fc1 dgrad
+    (GROUPED_M, 3584, 6144): [
+        (
+            384,
+            C(
+                320,
+                256,
+                3,
+                1,
+                1,
+                8,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 10, 46, 1000),
+            ),
+        ),
+        (
+            768,
+            C(
+                320,
+                256,
+                3,
+                1,
+                2,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 10, 24, 46, 1000),
+            ),
+        ),
+        (
+            1536,
+            C(
+                320,
+                256,
+                3,
+                1,
+                4,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 10, 12, 13, 46, 1000),
+            ),
+        ),
+    ],
+    # fc2 fwd
+    (GROUPED_M, 3584, 3072): [
+        (
+            384,
+            C(
+                320,
+                256,
+                3,
+                1,
+                1,
+                8,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 10, 46, 1000),
+            ),
+        ),
+        (
+            768,
+            C(
+                320,
+                256,
+                3,
+                1,
+                2,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 10, 46, 1000),
+            ),
+        ),
+        (
+            1536,
+            C(
+                320,
+                256,
+                3,
+                1,
+                4,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 10, 12, 13, 46, 1000),
+            ),
+        ),
+    ],
+    # fc2 dgrad
+    (GROUPED_M, 3072, 3584): [
+        (
+            384,
+            C(
+                320,
+                256,
+                3,
+                1,
+                1,
+                8,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 10, 46, 1000),
+            ),
+        ),
+        (
+            768,
+            C(
+                320,
+                256,
+                3,
+                1,
+                2,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 10, 46, 1000),
+            ),
+        ),
+        (
+            1536,
+            C(
+                320,
+                256,
+                3,
+                1,
+                4,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 10, 12, 13, 46, 1000),
+            ),
+        ),
+    ],
+    # fc1 wgrad
+    (VARIABLE_K, 6144, 3584): [
+        (
+            512,
+            C(
+                256,
+                256,
+                3,
+                1,
+                2,
+                2,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(16, 17, 18, 20, 21, 27, 28, 46, 720, 721, 1000),
+            ),
+        ),
+        (
+            768,
+            C(
+                256,
+                256,
+                3,
+                1,
+                2,
+                2,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 14, 16, 17, 18, 21, 28, 46, 1000),
+            ),
+        ),
+        (
+            1536,
+            C(
+                256,
+                256,
+                4,
+                1,
+                4,
+                2,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 14, 21, 46, 1000),
+            ),
+        ),
+        (
+            _ANY_ROWS,
+            C(256, 256, 4, 1, 4, 2, persist=True, epi_priv=True, refill_next=True, sched=_bits(8, 46, 1000)),
+        ),
+    ],
+    # fc2 wgrad
+    (VARIABLE_K, 3584, 3072): [
+        (
+            512,
+            C(
+                256,
+                256,
+                3,
+                1,
+                2,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(16, 17, 18, 19, 21, 22, 28, 46, 720, 721, 1000),
+            ),
+        ),
+        (
+            1536,
+            C(
+                256,
+                256,
+                3,
+                1,
+                2,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 14, 16, 17, 18, 21, 28, 46, 1000),
+            ),
+        ),
+        (
+            _ANY_ROWS,
+            C(
+                256,
+                256,
+                3,
+                1,
+                2,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(8, 16, 17, 18, 46, 1000),
+            ),
+        ),
+    ],
     # MiniMax-M3: fc1 fwd and dgrad
     (GROUPED_M, 6144, 6144): [
-        (768, _or(_T384_P, _P384_FC1)),
-        (1536, _or(_T384_P_C44, _P384_FC1 | SCHED_P384_SNAKE)),
-        (3072, _or(_T384_P_C44, _P384_FC1 | SCHED_B384_EARLY_SIGNAL)),
+        (
+            768,
+            C(
+                256,
+                384,
+                3,
+                1,
+                2,
+                4,
+                persist=True,
+                sched=_bits(27, 34, 36, 39, 40, 44, 46, 51, 52, 54, 57, 60, 61, 727),
+            ),
+        ),
+        (
+            1536,
+            C(
+                256,
+                384,
+                3,
+                1,
+                4,
+                4,
+                persist=True,
+                sched=_bits(12, 13, 27, 34, 36, 40, 44, 46, 51, 52, 54, 57, 58, 60, 61, 68, 121, 727),
+            ),
+        ),
+        (
+            3072,
+            C(
+                256,
+                384,
+                3,
+                1,
+                4,
+                4,
+                persist=True,
+                sched=_bits(12, 13, 27, 34, 39, 40, 44, 46, 51, 52, 54, 55, 57, 60, 61, 723, 727),
+            ),
+        ),
     ],
-    (GROUPED_M, 6144, 3072): [  # fc2 fwd
-        (768, _or(_T384_TDM, _STEP384)),
-        (1536, _or(_T384_P_C44, _P384_FC2)),
-        (3072, _or(_T384_P_C44, _P384_FC2 | SCHED_SB1_SEED)),
+    # fc2 fwd
+    (GROUPED_M, 6144, 3072): [
+        (
+            768,
+            C(
+                256,
+                384,
+                3,
+                1,
+                2,
+                4,
+                persist=True,
+                sched=_bits(27, 34, 39, 40, 44, 46, 51, 52, 54, 57, 60, 61, 727, 729, 735),
+            ),
+        ),
+        (
+            1536,
+            C(
+                256,
+                384,
+                3,
+                1,
+                4,
+                4,
+                persist=True,
+                sched=_bits(12, 13, 27, 34, 35, 36, 40, 44, 46, 51, 54, 57, 60, 61, 137, 727, 735),
+            ),
+        ),
+        (
+            3072,
+            C(
+                256,
+                384,
+                3,
+                1,
+                4,
+                4,
+                persist=True,
+                sched=_bits(12, 13, 27, 34, 36, 39, 40, 44, 46, 50, 51, 52, 54, 57, 60, 61, 121, 727, 735),
+            ),
+        ),
     ],
-    (GROUPED_M, 3072, 6144): [  # fc2 dgrad
-        (768, _T384_TDM_F),
-        (1536, _T384_TDM_F_C44),
-        (3072, _or(_T384_P_C44, _SEAM | SCHED_B384_EARLY_SIGNAL)),
+    # fc2 dgrad
+    (GROUPED_M, 3072, 6144): [
+        (
+            768,
+            C(
+                256,
+                384,
+                3,
+                1,
+                2,
+                4,
+                persist=True,
+                sched=_bits(27, 34, 36, 39, 40, 44, 46, 51, 52, 54, 57, 60, 61, 727),
+            ),
+        ),
+        (
+            1536,
+            C(
+                256,
+                384,
+                3,
+                1,
+                4,
+                4,
+                persist=True,
+                sched=_bits(12, 13, 27, 34, 40, 44, 46, 51, 52, 54, 57, 58, 60, 61, 68, 729),
+            ),
+        ),
+        (
+            3072,
+            C(
+                256,
+                384,
+                3,
+                1,
+                4,
+                4,
+                persist=True,
+                sched=_bits(12, 13, 27, 34, 35, 39, 40, 44, 46, 51, 52, 54, 57, 60, 61, 727, 735),
+            ),
+        ),
     ],
-    (VARIABLE_K, 6144, 6144): [(768, _W4_SHORT_FC1), (1536, _W4_LONG_FC1), (3072, _W4_LONG)],  # fc1 wgrad
-    (VARIABLE_K, 6144, 3072): [(768, _W3_SHORT_FC2), (1536, _W384), (3072, _W4_LONG)],  # fc2 wgrad
+    # fc1 wgrad
+    (VARIABLE_K, 6144, 6144): [
+        (
+            768,
+            C(
+                256,
+                256,
+                4,
+                1,
+                4,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(0, 1, 3, 16, 17, 18, 19, 21, 22, 25, 26, 28, 31, 32, 41, 42, 46, 48, 49, 56, 62),
+            ),
+        ),
+        (
+            1536,
+            C(
+                256,
+                256,
+                4,
+                1,
+                4,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(
+                    0,
+                    1,
+                    3,
+                    8,
+                    14,
+                    16,
+                    17,
+                    18,
+                    21,
+                    22,
+                    25,
+                    28,
+                    31,
+                    32,
+                    33,
+                    37,
+                    40,
+                    41,
+                    42,
+                    46,
+                    48,
+                    49,
+                    53,
+                    56,
+                    62,
+                    83,
+                    124,
+                    132,
+                    242,
+                    720,
+                ),
+            ),
+        ),
+        (
+            3072,
+            C(
+                256,
+                256,
+                4,
+                1,
+                4,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(
+                    0,
+                    1,
+                    8,
+                    14,
+                    16,
+                    17,
+                    18,
+                    21,
+                    25,
+                    28,
+                    31,
+                    32,
+                    33,
+                    37,
+                    40,
+                    41,
+                    42,
+                    46,
+                    48,
+                    49,
+                    55,
+                    56,
+                    62,
+                    83,
+                    124,
+                    720,
+                ),
+            ),
+        ),
+    ],
+    # fc2 wgrad
+    (VARIABLE_K, 6144, 3072): [
+        (
+            768,
+            C(
+                256,
+                256,
+                3,
+                1,
+                4,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(14, 16, 17, 18, 19, 21, 22, 28, 40, 41, 42, 43, 46, 47, 48, 75, 170, 722),
+            ),
+        ),
+        (
+            1536,
+            C(
+                256,
+                256,
+                4,
+                1,
+                4,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(
+                    0,
+                    1,
+                    8,
+                    14,
+                    16,
+                    17,
+                    18,
+                    21,
+                    25,
+                    28,
+                    31,
+                    32,
+                    33,
+                    37,
+                    40,
+                    41,
+                    42,
+                    46,
+                    48,
+                    49,
+                    55,
+                    56,
+                    62,
+                    83,
+                    124,
+                    720,
+                ),
+            ),
+        ),
+        (
+            3072,
+            C(
+                256,
+                256,
+                4,
+                1,
+                4,
+                4,
+                persist=True,
+                epi_priv=True,
+                refill_next=True,
+                sched=_bits(
+                    0,
+                    1,
+                    8,
+                    14,
+                    16,
+                    17,
+                    18,
+                    21,
+                    25,
+                    28,
+                    31,
+                    32,
+                    33,
+                    37,
+                    40,
+                    41,
+                    42,
+                    46,
+                    48,
+                    49,
+                    55,
+                    56,
+                    62,
+                    83,
+                    124,
+                    720,
+                ),
+            ),
+        ),
+    ],
 }
+# Kimi K3.1 Pro at 224 local experts: entries for one exact call each, (mode, N, K, M) as pick_grouped_config's
+# key and M, ahead of the rows-per-expert table (the tuned calls: 585 / 1170 rows per expert)
+_GROUPED_EXACT: dict = {
+    (VARIABLE_K, 3072, 290816, 3584): C(
+        256,
+        256,
+        3,
+        1,
+        2,
+        4,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 14, 16, 17, 18, 21, 28, 40, 46, 196, 720, 721, 1000),
+    ),
+    (VARIABLE_K, 3584, 159744, 6144): C(
+        256,
+        256,
+        3,
+        1,
+        4,
+        2,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 14, 16, 17, 18, 21, 28, 41, 46, 196, 720, 721, 1000),
+    ),
+    (VARIABLE_K, 3072, 159744, 3584): C(
+        256,
+        256,
+        3,
+        1,
+        2,
+        4,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 14, 16, 17, 18, 21, 28, 46, 196, 720, 721, 1000),
+    ),
+    (GROUPED_M, 6144, 3584, 262080): C(
+        320,
+        256,
+        3,
+        1,
+        4,
+        4,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 10, 12, 13, 40, 46, 203, 207, 273, 376, 731, 1000),
+    ),
+    (GROUPED_M, 3584, 6144, 262080): C(
+        320,
+        256,
+        3,
+        1,
+        4,
+        4,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 10, 12, 13, 40, 46, 203, 207, 226, 731, 1000),
+    ),
+    (VARIABLE_K, 3584, 290816, 6144): C(
+        256,
+        256,
+        3,
+        1,
+        4,
+        2,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 14, 16, 17, 18, 21, 28, 40, 46, 196, 323, 720, 721, 1000),
+    ),
+    (GROUPED_M, 3584, 3072, 262080): C(
+        320,
+        256,
+        3,
+        1,
+        4,
+        4,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 10, 12, 13, 40, 46, 203, 207, 226, 731, 1000),
+    ),
+    (GROUPED_M, 3072, 3584, 262080): C(
+        320,
+        256,
+        3,
+        1,
+        4,
+        4,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 10, 12, 13, 40, 46, 203, 207, 273, 376, 731, 1000),
+    ),
+    (GROUPED_M, 6144, 3584, 131040): C(
+        320,
+        256,
+        3,
+        1,
+        2,
+        4,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 10, 40, 46, 203, 207, 273, 731, 1000),
+    ),
+    (GROUPED_M, 3584, 6144, 131040): C(
+        320,
+        256,
+        3,
+        1,
+        2,
+        4,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 10, 24, 40, 46, 203, 207, 226, 731, 1000),
+    ),
+    (GROUPED_M, 3584, 3072, 131040): C(
+        320,
+        256,
+        3,
+        1,
+        2,
+        4,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 10, 40, 46, 203, 207, 731, 1000),
+    ),
+    (GROUPED_M, 3072, 3584, 131040): C(
+        320,
+        256,
+        3,
+        1,
+        2,
+        4,
+        persist=True,
+        epi_priv=True,
+        refill_next=True,
+        sched=_bits(8, 10, 40, 46, 203, 207, 273, 731, 1000),
+    ),
+}
+_EXACT_EXPERTS = 224
 # keys whose entries serve at most so many local experts (MiniMax-M3's: measured at 32, and SCHED_P384 runs with <= 32)
 _MAX_EXPERTS = dict.fromkeys(
     [
@@ -404,6 +1205,10 @@ def pick_grouped_config(
     ``GROUPED_M`` (fwd / dgrad, ``N`` x ``K`` per expert): from K = 2048 the deep kpair-1 pipeline in clusters of
     2 m x 4 n tiles (B multicast inside an expert), else persistent kpair 2. ``VARIABLE_K`` (wgrad into
     ``[G, M, N]``): persistent, in 2x2 clusters except a narrow N into bf16 (N <= 2048: 1x1)."""
+    if G == _EXACT_EXPERTS and bf16_out and not beta1:
+        cfg = _GROUPED_EXACT.get((mode, N, K, M))
+        if cfg is not None:
+            return cfg
     if G and bf16_out and not beta1:
         key, rows = ((mode, N, K), M // G) if mode == GROUPED_M else ((mode, M, N), K // G)
         cfg = next((c for bound, c in _GROUPED_TABLE.get(key, ()) if rows <= bound), None)
