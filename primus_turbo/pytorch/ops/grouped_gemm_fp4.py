@@ -121,7 +121,13 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
 
         assert config.granularity == ScalingGranularity.MX_BLOCKWISE
         assert a.ndim == 2 and b.ndim == 3
-        assert out_dtype in (torch.float16, torch.bfloat16)
+        assert out_dtype in (torch.float16, torch.bfloat16, torch.float32)
+        # The backward quantizes the gradient from 16 bits and its GEMMs store 16 bits, so the
+        # gradients of an FP32 output come back in the inputs' dtype.
+        grad_dtype = torch.promote_types(a.dtype, b.dtype) if out_dtype == torch.float32 else out_dtype
+        assert grad_dtype in (torch.float16, torch.bfloat16), (
+            f"An FP32 output takes float16 or bfloat16 inputs of one dtype, got {a.dtype} and {b.dtype}."
+        )
         assert trans_b, "MXFP4 grouped GEMM only supports trans_b=True (NT layout)."
         assert not config.use_preshuffle, "Triton MXFP4 grouped GEMM does not use preshuffle."
         supported, reason = check_mxfp4_support()
@@ -224,7 +230,8 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
             out_dtype=out_dtype,
             granularity=ScalingGranularity.MX_BLOCKWISE.value,
             num_cu=num_cu,
-            default_backend=BackendType.FLYDSL.value,
+            # FlyDSL stores 16 bits only
+            default_backend=(BackendType.TRITON if out_dtype == torch.float32 else BackendType.FLYDSL).value,
             group_offs_out=group_offs,
         )
         out = out[:total_m]
@@ -232,7 +239,7 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
         ctx.save_for_backward(a_col, a_col_scale, b_col, b_col_scale, group_lens, group_offs)
         ctx.total_m = total_m
         ctx.config = config
-        ctx.out_dtype = out_dtype
+        ctx.grad_dtype = grad_dtype
         ctx.num_cu = num_cu
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
@@ -240,6 +247,8 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
+        if grad_out.dtype not in (torch.float16, torch.bfloat16):
+            grad_out = grad_out.to(ctx.grad_dtype)
         grad_out = _ensure_contiguous_grad_out(grad_out)
         a_col, a_col_scale, b_col, b_col_scale, group_lens, group_offs = ctx.saved_tensors
 
@@ -282,7 +291,7 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
             group_offs_padded_rowwise,
             trans_a=False,
             trans_b=True,
-            out_dtype=ctx.out_dtype,
+            out_dtype=ctx.grad_dtype,
             granularity=ScalingGranularity.MX_BLOCKWISE.value,
             num_cu=ctx.num_cu,
             default_backend=BackendType.FLYDSL.value,
@@ -301,7 +310,7 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
             trans_a=False,
             trans_b=True,
             trans_c=False,
-            out_dtype=ctx.out_dtype,
+            out_dtype=ctx.grad_dtype,
             granularity=ScalingGranularity.MX_BLOCKWISE.value,
             num_cu=ctx.num_cu,
             default_backend=BackendType.FLYDSL.value,
@@ -355,7 +364,10 @@ def grouped_gemm_fp4(
         group_lens: Per-group row counts [G] (int64).
         group_offs: Optional per-group offsets [G+1]; derived from group_lens if None.
         trans_b: Must be True (NT).
-        out_dtype: Output dtype (defaults to promote(a, b)).
+        out_dtype: Output dtype (defaults to promote(a, b)): float16 / bfloat16, or float32 for
+            the FP32 accumulators unrounded, which runs on the TRITON backend (FLYDSL stores 16
+            bits). The gradients of a float32 output come back in the dtype of ``a`` and ``b``,
+            which must then both be float16 or both bfloat16.
         config: Float4QuantConfig (MX_BLOCKWISE). use_preshuffle must be False.
         num_cu: Optional cap on compute units for the persistent grid.
         fuse_bgrad_accum_pattern: Enables fusing the weight-gradient accumulation

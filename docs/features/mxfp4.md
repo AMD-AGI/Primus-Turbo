@@ -57,6 +57,10 @@ MoE experts. `a` is the tokens sorted by expert, `group_lens` the number of toke
 c = turbo.ops.grouped_gemm_fp4(a, b, group_lens, trans_b=True, config=config)  # b [E, N, K]
 ```
 
+`out_dtype=torch.float32` returns the FP32 accumulators instead of rounding them to 16 bits, for a
+framework that applies what follows the GEMM (the activation, the router weights) in FP32. It runs
+on the TRITON backend; the gradients still come back in the dtype of `a` and `b`.
+
 Whole MLPs, with the GLU activation fused into the GEMM epilogues:
 
 ```python
@@ -207,7 +211,7 @@ the expert wgrad overwrite `main_grad` on its first write of a step instead of r
 | Op | Backends |
 |---|---|
 | `gemm_fp4` | AITER (gfx950, NT only), HIPBLASLT, FLYDSL (gfx950) |
-| `grouped_gemm_fp4` | FLYDSL (gfx950), TRITON |
+| `grouped_gemm_fp4` | FLYDSL (gfx950, fp16 / bf16 output), TRITON |
 | `mlp_fp4` | FLYDSL for the fused GLU GEMMs (required), HIPBLASLT for the others |
 | `grouped_mlp_fp4` | FLYDSL (gfx950) |
 
