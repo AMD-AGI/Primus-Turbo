@@ -373,6 +373,12 @@ def gemm_fp6_cat_out_impl(
     two-segment kernel also refuses an operand buffer or scale slab that overlaps ``out`` or ``h`` (they are written
     while the other tiles still read the operands).
 
+    A ``FLYDSL_HYBRID`` pin (``set_gemm_backend``, ``PRIMUS_TURBO_GEMM_BACKEND=fp6:flydsl_hybrid``) or ``default_backend``
+    on ``layout="aiter"`` does not run the two-segment kernel, which does not read that layout: it selects the FLYDSL
+    entry, silently (no warning; the dispatch report names the FLYDSL entry), and that entry rounds each GEMM's result
+    to bf16 before the epilogue adds them, which the kernel's single fp32 accumulator does not do (the results differ
+    in the last bf16 bits). Only tilescale operands reach the kernel.
+
     The tilescale kernel is compiled per shape, ``M`` included, on the first call of each (see ``ts_gemm_a6w6_cat``): a
     variable-``M`` workload, or a CUDA graph capture, needs a warm-up call per ``M`` first.
 
