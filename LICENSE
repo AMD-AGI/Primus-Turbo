@@ -113,8 +113,13 @@ Primus-Turbo uses or references the following third-party projects:
      package together with its LICENSE.txt file.
 
 7. HipKittens
+   - License: MIT License (Copyright (c) 2024 HazyResearch)
+   - Repository: https://github.com/HazyResearch/HipKittens.git
    - Note: vendored as a submodule under 3rdparty/; redistributed in the source
-     package together with its LICENSE file, which states its terms.
+     package together with its LICENSE file, which states its terms. The following
+     files carry HipKittens attribution, with its LICENSE beside them:
+       primus_turbo/kernels/gemm/gfx950/bf16_nt_hipkittens/src/mainloop.cuh
+       primus_turbo/kernels/gemm/gfx950/bf16_nt_hipkittens/src/tile_config.cuh
 
 A Kernel Cell or component that carries code of another project states it in the
 provenance of its manifest and ships that project's license beside it

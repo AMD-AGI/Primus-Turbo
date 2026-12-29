@@ -53,3 +53,9 @@ provenance:
     configuration with group_m 16, the grouped schedule and the store epilogue, checks that
     return a status instead of throwing; the weight-gradient kernel (wgrad.cuh) and the
     collective schedules are not part of this Cell.
+  license: MIT
+  license_file: LICENSE
+  acknowledgement: >-
+    src/mainloop.cuh and src/tile_config.cuh are adapted from HipKittens
+    (https://github.com/HazyResearch/HipKittens, kernels/cdna4/epilogue_fusion/gemm_base.cuh at
+    aa66af163255c742201f6c2b1dfc81b6cb9b09eb), Copyright (c) 2024 HazyResearch, MIT

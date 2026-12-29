@@ -1,7 +1,9 @@
 /***************************************************************************************************
  * Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+ * Copyright (c) 2024 HazyResearch
  *
- * See LICENSE for license information.
+ * Adapted from HipKittens (https://github.com/HazyResearch/HipKittens).
+ * Modified by the Primus-Turbo team. HipKittens' MIT license is in the LICENSE of this Cell.
  **************************************************************************************************/
 
 // The Zero* GEMM tile on gfx950 (MI355X): one workgroup computes one 256 x 256 tile of C = A @ B^T
