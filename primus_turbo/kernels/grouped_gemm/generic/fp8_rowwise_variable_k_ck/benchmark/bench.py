@@ -24,6 +24,7 @@ SHAPES = [  # (g, m, n, k)
 ]
 FORM_SHAPES = SHAPES[-1:]
 BASELINES = {}
+SKIP_UNSUPPORTED = True  # the last shape is refused on gfx950 (src/supports.py)
 
 if __name__ == "__main__":
     _bench.main(__file__)
