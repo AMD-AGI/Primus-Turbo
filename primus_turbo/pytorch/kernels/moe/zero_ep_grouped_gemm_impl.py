@@ -138,8 +138,8 @@ def gemm_combine_post(
 ) -> torch.Tensor:
     """First half of grouped GEMM + combine over the routing of ``transfer`` (its placed dispatch
     joined): queue the counter-gated combine of y, then the GEMM ``y = a @ b`` that bumps the counters.
-    Returns y [rows, N]: hold it until ``pool.placed_combine_final(transfer, ...)``, the copy engines read
-    it until then."""
+    Returns y [rows, N], which the pool keeps until ``pool.placed_combine_final(transfer, ...)``: the copy
+    engines read it, and the final this rank's own rows."""
     lens, offs, tiles, info = pool.placed_layout(transfer)
     n = _out_cols(b, b_nn)
     if n != pool.hidden:

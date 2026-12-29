@@ -296,11 +296,14 @@ void Engine::placed_combine_post(const at::Tensor &y, int64_t route_epoch, int64
                             at::cuda::getCurrentCUDAStream());
 }
 
-void Engine::placed_combine_final(int64_t route_epoch, int64_t rbuf, int64_t rgen, int64_t seq,
-                                  at::Tensor &out, bool weighted,
+void Engine::placed_combine_final(const at::Tensor &y, int64_t route_epoch, int64_t rbuf,
+                                  int64_t rgen, int64_t seq, at::Tensor &out, bool weighted,
                                   const std::optional<at::Tensor> &grad_probs) {
     check();
     const int64_t hidden = config_.row_bytes / 2;
+    PRIMUS_TURBO_CHECK(y.is_cuda() && y.scalar_type() == at::kBFloat16 && y.dim() == 2 &&
+                           y.size(1) == hidden && y.is_contiguous(),
+                       "y: contiguous bf16 [rows, hidden]");
     PRIMUS_TURBO_CHECK(out.is_cuda() && out.scalar_type() == at::kBFloat16 && out.dim() == 2 &&
                            out.size(1) == hidden && out.is_contiguous(),
                        "out: contiguous bf16 [T, hidden]");
@@ -314,7 +317,7 @@ void Engine::placed_combine_final(int64_t route_epoch, int64_t rbuf, int64_t rge
         gp = grad_probs->data_ptr<float>();
     }
     ep::placed_combine_final(engine_, buffer(rbuf, rgen), (uint64_t) route_epoch, (uint64_t) seq,
-                             (int) out.size(0), out.data_ptr(), weighted, gp,
+                             y.data_ptr(), (int) out.size(0), out.data_ptr(), weighted, gp,
                              at::cuda::getCurrentCUDAStream());
 }
 

@@ -407,7 +407,8 @@ class ZeroEPPool:
         self._schunks, self._sfree, self._sgen = [], [], []
         self._epoch = 0  # last dispatch or replay
         self._seq = 0  # last combine
-        self._posted = None  # (transfer, seq, with prob gradients) between combine_post and combine_final
+        # (transfer, seq, with prob gradients, a placed combine's y) between combine_post and combine_final
+        self._posted = None
         self._live = 0  # transfers not released
         _ALL.append(weakref.ref(self))
         group.barrier()
@@ -707,7 +708,8 @@ class ZeroEPPool:
         queue the copies of y (bf16 [rows, hidden], a row per row of the layout) to every (token, k)'s
         slot at its source, each m-block once ``counters[j]`` reaches ``target`` (counters from
         ``placed_counters``, zeroed here: the GEMM that writes y and bumps them runs after this);
-        without counters y is complete. With grad_permuted_probs (fp32, one per row) the final also
+        without counters y is complete. Rows of this rank's own tokens are not copied: the pool keeps y
+        and the final reads them from it. With grad_permuted_probs (fp32, one per row) the final also
         returns grad_probs. No other combine of this pool may start before ``placed_combine_final``."""
         self._check(transfer)
         if self._posted is not None:
@@ -731,7 +733,7 @@ class ZeroEPPool:
             grad_permuted_probs,
         )
         self._seq += 1
-        self._posted = (transfer, self._seq, grad_permuted_probs is not None)
+        self._posted = (transfer, self._seq, grad_permuted_probs is not None, y)
 
     def placed_combine_final(self, transfer: ZeroEPTransfer, weighted: bool = False):
         """Second half of a placed combine: out[t] = sum over k of w[t][k] * (expert output of (t, k))
@@ -739,7 +741,7 @@ class ZeroEPPool:
         (out, grad_probs) with grad_permuted_probs at the post."""
         if self._posted is None or self._posted[0] is not transfer:
             raise RuntimeError(f"placed_combine_final({transfer.epoch}) without its placed_combine_post")
-        _, seq, with_grad = self._posted
+        _, seq, with_grad, y = self._posted
         self._posted = None
         r = transfer.routing
         out = torch.empty(r.tokens, self.hidden, dtype=self.dtype, device=self.device)
@@ -748,7 +750,7 @@ class ZeroEPPool:
             if with_grad
             else None
         )
-        self._impl.placed_combine_final(r.epoch, r.buf, r.gen, seq, out, weighted, grad_probs)
+        self._impl.placed_combine_final(y, r.epoch, r.buf, r.gen, seq, out, weighted, grad_probs)
         return (out, grad_probs) if with_grad else out
 
     def combine(
@@ -786,14 +788,14 @@ class ZeroEPPool:
         r = transfer.routing
         self._impl.combine_post(y, r.epoch, r.buf, r.gen, self._seq + 1, weighted, grad_permuted_probs)
         self._seq += 1
-        self._posted = (transfer, self._seq, grad_permuted_probs is not None)
+        self._posted = (transfer, self._seq, grad_permuted_probs is not None, None)
 
     def combine_final(self, transfer: ZeroEPTransfer):
         """Second half of ``combine``: waits for every rank's partials and returns what ``combine``
         returns."""
         if self._posted is None or self._posted[0] is not transfer:
             raise RuntimeError(f"combine_final({transfer.epoch}) without its combine_post")
-        _, seq, with_grad = self._posted
+        _, seq, with_grad, _ = self._posted
         self._posted = None
         r = transfer.routing
         out = torch.empty(r.tokens, self.hidden, dtype=self.dtype, device=self.device)

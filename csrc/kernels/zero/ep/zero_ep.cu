@@ -606,8 +606,8 @@ void placed_combine_post(Engine *engine, Buffer routing, uint64_t route_epoch, u
 }
 
 void placed_combine_final(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t seq,
-                          int num_tokens, void *out, bool weighted, float *grad_probs,
-                          hipStream_t stream) {
+                          const void *y, int num_tokens, void *out, bool weighted,
+                          float *grad_probs, hipStream_t stream) {
     const Engine::RoutingBuffer &rs = engine->routed_by(routing, route_epoch);
     PRIMUS_TURBO_CHECK(num_tokens == rs.tokens, "combine of ", route_epoch, " returns ", rs.tokens,
                        " tokens, got room for ", num_tokens);
@@ -620,7 +620,8 @@ void placed_combine_final(Engine *engine, Buffer routing, uint64_t route_epoch, 
     a.weighted       = weighted;
     a.gprobs         = grad_probs;
     const int nb     = std::max(1, (num_tokens + kFinalTok - 1) / kFinalTok);
-    placed_combine_final_kernel<<<nb, kFinalThreads, 0, stream>>>(a, (uint4 *) out, num_tokens);
+    placed_combine_final_kernel<<<nb, kFinalThreads, 0, stream>>>(a, (uint4 *) out, num_tokens,
+                                                                  (uint64_t) y);
     PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
 }
 

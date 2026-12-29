@@ -19,10 +19,12 @@
 //   join    the arrivals of every (source, queue), then per row its prob and its (source, token,
 //   k).
 // Placed combine c: the grouped GEMM writes y in m-blocks and bumps an m-block's counter once per
-// n-block; one block per queue zeroes its m-blocks' counters and queues, per m-block, a POLL of the
-// counter and a COPY_LINEAR per row to slot t * K + k of buffers c & 1 of the row's source; then a
-// FENCE of c into its word (me, 0, queue) at every rank. The final waits for every (rank, queue)'s
-// word and adds the K slots of each token (weighted by its probs, or not).
+// n-block; one block per queue zeroes its m-blocks' counters and queues, per m-block with rows of
+// other ranks, a POLL of the counter and a COPY_LINEAR per such row to slot t * K + k of buffers
+// c & 1 of the row's source; then a FENCE of c into its word (me, 0, queue) at every rank. The
+// final waits for every (rank, queue)'s word and adds the K entries of each token (weighted by its
+// probs, or not): from its slots, and this rank's own entries from y, which the engines (the bound
+// of the combine at their ~1 TB/s on gfx1250) never copy.
 #pragma once
 
 #include "kernels/zero/ep/combine.cuh"
@@ -150,11 +152,12 @@ __global__ void __launch_bounds__(kThreads) placed_pgrad_kernel(Args a, const in
 
 // Placed combine, block i posts queue i: the m-blocks j = i, i + Q, .. of the layout (info[0] of
 // them, tiles), each a POLL until counters[j] >= target (none without counters) and a COPY_LINEAR
-// per row of y to its slot in its source's slot buffer; first, with prob gradients, those of each
-// source s != me with s % Q == i; last, a FENCE of cseq into word (me, 0, i) of every rank, this
-// one last. Writes the counters of its m-blocks zero before the doorbell, so the GEMM that bumps
-// them must run after this kernel. The whole post must fit the ring: the engine stops at a POLL
-// until the GEMM runs, so it cannot free ring space for the rest meanwhile.
+// per row of y from another rank to its slot in its source's slot buffer (an m-block of this rank's
+// rows only: nothing); first, with prob gradients, those of each source s != me with s % Q == i;
+// last, a FENCE of cseq into word (me, 0, i) of every rank, this one last. Writes the counters of
+// its m-blocks zero before the doorbell, so the GEMM that bumps them must run after this kernel.
+// The whole post must fit the ring: the engine stops at a POLL until the GEMM runs, so it cannot
+// free ring space for the rest meanwhile.
 __global__ void __launch_bounds__(kThreads)
     placed_combine_kernel(Args a, uint64_t y, const uint4 *tiles, const int *info,
                           uint64_t *counters, uint32_t target) {
@@ -177,12 +180,24 @@ __global__ void __launch_bounds__(kThreads)
         const uint64_t bytes = (uint64_t) a.ctok[s] * a.K * 4;
         return (uint32_t) ((bytes + kMaxCopyBytes - 1) / kMaxCopyBytes);
     };
+    // Rows [l0, l1) of m-block t are this rank's own (sources stack in rank order in an expert).
+    auto own = [&](const uint4 &t, uint32_t &l0, uint32_t &l1) {
+        const uint32_t b = a.cbase[(size_t) a.me * a.El + t.x];
+        const uint32_t e = b + a.ccnt[(size_t) a.me * a.El + t.x];
+        l0               = max(t.y, b);
+        l1               = max(l0, min(t.y + t.z, e));
+    };
     if (threadIdx.x == 0) {
         uint64_t dwords = (uint64_t) a.NR * kFenceDwords;
         for (int s = 0; s < a.NR; s++)
             dwords += (uint64_t) gp_copies(s) * kCopyDwords;
-        for (int j = i; j < nt; j += a.Q)
-            dwords += (counters ? kPollDwords : 0) + (uint64_t) tiles[j].z * kCopyDwords;
+        for (int j = i; j < nt; j += a.Q) {
+            uint32_t l0, l1;
+            own(tiles[j], l0, l1);
+            const uint32_t n = tiles[j].z - (l1 - l0);
+            if (n)
+                dwords += (counters ? kPollDwords : 0) + (uint64_t) n * kCopyDwords;
+        }
         if (dwords * 4 > q.ring_bytes)
             __builtin_trap();
         start_dw = reserve(q, dwords * 4);
@@ -203,19 +218,25 @@ __global__ void __launch_bounds__(kThreads)
     const uint64_t slots = (uint64_t) (a.cseq & 1) * a.Tmax * a.K;
     for (int j = i; j < nt; j += a.Q) {
         const uint4 t = tiles[j];
+        uint32_t    l0, l1;
+        own(t, l0, l1);
+        const uint32_t n = t.z - (l1 - l0);
+        if (!n)
+            continue;
         if (counters) {
             if (threadIdx.x == 0)
                 put_poll_regmem(q.ring, at, mask, (uint64_t) (counters + j), target, ~0u,
                                 kPollGreaterEqual, kTilePollInterval);
             at += kPollDwords;
         }
-        if (threadIdx.x < t.z) {
-            const uint32_t row = t.y + threadIdx.x, v = a.inv[row];
-            put_copy_linear(q.ring, at + (uint64_t) threadIdx.x * kCopyDwords, mask,
+        const uint32_t row = t.y + threadIdx.x;
+        if (threadIdx.x < t.z && (row < l0 || row >= l1)) {
+            const uint32_t v = a.inv[row], p = row < l0 ? threadIdx.x : threadIdx.x - (l1 - l0);
+            put_copy_linear(q.ring, at + (uint64_t) p * kCopyDwords, mask,
                             y + (uint64_t) row * a.row,
                             a.slot_peer[v >> kSlotBits] + (slots + (v & kSlotMask)) * a.row, a.row);
         }
-        at += (uint64_t) t.z * kCopyDwords;
+        at += (uint64_t) n * kCopyDwords;
     }
     if (threadIdx.x < a.NR) {
         const int r = (a.me + 1 + threadIdx.x) % a.NR;
@@ -227,10 +248,11 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 // Placed combine final, a wave per token of this rank: once every (rank, queue)'s word holds
-// cseq, out[t] = the sum over k of token t's slots (weighted by its probs, or not), in order of k;
+// cseq, out[t] = the sum over k of token t's entries (weighted by its probs, or not), in order of
+// k: its slot, or its row of y (the post's, complete on this stream) for an expert of this rank;
 // gprobs[t][k] from the prob gradients of the rank of its expert. Zero after an overflow.
 __global__ void __launch_bounds__(kFinalThreads)
-    placed_combine_final_kernel(Args a, uint4 *out, int T) {
+    placed_combine_final_kernel(Args a, uint4 *out, int T, uint64_t y) {
     __shared__ uint2 meta[kFinalTok * kMaxTopk];
     const int        t0 = blockIdx.x * kFinalTok;
     const uint2     *tm = t0 < T ? block_meta(a, meta, meta_of(a, a.me), t0, T) : nullptr;
@@ -257,26 +279,33 @@ __global__ void __launch_bounds__(kFinalThreads)
                                              (size_t) t * a.K + lane)
                     : 0.f;
         }
-        // Slots and weights of the valid entries; up to the next multiple of kReduceRows the last
-        // slot repeats with weight 0, so the loads go out in groups without branches.
-        const int n = __popc(valid);
-        uint32_t  slot[kMaxTopk];
-        float     ws[kMaxTopk];
-        int       k = 0;
-        uint32_t  v = valid;
+        // Rows and weights of the valid entries; up to the next multiple of kReduceRows the last
+        // row repeats with weight 0, so the loads go out in groups without branches.
+        const int   n   = __popc(valid);
+        const int   vec = a.row / 16;
+        const auto *base =
+            (const u32x4 *) (a.slot_peer[a.me] + (uint64_t) (a.cseq & 1) * a.Tmax * a.K * a.row);
+        const u32x4 *src[kMaxTopk];
+        float        ws[kMaxTopk];
+        int          k = 0;
+        uint32_t     v = valid;
 #pragma unroll
         for (int j = 0; j < kMaxTopk; j++) {
             if (j < (n + kReduceRows - 1) / kReduceRows * kReduceRows) {
                 const bool has = v != 0;
                 k              = has ? __ffs(v) - 1 : k;
                 v &= v - 1;
-                slot[j] = (uint32_t) t * a.K + k;
-                ws[j]   = !has ? 0.f : a.weighted ? __uint_as_float(tm[k].y) : 1.f;
+                const uint32_t e = tm[k].x >> kPosBits;
+                if ((int) e / a.El == a.me) {
+                    const uint32_t pos = tm[k].x & ((1u << kPosBits) - 1);
+                    const uint32_t row = a.cbase[(size_t) a.me * a.El + e % a.El] + pos;
+                    src[j]             = (const u32x4 *) (y + (uint64_t) row * a.row);
+                } else {
+                    src[j] = base + ((size_t) t * a.K + k) * vec;
+                }
+                ws[j] = !has ? 0.f : a.weighted ? __uint_as_float(tm[k].y) : 1.f;
             }
         }
-        const int   vec = a.row / 16;
-        const auto *base =
-            (const u32x4 *) (a.slot_peer[a.me] + (uint64_t) (a.cseq & 1) * a.Tmax * a.K * a.row);
         uint4 *o = out + (size_t) t * vec;
         for (int c0 = lane; c0 < vec; c0 += kReduceChunks * kWave) {
             int c[kReduceChunks];
@@ -291,7 +320,7 @@ __global__ void __launch_bounds__(kFinalThreads)
                 u32x4 r[kReduceRows][kReduceChunks];
 #pragma unroll
                 for (int u = 0; u < kReduceRows; u++) {
-                    const zero_arch::EngineRows rows(base + (size_t) slot[j + u] * vec, a.row);
+                    const zero_arch::EngineRows rows(src[j + u], a.row);
 #pragma unroll
                     for (int w = 0; w < kReduceChunks; w++)
                         r[u][w] = rows[c[w]];

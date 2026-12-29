@@ -218,10 +218,11 @@ void placed_combine_post(Engine *engine, Buffer routing, uint64_t route_epoch, u
                          int64_t *counters, uint32_t target, const int32_t *inv,
                          const float *grad_permuted_probs, hipStream_t stream);
 // out[t] = sum over k of w[t][k] * (expert output of (t, k)), w the dispatch's probs if weighted
-// and 1 otherwise; grad_probs as combine's.
+// and 1 otherwise; grad_probs as combine's. y is the post's: the outputs of this rank's experts
+// for its own tokens are read from it, never copied.
 void placed_combine_final(Engine *engine, Buffer routing, uint64_t route_epoch, uint64_t seq,
-                          int num_tokens, void *out, bool weighted, float *grad_probs,
-                          hipStream_t stream);
+                          const void *y, int num_tokens, void *out, bool weighted,
+                          float *grad_probs, hipStream_t stream);
 
 // Release the current generation of buffers, on the stream of their last reader (a routing buffer:
 // after the last replay, wait and combine over it; a staging buffer: after its wait). The other
