@@ -79,6 +79,7 @@ from primus_turbo.pytorch.core.utils import is_gfx950_device
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import (
     _NO_COMPATIBLE_BACKEND,
     _fp6_hybrid_opted_in,
+    _pack_tags_mismatch,
     _pack_tags_ok,
     gemm_fp6_impl,
 )
@@ -93,22 +94,37 @@ __all__ = ["GEMMFP6CatKernelDispatcher", "gemm_fp6_cat_out_impl"]
 _CAT_LAYOUTS = ("aiter", "tilescale")
 
 
+def _hybrid_refusal(
+    a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k, k2, layout
+) -> Optional[str]:
+    """Why the two-segment kernel does not take the call, or None when it does: tilescale operands (by their tags and
+    sizes) and the kernel's own rule (``_select_cat``: shapes, dtypes, gate rows and stride, overlaps, alignment) on
+    gfx950."""
+    if layout != "tilescale":
+        return f"the operands are in layout {layout!r}, the kernel reads the tilescale layout"
+    if not is_gfx950_device(out.device):
+        return f"the kernel runs on gfx950 only, out is on {out.device}"
+    for seg, pack in enumerate(((a, a_scale, b, b_scale), (a2, a2_scale, b2, b2_scale))):
+        mismatch = _pack_tags_mismatch(*pack, layout)
+        if mismatch is not None:
+            return f"segment {seg}: {mismatch}"
+    try:
+        _select_cat(a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k, k2)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def _hybrid_takes(
     a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k, k2, layout
 ) -> bool:
-    """Whether the two-segment kernel takes the call: tilescale operands (by their tags and sizes) and the kernel's
-    own rule (``_select_cat``: shapes, dtypes, gate rows, overlaps, alignment) on gfx950."""
-    if layout != "tilescale" or not is_gfx950_device(out.device):
-        return False
-    if not (
-        _pack_tags_ok(a, a_scale, b, b_scale, layout) and _pack_tags_ok(a2, a2_scale, b2, b2_scale, layout)
-    ):
-        return False
-    try:
-        _select_cat(a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k, k2)
-    except ValueError:
-        return False
-    return True
+    """``_hybrid_refusal`` is None."""
+    return (
+        _hybrid_refusal(
+            a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k, k2, layout
+        )
+        is None
+    )
 
 
 def _epilogue_problem(bias, x, gate, out, h) -> Optional[str]:
@@ -388,12 +404,28 @@ def gemm_fp6_cat_out_impl(
             layout=layout,
         )
     except ValueError as exc:
+        if layout == "tilescale" and choice is not None and choice.backend == BackendType.FLYDSL_HYBRID:
+            # a FLYDSL_HYBRID pin fails in the dispatcher as "User specified backend ... cannot handle ...", which
+            # does not start with the prefix below and does not say why: add the kernel's reason (a pinned call the
+            # kernel takes has none, and its own error is raised as it is)
+            why = _hybrid_refusal(
+                a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k, k2, layout
+            )
+            if why is not None:
+                raise ValueError(
+                    f"gemm_fp6_cat_out_impl: FLYDSL_HYBRID is pinned and cannot handle this call: {why}"
+                ) from exc
         if layout == "tilescale" and str(exc).startswith(_NO_COMPATIBLE_BACKEND):
+            # the dispatcher only knows that FLYDSL_HYBRID's can_handle said no: ask again for the reason
+            why = _hybrid_refusal(
+                a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k, k2, layout
+            )
             raise ValueError(
-                "gemm_fp6_cat_out_impl: the two-segment tilescale kernel does not take this call (FLYDSL_HYBRID "
-                "cannot handle it) and the other backends read AITER's layout only, so nothing can read the "
-                "tilescale operands. Pack the operands in AITER's layout (layout='aiter'), or plan them with "
-                "mxfp6_cat_supported / mxfp6_gemm_layout, which pick tilescale only where the kernel takes the shape"
+                "gemm_fp6_cat_out_impl: the two-segment tilescale kernel does not take this call "
+                f"({'FLYDSL_HYBRID cannot handle it' if why is None else why}) and the other backends read "
+                "AITER's layout only, so nothing can read the tilescale operands. Pack the operands in AITER's "
+                "layout (layout='aiter'), or plan them with mxfp6_cat_supported / mxfp6_gemm_layout, which pick "
+                "tilescale only where the kernel takes the shape"
             ) from exc
         if str(exc).startswith(_NO_COMPATIBLE_BACKEND):
             problem = _epilogue_problem(bias, x, gate, out, h)

@@ -310,6 +310,44 @@ def test_a_one_row_gate_ignores_its_row_stride():
     assert K.cat_args(*ops)[-1] == n
 
 
+def test_a_refused_tilescale_call_says_why(monkeypatch):
+    """The op's error for a tilescale call the kernel refuses carries the kernel's own reason (here the gate's row
+    stride), not only the advice to pack AITER's layout."""
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp6_cat_impl as cat
+
+    monkeypatch.setattr(cat, "is_gfx950_device", lambda device: True)
+    m, n, k, k2, b = _SMALL
+    ops = _cpu_operands(m, n, k, k2, b)
+    # a row stride that is not a multiple of 8
+    ops[10] = torch.zeros(b, 3 * n + 4, dtype=torch.bfloat16)[:, :n]
+    with pytest.raises(ValueError, match="nothing can read the tilescale operands") as err:
+        cat.gemm_fp6_cat_out_impl._init_fn(*ops, "tilescale", BackendType.FLYDSL_HYBRID.value)
+    assert f"gate row stride must be >= {n} and a multiple of 8, got {3 * n + 4}" in str(err.value)
+
+
+def test_a_refused_tilescale_call_says_why_under_a_pin(monkeypatch):
+    """The same under a FLYDSL_HYBRID pin (``set_gemm_backend``, ``PRIMUS_TURBO_GEMM_BACKEND=fp6:flydsl_hybrid``),
+    where the dispatcher's own error is "User specified backend ... cannot handle the given inputs" and does not
+    say why. The words stay: the GPU fallback test matches them."""
+    from primus_turbo.pytorch.core.backend import GlobalBackendManager, PrecisionType
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp6_cat_impl as cat
+
+    monkeypatch.setattr(cat, "is_gfx950_device", lambda device: True)
+    m, n, k, k2, b = _SMALL
+    ops = _cpu_operands(m, n, k, k2, b)
+    ops[10] = torch.zeros(b, 3 * n + 4, dtype=torch.bfloat16)[
+        :, :n
+    ]  # a row stride that is not a multiple of 8
+    GlobalBackendManager.reset()
+    GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL_HYBRID, PrecisionType.FP6)
+    try:
+        with pytest.raises(ValueError, match="cannot handle") as err:
+            cat.gemm_fp6_cat_out_impl._init_fn(*ops, "tilescale")
+    finally:
+        GlobalBackendManager.reset()
+    assert f"gate row stride must be >= {n} and a multiple of 8, got {3 * n + 4}" in str(err.value)
+
+
 # ── gfx950 ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 

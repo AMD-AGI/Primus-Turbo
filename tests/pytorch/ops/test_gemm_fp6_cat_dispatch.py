@@ -355,10 +355,12 @@ def test_tilescale_operands_the_kernel_refuses_have_no_reader_and_raise(stubs):
         _run(layout="tilescale")  # the FLYDSL default cannot read them either
     assert not stubs.calls
     ops = _operands()
-    with pytest.raises(ValueError, match="nothing can read the tilescale operands"):
+    with pytest.raises(ValueError, match="nothing can read the tilescale operands") as err:
         cat.gemm_fp6_cat_out_impl._init_fn(
             *(ops[n] for n in _CAT_ARGS), layout="tilescale", default_backend=HYBRID.value
         )
+    # and carries the kernel's own reason (the stub's message), not only the advice to pack AITER's layout
+    assert "no tilescale cat kernel for this shape" in str(err.value)
     # the same op call on AITER's layout runs the FLYDSL entry
     cat.gemm_fp6_cat_out_impl._init_fn(*(ops[n] for n in _CAT_ARGS), layout="aiter")
     assert [c[0] for c in stubs.calls] == ["gemm", "gemm"]
@@ -381,6 +383,31 @@ _CAT_ARGS = (
     "k",
     "k2",
 )
+
+
+def test_the_refusal_reason_names_what_refused_the_call(stubs, monkeypatch):
+    """``_hybrid_refusal`` is the reason ``can_handle`` said no: the layout, the device, a pack tag (with its segment)
+    or the kernel's own rule; None where the kernel takes the call."""
+    from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import tag_mxfp6_pack
+
+    def why(layout="tilescale", **over):
+        ops = _operands()
+        ops.update(over)
+        return cat._hybrid_refusal(layout=layout, **ops)
+
+    assert why() is None and cat._hybrid_takes(layout="tilescale", **_operands())
+    assert "tilescale layout" in why("aiter")
+    stubs.takes = False
+    assert why() == "no tilescale cat kernel for this shape"
+    assert not cat._hybrid_takes(layout="tilescale", **_operands())
+    stubs.takes = True
+    # the tag check names a segment's operands a, a_scale, b, b_scale
+    for name, seg, local in (("a", 0, "a"), ("b2_scale", 1, "b_scale")):
+        tagged = _operands()
+        tag_mxfp6_pack("aiter", tagged[name])
+        assert why(**{name: tagged[name]}).startswith(f"segment {seg}: operand {local} is packed as 'aiter'")
+    monkeypatch.setattr(cat, "is_gfx950_device", lambda device: False)
+    assert "gfx950 only" in why()
 
 
 def test_pack_tags_are_checked_by_every_entry(stubs):
