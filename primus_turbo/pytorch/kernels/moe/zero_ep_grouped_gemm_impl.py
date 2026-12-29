@@ -77,6 +77,8 @@ def grouped_gemm(
             num_queues=pool.num_queues,
             rank=pool.rank,
         )
+    # 2 x 2 waves of 128 x 128 (2-4% over 4 x 2 at the MoE shapes) while a lane per chunk word fits in them
+    warps = (2, 2) if pool.world * pool.num_queues <= 2 * 2 * 32 else (4, 2)
     return zero_ep_grouped_gemm_gfx1250(
         a,
         b,
@@ -88,6 +90,8 @@ def grouped_gemm(
         max_queues=pool.max_queues,
         counters=counters,
         tile_n=TILE_N,
+        m_warp=warps[0],
+        n_warp=warps[1],
         **gate,
     )
 
