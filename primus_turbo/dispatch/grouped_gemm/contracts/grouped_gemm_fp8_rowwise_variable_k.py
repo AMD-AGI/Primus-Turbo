@@ -4,8 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Variable-K FP8 GEMM harness with per-tensor scales, for ``g`` groups:
-``out[i] = (a * sa)[rows of i].T @ (b * sb)[rows of i]``.
+"""Variable-K FP8 GEMM contract with one scale per output row and per output column, shared by the groups, for
+``g`` groups: ``out[i][r, j] = a_scale_inv[r] * b_scale_inv[j] * (a[rows of i].T @ b[rows of i])[r, j]``.
 
 The gradient of the weights of an FP8 mixture of experts. A Cell has one entry (``frameworks: [pytorch]``,
 ``abi: python``)::
@@ -13,15 +13,15 @@ The gradient of the weights of an FP8 mixture of experts. A Cell has one entry (
     run(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens, out, *, write="overwrite", trans_c=False, cap_cu=0)
         -> None
 
-``a`` ``[k, m]`` and ``b`` ``[k, n]`` are FP8 tensors in the formats that the precision names (``_fp8.py``), the
-rows of all groups one after the other; ``a_scale_inv`` and ``b_scale_inv`` are float32 tensors with one element
-each, the factors that turn the stored FP8 values back into real ones. ``group_offs`` int64 ``[g + 1]`` and
-``group_lens`` int64 ``[g]``: group ``i`` is the ``group_lens[i]`` rows from ``group_offs[i]``. ``group_offs``
-starts at 0 and leaves at least the length of each group, but may leave more: such padding rows must not change the
-result. ``out`` is preallocated, contiguous and starts at a multiple of 16 bytes. All tensors are on one GPU.
-Enqueued on torch's current stream, not synchronized, except by a library's Cell that says so in its contract (it
-waits for the stream and reads the lengths on the host, and cannot be captured in a graph). Quantizing is not part
-of the operator.
+``a`` ``[k, m]`` and ``b`` ``[k, n]`` are FP8 tensors in the formats that the precision names (``_quantized.py``), the
+rows of all groups one after the other; ``a_scale_inv`` is float32 ``(m,)``, one factor for each column of ``a``
+over the rows of all groups, and ``b_scale_inv`` float32 ``(n,)``, one for each column of ``b``. ``group_offs``
+int64 ``[g + 1]`` and ``group_lens`` int64 ``[g]``: group ``i`` is the ``group_lens[i]`` rows from
+``group_offs[i]``. ``group_offs`` starts at 0 and leaves at least the length of each group, but may leave more: such
+padding rows must not change the result. ``out`` is preallocated, contiguous and starts at a multiple of 16 bytes.
+All tensors are on one GPU. Enqueued on torch's current stream, not synchronized, except by a library's Cell that
+says so in its contract (it waits for the stream and reads the lengths on the host, and cannot be captured in a
+graph). Quantizing is not part of the operator.
 
 The forms of a call are ``TAKES``, the default of each field first; how a Cell declares and is held to them is said
 in ``grouped_gemm_variable_k.py``:
@@ -33,24 +33,30 @@ in ``grouped_gemm_variable_k.py``:
              called with ``a`` and ``b`` exchanged, and their scales, which is the same product
 ``cap_cu``   the entry honours ``cap_cu`` > 0: it occupies at most that many CUs (0: no limit)
 
-Every check runs all splits of ``_groups.py``, and ``ragged`` once more with padding rows that hold NaN; the
-reference and its bounds are said in ``_fp8.py``. The evidence of every Cell includes the shapes of ``REQUIRED`` in
-the first form it takes, and those of ``REQUIRED_FORMS`` in the others, as far as the Cell takes them. Its words,
-``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and ``TAKES``, are
-``contracts/grouped_gemm_fp8_tensorwise_variable_k.py``, which ``python -m primus_turbo.kernels check`` holds the
-manifests and the entries of the Cells to; the constants below are literals it reads too.
+Every check runs all splits of ``_groups.py``, and ``ragged`` once more with padding rows that hold NaN; the reference
+and its bounds are said in ``_quantized.py``. The evidence of every Cell includes the shapes of ``REQUIRED`` in the
+first form it takes, and those of ``REQUIRED_FORMS`` in the others, as far as the Cell takes them. Its words,
+``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and ``TAKES``, are the literals below, as are the shapes the
+evidence requires: ``python -m primus_turbo.kernels check`` reads them without importing this module and holds the
+manifests and the entries of the Cells to them, and the dispatch words a call in them.
 """
 
 import functools
 
-from primus_turbo.kernels.grouped_gemm._harness import _fp8, _groups
-from primus_turbo.kernels.grouped_gemm.contracts.grouped_gemm_fp8_tensorwise_variable_k import (  # noqa: F401  (bench reads them here)
-    FIELDS,
-    LAYOUTS,
-    OPERANDS,
-    PRECISIONS,
-    TAKES,
-)
+from primus_turbo.dispatch.grouped_gemm.contracts import _groups, _quantized
+
+FIELDS = ("g", "m", "n", "k")  # groups, rows and columns of one group's out, rows of a and b
+OPERANDS = ("a", "a_scale_inv", "b", "b_scale_inv", "group_offs", "group_lens", "out")
+LAYOUTS = {
+    "TN": {"a": ("k", "m"), "b": ("k", "n")},
+}
+PRECISIONS = ("fp8_e4m3", "fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
+TAKES = {
+    "write": ("overwrite", "add"),
+    "out": ("bf16", "fp16", "fp32"),
+    "trans_c": (False, True),
+    "cap_cu": (False, True),
+}
 
 CAP_CU = 32  # the limit a check gives a kernel that honours one
 # (g, m, n, k): whole tiles; m and n inside a tile; a long contraction into a small out; many short groups
@@ -65,7 +71,7 @@ PROTOCOL = {
     "rounds": 9,
     "order": "interleaved, reversed every other round",
 }
-_ROWWISE = False
+_ROWWISE = True
 
 
 def _check(shape, layout, precision):
@@ -77,19 +83,19 @@ def flops(shape):
 
 
 def inputs(shape, layout="TN", precision="fp8_e4m3", split="ragged", padded=False, seed=0, device=None):
-    """``(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens)`` (``_fp8.variable_k_inputs``)."""
+    """``(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens)`` (``_quantized.variable_k_inputs``)."""
     _check(shape, layout, precision)
-    return _fp8.variable_k_inputs(shape, precision, _ROWWISE, split, padded, seed, device)
+    return _quantized.variable_k_inputs(shape, precision, _ROWWISE, split, padded, seed, device)
 
 
 def reference(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens):
     """The product of each group in fp64, a list."""
-    return _fp8.variable_k_reference(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens)
+    return _quantized.variable_k_reference(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens)
 
 
 def form_of(form=None):
     """``form`` with the default of every field it leaves out."""
-    return _fp8.form_of(form, TAKES)
+    return _quantized.form_of(form, TAKES)
 
 
 def arguments(form=None):
@@ -111,11 +117,11 @@ def check(fn, shape, layout="TN", precision="fp8_e4m3", form=None, seed=20261228
     Returns ``{"status": "pass" | "fail", "checks", "failed", "metrics", "observations"}``."""
     _check(shape, layout, precision)
     call = functools.partial(fn, **arguments(form))
-    return _fp8.variable_k_check(call, shape, precision, _ROWWISE, form_of(form), seed, device)
+    return _quantized.variable_k_check(call, shape, precision, _ROWWISE, form_of(form), seed, device)
 
 
 def bench(fns, shape, layout="TN", precision="fp8_e4m3", split="ragged", form=None, seed=7, device=None):
     """Time the kernels ``{name: fn}`` on the same operands, in one form, in one interleaved run."""
     operands = inputs(shape, layout, precision, split, False, seed, device)
     calls = {name: functools.partial(fn, **arguments(form)) for name, fn in fns.items()}
-    return _groups.bench(calls, operands, *_fp8.variable_k_dims(shape, form_of(form)), PROTOCOL)
+    return _groups.bench(calls, operands, *_quantized.variable_k_dims(shape, form_of(form)), PROTOCOL)

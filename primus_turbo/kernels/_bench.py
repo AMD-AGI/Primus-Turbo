@@ -69,7 +69,7 @@ def run(cell, record=False, layouts=None, precisions=None, command=None) -> int:
     from primus_turbo.kernels import _records as records
 
     module = _module(cell)
-    harness = importlib.import_module(_cell.harness_module(cell.operator, cell.harness))
+    harness = importlib.import_module(_cell.contract_module(cell.operator, cell.harness))
     environment = records.environment(libraries=LIBRARIES)
     if environment["arch"] not in cell.archs:
         sys.exit(f"{cell.kernel_id} runs on {', '.join(cell.archs)}; this GPU is {environment['arch']}")

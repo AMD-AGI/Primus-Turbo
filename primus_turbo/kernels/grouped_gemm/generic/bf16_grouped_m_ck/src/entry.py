@@ -5,7 +5,7 @@
 ###############################################################################
 
 """Composable Kernel's grouped-M GEMM of bf16 and fp16 operands, with the calling convention of
-grouped_gemm/_harness/grouped_gemm.py. The kernels are Composable Kernel's: this calls the launcher the package builds at install,
+dispatch/grouped_gemm/contracts/grouped_gemm.py. The kernels are Composable Kernel's: this calls the launcher the package builds at install,
 which the PyTorch extension registers."""
 
 import torch

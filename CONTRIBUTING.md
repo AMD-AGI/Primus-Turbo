@@ -36,7 +36,8 @@ Primus-Turbo/
 ├── primus_turbo/          # Python package
 │   ├── pytorch/           # public operators, autograd, bindings/ (C++)
 │   ├── jax/               # JAX front end, bindings/ (C++)
-│   ├── kernels/           # each operator's dispatch, _harness/ and Kernel Cells: <operator>/<arch>/<cell>/
+│   ├── dispatch/          # each operator's dispatch and contracts: <operator>/api.py, contracts/, policies/
+│   ├── kernels/           # Kernel Cells, <operator>/<arch>/<cell>/, and the tools that read them
 │   ├── common/            # components several Cells are built from; package utilities
 │   └── capabilities.py    # what an installed Primus-Turbo has, for other repositories to ask
 ├── tools/, setup.py       # build: compiles what the manifests of Cells and components list
@@ -58,7 +59,7 @@ How a call reaches a kernel, and what each directory is for: [docs/architecture.
 | code several kernels are built from | a component, in a PR of its own | [components](primus_turbo/common/README.md) |
 | which kernel an operator runs: default, limits, fallback | `primus_turbo/dispatch/<operator>/` | [develop-feature](agent/skills/primus-turbo-develop/develop-feature/SKILL.md) |
 | an operator's arguments or autograd | `primus_turbo/pytorch/ops` | the same |
-| what correct means or how time is measured | `primus_turbo/kernels/<operator>/_harness/`, in a PR of its own | [Kernel Cell rules](primus_turbo/kernels/README.md) |
+| what correct means or how time is measured | `primus_turbo/dispatch/<operator>/contracts/`, in a PR of its own | [Kernel Cell rules](primus_turbo/kernels/README.md) |
 
 One kind of change per PR, and one Cell per PR. For a new Cell, use an existing Cell with the
 same contract as a reference. Nothing outside the new directory needs to change.
@@ -89,7 +90,7 @@ python -m primus_turbo.kernels bench <kernel id> --record
   `gfx1250/` directory or carries `pytest.mark.gfx1250`. A Cell's own tests skip themselves on
   another architecture.
 * **Other repositories ask through `primus_turbo.capabilities`**, never by probing directories. A
-  feature is stated there as the contracts it needs (operator, harness, precision, layout, and an
+  feature is stated there as the contracts it needs (operator, contract, precision, layout, and an
   entry that accumulates where it must), and answered from the manifests of the Cells. No list of
   the kernels of an architecture is kept: a new or replaced Cell of the same contract edits nothing
   outside its directory. Only a new *feature* is added to `capabilities.py`.

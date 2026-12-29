@@ -9,7 +9,7 @@ layout: [NT, NN, TN]
 shapes:
   - {m: [1, 2147483647], n: [1, 2147483647], k: [1, 2147483647]}
 contract: >-
-  run(a, b, out, *, layout, write="overwrite") -> None, the entry of gemm/_harness/gemm.py: 2-D
+  run(a, b, out, *, layout, write="overwrite") -> None, the entry of dispatch/gemm/contracts/gemm.py: 2-D
   contiguous torch tensors on one GPU, a and b both bfloat16, both float16 or both float32, out
   [m, n] preallocated and contiguous, of the dtype of a and b or float32; out = op(a) @ op(b), op a
   transposition where the layout has a T (NT a[m, k] @ b[n, k].T, NN a[m, k] @ b[k, n], TN

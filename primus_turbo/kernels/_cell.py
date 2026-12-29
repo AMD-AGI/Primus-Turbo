@@ -27,31 +27,27 @@ PACKAGE = "primus_turbo"
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent  # the directory holding kernels/ and common/
 KERNELS = "kernels"
 COMMON = "common"
-FAMILY_README = "README.md"  # a family directory (kernels/<operator>/) holds it, its dispatch and its harness
+FAMILY_README = "README.md"  # an operator directory (kernels/<operator>/) holds it and its Cells
 MANIFEST = "manifest.yaml"
 COMPONENT = "component.yaml"
 RESULTS = "results.jsonl"
-# The operator harnesses: kernels/<operator>/_harness/<harness>.py states the shape fields, layouts and
-# precisions of a contract as literal constants, and the Cells that implement it are held to them.
-HARNESS = "_harness"
 # Which kernel runs a call of an operator is not here: it is the dispatch's, primus_turbo/dispatch/<operator>/, with its
 # defaults as data in policies/<arch>.py. The front ends call it, so it imports none of them; nothing under kernels/
-# imports it.
-# How the dispatch reads a call of an operator, kernels/<operator>/contracts/: the words of each contract, one module of
-# literals per contract named after it (CONTRACT_CONSTANTS), and the code that reads a call in them, its request metadata
-# and its wordings, one private module per signature family. Python modules, held to the rule of the dispatch: no front
-# end. A library's kernels (hipBLASLt, CK, AITER) are Cells like any other.
+# imports it. A library's kernels (hipBLASLt, CK, AITER) are Cells like any other.
+DISPATCH = "dispatch"
+# What a Cell implements is the operator's too: dispatch/<operator>/contracts/<contract>.py, which the field harness of
+# a manifest names. It states the words of the contract as literals (CONTRACT_CONSTANTS), which the Cells are held to
+# and the dispatch words a call in, and the harness that judges a Cell for bench: the reference, the bounds, the shapes
+# that its evidence includes (HARNESS_CONSTANTS) and the timing.
 CONTRACTS = "contracts"
-_OPERATOR_PACKAGES = (HARNESS, CONTRACTS)
 FRONT_ENDS = ("pytorch", "jax")
-# What a harness may import besides the modules beside it, the standard library and the names
+# What a contract may import besides the modules beside it, the standard library, components and the names
 # primus_turbo.kernels offers; and what would hide an import from the check.
 HARNESS_FRAMEWORKS = ("torch",)
-# The words of a contract, literals of contracts/<contract>.py: the shape fields; the operand layouts; the precisions;
-# the positional arguments of an entry, in order; the forms of a call, {field: values}, the default first.
+# The words of a contract: the shape fields; the operand layouts; the precisions; the positional arguments of an entry,
+# in order; the forms of a call, {field: values}, the default first.
 CONTRACT_CONSTANTS = ("FIELDS", "LAYOUTS", "PRECISIONS", "OPERANDS", "TAKES")
-# What a harness states for bench as literals: the shapes that the evidence of every Cell has to include, for the first
-# form a Cell takes and for each other one. It imports the words of its contract.
+# The shapes that the evidence of every Cell has to include, for the first form a Cell takes and for each other one.
 HARNESS_CONSTANTS = ("REQUIRED", "REQUIRED_FORMS")
 # The one name of a Python entry, and the field of TAKES that a manifest gives as a key of its own.
 ENTRY, OPERAND_FORMAT = "run", "operand_format"
@@ -174,8 +170,8 @@ class Cell:
 
     @property
     def harness(self):
-        """The name of the harness (``_harness/<harness>.py`` of its operator) whose contract the
-        Cell implements: the operator's own, or the one of the operator's variant the manifest names."""
+        """The name of the contract the Cell implements (``dispatch/<operator>/contracts/<harness>.py``): the
+        operator's own, or the one of the operator's variant the manifest names."""
         return self.manifest.get("harness") or self.manifest["operator"]
 
     @property
@@ -209,7 +205,7 @@ class Cell:
 
     @property
     def takes(self):
-        """``{field: values}``: the forms of a call the Cell runs, for the fields of its harness's ``TAKES``: what
+        """``{field: values}``: the forms of a call the Cell runs, for the fields of its contract's ``TAKES``: what
         ``takes`` of the manifest lists and ``operand_format``. A field that is left out stands for the first value
         the harness gives it; ``true`` for both of a flag."""
         takes = dict(self.manifest.get("takes") or {})
@@ -326,7 +322,9 @@ def validate(manifest, path, root=PACKAGE_ROOT):
     errors += _entry_errors(manifest, path) + _build_errors(manifest)
     harness = manifest.get("harness")
     if "harness" in manifest and not (isinstance(harness, str) and harness.isidentifier()):
-        errors.append(f"harness {harness!r} must be the name of a harness module ({HARNESS}/<harness>.py)")
+        errors.append(
+            f"harness {harness!r} must be the name of a contract ({DISPATCH}/<operator>/{CONTRACTS}/<harness>.py)"
+        )
     if "takes" in manifest:
         errors += _takes_errors(manifest["takes"])
     if OPERAND_FORMAT in manifest:
@@ -334,7 +332,7 @@ def validate(manifest, path, root=PACKAGE_ROOT):
         names = formats if isinstance(formats, list) else [formats]
         if not _strings(names) or not names or len(set(names)) != len(names):
             errors.append(
-                f"{OPERAND_FORMAT} must be a name of the harness's TAKES, or a list of distinct ones"
+                f"{OPERAND_FORMAT} must be a name of the contract's TAKES, or a list of distinct ones"
             )
     requires = manifest.get("requires", [])
     if (
@@ -382,7 +380,7 @@ def _layout_errors(manifest):
     """``layout`` is one name, or a list of names. A Python Cell of a list has one entry, which takes the layout by
     keyword; a native one has a symbol, and so an entry, named after each (lowercase). Of several entries of a Cell of
     one layout, the one named after it is what the tools check and time; whether there may be others is said by the
-    harness (``_signature_errors``)."""
+    contract (``_signature_errors``)."""
     layout, entry = manifest["layout"], manifest.get("entry")
     names = [layout] if isinstance(layout, str) else layout
     if (
@@ -468,7 +466,7 @@ def _shapes_errors(shapes):
 
 def _takes_errors(takes):
     if not isinstance(takes, dict) or not takes:
-        return ["takes must map fields of the harness's TAKES to the values the Cell runs"]
+        return ["takes must map fields of the contract's TAKES to the values the Cell runs"]
     errors = []
     for field, values in takes.items():
         listed = isinstance(values, list) and values and all(isinstance(v, (str, bool)) for v in values)
@@ -525,7 +523,7 @@ def entry_signature(cell, name):
 
 
 def _signature_errors(cell, constants, where):
-    """Whether the entry of a Python Cell is the one its harness defines, for a harness that states its ``OPERANDS``:
+    """Whether the entry of a Python Cell is the one its contract defines, for a contract that states its ``OPERANDS``:
     one function, ``run``, with these by position, and by keyword the layout, if the Cell has several, and each field
     of ``TAKES`` it takes another value than the default of. A field named after an operand (``out``) is not an
     argument: the tensor says it."""
@@ -678,15 +676,12 @@ def native_include_dirs(root=PACKAGE_ROOT):
 
 def package_files(root=PACKAGE_ROOT):
     """What a package of ``root`` must carry besides its Python packages, relative to ``root``: the
-    files of the Cells (their directories are not packages), the operators' dispatch, defaults, contracts and
-    harnesses, and
-    what a component holds besides modules. File by file, because a build writes beside the sources: what hipify
-    generates (``x_hip.h``, ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
+    files of the Cells (their directories are not packages), the READMEs of the operators, and what a component holds
+    besides modules. File by file, because a build writes beside the sources: what hipify generates (``x_hip.h``,
+    ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
     root = Path(root)
     files = [root / KERNELS / "README.md", root / COMMON / "README.md"]
     files += sorted((root / KERNELS).glob("*/README.md"))
-    for package in _OPERATOR_PACKAGES:
-        files += sorted((root / KERNELS).glob(f"*/{package}/*.py"))
     for manifest in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
         files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
     for component in component_paths(root):
@@ -850,11 +845,10 @@ def _has_files(directory):
 
 def layout_errors(root=PACKAGE_ROOT):
     """What is under ``kernels/`` without being in a Cell: a file at the operator or architecture
-    level (an operator has its README.md, its dispatch and its ``_harness/``, ``defaults/`` and ``contracts/`` of
-    Python modules there), a
-    directory there that is not named like one, a Cell directory without a manifest, and a manifest inside a Cell. Found by walking the tree, so code cannot avoid the checks by not having
-    a manifest. The package's own files directly in ``kernels/`` are not kernels; directories that
-    hold nothing but caches are skipped."""
+    level (an operator has only its README.md there), a directory there that is not named like one, a Cell directory
+    without a manifest, and a manifest inside a Cell. Found by walking the tree, so code cannot avoid the checks by not
+    having a manifest. The package's own files directly in ``kernels/`` are not kernels; directories that hold nothing
+    but caches are skipped."""
     base, errors = Path(root) / KERNELS, []
     if not base.is_dir():
         return errors
@@ -874,13 +868,6 @@ def layout_errors(root=PACKAGE_ROOT):
         errors += stray(op_dir, [f for f in files if f != FAMILY_README])
         for arch in arch_dirs:
             arch_dir = op_dir / arch
-            if arch in _OPERATOR_PACKAGES:
-                dirs, files = _children(arch_dir)
-                errors += [
-                    f"{arch_dir.relative_to(root).as_posix()}/{name}: {arch}/ holds Python modules only"
-                    for name in dirs + [f for f in files if not f.endswith(".py")]
-                ]
-                continue
             if not _has_files(arch_dir):
                 continue
             if not _ARCH.fullmatch(arch) and arch != GENERIC:
@@ -1166,32 +1153,27 @@ def _results_errors(cell):
     return errors
 
 
-def harness_path(root, operator, harness):
-    """Where the harness ``harness`` of ``operator`` is, whether or not it exists."""
-    return Path(root) / KERNELS / operator / HARNESS / f"{harness}.py"
-
-
 def contract_path(root, operator, contract):
-    """Where the words of the contract ``contract`` of ``operator`` are, whether or not they exist."""
-    return Path(root) / KERNELS / operator / CONTRACTS / f"{contract}.py"
+    """Where the contract ``contract`` of ``operator`` is, whether or not it exists."""
+    return Path(root) / DISPATCH / operator / CONTRACTS / f"{contract}.py"
 
 
-def harness_module(operator, harness=None):
-    """The module name of a harness, or of the package that holds the harnesses of ``operator``."""
-    return ".".join([PACKAGE, KERNELS, operator, HARNESS, *([harness] if harness else [])])
+def contract_module(operator, contract=None):
+    """The module name of a contract, or of the package that holds the contracts of ``operator``."""
+    return ".".join([PACKAGE, DISPATCH, operator, CONTRACTS, *([contract] if contract else [])])
 
 
-def _harness_imports(path, operator):
-    """``(modules, components, errors)`` of a harness module: the modules beside it that it imports, the components, and
-    every import a harness must not have. All spellings of the import statement count, wherever they are in the
+def _contract_imports(path, operator):
+    """``(modules, components, errors)`` of a contract module: the modules beside it that it imports, the components, and
+    every import a contract must not have. All spellings of the import statement count, wherever they are in the
     file; imports by other means are errors, so nothing the module depends on is left out silently."""
-    package, tools, common = harness_module(operator), f"{PACKAGE}.{KERNELS}", f"{PACKAGE}.{COMMON}."
-    contracts = f"{tools}.{operator}.{CONTRACTS}."
+    package, tools, common = contract_module(operator), f"{PACKAGE}.{KERNELS}", f"{PACKAGE}.{COMMON}."
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"))
     except (OSError, SyntaxError, ValueError, RecursionError, MemoryError) as e:
-        return set(), set(), [f"cannot be parsed ({type(e).__name__})"]
+        return set(), set(), [f"cannot be parsed ({type(e).__name__}: {' '.join(str(e).split())})"]
     modules, components, errors = set(), set(), []
+    root = path.parents[3]
 
     def imported(name, imports_from=False):
         parts = name.split(".")
@@ -1200,23 +1182,20 @@ def _harness_imports(path, operator):
             if (path.parent / f"{module}.py").is_file():
                 modules.add(module)
             else:
-                errors.append(f"imports {name}, which is no module of its {HARNESS}/")
+                errors.append(f"imports {name}, which is no module of its {CONTRACTS}/")
         elif name == package:
             errors.append(f"imports the package {package}; import its modules")
-        elif name.startswith(contracts) and len(parts) == 5 and not parts[4].startswith("_"):
-            if not (path.parents[1] / CONTRACTS / f"{parts[4]}.py").is_file():
-                errors.append(f"imports {name}, which is no contract of its {CONTRACTS}/")
-        elif name.startswith(common) and _component_of(path.parents[3], parts[2:]):
-            components.add(_component_of(path.parents[3], parts[2:]))
+        elif name.startswith(common) and _component_of(root, parts[2:]):
+            components.add(_component_of(root, parts[2:]))
         elif parts[0] == PACKAGE:
             public = name.startswith(tools + ".") and imports_from and len(parts) == 3
-            public = public and not parts[2].startswith("_") and not (path.parents[2] / parts[2]).exists()
+            public = public and not parts[2].startswith("_") and not (root / KERNELS / parts[2]).exists()
             if name != tools and not public:
                 errors.append(
-                    f"imports {name}: of {PACKAGE}, a harness uses only what {tools} offers and components"
+                    f"imports {name}: of {PACKAGE}, a contract uses only what {tools} offers and components"
                 )
         elif parts[0] in _IMPORT_MODULES:
-            errors.append(f"imports {parts[0]}: a harness imports with import statements only")
+            errors.append(f"imports {parts[0]}: a contract imports with import statements only")
         elif parts[0] not in HARNESS_FRAMEWORKS and parts[0] not in sys.stdlib_module_names:
             errors.append(f"imports {name}: not the standard library or one of {HARNESS_FRAMEWORKS}")
 
@@ -1240,17 +1219,18 @@ def _harness_imports(path, operator):
             if (name in _IMPORT_NAMES and (isinstance(node, ast.Name) or name == "import_module")) or (
                 of_sys and name == "modules"
             ):
-                errors.append(f"uses {name}: a harness imports with import statements only")
+                errors.append(f"uses {name}: a contract imports with import statements only")
     return modules, components, errors
 
 
-def harness_import_errors(root):
-    """The imports no harness may have: of a Cell, of other code of the package than components and the names
-    ``primus_turbo.kernels`` offers, and any that cannot be followed. An ``__init__.py`` is a docstring only."""
+def contract_import_errors(root):
+    """The imports no contract may have: of a Cell, of the dispatch or other code of the package than components and
+    the names ``primus_turbo.kernels`` offers, and any that cannot be followed. An ``__init__.py`` is a docstring
+    only."""
     errors = []
-    for path in sorted(Path(root).glob(f"{KERNELS}/*/{HARNESS}/*.py")):
+    for path in sorted(Path(root).glob(f"{DISPATCH}/*/{CONTRACTS}/*.py")):
         label = path.relative_to(root).as_posix()
-        errors += [f"{label}: {e}" for e in _harness_imports(path, path.parents[1].name)[2]]
+        errors += [f"{label}: {e}" for e in _contract_imports(path, path.parents[1].name)[2]]
         if path.name == "__init__.py":
             try:
                 body = ast.parse(path.read_text(encoding="utf-8")).body
@@ -1261,9 +1241,7 @@ def harness_import_errors(root):
     return errors
 
 
-# The Ops package: the choice of a kernel for a call, shared by the front ends (dispatch/<operator>/api.py ...).
-DISPATCH = "dispatch"
-# What nothing under kernels/ imports: the choice of a kernel.
+# What nothing under kernels/ imports: the choice of a kernel (dispatch/<operator>/api.py ...).
 _CHOICE = re.compile(rf"{PACKAGE}\.{DISPATCH}(\..+)?")
 
 
@@ -1277,19 +1255,16 @@ def _absolute(module, level, file, root):
 
 
 def dispatch_import_errors(root):
-    """The dispatch code that imports a front end: the choice of a kernel belongs to the operator, and what a
-    training step does with the result to the front end that calls it. And the Kernels side that imports the dispatch:
-    its tools (``kernels/*.py``), and the contracts of an operator, say what a call is and what a kernel
-    takes, whoever chooses. (A Cell imports its own files, components and external libraries only; a harness is held
-    to its own rule.)"""
+    """The dispatch code that imports a front end: the choice of a kernel and the contracts belong to the operator, and
+    what a training step does with the result to the front end that calls it. And the Cell tools (``kernels/*.py``)
+    that import the choice of a kernel: they read a contract by its name, whoever chooses. (A Cell imports its own
+    files, components and external libraries only; a contract is held to its own rule, which allows less.)"""
     base, errors = Path(root) / KERNELS, []
-    ops = sorted((Path(root) / DISPATCH).rglob("*.py"))
+    contracts = set((Path(root) / DISPATCH).glob(f"*/{CONTRACTS}/*.py"))
+    ops = sorted(set((Path(root) / DISPATCH).rglob("*.py")) - contracts)
     # what reads a call and runs a library: no front end either (the tools may, for the baselines of a benchmark)
     shared = [*sorted(base.glob("_request.py")), *sorted(base.glob("_library.py"))]
-    shared += sorted(base.glob(f"*/{CONTRACTS}/*.py"))
-    kernels_side = sorted(
-        {*base.glob("*.py"), *shared}
-    )  # a harness is held to its own rule (harness_import_errors)
+    kernels_side = sorted(base.glob("*.py"))
     for file in [*ops, *kernels_side]:
         label = file.relative_to(root).as_posix()
         found, error = _file_imports(file)
@@ -1337,29 +1312,33 @@ def _literals(path, root, names, detail=False):
 
 
 def contract_constants(root, operator, contract):
-    """``(constants, error)`` of the words of a contract (``contract_path``) under ``root``: the literals of
-    ``CONTRACT_CONSTANTS``, read from the source without importing it: ``TAKES`` as ``{field: values}``, the others as
-    lists of names. The file holds a docstring and these literals only. ``(None, None)`` when there is no such file."""
+    """``(constants, error)`` of a contract (``contract_path``) under ``root``, read from the source without importing
+    it: its words, the literals of ``CONTRACT_CONSTANTS`` (``TAKES`` as ``{field: values}``, the others as lists of
+    names), and the shapes its evidence includes, ``REQUIRED`` and ``REQUIRED_FORMS`` as ``[{field: int}]`` if it states
+    them. A contract assigns each a literal at its top level and binds none of them otherwise. ``(None, None)`` when
+    there is no such file."""
     path = contract_path(root, operator, contract)
-    found, tree, error = _literals(path, root, CONTRACT_CONSTANTS, detail=True)
+    names = (*CONTRACT_CONSTANTS, *HARNESS_CONSTANTS)
+    found, tree, error = _literals(path, root, names, detail=True)
     if found is None:
         return None, error
     label = path.relative_to(root).as_posix()
-    for i, node in enumerate(tree.body):
-        docstring = (
-            i == 0 and isinstance(node, ast.Expr) and isinstance(getattr(node, "value", None), ast.Constant)
+    for node in tree.body:
+        bound = (
+            [a.asname or a.name for a in node.names] if isinstance(node, (ast.Import, ast.ImportFrom)) else []
         )
-        names = (
-            [t.id for t in node.targets if isinstance(t, ast.Name)] if isinstance(node, ast.Assign) else []
-        )
-        if not docstring and not (names and set(names) <= set(CONTRACT_CONSTANTS)):
-            return None, (
-                f"{label}: the words of a contract are a docstring and literals of {list(CONTRACT_CONSTANTS)} only "
-                f"(line {node.lineno})"
-            )
+        target = getattr(node, "target", None) if isinstance(node, (ast.AugAssign, ast.AnnAssign)) else None
+        bound += [target.id] if isinstance(target, ast.Name) else []
+        if set(bound) & set(names):
+            name = sorted(set(bound) & set(names))[0]
+            return None, f"{label}: {name} must be a literal the contract assigns (line {node.lineno})"
     if "FIELDS" not in found:
         return None, f"{label}: a contract states the operator's shape fields as a literal FIELDS"
-    for name, value in found.items():
+    constants, fields = {}, found["FIELDS"]
+    for name in CONTRACT_CONSTANTS:
+        value = found.get(name)
+        if value is None:
+            continue
         if not (isinstance(value, (tuple, list, dict)) and value) or not all(
             isinstance(n, str) for n in value
         ):
@@ -1368,30 +1347,11 @@ def contract_constants(root, operator, contract):
             isinstance(value, dict) and all(isinstance(v, tuple) and v for v in value.values())
         ):
             return None, f"{label}: TAKES maps each field to a tuple of values, the default first"
-    return {
-        n: {f: list(v) for f, v in val.items()} if n == "TAKES" else list(val) for n, val in found.items()
-    }, None
-
-
-def harness_constants(root, operator, harness):
-    """``(constants, error)`` of the contract ``harness`` names: its words (``contract_constants``), and of its harness
-    (``harness_path``), if it has one, the shapes of ``REQUIRED`` and ``REQUIRED_FORMS`` as ``[{field: int}]``. A
-    harness states none of the words itself: it imports them. ``(None, None)`` when the contract has no words."""
-    constants, error = contract_constants(root, operator, harness)
-    if error or constants is None:
-        return constants, error
-    path = harness_path(root, operator, harness)
-    found, _, error = _literals(path, root, (*HARNESS_CONSTANTS, *CONTRACT_CONSTANTS))
-    if error:
-        return None, error
-    if found is None:  # a contract without a harness: its Cells have their own tests, and no bench
-        return constants, None
-    label = path.relative_to(root).as_posix()
-    stated = _stated_words(root, operator, harness, found)
-    if stated:
-        return None, stated
-    fields = constants["FIELDS"]
-    for name, value in found.items():
+        constants[name] = {f: list(v) for f, v in value.items()} if name == "TAKES" else list(value)
+    for name in HARNESS_CONSTANTS:
+        value = found.get(name)
+        if value is None:
+            continue
         if not (isinstance(value, (tuple, list)) and value) or not all(
             isinstance(dims, tuple)
             and len(dims) == len(fields)
@@ -1403,38 +1363,24 @@ def harness_constants(root, operator, harness):
     return constants, None
 
 
-def _stated_words(root, operator, harness, found):
-    """The error of a harness that states words of its contract itself (``found``: its literals), or None."""
-    stated = [name for name in CONTRACT_CONSTANTS if name in found]
-    if not stated:
-        return None
-    label = harness_path(root, operator, harness).relative_to(root).as_posix()
-    where = contract_path(root, operator, harness).relative_to(root).as_posix()
-    return f"{label}: states {stated}, the words of its contract, which are {where}: import them"
-
-
 def contract_errors(root):
-    """What is wrong with the words of every contract (``contracts/<contract>.py``, the modules of ``contracts/`` whose
-    names do not start with an underscore; see ``contract_constants``), and every harness that states them itself."""
+    """What is wrong with every contract (``dispatch/<operator>/contracts/<contract>.py``, the modules of
+    ``contracts/`` whose names do not start with an underscore; see ``contract_constants``)."""
     errors = []
-    for path in sorted(Path(root).glob(f"{KERNELS}/*/{CONTRACTS}/[!_]*.py")):
+    for path in sorted(Path(root).glob(f"{DISPATCH}/*/{CONTRACTS}/[!_]*.py")):
         _, error = contract_constants(root, path.parents[1].name, path.stem)
         errors += [error] if error else []
-    for path in sorted(Path(root).glob(f"{KERNELS}/*/{HARNESS}/[!_]*.py")):
-        found, _, error = _literals(path, root, CONTRACT_CONSTANTS)
-        stated = _stated_words(root, path.parents[1].name, path.stem, found or {})
-        errors += [stated] if stated and not error else []
     return errors
 
 
 def harness_errors(root, cells):
     """``(errors, harnesses)``: each Cell whose shape fields, layout, precisions, forms or entry are not the words of
-    its contract (``contract_path``; the field ``harness`` of the manifest names it), each Cell that names a contract
-    without words; and the ``(operator, harness)`` whose words exist. A harness, for bench, is not required."""
+    its contract (``contract_path``; the field ``harness`` of the manifest names it), each Cell that names no contract;
+    and the ``(operator, harness)`` whose contract exists."""
     errors, with_harness = [], set()
     for operator, name in sorted({(c.operator, c.harness) for c in cells}):
         where = contract_path(root, operator, name).relative_to(root).as_posix()
-        constants, error = harness_constants(root, operator, name)
+        constants, error = contract_constants(root, operator, name)
         if error:
             errors.append(error)
         of_harness = sorted(
@@ -1474,12 +1420,12 @@ def harness_errors(root, cells):
 
 
 def _form_errors(cell, known, operands=False):
-    """What ``takes`` and ``operand_format`` of a Cell say that its harness (``TAKES``) does not define, and a Python
-    Cell with an entry of its own for another form. Where the harness states its ``OPERANDS``, ``_signature_errors``
+    """What ``takes`` and ``operand_format`` of a Cell say that its contract (``TAKES``) does not define, and a Python
+    Cell with an entry of its own for another form. Where the contract states its ``OPERANDS``, ``_signature_errors``
     says the last."""
     if known is None:
         return [
-            f"{key}: the harness defines no TAKES"
+            f"{key}: the contract defines no TAKES"
             for key in ("takes", OPERAND_FORMAT)
             if key in cell.manifest
         ]
@@ -1498,15 +1444,15 @@ def _form_errors(cell, known, operands=False):
 
 
 def form_values(cell):
-    """The ``TAKES`` of a Cell's harness, ``{}`` when it defines none."""
-    constants, _ = harness_constants(cell.root, cell.operator, cell.harness)
+    """The ``TAKES`` of a Cell's contract, ``{}`` when it defines none."""
+    constants, _ = contract_constants(cell.root, cell.operator, cell.harness)
     return (constants or {}).get("TAKES") or {}
 
 
 def forms(cell):
-    """Every form of a call that a Cell claims, ``[{field: value}]`` over the fields of its harness's ``TAKES``. The first
+    """Every form of a call that a Cell claims, ``[{field: value}]`` over the fields of its contract's ``TAKES``. The first
     is the one its benchmark times: the default of every field the Cell takes it of, else the first value it does take.
-    ``[{}]`` when the harness defines no forms."""
+    ``[{}]`` when the contract defines no forms."""
     known = form_values(cell)
     if not known:
         return [{}]
@@ -1516,7 +1462,7 @@ def forms(cell):
 
 def form_name(form):
     """The name of a form in the records, ``write=add trans_c``, from the pairs that differ from the default
-    form, in the order of the harness's ``TAKES``; ``""`` for the default one."""
+    form, in the order of the contract's ``TAKES``; ``""`` for the default one."""
     return " ".join(field if value is True else f"{field}={value}" for field, value in form)
 
 
@@ -1553,9 +1499,9 @@ def check(root=PACKAGE_ROOT):
     manifest names that its source does not define, architectures misspelled in names, undeclared,
     missing or cyclic components, implementation code reaching into another Cell (Python imports and
     native includes) or into other code of the package, Cells that do not use the shape fields, layouts,
-    precisions, forms and entry signature of their operator's harness (or, without one, the shape fields of the
-    operator's other Cells), harnesses with an import they must not have, dispatch code that imports a front end, unreadable or incomplete records, and anything under ``common/`` depending on a
-    Cell."""
+    precisions, forms and entry signature of their contract (or, without one, the shape fields of the operator's other
+    Cells), contracts with an import they must not have, dispatch code that imports a front end, unreadable or
+    incomplete records, and anything under ``common/`` depending on a Cell."""
     root = Path(root).resolve()
     errors = layout_errors(root) + naming_errors(root)
     cells, invalid = discover(root)
@@ -1563,7 +1509,7 @@ def check(root=PACKAGE_ROOT):
     for cell in cells:
         errors += _symbol_errors(cell) + boundary_errors(cell) + _results_errors(cell)
     harness, with_harness = harness_errors(root, cells)
-    errors += contract_errors(root) + harness_import_errors(root) + dispatch_import_errors(root)
+    errors += contract_errors(root) + contract_import_errors(root) + dispatch_import_errors(root)
     errors += harness + shape_field_errors([c for c in cells if (c.operator, c.harness) not in with_harness])
     components, graph = component_paths(root), {}
     for path in components:

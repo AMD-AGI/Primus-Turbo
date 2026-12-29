@@ -17,8 +17,8 @@ timed on ragged groups in one interleaved run with the baselines:
 ``--record`` appends a validate and a bench record per shape to the Cell's results.jsonl.
 """
 
+from primus_turbo.dispatch.grouped_gemm.contracts import _baselines
 from primus_turbo.kernels import _bench
-from primus_turbo.kernels.grouped_gemm._harness import _baselines
 
 PRECISIONS = ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp8_e5m2xe4m3", "mxfp8_e4m3xe5m2")
 SHAPES = [  # (g, m, n, k)

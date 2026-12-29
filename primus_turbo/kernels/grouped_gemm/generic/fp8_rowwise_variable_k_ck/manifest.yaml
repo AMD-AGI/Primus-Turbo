@@ -11,7 +11,7 @@ shapes:
   - {g: [1, 1048576], m: [1, 2147483647], n: [1, 2147483647], k: [1, 2147483647]}
 contract: >-
   run(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens, out, *, trans_c=False, cap_cu=0) -> None, the entry of
-  grouped_gemm/_harness/grouped_gemm_fp8_rowwise_variable_k.py: contiguous FP8 a [k, m] and b [k, n], float32 scales
+  dispatch/grouped_gemm/contracts/grouped_gemm_fp8_rowwise_variable_k.py: contiguous FP8 a [k, m] and b [k, n], float32 scales
   a_scale_inv (m,) and b_scale_inv (n,), on one GPU, group_offs int64 [g + 1] and group_lens int64 [g], out [g, m,
   n] ([g, n, m] for trans_c) contiguous, bfloat16 or float16, overwritten. Computed by Composable Kernel through the
   launcher the package builds at install with PRIMUS_TURBO_BUILD_CK

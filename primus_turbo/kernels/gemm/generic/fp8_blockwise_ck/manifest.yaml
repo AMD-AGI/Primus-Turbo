@@ -10,8 +10,8 @@ layout: [NT, NN, TN]
 shapes:
   - {m: [1, 2147483647], n: [1, 2147483647], k: [1, 2147483647]}
 contract: >-
-  run(a, a_scale_inv, b, b_scale_inv, out, *, layout) -> None, the entry of gemm/_harness/gemm_fp8_blockwise.py: 2-D contiguous torch tensors on one GPU, a and b
-  FP8 of one format (E4M3 or E5M2, the fnuz formats on gfx942; CK computes one of each wrong), a_scale_inv and b_scale_inv float32, one scale per block of 128 as gemm/_harness/gemm_fp8_blockwise.py has them, out contiguous, bfloat16 or
+  run(a, a_scale_inv, b, b_scale_inv, out, *, layout) -> None, the entry of dispatch/gemm/contracts/gemm_fp8_blockwise.py: 2-D contiguous torch tensors on one GPU, a and b
+  FP8 of one format (E4M3 or E5M2, the fnuz formats on gfx942; CK computes one of each wrong), a_scale_inv and b_scale_inv float32, one scale per block of 128 as dispatch/gemm/contracts/gemm_fp8_blockwise.py has them, out contiguous, bfloat16 or
   float16 [m, n] (no trans_c: exchanging the operands would pair the 128x128 scale blocks of b with the rows of
   the output); out = the product of the scaled op(a)
   and op(b) (NT, NN, TN). Computed by Composable Kernel through the launcher the package builds at install with

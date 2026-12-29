@@ -21,7 +21,6 @@ import primus_turbo.pytorch.ops.utils as ops_utils
 from primus_turbo.dispatch import _cells as dispatch_cells
 from primus_turbo.dispatch.gemm import _fp8 as gemm_fp8_kernels
 from primus_turbo.dispatch.gemm import api as gemm_dispatch
-from primus_turbo.kernels.gemm.contracts import _fp8 as gemm_fp8_contract
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -388,7 +387,6 @@ def arch(monkeypatch):
             qt_mod,
             gemm_dispatch,
             gemm_fp8_kernels,
-            gemm_fp8_contract,
             grouped_dispatch,
             *_OPS,
         ):

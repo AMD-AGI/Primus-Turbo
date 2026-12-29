@@ -14,8 +14,8 @@ Kernels side's, in [`kernels/gemm/`](../../../kernels/gemm/):
 | [`dispatch/gemm/api.py`](../../../dispatch/gemm/api.py) | **start here**: one function per kind of call, and `_run`, which hands it to the dispatcher of its precision |
 | [`dispatch/gemm/policies/`](../../../dispatch/gemm/policies/__init__.py) | what runs when nobody asks for anything else, one file per architecture: the only place of the dispatch that names an architecture or a Cell |
 | [`dispatch/gemm/_cells.py`](../../../dispatch/gemm/_cells.py) | what the precisions share of the Cells, and the tuning key |
-| `dispatch/gemm/_bf16.py`, `_fp8.py` | per precision: the Cells' words for a call, the backends, the dispatcher |
-| [`kernels/gemm/contracts/`](../../../kernels/gemm/contracts/) | what a call is: its request metadata and its words in the harnesses' vocabulary |
+| `dispatch/gemm/_bf16.py`, `_fp8.py` | per precision: a call in the words of its contract, from its request metadata; the backends, the dispatcher |
+| [`dispatch/gemm/contracts/`](../../../dispatch/gemm/contracts/__init__.py) | the contracts: what a Cell of one signature implements, its words, and the harness that judges it |
 
 The FP8 operator, with its quantization, is `../gemm_fp8.py`. It comes in through the same `api.py`, and so does one
 group of the grouped GEMM.
@@ -90,7 +90,7 @@ What the dense GEMM's dispatch adds to those rules is small:
   bf16, fp16 and fp32 run hipBLASLt. FP8 follows the scales: hipBLASLt for one per tensor and for MXFP8, Triton per row
   and per block. gfx1250 has one MXFP8 kernel, a FlyDSL Cell. A new architecture without a file
   has the common backends and no default Cell.
-- **How a call reads in the words of a harness** is `kernels/gemm/contracts/` (`CELLS` in `_bf16.py` and `_fp8.py` ask it): architecture,
+- **How a call reads in the words of its contract** is `_bf16.py` and `_fp8.py` (their `CELLS`): architecture,
   layout, precision, shape, and the form (adding into `out`, the dtype of `out`, a transposed `out`, the operand format).
   Which Cell takes it is their manifests' answer alone, for a default Cell as for any other, so a new one changes no
   file of the dispatch. The words are

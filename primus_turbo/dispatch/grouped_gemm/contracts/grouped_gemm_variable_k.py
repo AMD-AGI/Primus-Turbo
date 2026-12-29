@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Variable-K GEMM harness, bf16 / fp16: ``out[i] = a[rows of i].T @ b[rows of i]`` for ``g`` groups.
+"""Variable-K GEMM contract, bf16 / fp16: ``out[i] = a[rows of i].T @ b[rows of i]`` for ``g`` groups.
 
 The gradient of the weights of a mixture of experts. A Cell has one entry (``frameworks: [pytorch]``,
 ``abi: python``)::
@@ -32,23 +32,30 @@ checked and recorded form by form:
 
 What a form allows for some shapes only is the Cell's ``supports``, whose request names the form.
 
-Every check runs all splits of ``_groups.py``, and ``ragged`` once more with padding rows that hold NaN. The
-evidence of every Cell includes the shapes of ``REQUIRED`` in the first form it takes, and those of
-``REQUIRED_FORMS`` in the others, as far as the Cell takes them. Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``,
-``PRECISIONS`` and ``TAKES``, are ``contracts/grouped_gemm_variable_k.py``, which ``python -m primus_turbo.kernels
-check`` holds the manifests and the entries of the Cells to; the constants below are literals it reads too.
+Every check runs all splits of ``_groups.py``, and ``ragged`` once more with padding rows that hold NaN. The evidence of
+every Cell includes the shapes of ``REQUIRED`` in the first form it takes, and those of ``REQUIRED_FORMS`` in the
+others, as far as the Cell takes them. Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and ``TAKES``,
+are the literals below, as are the shapes the evidence requires: ``python -m primus_turbo.kernels check`` reads them
+without importing this module and holds the manifests and the entries of the Cells to them, and the dispatch words a
+call in them.
 """
 
 import functools
 
-from primus_turbo.kernels.grouped_gemm._harness import _groups
-from primus_turbo.kernels.grouped_gemm.contracts.grouped_gemm_variable_k import (  # noqa: F401  (bench reads them here)
-    FIELDS,
-    LAYOUTS,
-    OPERANDS,
-    PRECISIONS,
-    TAKES,
-)
+from primus_turbo.dispatch.grouped_gemm.contracts import _groups
+
+FIELDS = ("g", "m", "n", "k")  # groups, rows and columns of one group's out, rows of a and b
+OPERANDS = ("a", "b", "group_offs", "group_lens", "out")
+LAYOUTS = {
+    "TN": {"a": ("k", "m"), "b": ("k", "n")},
+}
+PRECISIONS = ("bf16", "fp16")
+TAKES = {
+    "write": ("overwrite", "add"),
+    "out": ("same", "fp32"),
+    "trans_c": (False, True),
+    "cap_cu": (False, True),
+}
 
 CAP_CU = 32  # the limit a check gives a kernel that honours one
 # (g, m, n, k): whole tiles; m and n inside a tile; a long contraction into a small out; many short groups

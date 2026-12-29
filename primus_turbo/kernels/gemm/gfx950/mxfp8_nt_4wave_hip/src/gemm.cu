@@ -5,7 +5,7 @@
  **************************************************************************************************/
 
 // MXFP8 GEMM (NT) on the Turbo 256x256x128 4-wave MFMA kernel, with the C signature that
-// src/bind.py binds to the entry of gemm/_harness/gemm_mxfp8.py. The device kernels are in
+// src/bind.py binds to the entry of dispatch/gemm/contracts/gemm_mxfp8.py. The device kernels are in
 // turbo_gemm_mxfp8_kernel.h and their launch is launch.h. No state: the caller passes the workspace
 // of the two preshuffled scale arrays.
 

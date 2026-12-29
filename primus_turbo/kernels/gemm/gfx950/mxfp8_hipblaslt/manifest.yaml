@@ -9,7 +9,7 @@ layout: NT
 shapes:
   - {m: [16, 2147483647], n: [16, 2147483647], k: [128, 2147483647]}
 contract: >-
-  run(a, a_scale, b, b_scale, out, *, write="overwrite") -> None, the entry of gemm/_harness/gemm_mxfp8.py with
+  run(a, a_scale, b, b_scale, out, *, write="overwrite") -> None, the entry of dispatch/gemm/contracts/gemm_mxfp8.py with
   row-major operands (its operand_format, the default): a [m, k] and b [n, k] contiguous FP8 (E4M3 or E5M2, one of each too), a_scale [m, k / 32] and
   b_scale [n, k / 32] float8_e8m0fnu, out [m, n] contiguous, bfloat16 or float16, or float32 to add into, m and n
   multiples of 16, k of 128, out below 2**32 bytes; out = a @ b.T with the block scales, write="add" adds it to

@@ -62,13 +62,13 @@
 | 现在 | 行数 | 里面的每一块 | 归属 |
 |---|---:|---|---|
 | `dispatch.py` | 322 | 8 个公开入口、前端的查询接口、`_run`、`_default`、MXFP6 改写成 MXFP4 的组合 | `dispatch/gemm/api.py` |
-| `dispatch_request.py` | 73 | 布局名、逻辑形状 | `kernels/gemm/contracts/` |
+| `dispatch_request.py` | 73 | 布局名、逻辑形状 | `dispatch/gemm/_cells.py` |
 | | | `tune_key` | 删除：键由请求元数据生成（3.1） |
-| `dispatch_bf16.py` | 261 | `calls`、`why_no_call`（L58–L104） | `contracts/` |
+| `dispatch_bf16.py` | 261 | `calls`、`why_no_call`（L58–L104） | `dispatch/gemm/_bf16.py`，按契约的词汇翻译 |
 | | | `run`（L106–L129） | 框架侧 |
 | | | `GEMMHipBLASLtBackend`（L139–L183） | Cell `gemm/generic/bf16_hipblaslt`（#943） |
 | | | 后端表、`_signature`、dispatcher 子类（L186–L261） | 删除：候选来自 manifest，顺序来自策略 |
-| `dispatch_fp8.py` | 504 | “按 scale 粒度属于哪个契约”、`calls`、`why_no_call` | `api.py` 决定契约，`contracts/` 判断合法性和表示 |
+| `dispatch_fp8.py` | 504 | “按 scale 粒度属于哪个契约”、`calls`、`why_no_call` | `api.py` 决定契约，`dispatch/gemm/_fp8.py` 判断合法性和表示 |
 | | | `run`（L233–L269） | 框架侧 |
 | | | hipBLASLt、CK 两个后端 | 每个库、每个契约一个 Cell，如 `gemm/generic/fp8_tensorwise_ck` |
 | | | `prefers_nt` | `api.py` 的查询接口 |
@@ -84,10 +84,10 @@
 | | | CK 和 hipBLASLt 的 4 个后端、work-steal 的计数器（L102–L408） | 库的 Cell，每个库、每个契约一个 |
 | | | 调优时把 `group_lens` 换成均匀分布（`_balanced`） | Ops 的调优；和“按负载测量”的关系见第 6 节 Q6 |
 | | | 两个 dispatcher 子类和 `make_key` | 删除 |
-| `dispatch_cells.py` | 282 | 两个契约的 `calls`、`_unsaid` | `contracts/` |
+| `dispatch_cells.py` | 282 | 两个契约的 `calls`、`_unsaid` | `dispatch/grouped_gemm/_cells.py` |
 | | | 两个 `run`（L91–L99、L207–L238） | 框架侧 |
 | `dispatch_fp8.py` | 949 | 4 个库后端（L76–L392） | 库的 Cell |
-| | | 两个 MX 契约的 `calls`、`_unsaid`，两个 `run` | `contracts/`，框架侧 |
+| | | 两个 MX 契约的 `calls`、`_unsaid`，两个 `run` | `dispatch/grouped_gemm/_fp8.py`，框架侧 |
 | | | 公开入口、量化前的查询（`mxfp8_operand_format`、`mxfp8_reads_k_blocked`、`adds_mx_into`） | `api.py` |
 
 ### 2.4 默认表的字段
@@ -150,10 +150,12 @@ Cell 的准入只看契约给出的表示（[`_supported`][supported] 现在已�
 
 ### 3.2 契约模块提供什么
 
-详细设计把词汇、合法性和等价表示都放在 `contracts/<contract>.py`。这里建议在同一个目录下分成两类模块（第 6 节 Q2）：
+详细设计把词汇、合法性和等价表示都归契约。落地时契约归算子（第 6 节 Q2）：`dispatch/<operator>/contracts/<contract>.py`
+一个契约一个模块，开头是五个词汇常量（字面量），后面是 Harness（参考、容差、必测负载、计时）；把一次调用翻译成契约词汇的代码，
+按签名族放在 dispatch 的模块里：
 
 ```python
-# contracts/gemm.py：一个契约一个文件，只有字面量（现在 Harness 文件开头的五个常量，原样搬来）
+# dispatch/gemm/contracts/gemm.py：一个契约一个模块，开头是字面量，`kernels check` 不导入模块就能读到
 FIELDS = ("m", "n", "k")
 OPERANDS = ("a", "b", "out")
 LAYOUTS = {"NT": {"a": ("m", "k"), "b": ("n", "k")}, ...}
@@ -162,13 +164,13 @@ TAKES = {"write": ("overwrite", "add"), "out": ("same", "fp32", "other16")}
 ```
 
 ```python
-# contracts/_dense.py、_fp8.py ……：一个签名族一个文件，是代码（示意）
+# dispatch/gemm/_bf16.py、_fp8.py ……：一个签名族一个模块，是代码（示意）
 def illegal(meta) -> Optional[str]: ...           # None，或者这个请求为什么不合法
 def representations(meta) -> Tuple[Call, ...]: ...  # 与原请求等价的表示，首选的在前；空表示只有库能接
 def why_none(meta) -> str: ...                    # representations 为空的原因，用于 pin 的报错
 ```
 
-分成两类文件，是因为粒度不同：词汇是每个契约一份。合法性检查是每个签名族一份：FP8 的一次调用要先看 scale 粒度才知道属于四个契约里的哪一个，
+词汇和翻译代码分开放，是因为粒度不同：词汇是每个契约一份。合法性检查是每个签名族一份：FP8 的一次调用要先看 scale 粒度才知道属于四个契约里的哪一个，
 现在的 [`calls`][fp8-calls] 也是四个契约共用一段代码。
 
 `illegal` 和 `representations` 要分开。现在两种情况都表现为 `calls()` 返回空：请求本身不合法（操作数不在同一个 GPU 上、形状对不上），
@@ -267,11 +269,13 @@ POLICY = {
 现在的工具按文件名认算子目录里的东西：
 
 - [`layout_errors`][layout-errors]：算子目录下只允许 `README.md` 和 [`dispatch*.py`][dispatch-re]，非 Cell 目录只允许 `_harness` 和 `defaults`。
-  要改成允许 `contracts`，不再允许 `dispatch*.py`、`defaults` 和 `libraries`。
-- [`package_files`][package-files]：算子目录不是 Python 包，打包是按文件列的，新目录要列进去。
+  改成算子目录下只有 `README.md` 和 Cell：`dispatch*.py`、`defaults`、`libraries`、`_harness`、`contracts` 都不再允许。
+- [`package_files`][package-files]：算子目录不是 Python 包，打包是按文件列的。契约搬进 `dispatch/` 之后是普通的包，
+  由 `find_packages` 打包，不用再列。
 - [`dispatch_import_errors`][dispatch-imports]：现在检查“dispatch 不 import 前端”。改成两条：`kernels/` 不 import `dispatch/` 和前端；`dispatch/` 不 import 前端。
   “依赖只从 Ops 指向 Kernels”由此变成机器检查。
-- [`harness_constants`][harness-constants]：五个词汇常量改从 `contracts/<contract>.py` 读。生产入口、`check` 和 `evidence` 共用这些常量。
+- [`harness_constants`][harness-constants]：改名 `contract_constants`，从 `dispatch/<operator>/contracts/<contract>.py` 读五个词汇常量和必测负载。
+  生产入口、`check` 和 `evidence` 共用这些常量；`kernels bench` 按名字导入这个模块取 Harness。
 - 文档和 skill 里写到这些文件名或“Harness 里的常量”的：`kernels/README.md`、两个算子的 README、`docs/architecture.md`、
   `docs/operators/gemm.md`、`pytorch/ops/gemm/README.md`，以及 `agent/skills/` 下的 `kernel-develop` 和 `primus-turbo-develop`。
 
@@ -285,7 +289,7 @@ POLICY = {
 | 2 | 请求元数据（3.1）：一个签名族一个 PR，带调试开关；先测开销 | 否 | 不变 |
 | 3 | 库做成 Cell（3.3），一个库一个 PR：先 dense GEMM 的 CK FP8、hipBLASLt FP8，再 grouped GEMM 的 CK、hipBLASLt；FP4、FP6 的 GEMM 连同 `libraries/` 先删掉，以后以 Cell 的形式重新加回 | 否 | 新 Cell 各自记录 |
 | 4 | 准入统一：四条路径都走 Kernels 的准入接口；取消 `any_shape`，一个 Cell 一个 PR | 否 | 最多 8 个 Cell 重录 |
-| 5 | 建 `contracts/`：先搬合法性和表示的代码（不动 Harness）；再搬五个词汇常量 | 是 | 不变 |
+| 5 | 契约归算子：词汇常量和 Harness 合成 `dispatch/<operator>/contracts/<contract>.py`，合法性和表示的代码并入 dispatch 的签名族模块 | 是 | 不变 |
 | 6a | 建 `dispatch/`，先迁 dense GEMM：公共调度、调优记录、`api.py`、默认表（改为 `policies/`）搬过去，切换调用方，删掉 `kernels/gemm/dispatch*.py` | 是 | 不变；调优记录作废一次 |
 | 6b | grouped GEMM 同样迁到 `dispatch/`，删掉 `kernels/grouped_gemm/dispatch*.py` | 是 | 不变 |
 | 7 | 发布策略的新格式（3.5）、发布门槛（含库的记录）、有界调优 | 否 | 库补记录 |
@@ -303,7 +307,7 @@ Torch Cell 的合入和设为默认（详细设计第 7 节）各自单独成 PR
 | 编号 | 问题 | 选项 | 倾向 | 结论 |
 |---|---|---|---|---|
 | Q1 | 词汇常量什么时候移出 Harness 文件（4.1） | a：等到下一次本来就要全量重录时一起搬。b：现在单独搬，重录 27 组。c：不搬，规定生产代码只读 Harness 文件开头的这五个常量 | a | 记录改为只写 commit 后，搬常量不再需要重录，随第 5 步搬 |
-| Q2 | 契约的字面量和合法性代码，放在同一个文件里还是分开（3.2） | a：分开，Harness 的 hash 只覆盖字面量文件。b：放一起，改合法性检查就重录这个契约的全部 Cell | a | a |
+| Q2 | 契约的字面量和合法性代码，放在同一个文件里还是分开（3.2） | a：分开，Harness 的 hash 只覆盖字面量文件。b：放一起，改合法性检查就重录这个契约的全部 Cell | a | a。2026-12-29 调整：契约和翻译代码都是算子的，归 `dispatch/<operator>/`；字面量和 Harness 合成一个契约模块（记录只写 commit，不再有 hash 的顾虑），合法性和表示的代码在签名族模块。`kernels/` 只放 Cell 和 Cell 的工具 |
 | Q3 | `dispatch/` 是否从第一天起就不 import torch（3.4） | a：先整体搬到 `dispatch/`，保留对 torch 的依赖；框架绑定和 JAX 迁移一起做。b：搬的同时就把绑定抽出来 | a。现在只有一个使用者，抽象的形状等第二个使用者来定 | a |
 | Q4 | 库在策略、报告和调优记录里叫什么 | a：`library/<name>`。b：沿用 `legacy/<backend>` | a。库是长期的候选，不是遗留物 | 库做成 Cell，用 Cell ID，如 `gemm/generic/bf16_hipblaslt` |
 | Q5 | `kernels/quantization/dispatch.py`（1016 行，没有 Cell，里面有按架构的分支）去哪 | a：同样搬到 `dispatch/quantization/`。b：这一轮不动 | 先定下来属于 Ops，搬动排在两个 GEMM 之后 | 归 Ops，排在两个 GEMM 之后。量化器按 `operand_format` 选，`QuantizedTensor` 显式带上格式，不再靠只在 gfx1250 上有意义的 shuffle 标志 |

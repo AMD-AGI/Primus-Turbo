@@ -44,9 +44,9 @@ The dense GEMM shows the pattern ([`pytorch/ops/gemm/README.md`](../../../../pri
 follows a call through it). `primus_turbo/dispatch/gemm/api.py` has the entries that the operators call, which hand
 the request to `CellDispatcher.dispatch` (`dispatch/_cells.py`), the one way to a kernel of every operator with Cells;
 `dispatch/gemm/policies/<arch>.py` the defaults, as data. A module per precision
-(`_bf16.py`, `_fp8.py`, ...) has a `Cells` that words a call for the harness, and the dispatcher with
-its `_backends` and `make_key`; a library's kernels are Cells like any other, and the words of a call are in
-`kernels/gemm/contracts/`, which imports nothing of the dispatch. The grouped GEMM's dispatch is
+(`_bf16.py`, `_fp8.py`, ...) words a call in its contract from the request metadata and has a `Cells` and the
+dispatcher with its `_backends` and `make_key`; a library's kernels are Cells like any other. The contracts are
+`dispatch/gemm/contracts/`, one module per signature, which imports nothing else of the dispatch. The grouped GEMM's dispatch is
 `dispatch/grouped_gemm/` the same way. A dispatch imports no front end. A Cell of a contract that a
 `Cells` words needs no change here.
 

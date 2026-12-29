@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""GEMM harness for Kernel Cells: ``out[m, n] = op(a) @ op(b)``, in and out in one precision.
+"""GEMM contract for Kernel Cells: ``out[m, n] = op(a) @ op(b)``, in and out in one precision.
 
 A Cell has one entry (``frameworks: [pytorch]``, ``abi: python``)::
 
@@ -27,19 +27,27 @@ those of the precision of ``out``, and the timing are the ones of ``_dense.py``.
 includes the shapes of ``REQUIRED`` in the first form it takes, and those of ``REQUIRED_FORMS`` in the others,
 as far as the Cell takes them.
 
-Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and ``TAKES``, are ``contracts/gemm.py``, which
-``python -m primus_turbo.kernels check`` holds the manifests and the entries of the Cells to; the constants below
-are literals it reads too.
+Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and ``TAKES``, are the literals below, as are the
+shapes the evidence requires: ``python -m primus_turbo.kernels check`` reads them without importing this module and
+holds the manifests and the entries of the Cells to them, and the dispatch words a call in them.
 """
 
-from primus_turbo.kernels.gemm._harness import _dense
-from primus_turbo.kernels.gemm.contracts.gemm import (  # noqa: F401  (bench reads them here)
-    FIELDS,
-    LAYOUTS,
-    OPERANDS,
-    PRECISIONS,
-    TAKES,
-)
+from primus_turbo.dispatch.gemm.contracts import _dense
+
+FIELDS = ("m", "n", "k")
+OPERANDS = ("a", "b", "out")
+# The shapes of a and b for an [m, n] output.
+LAYOUTS = {
+    "NT": {"a": ("m", "k"), "b": ("n", "k")},  # out = a @ b.T, the forward of a linear layer
+    "NN": {"a": ("m", "k"), "b": ("k", "n")},  # out = a @ b
+    "TN": {"a": ("k", "m"), "b": ("k", "n")},  # out = a.T @ b
+    "TT": {"a": ("k", "m"), "b": ("n", "k")},  # out = a.T @ b.T
+}
+PRECISIONS = ("bf16", "fp16", "fp32")
+TAKES = {
+    "write": ("overwrite", "add"),
+    "out": ("same", "fp32", "other16"),
+}
 
 # (m, n, k): whole tiles; edges in every dimension; k much longer than the output, and the other way round
 REQUIRED = ((256, 512, 1024), (1000, 776, 520), (128, 256, 8192), (4096, 2048, 64))

@@ -22,8 +22,8 @@ pytest.importorskip("triton")
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
 
-from primus_turbo.kernels.gemm._harness import _fp8  # noqa: E402
-from primus_turbo.kernels.gemm._harness import gemm_fp8_blockwise as harness  # noqa: E402
+from primus_turbo.dispatch.gemm.contracts import _quantized  # noqa: E402
+from primus_turbo.dispatch.gemm.contracts import gemm_fp8_blockwise as harness  # noqa: E402
 from primus_turbo.kernels.gemm.generic.fp8_blockwise_autotune_triton.src.entry import run  # noqa: E402
 from primus_turbo.kernels.gemm.generic.fp8_blockwise_autotune_triton.src.gemm_kernel import arch  # noqa: E402
 
@@ -33,7 +33,7 @@ if arch(torch.cuda.current_device()) not in ("gfx942", "gfx950", "gfx1250"):
 LAYOUTS = ("NT", "NN", "TN")
 PRECISIONS = ("fp8_e4m3", "fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
 FORMS = [{"out": out, "trans_c": trans_c} for out in ("bf16", "fp16") for trans_c in (False, True)]
-E4M3 = _fp8.dtype("e4m3", torch.cuda.current_device())
+E4M3 = _quantized.dtype("e4m3", torch.cuda.current_device())
 LO, HI = 1, 16384  # the claimed range of m, n and k
 
 # Few: the first call of a shape compiles and times the whole search space.

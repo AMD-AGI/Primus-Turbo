@@ -11,7 +11,7 @@ shapes:
   - {g: [1, 512], m: [1, 16777216], n: [32, 1048576], k: [128, 16777216]}
 contract: >-
   run(a, a_scale, b, b_scale, group_offs, group_offs_out, out, *, operand_format) -> None, the call of
-  grouped_gemm/_harness/grouped_gemm_mxfp8.py for operands in block16 (common/operand_format/mx.py): a
+  dispatch/grouped_gemm/contracts/grouped_gemm_mxfp8.py for operands in block16 (common/operand_format/mx.py): a
   [m_pad, k] and b [g, n, k] FP8 E4M3 in 16x16 blocks, packed E8M0 scales (float8_e8m0fnu, or their
   bytes as uint8), int64 offsets of the groups in a (padded to 32 rows) and in out (without gaps), out a
   preallocated contiguous bfloat16 [m, n]; the rows of every group are overwritten with its product,

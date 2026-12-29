@@ -10,7 +10,7 @@ layout: [NT, NN]
 shapes:
   - {g: [1, 1048576], m: [1, 2147483647], n: [1, 2147483647], k: [1, 2147483647]}
 contract: >-
-  run(a, b, group_offs, out, *, layout, cap_cu=0) -> None, the entry of grouped_gemm/_harness/grouped_gemm.py:
+  run(a, b, group_offs, out, *, layout, cap_cu=0) -> None, the entry of dispatch/grouped_gemm/contracts/grouped_gemm.py:
   contiguous a [m, k], b [g, n, k] (NT) or [g, k, n] (NN) and out [m, n] of one dtype, bfloat16 or float16, on one
   GPU, group_offs int64 [g + 1]. Computed by Composable Kernel through the launcher the package builds at install
   with PRIMUS_TURBO_BUILD_CK (torch.ops.primus_turbo_cpp_extension.ck_grouped_gemm), on at most cap_cu CUs when it is

@@ -18,8 +18,8 @@ gfx1250:
 ``--record`` appends a validate and a bench record per shape to the Cell's results.jsonl.
 """
 
+from primus_turbo.dispatch.grouped_gemm.contracts import _baselines
 from primus_turbo.kernels import _bench
-from primus_turbo.kernels.grouped_gemm._harness import _baselines
 
 PRECISIONS = ("mxfp8_e4m3",)
 SHAPES = [  # (g, m, n, k)

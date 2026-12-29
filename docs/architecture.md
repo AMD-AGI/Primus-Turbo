@@ -18,16 +18,17 @@ primus_turbo/
   dispatch/                         which kernel runs a call, for every front end (Ops); imports no front end
     _select.py, _cells.py           how a kernel is chosen, tuned and reported, for every operator
     _tune_store.py                  auto-tune's winners on disk
-    gemm/api.py                     the dense GEMM's entries; gemm/_<family>.py its dispatchers
+    gemm/api.py                     the dense GEMM's entries; gemm/_<family>.py its dispatchers, which word a call in
+                                    its contract from its metadata
+    gemm/contracts/<contract>.py    what a Cell of one signature implements: its words (literals) and the harness
+                                    that judges it (reference, bounds, required shapes, timing)
     gemm/policies/<arch>.py         what runs a call when nobody asks: data, one file per architecture
     grouped_gemm/                   the same for the grouped GEMM
     quantization/api.py             which kernel quantizes a tensor (components, no Cells)
-  kernels/                          Kernel Cells and the tools that read them; imports nothing of dispatch/
+  kernels/                          Kernel Cells and the tools that read them; imports nothing of dispatch/, and
+                                    reads a contract by its name
     _request.py                     a call as the kernels read it: request metadata, Call
     _library.py                     KernelBackend: the interface of a kernel outside Cells
-    <operator>/contracts/           the words of each contract (<contract>.py, literals) and how the dispatch reads a
-                                    call in them from its metadata (_<family>.py)
-    <operator>/_harness/            for bench, per contract: the reference, bounds, required shapes and timing
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
   capabilities.py                   what an installation has, for other repositories to ask
@@ -46,6 +47,7 @@ Every source file has one owner, and it is changed in its owner's directory:
 | source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
 | registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
 | the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator's dispatch: `dispatch/<operator>/`, with its defaults as data in `dispatch/<operator>/policies/<arch>.py` (the dense and the grouped GEMM) |
+| what a Cell of one signature implements, and how it is judged | the operator: `dispatch/<operator>/contracts/<contract>.py` |
 | the public API, autograd, what a gradient is written to | the front end: `pytorch/ops`, `pytorch/modules`, `jax/lax` |
 
 There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,
@@ -134,7 +136,7 @@ gemm_nt(a, w, out_fp32, write="add")                  # a form the manifest list
 |---|---|
 | public operator, autograd | `primus_turbo/pytorch/ops/grouped_gemm.py` |
 | the operator's entry, and its default backend | `grouped_gemm` and `_default` in `primus_turbo/dispatch/grouped_gemm/api.py` |
-| the call in the words of the harness | `primus_turbo/kernels/grouped_gemm/contracts/_grouped.py`, which `GROUPED_M` in `primus_turbo/dispatch/grouped_gemm/_cells.py` asks |
+| the call in the words of its contract (`dispatch/grouped_gemm/contracts/grouped_gemm.py`) | `GROUPED_M` in `primus_turbo/dispatch/grouped_gemm/_cells.py` |
 | the Cell the FlyDSL backend runs by default | `primus_turbo/dispatch/grouped_gemm/policies/gfx950.py`, data only |
 | the Cell it runs | `grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`, entry `src/entry.py:run` |
 | the kernel and the shapes it takes | the Cell's `src/kernel.py` and `src/supports.py` |
@@ -148,7 +150,7 @@ Cells, in [`pytorch/ops/gemm/README.md`](../primus_turbo/pytorch/ops/gemm/README
 
 **How Cells are chosen is written once**, in [`dispatch/_cells.py`](../primus_turbo/dispatch/_cells.py):
 which Cells compete, a pin by kernel ID, the reason for a refusal, the winners on disk. An
-operator adds a `Cells` that says how one of its calls reads in the words of the harness, and names no Cell
+operator adds a `Cells` that says how one of its calls reads in the words of its contract, and names no Cell
 there. The dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the grouped GEMM (bf16, fp16, MXFP8) are on it: a new
 Cell of theirs joins auto-tune by its directory alone. Their calls go one way, `CellDispatcher.dispatch`, which
 without auto-tune checks a call against the contracts once per kind, and hands a tensor of the caller's (`out`) to one
@@ -201,13 +203,14 @@ architecture either: `kernels list --arch gfx1250` is the answer to "where is th
 `primus_turbo.capabilities`, which other repositories ask whether a feature is there, looks for active
 Cells of the contracts that the feature needs.
 
-A **harness** is one call signature with its reference, tolerances and timing protocol, shared by
-all Cells of that signature, whoever wrote them. Grouped GEMM keeps grouped-M (forward, gradient
-of `a`) and variable-K (gradient of `b`) as separate contracts.
+A **contract** is one call signature, shared by all Cells of that signature, whoever wrote them: its words (shape
+fields, operands, layouts, precisions, forms) and its harness (reference, tolerances, timing protocol), in one module of
+the operator's, `dispatch/<operator>/contracts/<contract>.py`, which the field `harness` of a manifest names. Grouped
+GEMM keeps grouped-M (forward, gradient of `a`) and variable-K (gradient of `b`) as separate contracts.
 
 What a caller may ask of one product beside the shape is a **form** of the call: add to `out` or replace it, an
 fp32 `out`, a transposed one, a limit on the CUs, the order in which MXFP8 operands are stored (`operand_format`).
-The harness lists the forms with the default first (`TAKES`), a Cell has one entry for all of them and says in its
+The contract lists the forms with the default first (`TAKES`), a Cell has one entry for all of them and says in its
 manifest which it runs (`takes`), and each has its own correctness records. So no caller knows a Cell's argument
 names, and a form a Cell does not name is not chosen.
 
@@ -276,7 +279,7 @@ computes a contract right is its Cell's manifest: the architectures it lists and
   kernels are compiled from is a [component](../primus_turbo/common/README.md).
 - **The manifest is the registration.** Finding the kernels of an operator, an architecture or a
   team is one command, and adding a kernel cannot conflict with another PR.
-- **One harness per signature.** Nobody defines alone what correct means or how time is measured,
+- **One contract per signature.** Nobody defines alone what correct means or how time is measured,
   and a bug found in one Cell becomes a case every Cell of that signature runs.
 - **Benchmarks are data.** Shapes and baselines are the author's decision; the loop, the checks and
   the record format are not, so results of different Cells read the same.

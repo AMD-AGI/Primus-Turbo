@@ -23,7 +23,7 @@ if not torch.cuda.is_available():
 if tuple(torch.cuda.get_device_capability()) != (12, 5):
     pytest.skip("this Cell is written and validated for gfx1250", allow_module_level=True)
 
-from primus_turbo.kernels.gemm._harness import gemm as harness  # noqa: E402
+from primus_turbo.dispatch.gemm.contracts import gemm as harness  # noqa: E402
 from primus_turbo.kernels.gemm.gfx1250.bf16_nt_tdm_flydsl.src.entry import run, takes  # noqa: E402
 
 M_HI, N_HI, K_HI = 1 << 24, (1 << 22) - 8, 1 << 24  # the top of the claimed range

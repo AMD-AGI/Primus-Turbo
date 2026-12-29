@@ -4,18 +4,18 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``kernels/gemm/_harness/gemm.py``, the GEMM harness for Kernel Cells: it accepts a correct kernel in every
+"""``dispatch/gemm/contracts/gemm.py``, the GEMM contract for Kernel Cells: it accepts a correct kernel in every
 layout and precision, and fails each kind of wrong one. Needs one GPU of any architecture; the
 kernels here are torch expressions, not Cells."""
 
 import pytest
 import torch
 
+from primus_turbo.dispatch.gemm.contracts import _quantized
+from primus_turbo.dispatch.gemm.contracts import gemm as harness
+from primus_turbo.dispatch.gemm.contracts import gemm_fp8_tensorwise as fp8
+from primus_turbo.dispatch.gemm.contracts import gemm_mxfp8 as mx
 from primus_turbo.kernels import _records as records
-from primus_turbo.kernels.gemm._harness import _fp8
-from primus_turbo.kernels.gemm._harness import gemm as harness
-from primus_turbo.kernels.gemm._harness import gemm_fp8_tensorwise as fp8
-from primus_turbo.kernels.gemm._harness import gemm_mxfp8 as mx
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -226,7 +226,7 @@ def test_fp8_operands_are_quantized_per_tensor(layout):
     a, sa, b, sb = fp8.inputs(SHAPE, layout)
     assert tuple(a.shape) == tuple(SHAPE[f] for f in fp8.LAYOUTS[layout]["a"])
     assert tuple(b.shape) == tuple(SHAPE[f] for f in fp8.LAYOUTS[layout]["b"])
-    assert a.dtype == b.dtype == _fp8.dtype("e4m3", a.device)
+    assert a.dtype == b.dtype == _quantized.dtype("e4m3", a.device)
     for s in (sa, sb):
         assert s.dtype == torch.float32 and tuple(s.shape) == (1,) and float(s) > 0
     assert float(a.float().abs().max()) == torch.finfo(a.dtype).max  # the whole range of E4M3 is used

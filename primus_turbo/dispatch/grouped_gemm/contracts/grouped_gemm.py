@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Grouped-M GEMM harness, bf16 / fp16: ``out[rows of i] = a[rows of i] @ op(b[i])`` for ``g`` groups.
+"""Grouped-M GEMM contract, bf16 / fp16: ``out[rows of i] = a[rows of i] @ op(b[i])`` for ``g`` groups.
 
 The forward and the dgrad of a mixture of experts. A Cell has one entry (``frameworks: [pytorch]``,
 ``abi: python``)::
@@ -26,23 +26,28 @@ checked and recorded form by form:
 
 ``cap_cu``   the entry honours ``cap_cu`` > 0: it occupies at most that many CUs (0: no limit)
 
-``check`` runs every split of ``_groups.py``, and ``ragged`` once more with rows past the last group, which hold
-NaN. The evidence of every Cell includes the shapes of ``REQUIRED`` in the first form it takes, and those of
+``check`` runs every split of ``_groups.py``, and ``ragged`` once more with rows past the last group, which hold NaN.
+The evidence of every Cell includes the shapes of ``REQUIRED`` in the first form it takes, and those of
 ``REQUIRED_FORMS`` in the others, as far as the Cell takes them. Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``,
-``PRECISIONS`` and ``TAKES``, are ``contracts/grouped_gemm.py``, which ``python -m primus_turbo.kernels check``
-holds the manifests and the entries of the Cells to; the constants below are literals it reads too.
+``PRECISIONS`` and ``TAKES``, are the literals below, as are the shapes the evidence requires: ``python -m
+primus_turbo.kernels check`` reads them without importing this module and holds the manifests and the entries of the
+Cells to them, and the dispatch words a call in them.
 """
 
 import functools
 
-from primus_turbo.kernels.grouped_gemm._harness import _groups
-from primus_turbo.kernels.grouped_gemm.contracts.grouped_gemm import (  # noqa: F401  (bench reads them here)
-    FIELDS,
-    LAYOUTS,
-    OPERANDS,
-    PRECISIONS,
-    TAKES,
-)
+from primus_turbo.dispatch.grouped_gemm.contracts import _groups
+
+FIELDS = ("g", "m", "n", "k")  # groups, rows of all groups together, columns of out, contraction
+OPERANDS = ("a", "b", "group_offs", "out")
+LAYOUTS = {
+    "NT": {"a": ("m", "k"), "b": ("g", "n", "k")},  # the forward
+    "NN": {"a": ("m", "k"), "b": ("g", "k", "n")},  # the gradient of a
+}
+PRECISIONS = ("bf16", "fp16")
+TAKES = {
+    "cap_cu": (False, True),
+}
 
 CAP_CU = 32  # the limit a check gives a kernel that honours one
 # (g, m, n, k): whole tiles; m and n that end inside a tile; k much longer than out is wide; many short groups

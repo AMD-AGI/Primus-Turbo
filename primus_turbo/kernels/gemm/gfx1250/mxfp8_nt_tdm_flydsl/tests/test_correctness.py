@@ -23,7 +23,7 @@ if tuple(torch.cuda.get_device_capability()) != (12, 5):
 
 from primus_turbo import kernels  # noqa: E402
 from primus_turbo.common.operand_format import mx  # noqa: E402
-from primus_turbo.kernels.gemm._harness import gemm_mxfp8 as harness  # noqa: E402
+from primus_turbo.dispatch.gemm.contracts import gemm_mxfp8 as harness  # noqa: E402
 from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.config import MXGemmConfig as C  # noqa: E402
 from primus_turbo.kernels.gemm.gfx1250.mxfp8_nt_tdm_flydsl.src.entry import launch, run  # noqa: E402
 

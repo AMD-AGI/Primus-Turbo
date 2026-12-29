@@ -185,7 +185,7 @@ def _run_command(args) -> int:
     environment = records.environment(libraries=("flydsl", "triton"))
     if environment["arch"] not in cell.archs:
         raise _cell.CellError(f"{cell.kernel_id} runs on {cell.archs}; this GPU is {environment['arch']}")
-    harness = importlib.import_module(_cell.harness_module(cell.operator, cell.harness))
+    harness = importlib.import_module(_cell.contract_module(cell.operator, cell.harness))
     pairs = _form(cell, harness, args.form)
     form = {"form": dict(pairs)} if pairs else {}
     why = _bench.why_unsupported(cell, shape, layout, precision, form, environment["arch"])

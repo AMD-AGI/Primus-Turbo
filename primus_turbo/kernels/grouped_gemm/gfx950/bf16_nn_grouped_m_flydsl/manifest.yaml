@@ -9,7 +9,7 @@ layout: NN
 shapes:
   - {g: [1, 1024], m: [1, 4194304], n: [2, 65536], k: [128, 16384]}
 contract: >-
-  run(a, b, group_offs, out, *, cap_cu) -> None, the call of grouped_gemm/_harness/grouped_gemm.py:
+  run(a, b, group_offs, out, *, cap_cu) -> None, the call of dispatch/grouped_gemm/contracts/grouped_gemm.py:
   a [m, k], b [g, k, n] and out [m, n], preallocated, all
   bfloat16 or all float16; int64 group_offs [g + 1]. Accumulated in fp32, rounded once; every row
   that group_offs covers is overwritten, no other row is written. k is a multiple of 64 and at least

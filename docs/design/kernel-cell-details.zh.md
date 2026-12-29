@@ -23,6 +23,8 @@ primus_turbo/
     _tune_store.py              +  跨实现调优结果的保存与复用
     <operator>/                 +  例如 gemm/ 或 grouped_gemm/
       api.py                    +  组合算子、构造请求、提交选择、按选中表示组织参数
+      contracts/<contract>.py   +  契约：调用词汇（字面量）、合法性及允许的等价表示，
+                                   以及 bench 用的独立参考、容差、必测负载和计时协议（Harness）
       policies/__init__.py      +  按框架和契约指定默认 Cell ID
       policies/<arch>.py        +  显式启用后适用的首选、回退和调优范围
   capabilities.py                  安装包具备哪些能力，供外部框架查询
@@ -30,12 +32,10 @@ primus_turbo/
     operand_format/                跨算子的存储格式，如 MXFP8 的 block16
     <technology>/<component>/      已有多个使用者的原语、构件和原生库调用
   kernels/
-    _cell.py    _build.py          发现、校验、构建、加载和直接入口
+    _cell.py    _build.py          发现、校验、构建、加载和直接入口；按名字读取契约
     _bench.py   _records.py        在指定设备上验证、计时和记录结果
     <operator>/                    例如 gemm/ 或 grouped_gemm/
       README.md                    算子范围和契约索引，不列举 Cell
-      contracts/<contract>.py   +  调用语义、请求描述、合法性及允许的等价表示
-      _harness/<contract>.py       bench 用的独立参考、容差、必测负载和计时协议
       <arch>/<cell>/               一个可独立替换的实现；<arch> 也可以是 generic。三方库也是 Cell
 tests/                             公开算子、框架集成和跨实现的行为验证
 benchmark/ops/training/            通过公开算子回放真实模型的形状
@@ -48,9 +48,9 @@ benchmark/ops/training/            通过公开算子回放真实模型的形状
 
 以 grouped GEMM 为例，两个目录通过调用契约和稳定 ID 衔接：
 
-- `kernels/grouped_gemm/` 定义可直接调用的实现契约。`grouped_gemm` 计算 grouped-M，`grouped_gemm_variable_k`
-  计算权重梯度。每种契约的分组维度、输出形状和写入语义只定义一次，所有架构和 Harness 共用。
-- `dispatch/grouped_gemm/` 把训练需求翻译成上述请求。显式启用优化策略后，按设备和调用范围选择实现。即使使用同一个 `generic/` Cell，
+- `kernels/grouped_gemm/` 放可直接调用的实现，即 Cell。
+- `dispatch/grouped_gemm/` 定义这些实现的契约（`contracts/`）。`grouped_gemm` 计算 grouped-M，`grouped_gemm_variable_k`
+  计算权重梯度。每种契约的分组维度、输出形状和写入语义只定义一次，所有架构的 Cell 和 Harness 共用。它还把训练需求翻译成上述请求。显式启用优化策略后，按设备和调用范围选择实现。即使使用同一个 `generic/` Cell，
   gfx950 和 gfx1250 也要分别验证、分别晋升。
 
 保留 `kernels/` 下的相对路径 `<operator>/<arch>/<cell>` 作为稳定 ID，不在中间插入精度、框架、后端或团队目录。
@@ -67,8 +67,8 @@ benchmark/ops/training/            通过公开算子回放真实模型的形状
 库做成 Cell 后，报告和调优记录里都用 Cell ID，不再有 `legacy/<backend>`。FP4、FP6 的 GEMM 已连同 `libraries/`
 一起删除，以后以 Cell 的形式重新加回。
 
-**依赖只从 Ops 指向 Kernels。** 不加载 Ops 或任何默认表，仍应能用 [Kernels 的直接接口][direct] 发现 Cell、
-按 ID 查询、检查准入并执行。反过来，Ops 可以引用 ID，但不导入 Cell 私有源码，不复制它的支持条件。
+**依赖只从 Ops 指向 Kernels。** 不加载 Ops 的选择逻辑或任何默认表，仍应能用 [Kernels 的直接接口][direct] 发现 Cell、
+按 ID 查询、检查准入并执行；Kernels 只按名字读取 Ops 下的契约。反过来，Ops 可以引用 ID，但不导入 Cell 私有源码，不复制它的支持条件。
 
 ### 取消算子级 `dispatch*.py`：以 dense GEMM 为例
 
@@ -77,13 +77,13 @@ benchmark/ops/training/            通过公开算子回放真实模型的形状
 这些职责变化的原因不同，不需要按精度各维护一个 dispatcher。
 
 **提议。** 各算子描述请求和参数如何绑定，默认与显式选择统一放在 `dispatch/_select.py`。
-下表中 `api.py`、`policies/` 属于 `dispatch/gemm/`，`contracts/` 属于 `kernels/gemm/`。
+下表中 `api.py`、`policies/`、`contracts/` 和各签名族模块都属于 `dispatch/gemm/`。
 
 | 现有代码 | 目标归属 |
 |---|---|
 | [dispatch.py][gemm-entry] 的 GEMM 入口、量化前查询和算子组合 | `api.py` |
-| [dispatch_request.py][request] 的逻辑形状、布局和调优键 | 形状与布局由 `contracts/` 统一推导；公共调度从同一份请求元数据生成缓存键，不再独立解析张量 |
-| [dispatch_bf16.py][bf16]、[dispatch_fp8.py][fp8] 的 `calls` 与 `run` | `contracts/` 决定合法表示，`api.py` 给出参数顺序，框架侧绑定操作数、scale 和输出。库专有参数留在库的 Cell 里 |
+| [dispatch_request.py][request] 的逻辑形状、布局和调优键 | 形状与布局由 `_cells.py` 统一推导；公共调度从同一份请求元数据生成缓存键，不再独立解析张量 |
+| [dispatch_bf16.py][bf16]、[dispatch_fp8.py][fp8] 的 `calls` 与 `run` | `_bf16.py`、`_fp8.py` 按契约决定合法表示，`api.py` 给出参数顺序，框架侧绑定操作数、scale 和输出。库专有参数留在库的 Cell 里 |
 | [dispatch_fp4.py][fp4]、[dispatch_fp6.py][fp6] 的打包格式与限制 | 已删除，以后以 Cell 的形式重新加回 |
 | [dispatch_aiter.py][aiter] 及各精度文件中的库后端 | 每个库、每个契约一个 Cell，各自负责准入和调用，包括 AITER 的补齐、分块和版本差异 |
 | 各精度的后端表、dispatcher 子类和 `_default` | `policies/` 声明默认 ID 和可选优化策略，公共调度执行选择。新增候选不改全局枚举、调度子类或共享注册表 |
@@ -132,8 +132,9 @@ grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl/
 
 ## 2. 契约、准入和选择分别回答什么
 
-**现状。** [Harness][harness] 同时定义调用字段和验证方法。[生产入口][build] 通过解析 Harness 源码读取字段，
-[算子代码][calls] 另行推导一次调用有哪些表示。目标是让生产和验证从同一份契约取得这些信息。
+**做法。** 一个契约一个模块（[例][harness]），调用字段是开头的字面量，验证方法（Harness）在同一模块里。
+[生产入口][build] 和 `kernels check` 解析源码读取字段，不导入模块；[算子代码][calls] 按这些字段推导一次调用有哪些表示。
+生产和验证从同一份契约取得这些信息。
 
 | 问题 | 唯一负责方 | 以权重梯度为例 |
 |---|---|---|
@@ -144,14 +145,14 @@ grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl/
 | 多个实现都满足时用谁？ | `dispatch/_select.py` 按默认 ID 或显式配置选择 | PyTorch 默认选 Torch Cell，启用优化策略后 gfx950 和 gfx1250 可以选择不同实现 |
 | 怎么证明实现满足承诺？ | Cell 自己的 `tests/`，由评审把关 | 用非零初值、空专家、带填充的输入和独立参考结果验证 |
 
-Ops 定义调用方可观察的语义；其中实现必须遵守的部分写在 `kernels/<operator>/contracts/`，Ops 与 Harness 都引用它。
+Ops 定义调用方可观察的语义；其中实现必须遵守的部分写在 `dispatch/<operator>/contracts/<contract>.py`，Cell 按它实现，dispatch 按它翻译调用。
 例如，何时需要累加由前端决定，`add` 对旧值的承诺只在契约中定义。契约只依赖主机可见的元数据和必要的公共格式定义。
-`FIELDS`、`OPERANDS`、`LAYOUTS`、`PRECISIONS`、`TAKES` 归契约；参考实现、容差、`REQUIRED`、`REQUIRED_FORMS` 和计时协议归 Harness，供 bench 使用。
+`FIELDS`、`OPERANDS`、`LAYOUTS`、`PRECISIONS`、`TAKES` 是契约的词汇；参考实现、容差、`REQUIRED`、`REQUIRED_FORMS` 和计时协议是同一模块里的 Harness，供 Cell 的测试和 bench 使用。
 沿用现有契约名，旧 manifest 的 `harness` 字段作为对应契约的引用，不要求每个 Cell 再填一份同义字段。
 
 **测试归 Cell。** Cell 的 `tests/` 自己选参考和容差，不必调用 Harness 的 `check`。Turbo 信任 Cell 的测试，
-评审时看参考是否独立、容差是否有依据、声明的范围是否都测到。还没有 Harness 的契约也可以有 Cell，
-这类 Cell 只靠自己的测试，dispatch 需要的调用词汇写在 `contracts/` 里。
+评审时看参考是否独立、容差是否有依据、声明的范围是否都测到。契约模块里还没有 Harness 时也可以有 Cell，
+这类 Cell 只靠自己的测试，没有 bench。
 
 **准入只有一条路径。** 对同一个 Cell，生产和验证都从契约得到标准请求，再由 Kernels 检查框架、架构、布局、精度、调用形式、
 `shapes` 和 `supports`。任何一项不通过都给出原因。直接按 ID 调用跳过的是候选排序，不是这道检查。
@@ -312,7 +313,7 @@ JAX 不使用 PyTorch 的默认 ID，也不加载 Torch Cell。
 
 ### 证据如何留存
 
-1. **公共验收要求**由算子维护者在 `_harness/` 定义。Cell 的 `benchmark/bench.py` 可以补充负载和对照项，
+1. **公共验收要求**由算子维护者在 `dispatch/<operator>/contracts/` 定义。Cell 的 `benchmark/bench.py` 可以补充负载和对照项，
    不能移除必测项或取代生产基线。变更容差、必测负载或协议要独立评审。
 2. **单实现记录**追加到 Cell 的 `results.jsonl`。保留上述输出，注明精度、布局、形状和可复现的分布，
    记录当时的 commit，要核对被测代码就检出那个 commit。对照结果还要标明基线版本。
@@ -380,28 +381,28 @@ JAX 目前仍有[直接启动路径][jax]，不能用 PyTorch 的验证结果宣
 [aiter]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/gemm/dispatch_aiter.py
 [bf16-cell]: ../../primus_turbo/kernels/gemm/gfx950/bf16_persistent_triton/src/entry.py
 [torch-bench]: ../../primus_turbo/kernels/gemm/gfx950/bf16_persistent_triton/benchmark/bench.py
-[gemm-harness]: ../../primus_turbo/kernels/gemm/_harness/gemm.py
+[gemm-harness]: ../../primus_turbo/dispatch/gemm/contracts/gemm.py
 [block-cell]: ../../primus_turbo/kernels/gemm/generic/fp8_blockwise_autotune_triton/src/entry.py
 [frontend]: ../../primus_turbo/pytorch/ops/gemm_fp8.py
 [trace]: ../../tests/pytorch/ops/test_gemm_trace.py
-[entry]: ../../primus_turbo/kernels/grouped_gemm/dispatch.py
+[entry]: ../../primus_turbo/dispatch/grouped_gemm/api.py
 [cell]: ../../primus_turbo/kernels/grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl/manifest.yaml
 [common]: ../../primus_turbo/common/README.md
-[harness]: ../../primus_turbo/kernels/grouped_gemm/_harness/grouped_gemm_variable_k.py
+[harness]: ../../primus_turbo/dispatch/grouped_gemm/contracts/grouped_gemm_variable_k.py
 [build]: ../../primus_turbo/kernels/_build.py
-[calls]: ../../primus_turbo/kernels/grouped_gemm/dispatch_cells.py
+[calls]: ../../primus_turbo/dispatch/grouped_gemm/_cells.py
 [bench-driver]: ../../primus_turbo/kernels/_bench.py
 [cli]: ../../primus_turbo/kernels/__main__.py
 [bench]: ../../primus_turbo/kernels/grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl/benchmark/bench.py
 [ownership]: ../../primus_turbo/pytorch/core/grad_ownership.py
-[mx]: ../../primus_turbo/kernels/grouped_gemm/dispatch_fp8.py
+[mx]: ../../primus_turbo/dispatch/grouped_gemm/_fp8.py
 [capabilities]: ../../primus_turbo/capabilities.py
 [dense]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/gemm/defaults/__init__.py
 [dense950]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/gemm/defaults/gfx950.py
 [dense1250]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/gemm/defaults/gfx1250.py
-[grouped]: ../../primus_turbo/kernels/grouped_gemm/defaults/__init__.py
+[grouped]: ../../primus_turbo/dispatch/grouped_gemm/policies/__init__.py
 [selection]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_dispatch_cells.py
-[gfx1250]: ../../primus_turbo/kernels/grouped_gemm/defaults/gfx1250.py
+[gfx1250]: ../../primus_turbo/dispatch/grouped_gemm/policies/gfx1250.py
 [training]: ../../benchmark/README.md
 [layout]: ../../primus_turbo/kernels/_cell.py
 [jax]: ../../primus_turbo/jax/lax/grouped_gemm_flydsl.py

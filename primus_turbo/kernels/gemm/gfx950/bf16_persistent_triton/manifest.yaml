@@ -8,7 +8,7 @@ layout: [NT, NN, TN, TT]
 shapes:
   - {m: [1, 16777216], n: [1, 16777216], k: [1, 16777216]}
 contract: >-
-  run(a, b, out, *, layout, write="overwrite") -> None, the entry of gemm/_harness/gemm.py: 2-D
+  run(a, b, out, *, layout, write="overwrite") -> None, the entry of dispatch/gemm/contracts/gemm.py: 2-D
   torch tensors on one GPU, a and b both bfloat16 or both float16, out [m, n] preallocated and
   bfloat16, float16 or float32 whatever the dtype of a and b; out = op(a) @ op(b), op a
   transposition where the layout has a T (NT a[m, k] @ b[n, k].T, NN a[m, k] @ b[k, n], TN a[k, m].T
@@ -32,7 +32,7 @@ common_deps:
 description: >-
   The persistent Triton GEMM of BackendType.TRITON on gfx950, with its launch configuration, origami
   tile selection and compiler knobs. In production: the TRITON backend of turbo.ops.gemm
-  (primus_turbo/kernels/gemm/dispatch_bf16.py) runs this Cell for every call on gfx950. Imports from the
+  (primus_turbo/dispatch/gemm/_bf16.py) runs this Cell for every call on gfx950. Imports from the
   rest of primus_turbo only the component triton/gemm_host. Needs triton; uses origami when it is
   installed.
 provenance:

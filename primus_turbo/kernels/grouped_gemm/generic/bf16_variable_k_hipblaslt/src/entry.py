@@ -5,7 +5,7 @@
 ###############################################################################
 
 """hipBLASLt's variable-K GEMM (the weight gradient) of bf16 and fp16 operands (one GEMM per group), with the calling convention of
-grouped_gemm/_harness/grouped_gemm_variable_k.py. The kernels are hipBLASLt's: this calls the launcher the package builds at install,
+dispatch/grouped_gemm/contracts/grouped_gemm_variable_k.py. The kernels are hipBLASLt's: this calls the launcher the package builds at install,
 which the PyTorch extension registers."""
 
 import torch

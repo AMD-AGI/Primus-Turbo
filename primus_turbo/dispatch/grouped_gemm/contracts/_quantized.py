@@ -20,7 +20,7 @@ instructions round their scaled products, so over a long group a few elements er
 (hipBLASLt on gfx1250). A wrong scale or group errs by the rms itself. Rows that belong to no group hold NaN.
 """
 
-from primus_turbo.kernels.grouped_gemm._harness import _groups
+from primus_turbo.dispatch.grouped_gemm.contracts import _groups
 
 PRECISIONS = ("fp8_e4m3", "fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
 _ROUNDED = {**_groups.TOLERANCE["fp16"], "atol_rms_fraction": 1 / 256}

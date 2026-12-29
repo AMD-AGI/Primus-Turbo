@@ -22,20 +22,24 @@ They are separate contracts and separate Cells: a kernel of one can be replaced 
 ```text
 grouped_gemm/<gfx ID>/<cell>/     # Cells written for one architecture
 grouped_gemm/generic/<cell>/      # Cells whose source fits several; the manifest names them
-grouped_gemm/_harness/            # the contracts the Cells implement and are judged by
 ```
+
+The contracts the Cells implement and are judged by are the operator's:
+[`dispatch/grouped_gemm/contracts/`](../../dispatch/grouped_gemm/contracts/__init__.py).
 
 `python -m primus_turbo.kernels list --operator grouped_gemm` lists the Cells from their manifests.
 Adding one edits nothing in this file.
 
 ## Contract
 
-A Cell implements one harness, a module of [`_harness/`](_harness/__init__.py) whose docstring is the
-contract, and names it with `harness` (by default `grouped_gemm`). What decides the module:
+A Cell implements one contract, a module of
+[`dispatch/grouped_gemm/contracts/`](../../dispatch/grouped_gemm/contracts/__init__.py) whose docstring says what a call
+means and whose literals are its words, and names it with `harness` (by default `grouped_gemm`). The rest of the module
+is the harness that judges a Cell. What decides the module:
 
 - **the family**, as above;
 - **the precision.** FP8 operands come with their scales, so their calls have more operands than those of
-  bf16 / fp16; the FP8 harnesses are split by the granularity of the scales (per tensor, per row, MXFP8), as the
+  bf16 / fp16; the FP8 contracts are split by the granularity of the scales (per tensor, per row, MXFP8), as the
   dense GEMM's are;
 - **which offsets there are.** bf16 grouped-M has one table; MXFP8 grouped-M reads padded rows and writes tight
   ones, with a table for each; bf16 variable-K has offsets and true lengths.
@@ -43,13 +47,13 @@ contract, and names it with `harness` (by default `grouped_gemm`). What decides 
 What they have in common is in `_groups.py`: the splits of the rows that every check runs (balanced, ragged,
 skewed, empty groups, a single group), the guarded output, the verdict per group, the timing protocol.
 
-**Forms.** Every harness defines the forms of a call in `TAKES`: bf16 / fp16 grouped-M `cap_cu`; variable-K
+**Forms.** Every contract defines the forms of a call in `TAKES`: bf16 / fp16 grouped-M `cap_cu`; variable-K
 `write` (overwrite or add), `out` (the dtype of the operands or fp32), `trans_c`, `cap_cu`. MXFP8 grouped-M
 `operand_format` (row-major, `block16`, `b_k_blocked`, defined in `common/operand_format/mx.py`), `out`, `cap_cu`;
 variable-K `operand_format` (row-major, `block16`), `write`, `out`. How the operands are stored is a form, not
-another harness: the reference is formed from the row-major operands, which the harness then stores as the form
+another contract: the reference is formed from the row-major operands, which the harness then stores as the form
 says, and a Cell names the formats it reads under `operand_format` in its manifest. A Cell has one entry,
-`run`, with the arguments its harness lists for the forms it takes (`OPERANDS`, then those), and lists what
+`run`, with the arguments its contract lists for the forms it takes (`OPERANDS`, then those), and lists what
 it takes beside the default under `takes` in its manifest; `bench` checks every form it lists on `FORM_SHAPES` of
 its `bench.py`, and with `--record` the evidence of each is on its own. A condition on the shape in some form is
 the Cell's `supports`, whose request names the form. The dispatch ([`dispatch/grouped_gemm/_cells.py`](../../dispatch/grouped_gemm/_cells.py)) tries
@@ -58,8 +62,9 @@ where it may gets the call as an addition.
 
 ## Which Cell runs a call
 
-The dispatch words a call in the terms of its harness: bf16 / fp16 in [`contracts/_grouped.py`](contracts/_grouped.py),
-FP8 (per tensor, per row, MXFP8) in [`contracts/_fp8.py`](contracts/_fp8.py), each from the request metadata of the
+The dispatch words a call in the terms of its contract: bf16 / fp16 in
+[`dispatch/grouped_gemm/_cells.py`](../../dispatch/grouped_gemm/_cells.py), FP8 (per tensor, per row, MXFP8) in
+[`dispatch/grouped_gemm/_fp8.py`](../../dispatch/grouped_gemm/_fp8.py), each from the request metadata of the
 call alone, which is also its key. How Cells are then chosen, timed and pinned is the same for every
 operator ([`dispatch/_cells.py`](../../dispatch/_cells.py)). A Cell is a candidate of auto-tune, and can be pinned
 (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`, `FP8:<kernel ID>`), by its directory alone; its

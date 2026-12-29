@@ -9,7 +9,7 @@ data only. This is the one place of the grouped dispatch that names an architect
 
 A Cell becomes a candidate of auto-tune, and can be pinned, by its directory alone. It becomes what a backend runs by
 default only by a line here, in a PR of its own. The fields are those of :class:`Defaults`; their contracts are the
-names of the harnesses in ``kernels/grouped_gemm/_harness``: ``grouped_gemm`` (layouts NT and NN),
+names of the modules in ``dispatch/grouped_gemm/contracts``: ``grouped_gemm`` (layouts NT and NN),
 ``grouped_gemm_variable_k`` (TN), ``grouped_gemm_fp8_tensorwise`` and ``grouped_gemm_fp8_rowwise`` (NT and NN), their
 ``_variable_k`` counterparts (TN), ``grouped_gemm_mxfp8`` and ``grouped_gemm_mxfp8_variable_k`` (NT). The kernels of
 the libraries, CK's and hipBLASLt's, are Cells like the others; where one computes a contract right is the

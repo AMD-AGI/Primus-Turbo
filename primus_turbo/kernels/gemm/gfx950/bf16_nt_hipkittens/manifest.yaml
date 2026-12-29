@@ -9,7 +9,7 @@ shapes:
   - {m: [256, 16384], n: [2, 16384], k: [8, 16384]}
 contract: >-
   gemm_nt, a C function with the C signature of src/bind.py, for the entry of
-  gemm/_harness/gemm.py: a [m, k], b [n, k] and out [m, n] are dense row-major bf16 device
+  dispatch/gemm/contracts/gemm.py: a [m, k], b [n, k] and out [m, n] are dense row-major bf16 device
   buffers, out preallocated and overlapping neither operand; out = a @ b.T, accumulated in fp32,
   every element of out overwritten. m is a multiple of 256, n is even, k is a multiple of 8, all
   at most 16384. The work is enqueued on the given stream of the calling thread's current device

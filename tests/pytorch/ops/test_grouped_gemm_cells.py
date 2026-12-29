@@ -263,7 +263,7 @@ primus_turbo.__git_commit__ = "0" * 40  # this copy is no git checkout
 from primus_turbo import kernels
 from primus_turbo.kernels import _records
 from primus_turbo.dispatch.grouped_gemm import api as dispatch
-from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm_variable_k as harness
+from primus_turbo.dispatch.grouped_gemm.contracts import grouped_gemm_variable_k as harness
 from primus_turbo.pytorch.core.backend import GlobalBackendManager, PrecisionType, dispatch_report
 
 NEW, OLD = sys.argv[1:]

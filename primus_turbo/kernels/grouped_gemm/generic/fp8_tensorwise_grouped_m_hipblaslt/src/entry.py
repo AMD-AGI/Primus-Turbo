@@ -5,7 +5,7 @@
 ###############################################################################
 
 """hipBLASLt's grouped-M GEMM of FP8 operands with per-tensor scales, with the calling convention of
-grouped_gemm/_harness/grouped_gemm_fp8_tensorwise.py. The kernels are hipBLASLt's: this calls the launcher the package
+dispatch/grouped_gemm/contracts/grouped_gemm_fp8_tensorwise.py. The kernels are hipBLASLt's: this calls the launcher the package
 builds at install, which the PyTorch extension registers."""
 
 import torch

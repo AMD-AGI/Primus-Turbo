@@ -18,8 +18,8 @@ timed on ragged groups in one interleaved run with the baselines:
 """
 
 import primus_turbo.pytorch  # noqa: F401  registers the ops of the baselines
+from primus_turbo.dispatch.grouped_gemm.contracts import _baselines
 from primus_turbo.kernels import _bench
-from primus_turbo.kernels.grouped_gemm._harness import _baselines
 
 PRECISIONS = ("bf16", "fp16")
 SHAPES = [  # (g, m, n, k)

@@ -26,10 +26,10 @@ from primus_turbo.kernels._cell import (
     RECORD_KEYS,
     RECORD_KINDS,
     RESULTS,
+    contract_constants,
     form_name,
     form_values,
     forms,
-    harness_constants,
     load,
     not_default,
 )
@@ -83,7 +83,7 @@ def evidence(cell, arch=None):
     ``fail``     one of them did not pass
     ``partial``  a required shape is not on record       ``missing``  there is none"""
     arch = _arch(cell, arch)
-    constants = harness_constants(cell.root, cell.operator, cell.harness)[0] or {}
+    constants = contract_constants(cell.root, cell.operator, cell.harness)[0] or {}
     names = form_names(cell)
     required = {
         name: constants.get("REQUIRED_FORMS" if i else "REQUIRED", ()) for i, name in enumerate(names)

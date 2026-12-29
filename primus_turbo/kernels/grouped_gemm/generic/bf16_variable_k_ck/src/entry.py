@@ -5,7 +5,7 @@
 ###############################################################################
 
 """Composable Kernel's variable-K GEMM (the weight gradient) of bf16 and fp16 operands, with the calling convention of
-grouped_gemm/_harness/grouped_gemm_variable_k.py. The kernels are Composable Kernel's: this calls the launcher the package builds at install,
+dispatch/grouped_gemm/contracts/grouped_gemm_variable_k.py. The kernels are Composable Kernel's: this calls the launcher the package builds at install,
 which the PyTorch extension registers."""
 
 import torch

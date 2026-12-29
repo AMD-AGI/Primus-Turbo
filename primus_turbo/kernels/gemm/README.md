@@ -7,24 +7,25 @@ rules for the kernels of every operator in [`kernels/README.md`](../README.md).
 ```text
 gemm/<gfx ID>/<cell>/     # a Kernel Cell: manifest.yaml, src/, tests/, benchmark/, results.jsonl
 gemm/generic/<cell>/      # one whose source fits several architectures; the manifest names them
-gemm/_harness/            # the contracts the Cells implement and are judged by
-gemm/contracts/           # how the dispatch reads a call: its request metadata and its words, one module per family
 ```
 
 A library (hipBLASLt, CK) is a Cell like any other: `generic/*_hipblaslt`, `generic/*_ck`, `gfx950/mxfp8_hipblaslt`.
 
-Which kernel runs a call of `turbo.ops` is the dispatch's, in `primus_turbo/dispatch/gemm/`: `api.py`, one module per
-precision, and `policies/<arch>.py`, what runs a call on that architecture when nobody asks for anything else.
+What a Cell implements, and which kernel runs a call of `turbo.ops`, are the operator's, in `primus_turbo/dispatch/gemm/`:
+`contracts/`, one module per contract; `api.py` and one module per precision, which word a call in the contracts; and
+`policies/<arch>.py`, what runs a call on that architecture when nobody asks for anything else.
 
 `python -m primus_turbo.kernels list --operator gemm [--arch gfx950]` prints the Cells. **Copy from the one closest to
 yours** in technology, precision and layout.
 
 ## Contracts
 
-A Cell implements one harness, a module of [`_harness/`](_harness/__init__.py). Its docstring is the contract:
-the entry, operands, forms, reference, tolerances, the shapes every Cell is checked on, timing.
+A Cell implements one contract, a module of [`dispatch/gemm/contracts/`](../../dispatch/gemm/contracts/__init__.py)
+that the field `harness` of its manifest names. Its docstring says what a call means; its literals are the words the
+Cells are held to; the rest is the harness that judges them: the reference, tolerances, the shapes every Cell is checked
+on, timing.
 
-| Harness | Operands | Layouts | Forms (`TAKES`, the default first) |
+| Contract | Operands | Layouts | Forms (`TAKES`, the default first) |
 |---|---|---|---|
 | `gemm` | bf16, fp16, fp32 | NT, NN, TN, TT | `write`: overwrite, add; `out`: same, fp32, other16 |
 | `gemm_fp8_tensorwise` | FP8 E4M3, E5M2 or one of each, a float32 scale per tensor | NT, NN, TN, TT | `write`; `out`: bf16, fp16, fp32 |
@@ -33,7 +34,7 @@ the entry, operands, forms, reference, tolerances, the shapes every Cell is chec
 | `gemm_mxfp8` | MXFP8, E4M3, E5M2 or one of each | NT | `operand_format`: row_major, block16; `write`; `out`: bf16, fp16, fp32 |
 
 **One entry.** A Python Cell has one function, `run`, which its tests, its benchmark, auto-tune and the backends of
-`turbo.ops` all call: the harness's `OPERANDS` by position, then by keyword `layout` if the Cell has several, and each
+`turbo.ops` all call: the contract's `OPERANDS` by position, then by keyword `layout` if the Cell has several, and each
 field of `TAKES` it takes more than the default of (`run(a, b, out, *, layout, write="overwrite")`). The dtype of
 `out` says the `out` field. The manifest lists the forms the Cell takes in `takes`, and the operand format it reads in
 `operand_format`; `check` holds the signature of `run` to them. A native Cell has a C symbol per layout, which its own
@@ -44,17 +45,17 @@ order gfx1250's MXFP8 GEMMs read and its quantizers write, with the shape of its
 an operand, packing and unpacking.
 
 **Evidence** of a Cell is per architecture: every layout, precision and form it claims, checked on the shapes of the
-harness's `REQUIRED` (in its first form) and `REQUIRED_FORMS` (in the others); `bench` checks them before it times.
+contract's `REQUIRED` (in its first form) and `REQUIRED_FORMS` (in the others); `bench` checks them before it times.
 
 A new contract is a PR of its own.
 
 ## Adding a Cell
 
-Use a Cell of the same harness as a reference. Only the new directory changes: no list, no dispatcher.
+Use a Cell of the same contract as a reference. Only the new directory changes: no list, no dispatcher.
 
 ```bash
 python -m primus_turbo.kernels check                             # manifest, layout, dependencies; no GPU
-python -m primus_turbo.kernels test  gemm/<arch>/<cell>          # against the harness reference
+python -m primus_turbo.kernels test  gemm/<arch>/<cell>          # against the contract's reference
 python -m primus_turbo.kernels bench gemm/<arch>/<cell> --record # against its baselines; writes results.jsonl
 python -m primus_turbo.kernels evidence gemm/<arch>/<cell>       # whether the record counts for the present code
 ```
@@ -69,10 +70,10 @@ python -m primus_turbo.kernels evidence gemm/<arch>/<cell>       # whether the r
 
 A Cell is timed for a call, by itself, when
 
-1. its manifest has the GPU's architecture, `pytorch`, the call's harness, layout and precision, and is active;
+1. its manifest has the GPU's architecture, `pytorch`, the call's contract, layout and precision, and is active;
 2. `shapes` covers the call and `supports` agrees;
 3. its native code, if any, is built or can be built here.
 
 Its `results.jsonl` is not read: that is your data, for review. The fastest candidate runs. If yours does not, pin it
 (`PRIMUS_TURBO_GEMM_BACKEND=BF16:<kernel ID>`, or `FP8:`): it runs, or the error says why it cannot take the call. Making it the default is a change of
-[`defaults/<arch>.py`](defaults/__init__.py), in a PR of its own.
+[`policies/<arch>.py`](../../dispatch/gemm/policies/__init__.py), in a PR of its own.

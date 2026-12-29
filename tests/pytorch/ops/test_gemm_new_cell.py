@@ -42,7 +42,7 @@ else:
 from primus_turbo import kernels
 from primus_turbo.common.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.dispatch._select import dispatch_report, reset_dispatch_report
-from primus_turbo.kernels.gemm._harness import gemm as harness
+from primus_turbo.dispatch.gemm.contracts import gemm as harness
 from primus_turbo.dispatch.gemm import api as dispatch
 from primus_turbo.dispatch.gemm._bf16 import GEMMKernelDispatcher as D
 

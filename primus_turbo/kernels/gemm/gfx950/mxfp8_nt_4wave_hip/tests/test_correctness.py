@@ -24,7 +24,7 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("this Cell is written and validated for gfx950", allow_module_level=True)
 
 from primus_turbo import kernels  # noqa: E402
-from primus_turbo.kernels.gemm._harness import gemm_mxfp8 as harness  # noqa: E402
+from primus_turbo.dispatch.gemm.contracts import gemm_mxfp8 as harness  # noqa: E402
 
 KERNEL = "gemm/gfx950/mxfp8_nt_4wave_hip"
 CELL = kernels.by_id(KERNEL)

@@ -10,7 +10,7 @@ shapes:
   - {g: [1, 256], m: [1, 4194304], n: [1, 65536], k: [256, 32768]}
 contract: >-
   run(a, a_scale, b, b_scale, group_offs, group_offs_out, out, *, operand_format="row_major", cap_cu=0) -> None,
-  the call of grouped_gemm/_harness/grouped_gemm_mxfp8.py for operands in row_major or b_k_blocked
+  the call of dispatch/grouped_gemm/contracts/grouped_gemm_mxfp8.py for operands in row_major or b_k_blocked
   (common/operand_format/mx.py): a [rows, k] and b [g, n, k] in FP8 E4M3 or E5M2, each its own; one
   E8M0 scale per row and 32 elements (float8_e8m0fnu, or its bytes as uint8); two int64 [g + 1] offset
   tables; out bfloat16 or float16 [m, n], preallocated. Accumulated in fp32, rounded once; every row of out

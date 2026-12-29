@@ -5,7 +5,7 @@
 ###############################################################################
 
 """Composable Kernel's grouped-M GEMM of FP8 operands with one scale per output row and per output column, with the calling convention of
-grouped_gemm/_harness/grouped_gemm_fp8_rowwise.py. The kernels are Composable Kernel's: this calls the launcher the package
+dispatch/grouped_gemm/contracts/grouped_gemm_fp8_rowwise.py. The kernels are Composable Kernel's: this calls the launcher the package
 builds at install, which the PyTorch extension registers."""
 
 import functools

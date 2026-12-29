@@ -10,7 +10,7 @@ shapes:
   - {m: [1, 16777216], n: [1, 16777216], k: [1, 262144]}
 contract: >-
   run(a, a_scale_inv, b, b_scale_inv, out, *, layout, write="overwrite") -> None, the entry of
-  gemm/_harness/gemm_fp8_tensorwise.py: 2-D torch tensors on one GPU, a and b float8_e4m3fn or
+  dispatch/gemm/contracts/gemm_fp8_tensorwise.py: 2-D torch tensors on one GPU, a and b float8_e4m3fn or
   float8_e5m2, one of each too, a_scale_inv and b_scale_inv float32 with one element, out [m, n]
   preallocated and bfloat16, float16 or float32; out = a_scale_inv * b_scale_inv * op(a) @ op(b), op
   a transposition where the layout (NT, NN, TN or TT) has a T, accumulated in fp32;
@@ -38,7 +38,7 @@ common_deps:
 description: >-
   The persistent Triton FP8 GEMM with per-tensor scales of BackendType.TRITON on gfx1250, with its
   launch configuration, origami tile selection and compiler knobs. In production: the TRITON backend
-  of turbo.ops.gemm_fp8 (primus_turbo/kernels/gemm/dispatch_fp8.py) runs this Cell for every TENSORWISE
+  of turbo.ops.gemm_fp8 (primus_turbo/dispatch/gemm/_fp8.py) runs this Cell for every TENSORWISE
   call on gfx1250. Imports from the rest of primus_turbo only the component triton/gemm_host. Needs
   triton; uses origami when it is installed. Its configuration is the one tuned on gfx942, which
   gfx1250 has always run; it was not tuned for gfx1250.

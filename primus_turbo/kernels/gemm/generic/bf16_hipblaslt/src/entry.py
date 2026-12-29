@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""hipBLASLt's GEMM of bf16, fp16 and fp32 operands, with the calling convention of gemm/_harness/gemm.py. The kernels
+"""hipBLASLt's GEMM of bf16, fp16 and fp32 operands, with the calling convention of dispatch/gemm/contracts/gemm.py. The kernels
 are hipBLASLt's: this calls the launcher the package builds at install, which the PyTorch extension registers."""
 
 import torch

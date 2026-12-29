@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Variable-K MXFP8 GEMM harness: ``out[i] = (a * sa)[:, cols of i] @ (b * sb)[:, cols of i].T`` for ``g`` groups.
+"""Variable-K MXFP8 GEMM contract: ``out[i] = (a * sa)[:, cols of i] @ (b * sb)[:, cols of i].T`` for ``g`` groups.
 
 The gradient of the weights of an MXFP8 mixture of experts, on the copies of the operands that are quantized along the
 contraction. A Cell has one entry (``frameworks: [pytorch]``, ``abi: python``)::
@@ -30,29 +30,34 @@ The forms of a call are ``TAKES``, the default of each field first; how a Cell d
                     ``add``: ``out = round(out + fp32 product)``, rounded once, a group without columns adds nothing
 ``out``             its dtype. Not an argument: the entry sees the tensor
 
-An fp32 ``out`` is held to the relative bound and the signal-to-noise ratio of fp16, and to an absolute bound of
-1/256 of its group's rms: the scaled dot products of the hardware round, so the sum is not accurate to fp32, and
-over a billion elements a few err by up to 1/500 of the rms. The reference is computed from the row-major operands.
-Every check runs all splits of ``_groups.py``, in units of 128 columns, and ``ragged`` once more with 128 columns
-past the last group, which hold NaN; ``block16`` operands once more without the storage their quantizers allocate
-after them. The evidence of every Cell includes the shapes of ``REQUIRED`` in the first form it takes, and those of
-``REQUIRED_FORMS`` in the others, as far as the Cell takes them. Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``,
-``PRECISIONS`` and ``TAKES``, are ``contracts/grouped_gemm_mxfp8_variable_k.py``, which ``python -m
-primus_turbo.kernels check`` holds the manifests and the entries of the Cells to; the constants below are literals
-it reads too.
+An fp32 ``out`` is held to the relative bound and the signal-to-noise ratio of fp16, and to an absolute bound of 1/256
+of its group's rms: the scaled dot products of the hardware round, so the sum is not accurate to fp32, and over a
+billion elements a few err by up to 1/500 of the rms. The reference is computed from the row-major operands. Every check
+runs all splits of ``_groups.py``, in units of 128 columns, and ``ragged`` once more with 128 columns past the last
+group, which hold NaN; ``block16`` operands once more without the storage their quantizers allocate after them. The
+evidence of every Cell includes the shapes of ``REQUIRED`` in the first form it takes, and those of ``REQUIRED_FORMS``
+in the others, as far as the Cell takes them. Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and
+``TAKES``, are the literals below, as are the shapes the evidence requires: ``python -m primus_turbo.kernels check``
+reads them without importing this module and holds the manifests and the entries of the Cells to them, and the dispatch
+words a call in them.
 """
 
 import functools
 
 from primus_turbo.common.operand_format import mx
-from primus_turbo.kernels.grouped_gemm._harness import _groups
-from primus_turbo.kernels.grouped_gemm.contracts.grouped_gemm_mxfp8_variable_k import (  # noqa: F401  (bench reads them here)
-    FIELDS,
-    LAYOUTS,
-    OPERANDS,
-    PRECISIONS,
-    TAKES,
-)
+from primus_turbo.dispatch.grouped_gemm.contracts import _groups
+
+FIELDS = ("g", "m", "n", "k")  # groups, rows and columns of one group's out, columns of a and b
+OPERANDS = ("a", "a_scale", "b", "b_scale", "group_offs", "out")
+LAYOUTS = {
+    "NT": {"a": ("m", "k"), "b": ("n", "k")},
+}
+PRECISIONS = ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp8_e5m2xe4m3", "mxfp8_e4m3xe5m2")
+TAKES = {
+    "operand_format": ("row_major", "block16"),
+    "write": ("overwrite", "add"),
+    "out": ("bf16", "fp16", "fp32"),
+}
 
 # (g, m, n, k): whole tiles; m and n that end inside a tile; a long contraction into a small out; many short groups
 REQUIRED = ((8, 2048, 1024, 4096), (5, 1000, 784, 3072), (4, 256, 256, 65536), (32, 4096, 2048, 4096))

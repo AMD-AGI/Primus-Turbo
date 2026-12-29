@@ -75,9 +75,8 @@ primus_turbo/pytorch/ops, modules     public operators and layers, autograd
 primus_turbo/pytorch/core             backend settings, quantization configs, gradient ownership
 primus_turbo/jax                      JAX bindings of grouped GEMM and quantization
 primus_turbo/dispatch/<op>/          which kernel runs a call: api.py, a dispatcher per family, policies/<arch>.py
-primus_turbo/kernels/<op>/contracts  what a call is, in the words of the harnesses
+primus_turbo/dispatch/<op>/contracts what a Cell of one signature implements: its words, reference, tolerances, timing
 primus_turbo/kernels/<op>/<arch>/<cell>   Kernel Cells: one kernel each, with tests, benchmark, records
-primus_turbo/kernels/<op>/_harness    reference, tolerances and timing shared by the Cells of a signature
 primus_turbo/common/<tech>/<component>    what several Cells are built from
 primus_turbo/pytorch/bindings, jax/bindings   C++: operator registration and tensor conversion
 ```

@@ -4,14 +4,14 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""FP8 GEMM harness with one scale per block of 128 along ``k``: ``out`` is the sum over the blocks
+"""FP8 GEMM contract with one scale per block of 128 along ``k``: ``out`` is the sum over the blocks
 of the product of the blocks, each times the scales of its two operands.
 
 A Cell has one entry (``frameworks: [pytorch]``, ``abi: python``)::
 
     run(a, a_scale_inv, b, b_scale_inv, out, *, layout, trans_c=False) -> None
 
-``a`` and ``b`` are 2-D torch tensors on one GPU in the FP8 formats that the precision names (``_fp8.py``), with the
+``a`` and ``b`` are 2-D torch tensors on one GPU in the FP8 formats that the precision names (``_quantized.py``), with the
 shapes of the layout (``LAYOUTS``); ``a_scale_inv`` and ``b_scale_inv`` are float32 with the shapes of
 ``SCALES``, where ``kb`` and ``nb`` are ``k`` and ``n`` in blocks of 128, rounded up: every vector of
 ``a`` along ``k`` has a scale per block, and so has ``b`` in TN (a gradient); the ``b`` of NT and NN (a
@@ -30,20 +30,27 @@ Checks, bounds and timing are those of ``_dense.py``, with an fp64 reference fro
 The operands are drawn with a different magnitude for every block, so a kernel that applies the scale of another
 block fails.
 
-Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and ``TAKES``, are
-``contracts/gemm_fp8_blockwise.py``, which ``python -m primus_turbo.kernels check`` holds the manifests and the
-entries of the Cells to; the constants below are literals it reads too.
+Its words, ``FIELDS``, ``OPERANDS``, ``LAYOUTS``, ``PRECISIONS`` and ``TAKES``, are the literals below, as are the
+shapes the evidence requires: ``python -m primus_turbo.kernels check`` reads them without importing this module and
+holds the manifests and the entries of the Cells to them, and the dispatch words a call in them.
 """
 
-from primus_turbo.kernels.gemm._harness import _dense, _fp8
-from primus_turbo.kernels.gemm._harness import gemm as _gemm
-from primus_turbo.kernels.gemm.contracts.gemm_fp8_blockwise import (  # noqa: F401  (bench reads them here)
-    FIELDS,
-    LAYOUTS,
-    OPERANDS,
-    PRECISIONS,
-    TAKES,
-)
+from primus_turbo.dispatch.gemm.contracts import _dense, _quantized
+from primus_turbo.dispatch.gemm.contracts import gemm as _gemm
+
+FIELDS = ("m", "n", "k")
+OPERANDS = ("a", "a_scale_inv", "b", "b_scale_inv", "out")
+# The shapes of a and b for an [m, n] output.
+LAYOUTS = {
+    "NT": {"a": ("m", "k"), "b": ("n", "k")},  # out = a @ b.T, the forward of a linear layer
+    "NN": {"a": ("m", "k"), "b": ("k", "n")},  # out = a @ b
+    "TN": {"a": ("k", "m"), "b": ("k", "n")},  # out = a.T @ b
+}
+PRECISIONS = ("fp8_e4m3", "fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
+TAKES = {
+    "out": ("bf16", "fp16"),
+    "trans_c": (False, True),
+}
 
 # The shapes of the scales, in the order of the operand they belong to.
 SCALES = {
@@ -84,8 +91,8 @@ def quantize(x, scale_dims, fmt="e4m3"):
             missing = blocks * BLOCK - amax.shape[axis]
             pad = [0, 0, 0, missing] if axis == 0 else [0, missing]
             amax = torch.nn.functional.pad(amax, pad).unflatten(axis, (blocks, BLOCK)).amax(dim=axis + 1)
-    scale_inv = _fp8.scale_of(amax, fmt).contiguous()
-    return _fp8.to_fp8(x, _spread(scale_inv, x.shape), fmt), scale_inv
+    scale_inv = _quantized.scale_of(amax, fmt).contiguous()
+    return _quantized.to_fp8(x, _spread(scale_inv, x.shape), fmt), scale_inv
 
 
 def inputs(shape, layout="NT", precision="fp8_e4m3", seed=0, device=None):
@@ -94,10 +101,10 @@ def inputs(shape, layout="NT", precision="fp8_e4m3", seed=0, device=None):
     arguments give the same operands."""
     import torch
 
-    g, device = _fp8.seeded(shape, seed, device)
+    g, device = _quantized.seeded(shape, seed, device)
     operands = []
     all_dims = _dense.dims_of(shape, layout, LAYOUTS, FIELDS)
-    for dims, operand, fmt in zip(all_dims, ("a", "b"), _fp8.formats(precision, PRECISIONS)):
+    for dims, operand, fmt in zip(all_dims, ("a", "b"), _quantized.formats(precision, PRECISIONS)):
         x = torch.randn(dims, generator=g, device=device, dtype=torch.float32)
         scale_dims = _scale_dims(shape, layout, operand)
         gain = torch.exp2(4 * torch.rand(scale_dims, generator=g, device=device) - 2)

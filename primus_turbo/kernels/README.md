@@ -14,7 +14,7 @@ are properties of a Cell, never directories.
 |---|---|
 | Dense GEMM, every operand format | [`gemm/`](gemm/README.md) |
 | Grouped GEMM: one GEMM per expert, grouped-M and variable-K | [`grouped_gemm/`](grouped_gemm/README.md) |
-| Quantization of the operands of both; its kernels are components, not Cells | [`quantization/`](quantization/README.md) |
+| Quantization of the operands of both; its kernels are components, not Cells | [`dispatch/quantization/`](../dispatch/quantization/README.md) |
 
 Use `python -m primus_turbo.kernels list --operator <operator>` to find a Cell with the same
 contract. Use its manifest, entry, tests and benchmark as examples. Record your own results.
@@ -22,12 +22,9 @@ contract. Use its manifest, entry, tests and benchmark as examples. Record your 
 ## Layout and names
 
 ```text
-kernels/<operator>/README.md            # scope, how to find its Cells, their contract
+kernels/<operator>/README.md            # scope, how to find its Cells, their contracts
 kernels/_request.py                     # a call as the kernels read it: request metadata, Call
 kernels/_library.py                     # KernelBackend: the interface of a kernel outside Cells
-kernels/<operator>/contracts/           # what a call is: the words of each contract, <contract>.py, and the code that
-                                        #   words a call in them from its metadata, _<family>.py
-kernels/<operator>/_harness/<name>.py   # for bench: the reference, bounds, required shapes and timing of a contract
 kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for source that fits several
   manifest.yaml     # what the Cell is and claims
   src/              # all of its implementation
@@ -36,12 +33,19 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
   results.jsonl     # recorded runs: appended by --record, never edited
 ```
 
+What a Cell implements is the operator's, not here: the contract that the field `harness` of its manifest names,
+`primus_turbo/dispatch/<operator>/contracts/<contract>.py` (for the GEMM,
+[`dispatch/gemm/contracts/`](../dispatch/gemm/contracts/__init__.py)). It states the words of the contract as literals
+(shape fields, operands, layouts, precisions, forms), which `check` holds the Cells to and the dispatch words a call
+in, and holds the harness that judges a Cell: the reference, the bounds, the shapes its evidence includes and the
+timing.
+
 - The path `<operator>/<arch>/<cell>` is the **kernel ID**. It is never renamed or reused.
 - A Cell is named `<precision>_<layout>_<specialization>_<backend>[_<variant>]`, in lowercase, each
   part only where it helps: `bf16_persistent_triton`, `bf16_nt_hipkittens`, `mxfp8_nt_4wave_hip`.
 - A manifest is the whole registration, and the only place where a kernel's properties are written. A
   new Cell edits nothing outside its directory: no list, no `__init__.py`, no README. Only a new
-  operator adds its `README.md`, which routes to its Cells and harness, and a row above.
+  operator adds its `README.md`, which routes to its Cells, a row above, and its contracts.
 
 ## Rules
 
@@ -79,8 +83,9 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    once in [`common/operand_format`](../common/operand_format/mx.py); a Cell names the one it reads
    (`operand_format`). The harness also says on which shapes every Cell is checked (`REQUIRED`, and
    `REQUIRED_FORMS` for the other forms), and the evidence of a Cell counts per architecture.
-   It may read manifests, but imports no Cell, holds no kernel algorithm and does not choose which
-   Cell runs: that is the operator's dispatch. It changes in a PR of its own that records every Cell it judges again. Changed timing
+   It is the operator's contract module (`dispatch/<operator>/contracts/`), with the words of the contract as
+   literals. It may read manifests, but imports no Cell and nothing else of the dispatch, holds no kernel algorithm
+   and does not choose which Cell runs: that is the operator's dispatch. It changes in a PR of its own that records every Cell it judges again. Changed timing
    gets a new protocol name, and times of different protocols are not compared. A bug found in one
    Cell becomes a case of the harness: the code of the Cells is not shared, the case is.
 8. **The dispatch chooses, the operator uses.** An operator's dispatch turns a call into one kernel: the pin
@@ -91,8 +96,8 @@ kernels/<operator>/<arch>/<cell>/       # <arch>: a gfx ID, or "generic" for sou
    `primus_turbo/dispatch/` (`_select.py`, `_cells.py`; the dense GEMM's `gemm/api.py`, with its defaults as data
    in `gemm/policies/`; the grouped GEMM's `grouped_gemm/api.py` and `grouped_gemm/policies/`). One
    operator may hand a call to another's dispatch (one group of a grouped GEMM is a dense GEMM). What is under
-   `kernels/` imports no front end, except a benchmark for its baselines, and its contracts and libraries import
-   nothing of the dispatch; `check` holds them, and the dispatch, to it.
+   `kernels/` imports no front end, except a benchmark for its baselines, and its tools import nothing of the
+   dispatch: they read a contract by its name. `check` holds them, and the dispatch, to it.
 9. **No hidden work or state.** Importing compiles, allocates and initializes nothing. State between
    calls is an explicit context that the caller creates and releases.
 10. **Isolated PRs.** One Cell per PR: no other Cell, dispatcher, build or public API on the side.
@@ -125,6 +130,6 @@ defined by the schema and validator in [`_cell.py`](_cell.py), which names what 
 |---|---|
 | write, change or migrate a kernel | [kernel-develop](../../agent/skills/kernel-develop/SKILL.md) |
 | review a kernel PR | [kernel-review](../../agent/skills/kernel-review/SKILL.md) |
-| know what a benchmark checks and how it measures time | the operator's `_harness/`, for the GEMM [`gemm/_harness/`](gemm/_harness/__init__.py) |
+| know what a benchmark checks and how it measures time | the operator's contracts, for the GEMM [`dispatch/gemm/contracts/`](../dispatch/gemm/contracts/__init__.py) |
 | know what a record holds | [`_records.py`](_records.py) |
 | know how the layers fit and why | [architecture](../../docs/architecture.md) |

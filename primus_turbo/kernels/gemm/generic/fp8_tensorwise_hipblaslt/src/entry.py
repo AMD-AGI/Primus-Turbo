@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""hipBLASLt's FP8 GEMM with one scale per tensor, with the calling convention of gemm/_harness/gemm_fp8_tensorwise.py.
+"""hipBLASLt's FP8 GEMM with one scale per tensor, with the calling convention of dispatch/gemm/contracts/gemm_fp8_tensorwise.py.
 The kernels are hipBLASLt's: this calls the launcher the package builds at install, which the PyTorch extension
 registers."""
 

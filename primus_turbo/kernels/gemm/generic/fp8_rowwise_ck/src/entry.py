@@ -5,7 +5,7 @@
 ###############################################################################
 
 """Composable Kernel's FP8 GEMM with rowwise scales, with the calling convention of
-gemm/_harness/gemm_fp8_rowwise.py. The kernels are CK's: this calls the launcher the package builds at install with CK, which
+dispatch/gemm/contracts/gemm_fp8_rowwise.py. The kernels are CK's: this calls the launcher the package builds at install with CK, which
 the PyTorch extension registers, and copies its result into ``out``."""
 
 import torch

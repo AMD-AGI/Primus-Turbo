@@ -10,7 +10,7 @@ shapes:
   - {g: [1, 1024], m: [1, 65536], n: [1, 65536], k: [128, 1048576]}
 contract: >-
   run(a, a_scale, b, b_scale, group_offs, out, *, write="overwrite") -> None, the call of
-  grouped_gemm/_harness/grouped_gemm_mxfp8_variable_k.py for operands in row_major: a [m, k] and b [n, k]
+  dispatch/grouped_gemm/contracts/grouped_gemm_mxfp8_variable_k.py for operands in row_major: a [m, k] and b [n, k]
   in FP8 E4M3 or E5M2, each its own; one E8M0 scale per row and 32 elements (float8_e8m0fnu, or its
   bytes as uint8); int64 group_offs [g + 1], every offset a multiple of 128; out bfloat16, float16 or
   float32 [g, m, n], preallocated. Accumulated in fp32, rounded once; write="overwrite" overwrites every

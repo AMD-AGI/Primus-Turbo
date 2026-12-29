@@ -31,7 +31,7 @@ an independent review.
 
 1. Pin the base and head SHA, list the changed files, and decide what kind of PR it is: **new
    Cell**, **existing Cell**, **legacy migration**, **common component**,
-   **new operator**, **harness**, or another shared change (dispatcher, tools, docs, build, CI). The kind decides which paths may
+   **new operator**, **contract**, or another shared change (dispatcher, tools, docs, build, CI). The kind decides which paths may
    change and what must be shown ([where things live](../../../docs/architecture.md#1-layout));
    a PR that mixes kinds is split.
 2. Let the tools do their part first:
@@ -71,7 +71,7 @@ an independent review.
    shared; the diff stays within what this kind of PR may change; nothing was edited in another
    Cell, a legacy kernel, a frontend, a runtime or the build as a side effect; public APIs,
    autograd and default backends are unchanged. Production code (dispatch, `kernels/_build.py`, the
-   frontends) never imports or calls a harness, only reads its literals as data; whether a Cell takes
+   frontends) never imports or calls a contract module, only reads its literals as data; whether a Cell takes
    a call is `kernels.accepts`, and a native Cell binds its C functions in its own `src/bind.py`.
 6. **Does selection stay honest?** `supports` agrees with what the kernel refuses; a pinned kernel
    or backend raises instead of running something else; a candidate is timed as itself; the report
@@ -89,11 +89,11 @@ an independent review.
   name; the replaced code really deleted, and what stays listed with its reason; an installed
   wheel. No tuning mixed in.
 - **Common component**: one result per dependent Cell, transitive ones included.
-- **Harness**: every Cell it judges recorded again; tolerances not loosened; a new protocol name
+- **Contract**: every Cell it judges recorded again; tolerances not loosened; a new protocol name
   if timing changed. `check` finds imports of Cells, of other package code and dynamic ones. Look
   for what it cannot see: tile, main loop, pipeline or schedule code; a rule that picks a kernel by
   speed; `kernels.entry` on another Cell in place of the one under test; code loaded by other means.
-- **New operator**: its README, harness and routing row only, without a Cell or dispatch.
+- **New operator**: its README, contracts and routing row only, without a Cell or the rest of the dispatch.
 
 ## Severity
 

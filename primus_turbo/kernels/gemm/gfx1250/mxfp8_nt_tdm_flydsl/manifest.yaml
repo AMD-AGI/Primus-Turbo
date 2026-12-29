@@ -11,7 +11,7 @@ shapes:
   - {m: [1, 16777216], n: [16, 2097136], k: [128, 16777216]}
 contract: >-
   run(a, a_scale, b, b_scale, out, *, operand_format, write="overwrite") -> None, the entry of
-  gemm/_harness/gemm_mxfp8.py for operands in block16 (common/operand_format/mx.py): a [m, k] and b
+  dispatch/gemm/contracts/gemm_mxfp8.py for operands in block16 (common/operand_format/mx.py): a [m, k] and b
   [n, k] FP8 E4M3 in 16x16 blocks, packed E8M0 scales (float8_e8m0fnu, or their bytes as uint8), out
   a preallocated bfloat16 or float32 [m, n] whose row stride is a multiple of 8 from n up; out = the
   product of the dequantized operands, accumulated in fp32; write="overwrite" replaces every element

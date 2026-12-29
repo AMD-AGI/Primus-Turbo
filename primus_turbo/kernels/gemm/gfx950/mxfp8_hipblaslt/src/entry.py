@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""hipBLASLt's MXFP8 GEMM on row-major operands, with the calling convention of gemm/_harness/gemm_mxfp8.py. The kernels
+"""hipBLASLt's MXFP8 GEMM on row-major operands, with the calling convention of dispatch/gemm/contracts/gemm_mxfp8.py. The kernels
 are hipBLASLt's: this calls the launcher the package builds at install, which the PyTorch extension registers."""
 
 import torch

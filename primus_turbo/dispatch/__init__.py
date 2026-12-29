@@ -11,6 +11,8 @@ fallback), how it is timed and reported; ``_cells.py`` brings the Kernel Cells i
 auto-tune chose on disk. ``<operator>/api.py`` is what the front ends call, and ``<operator>/policies/<arch>.py`` what
 runs when nobody asks for anything else.
 
-What a call is and what a kernel takes is the Kernels side's (``primus_turbo/kernels``: the Cells, the contracts and
-the libraries of each operator), which imports nothing from here. Nothing here imports a front end.
+``<operator>/contracts/<contract>.py`` says what a Kernel Cell of one signature implements and how it is judged: the
+words of the contract, which the Cells are held to and ``<operator>/`` words a call in, and its harness, which the
+tests and the benchmarks of the Cells run. The Cells themselves are the Kernels side's (``primus_turbo/kernels``),
+which imports nothing from here but reads the contracts by name. Nothing here imports a front end.
 """

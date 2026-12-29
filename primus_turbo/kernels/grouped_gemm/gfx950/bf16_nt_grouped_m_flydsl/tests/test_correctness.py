@@ -25,7 +25,7 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("this Cell is written and validated for gfx950", allow_module_level=True)
 
 from primus_turbo import kernels  # noqa: E402
-from primus_turbo.kernels.grouped_gemm._harness import grouped_gemm as harness  # noqa: E402
+from primus_turbo.dispatch.grouped_gemm.contracts import grouped_gemm as harness  # noqa: E402
 from primus_turbo.kernels.grouped_gemm.gfx950.bf16_nt_grouped_m_flydsl.src.entry import run  # noqa: E402
 
 BF16 = torch.bfloat16

@@ -26,8 +26,8 @@ and bound by the Cell's own ``src/bind.py`` (``bind(function, name)``), which kn
 Tests, benchmark and dispatch all call a Cell through it.
 
 ``request(cell, shape, ...)`` words a call as a Cell's ``supports`` function receives it, and ``accepts(cell,
-request)`` says whether the Cell takes it. They read the manifest, the words of the contract (the literals of the
-harness, never its code) and the Cell's ``supports`` function. Nothing here chooses a Cell. Importing this module
+request)`` says whether the Cell takes it. They read the manifest, the words of the contract (the literals of its
+module, never its code) and the Cell's ``supports`` function. Nothing here chooses a Cell. Importing this module
 imports no framework.
 """
 

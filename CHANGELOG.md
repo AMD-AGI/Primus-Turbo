@@ -310,6 +310,18 @@ The entries after this section are of `main`; the operators of the branch are in
   `PRIMUS_TURBO_GEMM_BACKEND` or `PRIMUS_TURBO_GROUPED_GEMM_BACKEND` naming `fp4` or `fp6` raises. The MXFP4
   quantizers, `quantize_fp8_with_fp4_trans`, the MXFP6 packers and `QuantizedTensor` in MXFP4 stay.
   `python -m primus_turbo.kernels check` no longer allows `kernels/<operator>/libraries/`: a library's kernels are Cells.
+- The contracts are the operator's: `kernels/` holds the Cells and the tools that read them, nothing else. Each contract
+  is one module, `primus_turbo/dispatch/<operator>/contracts/<contract>.py`: the words that were
+  `kernels/<operator>/contracts/<contract>.py`, as literals, and the harness that was `kernels/<operator>/_harness/`
+  (what the harnesses share is `_dense.py`, `_groups.py`, `_baselines.py`, and `_quantized.py`, which was `_fp8.py`).
+  How the dispatch words a call in them, `kernels/<operator>/contracts/_<family>.py`, is part of the dispatch
+  modules of its family (`dispatch/gemm/_cells.py`, `_bf16.py`, `_fp8.py`; `dispatch/grouped_gemm/_cells.py`,
+  `_fp8.py`). A move: what runs is unchanged, and no record is made again. `python -m primus_turbo.kernels check`
+  reads the words from the new place; a contract assigns them literals and binds them no other way, imports only the
+  modules beside it, components and what `primus_turbo.kernels` offers, and an operator directory under `kernels/`
+  holds its README and Cells only. `_cell.harness_constants` is `contract_constants`, `harness_module`
+  `contract_module`. Code that imported `primus_turbo.kernels.<operator>._harness` or `.contracts` imports
+  `primus_turbo.dispatch.<operator>.contracts`.
 - One Cell is the blockwise FP8 GEMM of TRITON on gfx942, gfx950 and gfx1250: `gemm/generic/fp8_blockwise_autotune_triton`,
   the first generic Cell, which lists its architectures in `archs` and owes evidence on each. It replaces
   `gemm/gfx942/`, `gemm/gfx950/` and `gemm/gfx1250/fp8_blockwise_autotune_triton`, which differed only in their FP8

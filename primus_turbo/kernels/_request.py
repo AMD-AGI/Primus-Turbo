@@ -5,8 +5,8 @@
 ###############################################################################
 
 """A call of an operator as the Kernels side reads it: its request metadata, what a dispatch may read of the tensors of
-a call (never their values), and :class:`Call`, one call in the words of a harness. The contracts of an operator
-(``kernels/<operator>/contracts/``) word calls from the metadata alone. Importing it imports no framework: a tensor is
+a call (never their values), and :class:`Call`, one call in the words of a contract. The dispatch of an operator
+(``primus_turbo/dispatch/<operator>/``) words calls from the metadata alone. Importing it imports no framework: a tensor is
 read through its attributes."""
 
 from typing import Any, Dict, NamedTuple, Optional, Tuple, Union

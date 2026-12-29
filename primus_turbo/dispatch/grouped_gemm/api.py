@@ -13,7 +13,7 @@ runs a call. With the rows of group g, ``R(g) = group_offs[g] : group_offs[g] + 
 
 Each resolves the call to one implementation (the one the user pinned, the one auto-tune finds, the default,
 or the first that takes the call), records it (``PRIMUS_TURBO_DISPATCH_REPORT``) and runs it. One expert is a
-dense GEMM: it goes to that operator's dispatch (``primus_turbo/kernels/gemm/dispatch.py``), with its settings, and
+dense GEMM: it goes to that operator's dispatch (``primus_turbo/dispatch/gemm/api.py``), with its settings, and
 never to the grouped kernels. The caller says what is computed and into which tensor; it knows no backend, no Cell
 and no architecture.
 """
@@ -38,11 +38,12 @@ from primus_turbo.dispatch.grouped_gemm import policies
 from primus_turbo.dispatch.grouped_gemm._cells import (
     GROUPED_M,
     VARIABLE_K,
+    grouped_m_meta,
     grouped_m_signature,
     signature,
+    variable_k_meta,
 )
 from primus_turbo.kernels import CellError
-from primus_turbo.kernels.grouped_gemm.contracts._grouped import grouped_m_meta, variable_k_meta
 
 __all__ = [
     "group_offs_from_lens",

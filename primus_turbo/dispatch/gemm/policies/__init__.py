@@ -9,7 +9,7 @@ data only. This is the one place of the dispatch that names an architecture or a
 
 A Cell becomes a candidate of auto-tune, and can be pinned, by its directory alone. It becomes what a backend runs by
 default only by a line here, in a PR of its own. The fields are those of :class:`Defaults`; their keys are contracts,
-the names of the harnesses in ``kernels/gemm/_harness``. Where a library computes a contract right is not a choice: it
+the names of the modules in ``dispatch/gemm/contracts``. Where a library computes a contract right is not a choice: it
 is in the ``archs`` and ``supports`` of the library's Cell.
 """
 

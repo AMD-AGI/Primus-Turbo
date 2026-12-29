@@ -87,14 +87,14 @@ def test_the_function_and_the_package_whatever_is_imported_first(first):
 
 
 def test_the_kernels_side_does_not_load_the_pytorch_front_end():
-    """The operators' dispatch, and what JAX and the harnesses share with them, are below ``primus_turbo.pytorch``."""
+    """The operators' dispatch and their contracts, which JAX and the Cells share, are below ``primus_turbo.pytorch``."""
     modules = [
         "dispatch._select",
         "dispatch._cells",
         "dispatch.gemm.api",
-        "kernels.gemm._harness.gemm",
-        "kernels.grouped_gemm._harness",
-        "kernels.grouped_gemm._harness.grouped_gemm_fp8_rowwise_variable_k",
+        "dispatch.gemm.contracts.gemm",
+        "dispatch.grouped_gemm.contracts",
+        "dispatch.grouped_gemm.contracts.grouped_gemm_fp8_rowwise_variable_k",
         "dispatch.grouped_gemm.api",
         "dispatch.grouped_gemm._fp8",
     ]
