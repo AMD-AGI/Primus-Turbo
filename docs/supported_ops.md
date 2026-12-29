@@ -66,6 +66,7 @@ Each grouped GEMM has a forward kernel and a variable-K kernel for the weight gr
 | Op | Precision | gfx942 | gfx950 | gfx1250 | Notes |
 |---|---|:-:|:-:|:-:|---|
 | `grouped_gemm` | BF16 / FP16 | ✅ | ✅ | ✅ | Weights may also be a list of up to 4 tensors (segments), run in one launch, each segment with its own `main_grad`; TRITON only. See [Grouped Gemm](./examples.md#13-grouped-gemm) |
+| `grouped_gemm_variable_k` | BF16 / FP16 | ✅ | ✅ | ✅ | Kernel-level op, not differentiable: `grouped_gemm`'s weight-gradient GEMM, `out[g] = a[rows of g].T @ b[rows of g]` (zero for a group without rows), for a caller that writes its own MoE backward |
 | `grouped_gemm_fp8` | FP8 tensorwise | ✅ | ✅ | ✅ | |
 | | FP8 rowwise | ✅ | ✅ | ✅ | |
 | | FP8 blockwise | ✅ | ✅ | ✅ | |
@@ -196,6 +197,7 @@ registration order, with the arch / format limits from each backend's `can_handl
 | `mlp_fp6` | The `gemm_fp6` GEMMs (backend as for `gemm_fp6`); the bias + GELU packer is a C++ extension kernel (gfx950) |
 | `mlp_fp4` | FLYDSL (fused GLU + MXFP4 quantization, forward and backward; required, gfx950), HIPBLASLT (remaining GEMMs, default) |
 | `grouped_gemm` | CK (not gfx1250), HIPBLASLT, TRITON, FLYDSL (gfx950, gfx1250); weights in segments: TRITON |
+| `grouped_gemm_variable_k` | Those of `grouped_gemm`'s weight gradient: CK (not gfx1250), HIPBLASLT, TRITON (the default), FLYDSL (gfx950: up to 64 groups; gfx1250: up to 224) |
 | `grouped_gemm_fp8` | CK (tensorwise / rowwise; not gfx1250), HIPBLASLT (tensorwise), TRITON (all formats; MXFP8 not on gfx942), FLYDSL (tensorwise / MXFP8 on gfx950; MXFP8 on gfx1250) |
 | `grouped_gemm_fp4` | FLYDSL (gfx950), TRITON (not gfx942) |
 | `grouped_mlp_fp8` | FLYDSL (gfx950; MXFP8 on gfx1250), TRITON |

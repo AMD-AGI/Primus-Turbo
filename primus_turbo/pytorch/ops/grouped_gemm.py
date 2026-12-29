@@ -28,7 +28,7 @@ from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 from primus_turbo.pytorch.ops.wgrad_merge import merge_group, merge_grouped_rows
 
-__all__ = ["grouped_gemm", "shared_group_offs"]
+__all__ = ["grouped_gemm", "shared_group_offs", "grouped_gemm_variable_k"]
 
 
 def _merged_bgrad(main_grad: torch.Tensor, held: list, wgrad: dict) -> None:
@@ -418,4 +418,89 @@ def grouped_gemm(
         schedule,
         fuse_bgrad_accum_pattern,
         tight_offs,
+    )
+
+
+def grouped_gemm_variable_k(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    group_lens: torch.Tensor,
+    group_offs: torch.Tensor | None = None,
+    trans_c: bool = False,
+    num_cu: int | None = None,
+    schedule: str = "static",
+) -> torch.Tensor:
+    """
+    Variable-K grouped GEMM: ``out[g] = a[rows of g].T @ b[rows of g]``, the rows of group g being
+    ``group_offs[g]:group_offs[g + 1]``. It is the weight-gradient GEMM of ``grouped_gemm``'s backward for more
+    than one group (a single group's backward is a dense GEMM), for callers that compute an MoE backward
+    outside autograd (a closed-form backward, or one on operands they dequantized themselves). The backend is
+    chosen as in that backward: Triton, unless one is set (``GlobalBackendManager.set_grouped_gemm_backend``,
+    ``PRIMUS_TURBO_GROUPED_GEMM_BACKEND``) or auto-tune is on. Not differentiable.
+
+    Args:
+        a (torch.Tensor): Shape [sum(group_lens), M], DType float16/bfloat16, contiguous.
+        b (torch.Tensor): Shape [sum(group_lens), N], the DType of ``a``, contiguous.
+        group_lens (torch.Tensor): Rows per group of shape [G], int64.
+        group_offs (torch.Tensor | None): Exclusive prefix-sum of group_lens, shape [G+1], int64.
+                                          If None, it will be computed internally.
+        trans_c (bool): If True, each ``out[g]`` is transposed: [N, M] instead of [M, N].
+        num_cu (int | None): Limit the number of CUs to use. None = default. Must be None when
+            ``schedule="work_steal"``, as for ``grouped_gemm``.
+        schedule (str): ``"static"`` (default) or ``"work_steal"``, as for ``grouped_gemm``.
+
+    Returns:
+        torch.Tensor: Shape [G, M, N] ([G, N, M] if trans_c), same dtype/device as `a`; zero for a group
+        without rows.
+
+    Example:
+        >>> out = grouped_gemm(a, b, group_lens, trans_b=True)  # b: [G, N, K]
+        >>> # with more than one group, the gradient that out.backward(grad_out) leaves in b.grad:
+        >>> grad_b = grouped_gemm_variable_k(a, grad_out, group_lens, trans_c=True)  # [G, N, K]
+    """
+    if schedule == "work_steal" and num_cu is not None:
+        raise ValueError(
+            f'grouped_gemm_variable_k: schedule="work_steal" requires num_cu=None, got num_cu={num_cu}'
+        )
+    if a.dim() != 2 or b.dim() != 2 or a.size(0) != b.size(0):
+        raise ValueError(
+            f"grouped_gemm_variable_k: a and b must be 2-D with the same rows, got {tuple(a.shape)} and "
+            f"{tuple(b.shape)}"
+        )
+    if a.dtype not in (torch.float16, torch.bfloat16) or b.dtype != a.dtype:
+        raise ValueError(
+            f"grouped_gemm_variable_k: a and b must be both float16 or both bfloat16, got {a.dtype} and {b.dtype}"
+        )
+    num_groups = group_lens.numel()
+    if group_lens.dim() != 1 or group_lens.dtype != torch.int64:
+        raise ValueError(
+            f"grouped_gemm_variable_k: group_lens must be 1-D int64, got {group_lens.dtype} "
+            f"{tuple(group_lens.shape)}"
+        )
+    if group_offs is not None and (group_offs.shape != (num_groups + 1,) or group_offs.dtype != torch.int64):
+        raise ValueError(
+            f"grouped_gemm_variable_k: group_offs must be 1-D int64 with {num_groups + 1} entries, got "
+            f"{group_offs.dtype} {tuple(group_offs.shape)}"
+        )
+    others = [b, group_lens] if group_offs is None else [b, group_lens, group_offs]
+    if not a.is_cuda or any(t.device != a.device for t in others):
+        raise ValueError(
+            "grouped_gemm_variable_k: a, b, group_lens and group_offs must be CUDA tensors on one device, got "
+            f"{[str(t.device) for t in (a, *others)]}"
+        )
+
+    if group_offs is None:
+        group_offs = group_offs_from_lens(group_lens)
+
+    return grouped_gemm_variable_k_impl(
+        a,
+        b,
+        group_lens,
+        group_offs,
+        trans_a=True,
+        trans_b=False,
+        trans_c=trans_c,
+        num_cu=num_cu,
+        default_backend=BackendType.TRITON.value,
+        schedule=schedule,
     )
