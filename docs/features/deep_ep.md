@@ -2,6 +2,10 @@
 
 ## Summary
 
+The [standalone MI455X V2 benchmark](../../benchmark/ops/training/deep_ep/v2_tuning/README.md) compares separate and fused
+expert layouts with SDMA and TDM per direction. It measures BF16 forward calls only and leaves
+the training path unchanged.
+
 DeepEP moves MoE tokens between expert-parallel (EP) ranks: `dispatch` sends each token to the
 ranks that hold its experts, and `combine` brings the expert outputs back and sums them per token.
 A token goes to each destination GPU once and is copied per expert on the receiver, so it moves

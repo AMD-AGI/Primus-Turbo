@@ -1,0 +1,44 @@
+{
+  "profiles": {
+    "4/8192/7168/256/8": {
+      "solo": {
+        "dispatch_fused": true,
+        "dispatch_transport": "tdm",
+        "combine_fused": true,
+        "combine_transport": "tdm",
+        "num_cu": 64,
+        "return_tuning": "tile4",
+        "schedule": "w64p1f"
+      },
+      "joint": {
+        "dispatch_fused": true,
+        "dispatch_transport": "tdm",
+        "combine_fused": true,
+        "combine_transport": "tdm",
+        "num_cu": 64,
+        "return_tuning": "tile4",
+        "schedule": "w128p1f"
+      }
+    },
+    "4/2048/7168/256/8": {
+      "solo": {
+        "dispatch_fused": true,
+        "dispatch_transport": "sdma",
+        "combine_fused": true,
+        "combine_transport": "tdm",
+        "num_cu": 64,
+        "return_tuning": "tile4",
+        "schedule": "blend2b"
+      },
+      "joint": {
+        "dispatch_fused": true,
+        "dispatch_transport": "sdma",
+        "combine_fused": true,
+        "combine_transport": "tdm",
+        "num_cu": 64,
+        "return_tuning": "tile4",
+        "schedule": "blend2b"
+      }
+    }
+  }
+}

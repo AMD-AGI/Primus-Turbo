@@ -34,8 +34,17 @@ constexpr bool kV2Layout = true;
 #else
 constexpr bool kV2Layout = false;
 #endif
-constexpr int      kThreads      = 256;
-constexpr int      kMaxTopk      = 16;
+#ifdef PRIMUS_TURBO_V2_TUNING
+// One fixed-slot queue per peer on the benchmark path.
+constexpr uint32_t kProgressFences = PROGRESS, kProgressTail = 3;
+constexpr int      kTdmTile = V2_TILE;
+#endif
+constexpr int kThreads = 256;
+#ifdef PRIMUS_TURBO_V2_TUNING
+constexpr int kMaxTopk = V2_TOPK;
+#else
+constexpr int kMaxTopk = 16;
+#endif
 constexpr int      kPerThread    = (kMaxExperts + kThreads - 1) / kThreads;
 constexpr uint64_t kWordStride   = 64;
 constexpr int      kWave         = zero_arch::kWave;
@@ -119,6 +128,9 @@ struct LocalLayout {
 };
 
 struct Args {
+#ifdef PRIMUS_TURBO_V2_TUNING
+    uint64_t *tdm_done;
+#endif
     DeviceQueue   *dq;
     int            Q, me, NR, E, El, K, T, Tmax;
     uint32_t       row;
@@ -184,7 +196,7 @@ __device__ __forceinline__ uint64_t crow_of(const Args &a, uint64_t buf, int s, 
 // The queue model of the architecture: which queues serve which ranks (num_groups, qg, group_of,
 // qloc, group_sources, group_source, group_to, serves, meta_queue) and the host side that creates
 // them (queue_rows, make_queues).
-#if defined(PRIMUS_TURBO_ZERO_GFX1250)
+#if defined(PRIMUS_TURBO_ZERO_GFX1250) && !defined(PRIMUS_TURBO_V2_TUNING)
 #include "kernels/zero/ep/gfx1250/queues.cuh"
 #else
 #include "kernels/zero/ep/gfx950/queues.cuh"
@@ -239,9 +251,15 @@ __device__ __forceinline__ void wait_routing_free(const Args &a) {
 }
 // Thread 0 spins until rank s finished combine c - 2, whose buffers combine c reuses.
 __device__ __forceinline__ void wait_combine_free(const Args &a, int s) {
-    if (a.cseq > 2 && threadIdx.x == 0)
+    // The experiment reuses a single return region, including on the compact path.
+#ifdef PRIMUS_TURBO_V2_TUNING
+    constexpr int depth = 1;
+#else
+    constexpr int depth = 2;
+#endif
+    if (a.cseq > depth && threadIdx.x == 0)
         while (load_sys((const uint64_t *) (a.cctrl_peer[a.me] + kCombineDone + s * kWordStride)) <
-               a.cseq - 2)
+               a.cseq - depth)
             spin_pause();
 }
 // An epoch-tagged control word (tag << 32 | value): spin until its tag reaches `tag`. A later tag

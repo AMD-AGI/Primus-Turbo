@@ -80,7 +80,7 @@ __device__ __forceinline__ void copy_token(const Args &a, int l, const uint32_t 
 } // namespace primus_turbo::zero_ep
 
 // expand_rows: which tokens a wave copies, and how it knows their rows landed.
-#if defined(PRIMUS_TURBO_ZERO_GFX1250)
+#if defined(PRIMUS_TURBO_ZERO_GFX1250) && !defined(PRIMUS_TURBO_V2_TUNING)
 #include "kernels/zero/ep/gfx1250/expand.cuh"
 #else
 #include "kernels/zero/ep/gfx950/expand.cuh"

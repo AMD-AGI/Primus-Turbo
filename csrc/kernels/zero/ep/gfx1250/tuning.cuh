@@ -24,9 +24,15 @@ namespace {
 constexpr int kWaitThreads = 2 * kThreads;
 // The CUs (at most one block each) that wait's expand blocks and the local copy may hold: 5/8 cut
 // ZeroEP's CU time 14% at +0.7% latency (tips, rounds 6 and 10).
+#ifdef PRIMUS_TURBO_V2_TUNING
+inline int wait_expand_cus(int num_cus) {
+    return num_cus * EXPAND / 8;
+}
+#else
 inline int wait_expand_cus(int num_cus) {
     return num_cus * 5 / 8;
 }
+#endif
 inline int local_copy_cus(int num_cus) {
     return num_cus * 5 / 8;
 }
@@ -47,12 +53,29 @@ inline int     final_cus(int num_cus) {
 }
 // combine_final loads the rows of a token's ranks only, through a loop unrolled for their count
 // (true), or every rank's row, adding the token's (false: no load under a branch, more bytes).
+#ifdef PRIMUS_TURBO_V2_TUNING
+constexpr bool kFinalTokenRanks = ROUTED_ONLY;
+#else
 constexpr bool kFinalTokenRanks = false;
+#endif
 
-constexpr int kCopyUnroll   = 16; // uint4 loads in flight per lane in the local copy and expand
-constexpr int kReduceChunks = 4;  // 16-byte chunks per lane and row in a combine reduce step
-constexpr int kReduceRows   = 2;  // rows loaded together in a combine reduce step
-constexpr int kRedTok       = 2;  // tokens per combine reduce block
+#ifdef PRIMUS_TURBO_V2_TUNING
+constexpr int kCopyUnroll = UNROLL;
+#else
+constexpr int kCopyUnroll = 16;
+#endif // uint4 loads in flight per lane in the local copy and expand
+#ifdef PRIMUS_TURBO_V2_TUNING
+constexpr int kReduceChunks = V2_CHUNKS;
+constexpr int kReduceRows   = V2_ROWS;
+#else
+constexpr int kReduceChunks = 4; // 16-byte chunks per lane and row in a combine reduce step
+constexpr int kReduceRows   = 2; // rows loaded together in a combine reduce step
+#endif
+#ifdef PRIMUS_TURBO_V2_TUNING
+constexpr int kRedTok = REDUCE_TILE;
+#else
+constexpr int kRedTok = 2;
+#endif // tokens per combine reduce block
 // Tokens per combine post step. A step is a few round trips (its tags, the ring stores, the write
 // pointer in host memory, the doorbell); the 16 queues take a 16th of all sources' tokens each.
 constexpr int kPostWin  = 64;

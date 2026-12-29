@@ -75,7 +75,7 @@ class _ExpertLayout:
         self.pipe = None
         self.phase = "idle"
 
-    def _open(self, x):
+    def _native_module(self, x):
         from primus_turbo.pytorch.deep_ep.v2_sdma import _require_module
 
         native = _require_module()
@@ -84,6 +84,10 @@ class _ExpertLayout:
         ).gcnArchName.startswith("gfx950"):
             raise RuntimeError("V2 expert layout requires a gfx950 build with the SDMA queue backend")
 
+        return native
+
+    def _open(self, x):
+        native = self._native_module(x)
         n, e, t, k = self.group.size(), self.experts, self.max_tokens, 8
         h = x.size(1)
         shape = (n, e, t, k)

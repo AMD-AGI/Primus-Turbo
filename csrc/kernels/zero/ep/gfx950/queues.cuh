@@ -19,8 +19,8 @@
 #include <memory>
 #include <vector>
 
-#if !defined(PRIMUS_TURBO_ZERO_GFX950)
-#error "included by ep/common.cuh, for gfx950 builds only"
+#if !defined(PRIMUS_TURBO_ZERO_GFX950) && !defined(PRIMUS_TURBO_V2_TUNING)
+#error "included by ep/common.cuh, for gfx950 or the fixed-slot V2 benchmark"
 #endif
 
 namespace primus_turbo::zero_ep {
@@ -82,6 +82,7 @@ __device__ __forceinline__ const uint32_t *progress_of(const Args &a) {
     return (const uint32_t *) (a.ssig_peer[a.me] + kStagingProgress);
 }
 
+#ifndef PRIMUS_TURBO_V2_TUNING
 // Packets one queue writes for one operation at most, which its ring has room for: a copy per
 // token of its slice (a dispatch sends a token to the receiver once, a combine returns one partial
 // row per token), plus the metadata and prob-gradient copies, FENCEs and arrival atomics.
@@ -105,5 +106,6 @@ inline std::shared_ptr<QueuePool> make_queues(const Config &c, int device, const
     return queue_pool("zero_ep", device, engines, ring_bytes);
 }
 
+#endif
 } // namespace
 } // namespace primus_turbo::zero_ep
