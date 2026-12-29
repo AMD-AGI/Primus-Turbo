@@ -297,11 +297,14 @@ def _cat_gate_row(ln, batch: int):
     return umod(ln.lane16, batch)
 
 
-@functools.lru_cache(maxsize=None)
+# M is in the key, so a variable-M workload makes new entries: bounded like the other M-keyed launch caches
+# (``gemm_fp8_kernel_stock._compile_dense_wave4``).
+@functools.lru_cache(maxsize=128)
 def _cat_launch(m: int, n: int, k: int, k2: int, batch: int):
     """The launcher of the two-segment kernel of one shape. Keyed by the whole shape with M compiled into the kernel (as
-    N, K, K2 and the gate rows are): each new M builds and compiles another kernel on its first call, and the cache is
-    unbounded. A variable-M workload, or a CUDA graph capture (no compile inside it), needs a warm-up call per M."""
+    N, K, K2 and the gate rows are): each new M builds and compiles another kernel on its first call. The launcher
+    cache keeps the 128 most recent shapes; the compiled objects are held per device and shape by ``_run`` and are not
+    evicted. A variable-M workload, or a CUDA graph capture (no compile inside it), needs a warm-up call per M."""
     if not cat_shape_ok(m, n, k, k2, batch):
         raise ValueError(f"no two-segment tilescale kernel for {m}x{n}x({k}+{k2}) with {batch} gate rows")
     k2_0, k2_1, k128 = k // 2, k // 4, k // 128

@@ -66,6 +66,13 @@ def test_cat_args_are_the_operand_addresses():
     assert args == want
 
 
+def test_cat_launch_cache_is_bounded():
+    """M is compiled into the two-segment kernel, so a variable-M workload makes a launcher per M: the cache is bounded
+    (the M-keyed launch caches of the other FlyDSL GEMMs hold 128 to 256 entries)."""
+    maxsize = K._cat_launch.cache_info().maxsize
+    assert maxsize is not None and maxsize <= 256
+
+
 def _launch_params(launch):
     return list(inspect.signature(launch.func).parameters)
 
