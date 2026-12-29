@@ -45,6 +45,8 @@ TILE_N = 256
 SHORT_BUFFERS = 3
 # gfx1250's 8 XCDs each take 32 consecutive tiles of the GEMM, which then share that XCD's L2
 NUM_XCD, XCD_BAND = 8, 32
+# Turbo's keyed k-loop: the next k-tile's first fragments read in the barrier window, no stall between WMMAs
+HEAD_PIPE, WMMA_B2B = 32, 1
 
 
 def _out_cols(b: torch.Tensor, b_nn: bool) -> int:
@@ -101,6 +103,8 @@ def grouped_gemm(
         lds_cosched=-1,
         num_xcd=NUM_XCD,
         xcd_band=XCD_BAND,
+        head_pipe=HEAD_PIPE,
+        wmma_b2b=WMMA_B2B,
         **gate,
     )
 

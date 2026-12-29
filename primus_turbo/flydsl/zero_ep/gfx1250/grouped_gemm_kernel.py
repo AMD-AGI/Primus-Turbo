@@ -58,6 +58,8 @@ from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_nt_tile import (
     GFX1250_LDS_BYTES,
     NUM_BUFFERS,
     WAVE,
+    WMMA_M,
+    WMMA_N,
     nt_gemm_tile,
     resolve_lds_cosched,
     tile_geometry,
@@ -99,13 +101,13 @@ def _bump(tid, live, i64_counters, block_m):
 
 
 @ASTRewriter.transform
-def _tile(base_ptr, rows, kw, SHORT_BUFFERS, COS_FULL, COS_SHORT):
+def _tile(base_ptr, rows, kw, SHORT_BUFFERS, COS_FULL, COS_SHORT, HP):
     # an m-block of at most half a tile of rows: a half-height tile, on a deeper ring (its matrix work per
     # k-tile no longer covers one load)
     if (rows > fx.Int32(0)) & (rows <= fx.Int32(TILE_M // 2)):
         nt_gemm_tile(base_ptr, tile_m=TILE_M // 2, num_buffers=SHORT_BUFFERS, lds_cosched=COS_SHORT, **kw)
     else:
-        nt_gemm_tile(base_ptr, tile_m=TILE_M, lds_cosched=COS_FULL, **kw)
+        nt_gemm_tile(base_ptr, tile_m=TILE_M, lds_cosched=COS_FULL, head_pipe=HP, **kw)
 
 
 @flyc.jit
@@ -144,10 +146,17 @@ def _launch_zero_ep_ggemm(
     LDS_COSCHED: Constexpr[int],
     NUM_XCD: Constexpr[int],
     XCD_BAND: Constexpr[int],
+    WMMA_B2B: Constexpr[int],
+    HEAD_PIPE: Constexpr[int],
 ):
     block = m_warp * n_warp * WAVE
     cos_full = resolve_lds_cosched(LDS_COSCHED, ISSUE_FIRST, TILE_M, tile_n, m_warp, n_warp)
     cos_short = resolve_lds_cosched(-1 if cos_full else 0, ISSUE_FIRST, TILE_M // 2, tile_n, m_warp, n_warp)
+    m_rep, n_rep = TILE_M // m_warp // WMMA_M, tile_n // n_warp // WMMA_N
+    # on the full tile's lds_cosched, as far as a sub-step's reads leave it matrix ops
+    head_pipe = (
+        max(0, min(HEAD_PIPE, m_rep * n_rep - 2 * (m_rep + n_rep))) if cos_full and NUM_BUFFERS == 2 else 0
+    )
     arena_bytes = tile_geometry(TILE_M, tile_n, tile_k, bool(b_nn))[3]
     if SHORT_BUFFERS:
         arena_bytes = max(
@@ -171,6 +180,8 @@ def _launch_zero_ep_ggemm(
         i32_k: fx.Int32,
         i32_n: fx.Int32,
     ):
+        if const_expr(WMMA_B2B):
+            rocdl.disable_xdl_arb_stall()
         arena = fx.SharedAllocator(static=False)
         arena.allocate(arena_bytes)
         base_ptr = arena.base_ptr
@@ -244,9 +255,9 @@ def _launch_zero_ep_ggemm(
             issue_first=bool(ISSUE_FIRST),
         )
         if const_expr(SHORT_BUFFERS > 0):
-            _tile(base_ptr, rows, kw, SHORT_BUFFERS, bool(cos_full), bool(cos_short))
+            _tile(base_ptr, rows, kw, SHORT_BUFFERS, bool(cos_full), bool(cos_short), head_pipe)
         else:
-            nt_gemm_tile(base_ptr, tile_m=TILE_M, lds_cosched=bool(cos_full), **kw)
+            nt_gemm_tile(base_ptr, tile_m=TILE_M, lds_cosched=bool(cos_full), head_pipe=head_pipe, **kw)
         if const_expr(BUMP):
             _bump(tid, live, i64_counters, block_m)
 
@@ -287,6 +298,8 @@ def zero_ep_grouped_gemm_gfx1250(
     lds_cosched: int = 0,
     num_xcd: int = 1,
     xcd_band: int = 32,
+    wmma_b2b: int = 0,
+    head_pipe: int = 0,
 ) -> torch.Tensor:
     """``out[p] = a[p] @ b[x].T`` (``@ b[x]`` with ``b_nn``) for every row p of each m-block of
     ``tiles`` (int32 ``[max_tiles, 4]``: local expert x, first row, rows, chunk; the first ``info[0]``
@@ -300,8 +313,10 @@ def zero_ep_grouped_gemm_gfx1250(
     ``counters[j]`` once its stores are visible to the copy engines.
     ``tile_k`` 0 is 128 when it divides K, else 64. ``short_buffers`` (0: off) runs the m-blocks of at most
     128 rows on a 128-row tile with a ring of that many k-tiles, when K has as many. ``issue_first`` and
-    ``lds_cosched`` (-1: on where the tile allows it) are ``nt_gemm_tile``'s k-loop schedule. ``num_xcd`` > 1
-    hands each run of ``xcd_band`` consecutive tiles to one of that many XCDs.
+    ``lds_cosched`` (-1: on where the tile allows it) are ``nt_gemm_tile``'s k-loop schedule, as is
+    ``head_pipe`` on the full tile (up to what fits there, 0 without its ``lds_cosched``); ``wmma_b2b``
+    turns off the arbitration stall between back-to-back matrix ops. ``num_xcd`` > 1 hands each run of
+    ``xcd_band`` consecutive tiles to one of that many XCDs.
     """
     _require_gfx1250(a.device)
     G, N, K = b.shape
@@ -364,6 +379,8 @@ def zero_ep_grouped_gemm_gfx1250(
         int(lds_cosched),
         num_xcd,
         xcd_band,
+        int(wmma_b2b),
+        head_pipe,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
