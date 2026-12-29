@@ -17,14 +17,26 @@ def clean_backend_state(monkeypatch):
     for key in (
         "PRIMUS_TURBO_GEMM_BACKEND",
         "PRIMUS_TURBO_GROUPED_GEMM_BACKEND",
-        "PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND",
-        "PRIMUS_TURBO_ATTN_BACKEND",
         "PRIMUS_TURBO_AUTO_TUNE",
     ):
         monkeypatch.delenv(key, raising=False)
     yield
     GlobalBackendManager.reset()
     GlobalBackendManager._clear_env_cache()
+
+
+def test_the_values_of_the_enums_are_those_of_main():
+    """They travel as ints (the custom ops' ``default_backend``) and an enum is saved by its value."""
+    assert {m.name: m.value for m in BackendType} == {
+        "CK": 1,
+        "HIPBLASLT": 2,
+        "AITER": 3,
+        "TRITON": 4,
+        "TURBO": 6,
+        "FLYDSL": 7,
+        "HIPKITTENS": 8,
+    }
+    assert {m.name: m.value for m in PrecisionType} == {"FP8": 3, "BF16_FP16_FP32": 4}
 
 
 class TestGlobalBackendManagerEnvVar:

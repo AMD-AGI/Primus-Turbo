@@ -402,6 +402,9 @@ The entries after this section are of `main`; the operators of the branch are in
   backend as well; `PRIMUS_TURBO_GEMM_BACKEND=FP8:FLYDSL` and `PRIMUS_TURBO_GROUPED_GEMM_BACKEND=FP8:FLYDSL` keep
   that. The write a step allowed to store is its first even where its kernel added, and the later writes add
   (`grad_ownership.first_write_stores`): a later one stored over what the first had added.
+- `BackendType.DEEP_EP`, `GLUON` and `FLYDSL_HYBRID` are gone with their operators. Every other member of
+  `BackendType` and `PrecisionType` keeps its value of `main`, and no value is reused: the custom ops'
+  `default_backend` and a saved configuration hold the value.
 
 ### New features
 

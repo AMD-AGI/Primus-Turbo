@@ -9,7 +9,7 @@ precision, and auto-tune, in code (``GlobalBackendManager``) or by environment v
 operator's dispatch (``primus_turbo.kernels.<operator>``) reads it. Importing this imports no framework."""
 
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import Enum
 from typing import Callable, Dict, List, Optional
 
 import primus_turbo.common.envs as envs
@@ -18,9 +18,10 @@ from primus_turbo.common.logger import logger
 __all__ = ["BackendChoice", "BackendType", "GlobalBackendManager", "PrecisionType"]
 
 
+# The values of main, where 1 and 2 were FP4 and FP6: an enum is saved by its value.
 class PrecisionType(Enum):
-    FP8 = auto()
-    BF16_FP16_FP32 = auto()
+    FP8 = 3
+    BF16_FP16_FP32 = 4
 
 
 _PRECISION_TYPE_MAPPING = {
@@ -35,17 +36,18 @@ _OTHER_PRECISION_HOLDER = "OTHER"
 _AUTO_TUNE_HOLDER = "AUTOTUNE"
 
 
+# ``BackendType.value`` travels as an int through the custom ops' ``default_backend`` arguments and in saved
+# configurations, so a value never changes and is never reused: 5, 9 and 10 were DEEP_EP, GLUON and FLYDSL_HYBRID,
+# and a new member takes 11.
 class BackendType(Enum):
-    CK = auto()
-    HIPBLASLT = auto()
-    AITER = auto()
-    TRITON = auto()
-    TURBO = auto()
-    FLYDSL = auto()
+    CK = 1
+    HIPBLASLT = 2
+    AITER = 3
+    TRITON = 4
+    TURBO = 6
+    FLYDSL = 7
     # The tile of HipKittens' CDNA4 GEMM (a Kernel Cell, gfx950).
-    HIPKITTENS = auto()
-    # New members go last: ``BackendType.value`` travels as an int through the custom ops' ``default_backend``
-    # arguments, so the values of the members above must not change.
+    HIPKITTENS = 8
 
 
 @dataclass
