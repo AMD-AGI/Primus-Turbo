@@ -16,6 +16,7 @@ import torch
 from primus_turbo.common.device import arch_of
 from primus_turbo.dispatch import _cells as dispatch_cells
 from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_fp8
+from primus_turbo.dispatch.grouped_gemm import _shared as grouped_shared
 from primus_turbo.dispatch.grouped_gemm import api as dispatch
 from primus_turbo.dispatch.grouped_gemm import policies
 from primus_turbo.kernels import _build, discover
@@ -181,7 +182,7 @@ def test_auto_tune_writes_a_buffer_of_its_own(monkeypatch):
     """The candidates of an accumulating call are timed on a zeroed copy, on even groups and without the leave to
     store: the caller's ``out`` is written once, by the winner. The call they time is worded again."""
     monkeypatch.setattr(
-        dispatch, "group_offs_from_lens", lambda lens: torch.cat([lens[:1] * 0, lens.cumsum(0)])
+        grouped_shared, "group_offs_from_lens", lambda lens: torch.cat([lens[:1] * 0, lens.cumsum(0)])
     )
     a, b, _, _ = _operands()
     lens = torch.tensor([200, 0, 55, 1])

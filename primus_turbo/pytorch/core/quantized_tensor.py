@@ -966,10 +966,10 @@ class QuantizedTensorPair(NamedTuple):
 
 def _mxfp8_expert_weight_k_blocked(weight, dest_dtype, quant_config, need_weight_transpose_cache) -> bool:
     """Whether ``create_quantized_weight`` emits this expert weight K-blocked: the MXFP8 grouped GEMM
-    reads that layout for what the user set (``dispatch_fp8.mxfp8_reads_k_blocked``). Both copies are
+    reads that layout for what the user set (``dispatch.mxfp8_reads_k_blocked``). Both copies are
     then B operands of gfx950's FlyDSL MXFP8 grouped NT GEMM, which contracts over 256 and up; the
     one-launch dual quant that writes the layout takes a 16-bit input."""
-    from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_fp8
+    from primus_turbo.dispatch.grouped_gemm import api as dispatch
 
     return (
         need_weight_transpose_cache
@@ -982,7 +982,7 @@ def _mxfp8_expert_weight_k_blocked(weight, dest_dtype, quant_config, need_weight
         and min(weight.shape[-2:]) > 128
         and weight.shape[-2] % MXFP8_BLOCK_SIZE == 0
         and weight.shape[-1] % MXFP8_BLOCK_SIZE == 0
-        and dispatch_fp8.mxfp8_reads_k_blocked(weight.device.index)
+        and dispatch.mxfp8_reads_k_blocked(weight.device.index)
     )
 
 
@@ -998,7 +998,7 @@ def _mxfp8_weight_block16(weight, quant_config) -> bool:
     if weight.dim() == 2:
         from primus_turbo.dispatch.gemm import api as dispatch
     else:
-        from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch
+        from primus_turbo.dispatch.grouped_gemm import api as dispatch
     return dispatch.mxfp8_operand_format(weight.device.index) == mx.BLOCK16
 
 

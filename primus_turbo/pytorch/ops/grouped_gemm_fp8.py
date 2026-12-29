@@ -9,7 +9,7 @@ from typing import Optional, Union
 import torch
 
 from primus_turbo.common.operand_format import mx
-from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_fp8
+from primus_turbo.dispatch.grouped_gemm import api as dispatch
 from primus_turbo.dispatch.grouped_gemm.api import group_offs_from_lens
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
@@ -69,7 +69,7 @@ def grouped_gemm_fp8_impl(
     b_k_blocked: bool = False,
 ) -> torch.Tensor:
     """``out[rows of g] = a[rows of g] @ op(b[g])``: the forward, and the gradient of ``a``."""
-    return dispatch_fp8.grouped_gemm_fp8(
+    return dispatch.grouped_gemm_fp8(
         a,
         b,
         a_scales,
@@ -132,7 +132,7 @@ def grouped_gemm_fp8_variable_k_impl(
     num_cu: int | None,
 ) -> torch.Tensor:
     """One product per group, over its own contraction length: the gradient of the weights."""
-    return dispatch_fp8.grouped_gemm_fp8_variable_k(
+    return dispatch.grouped_gemm_fp8_variable_k(
         a,
         b,
         a_scales,
@@ -209,7 +209,7 @@ def grouped_gemm_fp8_variable_k_accum_impl(
     what ``out`` holds (see ``grouped_gemm_variable_k_accum_impl``, the bf16 op). ``grouped_gemm_fp8`` does not ask
     for it."""
     may_store = grad_ownership.first_write_stores(out, allow_overwrite)
-    stored = dispatch_fp8.grouped_gemm_fp8_variable_k_into(
+    stored = dispatch.grouped_gemm_fp8_variable_k_into(
         a,
         b,
         a_scales,
@@ -654,7 +654,7 @@ class FP8GroupedGemmMXFunc(torch.autograd.Function):
         # MX GEMMs that read block16 take these recipes, or NotImplementedError before b is marked (with a fuse
         # pattern: also for a main_grad they cannot add into)
         who, fuse = "grouped_gemm_fp8 (MX_BLOCKWISE)", fuse_bgrad_accum_pattern
-        block16 = dispatch_fp8.mxfp8_operand_format(a.device.index) == mx.BLOCK16
+        block16 = dispatch.mxfp8_operand_format(a.device.index) == mx.BLOCK16
         recipes = block16 and mx1250_recipes(who, config, out_dtype, a, a_t, b, b_t, fuse=fuse)
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 

@@ -12,7 +12,7 @@ experts: which kernel runs a call. The operands come quantized, as codes and inv
   the weights;
 - :func:`grouped_gemm_fp8_variable_k_into`: the same, added to ``out``, or stored where the caller allows it.
 
-``api.py`` is the bf16 counterpart. One expert is not special here: its rows run through the same kernels. A call is
+``api.py`` is the bf16 counterpart, and where the front ends call these. One expert is not special here: its rows run through the same kernels. A call is
 worded for the Kernel Cells of the contract of its scales from its request metadata alone, with what of a call no
 contract has words for; then here is how the chosen Cell is launched. Which Cell runs a call by default is in
 ``policies/``.
@@ -45,7 +45,7 @@ from primus_turbo.dispatch._cells import (
 from primus_turbo.dispatch._select import BackendEntry, TuneCache, stores_allowed
 from primus_turbo.dispatch.grouped_gemm import policies
 from primus_turbo.dispatch.grouped_gemm._cells import GroupedCells, cap_cu, int64
-from primus_turbo.dispatch.grouped_gemm.api import GroupedDispatcher, library_default, pinned_for
+from primus_turbo.dispatch.grouped_gemm._shared import GroupedDispatcher, library_default, pinned_for
 
 __all__ = [
     "GROUPED_M_FP8",
@@ -431,7 +431,7 @@ def _harness(granularity: ScalingGranularity, variable_k: bool) -> str:
 
 def _default(a: torch.Tensor, harness: str, accumulate: bool = False) -> BackendChoice:
     """The default backend of the calls of a ``harness`` on the GPU of ``a``: that of ``policies/``, else the
-    library's (``api.library_default``)."""
+    library's (``_shared.library_default``)."""
     arch = arch_of(a.device.index)
     backend = policies.of(arch).backend.get(harness)
     return BackendChoice(backend=backend or library_default(arch, harness, accumulate))

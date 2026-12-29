@@ -4,12 +4,16 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The grouped GEMM for bf16 and fp16 operands, one GEMM per expert of a mixture of experts: which kernel
-runs a call. With the rows of group g, ``R(g) = group_offs[g] : group_offs[g] + group_lens[g]``:
+"""The grouped GEMM, one GEMM per expert of a mixture of experts: which kernel runs a call. With the rows of group
+g, ``R(g) = group_offs[g] : group_offs[g] + group_lens[g]``, for bf16 and fp16 operands:
 
 - :func:`grouped_gemm`: ``out[R(g)] = a[R(g)] @ op(b[g])``, the forward and the gradient of ``a``;
 - :func:`grouped_gemm_variable_k`: ``out[g] = a[R(g)].T @ b[R(g)]``, the gradient of the weights;
 - :func:`grouped_gemm_variable_k_into`: the same, added to ``out``, or stored where the caller allows it.
+
+The FP8 and MXFP8 ones, ``grouped_gemm_fp8``, ``grouped_gemm_fp8_variable_k`` and
+``grouped_gemm_fp8_variable_k_into``, and what the front ends ask before they quantize, are ``_fp8.py``'s; this
+module is where the front ends find them.
 
 Each resolves the call to one implementation (the one the user pinned, the one auto-tune finds, the default,
 or the first that takes the call), records it (``PRIMUS_TURBO_DISPATCH_REPORT``) and runs it. One expert is a
@@ -18,22 +22,14 @@ never to the grouped kernels. The caller says what is computed and into which te
 and no architecture.
 """
 
-import contextlib
-
 import torch
 
-from primus_turbo import kernels
-from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager, PrecisionType
+from primus_turbo.common.backend import BackendChoice, BackendType
 from primus_turbo.common.device import arch_of
 from primus_turbo.common.triton.grouped_rows.output_tail import grouped_gemm_output_tail_kernel
 from primus_turbo.dispatch import _tune_store as tune_store
-from primus_turbo.dispatch._cells import CellDispatcher, cell_of
-from primus_turbo.dispatch._select import (
-    AutoKernelDispatcher,
-    BackendEntry,
-    TuneCache,
-    stores_allowed,
-)
+from primus_turbo.dispatch._cells import CellDispatcher
+from primus_turbo.dispatch._select import BackendEntry, TuneCache, stores_allowed
 from primus_turbo.dispatch.gemm import api as dense
 from primus_turbo.dispatch.grouped_gemm import policies
 from primus_turbo.dispatch.grouped_gemm._cells import (
@@ -44,13 +40,32 @@ from primus_turbo.dispatch.grouped_gemm._cells import (
     signature,
     variable_k_meta,
 )
-from primus_turbo.kernels import CellError
+from primus_turbo.dispatch.grouped_gemm._fp8 import (
+    adds_mx_into,
+    grouped_gemm_fp8,
+    grouped_gemm_fp8_variable_k,
+    grouped_gemm_fp8_variable_k_into,
+    mxfp8_operand_format,
+    mxfp8_reads_k_blocked,
+)
+from primus_turbo.dispatch.grouped_gemm._shared import (
+    GroupedDispatcher,
+    group_offs_from_lens,
+    library_default,
+    pinned_for,
+)
 
 __all__ = [
+    "adds_mx_into",
     "group_offs_from_lens",
     "grouped_gemm",
+    "grouped_gemm_fp8",
+    "grouped_gemm_fp8_variable_k",
+    "grouped_gemm_fp8_variable_k_into",
     "grouped_gemm_variable_k",
     "grouped_gemm_variable_k_into",
+    "mxfp8_operand_format",
+    "mxfp8_reads_k_blocked",
     "prefers_merged_writes",
 ]
 
@@ -67,32 +82,6 @@ def _default(a: torch.Tensor, schedule: str, contract: str, accumulate: bool = F
     if backend is None or (accumulate and not _default_adds(arch)):
         backend = library_default(arch, contract, accumulate)
     return BackendChoice(backend=backend)
-
-
-def library_default(arch: str, contract: str, accumulate: bool) -> BackendType:
-    """CK where it runs the contract on ``arch`` and the call does not accumulate (CK has no beta=1 epilogue), else
-    hipBLASLt. CK runs a contract where ``policies/`` names a Cell of it for CK that can be loaded here (built with CK,
-    one of its architectures)."""
-    if accumulate:
-        return BackendType.HIPBLASLT
-    layout = next(iter(_LAYOUTS.get(contract, ())), None)
-    found = policies.cell(arch, "ck", contract, layout) if layout is not None else None
-    ck = False
-    if found is not None:
-        cell = cell_of(found[0])
-        ck = arch in cell.archs and kernels.available(cell)
-    return BackendType.CK if ck else BackendType.HIPBLASLT
-
-
-# contract -> the layouts of its calls, the one a default is looked up by first
-_LAYOUTS = {
-    "grouped_gemm": ("NT", "NN"),
-    "grouped_gemm_variable_k": ("TN",),
-    "grouped_gemm_fp8_tensorwise": ("NT", "NN"),
-    "grouped_gemm_fp8_rowwise": ("NT", "NN"),
-    "grouped_gemm_fp8_tensorwise_variable_k": ("TN",),
-    "grouped_gemm_fp8_rowwise_variable_k": ("TN",),
-}
 
 
 def _default_adds(arch: str) -> bool:
@@ -115,56 +104,6 @@ GroupedGEMMVariableKFlyDSLBackend = VARIABLE_K.backend("flydsl")
 
 
 # ---- the dispatchers ----
-
-
-def _balanced(group_lens: torch.Tensor, total: int) -> torch.Tensor:
-    """``total`` spread evenly over the groups of ``group_lens``."""
-    num_groups = int(group_lens.numel())
-    if num_groups <= 0:
-        return group_lens
-    base, rem = divmod(int(total), num_groups)
-    out = torch.full((num_groups,), base, dtype=torch.int64, device=group_lens.device)
-    if rem:
-        out[:rem] += 1
-    return out
-
-
-def _rewritten_call():
-    """Marks the profile runs below, whose group layout is not the caller's, so a FlyDSL kernel
-    tune on the call's own arguments waits for a real call (see ``runtime.rewritten_call``)."""
-    try:
-        from primus_turbo.common.flydsl.autotune.runtime import rewritten_call
-    except ImportError:
-        return contextlib.nullcontext()
-    return rewritten_call()
-
-
-class GroupedDispatcher(AutoKernelDispatcher):
-    """Auto-tune of a grouped GEMM: the candidates are timed on balanced groups, whatever the caller's are, because
-    the choice is kept for every split of the same shape and an imbalanced one makes the times vary. An
-    accumulating call is timed on a scratch buffer, so the caller's ``out`` is written once, by the winner."""
-
-    @staticmethod
-    def _grouped_length(kwargs: dict) -> int:
-        """What the groups divide: the rows of ``a``."""
-        return int(kwargs["a"].size(0))
-
-    @classmethod
-    def _tuning_inputs(cls, kwargs: dict) -> dict:
-        lens = _balanced(kwargs["group_lens"], cls._grouped_length(kwargs))
-        offs = group_offs_from_lens(lens)
-        inputs = {**kwargs, "group_lens": lens, "group_offs": offs}
-        inputs.pop("_worded", None)  # worded again: ``out`` and ``may_store`` may be others than the caller's
-        if kwargs.get("group_offs_out") is not None:
-            inputs["group_offs_out"] = offs
-        if kwargs.get("out") is not None:
-            inputs.update(out=torch.zeros_like(kwargs["out"]), may_store=False)
-        return inputs
-
-    @classmethod
-    def profile(cls, backend, **kwargs) -> float:
-        with _rewritten_call():
-            return super().profile(backend, **kwargs)
 
 
 class GroupedGEMMKernelDispatcher(CellDispatcher, GroupedDispatcher):
@@ -237,28 +176,6 @@ class GroupedGEMMVariableKKernelDispatcher(CellDispatcher, GroupedDispatcher):
 
 
 # ---- the calls ----
-
-
-def pinned_for(harness: str, precision: PrecisionType = PrecisionType.BF16_FP16_FP32) -> BackendChoice | None:
-    """What the user pinned for the calls of a harness, of the grouped GEMMs of ``precision``. The grouped-M and the
-    variable-K GEMM of one signature share the setting, and no Cell runs both: a pinned Cell is that of the calls of its
-    own harness, and those of the other go on as if nothing was. A Cell of any other harness stays pinned, and the
-    dispatcher refuses it."""
-    pinned = GlobalBackendManager.get_grouped_gemm_backend(precision)
-    if pinned is None or pinned.kernel is None:
-        return pinned
-    try:
-        own = cell_of(pinned.kernel).harness
-    except CellError:
-        return pinned  # no such Cell: the dispatcher says so
-    pair = own != harness and own.removesuffix("_variable_k") == harness.removesuffix("_variable_k")
-    return None if pair else pinned
-
-
-def group_offs_from_lens(group_lens: torch.Tensor) -> torch.Tensor:
-    """``[G + 1]``: where each group starts when they follow each other without gaps, computed on the GPU."""
-    assert group_lens.is_cuda, "group_lens must be on CUDA"
-    return torch.ops.primus_turbo_cpp_extension.grouped_gemm_compute_offs(group_lens)
 
 
 def grouped_gemm(

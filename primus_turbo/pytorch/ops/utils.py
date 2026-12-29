@@ -11,7 +11,7 @@ from typing import Optional
 import torch
 
 from primus_turbo.dispatch.gemm import api as dispatch_gemm
-from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_grouped_fp8
+from primus_turbo.dispatch.grouped_gemm import api as dispatch_grouped
 from primus_turbo.pytorch.core.low_precision import (
     Format,
     ScalingRecipe,
@@ -31,7 +31,7 @@ MX_W = ScalingRecipe(use_2d_block=True, shuffle_scale=True, shuffle_out=True)
 def mx_main_grad_ok(grouped: bool, main_grad) -> bool:
     """Whether the MXFP8 wgrad adds into ``main_grad`` in its epilogue: the answer of the (grouped) GEMM of its GPU, for
     what the user set (``adds_mx_into``)."""
-    dispatch = dispatch_grouped_fp8 if grouped else dispatch_gemm
+    dispatch = dispatch_grouped if grouped else dispatch_gemm
     return isinstance(main_grad, torch.Tensor) and dispatch.adds_mx_into(main_grad)
 
 
