@@ -88,7 +88,7 @@ dispatch 的搬运能完全藏在 fc1 后面；combine 的搬运和 fc2 的 GEMM
 
 ## 2. 核心设计决策
 
-### D1 数据放置：每个 (token, k) 一次 SDMA，直接放到最终位置（推荐）
+### D1 数据放置：每个 (token, k) 一次 SDMA，直接放到最终位置（已定）
 
 - **dispatch**：发送端给每个 (token, expert) 发一行（不再去重，本 rank 自己的行也由本卡引擎拷），直接写进接收端
   staging 里 expert 连续布局的最终位置。staging 本身就是 GEMM 的 A，稠密连续，没有空洞，没有 copy-out。
@@ -109,7 +109,7 @@ dispatch 的搬运能完全藏在 fc1 后面；combine 的搬运和 fc2 的 GEMM
 
 M0 先实测 D1 的搬运速率和对 GEMM 的干扰；如果 combine 侧暴露明显，再做"去重 / 预归约"模式作为可选项。
 
-### D2 GEMM 后端：第一期用 FlyDSL Mega tile（推荐）
+### D2 GEMM 后端：第一期用 FlyDSL Mega tile（已定）
 
 SDMA 协议（post、到达字、计数器、final）全部在 C++ / HIP（`csrc/kernels/zero/ep/`）；GEMM 用新的 FlyDSL launch，
 调用 `nt_gemm_tile`（稠密 A，不走 gather），两者只通过内存里的字通信。这和 Zero collective GEMM 的 FlyDSL 后端是
@@ -128,7 +128,7 @@ HIP Zero tile 作为第二后端以后再加：协议层与 GEMM 后端无关，
   引擎 `POLL_REGMEM` 到 `≥ n_blocks` 后搬这个 m-block 的行。与 `zero_gemm_rs` 的 stage-and-count 同一机制。
 - **combine → final**：每个队列最后给每个 rank 写 `FENCE (me, 队列 i) = seq`；final 等齐所有字后求和。
 
-### D4 反向 dW1 需要的 `X_perm`：反向重放 `x`（推荐）
+### D4 反向 dW1 需要的 `X_perm`：反向重放 `x`（已定）
 
 forward 只保存 `x`；反向在 L1 dgrad 之前发一次 placed replay（SDMA），L1 dgrad + combine 在 CU 上跑时 `x` 的行在
 引擎上落地，dW1 直接读 staging。和 MegaMoE 在 gfx1250 上的做法一致，省掉每层每个 micro-batch 一份
@@ -309,10 +309,10 @@ replay 复用 dispatch 的 routing、tile 表和逆映射，不需要再走 rout
 | 等字的 tile 占着 CU 空转 | tile 按到达顺序 launch；等待用 `s_sleep` 退避 |
 | FlyDSL GEMM 与 HIP 协议跨语言维护 | 协议只通过内存字和一张 tile 表交互，接口写成文档化的布局（同 Zero collective GEMM 的 FlyDSL 后端） |
 
-## 11. 待确认
+## 11. 已确认的决定
 
-1. D1：逐 (token, k) 放置（推荐） vs 去重 + gather / 预归约。
-2. D2：第一期 GEMM 后端用 FlyDSL Mega tile（推荐） vs HIP Zero tile（需要先补 NN）。
-3. D4：反向重放 `x`（推荐） vs 持有 forward 的 staging。
-4. 第一个 PR 的范围：只做 forward（M1 + M2），还是 forward + backward（到 M3）一起。
-5. 是否需要 `weighted=True`（final 乘 probs）的 combine，还是只做 Megatron 风格（probs 在激活里乘）。
+1. D1：逐 (token, k) 放置；M0 实测 combine 侧带宽后再决定是否加"去重 / 预归约"模式。
+2. D2：第一期 GEMM 后端用 FlyDSL Mega tile；HIP Zero tile 以后作为第二后端。
+3. D4：反向重放 `x`，不持有 forward 的 staging。
+4. 第一个 PR 的范围：M0 实测 + forward + backward（M0 到 M3）。
+5. combine 两种都支持：默认不加权（Megatron 风格，probs 在激活里乘），`weighted=True` 时 final 乘 probs。
