@@ -37,8 +37,7 @@ class Defaults(NamedTuple):
     backend: Mapping[str, BackendType]
     # (technology, contract) -> what the backend of that technology runs
     cells: Mapping[Tuple[str, str], DefaultCell] = {}
-    # contracts with one kernel here: a config's ``default_backend`` does not replace the default, and a call with
-    # nothing pinned goes to the Cell without the dispatcher's steps
+    # contracts with one kernel here: a config's ``default_backend`` does not replace ``backend``
     single: FrozenSet[str] = frozenset()
     # whether the gradients of an NT product are better computed as NT products of transposed operands
     gradients_as_nt: bool = True

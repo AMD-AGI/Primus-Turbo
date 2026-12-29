@@ -1262,8 +1262,6 @@ def dispatch_import_errors(root):
     base, errors = Path(root) / KERNELS, []
     contracts = set((Path(root) / DISPATCH).glob(f"*/{CONTRACTS}/*.py"))
     ops = sorted(set((Path(root) / DISPATCH).rglob("*.py")) - contracts)
-    # what reads a call and runs a library: no front end either (the tools may, for the baselines of a benchmark)
-    shared = [*sorted(base.glob("_request.py")), *sorted(base.glob("_library.py"))]
     kernels_side = sorted(base.glob("*.py"))
     for file in [*ops, *kernels_side]:
         label = file.relative_to(root).as_posix()
@@ -1275,7 +1273,7 @@ def dispatch_import_errors(root):
         for front_end in FRONT_ENDS:
             package = f"{PACKAGE}.{front_end}"
             hit = [m for m in used if m == package or m.startswith(package + ".")]
-            if hit and (file in ops or file in shared):
+            if hit and file in ops:
                 errors.append(f"{label}: imports {hit[0]}: an operator's dispatch imports no front end")
         if file in kernels_side:
             hit = [m for m in used if _CHOICE.fullmatch(m)]

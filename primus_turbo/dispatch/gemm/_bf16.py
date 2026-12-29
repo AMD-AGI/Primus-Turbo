@@ -33,7 +33,7 @@ __all__ = ["CELLS", "GEMMKernelDispatcher", "request_meta"]
 def request_meta(
     a, trans_a, b, trans_b, out_dtype, trans_c, inplace_add_to_out=False, out=None, **kwargs
 ) -> tuple:
-    """The request metadata of a call (``kernels._request.tensor_meta``): all that its words, the admission of its
+    """The request metadata of a call (``dispatch._request.tensor_meta``): all that its words, the admission of its
     Cells and its keys read. The architecture leads, worked out from the GPU of ``a``."""
     a_meta = tensor_meta(a)
     device = a_meta[4]
@@ -152,7 +152,7 @@ class _GEMMCells(GEMMCells):
         a, b, _, _ = _exchanged(a, trans_a, b, trans_b, trans_c)
         if inplace_add_to_out:
             entry(a, b, out, write="add")
-            return out
+            return False  # whether it stored the product instead of adding it
         (_, m), (_, n), _ = call.shape
         out = torch.empty((m, n), dtype=out_dtype, device=a.device)
         entry(a, b, out)
@@ -187,9 +187,9 @@ def _signature(
     out=None,
     **kwargs,
 ) -> dict:
-    """The record key of a call in the tuning file: the dispatcher's key (shape, dtypes,
-    transpositions) and :func:`~.request.tune_key` (architecture, strides, alignment, accumulation and the
-    output it accumulates into), with the backend the user pinned (``restrict``), as JSON values."""
+    """The record key of a call in the tuning file, as JSON values: its shape, dtypes and transpositions, the
+    architecture, the strides and alignment of the operands, accumulation and the output it accumulates into, and the
+    backend the user pinned (``restrict``)."""
     m = a.shape[1] if trans_a else a.shape[0]
     k = a.shape[0] if trans_a else a.shape[1]
     n = b.shape[0] if trans_b else b.shape[1]
@@ -234,7 +234,7 @@ class GEMMKernelDispatcher(CellDispatcher):
     ) -> tuple:
         meta = request_meta(a, trans_a, b, trans_b, out_dtype, trans_c, inplace_add_to_out, out)
         a_shape, b_shape = meta[1][0], meta[3][0]
-        # two matrices over one contraction, as get_gemm_logical_shape asserts
+        # two matrices over one contraction
         assert len(a_shape) == 2 and len(b_shape) == 2, (
             f"Expected both a and b to be 2D tensors, but got a.ndim={len(a_shape)}, b.ndim={len(b_shape)}"
         )

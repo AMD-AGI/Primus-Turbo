@@ -236,9 +236,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Kernel Cells ==================
     # Kernel Cells (primus_turbo/kernels) in the dispatch. Unset: each Cell that can run a call is an
     # auto-tune candidate of its own, with a backend pinned too, and without auto-tune every backend
-    # runs its existing kernel. "0": no Cell, in auto-tune neither. "1": also without auto-tune
+    # runs its default Cell. "0": the default Cells alone, in auto-tune too. "1": also without auto-tune
     # a backend (HIPBLASLT, TRITON, FLYDSL, HIPKITTENS) runs the Cells of its technology before its
-    # existing kernel. In both, only Cells that can be loaded here; their results.jsonl is not read. A
+    # default Cell. In both, only Cells that can be loaded here; their results.jsonl is not read. A
     # comma-separated list of kernel IDs: only those Cells, as named. One Cell
     # is pinned with its kernel ID in PRIMUS_TURBO_GEMM_BACKEND ("BF16:<kernel id>") or
     # PRIMUS_TURBO_GROUPED_GEMM_BACKEND, which needs no switch and never falls back to another kernel.

@@ -42,8 +42,9 @@ assert gemm is from_ops is turbo.ops.gemm is by_attribute
 assert pickle.loads(pickle.dumps(gemm)) is gemm
 package = sys.modules["primus_turbo.pytorch.ops.gemm"]
 assert importlib.import_module("primus_turbo.pytorch.ops.gemm") is package
-assert package.gemm is gemm and package.autograd.dispatch is dispatch and isinstance(dispatch, types.ModuleType)
+assert package.gemm is gemm and package.bf16.dispatch is dispatch and isinstance(dispatch, types.ModuleType)
 assert all(isinstance(getattr(turbo.ops, name), types.FunctionType) for name in ("gemm_fp8",))
+assert package.gemm_fp8 is turbo.ops.gemm_fp8 is package.fp8.gemm_fp8 and package.fp8.dispatch is dispatch
 schema = torch.ops.primus_turbo.gemm_impl.default._schema
 assert str(schema) == (
     "primus_turbo::gemm_impl(Tensor a, bool trans_a, Tensor b, bool trans_b, ScalarType out_dtype, "
@@ -70,14 +71,15 @@ def _run(code):
         f"import {_GEMM}",
         f"from {_GEMM} import gemm",
         f"from {_GEMM} import *",
-        f"from {_GEMM} import autograd",
-        f"import {_GEMM}.autograd",
+        f"from {_GEMM} import bf16",
+        f"import {_GEMM}.bf16",
+        f"from {_GEMM} import fp8",
         *(
             f"import primus_turbo.dispatch.gemm.{name}"
             for name in ("api", "_cells", "_bf16", "_fp8", "policies")
         ),
         "import primus_turbo.pytorch.ops.utils",
-        "from primus_turbo.pytorch.ops.gemm_fp8 import gemm_fp8",
+        f"from {_GEMM}.fp8 import gemm_fp8",
         "from primus_turbo.pytorch.ops.grouped_gemm import grouped_gemm",
         "from primus_turbo.dispatch.grouped_gemm._fp8 import *",
     ],
@@ -103,6 +105,6 @@ def test_the_kernels_side_does_not_load_the_pytorch_front_end():
     assert _run(f"{_GFX950}\n{imports}\n{loaded}").strip() == "[]"
 
 
-def test_the_front_end_package_holds_the_operator_only():
+def test_the_front_end_package_holds_the_operators_only():
     left = sorted(p.name for p in (_ROOT / "primus_turbo" / "pytorch" / "ops" / "gemm").glob("*.py"))
-    assert left == ["__init__.py", "autograd.py"]
+    assert left == ["__init__.py", "bf16.py", "fp8.py"]

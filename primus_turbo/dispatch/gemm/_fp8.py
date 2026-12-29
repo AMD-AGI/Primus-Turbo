@@ -24,10 +24,9 @@ from primus_turbo.common.low_precision import ScalingGranularity, float8_e4m3, f
 from primus_turbo.common.operand_format import mx
 from primus_turbo.dispatch._cells import Call, CellDispatcher, dtype_name, meta_contiguous, tensor_meta
 from primus_turbo.dispatch._select import BackendEntry, TuneCache
-from primus_turbo.dispatch.gemm import policies
 from primus_turbo.dispatch.gemm._cells import LAYOUT, GEMMCells
 
-__all__ = ["CELLS", "CONTRACT", "GEMMFP8KernelDispatcher", "contract_of", "prefers_nt", "request_meta"]
+__all__ = ["CELLS", "CONTRACT", "GEMMFP8KernelDispatcher", "contract_of", "request_meta"]
 
 # The contract of a call (contracts/), told by how its operands are scaled.
 CONTRACT = {
@@ -127,7 +126,7 @@ def request_meta(
     may_store=False,
     **kwargs,
 ) -> tuple:
-    """The request metadata of a call (``kernels._request.tensor_meta``; None for a scale not given): all that its
+    """The request metadata of a call (``dispatch._request.tensor_meta``; None for a scale not given): all that its
     words, the admission of its Cells and its keys read. The architecture leads, worked out from the GPU of ``a``."""
     a_meta = tensor_meta(a)
     device = a_meta[4]
@@ -223,11 +222,6 @@ def _calls_of(meta: tuple) -> Tuple[Call, ...]:
         return (call,)
     stored = tuple(field for field in form if field != ("write", "add"))
     return (_new(Call, (arch, layout, precision, shape, contiguous, stored, (), harness)), call)
-
-
-def prefers_nt() -> bool:
-    """Whether the gradients of an NT product are better computed as NT products of transposed operands."""
-    return policies.of(arch_of(torch.cuda.current_device())).gradients_as_nt
 
 
 class _GEMMFP8Cells(GEMMCells):
@@ -365,7 +359,7 @@ class GEMMFP8KernelDispatcher(CellDispatcher):
             may_store,
         )
         a_shape, b_shape = meta[1][0], meta[4][0]
-        # two matrices over one contraction, as get_gemm_logical_shape asserts
+        # two matrices over one contraction
         assert len(a_shape) == 2 and len(b_shape) == 2, (
             f"Expected both a and b to be 2D tensors, but got a.ndim={len(a_shape)}, b.ndim={len(b_shape)}"
         )

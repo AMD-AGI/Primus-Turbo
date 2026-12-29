@@ -129,7 +129,7 @@ def grouped_m_meta(
 ) -> tuple:
     """The request metadata of a grouped-M call: all that its words, the admission of its Cells and its keys read.
     The operands and scales are copied contiguous before a kernel reads them, so they have their shape, dtype, GPU and
-    contiguity (``kernels._request.shape_meta``), and for MXFP8 whether the codes start at the alignment of ``block16``
+    contiguity (``dispatch._request.shape_meta``), and for MXFP8 whether the codes start at the alignment of ``block16``
     (:func:`_aligned`); the lengths of the groups are read by no admission."""
     a_meta = shape_meta(a)
     device = a_meta[2]

@@ -52,7 +52,7 @@ from primus_turbo.pytorch.ops.utils import MX_A, MX_B, MX_W, mx1250_recipes
 from tests.pytorch.ref.mxfp8_ref import dequant, quant_2d, quant_dual, snr_db
 
 # the modules (``primus_turbo.pytorch.ops`` re-exports the functions under the same names)
-gemm_fp8_mod = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
+gemm_fp8_mod = importlib.import_module("primus_turbo.pytorch.ops.gemm.fp8")
 grouped_gemm_fp8_mod = importlib.import_module("primus_turbo.pytorch.ops.grouped_gemm_fp8")
 
 on_gfx1250 = pytest.mark.skipif(

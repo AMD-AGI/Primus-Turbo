@@ -34,7 +34,7 @@ import primus_turbo.common.envs as envs
 import primus_turbo.dispatch._tune_store as tune_store
 from primus_turbo.common.backend import BackendChoice, BackendType, GlobalBackendManager
 from primus_turbo.common.logger import logger
-from primus_turbo.kernels._library import KernelBackend
+from primus_turbo.dispatch._backend import KernelBackend
 
 __all__ = [
     "AutoKernelDispatcher",
@@ -251,7 +251,7 @@ def dispatch_report(by_shape: bool = False) -> List[Dict[str, Any]]:
     Each row is ``{"dispatcher", "backend", "source", "calls"}``; ``source`` is one of the
     ``DispatchSource`` values: ``user`` (a pinned backend or kernel), ``autotune``, ``default`` or
     ``fallback``. A backend that says which kernel it ran (``KernelBackend.kernel_id``) adds
-    ``"kernel"``: a Kernel Cell's ID, or ``legacy/<backend>`` for a kernel outside Cells. Calls whose
+    ``"kernel"``, the ID of the Kernel Cell it ran. Calls whose
     implementation auto-tune chose add ``"tune"``, ``{how: calls}`` with ``how`` one of ``fresh``
     (timed at that call), ``memory`` (found in this process's cache) and ``disk`` (found in a tuning
     file written by an earlier process, ``PRIMUS_TURBO_AUTOTUNE_CACHE``).
@@ -633,11 +633,6 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         if not cands:
             return None, {}, {}, cands
         kwargs = cls._tuning_inputs(kwargs)
-
-        # Resolved once per candidate, not once per timing: a backend that allocates its own
-        # operands here would otherwise get fresh pages on every read, and the variance that
-        # comes with them would land on that backend alone.
-        tune_args: Dict[Type[KernelBackend], dict] = {}
         failures: Dict[Type[KernelBackend], Exception] = {}
 
         sync = torch.cuda.synchronize if torch.cuda.is_available() else (lambda: None)
@@ -645,9 +640,7 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         def _time(impl):
             sync()
             try:
-                if impl not in tune_args:
-                    tune_args[impl] = impl.tuning_kwargs(**kwargs)
-                return cls.profile(impl, **tune_args[impl])
+                return cls.profile(impl, **kwargs)
             except Exception as e:  # noqa: BLE001 -- a backend that cannot run is not a candidate
                 if impl not in failures:
                     failures[impl] = e
@@ -692,12 +685,10 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         cls,
         default_backend_choice: BackendChoice,
         user_backend_choice: Optional[BackendChoice] = None,
-        *,
-        tuning_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Any:
         """Choose the implementation of a call (:meth:`choose`) and run it (:meth:`run`)."""
-        choice = cls.choose(default_backend_choice, user_backend_choice, kwargs, tuning_kwargs)
+        choice = cls.choose(default_backend_choice, user_backend_choice, kwargs)
         return cls.run(choice, kwargs)
 
     @classmethod
@@ -719,7 +710,6 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         default: BackendChoice,
         user: Optional[BackendChoice],
         request: Dict[str, Any],
-        tuning_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Choice:
         """Which implementation runs a call (``request``: its arguments), and why. The first of these that applies:
 
@@ -731,17 +721,16 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         5. the first registered backend that takes the call, with a warning.
 
         ``DispatchSource`` names them: ``user``, ``user``, ``autotune``, ``default``, ``fallback``. Only auto-tune
-        runs anything: a call it has not seen is timed here. ``tuning_kwargs``: the arguments to time it with, where
-        they differ from the call's."""
+        runs anything: a call it has not seen is timed here."""
         device = cls._input_device(request)
         if device is None or device == torch.cuda.current_device():
-            return cls._choose(default, user, request, tuning_kwargs)
+            return cls._choose(default, user, request)
         # The timer records its events and synchronizes on the current GPU, so that has to be the operands'. A graph
         # captured on the caller's GPU does not capture a call that runs on another one, but nothing may synchronize
         # while it is captured.
         capturing = cls._is_graph_capturing()
         with torch.cuda.device(device):
-            return cls._choose(default, user, request, tuning_kwargs, capturing)
+            return cls._choose(default, user, request, capturing)
 
     @classmethod
     def _choose(
@@ -749,7 +738,6 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         default: BackendChoice,
         user: Optional[BackendChoice],
         request: Dict[str, Any],
-        tuning_kwargs: Optional[Dict[str, Any]] = None,
         capturing: bool = False,
     ) -> Choice:
         def chosen(
@@ -781,7 +769,7 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
             impl = how = None
             tunes = cls._tune_pinned and auto_tune
             if tunes:
-                impl, how = cls._tuned(request, tuning_kwargs, user.backend, capturing)
+                impl, how = cls._tuned(request, user.backend, capturing)
             if impl is None:
                 impl, why = cls._backends[user.backend].impl.select(**request), how
                 if impl is None:
@@ -791,7 +779,7 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
 
         # 3. Auto-tune
         if auto_tune:
-            impl, how = cls._tuned(request, tuning_kwargs, None, capturing)
+            impl, how = cls._tuned(request, None, capturing)
             if impl is not None:
                 return chosen(impl, cls._backend_name(impl), DispatchSource.AUTOTUNE, how)
 
@@ -818,17 +806,14 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
     def _tuned(
         cls,
         request: Dict[str, Any],
-        tuning_kwargs: Optional[Dict[str, Any]],
         restrict: Optional[BackendType],
         capturing: bool,
     ) -> Tuple[Optional[Type[KernelBackend]], Optional[str]]:
         """Auto-tune's ``(winner, how)`` for a call, or ``(None, why)``."""
-        # Mutating ops can profile with scratch tensors while executing with the call's own.
-        tune_args = tuning_kwargs if tuning_kwargs is not None else request
         # A timing synchronizes, which a CUDA graph cannot capture: a captured call runs what the calls before the
         # capture found, or goes on as without auto-tune.
         if capturing or cls._is_graph_capturing():
-            winner, how = cls._tuned_before(tune_args, restrict)
+            winner, how = cls._tuned_before(request, restrict)
             if winner is None:
                 how = (
                     "the call was not tuned before this CUDA graph capture, and nothing is timed during one. "
@@ -837,8 +822,8 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
                 logger.warning(f"Auto-tune chose nothing for a call of {cls.__name__}: {how}.", once=True)
             return winner, how
         if restrict is None and cls._overrides_tune():
-            return cls.tune(**tune_args), None
-        return cls._tune(tune_args, restrict)
+            return cls.tune(**request), None
+        return cls._tune(request, restrict)
 
     @classmethod
     def _pin_error(cls, backend: BackendType, kwargs: dict, tunes: bool, why: Optional[str]) -> Exception:

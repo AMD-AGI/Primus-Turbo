@@ -453,7 +453,8 @@ def test_the_triton_backend_keeps_its_whole_contract(m, n, k):
     for trans_c, shape in ((False, (m, n)), (True, (n, m))):
         out = torch.ones(shape, dtype=fp32, device="cuda")
         want = 1 + (ref.T if trans_c else ref)
-        check(want, a, False, b, True, bf16, trans_c, inplace_add_to_out=True, out=out)
+        call = dict(zip(names, (a, False, b, True, bf16, trans_c)), inplace_add_to_out=True, out=out)
+        assert triton.execute(**call) is False  # added, not stored
         torch.testing.assert_close(out.double(), want, **close)
 
 

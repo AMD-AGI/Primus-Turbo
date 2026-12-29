@@ -4,22 +4,16 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The interface of a kernel outside the Kernel Cells: what the dispatch runs, times and reports beside the Cells.
-Importing it imports no framework."""
+"""What a dispatcher runs, times and reports: a backend, which runs a call itself or names the implementation that
+does (a Kernel Cell). Importing it imports no framework."""
 
 from abc import ABC, abstractmethod
-from typing import Dict, Optional, Type
+from typing import Optional, Type
 
 __all__ = ["KernelBackend"]
 
 
 class KernelBackend(ABC):
-    # What a kernel outside the Kernel Cells (a library's) runs of the calls of each harness of its operator, in the
-    # words of a Cell's manifest (``Cell.takes``): ``{harness: {field: values}}``, a field left out standing for the
-    # first value the harness's ``TAKES`` gives it (operands in row_major, an ``out`` that is replaced). The calls of a
-    # harness it has no entry for, it does not run. ``can_handle`` decides the rest, within these forms.
-    TAKES: Dict[str, Dict[str, list]] = {}
-
     @staticmethod
     @abstractmethod
     def can_handle(**kwargs) -> bool:
@@ -47,18 +41,3 @@ class KernelBackend(ABC):
         """Why this backend does not take these arguments, for the error of a call that nothing runs; None when
         ``can_handle`` alone knows."""
         return None
-
-    @staticmethod
-    def tuning_kwargs(**kwargs):
-        """Arguments to TIME this backend with, which need not be the ones it will run on.
-
-        A backend whose steady-state cost depends on an operand layout the pipeline chooses
-        upstream is otherwise timed on whatever layout the tuning call happened to arrive with
-        -- and since that layout also decides which backends can run at all, the race ends up
-        ratifying a choice made before it. Restating the operands in the layout this backend
-        would be fed in deployment puts every candidate on its own best contract.
-
-        Only timing reads these, so they do not have to produce the right answer: scale bytes
-        drive no control flow and cost the same whatever they hold.
-        """
-        return kwargs

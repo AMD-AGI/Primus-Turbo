@@ -17,6 +17,8 @@ primus_turbo/
     bindings/                       C++: the FFI handlers
   dispatch/                         which kernel runs a call, for every front end (Ops); imports no front end
     _select.py, _cells.py           how a kernel is chosen, tuned and reported, for every operator
+    _request.py                     a call as the dispatch reads it: request metadata, Call
+    _backend.py                     KernelBackend: what the dispatch chooses, times, records and runs
     _tune_store.py                  auto-tune's winners on disk
     gemm/api.py                     the dense GEMM's entries; gemm/_<family>.py its dispatchers, which word a call in
                                     its contract from its metadata
@@ -27,8 +29,6 @@ primus_turbo/
     quantization/api.py             which kernel quantizes a tensor (components, no Cells)
   kernels/                          Kernel Cells and the tools that read them; imports nothing of dispatch/, and
                                     reads a contract by its name
-    _request.py                     a call as the kernels read it: request metadata, Call
-    _library.py                     KernelBackend: the interface of a kernel outside Cells
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
   capabilities.py                   what an installation has, for other repositories to ask
@@ -171,8 +171,8 @@ The two sides of that call divide the work, and neither knows the other's part:
 So a new variable-K Cell changes `kernels/grouped_gemm/` only, and a new rule for merging or owning
 `main_grad` changes `pytorch/ops` only. MXFP8 operands are quantized before the call, pre-quantized weights in the
 public API included, so the front end asks the operator first which format its kernels read (`mxfp8_operand_format`
-of `dispatch/gemm/api.py` and `dispatch/grouped_gemm/_fp8.py`, from the manifest of the Cell, or the
-`TAKES` of the library, that runs the call) and quantizes into it; the recipes of `block16` are `mx1250_recipes` in
+of `dispatch/gemm/api.py` and `dispatch/grouped_gemm/_fp8.py`, from the manifest of the Cell that runs the call)
+and quantizes into it; the recipes of `block16` are `mx1250_recipes` in
 `pytorch/ops/utils.py`. `mx_wgrad_accum_supported`, which frameworks ask before they let the weight gradient be added
 into `main_grad`, is answered the same way (`adds_mx_into`), on every GPU. The quantizers follow the same split:
 `dispatch/quantization/api.py` chooses among the kernels in `common/*/quantization`, which are components and

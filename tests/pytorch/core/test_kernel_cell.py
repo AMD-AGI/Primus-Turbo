@@ -938,9 +938,9 @@ def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, import
 @pytest.mark.parametrize(
     "name, line, imported",
     [
-        ("kernels/_request.py", "from ..dispatch._cells import Call", "primus_turbo.dispatch._cells"),
+        ("kernels/_records.py", "from ..dispatch._cells import Call", "primus_turbo.dispatch._cells"),
         (
-            "kernels/_library.py",
+            "kernels/_build.py",
             "    from primus_turbo.dispatch.gemm import policies  # in a function too",
             "primus_turbo.dispatch.gemm",
         ),
@@ -948,14 +948,10 @@ def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, import
     ],
 )
 def test_nothing_under_kernels_imports_the_dispatch(tmp_path, name, line, imported):
-    """The Cell tools, and a call as the kernels read it, hold for whoever chooses: they import nothing of
-    ``primus_turbo.dispatch``, and read a contract by its name."""
+    """The Cell tools hold for whoever chooses: they import nothing of ``primus_turbo.dispatch``, and read a contract
+    by its name."""
     make_cell(tmp_path)
-    allowed = (
-        "from primus_turbo.kernels._request import Call\n"
-        "from primus_turbo.kernels._library import KernelBackend\n"
-        "from . import computes\n"
-    )
+    allowed = "from primus_turbo.kernels import _cell\nfrom . import computes\n"
     _write(tmp_path, name, allowed)
     assert kernels.check(tmp_path) == []
 
@@ -967,7 +963,14 @@ def test_nothing_under_kernels_imports_the_dispatch(tmp_path, name, line, import
 
 
 @pytest.mark.parametrize(
-    "name", ["dispatch/_select.py", "dispatch/gemm/api.py", "dispatch/gemm/policies/gfx950.py"]
+    "name",
+    [
+        "dispatch/_select.py",
+        "dispatch/_request.py",
+        "dispatch/_backend.py",
+        "dispatch/gemm/api.py",
+        "dispatch/gemm/policies/gfx950.py",
+    ],
 )
 def test_the_ops_package_imports_no_front_end(tmp_path, name):
     """``primus_turbo/dispatch`` chooses the kernel of a call for every front end, and imports none of them."""
@@ -1001,7 +1004,7 @@ def test_an_operator_directory_holds_no_dispatch(tmp_path):
     """Which kernel runs a call is ``primus_turbo/dispatch``'s: an operator directory holds its README and its Cells,
     and no dispatch or defaults of its own."""
     make_cell(tmp_path)
-    _write(tmp_path, "kernels/gemm/dispatch.py", "from primus_turbo.kernels._request import Call\n")
+    _write(tmp_path, "kernels/gemm/dispatch.py", "from primus_turbo.dispatch._request import Call\n")
     _write(tmp_path, "kernels/gemm/defaults/gfx950.py", "DEFAULTS = {}\n")
     errors = kernels.check(tmp_path)
     assert any(e.startswith("kernels/gemm/dispatch.py: not inside a Cell") for e in errors), errors

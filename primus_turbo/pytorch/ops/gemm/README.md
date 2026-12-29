@@ -5,21 +5,21 @@ benchmark a kernel, see [`kernels/gemm`](../../../kernels/gemm/README.md); to wr
 [`kernels/README.md`](../../../kernels/README.md); to use the operators,
 [`docs/operators/gemm.md`](../../../../docs/operators/gemm.md).
 
-This package is the operator, [`autograd.py`](autograd.py). What a call is and which kernel runs it are the operator's
-dispatch, in [`dispatch/gemm/`](../../../dispatch/gemm/), which imports no front end; the kernels are the Cells in
+This package holds the operators, [`bf16.py`](bf16.py) and [`fp8.py`](fp8.py). What a call is and which kernel runs it
+are the operators' dispatch, in [`dispatch/gemm/`](../../../dispatch/gemm/), which imports no front end; the kernels are the Cells in
 [`kernels/gemm/`](../../../kernels/gemm/README.md):
 
 | File | Holds |
 |---|---|
-| [`autograd.py`](autograd.py) | the bf16 / fp16 / fp32 operator: custom ops, their fakes, the gradients |
+| [`bf16.py`](bf16.py) | the bf16 / fp16 / fp32 operator: custom ops, their fakes, the gradients |
+| [`fp8.py`](fp8.py) | the FP8 operator, per tensor, row, block or MX: its quantization, custom ops, their fakes, the gradients |
 | [`dispatch/gemm/api.py`](../../../dispatch/gemm/api.py) | **start here**: one function per kind of call, and `_run`, which hands it to the dispatcher of its precision |
 | [`dispatch/gemm/policies/`](../../../dispatch/gemm/policies/__init__.py) | what runs when nobody asks for anything else, one file per architecture: the only place of the dispatch that names an architecture or a Cell |
-| [`dispatch/gemm/_cells.py`](../../../dispatch/gemm/_cells.py) | what the precisions share of the Cells, and the tuning key |
+| [`dispatch/gemm/_cells.py`](../../../dispatch/gemm/_cells.py) | what the precisions share of the Cells |
 | `dispatch/gemm/_bf16.py`, `_fp8.py` | per precision: a call in the words of its contract, from its request metadata; the backends, the dispatcher |
 | [`dispatch/gemm/contracts/`](../../../dispatch/gemm/contracts/__init__.py) | the contracts: what a Cell of one signature implements, its words, and the harness that judges it |
 
-The FP8 operator, with its quantization, is `../gemm_fp8.py`. It comes in through the same `api.py`, and so does one
-group of the grouped GEMM.
+Both come in through `api.py`, and so does one group of the grouped GEMM.
 
 ## One call, followed to the end
 
@@ -32,8 +32,8 @@ y = turbo.ops.gemm(x, w, trans_b=True)
 This is the Python stack when the kernel is entered, without the frames of torch:
 
 ```text
-pytorch/ops/gemm/autograd.py   gemm, GemmFunction.forward     the product to compute, what to save for the backward
-pytorch/ops/gemm/autograd.py   gemm_impl                      the torch op primus_turbo::gemm_impl
+pytorch/ops/gemm/bf16.py       gemm, GemmFunction.forward     the product to compute, what to save for the backward
+pytorch/ops/gemm/bf16.py       gemm_impl                      the torch op primus_turbo::gemm_impl
 dispatch/gemm/api.py           gemm                           the arguments by name: the request
 dispatch/gemm/api.py           _run                           the default and the user's pin of the precision
 dispatch/_cells.py             CellDispatcher.dispatch        choose(...) gives a Choice, run(...) executes it
@@ -56,7 +56,7 @@ print(dispatch_report())
 ```
 
 Three calls: the forward (NT), the gradient of `x` (NN) and that of `w` (TN) are chosen one by one. `kernel` is the ID of
-a Cell, or `legacy/<backend>` for a kernel that is not one. `source` is why:
+the Cell that ran. `source` is why:
 
 | The step is run with | `source` | `kernel` | `tune` |
 |---|---|---|---|
@@ -113,8 +113,8 @@ dispatcher's `_chosen`, keyed by the default, the user's pin,
 `PRIMUS_TURBO_STRICT_DISPATCH`, the Cell switch and the dispatcher's `make_key`, which holds everything that decides
 which implementation can run a call. In the dense GEMMs that key is the call's request metadata
 (`CellDispatcher.request_meta`: of each tensor its shape, dtype, strides, the alignment of its data and its GPU, and the
-other arguments), worked out once per call: the words of the call and the admission of its libraries are functions of
-that metadata alone and are kept per metadata, so the key holds what they read by construction. Later calls of that
+other arguments), worked out once per call: the words of the call are a function of that metadata alone and are kept
+per metadata, so the key holds what they read by construction. Later calls of that
 kind run it without asking a `can_handle` or a manifest again, except a call that writes into a tensor of the caller's
 (`out`: an addition, the first store into `main_grad`): it is checked against the kept choice first, chosen in full
 where that does not take it, and then handed to one kernel once. A failure after that is raised, never run again on
@@ -135,6 +135,6 @@ chosen adds to the real `out` once.
 
 ```python
 turbo.ops.gemm(x, w, trans_b=True)                          # the function
-from primus_turbo.pytorch.ops.gemm import gemm, autograd    # the function, and a module of the package
-import primus_turbo.pytorch.ops.gemm.autograd as autograd   # ImportError: goes through the attribute
+from primus_turbo.pytorch.ops.gemm import gemm, fp8         # the function, and a module of the package
+import primus_turbo.pytorch.ops.gemm.fp8 as fp8             # ImportError: goes through the attribute
 ```

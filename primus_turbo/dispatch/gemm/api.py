@@ -8,8 +8,8 @@
 
 ::
 
-    turbo.ops.gemm(a, b, ...)                 pytorch/ops/gemm/autograd.py   what is computed, forward and backward
-      torch op primus_turbo::gemm_impl        pytorch/ops/gemm/autograd.py   one node of a compiled graph
+    turbo.ops.gemm(a, b, ...)                 pytorch/ops/gemm/bf16.py       what is computed, forward and backward
+      torch op primus_turbo::gemm_impl        pytorch/ops/gemm/bf16.py       one node of a compiled graph
         dispatch.gemm(...)                    this file                      the call as a request: its arguments by name
           _run(dispatcher, default, precision, request)
             dispatcher.dispatch(...)                                         the same for every operator
@@ -39,7 +39,7 @@ What the implementations of a precision are, and what each of them takes, is in 
 end to end.
 """
 
-from typing import Any, Dict, Optional, Type
+from typing import Any, Dict, Optional, Type, Union
 
 import torch
 
@@ -60,6 +60,7 @@ __all__ = [
     "gemm_fp8",
     "gemm_fp8_add",
     "mxfp8_operand_format",
+    "prefers_nt",
 ]
 
 
@@ -68,9 +69,10 @@ def _run(
     default: BackendType,
     precision: PrecisionType,
     request: Dict[str, Any],
-) -> Optional[torch.Tensor]:
-    """Choose the implementation of a call and execute it. ``precision``: whose pin applies, as the user set it
-    (``set_gemm_backend``, else ``PRIMUS_TURBO_GEMM_BACKEND``)."""
+) -> Union[torch.Tensor, bool]:
+    """Choose the implementation of a call and execute it: the product, or for an addition into ``out`` whether the
+    kernel stored the product instead. ``precision``: whose pin applies, as the user set it (``set_gemm_backend``, else
+    ``PRIMUS_TURBO_GEMM_BACKEND``)."""
     pinned = GlobalBackendManager.get_gemm_backend(precision)
     return dispatcher.dispatch(BackendChoice(backend=default), pinned, **request)
 
@@ -80,8 +82,8 @@ def _run(
 
 def _default(contract: str, a: torch.Tensor, preferred: Optional[BackendType] = None) -> BackendType:
     """The caller's ``preferred`` backend (``Float8QuantConfig.default_backend``), else the
-    default of the contract on the GPU of ``a``. Where a contract has one kernel (``Defaults.single``) nothing else is
-    tried first."""
+    default of the contract on the GPU of ``a``; only the default where the contract has one kernel there
+    (``Defaults.single``)."""
     here = policies.of(arch_of(a.get_device()))
     if preferred is not None and contract not in here.single:
         return preferred
@@ -162,8 +164,8 @@ def gemm_fp8_add(
 ) -> bool:
     """``out += op(a) @ op(b)`` (transposed when ``trans_c``) in one kernel, its epilogue at beta=1.
 
-    hipBLASLt, the tensorwise Triton Cell and gfx1250's MXFP8 Cell accumulate. Another backend does not take the
-    call: pinned, it raises, and auto-tune leaves it out.
+    A Cell takes the call where its manifest takes ``write: add``; another does not: pinned, it raises, and auto-tune
+    leaves it out.
 
     ``may_store``: ``out`` holds nothing the caller needs, so a Cell that also takes the call with ``out`` replaced
     may store the product instead, which saves reading ``out``. Returns whether it did: ``True`` says that every
@@ -176,10 +178,16 @@ def gemm_fp8_add(
     if may_store:
         request["may_store"] = True
     default = _default(fp8.contract_of(granularity), a, preferred)
-    return _run(GEMMFP8KernelDispatcher, default, PrecisionType.FP8, request) is True
+    return _run(GEMMFP8KernelDispatcher, default, PrecisionType.FP8, request)
 
 
-# ---- what the front ends ask before they quantize: the MXFP8 GEMM of a GPU ----
+# ---- what the front ends ask: how the gradients are best computed, and how the MXFP8 GEMM of a GPU reads ----
+
+
+def prefers_nt() -> bool:
+    """Whether the gradients of an NT product are better computed as NT products of transposed operands on the current
+    GPU (``policies/<arch>.py``)."""
+    return policies.of(arch_of(torch.cuda.current_device())).gradients_as_nt
 
 
 def _mxfp8_takes(arch: str) -> Optional[Dict[str, list]]:

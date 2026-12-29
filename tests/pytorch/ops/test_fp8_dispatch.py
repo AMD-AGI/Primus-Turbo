@@ -15,7 +15,6 @@ from primus_turbo.common.backend import BackendChoice
 from primus_turbo.common.device import build_ck, is_gfx1250
 from primus_turbo.common.operand_format import mx
 from primus_turbo.dispatch import _cells as _dispatch_cells
-from primus_turbo.dispatch.gemm import _bf16 as bf16
 from primus_turbo.dispatch.gemm import _fp8 as fp8
 from primus_turbo.dispatch.gemm import api as dispatch
 from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_grouped_fp8
@@ -76,7 +75,7 @@ def test_the_default_backends(arch, name):
     assert dispatch._default(fp8.CONTRACT[TENSORWISE], a, BackendType.CK) is BackendType.CK
     turbo = dispatch._default(fp8.CONTRACT[MX], a, BackendType.TURBO)
     assert turbo is (BackendType.FLYDSL if name == "gfx1250" else BackendType.TURBO)
-    assert fp8.prefers_nt() is (name != "gfx942")
+    assert dispatch.prefers_nt() is (name != "gfx942")
 
     grouped = lambda *args: dispatch_grouped_fp8._default(a, *args).backend.name  # noqa: E731
     harness = dispatch_grouped_fp8.HARNESS
@@ -138,9 +137,10 @@ def test_auto_tune_keeps_a_fused_gradient(monkeypatch, grouped):
         if grouped
         else fp8.GEMMFP8KernelDispatcher
     )
-    ck = dispatcher._backends[BackendType.CK].impl
-    # the grouped CK backend wraps a library kernel; the dense one runs CK's Cell
-    ck = getattr(ck, "existing_kernel", None) or fp8.CELLS.cell_backend("gemm/generic/fp8_tensorwise_ck")
+    kernel = (
+        "grouped_gemm/generic/fp8_tensorwise_variable_k_ck" if grouped else "gemm/generic/fp8_tensorwise_ck"
+    )
+    ck = dispatcher._cells.cell_backend(kernel)
     monkeypatch.setattr(dispatcher, "_cache", type(dispatcher._cache)(16))
     monkeypatch.setattr(
         dispatcher, "profile", classmethod(lambda cls, impl, **kw: 1.0 if impl is ck else 2.0)
@@ -299,37 +299,7 @@ def test_the_wording_of_a_grouped_call_scaled_per_tensor_or_row(arch, granularit
     assert {c.harness for c in said} == {dispatch_grouped_fp8.HARNESS[granularity, True]}
 
 
-# ---- what the kernel that runs a call takes: a Cell's manifest, a library's TAKES ----
-
-_DISPATCHERS = (
-    bf16.GEMMKernelDispatcher,
-    fp8.GEMMFP8KernelDispatcher,
-    dispatch_grouped.GroupedGEMMKernelDispatcher,
-    dispatch_grouped.GroupedGEMMVariableKKernelDispatcher,
-    dispatch_grouped_fp8.GroupedGEMMFP8KernelDispatcher,
-    dispatch_grouped_fp8.GroupedGEMMFP8VariableKKernelDispatcher,
-)
-
-
-def test_the_libraries_take_forms_of_their_harnesses():
-    """A library backend's ``TAKES`` names harnesses of its operator, and only the fields and values of their ``TAKES``,
-    as ``check`` holds a Cell's manifest to them."""
-    named = set()
-    for dispatcher in _DISPATCHERS:
-        operator = dispatcher._cells.operator
-        for entry in dispatcher._backends.values():
-            library = entry.impl.existing_kernel
-            for harness, takes in (library.TAKES if library is not None else {}).items():
-                known = _dispatch_cells._harness_takes(operator, harness)
-                assert known, (library.__name__, harness)
-                for field, values in takes.items():
-                    assert field in known and set(values) <= set(known[field]), (
-                        library.__name__,
-                        harness,
-                        field,
-                    )
-                named.add((library, harness))
-    assert not named  # every library that runs a contract of a harness is a Cell
+# ---- what the kernel that runs a call takes: its Cell's manifest ----
 
 
 @pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])

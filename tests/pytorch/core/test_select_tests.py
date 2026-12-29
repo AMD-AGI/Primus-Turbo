@@ -319,8 +319,8 @@ def test_facades_only_reexport():
 @pytest.mark.parametrize(
     "file, name, test",
     [
-        ("primus_turbo/pytorch/ops/gemm_fp8.py", "gemm_fp8", "ops/test_gemm_fp8.py"),
-        ("primus_turbo/pytorch/ops/gemm_fp8.py", "gemm_fp8", "modules/test_linear_fp8.py"),
+        ("primus_turbo/pytorch/ops/gemm/fp8.py", "gemm_fp8", "ops/test_gemm_fp8.py"),
+        ("primus_turbo/pytorch/ops/gemm/fp8.py", "gemm_fp8", "modules/test_linear_fp8.py"),
         ("primus_turbo/common/envs.py", "PRIMUS_TURBO_WGRAD_ACCUM_MERGE", "ops/test_grouped_gemm.py"),
         ("tests/pytorch/test_utils.py", "compute_snr", "ops/test_grouped_gemm_fp8.py"),
     ],

@@ -1,6 +1,6 @@
 ---
 name: develop-feature
-description: Change a public Primus-Turbo operator - its Python API and autograd (pytorch/ops), its choice of a kernel (dispatch/gemm/api.py, kernels/<operator>/dispatch), a framework binding (pytorch/bindings, jax/bindings), or a module - and wire a Kernel Cell into production. Kernels themselves are Kernel Cells and follow kernel-develop. Use when the task is the operator around a kernel, not the kernel.
+description: Change a public Primus-Turbo operator - its Python API and autograd (pytorch/ops), its choice of a kernel (dispatch/<operator>/: api.py, policies), a framework binding (pytorch/bindings, jax/bindings), or a module - and wire a Kernel Cell into production. Kernels themselves are Kernel Cells and follow kernel-develop. Use when the task is the operator around a kernel, not the kernel.
 ---
 
 # Changing an Operator in Primus-Turbo
@@ -13,8 +13,8 @@ what surrounds it.
 
 ```
 1. The math or speed of a kernel            → its Cell (kernel-develop), nothing here.
-2. Which kernel runs a call, or when         → dense GEMM: dispatch/gemm/api.py; else kernels/<operator>/dispatch*.py
-3. Arguments, autograd, quantization flow    → pytorch/ops/<operator>.py
+2. Which kernel runs a call, or when         → dispatch/<operator>/: api.py, policies/<arch>.py
+3. Arguments, autograd, quantization flow    → pytorch/ops/<operator>.py, the dense GEMM pytorch/ops/gemm/
 4. A native binding or a library launcher    → pytorch/bindings, jax/bindings, common/hip  (rebuild)
 5. A layer for model code                    → pytorch/modules
 ```
@@ -22,7 +22,7 @@ what surrounds it.
 ## `pytorch/ops/`: Python API and autograd
 
 A `torch.autograd.Function` wrapped by a thin function exported from `pytorch/ops/__init__.py`.
-Copy the closest operator: `ops/gemm/autograd.py` (two operands), `ops/gemm_fp8.py` (quantized variants,
+Copy the closest operator: `ops/gemm/bf16.py` (two operands), `ops/gemm/fp8.py` (quantized variants,
 several backends), `ops/grouped_gemm.py` (groups, variable-K backward, fused accumulation).
 
 Conventions those files follow: validate dimensions early; infer `out_dtype` when `None`; carry
@@ -52,16 +52,13 @@ dispatcher with its `_backends` and `make_key`; a library's kernels are Cells li
 
 - `can_handle` returns `False`, never raises, for what the backend does not take. For a backend
   that runs a Cell it asks the Cell (`supports`, through the harness), so the two cannot disagree.
-- A library backend names the forms of each harness's calls it runs in `TAKES`, in a manifest's words
-  (`write`, `out`, `operand_format`, ...); the dispatch refuses the other forms before `can_handle`, and answers
-  front ends (`CellDispatcher.takes`) from it. A form it runs that `TAKES` leaves out is refused.
 - `execute` calls the entry of the Cell (`kernels.entry(...)` or its `src.entry` function): the
   function its tests check and its benchmark times. No kernel logic, tiles or tuning tables here.
 - `make_key` holds everything that changes the best kernel (shapes, dtypes, layout, strides,
   accumulation), never tensor identity.
 
-**Taking a Cell into production** is a PR of its own: the backend points at the Cell's entry, the
-code it replaces is deleted in the same PR, the operator's tests pass on the GPU, and old and new
+**Taking a Cell into production** is a PR of its own: a line of `policies/<arch>.py` makes it what a
+backend runs by default, the code it replaces is deleted in the same PR, the operator's tests pass on the GPU, and old and new
 are timed in one run. The PR shows the Cell's current evidence (`python -m primus_turbo.kernels
 evidence`).
 

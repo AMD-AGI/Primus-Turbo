@@ -83,7 +83,8 @@ def _out_shape(a, trans_a, b, trans_b, trans_c):
     assert a.ndim == 2 and b.ndim == 2, (
         f"Expected both a and b to be 2D tensors, but got a.ndim={a.ndim}, b.ndim={b.ndim}"
     )
-    m, n = a.shape[1 if trans_a else 0], b.shape[0 if trans_b else 1]
+    (m, k), (kb, n) = a.shape[::-1] if trans_a else a.shape, b.shape[::-1] if trans_b else b.shape
+    assert k == kb, f"GEMM K mismatch: a has K={k}, b has K={kb}"
     return (n, m) if trans_c else (m, n)
 
 
@@ -142,7 +143,7 @@ def gemm(
     out_dtype: torch.dtype | None = None,
     fuse_bgrad_accum_pattern: Union[None, str] = None,
 ) -> torch.Tensor:
-    """General matrix multiplication (GEMM) for BF16/FP16, supporting autograd.
+    """General matrix multiplication (GEMM) for BF16/FP16/FP32, supporting autograd.
 
     Args:
         a: Input matrix A with shape (M, K), must be 2D tensor
@@ -159,7 +160,6 @@ def gemm(
     Returns:
         torch.Tensor: Output matrix with shape (M, N)
     """
-    assert a.ndim == 2 and b.ndim == 2, "Only 2D tensors are supported"
     if out_dtype is None:
         out_dtype = torch.promote_types(a.dtype, b.dtype)
     return GemmFunction.apply(a, b, trans_a, trans_b, out_dtype, fuse_bgrad_accum_pattern)

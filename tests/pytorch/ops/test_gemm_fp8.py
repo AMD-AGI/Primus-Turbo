@@ -39,7 +39,7 @@ from primus_turbo.pytorch.core.utils import (
     is_gfx1250,
 )
 from primus_turbo.pytorch.ops import GEMM_FP8_KEPT_OPS, gemm_fp8
-from primus_turbo.pytorch.ops.gemm_fp8 import _nt_gradients
+from primus_turbo.pytorch.ops.gemm.fp8 import _nt_gradients
 from tests.pytorch.ops.determinism_helper import (  # noqa: F401  (_det_seed: fixture)
     ACCUM_DENSE_SHAPE,
     DET_DTYPES,
@@ -787,7 +787,7 @@ def test_float8_quant_config_default_backend_validation_and_fx_repr():
 # ---------------------------------------------------------------------------
 # torch.compile: the tensorwise path is traced into the caller's graph.
 # ---------------------------------------------------------------------------
-_gemm_fp8_module = importlib.import_module("primus_turbo.pytorch.ops.gemm_fp8")
+_gemm_fp8_module = importlib.import_module("primus_turbo.pytorch.ops.gemm.fp8")
 
 
 @pytest.mark.parametrize("m, n, k", [(256, 512, 64), (1032, 1536, 1024), (16384, 3072, 4096)])

@@ -383,7 +383,7 @@ JAX 目前仍有[直接启动路径][jax]，不能用 PyTorch 的验证结果宣
 [torch-bench]: ../../primus_turbo/kernels/gemm/gfx950/bf16_persistent_triton/benchmark/bench.py
 [gemm-harness]: ../../primus_turbo/dispatch/gemm/contracts/gemm.py
 [block-cell]: ../../primus_turbo/kernels/gemm/generic/fp8_blockwise_autotune_triton/src/entry.py
-[frontend]: ../../primus_turbo/pytorch/ops/gemm_fp8.py
+[frontend]: ../../primus_turbo/pytorch/ops/gemm/fp8.py
 [trace]: ../../tests/pytorch/ops/test_gemm_trace.py
 [entry]: ../../primus_turbo/dispatch/grouped_gemm/api.py
 [cell]: ../../primus_turbo/kernels/grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl/manifest.yaml

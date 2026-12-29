@@ -12,7 +12,7 @@ from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     ScalingGranularity,
 )
-from primus_turbo.pytorch.ops.gemm_fp8 import gemm_fp8
+from primus_turbo.pytorch.ops.gemm import gemm_fp8
 
 __all__ = ["Float8Linear"]
 

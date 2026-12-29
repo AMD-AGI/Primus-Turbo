@@ -11,8 +11,6 @@ import torch
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.operand_format import mx
 from primus_turbo.dispatch.gemm import api as dispatch
-from primus_turbo.dispatch.gemm._cells import get_gemm_logical_shape
-from primus_turbo.dispatch.gemm._fp8 import prefers_nt
 from primus_turbo.dispatch.quantization import api as quantization_dispatch
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
@@ -26,6 +24,7 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensorPair,
     check_quantized_tensor,
 )
+from primus_turbo.pytorch.ops.gemm.bf16 import _out_shape
 from primus_turbo.pytorch.ops.quantization import (
     quantize_fp8,
     quantize_fp8_with_trans,
@@ -102,8 +101,7 @@ def gemm_fp8_impl_meta(
     granularity: int,
     default_backend: Optional[int],
 ) -> torch.Tensor:
-    m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
-    return torch.empty((n, m) if trans_c else (m, n), dtype=out_dtype, device=a.device)
+    return torch.empty(*_out_shape(a, trans_a, b, trans_b, trans_c), dtype=out_dtype, device=a.device)
 
 
 @torch.library.custom_op("primus_turbo::gemm_fp8_accum_impl", mutates_args={"out"}, device_types="cuda")
@@ -160,15 +158,14 @@ def gemm_fp8_accum_impl_meta(
     default_backend: Optional[int],
     allow_overwrite: bool = False,
 ) -> None:
-    m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
-    shape = (n, m) if trans_c else (m, n)
+    shape = _out_shape(a, trans_a, b, trans_b, trans_c)
     assert tuple(out.shape) == shape, f"out shape {tuple(out.shape)} must equal {shape}"
 
 
 @torch.compiler.assume_constant_result  # traced by the tensorwise path; the answer is fixed per device
 def _nt_gradients(trans_a: bool, trans_b: bool) -> bool:
     """Whether the backward of a tensorwise GEMM computes NT products of transposed operands."""
-    return not trans_a and trans_b and prefers_nt()
+    return not trans_a and trans_b and dispatch.prefers_nt()
 
 
 def _bgrad_gemm_fp8_impl_wrapper(
@@ -185,6 +182,7 @@ def _bgrad_gemm_fp8_impl_wrapper(
     inplace_add_to_out: bool = False,
     out: Optional[torch.Tensor] = None,
     allow_overwrite: bool = False,
+    weight_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Run the wgrad GEMM, accumulating into ``out`` when asked to (``allow_overwrite``: see
     ``gemm_fp8_accum_impl``).
@@ -193,7 +191,7 @@ def _bgrad_gemm_fp8_impl_wrapper(
     straight into ``out``: forward already flagged the weight, so the training
     framework's own accumulation step stands down. Megatron still expects a tensor
     rather than None there, so its backward hooks stay on the main thread; the
-    contents are never read. It is handed back in the weight's own dtype, since a
+    contents are never read. It is handed back in the weight's own dtype (``weight_dtype``), since a
     mismatch would make autograd allocate and cast a full-size copy.
     """
     inputs = (a, a_scale_inv, trans_a, b, b_scale_inv, trans_b)
@@ -211,7 +209,7 @@ def _bgrad_gemm_fp8_impl_wrapper(
         *inputs, out=out, default_backend=default_backend, allow_overwrite=allow_overwrite, **options
     )
 
-    return _get_dummy_wgrad(out.shape, out_dtype)
+    return _get_dummy_wgrad(out.shape, weight_dtype)
 
 
 def _quantize_tensorwise_operand(
@@ -290,6 +288,7 @@ class FP8GemmTensorFunction(torch.autograd.Function):
         ctx.use_nt_layout_gemm_in_bwd = use_nt_layout_gemm_in_bwd
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
+        ctx.weight_dtype = b.dtype
 
         return out
 
@@ -330,6 +329,7 @@ class FP8GemmTensorFunction(torch.autograd.Function):
                 default_backend=ctx.default_backend,
                 inplace_add_to_out=ctx.fuse_bgrad_accum,
                 out=ctx.main_grad,
+                weight_dtype=ctx.weight_dtype,
             )
         else:
             a_grad = gemm_fp8_impl(
@@ -357,6 +357,7 @@ class FP8GemmTensorFunction(torch.autograd.Function):
                 default_backend=ctx.default_backend,
                 inplace_add_to_out=ctx.fuse_bgrad_accum,
                 out=ctx.main_grad,
+                weight_dtype=ctx.weight_dtype,
             )
 
         return (
@@ -681,9 +682,8 @@ class FP8GemmMXFunction(torch.autograd.Function):
         recipes = block16 and mx1250_recipes(who, config, out_dtype, a, a_t, b, b_t, fuse=fuse)
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
-        # Scale preshuffle is NOT done here: the quant emits raw E8M0 [dim, K//32]
-        # scales and each GEMM backend implicitly preshuffles right before its own
-        # kernel (FlyDSL fuses it into the gemm launch / turbo 16x4 / hipBLASLt vendor).
+        # The quantize writes E8M0 scales [dim, K//32] in row order; a GEMM that reads them in another order
+        # rearranges them itself.
         fp8_dtype = _get_fp8_dtype(config.format, True)
         granularity = config.granularity
         block_size = config.block_size
@@ -759,6 +759,7 @@ class FP8GemmMXFunction(torch.autograd.Function):
         ctx.config = config
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
         ctx.main_grad = main_grad
+        ctx.weight_dtype = b.dtype
         ctx.block16 = block16
 
         return out
@@ -815,6 +816,7 @@ class FP8GemmMXFunction(torch.autograd.Function):
             inplace_add_to_out=ctx.fuse_bgrad_accum,
             out=ctx.main_grad,
             allow_overwrite=ctx.fuse_bgrad_accum,
+            weight_dtype=ctx.weight_dtype,
         )
 
         return (
@@ -914,10 +916,10 @@ def gemm_fp8(
         and b.dtype in (torch.bfloat16, torch.float16)
         and (out_dtype or torch.promote_types(a.dtype, b.dtype)) in (torch.bfloat16, torch.float16)
         and dispatch.mxfp8_operand_format(a.device.index) == mx.ROW_MAJOR
-        and quantization_dispatch.flydsl_dual_runs()
+        and quantization_dispatch.dual_quantize_runs()
     ):
         # On plain tensors the MX path builds no QuantizedTensor: its quantizes and GEMMs are registered ops, so
-        # it stays in the caller's graph. Its quantizes write row-major operands with the FlyDSL dual quantize: an
+        # it stays in the caller's graph. Its quantizes write row-major operands with the dual quantize: an
         # MX GEMM that reads another format, or a GPU the dual quantize does not run on, keeps the untraced path,
         # and so does an output dtype the MX GEMMs do not write (the output gradient has that dtype).
         assert a.ndim == 2, "Only 2D tensors are supported"
