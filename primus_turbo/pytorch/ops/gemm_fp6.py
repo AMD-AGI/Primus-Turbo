@@ -40,8 +40,9 @@ which every backend checks in ``can_handle``.
 ``Float6QuantConfig(dgrad_format=Format.E2M1_X2)`` / ``wgrad_format`` run that backward GEMM in MXFP4 (A4W4)
 instead: the dual packers write its operands' directions as MXFP4 (``"fp4_a"`` / ``"fp4_b"``) next to the MXFP6
 forward ones, and it runs on ``gemm_fp6_impl(layout="fp4")``. The forward is MXFP6 either way. Where the FlyDSL
-MXFP4 GEMM (the reader of those directions) would tile the backward GEMM narrower than 256 x 256, the plan runs that
-GEMM in MXFP6 instead, with a one-time warning (``gemm_fp6_impl._backward_precision``). An MXFP4 GEMM backend set
+MXFP4 GEMM (the reader of those directions) would tile the backward GEMM other than 256 x 256, the plan raises
+``ValueError`` in forward (``gemm_fp6_impl._backward_precision``): running that GEMM in MXFP6 instead would change its
+precision, so use ``E2M3`` for that backward GEMM or a shape that tiles 256 x 256. An MXFP4 GEMM backend set
 explicitly to anything but FLYDSL (e.g. ``fp4:hipblaslt``) cannot read those directions: ``E2M1_X2`` then raises.
 
 With ``fuse_bgrad_accum_pattern="megatron"`` the weight gradient goes to ``b.main_grad``
@@ -115,15 +116,15 @@ class FP6GemmMXFunction(torch.autograd.Function):
         supported, reason = check_mxfp6_support(a.device)
         if not supported:
             raise RuntimeError(reason)
-        fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
-
         m, k = (a.shape[1], a.shape[0]) if trans_a else (a.shape[0], a.shape[1])
         n = b.shape[0] if trans_b else b.shape[1]
         granularity = config.granularity.value
 
+        # Plan first: a plan that raises (a backward GEMM no backend can run) must leave ``b`` unflagged.
         fwd, dgrad, wgrad, packs = mxfp6_linear_plan(
             m, n, k, trans_a=trans_a, trans_b=trans_b, config=config, device=a.device
         )
+        fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
         # A row pack contracts the tensor's last axis, a column pack its first.
         a_row_layout, a_col_layout = (packs["a_m"], packs["a_k"]) if trans_a else (packs["a_k"], packs["a_m"])
         b_row_layout, b_col_layout = (packs["b_k"], packs["b_n"]) if trans_b else (packs["b_n"], packs["b_k"])

@@ -16,8 +16,9 @@ plan. gfx950 (skipped elsewhere):
     the out-variant writes the same bits in place;
   - ``gemm_fp6`` with an MXFP4 dgrad / wgrad keeps the MXFP6 forward and returns the gradients the manual
     composition of packers and GEMMs gives; where the FlyDSL MXFP4 GEMM would tile a backward GEMM narrower than
-    256 x 256 (pinned: the contention-aware N tile these GEMMs launch with never narrows), that GEMM runs in MXFP6
-    and gives the bits of an MXFP6 backward, eager and under ``torch.compile``.
+    256 x 256 (pinned: the contention-aware N tile these GEMMs launch with never narrows), that GEMM raises a
+    ``ValueError`` naming the format field (eager and under ``torch.compile``), and ``E2M3`` for it gives the MXFP6
+    gradient.
 """
 
 import pytest
@@ -325,11 +326,13 @@ def test_gemm_fp6_backward_precision(dgrad_fp4, wgrad_fp4):
 
 @requires_gfx950
 @pytest.mark.parametrize("compiled", [False, True])
-def test_gemm_fp6_fp4_backward_falls_back_where_flydsl_tiles_narrower(compiled, monkeypatch):
-    """A backward GEMM the FlyDSL MXFP4 GEMM tiles narrower than the packers' 256 x 256 runs in MXFP6: its gradient
-    has the bits of the MXFP6 backward, the other backward GEMM stays MXFP4. With the contention-aware N tile the
-    ``layout="fp4"`` GEMMs launch with, no shape tiles narrower on its own, so the plan's tile is pinned narrow for
-    the dgrad here."""
+def test_gemm_fp6_fp4_backward_raises_where_flydsl_tiles_narrower(compiled, monkeypatch):
+    """A backward GEMM the FlyDSL MXFP4 GEMM tiles narrower than the packers' 256 x 256 raises in forward
+    (``ValueError`` naming the GEMM and ``E2M3``; under ``torch.compile`` dynamo reports it as its own
+    ``Unsupported`` error with that message), not in backward: it is not run in MXFP6, which would be a change
+    of precision. ``E2M3`` for that GEMM runs, and its gradient is the MXFP6 one. With the contention-aware N
+    tile the ``layout="fp4"`` GEMMs launch with, no shape tiles narrower on its own, so the plan's tile is
+    pinned narrow for the dgrad here."""
     from primus_turbo.pytorch.ops.gemm_fp6 import gemm_fp6
 
     # (m, n, k) of the forward; its dgrad is (m, k, n), its wgrad (n, k, m)
@@ -347,20 +350,26 @@ def test_gemm_fp6_fp4_backward_falls_back_where_flydsl_tiles_narrower(compiled, 
         a = _x(m, k, seed=21, scale=1.0).requires_grad_(True)
         w = (_x(n, k, seed=22, scale=1.0) * 0.05).requires_grad_(True)
         g = _x(m, n, seed=23, scale=1.0)
-        f4 = Format.E2M1_X2
-        cfg = Float6QuantConfig(dgrad_format=f4, wgrad_format=f4)
+        f4, f6 = Format.E2M1_X2, Format.E2M3
 
-        def fn(x, y):
-            return gemm_fp6(x, y, trans_b=True, config=cfg)
+        def run(cfg):
+            def fn(x, y):
+                return gemm_fp6(x, y, trans_b=True, config=cfg)
 
-        if compiled:
-            torch._dynamo.reset()
-            fn = torch.compile(fn, fullgraph=True)
-        out = fn(a, w)
+            if compiled:
+                torch._dynamo.reset()
+                fn = torch.compile(fn, fullgraph=True)
+            return fn(a, w)
+
+        err = (ValueError, torch._dynamo.exc.Unsupported) if compiled else ValueError
+        with pytest.raises(err, match=r"(?s)dgrad GEMM .*dgrad_format.*E2M3"):
+            run(Float6QuantConfig(dgrad_format=f4, wgrad_format=f4))
+        # E2M3 for the narrow dgrad (wgrad MXFP4 as it tiles 256 x 256): the forward and backward run
+        out = run(Float6QuantConfig(dgrad_format=f6, wgrad_format=f4))
         out.backward(g)
         a6, w6 = a.detach().clone().requires_grad_(True), w.detach().clone().requires_grad_(True)
         gemm_fp6(a6, w6, trans_b=True).backward(g)
-        assert torch.equal(a.grad, a6.grad), "dgrad fell back to MXFP6"
-        assert torch.equal(w.grad, w6.grad) != wgrad_fp4
+        assert torch.equal(a.grad, a6.grad), "the E2M3 dgrad is the MXFP6 one"
+        assert torch.equal(w.grad, w6.grad) != wgrad_fp4, "the wgrad stayed MXFP4"
     finally:
         fp6_impl._flydsl_reads_tilescale.cache_clear()
