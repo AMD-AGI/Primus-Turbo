@@ -15,6 +15,7 @@ from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     ScalingGranularity,
     ScalingRecipe,
+    ScalingStrategy,
     check_mxfp8_support,
 )
 from primus_turbo.pytorch.core.quantized_tensor import (
@@ -934,6 +935,8 @@ def grouped_gemm_fp8(
             "the dense gemm_fp8 only; grouped_gemm_fp8 would run an MXFP8 backward. Use a config without them for "
             "the grouped layers."
         )
+    if config.strategy != ScalingStrategy.DYNAMIC:
+        raise ValueError(f"grouped_gemm_fp8 supports ScalingStrategy.DYNAMIC only, got {config.strategy}")
 
     if group_offs is None:
         group_offs = group_offs_from_lens(group_lens)

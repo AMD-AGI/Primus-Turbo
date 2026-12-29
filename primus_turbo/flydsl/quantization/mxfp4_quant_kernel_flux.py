@@ -5960,8 +5960,8 @@ def flydsl_quant_a6w4_act_dual_legs_merged(xs, gelus, biases=None):
 # The scale is a TENSOR and not a float on purpose. The caller keeps it in a device buffer, and
 # converting that to a Python float would sync once per Linear per step -- 228 syncs, costing far
 # more than this kernel saves.
-# Primus-Turbo has no delayed-scaling recipe: ScalingStrategy has exactly one member, DYNAMIC, and
-# its source carries "# DELAYED_SCALING = auto() # TODO: undetermined". And torch.compile cannot
+# The caller keeps that scale: Primus-Turbo's ScalingStrategy.DELAYED and DelayedScaling cover the
+# tensorwise FP8 GEMMs (gemm_fp8, Float8Linear), not this dual quantizer. And torch.compile cannot
 # stand in for this kernel: asked to produce the scaled cast and the amax from one function it
 # emits two kernels and two reads, landing 0.43 ms/step WORSE than the production chain.
 _FP8_SAT = 448.0  # e4m3 saturation bound, matching primus_turbo's fp8_params
