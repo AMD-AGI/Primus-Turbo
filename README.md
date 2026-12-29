@@ -30,7 +30,7 @@ Needs ROCm 7.0 or later, Python 3.10 or later, and a ROCm build of PyTorch 2.6 o
 AITER are the packages behind the FLYDSL and AITER backends.
 
 ```bash
-git clone -b refactor/kernel-cell https://github.com/AMD-AGI/Primus-Turbo.git && cd Primus-Turbo
+git clone --recursive -b refactor/kernel-cell https://github.com/AMD-AGI/Primus-Turbo.git && cd Primus-Turbo
 pip install -r requirements.txt
 GPU_ARCHS="gfx950" pip install --no-build-isolation ".[pytorch]"   # default: the GPUs of this machine
 ```
