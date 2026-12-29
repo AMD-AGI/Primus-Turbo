@@ -38,8 +38,8 @@ owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
 description: >-
-  The Turbo MXFP8 GEMM, which the TURBO backend of gemm_fp8 (MX_BLOCKWISE) runs on gfx950 whatever
-  PRIMUS_TURBO_KERNEL_CELLS says (kernels/gemm/defaults/gfx950.py), above the claimed shapes too: the
+  The Turbo MXFP8 GEMM, which the TURBO backend of gemm_fp8 (MX_BLOCKWISE) runs on gfx950
+  (dispatch/gemm/policies/gfx950.py), above the claimed shapes too: the
   256x256x128 tile, 16x16x128 MFMA, 4-wave HIP kernel and its scale preshuffle, in a library of its
   own.
 provenance:

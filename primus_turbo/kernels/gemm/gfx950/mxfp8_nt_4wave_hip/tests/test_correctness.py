@@ -43,7 +43,7 @@ SHAPES = [
     (2048, 4096, 14336),
     (4096, 4096, 4096),
 ]
-# above the claimed range, which the TURBO backend runs too (any_shape in kernels/gemm/defaults/gfx950.py)
+# above the claimed range, which the TURBO backend runs too (any_shape in dispatch/gemm/policies/gfx950.py)
 ABOVE = [
     (32768, 256, 4096),
     (256, 32768, 4096),
