@@ -32,6 +32,17 @@ from primus_turbo.common.triton.gemm_host.knobs import scoped_amd_knobs
 NUM_XCDS = 8
 
 
+@functools.lru_cache(maxsize=None)
+def _cus_of(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def get_num_cus() -> int:
+    """The CUs of the current GPU: main's ``primus_turbo.pytorch.core.utils.get_num_cus``, which is cached for the
+    process; here once per GPU."""
+    return _cus_of(torch.cuda.current_device())
+
+
 @functools.lru_cache(maxsize=256)
 def _get_gg_bf16_vk_config(OUT_M, OUT_N, avg_k, dtype_lhs, dtype_rhs, G, num_sms):
     """Cached kernel config for BF16 grouped GEMM variable-K backward."""
@@ -832,7 +843,7 @@ def launch(lhs, rhs, group_offs, group_lens, out, accumulate, num_cu):
     OUT_N = rhs.shape[1]
     G = group_lens.shape[0]
 
-    device_num_cus = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    device_num_cus = get_num_cus()
     num_sms = min(num_cu, device_num_cus) if num_cu is not None and num_cu > 0 else device_num_cus
     dummy_scale = torch.empty(1, device=lhs.device, dtype=torch.float32)
 

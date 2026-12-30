@@ -28,19 +28,25 @@ def _readable(t):
 
 def _check(a, b, group_offs, group_lens, out, write, cap_cu):
     tensors = (a, b, group_offs, group_lens, out)
-    if not all(isinstance(t, torch.Tensor) for t in tensors):
+    if not (
+        isinstance(a, torch.Tensor)
+        and isinstance(b, torch.Tensor)
+        and isinstance(group_offs, torch.Tensor)
+        and isinstance(group_lens, torch.Tensor)
+        and isinstance(out, torch.Tensor)
+    ):
         raise ValueError("a, b, group_offs, group_lens and out are torch tensors")
     if a.dim() != 2 or b.dim() != 2 or group_offs.dim() != 1 or group_lens.dim() != 1 or out.dim() != 3:
         raise ValueError(f"a and b are 2-D, the offsets 1-D and out 3-D, not {[t.dim() for t in tensors]}")
     index = torch.cuda.current_device()
-    devices = (
-        a.get_device(),
-        b.get_device(),
-        group_offs.get_device(),
-        group_lens.get_device(),
-        out.get_device(),
-    )
-    if devices != (index,) * 5:
+    if not (
+        a.get_device()
+        == b.get_device()
+        == group_offs.get_device()
+        == group_lens.get_device()
+        == out.get_device()
+        == index
+    ):
         raise ValueError(f"a, b, group_offs, group_lens and out are on the current GPU {index}")
     dtype = a.dtype
     if dtype not in DTYPES or b.dtype != dtype:
