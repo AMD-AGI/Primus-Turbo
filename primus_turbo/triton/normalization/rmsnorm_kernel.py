@@ -31,6 +31,8 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
+from primus_turbo.triton.utils.direct_launch import direct_launch
+
 # Autotune candidates for the grid-stride bwd kernels.
 _GRID_STRIDE_BWD_CONFIGS = [
     triton.Config({}, num_warps=4, num_stages=1),
@@ -412,6 +414,7 @@ def rmsnorm_bwd_residual_kernel_grid_stride(
 # ---------------------------------------------------------------------------
 # Backward finalize — reduces (n_parts, H) fp32 partials to dgamma[H].
 # ---------------------------------------------------------------------------
+@direct_launch
 @triton.jit
 def rmsnorm_bwd_finalize_kernel(
     DGP_ptr,

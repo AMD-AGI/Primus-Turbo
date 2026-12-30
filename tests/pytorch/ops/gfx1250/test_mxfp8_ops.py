@@ -828,6 +828,7 @@ def test_other_archs_keep_upstream_path(arch, monkeypatch):
         grouped_gemm_mxfp8_dglu_impl=lambda *a, **k: (torch.empty(32),) + (torch.empty(1),) * 4,
         grouped_gemm_mxfp8_glu_gfx1250=_never("gfx1250's fused GLU ran"),
         grouped_gemm_fp8_impl=lambda *a, **k: _empty(32, 64),
+        grouped_gemm_fp8_direct=lambda *a, **k: _empty(32, 64),
         grouped_gemm_fp8_variable_k_impl=lambda *a, **k: next(wgrads),
         lookup_permuted_activation_seam=_never("the permute handoff was looked up"),
     )
