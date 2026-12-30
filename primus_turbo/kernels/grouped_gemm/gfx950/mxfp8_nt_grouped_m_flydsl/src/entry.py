@@ -32,7 +32,7 @@ _E8M0 = (torch.float8_e8m0fnu, torch.uint8)
 _NAMES = ("a", "a_scale", "b", "b_scale", "group_offs", "group_offs_out", "out")
 
 _LAUNCHES: dict = {}  # (config, static shape and formats, GPU) -> launcher
-WORKSPACES: dict = {}  # (rows of a, n, k, g, GPU, stream) -> the repacked scales and their sizes
+WORKSPACES: dict = {}  # (slabs of a held, n, k, g, GPU, stream) -> the buffers of the repacked scales
 
 
 @functools.lru_cache(maxsize=None)
@@ -77,21 +77,21 @@ def _check(a, a_scale, b, b_scale, group_offs, group_offs_out, out, b_k_blocked)
 
 def _workspace(rows, n, k, g, device, stream):
     """The buffers of the repacked scales, and how many slabs of ``a`` they hold: the number a split needs is known on
-    the GPU only, and every group adds at most one partial slab."""
-    key = (rows, n, k, g, device, stream)
+    the GPU only, and every group adds at most one partial slab. The buffer of ``a`` holds a power of two of slabs, so
+    that the row counts of a training run share a few and the kept buffers stay bounded."""
+    steps = -(-k // BLOCK_K)
+    slabs_a = -(-rows // 64) + g
+    held = 1 << (slabs_a - 1).bit_length()
+    key = (held, n, k, g, device, stream)
     found = WORKSPACES.get(key)
     if found is None:
-        steps = -(-k // BLOCK_K)
-        slabs_a = -(-rows // 64) + g
         slabs_b = g * -(-n // BLOCK_N) * 4
         dwords = -(-steps // SCALE_PACK) * 256
         found = WORKSPACES[key] = (
-            torch.empty(slabs_a * dwords, dtype=torch.int32, device=device),
+            torch.empty(held * dwords, dtype=torch.int32, device=device),
             torch.empty(slabs_b * dwords, dtype=torch.int32, device=device),
-            slabs_a * -(-steps // REPACK_KT),
-            slabs_a,
         )
-    return found
+    return (*found, slabs_a * -(-steps // REPACK_KT), slabs_a)
 
 
 def _grid(rows, n, g, block_m):

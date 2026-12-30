@@ -129,6 +129,16 @@ def test_replays_in_a_graph():
     assert torch.equal(got, want)
 
 
+def test_row_counts_share_the_workspaces():
+    """The buffers of the scales are kept per power of two of slabs, not per row count, which a training run changes
+    every step: these three take 36, 37 and 44 slabs."""
+    entry.WORKSPACES.clear()
+    for rows in (2000, 2100, 2500):
+        result = harness.check(run, _shape(4, rows, 256, 512))
+        assert result["status"] == "pass", result
+    assert len(entry.WORKSPACES) == 1
+
+
 def test_runs_on_every_gpu():
     if torch.cuda.device_count() < 2:
         pytest.skip("needs two visible GPUs")
