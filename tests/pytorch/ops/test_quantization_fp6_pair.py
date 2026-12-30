@@ -557,38 +557,99 @@ def _row_groups_that_differ(got_row, ref_row, m, k, z):
     return out
 
 
-def _assert_joined_matches_the_packers(got, hip, o, y, bias, what):
+def _row_code_cells_that_differ(got_row, ref_row, m, k):
+    """``[m, k / 32]`` bool: the (row, 32-wide group) cells of the row pack whose codes differ."""
+    differ = TS.unpack_fp6_codes(got_row, m, k) != TS.unpack_fp6_codes(ref_row, m, k)
+    return differ.view(m, k // 32, 32).any(-1)
+
+
+def _infinities_per_row_group(o, y, bias):
+    """``[m, (w0 + w1) / 32]``: how many infinities each 32-wide group of the packer's input ``[o | gelu(y + bias)]`` holds.
+    The first leg is read as it is. The second leg is read after the bias add (rounded to bf16, as the packer's prologue
+    rounds it) and the GELU, which keeps ``+inf`` and turns ``-inf`` into 0."""
+    act = y if bias is None else (y.float() + bias.float()).to(BF16)
+    infinite = torch.cat([torch.isinf(o), torch.isposinf(act)], 1)
+    m, k = infinite.shape
+    return infinite.view(m, k // 32, 32).sum(-1)
+
+
+def _assert_only_the_documented_difference(got, hip, o, y, bias, what):
     """``got`` (the joined pack) against ``hip``, the blobs today's single-operand HIP packers give for the contiguous
-    ``[o | gelu(y + bias)]``. Equal is the gate. If not, the gate is the one thing the joined option changes, the
-    placement: the joined blobs must equal the blobs of today's UNJOINED pair pack of the same ``o`` and ``y``, moved into
-    the one-operand layout with the tilescale reference packers (the two kernels run the same arithmetic per group; only
-    the addresses differ), and the difference from the HIP packers must be a handful of bytes. Both sets of counts, and
-    the differing groups, go to the test report as a warning: if the unjoined pair pack differs from the HIP packers in
-    the same bytes, that difference belongs to the pair pack, not to the joined option."""
-    if all(torch.equal(g, r) for g, r in zip(got, hip)):
-        return
+    ``[o | gelu(y + bias)]``: byte equal, with the one difference the packers document. The row-pack code bytes of a
+    32-wide group that holds several infinities may differ (the sign of the NaN the butterfly makes of two infinities
+    depends on the instruction that adds them). The scales and the column pack are equal, and so are the code bytes of
+    every group with fewer than two infinities. Returns whether the row-pack codes differ at all."""
+    assert len(got) == len(hip) == 4
+    for name, g, r in zip(_JOINED_NAMES, got, hip):
+        assert g.shape == r.shape and g.dtype == r.dtype, (what, name)
+    for name, g, r in list(zip(_JOINED_NAMES, got, hip))[1:]:
+        assert torch.equal(g, r), f"{what} {name}: {int((g != r).sum())} of {g.numel()} bytes differ"
+    if torch.equal(got[0], hip[0]):
+        return False
     m, w0 = o.shape
     w1 = y.shape[1]
-    pair = _relayout_two_legs(quantize_mxfp6_pair_dual(o, y, bias), m, w0, w1)
-    legs = _relayout_two_legs(_two_packers(o, y, bias), m, w0, w1)
-    counts = {
-        "joined vs the HIP packers of the cat": _diff_counts(got, hip),
-        "joined vs the unjoined pair pack, relaid": _diff_counts(got, pair),
-        "unjoined pair pack, relaid, vs the HIP packers of the cat": _diff_counts(pair, hip),
-        "HIP packers per leg, relaid, vs the HIP packers of the cat": _diff_counts(legs, hip),
-        "unjoined pair pack, relaid, vs HIP packers per leg, relaid": _diff_counts(pair, legs),
-    }
-    cells = _row_groups_that_differ(got[0], hip[0], m, w0 + w1, torch.cat([o, y], 1))
-    warnings.warn(
-        f"INFO {what}: the joined pack is not byte equal to the HIP packers of the cat. Differing bytes per blob "
-        f"{counts}. Differing row-pack cells (row, group, non-finite values, values >= 2^120 in the input group): {cells}",
-        UserWarning,
-        stacklevel=2,
+    stray = (
+        _row_code_cells_that_differ(got[0], hip[0], m, w0 + w1) & (_infinities_per_row_group(o, y, bias) < 2)
+    ).nonzero()
+    assert stray.numel() == 0, (
+        f"{what}: row-pack codes differ in {len(stray)} group(s) with fewer than two infinities, first (row, group): "
+        f"{stray[:8].tolist()}"
     )
-    _assert_same_four(got, pair, f"{what} (vs the unjoined pair pack, relaid)")
-    total = sum(g.numel() for g in got)
-    differing = sum(counts["joined vs the HIP packers of the cat"].values())
-    assert differing <= total * 1e-6, f"{what}: {differing} of {total} bytes differ from the HIP packers"
+    return True
+
+
+def _assert_joined_matches_the_packers(got, hip, o, y, bias, what):
+    """The joined pack against the HIP packers of the cat: byte equal but for the documented difference
+    (``_assert_only_the_documented_difference``). Where the row-pack codes do differ, the joined pack must still be the
+    unjoined pair pack's blobs moved into the one-operand layout (the joined option changes only the placement)."""
+    if _assert_only_the_documented_difference(got, hip, o, y, bias, what):
+        m, w0 = o.shape
+        pair = _relayout_two_legs(quantize_mxfp6_pair_dual(o, y, bias), m, w0, y.shape[1])
+        _assert_same_four(got, pair, f"{what} (vs the unjoined pair pack, relaid)")
+
+
+def test_the_joined_equality_check_allows_only_the_documented_difference():
+    """Host: blobs built with the tilescale reference packer. Equal blobs pass; a code in a group with two infinities may
+    differ; a code in any other group, a scale byte or a column-pack byte may not."""
+    m, w0, w1 = 256, 256, 256
+    torch.manual_seed(0)
+    o = torch.randn(m, w0).to(BF16)
+    y = torch.randn(m, w1).to(BF16)
+    codes = torch.randint(0, 64, (m, w0 + w1), dtype=torch.uint8)
+    rest = tuple(torch.randint(0, 256, (n,), dtype=torch.uint8) for n in (97, 131, 53))
+    hip = (TS.pack_fp6_codes(codes), *rest)
+
+    def one_code_changed(row, col):
+        changed = codes.clone()
+        changed[row, col] ^= 1
+        return (TS.pack_fp6_codes(changed), *rest)
+
+    check = _assert_only_the_documented_difference
+    assert check(hip, hip, o, y, None, "equal") is False
+    with pytest.raises(AssertionError, match="fewer than two infinities"):  # no infinity in the group
+        check(one_code_changed(5, 40), hip, o, y, None, "no infinity")
+    o_one = o.clone()
+    o_one[5, 32] = float("inf")
+    with pytest.raises(AssertionError, match="fewer than two infinities"):  # one infinity in the group
+        check(one_code_changed(5, 40), hip, o_one, y, None, "one infinity")
+    o_two = o_one.clone()
+    o_two[5, 33] = float("-inf")
+    assert check(one_code_changed(5, 40), hip, o_two, y, None, "two infinities") is True
+    # the second leg is read after the GELU: +inf stays, -inf becomes 0, so only +inf counts there
+    y_mixed = y.clone()
+    y_mixed[7, :2] = torch.tensor([float("inf"), float("-inf")])
+    with pytest.raises(AssertionError, match="fewer than two infinities"):
+        check(one_code_changed(7, w0 + 5), hip, o, y_mixed, None, "+inf and -inf in the GELU leg")
+    y_two = y.clone()
+    y_two[7, :2] = float("inf")
+    assert check(one_code_changed(7, w0 + 5), hip, o, y_two, None, "two +inf in the GELU leg") is True
+    # only code bytes may differ
+    for blob in (1, 2, 3):
+        changed = list(hip)
+        changed[blob] = hip[blob].clone()
+        changed[blob][3] ^= 1
+        with pytest.raises(AssertionError, match=f"{_JOINED_NAMES[blob]}: 1 of"):
+            check(tuple(changed), hip, o_two, y, None, "scale or column pack")
 
 
 @requires_gfx950
