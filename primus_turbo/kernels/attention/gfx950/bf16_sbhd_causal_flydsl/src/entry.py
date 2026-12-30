@@ -41,6 +41,10 @@ MAX_BATCH = 16
 MAX_SEQ = 16384
 MAX_HEADS = 128
 MAX_GROUP = 256
+# q and k each under 2 GiB. main's SBHD kernels pass a byte count as a 32-bit argument and raise struct.error
+# from 2**31 bytes on (measured on gfx950: right at 0.49 * 2**32, raising at 0.51, 0.98, 1.0 and 1.02 * 2**32); the
+# THD backward's dQ workspace (one |dQ| per 128- or 256-key band, kept per shape) no longer fits a 288 GB GPU there.
+MAX_TENSOR_BYTES = 1 << 31  # exclusive
 # main's non-deterministic SBHD backward (the a16 dQ image of the square full-causal shapes) returns a wrong dV
 # at a head ratio of 128 (relative error 4e-2 against 3e-3 at 64 and below, on gfx950); its split-K
 # (deterministic) path is right there, so this Cell takes that path from this ratio up.
@@ -130,6 +134,10 @@ def _check_qkv(q, k, v):
         raise ValueError(
             f"b in [1, {MAX_BATCH}], sq and sk in [1, {MAX_SEQ}], hq in [1, {MAX_HEADS}]; got b={b}, sq={sq}, "
             f"sk={skv}, hq={hq}"
+        )
+    if max(q.numel(), k.numel()) * 2 >= MAX_TENSOR_BYTES:
+        raise ValueError(
+            f"q and k must each be under {MAX_TENSOR_BYTES} bytes; got q {q.numel() * 2}, k {k.numel() * 2}"
         )
     if sq > skv:
         raise ValueError(
