@@ -28,7 +28,7 @@ _FP4 = (torch.float4_e2m1fn_x2, torch.uint8)
 _E8M0 = (torch.float8_e8m0fnu, torch.uint8)
 COL_PAD = 256  # a group's columns in the col-wise copies
 # The claimed range (manifest shapes); what is outside was not run.
-G_MAX, M_MAX, I_MAX, K_MAX = 256, 262144, 16384, 16384
+G_MAX, M_MAX, I_MAX, K_MAX = 256, 262144, 16384, 16256
 
 
 @functools.lru_cache(maxsize=None)
