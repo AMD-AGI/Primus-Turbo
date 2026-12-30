@@ -1,0 +1,66 @@
+operator: all_gather_gemm
+arch: generic
+archs: [gfx942, gfx950]
+backend: torch
+precision: [bf16, fp16]
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {m: [2, 8192], n: [1, 57344], k: [1, 16384], ranks: [2, 4]}
+contract: >-
+  Stateful, three calls. context(group, *, comm_streams=None, copy_streams=1, gemm_streams=1) -> ctx:
+  collective over a torch.distributed process group of 2 to 4 ranks, one GPU each (the current device);
+  creates streams only (comm: one per peer by default; gemm 1: the caller's current stream). run(ctx, a, b,
+  out, *, layout="NT", num_splits=2, sdma=False, a_out=None) -> None, issued by every rank of the group in
+  the same order with the same shapes: out [R * m, n] = all_gather(a) @ op(b), a [m, k] this rank's rows
+  (rank r's rows at r * m of the gathered operand, rank-major), b [n, k] with layout NT (op(b) = b.T) or
+  [k, n] with NN, the same on every rank; a, b, out (and a_out) of one dtype, bfloat16 or float16, on the
+  context's GPU; a, out and a_out contiguous, b any positive strides; out preallocated, every element
+  overwritten; a_out, if given, [R * m, k], receives the gathered a bit for bit. m is a multiple of
+  num_splits (1 to 8); sdma copies with hipMemcpyDeviceToDeviceNoCU. GEMMs are torch.mm, accumulated in
+  fp32. The work is enqueued after what is on torch's current stream and the current stream waits for all
+  of it; the first call of a larger shape grows the context's symmetric workspace (HIP IPC memory,
+  collective, not under graph capture). ctx.release(): collective, synchronizes the device, frees the
+  workspace once every rank has closed its mappings; the context then refuses calls. Raises ValueError,
+  enqueuing nothing, for another layout, dtype or mix of dtypes, a, out or a_out not contiguous, b with a
+  stride below 1, tensors that are not 2-D or not on the context's GPU, shapes that do not agree, m not a
+  multiple of num_splits, num_splits outside [1, 8], a group of one rank, R * m, n or k at or above 2^31,
+  and a context released or not of this Cell. No CUDA graph capture claimed.
+entry:
+  context: src/entry.py:context
+  run: src/entry.py:run
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  Async TP's all-gather + GEMM, "pipeline" method: the own rows' GEMM first, then num_splits pieces of the
+  peers' rows, each moved by hipMemcpyAsync into this rank's bank of a symmetric workspace and flagged with
+  a Triton signal kernel, consumed by torch.mm on the gemm stream as it lands, the output rows placed by a
+  copy stream. Generic: torch, triton and the HIP runtime only; validated on gfx942 and gfx950 with 2, 3 and
+  4 ranks.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/pytorch/ops/async_tp.py
+    - primus_turbo/pytorch/kernels/async_tp/ag_gemm_impl.py
+    - primus_turbo/pytorch/kernels/async_tp/common_ops.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+  changes: >-
+    fused_all_gather_matmul (comm_method "pipeline", unscaled) with one weight and a 2-D shard gathered along
+    its rows; the device work, streams and copies of _pipelined_multi_all_gather_and_consume are unchanged.
+    The process-wide caches of main (the group's symmetric workspace, bank views, split indices, comm event)
+    are fields of the context, which the caller creates and releases; main's own symmetric workspace per
+    group (get_symm_mem_workspace) and get_hip_runtime_lib are left out of the copies. Checks raise
+    ValueError and refuse what main computes wrong: m not a multiple of num_splits (wrong rows or
+    IndexError in main) and a view of a that is not contiguous (main sends its bytes as if it were).
+    Not taken: several weights per call, gather_dim other than the rows of a 2-D shard, out dtypes
+    other than the operands', the FP8 _scaled_mm variant, comm_method ring_exchange (not implemented in
+    main), skip_copy_local_ag_out.
+    The HIP runtime is the one torch links to (src/hip_runtime.py find_hip_runtime_library): main loads
+    libamdhip64.so by name, which with the ROCm SDK wheels is a second copy of the runtime beside torch's; that copy
+    is handed torch's streams and memory, and its copies between torch tensors take a slow synchronous path
+    (main's all-gather GEMM at 4096 x 10240 x 8192 on 2 x gfx942: 1.65 s per call, the Cell 2.7 ms).
