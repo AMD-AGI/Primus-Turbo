@@ -170,6 +170,11 @@ def _check_bwd(
         raise ValueError("A6W4 backward: grad_out and w must be contiguous")
     n, k = w.shape
     m = grad_out.shape[0]
+    if n <= 0 or k <= 0:
+        raise ValueError(
+            f"A6W4 backward: N and K must be positive multiples of {A6W4_N_ALIGN} and {A6W4_K_ALIGN} "
+            f"(the A6W4 packers' and GEMM's tiles), got N={n} K={k}"
+        )
     if m <= 0 or n % A6W4_N_ALIGN or k % A6W4_K_ALIGN:
         raise ValueError(
             f"A6W4 backward: M must be positive, N a multiple of {A6W4_N_ALIGN} and K of {A6W4_K_ALIGN}, "
