@@ -110,6 +110,13 @@ def update_out_and_lse(
     return out, lse
 
 
+def _ring_size(process_group) -> int:
+    """Number of ranks in the ring. ``None`` is no ring: USP callers pass ``ring_group=None`` for Ulysses-only
+    attention, and ``dist.get_world_size(None)`` would be the size of the default group, so a ring would run over
+    ranks that hold other heads."""
+    return 1 if process_group is None else dist.get_world_size(process_group)
+
+
 def ring_attn_fwd(
     process_group,
     attn_func,
@@ -118,7 +125,7 @@ def ring_attn_fwd(
     v: torch.Tensor,
     **kwargs,
 ):
-    if dist.get_world_size(process_group) == 1:
+    if _ring_size(process_group) == 1:
         return attn_func(q, k, v, **kwargs)
 
     arg_causal = kwargs.pop("causal", False)
@@ -178,7 +185,7 @@ def ring_attn_bwd(
     block_dk_buffer = torch.empty(k.shape, dtype=k.dtype, device=k.device)
     block_dv_buffer = torch.empty(v.shape, dtype=v.dtype, device=v.device)
 
-    if dist.get_world_size(process_group) == 1:
+    if _ring_size(process_group) == 1:
         attn_func(
             dout,
             q,

@@ -746,6 +746,12 @@ def flash_attn_usp_func(
     ring_group=None,
     qkv_format: Optional[str] = None,
 ):
+    """Unified sequence-parallel attention: a Ulysses all-to-all over ``ulysses_group``, then ring attention over
+    ``ring_group``.
+
+    ``ring_group=None`` (the default) means no ring: only the all-to-all runs. It is not the default process group,
+    which the ranks of a Ulysses group would otherwise share, each holding other heads.
+    """
     if qkv_format is None:
         qkv_format = _infer_qkv_format(q, k, v)
 
