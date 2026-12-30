@@ -22,8 +22,6 @@ KERNELS = "primus_turbo/flydsl"
 HELPER = f"{KERNELS}/utils/helper.py"
 ENVS = "primus_turbo/common/envs.py"
 CONFTEST = "tests/conftest.py"
-INCLUDE = "csrc/include/primus_turbo"
-BINDINGS = "csrc/pytorch/bindings_pytorch.cpp"
 
 TREE = {
     "primus_turbo/__init__.py": "",
@@ -34,7 +32,6 @@ TREE = {
     f"{OPS}/gemm.py": "from primus_turbo.flydsl import gemm_kernel\ndef gemm():\n    gemm_kernel.launch()\n",
     f"{OPS}/rope.py": "def rope(): pass\n",
     f"{OPS}/fp4.py": "import torch\ndef fp4(x):\n    return torch.ops.primus_turbo_cpp_extension.quant_fp4(x)\n",
-    f"{OPS}/fp8.py": "import torch\ndef fp8(x):\n    return torch.ops.primus_turbo_cpp_extension.quant_fp8(x)\n",
     "primus_turbo/pytorch/kernels/quant.py": """
 @custom_op("primus_turbo::quantize")
 def quantize_impl(): pass
@@ -111,50 +108,10 @@ def test(kind): getattr(helper, f"layout_{kind}")()
 """,
     "tests/pytorch/test_quant.py": "import primus_turbo.pytorch\ntorch.ops.primus_turbo.quantize(x)\n",
     "tests/pytorch/test_fp4.py": "from primus_turbo.pytorch.ops.fp4 import fp4\ndef test(): fp4(1)\n",
-    "tests/pytorch/test_fp8.py": "from primus_turbo.pytorch.ops.fp8 import fp8\ndef test(): fp8(1)\n",
     "tests/pytorch/test_fixture.py": "def test(kernel): kernel.fly()\n",
     "tests/pytorch/test_exports.py": "from primus_turbo.pytorch import ops\nassert hasattr(ops, name)\n",
     "tests/pytorch/test_sources.py": 'SOURCES = Path(__file__).parents[2] / "primus_turbo"\n',
     "tests/pytorch/dist/test_never_collected.py": "",
-    f"{INCLUDE}/fp4.h": "namespace turbo {\nvoid quant_fp4_impl(int *x);\n} // namespace turbo\n",
-    f"{INCLUDE}/fp8.h": "namespace turbo {\nvoid quant_fp8_impl(int *x);\n} // namespace turbo\n",
-    f"{INCLUDE}/pack.cuh": """
-#define PACK_BITS 4
-template <typename T>
-inline T pack(T x) {
-    return x;
-}
-inline int unused_pack() { return 0; }
-""",
-    "csrc/kernels/fp4.cu": """
-#include "primus_turbo/fp4.h"
-#include "primus_turbo/pack.cuh"
-namespace turbo {
-__global__ void fp4_kernel(int *x) {
-#if PACK_BITS == 4
-    x[0] = pack<int>(x[0]);
-#endif
-}
-void quant_fp4_impl(int *x) { fp4_kernel(x); }
-} // namespace turbo
-""",
-    "csrc/kernels/fp8.cu": """
-#include "primus_turbo/fp8.h"
-#include "primus_turbo/pack.cuh"
-namespace turbo {
-void quant_fp8_impl(int *x) { x[0] = pack<int>(x[0]); }
-} // namespace turbo
-""",
-    BINDINGS: """
-#include "primus_turbo/fp4.h"
-#include "primus_turbo/fp8.h"
-TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
-    m.def("quant_fp4(Tensor x) -> Tensor");
-    m.def("quant_fp8(Tensor x) -> Tensor");
-    m.impl("quant_fp4", quant_fp4_impl);
-    m.impl("quant_fp8", quant_fp8_impl);
-}
-""",
 }
 ALWAYS = {"exports", "sources"}
 
@@ -231,13 +188,6 @@ def edit(name, old, new):
         # Fixtures by name, and names of the module one returns.
         (edit(f"{KERNELS}/from_fixture.py", "pass", "return 1"), {"fixture"}),
         (edit(CONFTEST, "def ledger(): pass", "def ledger(): return 1"), {"gemm"}),
-        # C++: the operators of the function, of a header's function, of a macro, and a new registration.
-        (edit("csrc/kernels/fp4.cu", "fp4_kernel(x); }", "fp4_kernel(x + 1); }"), {"fp4"}),
-        (edit("csrc/kernels/fp4.cu", "pack<int>(x[0])", "pack<int>(x[1])"), {"fp4"}),
-        (edit(f"{INCLUDE}/pack.cuh", "    return x;", "    return x + 1;"), {"fp4", "fp8"}),
-        (edit(f"{INCLUDE}/pack.cuh", "PACK_BITS 4", "PACK_BITS 8"), {"fp4"}),
-        (edit(BINDINGS, "quant_fp8(Tensor x)", "quant_fp8(Tensor x, int y)"), {"fp8"}),
-        (edit("csrc/kernels/fp4.cu", "namespace turbo {\n", "namespace turbo { // fp4\n"), set()),
     ],
 )
 def test_runs_the_tests_that_use_the_change(change, files, tests):
@@ -261,12 +211,11 @@ def test_changes_add_up(change):
         {".github/workflows/ci.yaml": ""},
         {"tools/ci/run_pytest.py": ""},
         {"primus_turbo/kernels/gemm/manifest.yaml": ""},
-        {"csrc/kernels/mla/k_delta.hip": ""},
+        {"primus_turbo/pytorch/bindings/bindings_pytorch.cpp": ""},
         edit(CONFTEST, "(config): pass", "(config): return 1"),  # a hook
         edit(CONFTEST, "envs.reset_cache()", "envs.reset_cache(1)"),  # an autouse fixture
         edit(ENVS, "def reset_cache(): pass", "def reset_cache(): return 1"),  # which uses this
         edit(ENVS, "variables[name]()", "variables[name]"),  # what the conftest imports, in any way
-        edit(f"{INCLUDE}/pack.cuh", "return 0", "return 1"),  # no operator depends on it
         {},
     ],
 )
@@ -332,8 +281,12 @@ def test_names_of_this_repository(graph, file, name, test):
 
 
 def test_native_sources_of_this_repository():
-    """The Kernel Cells hold them under primus_turbo/, where the C++ part does not look (csrc/)."""
-    kernels = ROOT / "primus_turbo" / "kernels"
-    for path in (min(kernels.rglob("*.cu")), min(kernels.rglob("manifest.yaml"))):
+    """Those of the extensions and of the Kernel Cells, and the manifests: not followed."""
+    package, kernels = ROOT / "primus_turbo", ROOT / "primus_turbo" / "kernels"
+    for path in (
+        min(package.rglob("*.cpp")),
+        min(kernels.rglob("*.cu")),
+        min(kernels.rglob("manifest.yaml")),
+    ):
         name = path.relative_to(ROOT).as_posix()
         assert select([name], ROOT, {name: path.read_text()}) == [FULL], name

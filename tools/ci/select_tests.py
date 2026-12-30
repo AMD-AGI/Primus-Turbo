@@ -15,14 +15,12 @@ define, and so on up to the tests. Only words are compared, which selects too mu
 
   * Python imports are read from the source text, those in strings and child-process code included. A package
     that only re-exports (``FACADES``) stands for the modules that define what is taken from it.
-  * C++ names reach the declarations of the files compiled together with theirs, and end at the operators and the
-    submodules of ``primus_turbo.pytorch._C``, which go on in the Python code that mentions them.
   * A changed statement that defines nothing (``sys.path.insert(...)``) selects all tests that import its file.
   * Tests that read source files, or use a re-exporting package as a value, always run.
   * Not followed: calls through a registry (``for t in tuners: t.clear()``) and what loading ``FACADES`` sets off.
   * The whole suite runs for a change of the build, of how CI runs the tests, of a hook or an autouse fixture, of
-    C++ that leads to no operator, of a file of the package that is neither Python nor in csrc/ (the native
-    sources and manifests of the Kernel Cells and components), and after any error. The reasons go to stderr.
+    a file of the package that is not Python (the native sources: the extensions' C++, the Kernel Cells' and the
+    components', and the manifests), and after any error. The reasons go to stderr.
 """
 
 import ast
@@ -47,10 +45,6 @@ FACADES = """
 """.split()
 NOT_SOURCES = {"_C", "_build_info", "_version"}  # built or generated
 EVERYTHING = "everything"  # the dependency of a test that always runs
-EXTENSION = "primus_turbo.pytorch._C"  # as a file: its names are the operators and the submodules
-JAX = "primus_turbo.jax._C"
-CPP = re.compile(r"csrc/.*\.(h|hpp|cuh|cu|cc|cpp)")
-CODE = re.compile(rf"{CPP.pattern}|(?!csrc/).*\.py")
 WHOLE = "<all of it>"  # the name of a statement that defines none: every importer of the file depends on it
 READS_SOURCE = r"""\bgetsource\(|__file__\)\.read_text\(|/ "primus_turbo"|join\([^()]*"primus_turbo\""""
 WORD = r"[A-Za-z_]\w*"
@@ -59,10 +53,9 @@ WORD = r"[A-Za-z_]\w*"
 class Unit:
     """A top-level statement: the names it defines or changes, and the words it mentions."""
 
-    def __init__(self, source, sets, words=()):
-        self.source, self.sets, self.words = source, set(sets), set(words)
-        self.is_code = self.is_call = False  # C++: a function or class; a macro call
-        self.nodes = [] if isinstance(source, str) else _walk(source)
+    def __init__(self, source, sets):
+        self.source, self.sets, self.words = source, set(sets), set()
+        self.nodes = _walk(source)
         for node in self.nodes:
             if isinstance(node, (ast.Name, ast.Attribute, ast.arg)):  # an argument may be a fixture
                 self.words.add(getattr(node, "id", None) or getattr(node, "attr", None) or node.arg)
@@ -75,7 +68,7 @@ class Unit:
 
     def __str__(self):
         """What to compare: the statement without comments, layout and docstrings."""
-        return self.source if not self.nodes else f"{sorted(map(str, self.sets))} {_dump(self.source)}"
+        return f"{sorted(map(str, self.sets))} {_dump(self.source)}"
 
 
 def python_units(text):
@@ -126,54 +119,6 @@ def python_units(text):
     return units
 
 
-LITERAL = r""""(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])'"""
-KEYWORDS = r"\b(auto|bool|char|class|const|constexpr|double|enum|extern|float|half|inline|int|long|namespace"
-KEYWORDS += r"|short|signed|static|struct|template|typedef|typename|union|unsigned|using|void|size_t|u?int\d+_t|__[a-z_]+__)\b"
-
-
-def cpp_units(text):
-    """The top-level declarations, which clang-format starts in the first column, and the registrations."""
-    text = re.sub(rf"//[^\n]*|/\*.*?\*/|({LITERAL})", lambda m: m[1] or " ", text, flags=re.S)
-    text = re.sub(r"\\\n|^\s*#\s*(include|pragma|undef).*|^using namespace.*", " ", text, flags=re.M)
-    conditions = re.findall(r"^\s*#\s*(?:if|el).*", text, re.M)
-    units = [Unit(line, {WHOLE}, re.findall(WORD, line)) for line in conditions]
-    opening = r'^(inline )?namespace\b[^;{]*\{|^extern "C" \{|^(TORCH_\w+|PYBIND11_MODULE)\(.*\{$'
-    text = re.sub(rf"^\s*#(?!\s*define).*|{opening}", ";", text, flags=re.M)
-    text = re.sub(r"^\s*(#.*)", r"\1;", text, flags=re.M)
-    submodules = dict(re.findall(r'(\w+)\s*=\s*\w+\.def_submodule\(\s*"(\w+)', text))
-    start = r"^[^\s};]|^    (?:m|\w+_module)\.|^    auto \w+_module |^    pybind11::class_"
-    pieces = [""]
-    for piece in re.split(rf"(?<=[;}})])\s*\n\s*?(?={start})", text, flags=re.M):
-        inside = pieces[-1].count("{") > pieces[-1].count("}")  # "private:", or a macro in a function
-        pieces[-1:] = [f"{pieces[-1]} {piece}"] if inside else [pieces[-1], piece]
-    pieces = [" ".join(piece.split()) for piece in pieces if not re.match(r"[;\s}]*$|static_assert", piece)]
-    return units + [cpp_unit(piece, submodules) for piece in pieces]
-
-
-def cpp_unit(text, submodules):
-    code = re.sub(rf"__launch_bounds__\([^()]*\)|__attribute__\(\(.*?\)\)|{LITERAL}|{KEYWORDS}", " ", text)
-    unit = Unit(text, (), re.findall(WORD, code))
-    operators = set(re.findall(r'\bm\.(?:def|impl|def_submodule)\(\s*"(\w+)', text))
-    operators |= {submodules[word] for word in unit.words & set(submodules)}
-    while re.search(r"<[^<>]*>", code):  # template parameters and arguments
-        code = re.sub(r"<[^<>]*>", " ", code)
-    head = re.split(r"[{;=]| : ", code)[0]
-    function = re.search(r"([\w:~]+) *\(", head)
-    if operators:
-        unit.sets = {(EXTENSION, op) for op in operators}
-    elif text.startswith("#"):
-        unit.sets = set(re.findall(r"^#\s*define\s+(\w+)", text)) or {WHOLE}
-    elif re.match(r"\w+\(", text):  # of a macro, to define something
-        unit.sets, unit.is_call = {WHOLE}, True
-    elif re.match(r"(typedef|enum)\b", text):
-        unit.sets = set(unit.words)
-    else:  # the last word; of Class::method both
-        names = re.findall(WORD, function[1])[-2:] if function else re.findall(WORD, head)[-1:]
-        unit.sets = set(names) or {WHOLE}
-        unit.is_code = bool(function or re.search(r"^[^={]*\b(struct|class)\b", text))
-    return unit
-
-
 class Graph:
     """Who imports and who mentions what. A changed file is in it with both its versions."""
 
@@ -201,7 +146,7 @@ class Graph:
         seen, todo = set(), [*self.tests, *facades, *conftests]
         while todo:
             file = todo.pop()
-            if file not in seen and file not in (EVERYTHING, EXTENSION):
+            if file not in seen and file != EVERYTHING:
                 seen.add(file)
                 self.index(file)
                 for dep in self.imports(file):
@@ -212,35 +157,11 @@ class Graph:
         for file in conftests:  # the tests below use its fixtures
             self.importers[file] = {f for f in seen if f.startswith(file[: -len("conftest.py")])}
         self.always = self.dependents(EVERYTHING) & self.tests
-        self.near = {}  # C++ file -> the files compiled together with it
-        if any(map(CPP.fullmatch, old)):
-            self.add_cpp()
 
     def index(self, file):
         for unit in (u for units in self.units(file) for u in units):
             for word in unit.words:
                 self.mentions.setdefault(word, []).append((file, unit))
-
-    def add_cpp(self):
-        found = {p.relative_to(self.root).as_posix() for p in (self.root / "csrc").rglob("*")} | set(self.old)
-        files = set(filter(CPP.fullmatch, found))
-        units = [(f, u) for f in files for version in self.units(f) for u in version]
-        code = {n for _, u in units if u.is_code for n in u.sets}
-        macros = {n: u.words for _, u in units if u.source.startswith("#") for n in u.sets - {WHOLE}}
-        for file, unit in units:
-            if unit.is_call:  # it defines the functions and classes the macro expands to
-                unit.sets = code & {n for word in unit.words for n in _closure(word, macros)} or {WHOLE}
-            if file.startswith("csrc/jax/"):
-                unit.sets = {(JAX, file)}
-        includes = {}
-        for file in files:
-            self.index(file)
-            names = re.findall(r'#\s*include\s*"[./]*([^"]+)"', "\n".join(self.texts(file)))
-            includes[file] = {f for f in files for name in names if f.endswith("/" + name)}
-        for file in files:
-            together = _closure(file, includes)
-            for seen in together:
-                self.near.setdefault(seen, set()).update(together)
 
     def texts(self, file):
         """The versions of a file, the new one first."""
@@ -250,7 +171,7 @@ class Graph:
         ]
 
     def units(self, file):
-        found = [(cpp_units if CPP.fullmatch(file) else python_units)(text) for text in self.texts(file)]
+        found = [python_units(text) for text in self.texts(file)]
         for unit in (u for units in found for u in units if file.endswith("conftest.py")):
             if any(getattr(n, "arg", None) == "autouse" for n in unit.nodes) or "pytest_" in str(unit.sets):
                 unit.sets = {WHOLE}  # an autouse fixture or a hook: it runs for every test
@@ -336,8 +257,6 @@ class Graph:
         if file in self.tests and re.search(READS_SOURCE, text):
             found.add(EVERYTHING)
         found.update(*(self.ops.get(op, ()) for op in re.findall(r"\bprimus_turbo(?:::|\.)(\w+)", text)))
-        if re.search(r"\bprimus_turbo_cpp_extension\b|\bprimus_turbo\.pytorch(\._C\.| import _C\b)", text):
-            found.add(EXTENSION)
         return found - {file}
 
     def dependents(self, start):
@@ -364,13 +283,9 @@ class Graph:
             return [(f, u) for f, u in self.mentions.get(name[1:], ()) if f == file]
         words = [name, *(f"{name[:i]}*" for i in range(3, len(name)))]
         found = [user for word in words for user in self.mentions.get(word, ())]
-        if file != EXTENSION:  # what sets the name again, such as @name.register_fake
-            found += [(file, u) for units in self.units(file) for u in units if name in u.sets]
-        if file in self.near:
-            near = [(f, u) for f, u in found if f in self.near[file]]
-            declared = any(name in u.sets and f != file for f, u in near)  # else its header is not included
-            return near + [(f, u) for f, u in found if not declared and name in u.sets and ".h" in f]
-        scope = self.importers.get(file, ()) if file == EXTENSION else self.dependents(file)
+        # what sets the name again, such as @name.register_fake
+        found += [(file, u) for units in self.units(file) for u in units if name in u.sets]
+        scope = self.dependents(file)
         return [(f, u) for f, u in found if f in scope]
 
     def reach(self, seeds):
@@ -378,9 +293,7 @@ class Graph:
         origin, todo = dict.fromkeys(seeds), list(seeds)
         while todo:
             file, name = key = todo.pop()
-            if name == WHOLE and file in self.near:
-                found = {k for units in self.units(file) for u in units for k in _keys(file, u.sets)}
-            elif name == WHOLE:
+            if name == WHOLE:
                 found = self.dependents(file) & self.tests
             else:
                 users = self.users(file, name)
@@ -393,7 +306,7 @@ class Graph:
 
 
 def _keys(file, names):
-    return {name if isinstance(name, tuple) else (file, name) for name in names}
+    return {(file, name) for name in names}
 
 
 def _closure(start, edges):
@@ -459,15 +372,12 @@ def select(files, root, old, log=lambda line: None):
             return full(f"{name}: part of the build or of how CI runs the tests")
         if old[name] is None and not (Path(root) / name).is_file():
             return full(f"{name}: in neither version")
-        if re.match(r"(csrc|primus_turbo|tests/pytorch)/", name) and not CODE.fullmatch(name):
-            return full(f"{name}: neither Python nor a source of the extension")
+        if re.match(r"(primus_turbo|tests/pytorch)/", name) and not name.endswith(".py"):
+            return full(f"{name}: not Python")
     graph, reached = Graph(root, old), {}
     for name in files:
-        origin = graph.reach(graph.changes(name) if CODE.fullmatch(name) else ())
-        operators = {n for f, n in (k for k in origin if isinstance(k, tuple)) if f in (EXTENSION, JAX)}
-        if CPP.fullmatch(name) and origin and not operators:
-            return full(f"{name}: leads to no operator")
-        log(f"{name}: {len(graph.tests & set(origin))} test files {' '.join(sorted(operators))}")
+        origin = graph.reach(graph.changes(name) if name.endswith(".py") else ())
+        log(f"{name}: {len(graph.tests & set(origin))} test files")
         reached = {**origin, **reached}
     for test in sorted(graph.tests & set(reached)):
         trail, key = [], reached[test]
