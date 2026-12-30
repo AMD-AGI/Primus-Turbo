@@ -23,7 +23,8 @@ contract: >-
   2, 4, 8 or 16; sq a multiple of 64 and sk of 32; q and k each at most 1 GiB. Both enqueue on torch's current
   stream of q's GPU and do not synchronize; the backward runs its dQ chain on a side stream of its own that it
   joins before returning. The first call of a new configuration compiles with FlyDSL (seconds); compiled
-  launchers are kept per process. Raises ValueError, launching nothing, for another dtype, rank or head dim,
+  launchers are kept per process, keyed by device; calls on more than one GPU in one process are untested (on
+  gfx950 a FlyDSL kernel compiled on one GPU did not launch on another). Raises ValueError, launching nothing, for another dtype, rank or head dim,
   shapes that do not agree, tensors not on one GPU, a head ratio, sequence length or size outside the rules
   above, causal with sq > sk, a window without causal, a softmax_scale that is not a number, an out or lse not
   of fwd's shape; ImportError when the installed flydsl is outside the kernels' requirement (>=0.3.4.1,
