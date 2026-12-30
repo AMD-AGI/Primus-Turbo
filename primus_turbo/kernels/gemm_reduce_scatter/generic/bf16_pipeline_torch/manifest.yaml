@@ -1,0 +1,65 @@
+operator: gemm_reduce_scatter
+arch: generic
+archs: [gfx942, gfx950]
+backend: torch
+precision: [bf16, fp16]
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {m: [2, 16384], n: [1, 32768], k: [1, 32768], ranks: [2, 4]}
+contract: >-
+  Stateful, three calls. context(group, *, comm_streams=None, gemm_streams=1) -> ctx: collective over a
+  torch.distributed process group of 2 to 4 ranks, one GPU each (the current device); creates streams only
+  (comm: one per rank by default; gemm 1: the caller's current stream). run(ctx, a, b, out, *, layout="NT",
+  reduce_op="sum", num_splits=2, sdma=False) -> None, issued by every rank of the group in the same order
+  with the same shapes: out [m, n] = rows [rank * m, (rank + 1) * m) of the sum (reduce_op "sum") or mean
+  ("avg") over the R ranks of a @ op(b), a [R * m, k] and b [n, k] with layout NT (op(b) = b.T) or [k, n]
+  with NN, both this rank's; a, b, out of one dtype, bfloat16 or float16, on the context's GPU; a and b
+  any positive strides, out contiguous, preallocated, every element overwritten. The partial products are
+  torch.mm on num_splits (1 to 8) row chunks, rounded to the dtype, scattered with hipMemcpyAsync
+  (sdma: hipMemcpyDeviceToDeviceNoCU) into the symmetric buffer and summed in fp32 by a Triton kernel on
+  the current stream; m is a multiple of num_splits, R * m * n below 2^31. The work is enqueued after what
+  is on torch's current stream and the current stream waits for all of it; the first call of a larger
+  shape grows the context's symmetric workspace (HIP IPC memory, collective, not under graph capture).
+  ctx.release(): collective, synchronizes the device, frees the workspace once every rank has closed its
+  mappings; the context then refuses calls. Raises ValueError, enqueuing nothing, for another layout,
+  reduce_op, dtype or mix of dtypes, out not contiguous, a stride below 1, tensors that are not 2-D or not
+  on the context's GPU, shapes that do not agree, rows of a not a multiple of R, m not a multiple of
+  num_splits, num_splits outside [1, 8], a group of one rank, R * m * n at or above 2^31, and a context
+  released or not of this Cell. No CUDA graph capture claimed.
+entry:
+  context: src/entry.py:context
+  run: src/entry.py:run
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  Async TP's GEMM + reduce-scatter, "pipeline" method: num_splits row chunks gathered from every rank's
+  block (index_select), torch.mm into local buffers, hipMemcpyAsync of each rank's piece into its slot of the
+  peers' symmetric buffers on the comm streams, a barrier, a Triton reduce of this rank's slots. Generic:
+  torch, triton and the HIP runtime only; validated on gfx942 and gfx950 with 2, 3 and 4 ranks.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/pytorch/ops/async_tp.py
+    - primus_turbo/pytorch/kernels/async_tp/gemm_rs_impl.py
+    - primus_turbo/triton/reduce/reduce_kernel.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+  changes: >-
+    fused_matmul_reduce_scatter with comm_method "pipeline" on a 2-D a scattered along its rows; the device
+    work, streams and copies of _pipeline_matmul_scatter_out_impl are unchanged, but the reduce runs on the
+    caller's current stream (main ran it on the stream left in a loop variable, the last gemm stream, which
+    the current stream does not wait for and which does not wait for the barrier when it is another stream).
+    The process-wide caches of main (the group's symmetric workspace, local buffers, events, row indices)
+    are fields of the context, which the caller creates and releases. Checks raise ValueError and refuse
+    what main computes wrong: m not a multiple of num_splits (main drops rows) and out dtypes other than the
+    operands' (main sizes the workspace by the operands' dtype and calls mm.out into another dtype). Not
+    taken: the output copy of the whole scatter buffer, scatter_dim other than the rows of a 2-D a.
+    The HIP runtime is the one torch links to (src/hip_runtime.py find_hip_runtime_library): main loads
+    libamdhip64.so by name, which with the ROCm SDK wheels is a second copy of the runtime beside torch's; that copy
+    is handed torch's streams and memory, and its copies between torch tensors take a slow synchronous path
+    (main's all-gather GEMM at 4096 x 10240 x 8192 on 2 x gfx942: 1.65 s per call, the Cell 2.7 ms).
