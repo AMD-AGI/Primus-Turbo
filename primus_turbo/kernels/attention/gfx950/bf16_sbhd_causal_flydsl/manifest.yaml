@@ -14,7 +14,8 @@ contract: >-
   k and v [sk, b, hk, d], contiguous torch bfloat16 on one gfx950 GPU, d (= dqk = dv) 64 or 128; out [sq, b,
   hq, d] bfloat16 is new and contiguous; lse [b * sq, hq] float32 (batch-major) is the natural-log softmax
   normalizer, including the sink. Query i attends keys j with i + sk - sq - W <= j <= i + sk - sq, W the left
-  window (window_size (W, 0) or (W, -1), W >= 64; (-1, -1) or (-1, 0) is none). softmax_scale is 1/sqrt(d),
+  window (window_size (W, 0) or (W, -1), W >= 64, and sk - sq a multiple of 64 unless W >= sk - 1; (-1, -1) or
+  (-1, 0) is none). softmax_scale is 1/sqrt(d),
   compiled into the kernel: None or that value. sink, when given, is a float32 [hq] logit per q head added to
   every row's softmax denominator. bwd(dout, q, k, v, out, lse, softmax_scale=None, causal=True,
   window_size=(-1, -1), sink=None, deterministic=False) -> (dq, dk, dv), plus dsink [hq] float32 with a sink:
@@ -24,12 +25,13 @@ contract: >-
   deterministic takes a split-K dQ that is bitwise reproducible; otherwise dQ may be summed with fp32 atomics,
   except at hq / hk 128, which always takes the split-K path (main's a16 path returns a wrong dV there).
   hq / hk is a power of two up to 256, hq * d a multiple of 128 (d 64 needs an even hq), sq <= sk. Both enqueue
-  on torch's current stream of q's GPU and do not synchronize; the backward may also run work on a side stream
+  on torch's current stream of q's GPU and do not synchronize. All calls of a process run on one GPU, that of
+  its first call (the compiled kernels launch only there); the backward may also run work on a side stream
   of its own that it joins before returning. The first call of a new configuration compiles with FlyDSL and
   Triton (seconds); compiled launchers, backward plans and some workspaces are kept per process. Raises
   ValueError, launching nothing, for another dtype, rank or head dim, shapes that do not agree, tensors that
-  are not contiguous (q, k, v, out) or not on one GPU, causal=False, a right window, a left window under 64, a
-  softmax_scale other than 1/sqrt(d), a sink that is not float32 [hq], an lse of another shape or dtype, a
+  are not contiguous (q, k, v, out) or not on one GPU, causal=False, a right window, a left window under 64 or
+  off the sk - sq grid above, a call on another GPU than the process's first, a softmax_scale other than 1/sqrt(d), a sink that is not float32 [hq], an lse of another shape or dtype, a
   head ratio or hq * d outside the rule above, sq > sk, and shapes outside the declared ranges. No dropout,
   bias, ALiBi, returned softmax or varlen. Written and validated for gfx950 (MI355X).
 entry:
@@ -69,7 +71,7 @@ provenance:
     gemm_helper_stock.py. The FLUX and MLPerf forks that main selects by environment are not part of this Cell.
     src/entry.py is the SBHD part of attention_flydsl_impl.py without the torch custom ops, with the gate of
     attention_impl.py (_flydsl_common_ok, _gqa_group_ok, _sink_ok, _MIN_FLYDSL_WINDOW) and the impl's asserts
-    as ValueError, the declared ranges and sq <= sk added, hq / hk 128 sent to the split-K backward, and the
+    as ValueError, the declared ranges, sq <= sk, the window offset rule and one GPU per process added, hq / hk 128 sent to the split-K backward, and the
     device of q made current for the call
   license: Apache-2.0
   license_file: LICENSE
