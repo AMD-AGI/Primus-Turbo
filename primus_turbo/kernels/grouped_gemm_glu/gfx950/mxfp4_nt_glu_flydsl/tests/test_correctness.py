@@ -39,13 +39,13 @@ E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3
 G, M, I, K = entry.G_MAX, entry.M_MAX, entry.I_MAX, entry.K_MAX
 
 # (g, m, i, k, form): form names what differs from silu, no clamp, round to nearest, scale_rounding 0, ragged groups.
-# glu needs k / 128 odd (and not 3), so its upper ends of k are 16256 and 8064.
+# glu needs k / 128 odd and at least 7, so its ends of k are 896 and 16256.
 SHAPES = [
-    (1, 1, 32, 128, {}),  # the lower ends
+    (1, 1, 32, 896, {}),  # the lower ends (k / 128 odd from 7)
     (4, 2048, 512, 1152, {}),
     (3, 1536, 352, 1152, {"act": "gelu", "clamp": 1.0, "row_sr": True, "col_sr": True}),  # i not of 128
     (8, 5000, 2880, 2944, {"split": "empty", "rnd": 1}),  # gpt-oss-120B
-    (5, 3000, 576, 640, {"split": "unfilled", "rnd": 2, "clamp": 2.0, "col_sr": True}),
+    (5, 3000, 576, 1408, {"split": "unfilled", "rnd": 2, "clamp": 2.0, "col_sr": True}),
     (G, 32768, 256, 896, {"act": "gelu"}),  # the upper end of g
     (1, 1000, I, 16256, {}),  # of i and k
     (2, M, 256, 8064, {}),  # of m
@@ -201,7 +201,11 @@ def _quantized(name, values, scales, ref):
     sc = torch.exp2(scales.double() - 127)
     got = values * sc
     e = torch.floor(torch.log2((ref.abs() / sc).clamp_min(1e-300))).clamp_min(0)  # E2M1: 1 mantissa bit from 1
-    bound = torch.exp2(e - 1) * sc + 2**-8 * ref.abs()
+    pad = (-ref.shape[1]) % 32
+    block = torch.nn.functional.pad(ref.abs(), (0, pad)).view(ref.shape[0], -1, 32).amax(-1)
+    block = block.repeat_interleave(32, dim=1)[:, : ref.shape[1]]
+    # the bfloat16 roundings of the values a rotated element mixes are relative to the block, not to the element
+    bound = torch.exp2(e - 1) * sc + 2**-8 * ref.abs() + 2**-7 * block
     worst = float(((got - ref).abs() / bound).max()) if ref.numel() else 0.0
     assert worst <= 1.0, f"{name}: off by {worst:.3g} of the bound"
 
@@ -278,7 +282,7 @@ def test_refusals():
     _refused(entry.run, *ops, sr_seed=1 << 31)
     _refused(entry.run, *ops, scale_rounding=3)
     _refused(entry.run, *ops, row_sr=1)
-    for i, k in ((16, 1152), (64, 1024), (64, 384), (64, 1120)):  # i of 16; k / 128 even, 3 or not whole
+    for i, k in ((16, 1152), (64, 1024), (64, 128), (64, 384), (64, 640), (64, 1120)):  # i of 16; k / 128 even, below 7, not whole
         bad = Case(1, 64, i, k, {}, "glu", 4)
         _refused(entry.run, bad.a, bad.a_scale, bad.b, bad.b_scale, bad.probs, bad.group_offs, bad.intermediate,
                  bad.row, bad.row_scale, bad.col, bad.col_scale)

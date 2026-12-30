@@ -25,6 +25,7 @@ from .glu_kernel import (
 _FP4 = (torch.float4_e2m1fn_x2, torch.uint8)
 _E8M0 = (torch.float8_e8m0fnu, torch.uint8)
 COL_PAD = 256  # a group's columns in the col-wise copies
+MIN_K_LOOP = 4  # K iterations the fused epilogue needs (k / 256 + 1 with the trailing 128 block)
 # The claimed range (manifest shapes); what is outside was not run.
 G_MAX, M_MAX, I_MAX, K_MAX = 256, 262144, 16384, 16384
 
@@ -57,14 +58,16 @@ def _check(name, a, a_scale, b, b_scale, probs, group_offs, intermediate, copies
     if not (1 <= g <= G_MAX and 1 <= m <= M_MAX and 1 <= i <= I_MAX and k <= K_MAX):
         raise ValueError(
             f"{name}: (g, m, i, k) = {(g, m, i, k)} is outside the claimed range g [1, {G_MAX}], m [1, {M_MAX}], "
-            f"i [32, {I_MAX}], k [128, {K_MAX}]"
+            f"i [32, {I_MAX}], k [896, {K_MAX}]"
         )
     if intermediate.dtype != torch.bfloat16 or tuple(intermediate.shape) != (m, 2 * i):
         raise ValueError(
             f"{name}: intermediate is bfloat16 [{m}, {2 * i}], got {intermediate.dtype} {tuple(intermediate.shape)}"
         )
-    if not glu_epi_quant_supported(k, i, intermediate.dtype):
-        want = "k a multiple of 128 with k / 128 odd and not 3, and i of 32"
+    # main's glu_epi_quant_supported also passes k = 128 and 640, for which the kernel's in-mainloop store slot does
+    # not exist (its _CSTORE needs k // 256 + 1 >= 4) and its compile asserts: refused here as well
+    if not glu_epi_quant_supported(k, i, intermediate.dtype) or k // 256 + 1 < MIN_K_LOOP:
+        want = "k a multiple of 128 with k / 128 odd, from 896, and i of 32"
         raise ValueError(f"{name}: the fused epilogue needs {want}, got k={k} i={i}")
     if probs.dtype != torch.float32 or tuple(probs.shape) != (m,):
         raise ValueError(f"{name}: probs is float32 [{m}], got {probs.dtype} {tuple(probs.shape)}")

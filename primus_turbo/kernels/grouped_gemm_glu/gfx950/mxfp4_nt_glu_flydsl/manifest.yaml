@@ -6,7 +6,7 @@ frameworks: [pytorch]
 abi: python
 layout: NT
 shapes:
-  - {g: [1, 256], m: [1, 262144], i: [32, 16384], k: [128, 16256]}
+  - {g: [1, 256], m: [1, 262144], i: [32, 16384], k: [896, 16256]}
 contract: >-
   run(a, a_scale, b, b_scale, probs, group_offs, intermediate, act_row, act_row_scale, act_col, act_col_scale, *,
   activation="silu", clamp_limit=None, row_sr=False, col_sr=False, sr_seed=0, scale_rounding=0) -> None, the fc1
@@ -16,8 +16,9 @@ contract: >-
   [m, ceil128(i) / 2] with act_row_scale [m, ceil128(i) / 32], and act_col [i, m_col / 2] with act_col_scale
   [i, m_col / 32], the transpose after the 16-point Hadamard rotation (H16 / 4) of every 16 consecutive rows, group j
   at the columns that start at the sum of the earlier lengths rounded up to 256, a group's columns up to that multiple
-  written as zeros. k is a multiple of 128 with k / 128 odd and not 3 (main's fused epilogue needs a free store slot);
-  i a multiple of 32.
+  written as zeros. k is a multiple of 128 with k / 128 odd, from 896 (main's fused epilogue needs the in-mainloop
+  store slot of a trailing 128 block and at least 4 K iterations; main's own check also lets k = 128 and 640 through,
+  whose compile then asserts); i a multiple of 32.
   a [m, k / 2] and b are float4_e2m1fn_x2 (or their bytes), the first element of a pair in the low nibble; the scales
   float8_e8m0fnu (or bytes), one per row and 32 elements of k; the copies the same, each value rounded from its
   bfloat16 value. row_sr / col_sr round that copy stochastically, seeded by sr_seed (an int32; main draws it from the
