@@ -417,6 +417,29 @@ def test_rel_bias(heads, seqlens, rel_extent, window_left):
     )  # fmt: skip
 
 
+def test_rel_bias_without_a_mask():
+    """rel_bias and its gradient over every key (no mask): FlyDSL's hook in the backward without the
+    causal / local path."""
+    seqlens = (300, 129, 64)
+    cu = _cu(seqlens)
+    T, Hq, Hk, D, RE, m = cu[-1].item(), 8, 2, 64, 160, 300
+    q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 41), (Hk, 42), (Hk, 43)))
+    rel = _randn(T, Hq, RE, dtype=torch.float32, seed=44) * 0.5
+    starts = cu[:-1].long()
+
+    def score_fn(rel_leaf):
+        def fn(s, b, h, qi, ki):
+            row, hh, rd = torch.broadcast_tensors(starts[b] + qi, h, qi - ki)
+            bias = rel_leaf[row.clamp(max=T - 1), hh, rd.clamp(0, RE - 1)]
+            return torch.where((rd >= 0) & (rd < RE), s + bias, s)
+
+        return fn
+
+    run_case(
+        q, k, v, scale=D**-0.5, score_mod=("rel_bias", rel), score_fn=score_fn,
+        cu_q=cu, cu_k=cu, max_q=m, max_k=m, rel=rel,
+    )  # fmt: skip
+
 def test_rel_bias_without_its_gradient():
     seqlens = (256, 96)
     cu = _cu(seqlens)
