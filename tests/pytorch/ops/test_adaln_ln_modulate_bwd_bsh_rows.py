@@ -12,13 +12,10 @@ import torch
 
 pytest.importorskip("triton")
 import primus_turbo.pytorch.ops.adaln_bsh as M  # noqa: E402
-from primus_turbo.pytorch.core.utils import is_gfx950  # noqa: E402
 
-# supported on gfx950 only (docs/supported_ops.md): the gfx942 CI job builds the package but does not run these
-pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and is_gfx950()),
-    reason="the row-chunked adaLN backward is supported on gfx950 only",
-)
+# a Triton kernel with no gfx950-only instruction: it runs on any GPU, the gfx942 CI job included (docs/supported_ops.md
+# keeps "—" for gfx942 until that job has run it)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 EPS = 1e-6
 
 
