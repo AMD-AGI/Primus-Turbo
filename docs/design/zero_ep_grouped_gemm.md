@@ -335,6 +335,49 @@ replay 复用 dispatch 的 routing、tile 表和逆映射，不需要再走 rout
 - 单算子：融合 vs "ZeroEP（提前 post）+ Turbo grouped GEMM" vs MegaMoE gfx1250 的同名算子 vs GEMM alone；
 - 一个 MoE 层的 forward + backward（两个 micro-batch），按 iteration rules 的要求，收益要在真实训练步上成立。
 
+### 8.1 实测：ZeroMoE vs MegaMoE（M4 之后）
+
+ZeroMoE 指本文两个融合算子加中间的 SwiGLU × probs（激活由调用方给）；MegaMoE 指 `fused_mega_moe`（BF16，gfx1250
+kernel，激活是它自带的融合 kernel）。4× MI455X，EP4，H = 7168，F = 2048，top-8，ZeroMoE 在
+`optimize/zero_ep_grouped_gemm_gfx1250` 的 67b1c716。三条路径在同一个进程里用同一份权重和路由，每轮轮流跑（抵消功耗墙下
+的时钟漂移），每次迭代取各 rank 最大值，7 轮 × 20 次取中位数，每次迭代换 4 套路由里的下一套；各轮中位数的标准差
+20–150 µs。两条 ZeroMoE 路径只差激活：eager 是 PyTorch 写的 `silu(gate) * up * probs`（多个逐元素 kernel，M4
+的打分用的就是它），融合是 `turbo.ops.swiglu_with_probs`（forward、backward 各一个 kernel）。MegaMoE 的时间里含它
+自己的融合激活，对等的比较是"融合"那一列。三条路径的 y 和四个梯度互相的相对误差约 5e-3。
+
+E = 256，M4 的路由（单位 ms，forward / forward + backward；比值是 forward + backward 对 MegaMoE，eager / 融合）：
+
+| T，路由 | MegaMoE | ZeroMoE，eager 激活 | ZeroMoE，融合激活 | 比值 |
+| --- | ---: | ---: | ---: | ---: |
+| 2048，uniform | 1.75 / 4.58 | 1.32 / 4.02 | 1.24 / 3.64 | 0.878 / 0.795 |
+| 2048，router | 1.70 / 4.42 | 1.24 / 3.86 | 1.17 / 3.51 | 0.872 / 0.793 |
+| 2048，hot | 1.62 / 4.45 | 1.28 / 4.27 | 1.19 / 3.72 | 0.960 / 0.836 |
+| 4096，uniform | 2.62 / 7.06 | 2.16 / 6.36 | 1.98 / 5.75 | 0.902 / 0.814 |
+| 4096，router | 2.50 / 6.70 | 2.01 / 6.05 | 1.86 / 5.43 | 0.904 / 0.811 |
+| 4096，hot | 2.62 / 7.39 | 2.31 / 7.17 | 2.09 / 6.33 | 0.971 / 0.858 |
+| 8192，uniform | 4.43 / 11.95 | 3.93 / 11.30 | 3.56 / 10.03 | 0.946 / 0.839 |
+| 8192，router | 4.05 / 11.05 | 3.62 / 10.67 | 3.29 / 9.42 | 0.966 / 0.852 |
+| 8192，hot | 4.72 / 13.22 | 4.36 / 13.17 | 3.97 / 11.53 | 0.996 / 0.872 |
+
+MegaMoE 基准的路由（`bench_mega_moe_gfx1250.py`：random 是 N(0, 1) logits 的 softmax top-k，skew 是 rank 0 的
+expert 的 logits 加 1），ZeroMoE 的 staging 按最坏情况分配；最后一列是 `docs/design/mega_moe.md` 里 MegaMoE 的
+forward + backward（68821ec6，另一个会话）：
+
+| E，T，路由 | MegaMoE | ZeroMoE，eager 激活 | ZeroMoE，融合激活 | 比值 | MegaMoE 文档 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128，4096，random | 2.35 / 6.20 | 2.03 / 5.86 | 1.84 / 5.16 | 0.946 / 0.832 | 6.69 |
+| 128，8192，random | 4.08 / 11.06 | 3.76 / 10.76 | 3.38 / 9.48 | 0.973 / 0.858 | 11.78 |
+| 128，8192，skew | 9.19 / 26.29 | 9.37 / 26.95 | 8.40 / 23.51 | 1.025 / 0.894 | 27.85 |
+| 256，8192，random | 4.46 / 12.08 | 3.96 / 11.38 | 3.57 / 10.11 | 0.942 / 0.837 | |
+| 256，8192，skew | 10.48 / 29.66 | 10.40 / 29.99 | 9.36 / 26.03 | 1.011 / 0.878 | |
+
+- 融合激活下 ZeroMoE 在全部 14 个测点都更快：forward + backward 0.79–0.89×，第一张表的 geomean 0.83×。
+- eager 激活下第一张表的 geomean 0.93×，只有 skew 慢 1–2.5%：eager 激活的开销随最忙 rank 收到的行数增长（E = 128，
+  T = 8192 的 forward + backward 里，eager 比融合多 1.3 ms（random）和 3.4 ms（skew））。
+- 差距主要在 forward：eager 激活下第一张表快 8–27%，T 越小越多；skew 下相差在 ±2% 内。backward 基本持平，eager
+  激活下 hot / skew 慢 2–6%，换成融合激活后全部更快。
+- 同一会话的 MegaMoE 比文档的数字低 6–7%；不同会话之间只看比值。
+
 ## 9. 里程碑
 
 | 阶段 | 内容 | 交付 |
