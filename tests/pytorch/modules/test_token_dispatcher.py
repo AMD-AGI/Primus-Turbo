@@ -6,8 +6,10 @@
 
 import os
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.distributed as dist
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
@@ -20,6 +22,7 @@ from torch.testing._internal.common_utils import (
 import primus_turbo.common.envs as envs
 import primus_turbo.pytorch as turbo
 from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.deep_ep.utils import DeferredRecvCounts
 from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
     set_buffer_global_config,
 )
@@ -327,10 +330,7 @@ class TestTokenDispatcher(MultiProcContinuousTest):
     @parametrize("backend", _get_backends())
     @parametrize("permute_max_token_num", [0, NUM_TOKENS * 8 * ROUTER_TOPK])
     @parametrize("permute_backend", ["TURBO", "TRITON"])
-    @parametrize("pad_multiple", [0, 32])
-    def test_worst_tokens(self, backend, permute_max_token_num, permute_backend, pad_multiple):
-        if pad_multiple and permute_backend != "TURBO":
-            self.skipTest("padding needs the TURBO permute")
+    def test_worst_tokens(self, backend, permute_max_token_num, permute_backend):
         self._bind_device()
         with _patch_env({"PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND": backend}):
             _run_dispatch_combine(
@@ -340,7 +340,6 @@ class TestTokenDispatcher(MultiProcContinuousTest):
                 deepep_num_worst_tokens=NUM_TOKENS * 8,
                 permute_max_token_num=permute_max_token_num,
                 permute_backend=BackendType[permute_backend],
-                pad_multiple=pad_multiple,
             )
 
     # ------------------------------------------------------------------
@@ -544,6 +543,42 @@ class TestTokenDispatcherCudaGraph(MultiProcContinuousTest):
             g.replay()
             torch.cuda.synchronize()
             assert restored is not None, "CUDA graph replay should produce output"
+
+
+@pytest.mark.gfx1250
+@pytest.mark.parametrize("pad_multiple", [0, 32])
+@pytest.mark.parametrize("deepep_use_cuda_num_tokens_per_expert", [False, True])
+def test_post_dispatch_waited_counts(monkeypatch, pad_multiple, deepep_use_cuda_num_tokens_per_expert):
+    """A worst-case dispatch's waited per-expert counts (``DeferredRecvCounts``): each rounded up to ``pad_multiple``,
+    their sum the permute's row count, and with host counts they are the returned ``tokens_per_expert``."""
+    counts = [3, 0, 40, 32, 65]
+    permute_kwargs = {}
+    device_counts = torch.zeros(len(counts), dtype=torch.int64)
+
+    def moe_permute(tokens, **kwargs):
+        permute_kwargs.update(kwargs)
+        return tokens, None, device_counts, None, None, kwargs["probs"]
+
+    monkeypatch.setattr(turbo.ops, "moe_permute", moe_permute)
+    dispatcher = object.__new__(turbo.modules.DeepEPTokenDispatcher)
+    dispatcher.tokens_per_expert = DeferredRecvCounts(
+        torch.tensor(counts), SimpleNamespace(synchronize=lambda: None)
+    )
+    dispatcher.dispatched_indices = None
+    dispatcher.num_local_experts, dispatcher.router_topk = len(counts), 2
+    dispatcher.pad_multiple, dispatcher.permute_max_token_num = pad_multiple, 0
+    dispatcher.permute_backend = BackendType.TURBO
+    dispatcher.deepep_use_cuda_num_tokens_per_expert = deepep_use_cuda_num_tokens_per_expert
+
+    _, tokens_per_expert, _ = dispatcher._post_dispatch(torch.zeros(8, 4), torch.zeros(8, 2))
+
+    m = max(pad_multiple, 1)
+    padded = [(c + m - 1) // m * m for c in counts]
+    assert permute_kwargs["num_permuted_tokens"] == sum(padded)
+    if deepep_use_cuda_num_tokens_per_expert:
+        assert tokens_per_expert is device_counts
+    else:
+        assert tokens_per_expert.dtype == torch.int64 and tokens_per_expert.tolist() == padded
 
 
 if __name__ == "__main__":
