@@ -73,7 +73,18 @@ __all__ = [
 def forget_cells() -> None:
     """Forget what this process has read of the Cells (their manifests, whether each loads, what each takes) and the
     choices made from it: for a process whose Cells change under it, as in tests."""
-    for cached in (_cell, _kind, _lacks, _load, _entry, _of_backend, _supported, _taken_above, _technologies):
+    for cached in (
+        _cell,
+        _kind,
+        _lacks,
+        _load,
+        _entry,
+        _of_backend,
+        _supported,
+        _taken_above,
+        _takes,
+        _technologies,
+    ):
         getattr(cached, "cache_clear", lambda: None)()
     AutoKernelDispatcher.clear_all_caches()
 
