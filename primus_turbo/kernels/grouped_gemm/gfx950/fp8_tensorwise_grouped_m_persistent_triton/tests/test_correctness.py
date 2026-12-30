@@ -215,7 +215,7 @@ def test_refuses_what_it_cannot_compute():
         dict(b=b[:, :-1]),
         dict(out=out[:, :-1]),
         dict(a_scale_inv=sa.double()),
-        dict(b_scale_inv=sb.repeat(2)),
+        dict(b_scale_inv=torch.cat([sb.reshape(-1), sb.reshape(-1)])),
         dict(group_offs=offs.int()),
         dict(group_offs=offs[:-1]),
         dict(out=torch.zeros((512, 600), dtype=torch.bfloat16, device=a.device).T),
