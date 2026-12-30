@@ -26,11 +26,15 @@ from primus_turbo.common.triton.gemm_host.knobs import scoped_amd_knobs
 NUM_XCDS = 8
 
 
-def get_num_cus() -> int:
-    """The CUs of the current GPU (main's ``primus_turbo.pytorch.core.utils.get_num_cus``)."""
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+@functools.lru_cache(maxsize=None)
+def _cus_of(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
 
-    return props.multi_processor_count
+
+def get_num_cus() -> int:
+    """The CUs of the current GPU: main's ``primus_turbo.pytorch.core.utils.get_num_cus``, which is cached for the
+    process; here once per GPU."""
+    return _cus_of(torch.cuda.current_device())
 
 
 @functools.lru_cache(maxsize=256)
