@@ -51,7 +51,11 @@ provenance:
     - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
   changes: >-
     fused_all_gather_matmul (comm_method "pipeline", unscaled) with one weight and a 2-D shard gathered along
-    its rows; the device work, streams and copies of _pipelined_multi_all_gather_and_consume are unchanged.
+    its rows; the device work, streams and copies of _pipelined_multi_all_gather_and_consume are unchanged but
+    for one barrier over the group (the symmetric memory's) at the start of every call, which main lacks: main
+    lets a rank that has finished a call copy the next call's rows into a peer's bank while that peer's GEMMs
+    still read the previous ones (wrong rows in back-to-back calls of ranks that drift apart, tests/_worker.py
+    --stress); the piece flags start 256 bytes into the signal pad, after the barrier's slots.
     The process-wide caches of main (the group's symmetric workspace, bank views, split indices, comm event)
     are fields of the context, which the caller creates and releases; main's own symmetric workspace per
     group (get_symm_mem_workspace) and get_hip_runtime_lib are left out of the copies. Checks raise

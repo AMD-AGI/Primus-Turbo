@@ -32,7 +32,8 @@ def test_ranks(ranks):
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
     if arch not in ("gfx942", "gfx950"):
         pytest.skip(f"validated on gfx942 and gfx950, not {arch}")
-    extra = [] if ranks == GPUS else ["--quick"]  # the large shapes once, on all the GPUs
+    # the large shapes and the back-to-back calls of drifting ranks once, on all the GPUs
+    extra = ["--stress", "32"] if ranks == GPUS else ["--quick"]
     command = [sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={ranks}", WORKER]
     run = subprocess.run(command + extra, capture_output=True, text=True, timeout=3600)
     print(run.stdout[-20000:])

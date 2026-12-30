@@ -12,9 +12,11 @@ place on the copy stream. The own shard is consumed first, straight into its row
 
 Copied from primus_turbo/pytorch/kernels/async_tp/ag_gemm_impl.py of Primus-Turbo main cacd0a7a
 (``pipelined_all_gather_copy_send``, ``get_symm_shard_buf_and_chunk``, ``_pipelined_multi_all_gather_and_consume``):
-the device work, its order and its streams are unchanged. What main kept in process-wide caches (the symmetric
-workspace of the group, the bank views of a shard shape, the split indices, the comm event) is held by the Cell's
-context (``entry.Context``), and the ranks come from its group."""
+the device work, its order and its streams are unchanged but for one barrier over the group at the start of every
+call (see ``pipelined_multi_all_gather_and_consume``), which main lacks, and the piece flags, which start at
+``FLAGS_OFFSET`` of the signal pad to leave its first slots to that barrier. What main kept in process-wide caches
+(the symmetric workspace of the group, the bank views of a shard shape, the split indices, the comm event) is held by
+the Cell's context (``entry.Context``), and the ranks come from its group."""
 
 from itertools import cycle
 from typing import Callable, List
@@ -23,6 +25,9 @@ import torch
 
 from .common_ops import put_signal_rel_sys, wait_signal_acq_sys
 from .hip_runtime import hipMemcpyKindEnum
+
+# The piece flags start here in the signal pad; below it are the int32 slots of SymmetricMemory.barrier (one per rank).
+FLAGS_OFFSET = 256
 
 
 def get_cpu_split_indices(ctx, num_splits: int):
@@ -93,7 +98,7 @@ def get_symm_shard_buf_and_chunk(ctx, shard_info, p2p_workspace_size_req: int, n
     if cached is not None and not cached[0].is_destroyed:
         return cached
 
-    signal_pad_size_req = num_splits * ctx.num_ranks * 4
+    signal_pad_size_req = FLAGS_OFFSET + num_splits * ctx.num_ranks * 4
     symm_mem = ctx.workspace(p2p_workspace_size_req, signal_pad_size_req)
     local_shard_buf_chunk = [[] for _ in range(num_splits)]
     shard_buf = [[] for _ in range(symm_mem.world_size)]
@@ -151,7 +156,7 @@ def pipelined_multi_all_gather_and_consume(
     )
     shard_buf_ptrs = [[buf.data_ptr() for buf in bufs] for bufs in shard_buf]
     shard_stride = [s.nbytes // num_splits for s in shard]
-    barrier_ptrs = list(symm_mem.signal_pad_ptrs)
+    barrier_ptrs = [p + FLAGS_OFFSET for p in symm_mem.signal_pad_ptrs]
     cpu_indices = get_cpu_split_indices(ctx, num_splits)
     stream_pool = gemm_stream_pool + comm_stream_pool + copy_stream_pool
     gemm_stream_generator = cycle(gemm_stream_pool)
@@ -164,6 +169,12 @@ def pipelined_multi_all_gather_and_consume(
     ag_out_cp_info = [(ag_o.data_ptr(), ag_o.nbytes // num_splits // num_ranks) for ag_o in ag_out]
 
     current_stream = torch.cuda.current_stream()
+
+    # Every rank enters the call before any copy of it lands in a peer's bank: main lets a rank that finished the
+    # previous call copy into a peer's bank while that peer's GEMMs of the previous call still read it (wrong rows
+    # when the ranks drift apart). The barrier is the symmetric memory's (its signal pad below FLAGS_OFFSET); after it
+    # every peer has finished the previous call on its current stream, which waits for all of that call's work.
+    symm_mem.barrier()
 
     for st in stream_pool:
         st.wait_stream(current_stream)
