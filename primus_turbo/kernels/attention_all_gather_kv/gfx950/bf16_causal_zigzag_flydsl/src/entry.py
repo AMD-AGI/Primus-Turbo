@@ -209,7 +209,7 @@ def _save_plan(n, r, c, tok, device):
 
 
 def _check_ctx(ctx):
-    if not isinstance(ctx, AgkvContext) or ctx.symm is None:
+    if not isinstance(ctx, AgkvContext) or getattr(ctx, "symm", None) is None:
         _fail("ctx must be a live AgkvContext from create_context")
     if ctx.device.index != torch.cuda.current_device():
         _fail("the context belongs to another GPU")
