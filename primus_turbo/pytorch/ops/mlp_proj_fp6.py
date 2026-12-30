@@ -100,7 +100,8 @@ the consumer half of the one above (``mlp_proj_fp6_a6w4_act_{fwd,bwd}_impl``); e
 the A6W6 recipe it is the joined consumer (``mlp_proj_fp6_joined_act_{fwd,bwd}_impl``): the producer's GEMM adds no bias, so the
 ``PendingActivation`` carries ``b1`` and this op's joined pack adds it with the GELU (the call's ``b1`` stays ``None``), the
 pre-activation is read in place from the producer's output at its row stride, and ``fuse_bgrad_accum_pattern`` /
-``wgrad_overwrite`` (``w_o`` only) and a pre-quantized ``w_o`` work as in the unsplit form. A pending activation of another recipe,
+``wgrad_overwrite`` (``w_o`` only) and a pre-quantized ``w_o`` work as in the unsplit form, where ``merged_act_pack`` also has no effect (the joined pack is the one
+launch). A pending activation of another recipe,
 of another kind or with a bias the recipe does not take is refused (``core/pending_activation.py``).
 """
 
@@ -1122,8 +1123,9 @@ def mlp_proj_fp6(
             ``flydsl_hybrid`` plan with ``dgrad_format`` and ``wgrad_format`` set to ``Format.E2M1_X2``, the MXFP4
             format) and M / 256 even and at least 4; refused with an error otherwise. Under the A6W4 recipe it picks the
             launch of the ``[o | activation]`` pack for every forward: one launch for both legs (``True``) or one per leg
-            (``False``), the same bytes; never refused. With ``w_2=None`` under the A6W6 recipe it has no
-            effect.
+            (``False``), the same bytes; never refused. With ``w_2=None``
+            under the A6W6 recipe it has no effect (nor for a pending activation of ``linear_act_fp6``, which takes
+            ``w_2=None``): the joined pack is always one launch.
         triton_colsum: finish fc1's bias gradient with one Triton column sum of the packer's partials instead of
             ``.sum(0).to(bf16)`` (two eager kernels); the same fp32 sums in another order. The A6W4 branch accepts it
             and changes nothing: its dGELU pack already finishes the bias gradient.
