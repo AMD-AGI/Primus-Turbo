@@ -17,7 +17,7 @@ import ctypes
 
 from .runtime import KERNEL, Context
 
-API_VERSION = 1
+API_VERSION = 3
 ERROR_SIZE = 1024
 BAD_ARGUMENT, OUT_OF_CONTRACT = 1, 2
 
@@ -28,9 +28,11 @@ SIGNATURES = {
     "create": [I64, P, ctypes.POINTER(P), ctypes.c_char_p] + ERR,
     "open": [P, I32, I32, ctypes.c_char_p] + ERR,
     "destroy": [P, P] + ERR,
-    "notify_dispatch": [P, P, P, I32, I32, P, P, P, I32, I32, I32, P, I32, P, P] + ERR,
-    "dispatch": [P, P, I32] + [P] * 10 + [I32] + [P] * 3 + [I32] * 11 + [P] + ERR,
-    "combine": [P, I32] + [P] * 10 + [I32] * 7 + [P] + ERR,
+    # ..., stream, the stream to fork from and whether to, wait, the two count outputs
+    "notify_dispatch": [P, P, P, I32, I32, P, P, P, I32, I32, I32, P, P, I32, I32, P, P] + ERR,
+    # ..., stream, the stream to fork from and whether to, the stream to join and whether to
+    "dispatch": [P, P, I32] + [P] * 10 + [I32] + [P] * 3 + [I32] * 11 + [P, P, I32, P, I32] + ERR,
+    "combine": [P, I32] + [P] * 10 + [I32] * 7 + [P, P, I32, P, I32] + ERR,
 }
 
 

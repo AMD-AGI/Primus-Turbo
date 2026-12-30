@@ -47,6 +47,11 @@ _X_DTYPES_MSG = f"x is one of {X_DTYPES}"
 _RING_MSG = f"config's NVL chunked recv tokens >= send tokens + {COMBINE_WARPS - 2} (a smaller ring can deadlock)"
 
 
+def _current_raw_stream(device: int) -> int:
+    """The handle of the caller's current stream on ``device`` (torch's own accessor, which Triton uses too)."""
+    return torch._C._cuda_getCurrentRawStream(device)
+
+
 def _refuse(cond: bool, msg: str) -> None:
     if not cond:
         raise ValueError(f"{KERNEL}: {msg}")
@@ -97,8 +102,7 @@ class Context:
         self.device = torch.cuda.current_device()
         self.comm_stream = torch.cuda.Stream(priority=-1) if comm_stream is None else comm_stream
         self.force_current_stream = bool(force_current_stream)
-        # the fork / join of the streams reuses two events: a wait takes the record made before it
-        self._fork_event, self._join_event = torch.cuda.Event(), torch.cuda.Event()
+        self.comm_handle = self.comm_stream.cuda_stream
         handle, ipc_handle = api.create(num_nvl_bytes, self.comm_stream.cuda_stream)
         self.comm_stream.synchronize()  # the barrier signals are zero before a peer can reach them
         handles = [None] * self.num_ranks
@@ -124,30 +128,32 @@ class Context:
         _refuse(torch.cuda.current_device() == self.device, "call on the device the context was made on")
 
     # -- stream plumbing (Buffer::maybe_fork_stream / maybe_join_stream) --------------------------
+    # The launch stream waits for the caller's (the fork) at the first launch of a call, the caller's for the
+    # launch stream (the join) after the last one; the C functions do both with the context's two events.
 
     def _fork(self, previous_event, async_finish: bool, allocate_on_comm_stream: bool):
-        compute_stream = torch.cuda.current_stream(self.device)
+        """``(compute, launch, fork, cross)``: the raw handles of the caller's and the launch stream (0 is the null
+        stream), whether the first launch waits for the caller's stream, and whether the outputs are allocated on the
+        launch stream."""
+        compute = _current_raw_stream(self.device)
         if self.force_current_stream:
-            launch_stream = compute_stream
-        else:
-            launch_stream = self.comm_stream
-            if previous_event is not None:
-                launch_stream.wait_event(previous_event.event)
-            else:
-                self._fork_event.record(compute_stream)
-                launch_stream.wait_event(self._fork_event)
-        cross = allocate_on_comm_stream and launch_stream != compute_stream
-        if cross:
+            return compute, compute, 0, False
+        fork = 1
+        if previous_event is not None:
+            self.comm_stream.wait_event(previous_event.event)
+            fork = 0
+        if allocate_on_comm_stream:
             _refuse(previous_event is not None and async_finish, "allocate_on_comm_stream needs previous_event + async")
-        return compute_stream, launch_stream, cross
+        return compute, self.comm_handle, fork, allocate_on_comm_stream
 
-    def _finish(self, compute_stream, launch_stream, cross, async_finish, tensors):
+    def _finish(self, compute, launch, cross, async_finish, tensors):
+        """The event of an async call (and the tensors recorded on the launch stream), else None: the join was the
+        last launch's."""
         if not async_finish:
-            if launch_stream != compute_stream:
-                self._join_event.record(launch_stream)
-                compute_stream.wait_event(self._join_event)
             return None
+        launch_stream = self.comm_stream if launch != compute else torch.cuda.current_stream(self.device)
         event = EventHandle(launch_stream)
+        compute_stream = torch.cuda.current_stream(self.device) if cross else None
         for t in tensors:
             if t is not None:
                 t.record_stream(launch_stream)
@@ -155,10 +161,9 @@ class Context:
                     t.record_stream(compute_stream)
         return event
 
-    @staticmethod
-    def _alloc_stream(launch_stream, cross):
+    def _alloc_stream(self, cross):
         # allocations follow the launch stream only for allocate_on_comm_stream
-        return torch.cuda.stream(launch_stream) if cross else contextlib.nullcontext()
+        return torch.cuda.stream(self.comm_stream) if cross else contextlib.nullcontext()
 
     # -- dispatch (Buffer::intranode_dispatch) ------------------------------------------------
 
@@ -255,13 +260,13 @@ class Context:
         if needed > self.num_nvl_bytes:
             _refuse(False, f"the dispatch needs {needed} buffer bytes > num_nvl_bytes")
 
-        compute_stream, launch_stream, cross = self._fork(previous_event, async_finish, allocate_on_comm_stream)
+        compute, stream, fork, cross = self._fork(previous_event, async_finish, allocate_on_comm_stream)
+        join = int(not async_finish and stream != compute)
         device = x.device
         # to clean: the channels' start / end offsets, heads and tails
         num_memset_int = num_channels * num_ranks * 4
         num_recv_tokens_per_expert_list = []
-        stream = launch_stream.cuda_stream
-        with self._alloc_stream(launch_stream, cross):
+        with self._alloc_stream(cross):
             if cached_mode:
                 num_recv_tokens = cached_num_recv_tokens
                 rank_prefix_matrix = cached_rank_prefix_matrix
@@ -287,6 +292,8 @@ class Context:
                     expert_alignment,
                     num_channels,
                     stream,
+                    compute,
+                    fork,
                     # no CPU sync for num_worst_tokens: the worst case is allocated
                     wait=num_worst_tokens == 0,
                     num_local_experts=num_local_experts,
@@ -339,10 +346,14 @@ class Context:
             config.num_max_nvl_chunked_send_tokens,
             config.num_max_nvl_chunked_recv_tokens,
             stream,
+            compute,
+            fork if cached_mode else 0,
+            compute,
+            join,
         )
         event = self._finish(
-            compute_stream,
-            launch_stream,
+            compute,
+            stream,
             cross,
             async_finish,
             (
@@ -436,10 +447,10 @@ class Context:
         if needed > self.num_nvl_bytes:
             _refuse(False, f"the combine needs {needed} buffer bytes > num_nvl_bytes")
 
-        compute_stream, launch_stream, cross = self._fork(previous_event, async_finish, allocate_on_comm_stream)
-        stream = launch_stream.cuda_stream
+        compute, stream, fork, cross = self._fork(previous_event, async_finish, allocate_on_comm_stream)
+        join = int(not async_finish and stream != compute)
         recv_topk_weights = None
-        with self._alloc_stream(launch_stream, cross):
+        with self._alloc_stream(cross):
             if topk_weights is not None:
                 recv_topk_weights = torch.empty((num_recv_tokens, num_topk), dtype=torch.float32, device=x.device)
             recv_x = torch.empty((num_recv_tokens, hidden), dtype=x.dtype, device=x.device)
@@ -470,10 +481,14 @@ class Context:
             send,
             recv,
             stream,
+            compute,
+            fork,
+            compute,
+            join,
         )
         event = self._finish(
-            compute_stream,
-            launch_stream,
+            compute,
+            stream,
             cross,
             async_finish,
             (
@@ -498,6 +513,17 @@ class Context:
 def _check_context(context) -> None:
     if not isinstance(context, Context):
         _refuse(False, f"the context of this Cell (the entry 'context'), not {type(context)}")
+
+
+_DEFAULT_CONFIGS = {}
+
+
+def _default_config(make, num_ranks):
+    """main's default config of a group size, made once (the calls only read it)."""
+    config = _DEFAULT_CONFIGS.get((make, num_ranks))
+    if config is None:
+        config = _DEFAULT_CONFIGS[(make, num_ranks)] = make(num_ranks)
+    return config
 
 
 def _unpack_bias(bias):
@@ -530,7 +556,7 @@ def dispatch(
     ``handle`` (from an earlier dispatch) makes a cached dispatch without top-k; ``event`` is an
     ``EventHandle`` when ``async_finish``, else ``None``."""
     _check_context(context)
-    config = dispatch_config(context.num_ranks) if config is None else config
+    config = _default_config(dispatch_config, context.num_ranks) if config is None else config
     x, x_scales = x if isinstance(x, tuple) else (x, None)
     if handle is not None:
         _refuse(topk_idx is None and topk_weights is None, "a cached dispatch takes no top-k")
@@ -620,7 +646,7 @@ def combine(
     """``Buffer.combine`` of main, intranode: ``(combined_x, combined_topk_weights, event)``; the sum without
     weights of the rows each token sent, plus the biases."""
     _check_context(context)
-    config = combine_config(context.num_ranks) if config is None else config
+    config = _default_config(combine_config, context.num_ranks) if config is None else config
     # the second entry of the handle is the sender's channel prefix matrix; the combine takes the receiver's
     rank_prefix_matrix, _, channel_prefix_matrix, src_idx, _, send_head = handle
     bias_0, bias_1 = _unpack_bias(bias)

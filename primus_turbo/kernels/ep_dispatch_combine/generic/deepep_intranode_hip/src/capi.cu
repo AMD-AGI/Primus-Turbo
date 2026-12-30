@@ -37,7 +37,7 @@ namespace {
 
 namespace intranode = primus_turbo::deep_ep::intranode;
 
-constexpr int32_t API_VERSION = 1;
+constexpr int32_t API_VERSION = 3;
 
 enum Status : int32_t {
     OK              = 0,
@@ -77,10 +77,23 @@ struct Context {
     int          *moe_recv_counter_mapped        = nullptr;
     volatile int *moe_recv_expert_counter        = nullptr;
     int          *moe_recv_expert_counter_mapped = nullptr;
+
+    // Buffer::maybe_fork_stream / maybe_join_stream: the launch stream waits for the caller's stream
+    // before the first launch of a call, the caller's for the launch stream after the last one
+    hipEvent_t fork_event = nullptr, join_event = nullptr;
 };
 
 bool opened(const Context *ctx) {
     return ctx != nullptr && ctx->opened;
+}
+
+// With `wait`, `to` waits for the work enqueued on `from` so far (stream handles; null is the null
+// stream).
+hipError_t stream_wait(hipEvent_t event, void *from, void *to, int32_t wait) {
+    if (!wait || from == to)
+        return hipSuccess;
+    hipError_t status = hipEventRecord(event, static_cast<hipStream_t>(from));
+    return status == hipSuccess ? hipStreamWaitEvent(static_cast<hipStream_t>(to), event, 0) : status;
 }
 
 // ---- state ----------------------------------------------------------------------------------
@@ -133,12 +146,18 @@ int32_t create(int64_t num_nvl_bytes, void *stream, void **ctx_out, char *ipc_ha
         status = hipHostGetDevicePointer(
             reinterpret_cast<void **>(&ctx->moe_recv_expert_counter_mapped),
             const_cast<int *>(ctx->moe_recv_expert_counter), 0);
+    if (status == hipSuccess)
+        status = hipEventCreateWithFlags(&ctx->fork_event, hipEventDisableTiming);
+    if (status == hipSuccess)
+        status = hipEventCreateWithFlags(&ctx->join_event, hipEventDisableTiming);
     if (status != hipSuccess) {
         const char *what = hipGetErrorString(status);
         if (ctx->moe_recv_counter != nullptr)
             (void) hipHostFree(const_cast<int *>(ctx->moe_recv_counter));
         if (ctx->moe_recv_expert_counter != nullptr)
             (void) hipHostFree(const_cast<int *>(ctx->moe_recv_expert_counter));
+        if (ctx->fork_event != nullptr)
+            (void) hipEventDestroy(ctx->fork_event);
         (void) hipFree(ctx->buffer_ptrs[0]);
         delete ctx;
         return fail(RUNTIME, error, error_size, what);
@@ -228,6 +247,8 @@ int32_t destroy(void *ctx_, void *stream, char *error, int64_t error_size) {
     CELL_HIP(hipFree(ctx->buffer_ptrs[local]));
     CELL_HIP(hipHostFree(const_cast<int *>(ctx->moe_recv_counter)));
     CELL_HIP(hipHostFree(const_cast<int *>(ctx->moe_recv_expert_counter)));
+    CELL_HIP(hipEventDestroy(ctx->fork_event));
+    CELL_HIP(hipEventDestroy(ctx->join_event));
     delete ctx;
     return OK;
 }
@@ -263,9 +284,9 @@ int32_t wait_recv_counts(Context *ctx, int num_local_experts, int32_t *num_recv_
 int32_t notify_dispatch(void *ctx_, const int *num_tokens_per_rank, const int *num_tokens_per_expert,
                         int32_t num_experts, int32_t num_tokens, const bool *is_token_in_rank,
                         int *channel_prefix_matrix, int *rank_prefix_matrix, int32_t num_memset_int,
-                        int32_t expert_alignment, int32_t num_channels, void *stream, int32_t wait,
-                        int32_t *num_recv_tokens, int32_t *num_recv_tokens_per_expert, char *error,
-                        int64_t error_size) {
+                        int32_t expert_alignment, int32_t num_channels, void *stream,
+                        void *fork_from, int32_t fork, int32_t wait, int32_t *num_recv_tokens,
+                        int32_t *num_recv_tokens_per_expert, char *error, int64_t error_size) {
     auto *ctx = static_cast<Context *>(ctx_);
     if (!opened(ctx))
         return fail(BAD_ARGUMENT, error, error_size, "an open context");
@@ -278,6 +299,7 @@ int32_t notify_dispatch(void *ctx_, const int *num_tokens_per_rank, const int *n
     *ctx->moe_recv_counter = -1;
     for (int i = 0; i < num_local_experts; ++i)
         ctx->moe_recv_expert_counter[i] = -1;
+    CELL_HIP(stream_wait(ctx->fork_event, fork_from, stream, fork));
     try {
         intranode::notify_dispatch(num_tokens_per_rank, ctx->moe_recv_counter_mapped,
                                    ctx->num_ranks, num_tokens_per_expert,
@@ -308,13 +330,15 @@ int32_t dispatch(void *ctx_, const int *cached_rank_prefix_matrix, int32_t num_m
                  int32_t hidden_int4, int32_t num_topk, int32_t num_experts, int32_t num_scales,
                  int32_t scale_token_stride, int32_t scale_hidden_stride, int32_t num_sms,
                  int32_t num_max_send_tokens, int32_t num_recv_buffer_tokens, void *stream,
-                 char *error, int64_t error_size) {
+                 void *fork_from, int32_t fork, void *join_to, int32_t join, char *error,
+                 int64_t error_size) {
     auto *ctx = static_cast<Context *>(ctx_);
     if (!opened(ctx))
         return fail(BAD_ARGUMENT, error, error_size, "an open context");
     if (topk_idx_bytes != 4 && topk_idx_bytes != 8)
         return fail(BAD_ARGUMENT, error, error_size, "topk_idx is int32 or int64");
     const auto s = static_cast<hipStream_t>(stream);
+    CELL_HIP(stream_wait(ctx->fork_event, fork_from, stream, fork));
     try {
         if (cached_rank_prefix_matrix != nullptr)
             intranode::cached_notify_dispatch(cached_rank_prefix_matrix, num_memset_int,
@@ -342,6 +366,7 @@ int32_t dispatch(void *ctx_, const int *cached_rank_prefix_matrix, int32_t num_m
         return fail(RUNTIME, error, error_size, ex.what());
     }
     CELL_HIP(hipGetLastError());
+    CELL_HIP(stream_wait(ctx->join_event, stream, join_to, join));
     return OK;
 }
 
@@ -356,7 +381,8 @@ int32_t combine(void *ctx_, int32_t dtype, void *recv_x, float *recv_topk_weight
                 const int *channel_prefix_matrix, int *send_head, int32_t num_tokens,
                 int32_t num_recv_tokens, int32_t hidden, int32_t num_topk, int32_t num_sms,
                 int32_t num_max_send_tokens, int32_t num_recv_buffer_tokens, void *stream,
-                char *error, int64_t error_size) {
+                void *fork_from, int32_t fork, void *join_to, int32_t join, char *error,
+                int64_t error_size) {
     auto *ctx = static_cast<Context *>(ctx_);
     if (!opened(ctx))
         return fail(BAD_ARGUMENT, error, error_size, "an open context");
@@ -366,6 +392,7 @@ int32_t combine(void *ctx_, int32_t dtype, void *recv_x, float *recv_topk_weight
         return fail(OUT_OF_CONTRACT, error, error_size, "num_sms is even and positive");
     const int  num_channels = num_sms / 2;
     const auto s            = static_cast<hipStream_t>(stream);
+    CELL_HIP(stream_wait(ctx->fork_event, fork_from, stream, fork));
     try {
         intranode::cached_notify_combine(ctx->buffer_ptrs_gpu, send_head, num_channels,
                                          num_recv_tokens, num_channels * ctx->num_ranks * 2,
@@ -380,6 +407,7 @@ int32_t combine(void *ctx_, int32_t dtype, void *recv_x, float *recv_topk_weight
         return fail(RUNTIME, error, error_size, ex.what());
     }
     CELL_HIP(hipGetLastError());
+    CELL_HIP(stream_wait(ctx->join_event, stream, join_to, join));
     return OK;
 }
 
