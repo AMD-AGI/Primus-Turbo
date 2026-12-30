@@ -12,6 +12,9 @@ The bar is bitwise: a call with a sink must give the same output, dX and dW as t
 """
 
 import gc
+import pathlib
+import subprocess
+import sys
 import threading
 import weakref
 from dataclasses import dataclass
@@ -479,11 +482,13 @@ def test_push_on_engine_thread_compute_on_main():
     assert _same_bits(box[0], i_dw)
 
 
-def test_compute_in_a_fresh_thread_runs_on_the_backward_device():
-    """A new thread starts on device 0. compute() must still run the dW GEMM, and the stream wait, on the device the
-    backward ran on; run on device 0 with the operands on device 1 the GEMM faults or returns dW on the wrong device."""
-    if torch.cuda.device_count() < 2:
-        pytest.skip("needs 2 GPUs")
+# Bound for the fresh-thread case below. The fixed tree needs a few seconds after the process starts; the tree without the
+# fix takes a memory fault in the GEMM and then spins, so the case runs in a child process that the test can kill.
+_FRESH_THREAD_CASE_TIMEOUT_S = 180
+
+
+def _fresh_thread_case():
+    """Runs in a child process (see the test below): ``compute()`` in a new thread, with the operands on device 1."""
     case = CASES["bf16"]
     dev = torch.device("cuda", 1)
     with torch.cuda.device(dev):
@@ -499,7 +504,7 @@ def test_compute_in_a_fresh_thread_runs_on_the_backward_device():
         assert torch.cuda.current_device() == 0  # what the test is about
         try:
             box.append(task.compute()[0])
-        except BaseException as exc:  # noqa: BLE001  (re-raised below, in the test thread)
+        except BaseException as exc:  # noqa: BLE001  (re-raised below, in the main thread)
             errors.append(exc)
 
     thread = threading.Thread(target=work)
@@ -510,6 +515,37 @@ def test_compute_in_a_fresh_thread_runs_on_the_backward_device():
     torch.cuda.synchronize(dev)
     assert box[0].device == dev
     assert _same_bits(box[0], i_dw)
+
+
+def test_compute_in_a_fresh_thread_runs_on_the_backward_device():
+    """A new thread starts on device 0. compute() must still run the dW GEMM, and the stream wait, on the device the
+    backward ran on; run on device 0 with the operands on device 1 the GEMM faults or returns dW on the wrong device.
+
+    The case runs in a child process with a time limit: without the fix the child takes a memory fault and then spins,
+    and a test that ran it in this process would hang the session instead of failing."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs 2 GPUs")
+    from tests.pytorch.test_utils import child_process_env
+
+    code = "from tests.pytorch.ops.test_deferred_wgrad import _fresh_thread_case; _fresh_thread_case()"
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=pathlib.Path(__file__).resolve().parents[3],
+            env=child_process_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=_FRESH_THREAD_CASE_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        tail = (exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout) or ""
+        pytest.fail(
+            f"compute() in a fresh thread did not finish within {_FRESH_THREAD_CASE_TIMEOUT_S} s "
+            f"(the child was killed); its output ends:\n{tail[-2000:]}"
+        )
+    assert result.returncode == 0, f"exit code {result.returncode}; the output ends:\n{result.stdout[-3000:]}"
 
 
 @pytest.mark.parametrize("case_name", ["bf16", "mxfp8"])
