@@ -327,7 +327,10 @@ class TestTokenDispatcher(MultiProcContinuousTest):
     @parametrize("backend", _get_backends())
     @parametrize("permute_max_token_num", [0, NUM_TOKENS * 8 * ROUTER_TOPK])
     @parametrize("permute_backend", ["TURBO", "TRITON"])
-    def test_worst_tokens(self, backend, permute_max_token_num, permute_backend):
+    @parametrize("pad_multiple", [0, 32])
+    def test_worst_tokens(self, backend, permute_max_token_num, permute_backend, pad_multiple):
+        if pad_multiple and permute_backend != "TURBO":
+            self.skipTest("padding needs the TURBO permute")
         self._bind_device()
         with _patch_env({"PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND": backend}):
             _run_dispatch_combine(
@@ -337,6 +340,7 @@ class TestTokenDispatcher(MultiProcContinuousTest):
                 deepep_num_worst_tokens=NUM_TOKENS * 8,
                 permute_max_token_num=permute_max_token_num,
                 permute_backend=BackendType[permute_backend],
+                pad_multiple=pad_multiple,
             )
 
     # ------------------------------------------------------------------

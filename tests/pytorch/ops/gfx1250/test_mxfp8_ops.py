@@ -624,6 +624,12 @@ def test_wgrad_first_write_rule(first_write, monkeypatch, allow, begun, env, dty
     first = allow and begun and env == "1" and dtype in (torch.float32, BF16)
     assert first_write.first_write_stores(main_grad, allow) is first
     first_write.record_overwrite(main_grad, first_write=True)
+
+    def no_capture_query():
+        raise AssertionError("the capture query runs only for a write that may store")
+
+    # the step's later writes accumulate without the runtime's capture query
+    monkeypatch.setattr(first_write.AutoKernelDispatcher, "_is_graph_capturing", staticmethod(no_capture_query))
     assert not first_write.first_write_stores(main_grad, True)
 
 
