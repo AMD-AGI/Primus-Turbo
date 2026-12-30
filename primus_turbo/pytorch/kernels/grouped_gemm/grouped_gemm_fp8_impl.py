@@ -915,7 +915,7 @@ class GroupedGEMMFP8VariableKFlyDSLBackend(KernelBackend):
             )
 
             operands = (lhs, lhs_scales, rhs, rhs_scales, group_offs)
-            # The first fused write of a step stores the whole fp32 ``out`` (an empty expert's slice
+            # The first fused write of a step stores the whole ``out`` (an empty expert's slice
             # becomes zero) without reading it back; the later ones accumulate.
             overwrite = inplace_add_to_out and grad_ownership.first_write_stores(
                 out, kwargs.get("allow_overwrite", False)

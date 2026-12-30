@@ -21,17 +21,20 @@ buffers, WMMA 16x16x32, ``split_bar`` with one deferred sub-step, a two-deep fra
 with two changes Mega needs:
 
 * **A can be gathered.** In ``gather`` mode the A rows come from a row-index table (pool row ->
-  dispatched token). Every lane copies 16-byte chunks of them straight into LDS with
-  ``global_load_async_to_lds_b128`` (16 lanes per 256-byte row, 16 rows per instruction,
-  waited with ``s_wait_asynccnt``). An index outside ``[0, a_rows)`` -- the pool's padding rows
-  carry -1 -- reads one of the tile's own rows instead; the row's output is padding that
-  nothing downstream reads. No other row may be read: one the dispatch is still writing leaves
-  stale lines in the WGP's vector cache, which the tile owning that row then reads. TDM gather
-  loads (``tensor_load_to_lds`` gather mode, 16 rows per instruction) need no VMEM issue slots
-  and are about 2.5% faster, but on gfx1250 they now and
-  then corrupt the LDS writes of neighbouring workgroups -- silently, about one fused launch in
-  500, triggered by gathers that barely touch memory (out-of-range, repeated or hot rows) --
-  so the tile does not use them.
+  dispatched token). Each wave moves its ``tile_m / num_waves`` rows of the tile with TDM gather
+  loads (``tensor_load_to_lds`` gather mode, 16 rows per load with 16-bit indices, 8 with
+  32-bit), the indices read into SGPRs once per tile. The pool's padding rows (indices outside
+  ``[0, a_rows)``, at the tail of an expert's last block) are not gathered: a load stops at its
+  last real row, their LDS rows are zeroed once and their outputs are 0. Re-reading one of the
+  tile's rows for each of them instead, as before, made the gathered tile ~8% slower than the
+  dense one at ~20% padding. A padding row before a real one reads one of the tile's own rows.
+  No other row may be read: one the dispatch is still writing leaves stale lines in the WGP's
+  vector cache, which the tile owning that row then reads. A
+  geometry the gather load cannot take falls back to per-lane ``global_load_async_to_lds_b128``
+  copies (16-byte chunks, waited with ``s_wait_asynccnt``). The TDM gather was once seen to
+  corrupt neighbouring workgroups' LDS writes now and then (gathers that barely touch memory:
+  out-of-range, repeated or hot rows); the Mega gather stress (every launch bit for bit against
+  a dense-A tile) has not reproduced it on the current toolchain.
 * **B can be NN.** With ``b_nn`` the B stage is ``[tile_k, tile_n]`` as stored and its fragments
   come out of the hardware LDS transpose read ``ds_load_tr16_b128``, the native NN path of the
   grouped kernel: no transposed copy of the weight.
@@ -57,12 +60,14 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith as std_arith
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl
+from flydsl._mlir.dialects import vector as _vector
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.arith import _to_raw as _raw
 from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import Constexpr, T
 from flydsl.expr.typing import Vector as Vec
+from flydsl.expr.utils.arith import ArithValue
 
 from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
     _WG_BARRIER,
@@ -136,6 +141,86 @@ def check_gather_rows(a_rows: int, lda: int, tile_m: int, tile_k: int):
     """The async A gather's limits: some row to read, and 32-bit byte offsets into A."""
     assert a_rows > 0, "a gathered A needs a row"
     assert a_rows * lda * EB + tile_m * (tile_k * EB + LDS_PAD) < 2**32, "A too big for 32-bit row offsets"
+
+
+def xcd_band_tile(pid, total, band: int, num_xcd: int = 8):
+    """The grouped GEMM's XCD band remap (``_xcd_band_remap``) over a run-time tile count: workgroup ids go to the
+    XCDs round robin, so the ids of one XCD take ``band`` consecutive tiles of every ``band * num_xcd`` and its L2
+    serves their shared A / B rows; the tail past the last whole span keeps its order. ``band`` 0: ``pid``."""
+    if not band:
+        return pid
+    span = fx.Int32(band * num_xcd)
+    n_full = total // span * span
+    r = pid % span
+    remapped = pid // span * span + r % fx.Int32(num_xcd) * fx.Int32(band) + r // fx.Int32(num_xcd)
+    return (pid < n_full).select(remapped, pid)
+
+
+def _readlane_i32(v, lane: int):
+    """Lane ``lane`` of a per-lane i32, as a wave-uniform SGPR value."""
+    op = rocdl.readlane(res=T.i32, src=_raw(v), lane=_raw(fx.Int32(lane)))
+    return ArithValue(op.result if hasattr(op, "result") else op)
+
+
+def _gather_desc_groups(
+    lds_addr, src_addr, num_src_rows, row_width: int, row_stride: int, lds_pad: int, idx_bits
+):
+    """Descriptor groups 0 and 1 of a TDM gather load (CDNA5 ISA 4.10.3.2, as ``variable_k._vk_gather_desc`` packs
+    them): ``row_width`` bf16 of each gathered row of ``src_addr`` (i64 bytes, rows ``row_stride`` elements apart,
+    ``num_src_rows`` of them, run-time i32) into LDS rows ``row_width * 2 + lds_pad`` bytes apart from ``lds_addr``
+    (i32 bytes). Groups 2 and 3, the row indices, come from :func:`_gather_desc_rows`."""
+    i32 = ir.IntegerType.get_signless(32)
+
+    def c32(v):
+        return fx.Int32(v).ir_value()
+
+    interval_dw, amount_dw = row_width * EB // 4, lds_pad // 4
+    assert interval_dw & (interval_dw - 1) == 0, "TDM pad interval must be a power of two dwords"
+    g = _raw(src_addr)
+    lo = std_arith.TruncIOp(i32, g).result
+    hi = std_arith.TruncIOp(i32, std_arith.ShRUIOp(g, _raw(fx.Int64(32))).result).result
+    hi = std_arith.OrIOp(hi, c32(1 << 31)).result
+    pred = c32(1 | ((1 if idx_bits == 32 else 0) << 30) | (1 << 31))
+    dgroup0 = _vector.from_elements(T.vec(4, T.i32), [pred, _raw(lds_addr), lo, hi])
+    s0 = (EB.bit_length() - 1) << 16 | 1 << 20 | (interval_dw.bit_length() - 2) << 22 | (amount_dw - 1) << 25
+    rows_lo = (num_src_rows & fx.Int32(0xFFFF)) << fx.Int32(16)
+    rows_hi = (num_src_rows >> fx.Int32(16)) & fx.Int32(0xFFFF)
+    words = [
+        c32(s0),
+        c32((row_width & 0xFFFF) << 16),
+        _raw(rows_lo | fx.Int32((row_width >> 16) & 0xFFFF)),
+        _raw(rows_hi | fx.Int32(row_width << 16)),
+        None,  # the row count, per load
+        c32(row_stride),
+        c32(0),
+        c32(0),
+    ]
+    return dgroup0, words
+
+
+def _gather_desc_rows(rows, idx_bits):
+    """Descriptor groups 2 and 3 of a TDM gather load: ``rows`` (wave-uniform i32 indices), packed two 16-bit
+    indices per word or one 32-bit one."""
+
+    def c32(v):
+        return fx.Int32(v).ir_value()
+
+    if idx_bits == 32:
+        packed = [_raw(r) for r in rows]
+    else:
+        packed = [
+            _raw((rows[2 * w] & fx.Int32(0xFFFF)) | (rows[2 * w + 1] << fx.Int32(16)))
+            for w in range(len(rows) // 2)
+        ]
+    packed += [c32(0)] * (8 - len(packed))
+    return _vector.from_elements(T.vec(4, T.i32), packed[:4]), _vector.from_elements(
+        T.vec(4, T.i32), packed[4:]
+    )
+
+
+class _GatherDesc:
+    def __init__(self, dgroup0, dgroup1, dgroup2, dgroup3):
+        self.dgroup0, self.dgroup1, self.dgroup2, self.dgroup3 = dgroup0, dgroup1, dgroup2, dgroup3
 
 
 # ── the tile ─────────────────────────────────────────────────────────────────
@@ -307,7 +392,56 @@ def nt_gemm_tile(
     else:
         gt_b = _gv(gB_base, b_slab + fx.Int64(blk_n) * ldb_b, (tile_n, KB), (KB, 1))
         atom_b = _tdm(gt_b, n_ext, ldb_b)
-    if const_expr(gather):
+    # Gathered A with TDM gather loads: each wave moves its own GATHER_RPW rows of the tile, GATHER_RPO per load (16
+    # with 16-bit indices, 8 with 32-bit); the indices are K-invariant, read into SGPRs once per tile. The per-lane
+    # async copy below is the fallback for a geometry the gather load cannot take.
+    GATHER_RPO = 16 if idx_bits == 16 else 8
+    GATHER_RPW = tile_m // num_waves
+    tdm_gather = (
+        gather
+        and tile_m % num_waves == 0
+        and GATHER_RPW % GATHER_RPO == 0
+        and GATHER_RPW <= WAVE
+        and (KB // 4) & (KB // 4 - 1) == 0
+    )
+    if const_expr(tdm_gather):
+        a_addr = fx.Int64(fx.ptrtoint(gA_base))
+        # A padding row (index outside [0, a_rows)) reads the tile's first row, or row 0 if that is padding too
+        # (its output is padding that nothing downstream reads)
+        first = rocdl.readfirstlane(T.i32, row_idx_table[row_idx_base])
+        fallback = ((first >= zero32) & (first < a_rows)).select(first, zero32)
+        my_idx = row_idx_table[row_idx_base + wave * fx.Int32(GATHER_RPW) + lane % fx.Int32(GATHER_RPW)]
+        operands_read()
+        # a padding row goes over as ~fallback, so one readlane gives both the row and whether it is real
+        my_enc = ((my_idx >= zero32) & (my_idx < a_rows)).select(my_idx, fx.Int32(-1) - fallback)
+        g_enc = [_readlane_i32(my_enc, i) for i in range_constexpr(GATHER_RPW)]
+        g_real = [e >= zero32 for e in g_enc]
+        g_rows = [r.select(e, fx.Int32(-1) - e) for r, e in zip(g_real, g_enc)]
+        g_idx = [
+            _gather_desc_rows(g_rows[q * GATHER_RPO : (q + 1) * GATHER_RPO], idx_bits)
+            for q in range_constexpr(GATHER_RPW // GATHER_RPO)
+        ]
+        # A load moves its rows up to its last real one: the pool pads an expert's last block at its tail, so the
+        # padding rows' gathers are skipped (a load with no real row is not issued), and no load repeats a row or
+        # reads one it does not need. Their LDS rows are zeroed once, in both buffers, so the padding outputs are 0:
+        # whatever the LDS held could be NaN, and the backward contracts over the pool rows.
+        g_count = []
+        for q in range_constexpr(GATHER_RPW // GATHER_RPO):
+            c = zero32
+            for i in range_constexpr(GATHER_RPO):
+                c = g_real[q * GATHER_RPO + i].select(fx.Int32(i + 1), c)
+            g_count.append(c)
+        my_count = g_count[0]
+        for q in range_constexpr(1, GATHER_RPW // GATHER_RPO):
+            my_count = (lane >= fx.Int32(q * GATHER_RPO)).select(g_count[q], my_count)
+        if (lane < fx.Int32(GATHER_RPW)) & (lane % fx.Int32(GATHER_RPO) >= my_count):
+            zero16 = Vec.filled(4, 0.0, fx.Float32).bitcast(fx.Int8)
+            my_lds = wave * fx.Int32(GATHER_RPW * LDS_ROW) + lane * fx.Int32(LDS_ROW)
+            for s in range_constexpr(NUM_BUFFERS):
+                for j in range_constexpr(KB // 16):
+                    fx.ptr_store(zero16, base_ptr + (my_lds + fx.Int32(s * PITCH + j * 16)))
+        g_lds0 = wave * fx.Int32(GATHER_RPW * LDS_ROW)
+    elif const_expr(gather):
         # lane tid copies chunk tid % CH of row tid // CH, and RPI rows further per instruction
         CH = KB // 16
         RPI = block // CH
@@ -350,7 +484,25 @@ def nt_gemm_tile(
     def issue(s, kt, prologue=False):
         pa = _buf_ptr(s)
         koff = fx.Int64(kt) * fx.Int64(KB)
-        if const_expr(gather):
+        if const_expr(tdm_gather):
+
+            def _gather_loads():
+                src = a_addr + fx.Int64(kt) * fx.Int64(KB)
+                for q in range_constexpr(GATHER_RPW // GATHER_RPO):
+                    if g_count[q] > zero32:
+                        lds = fx.Int32(_bidx(pa)) + g_lds0 + fx.Int32(q * GATHER_RPO * LDS_ROW)
+                        dg0, words = _gather_desc_groups(lds, src, a_rows, tile_k, lda, LDS_PAD, idx_bits)
+                        words[4] = _raw(g_count[q])
+                        dg1 = _vector.from_elements(T.vec(8, T.i32), words)
+                        tdm_ops.tensor_load_gather(_GatherDesc(dg0, dg1, *g_idx[q]))
+
+            if const_expr(prologue):
+                # a dead tile waits on no flag, so it reads no A at all (only the prologue runs for it)
+                if live:
+                    _gather_loads()
+            else:
+                _gather_loads()
+        elif const_expr(gather):
             # k goes into the 32-bit offset so its zext stays in the loop and the loads keep the
             # SADDR form; a hoisted 64-bit offset costs a v_add_u64 per load and twice the VGPRs.
             # No per-row branch around a load either: that serializes them
@@ -562,7 +714,7 @@ def nt_gemm_tile(
     def split_fence(tail, outstanding=0, next_buf=None):
         # the next k-tile has landed once at most `outstanding` later ones are in flight
         tdm_ops.tensor_wait(outstanding)
-        if const_expr(gather):
+        if const_expr(gather and not tdm_gather):
             _rocdl.s_wait_asynccnt(0)
         rocdl.sched_barrier(0)
         rocdl.s_barrier_signal(_WG_BARRIER)
@@ -589,7 +741,7 @@ def nt_gemm_tile(
     issue(0, 0, prologue=True)
     for j in range_constexpr(1, NB - 1):
         issue(j, j)
-    if const_expr(gather):
+    if const_expr(gather and not tdm_gather):
         _rocdl.s_wait_asynccnt(0)
     _pipeline_fence(outstanding=NB - 2)
     if const_expr(head_pipe):

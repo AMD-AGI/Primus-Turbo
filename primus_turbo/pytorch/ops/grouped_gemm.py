@@ -14,6 +14,7 @@ from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.gemm.gemm_impl import gemm_accum_impl, gemm_impl
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
+    grouped_gemm_eager,
     grouped_gemm_impl,
     grouped_gemm_segments_impl,
     grouped_gemm_variable_k_accum_impl,
@@ -22,11 +23,12 @@ from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_impl import (
 )
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils import (
     group_offs_from_lens,
+    shared_group_offs,
 )
 from primus_turbo.pytorch.ops.utils import _get_dummy_wgrad, _setup_fused_grad_accum
 from primus_turbo.pytorch.ops.wgrad_merge import merge_group, merge_grouped_rows
 
-__all__ = ["grouped_gemm"]
+__all__ = ["grouped_gemm", "shared_group_offs"]
 
 
 def _merged_bgrad(main_grad: torch.Tensor, held: list, wgrad: dict) -> None:
@@ -85,6 +87,12 @@ def _bgrad_grouped_gemm_impl_wrapper(
     return _get_dummy_wgrad(out.shape, b.dtype)
 
 
+def _grouped_gemm():
+    """The grouped GEMM to call inside the autograd functions: its custom op under torch.compile, else the
+    implementation directly (the op's dispatch costs host time on every call and adds nothing in eager)."""
+    return grouped_gemm_impl if torch.compiler.is_compiling() else grouped_gemm_eager
+
+
 class GroupedGemmFunc(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -111,7 +119,7 @@ class GroupedGemmFunc(torch.autograd.Function):
                     a, False, b_2d, trans_b, a.dtype, False, default_backend=BackendType.HIPBLASLT.value
                 )
         else:
-            out = grouped_gemm_impl(
+            out = _grouped_gemm()(
                 a,
                 b,
                 group_lens,
@@ -183,7 +191,7 @@ class GroupedGemmFunc(torch.autograd.Function):
                     default_backend=BackendType.HIPBLASLT.value,
                 ).view(b.size())
         else:
-            grad_a = grouped_gemm_impl(
+            grad_a = _grouped_gemm()(
                 grad_out,
                 b,
                 group_lens,

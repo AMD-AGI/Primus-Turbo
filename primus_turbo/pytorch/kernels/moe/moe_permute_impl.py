@@ -350,9 +350,8 @@ class TurboBackend:
         )
 
         if run_kernel:
-            # Kernel early-exit row limit; the allocated row count is always safe.
-            if num_dispatched_tokens is None:
-                num_dispatched_tokens = torch.full((1,), tokens.shape[0], dtype=torch.int32, device=device)
+            # Kernel early-exit row limit (the caller's device count, else all token rows); the allocated row
+            # count is always safe.
             torch.ops.primus_turbo_cpp_extension.permute(
                 tokens,
                 permuted_tokens,
@@ -370,6 +369,7 @@ class TurboBackend:
                 probs is not None,
                 num_permuted,
                 probs_topk_stride,
+                tokens.shape[0],
             )
         return permuted_tokens, permuted_scaling_factor, permuted_probs
 
@@ -406,9 +406,8 @@ class TurboBackend:
             if permuted_probs is not None
             else None
         )
-        # Kernel early-exit row limit; the allocated row count is always safe.
-        if num_dispatched_tokens is None:
-            num_dispatched_tokens = torch.full((1,), num_dispatched, dtype=torch.int32, device=device)
+        # Kernel early-exit row limit (the caller's device count, else num_dispatched); the allocated row count
+        # is always safe.
         torch.ops.primus_turbo_cpp_extension.unpermute(
             permuted_tokens,
             unpermuted_tokens,
@@ -420,6 +419,7 @@ class TurboBackend:
             hidden_size,
             permuted_probs is not None,
             probs_topk_stride,
+            num_dispatched,
         )
         return unpermuted_tokens, unpermuted_probs
 
@@ -758,10 +758,8 @@ def moe_permute_routed_amax_impl(
     """Abs-max partials over the tokens TURBO permute copies (TURBO ``row_id_map`` only),
     in the ``amax_partials`` form ``quantize_fp8_tensorwise`` consumes."""
     _assert_mask_map_layout(row_id_map, num_local_experts)
-    if num_dispatched_tokens is None:
-        num_dispatched_tokens = torch.full((1,), tokens.shape[0], dtype=torch.int32, device=tokens.device)
     return torch.ops.primus_turbo_cpp_extension.permute_routed_amax(
-        tokens, row_id_map, num_dispatched_tokens, num_local_experts
+        tokens, row_id_map, num_dispatched_tokens, num_local_experts, tokens.shape[0]
     )
 
 

@@ -170,8 +170,8 @@ def fused_qkv_rmsnorm_rope(
 
     Returns:
         ``(q [S, B, NG * NPG, D], k [S, B, NG, D], v [S, B, NG, D])``, plus ``gate [S, B, NG, NPG * D]`` with a gate
-        block. The Triton backend returns v and the gate as views of ``qkv`` (the backward writes their
-        gradients into d(qkv)); FlyDSL returns v as a copy.
+        block. Both backends return v as a copy (written by the forward kernel); the Triton backend returns
+        the gate as a view of ``qkv`` (the backward writes its gradient into d(qkv)).
 
     For diffusion transformers (one q / k / v per head, interleaved RoPE, both
     token orders, a text and an image stream) see ``dit_qk_norm_rope``.
