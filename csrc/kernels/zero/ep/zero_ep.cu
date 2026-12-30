@@ -427,12 +427,12 @@ void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int n
     PRIMUS_TURBO_CHECK(epoch > route_epoch && epoch < (1ull << 32), "epoch ", epoch);
     PRIMUS_TURBO_CHECK(staging.gen == ps.gen + 1,
                        "a replay takes the next generation of its staging buffer");
-    ps.gen   = staging.gen;
-    Args a   = engine->bind(routing, staging);
-    a.src    = (uint64_t) x;
-    a.T      = num_tokens;
-    a.epoch  = epoch;
-    a.rtag   = route_epoch;
+    ps.gen     = staging.gen;
+    Args a     = engine->bind(routing, staging);
+    a.src      = (uint64_t) x;
+    a.T        = num_tokens;
+    a.epoch    = epoch;
+    a.rtag     = route_epoch;
     a.replay   = 1;
     a.C        = chunks;
     a.cu_local = chunks > 0 && cu_local;
@@ -443,8 +443,8 @@ void replay(Engine *engine, Buffer routing, Buffer staging, const void *x, int n
     // here, so the GEMM after this on the stream reads them complete.
     if (a.cu_local) {
         a.out = a.stage_peer[a.me];
-        local_copy_kernel<<<local_copy_blocks(engine, (uint64_t) num_tokens * a.K), kWaitThreads,
-                            0, stream>>>(a);
+        local_copy_kernel<<<local_copy_blocks(engine, (uint64_t) num_tokens * a.K), kWaitThreads, 0,
+                            stream>>>(a);
         PRIMUS_TURBO_CHECK_HIP(hipGetLastError());
     }
 }

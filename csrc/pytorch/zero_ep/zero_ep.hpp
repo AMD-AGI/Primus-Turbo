@@ -65,8 +65,8 @@ public:
                              const std::optional<at::Tensor> &counters, int64_t target,
                              const at::Tensor                &inv,
                              const std::optional<at::Tensor> &grad_permuted_probs);
-    void placed_combine_final(const at::Tensor &y, int64_t route_epoch, int64_t rbuf,
-                              int64_t rgen, int64_t seq, at::Tensor &out, bool weighted,
+    void placed_combine_final(const at::Tensor &y, int64_t route_epoch, int64_t rbuf, int64_t rgen,
+                              int64_t seq, at::Tensor &out, bool weighted,
                               const std::optional<at::Tensor> &grad_probs);
     void release(const std::vector<int64_t> &routing_buffers,
                  const std::vector<int64_t> &routing_gens,
