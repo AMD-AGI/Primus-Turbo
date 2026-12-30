@@ -108,9 +108,9 @@ def test_every_precision(precision, out, dims):
 @pytest.mark.parametrize("precision", harness.PRECISIONS)
 @pytest.mark.parametrize("cap_cu", (1, 32, 100000))
 def test_capped_to_some_cus(cap_cu, precision):
-    """Persistent workgroups, one of them that computes everything, and more than the GPU has CUs."""
+    """Persistent workgroups, one of them that computes everything, and more than the GPU has CUs; n a multiple of 8."""
     fn = functools.partial(run, cap_cu=cap_cu)
-    for dims in ((5, 1900, 256, 256), (5, 1900, 300, 132), (9, 3000, 600, 640), (70, 5000, 1000, 512)):
+    for dims in ((5, 1900, 256, 256), (5, 1900, 296, 132), (9, 3000, 600, 640), (70, 5000, 1000, 512)):
         for out in ("bf16", "fp16"):
             assert_right(fn, dims, precision, {"out": out})
 
@@ -255,6 +255,13 @@ def test_refuses_what_is_outside_the_contract():
             pytest.fail(f"accepted {what}")
         torch.cuda.synchronize()
         assert (operands[-1] == 7.0).all(), f"wrote to the output of {what}"
+    # the persistent kernel stores 16 bytes of a row of out at once
+    a, sa, b, sb, offs = inputs((3, 256, 300, 256))
+    out = torch.full((256, 300), 7.0, dtype=BF16, device="cuda")
+    with pytest.raises(ValueError, match="multiple of 8"):
+        run(a, sa, b, sb, offs, out, cap_cu=32)
+    torch.cuda.synchronize()
+    assert (out == 7.0).all()
 
 
 def test_supports_agrees_with_the_kernel():
@@ -269,4 +276,7 @@ def test_supports_agrees_with_the_kernel():
         assert taken == kernels.accepts(cell, request), request
     good = _shape((3, 256, 48, 256))
     assert not kernels.accepts(cell, kernels.request(cell, good, LAYOUT, contiguous=False))
+    assert kernels.accepts(cell, kernels.request(cell, good, LAYOUT, form={"cap_cu": True}))
+    capped = kernels.request(cell, _shape((3, 256, 300, 256)), LAYOUT, form={"cap_cu": True})
+    assert not kernels.accepts(cell, capped)
     assert not kernels.accepts(cell, kernels.request(cell, _shape((1, 256, 1 << 22, 256)), LAYOUT))

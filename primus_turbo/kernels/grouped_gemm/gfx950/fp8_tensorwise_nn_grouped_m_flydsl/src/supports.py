@@ -19,5 +19,16 @@ def fits(m: int, n: int, k: int) -> bool:
     return k % ROW_ALIGN == 0 and n % ROW_ALIGN == 0 and m < LIMIT and 512 * max(n, k) < LIMIT
 
 
+def persistent_fits(n: int) -> bool:
+    """Whether the persistent kernel (cap_cu) can store out: it writes 16 bytes of a row at once, which needs rows of
+    out (2n bytes) 16-byte aligned."""
+    return n % 8 == 0
+
+
 def supports(request) -> bool:
-    return request["contiguous"] and fits(request["m"], request["n"], request["k"])
+    n = request["n"]
+    return (
+        request["contiguous"]
+        and fits(request["m"], n, request["k"])
+        and (not request["cap_cu"] or persistent_fits(n))
+    )
