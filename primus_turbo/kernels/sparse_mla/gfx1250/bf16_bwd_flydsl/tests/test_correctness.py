@@ -44,8 +44,9 @@ SCALE = 1.0 / math.sqrt(512)
 
 def check(q, kv, topk_indices, sink, do, scale=SCALE):
     ref_scale = 1.0 / math.sqrt(576) if scale is None else scale
-    ro, rl, rdq, rdkv, rdsink = reference(q, kv, topk_indices, sink, ref_scale, do)
+    ro, rl = reference(q, kv, topk_indices, sink, ref_scale)
     o = ro.to(torch.bfloat16)
+    _, _, rdq, rdkv, rdsink = reference(q, kv, topk_indices, sink, ref_scale, do, o=o)
     dq, dkv, dsink = bwd(q, kv, o, do, topk_indices, rl, attn_sink=sink, scale=scale)
     assert dq.shape == q.shape and dq.dtype == torch.bfloat16
     assert dkv.shape == kv.shape and dkv.dtype == torch.bfloat16

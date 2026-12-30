@@ -84,9 +84,11 @@ def packed(topk_indices, seqlen):
     return torch.cat([win, topk_indices[:, W:]], 1).contiguous()
 
 
-def reference(q, kv, topk_indices, sink, scale, do=None, chunk=256):
+def reference(q, kv, topk_indices, sink, scale, do=None, o=None, chunk=256):
     """fp32 (o, lse) or, with ``do``, (o, lse, dq, dkv, dsink): softmax over the named rows (and the sink) of
-    q[..., :512] . kv[..., :512] * scale; K == V == kv[..., :512]; dq and dkv are 0 in the last 64 columns."""
+    q[..., :512] . kv[..., :512] * scale; K == V == kv[..., :512]; dq and dkv are 0 in the last 64 columns. The
+    gradients take delta = rowsum(o * do) from ``o`` when it is given (the o a backward kernel is handed: with a
+    sink, or rows that repeat one kv row, dS is a small difference and the rounding of o in it matters)."""
     torch.backends.cuda.matmul.allow_tf32 = False
     T, H, dqk = q.shape
     kvf = kv.reshape(kv.shape[0], -1)[:, :D].float()
@@ -114,7 +116,7 @@ def reference(q, kv, topk_indices, sink, scale, do=None, chunk=256):
         out[t0:t1], lse[t0:t1] = oc, l
         if grads:
             dof = do[t0:t1].float()
-            delta = (dof * oc).sum(-1)
+            delta = (dof * (oc if o is None else o[t0:t1].float())).sum(-1)
             ds = p * (torch.einsum("chd,ckd->chk", dof, g) - delta[..., None])
             dq[t0:t1, :, :D] = torch.einsum("chk,ckd->chd", ds, g) * scale
             contrib = torch.einsum("chk,chd->ckd", ds, qc) * scale + torch.einsum("chk,chd->ckd", p, dof)
