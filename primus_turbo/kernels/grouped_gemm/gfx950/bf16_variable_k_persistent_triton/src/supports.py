@@ -1,0 +1,24 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Which calls of its contract the Cell takes: a pure function of the request, no GPU and no framework."""
+
+# The upper end of each field in the manifest's shapes, and the bound of the 32-bit offsets the kernel computes in
+# a group's out: m * n elements.
+MAX_FIELD = {"g": 1024, "m": 65536, "n": 65536, "k": 4194304}
+MAX_ELEMENTS = 2**31 - 1
+ADD_N_MULTIPLE = 0  # write="add" takes every n (measured on gfx950, whose LDS is 160 KB)
+
+
+def supports(request):
+    """Whether the Cell computes the call ``request`` (see ``primus_turbo.kernels._build.request``)."""
+    if request["layout"] != "TN" or request["precision"] not in ("bf16", "fp16") or request["trans_c"]:
+        return False
+    if not all(1 <= request[f] <= top for f, top in MAX_FIELD.items()):
+        return False
+    if request["write"] == "add" and ADD_N_MULTIPLE and request["n"] % ADD_N_MULTIPLE:
+        return False
+    return request["m"] * request["n"] <= MAX_ELEMENTS
