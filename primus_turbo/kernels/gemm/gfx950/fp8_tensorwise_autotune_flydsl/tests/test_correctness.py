@@ -179,7 +179,10 @@ def test_every_candidate_of_the_race(which, monkeypatch):
             count = len(original(*args(m, n, k)))
             assert count >= 1, (which, m, n, k)
             for i in range(count):
-                monkeypatch.setattr(kernel, name, lambda *a, i=i: [original(*a)[i]])
+                # an accumulating call may race fewer whole-loop tiles: its last candidate stands in for the rest
+                monkeypatch.setattr(
+                    kernel, name, lambda *a, i=i: [original(*a)[min(i, len(original(*a)) - 1)]]
+                )
                 runtime.clear()
                 for form in ({}, {"write": "add"}):
                     if which == "TN4" and form:
