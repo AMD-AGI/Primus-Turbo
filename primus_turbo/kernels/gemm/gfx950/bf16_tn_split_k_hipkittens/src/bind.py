@@ -69,7 +69,12 @@ def _call(label, function):
 def bind(function, name):
     function.restype = ctypes.c_int32
     function.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 6 + [ctypes.c_int32]
-    function.argtypes += [ctypes.c_void_p] * 2 + [ctypes.c_int32, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int64]
+    function.argtypes += [ctypes.c_void_p] * 2 + [
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_int64,
+    ]
     label = f"{KERNEL} (TN)"
     call = _call(label, function)
 

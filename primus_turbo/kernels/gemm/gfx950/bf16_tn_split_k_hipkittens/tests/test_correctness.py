@@ -74,7 +74,12 @@ def _library():
     function = _build.library(CELL, "libgemm_wgrad_hipkittens.so").gemm_tn
     function.restype = ctypes.c_int32
     function.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 6 + [ctypes.c_int32]
-    function.argtypes += [ctypes.c_void_p] * 2 + [ctypes.c_int32, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int64]
+    function.argtypes += [ctypes.c_void_p] * 2 + [
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_int64,
+    ]
     return function
 
 
@@ -181,11 +186,17 @@ def test_the_library_reports_a_status_and_a_message():
     cases = {
         "fp16": ((*p, 256, 256, 64, 256, 256, 256, 1, None, None, 1, stream), 1),
         "a null output": ((p[0], p[1], None, 256, 256, 64, 256, 256, 256, 1, None, None, 0, stream), 1),
-        "an unaligned operand": ((p[0] + 2, *p[1:], 256, 256, 64, 256, 256, 256, 1, None, None, 0, stream), 1),
+        "an unaligned operand": (
+            (p[0] + 2, *p[1:], 256, 256, 64, 256, 256, 256, 1, None, None, 0, stream),
+            1,
+        ),
         "m of zero": ((*p, 0, 256, 64, 256, 256, 256, 1, None, None, 0, stream), 2),
         "m of 255": ((*p, 255, 256, 64, 256, 256, 256, 1, None, None, 0, stream), 2),
         "k of 96": ((*p, 256, 256, 96, 256, 256, 256, 1, None, None, 0, stream), 2),
-        "rows closer than the matrix is wide": ((*p, 256, 256, 64, 248, 256, 256, 1, None, None, 0, stream), 1),
+        "rows closer than the matrix is wide": (
+            (*p, 256, 256, 64, 248, 256, 256, 1, None, None, 0, stream),
+            1,
+        ),
         "a split of 0": ((*p, 256, 256, 64, 256, 256, 256, 0, None, None, 0, stream), 1),
         "a split above k / 64": ((*p, 256, 256, 64, 256, 256, 256, 2, None, None, 0, stream), 1),
         "a split above 16": ((*p, 256, 256, 2048, 256, 256, 256, 17, None, None, 0, stream), 1),
