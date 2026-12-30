@@ -80,8 +80,10 @@ A6W6 form differs from the split one:
   column view of the projection's input gradient, as in the A6W4 branch;
 * ``fuse_bgrad_accum_pattern`` and ``wgrad_overwrite`` are refused, and so is a pre-quantized weight (``MXFP6PrequantizedWeight``);
 * the projection's plan must have tilescale layouts and M, K, F, H and Ko multiples of 256 (a ``ValueError`` names the layout
-  or the shape otherwise: the aiter layout has no joined pack); ``merged_act_pack`` has no effect (the joined pack is the one
-  launch).
+  or the shape otherwise: the aiter layout has no joined pack). Only the FLYDSL_HYBRID backend reads the tilescale layouts,
+  and the default config plans AITER's layout, so the unsplit A6W6 form needs ``Float6QuantConfig(default_backend=
+  BackendType.FLYDSL_HYBRID)`` (the MXFP4 backward is not needed: it only lets the pack take one launch);
+  ``merged_act_pack`` has no effect (the joined pack is the one launch).
 """
 
 from typing import Optional, Tuple

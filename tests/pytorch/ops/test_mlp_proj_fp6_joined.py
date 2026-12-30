@@ -503,7 +503,10 @@ def test_main_grad_arguments_are_refused_for_the_unsplit_form_before_anything_ru
 def test_the_aiter_layout_has_no_joined_pack_and_says_so_before_any_pack(monkeypatch):
     kernels = _install(monkeypatch)
     _use_plan(monkeypatch, _plan("aiter", "aiter", "aiter"))
-    with pytest.raises(ValueError, match=r"w_2=None .* not available .* tilescale layout"):
+    with pytest.raises(
+        ValueError,
+        match=r"w_2=None .* not available .* tilescale layout.*default_backend=BackendType\.FLYDSL_HYBRID",
+    ):
         _call(_operands(requires_grad=False))
     assert kernels.log == []
 
