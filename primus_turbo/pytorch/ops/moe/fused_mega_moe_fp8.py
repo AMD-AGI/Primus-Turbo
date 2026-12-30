@@ -85,7 +85,7 @@ def _slice_cols(t: torch.Tensor, cols: int) -> torch.Tensor:
 
 def _mx_wgrad_accum_supported(w: torch.Tensor) -> bool:
     """Whether gfx1250's MX wgrad GEMM can add into ``w.main_grad``: it writes 16-byte aligned outputs only.
-    ``_wgrad_accum_target`` has checked the rest (a contiguous bf16 buffer of ``w``'s shape on its device). A
+    ``_wgrad_accum_target`` has checked the rest (a contiguous bf16 or fp32 buffer of ``w``'s shape on its device). A
     ``main_grad`` that is a view into a gradient bucket at another offset keeps the ordinary gradient."""
     return w.main_grad.data_ptr() % 16 == 0
 
@@ -251,6 +251,7 @@ class FusedMegaMoEFP8Stage1Function(torch.autograd.Function):
                     state.w1_wgrad_accum_pattern,
                     [ctx.needs_input_grad[3]],
                     supported=_mx_wgrad_accum_supported,
+                    allow_fp32=is_gfx1250(),
                 )
                 ctx.save_for_backward(w1)
             # handle tensors are non-differentiable index/table tensors
@@ -368,6 +369,7 @@ class FusedMegaMoEFP8Stage2Function(torch.autograd.Function):
                     state.w2_wgrad_accum_pattern,
                     [ctx.needs_input_grad[4]],
                     supported=_mx_wgrad_accum_supported,
+                    allow_fp32=is_gfx1250(),
                 )
                 # dispatch_weights scales the activation (gfx1250) or is saved only as its gradient's scale
                 ctx.save_for_backward(l1, dispatch_weights, w2, fc1_bias_run)
@@ -450,6 +452,95 @@ class FusedMegaMoEFP8Stage2Function(torch.autograd.Function):
             )
 
 
+class FusedMegaMoEFP8Stage2PostNormFunction(torch.autograd.Function):
+    """Stage2 with the per-expert post norm (MXFP8, gfx1250): unweighted SwiGLU + fc2, then
+    ``p * RMSNorm((l2) * (1 + norm_weight))`` folded into the combine. Owns w2 and the norm weight."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        l1: torch.Tensor,
+        dispatch_weights: torch.Tensor,
+        topk_idx: torch.Tensor,
+        w2: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        state: _Fp8StageState,
+        activation: Optional[GLUActivation],
+        *handle,
+    ) -> torch.Tensor:
+        with torch.profiler.record_function("mega_moe_fp8_stage2_post_norm_forward"):
+            handle = tuple(handle)
+            y, state.act_colwise, l2, rstd = _mx1250().stage2_post_norm_forward(
+                l1,
+                w2,
+                handle,
+                topk_idx,
+                dispatch_weights,
+                norm_weight,
+                eps,
+                activation,
+                save_bwd=ctx.needs_input_grad[3],
+            )
+            ctx.set_materialize_grads(False)
+            if any(ctx.needs_input_grad):
+                ctx.state = state
+                ctx.activation = activation
+                ctx.handle = handle
+                ctx.w2_main_grad = _wgrad_accum_target(
+                    [w2],
+                    state.w2_wgrad_accum_pattern,
+                    [ctx.needs_input_grad[3]],
+                    supported=_mx_wgrad_accum_supported,
+                    allow_fp32=is_gfx1250(),
+                )
+                ctx.save_for_backward(l1, dispatch_weights, w2, norm_weight, l2, rstd)
+            return y
+
+    @staticmethod
+    @torch.no_grad()
+    def backward(ctx, grad_y: Optional[torch.Tensor]):
+        """dW2, the norm weight's gradient and grad_gate (on the ``dispatch_weights`` slot); the quantized grad_l1 pair
+        goes to stage1 through ``ctx.state``."""
+        with torch.profiler.record_function("mega_moe_fp8_stage2_post_norm_backward"):
+            state, handle = ctx.state, ctx.handle
+            if state is None:
+                raise RuntimeError(_SECOND_BACKWARD)
+            ctx.state = ctx.handle = None
+            n_in = 8 + len(handle)
+            if grad_y is None:
+                return (None,) * n_in
+            l1, dispatch_weights, w2, norm_weight, l2, rstd = ctx.saved_tensors
+            act_col, state.act_colwise = state.act_colwise, None
+            (
+                state.grad_l1_rowwise_fp8,
+                state.grad_l1_colwise_fp8,
+                grad_gate,
+                dW2,
+                d_norm_weight,
+            ) = _mx1250().stage2_post_norm_backward(
+                grad_y,
+                l1,
+                l2,
+                rstd,
+                dispatch_weights,
+                norm_weight,
+                w2,
+                handle,
+                act_col,
+                ctx.activation,
+                need_norm_weight_grad=ctx.needs_input_grad[4],
+                dw2_out=ctx.w2_main_grad,
+            )
+            dW2 = (
+                None
+                if dW2 is None and ctx.w2_main_grad is None
+                else _fused_wgrad(dW2, ctx.w2_main_grad, [w2])[0]
+            )
+            # grads for (l1, dispatch_weights, topk_idx, w2, norm_weight, eps, state, activation, *handle)
+            return (None, grad_gate, None, dW2, d_norm_weight, None, None, None) + (None,) * len(handle)
+
+
 _NOT_GIVEN = object()
 
 
@@ -504,6 +595,8 @@ def fused_mega_moe_fp8_stage2(
     fc1_bias: Optional[torch.Tensor] = None,
     fc2_bias: Optional[torch.Tensor] = None,
     fuse_wgrad_accum_pattern: Optional[str] = None,
+    post_norm_weight: Optional[torch.Tensor] = None,
+    post_norm_eps: float = 1e-5,
 ) -> torch.Tensor:
     """Stage2 gate-down (MXFP8). Consumes stage1's forward state; returns y.
 
@@ -516,10 +609,27 @@ def fused_mega_moe_fp8_stage2(
     ``fc1_bias`` [E_local, 2I] before the activation, ``fc2_bias`` [E_local, H] scaled by the routing
     weight, i.e. ``y = sum_k p_k (act_k @ w2^T + fc2_bias)``. Not on gfx1250: either bias raises
     NotImplementedError there.
+    ``post_norm_weight`` [H] (gfx1250, no biases): the bf16 ``fused_mega_moe_stage2``'s per-expert post norm with the
+    routing weight applied after it, ``y = sum_k p_k * RMSNorm(round((act_k @ w2^T) * (1 + post_norm_weight)),
+    post_norm_eps)`` and ``act`` unweighted; the norm weight gets its gradient.
     """
     if fc2_bias is not None and is_gfx1250():
         raise NotImplementedError("MXFP8 MegaMoE on gfx1250: no fc2 bias")
     state.w2_wgrad_accum_pattern = fuse_wgrad_accum_pattern
+    if post_norm_weight is not None:
+        if not is_gfx1250() or fc1_bias is not None or fc2_bias is not None:
+            raise NotImplementedError("MXFP8 MegaMoE's post norm: gfx1250 only, without expert biases")
+        return FusedMegaMoEFP8Stage2PostNormFunction.apply(
+            l1,
+            dispatch_weights,
+            topk_idx,
+            w2,
+            post_norm_weight,
+            float(post_norm_eps),
+            state,
+            activation,
+            *handle,
+        )
     y = FusedMegaMoEFP8Stage2Function.apply(
         l1,
         dispatch_weights,

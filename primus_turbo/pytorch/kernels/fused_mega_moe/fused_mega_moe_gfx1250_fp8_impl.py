@@ -224,6 +224,83 @@ def stage2_backward(grad_y, l1, dispatch_weights, w2, handle, act_col, activatio
     return (gr, sgr), (gc, sgc), grad_gate, (_wgrad((dc, sdc), act_col, handle, dw2_out) if dw2 else None)
 
 
+def _ones(rows: int, like: torch.Tensor) -> torch.Tensor:
+    """Unit routing weights of the pool rows: the post-norm stage2's GLU runs unweighted."""
+    return torch.ones(rows, dtype=torch.float32, device=like.device)
+
+
+def stage2_post_norm_forward(
+    l1, w2, handle, topk_idx, dispatch_weights, norm_weight, eps, activation, save_bwd=True
+):
+    """The post-norm stage2 (``fused_mega_moe_gfx1250_impl.stage2_post_norm_forward``'s model, Muse Spark's latent
+    MoE: ``p * RMSNorm(round((act @ w2^T) * (1 + w)))``) with the GLU and fc2 in MXFP8: the GLU unweighted + quant,
+    fc2, and the bf16 combine, whose fold normalizes and weights each routed row. Returns ``(y [T, H], act_col, l2,
+    rstd)``: ``act_col`` (dW2's operand, None without ``save_bwd``), ``l2`` (fc2's output before the norm) and
+    ``rstd`` (per pool row) for :func:`stage2_post_norm_backward`."""
+    glu = glu_form(activation)
+    handle = DispatchHandle(*handle)
+    ar, sar, ac, sac, *_ = Q.grouped_glu_quant_mxfp8(
+        l1,
+        _ones(l1.shape[0], l1),
+        handle.num_tokens_per_expert,
+        handle.num_tokens_per_expert_prefix,
+        layout=_LAYOUT,
+        cols=save_bwd,
+        **glu,
+    )
+    W2, sW2, _, _ = _weights(w2)
+    post_norm = (norm_weight.contiguous(), dispatch_weights, float(eps))
+    y, l2, rstd = combine_only_gfx1250(
+        _grouped(ar, sar, W2, sW2, handle), handle, topk_idx, post_norm=post_norm
+    )
+    return y, ((ac, sac) if save_bwd else None), l2, rstd
+
+
+def stage2_post_norm_backward(
+    grad_y,
+    l1,
+    l2,
+    rstd,
+    dispatch_weights,
+    norm_weight,
+    w2,
+    handle,
+    act_col,
+    activation,
+    need_norm_weight_grad=True,
+    dw2_out=None,
+):
+    """dy dispatch + the post norm's backward + fc2 dgrad + the unweighted GLU backward + quant + dW2 ->
+    ``(grad_l1 rows, grad_l1 columns, grad_gate [P], dW2, d_norm_weight)``: ``grad_gate`` comes from the norm's
+    backward (the routing weight rides the norm, not the GLU), dW2 None when added into ``dw2_out`` or without
+    ``act_col``. The norm's backward leaves the pool's padding rows of dl2 zero, as dW2's column copy needs."""
+    from primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_impl import (
+        _post_norm_backward_rows,
+    )
+
+    glu = glu_form(activation)
+    handle = DispatchHandle(*handle)
+    counts, prefix = handle.num_tokens_per_expert, handle.num_tokens_per_expert_prefix
+    dw2 = act_col is not None
+    token_buffer = dispatch_only_gfx1250(grad_y.contiguous().to(torch.bfloat16), handle)
+    dl2, grad_gate, d_norm_weight = _post_norm_backward_rows(
+        token_buffer, l2, rstd, dispatch_weights, norm_weight, handle, need_norm_weight_grad
+    )
+    dr, sdr, dc, sdc, *_ = Q.grouped_quant_mxfp8(dl2, counts, prefix, cols=dw2, layout=_LAYOUT)
+    _, _, W2t, sW2t = _weights(w2)
+    _, gr, sgr, gc, sgc, *_ = Q.grouped_dglu_quant_mxfp8(
+        _grouped(dr, sdr, W2t, sW2t, handle),
+        l1,
+        _ones(l1.shape[0], l1),
+        counts,
+        prefix,
+        layout=_LAYOUT,
+        **glu,
+    )
+    dW2 = _wgrad((dc, sdc), act_col, handle, dw2_out) if dw2 else None
+    return (gr, sgr), (gc, sgc), grad_gate, dW2, d_norm_weight
+
+
 def stage1_backward(grad_l1_row, grad_l1_col, grad_gate, x_col, w1, handle, topk_idx, dw1_out=None):
     """fc1 dgrad + combine with the routing-weight gradient + dW1 -> ``(dx [T, H], grad_topk_weights [T, topk],
     dW1)``; dW1 None when added into ``dw1_out``."""
