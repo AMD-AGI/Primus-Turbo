@@ -24,7 +24,8 @@ from primus_turbo import kernels  # noqa: E402
 from primus_turbo.dispatch.gemm.contracts import gemm_fp8_tensorwise as harness  # noqa: E402
 
 CELL = kernels.by_id("gemm/generic/fp8_tensorwise_hipblaslt")
-if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in CELL.archs:
+ARCH = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+if ARCH not in CELL.archs:
     pytest.skip(f"this Cell is for {CELL.archs}", allow_module_level=True)
 if kernels.missing(CELL):
     pytest.skip(f"this installation has no {kernels.missing(CELL)}", allow_module_level=True)
@@ -33,6 +34,7 @@ LAYOUTS = ("NT", "NN", "TN")
 FORMS = [
     {"write": "overwrite", "out": "bf16"},
     {"write": "overwrite", "out": "fp16"},
+    {"write": "overwrite", "out": "fp32"},
     {"write": "add", "out": "bf16"},
     {"write": "add", "out": "fp16"},
     {"write": "add", "out": "fp32"},
@@ -49,7 +51,9 @@ def _entry(layout):
 
 
 def _accepted(shape, layout, precision, form=None):
-    request = kernels.request(CELL, dict(zip(("m", "n", "k"), shape)), layout, precision, True, form or {})
+    request = kernels.request(
+        CELL, dict(zip(("m", "n", "k"), shape)), layout, precision, True, form or {}, ARCH
+    )
     return kernels.accepts(CELL, request)
 
 

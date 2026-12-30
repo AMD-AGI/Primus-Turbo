@@ -13,12 +13,12 @@ contract: >-
   run(a, a_scale_inv, b, b_scale_inv, out, *, layout, write="overwrite") -> None, the entry of
   dispatch/gemm/contracts/gemm_fp8_tensorwise.py: 2-D contiguous torch tensors on one GPU, a and b FP8 (E4M3 or E5M2, one of
   each too, the fnuz formats on gfx942), a_scale_inv and b_scale_inv float32 with one element, out [m, n]
-  contiguous, bfloat16 or float16, or float32 to add into; out = (a_scale_inv * op(a)) @ (b_scale_inv * op(b))
-  (NT, NN, TN), write="add" adds it to out. Computed by hipBLASLt through the launcher the package builds at
-  install (torch.ops.primus_turbo_cpp_extension.hipblaslt_gemm_fp8), on torch's current stream, not
-  synchronized. Raises ValueError, writing nothing, for another layout or write, other dtypes, scales of
-  another size, an fp32 out to overwrite, operands or an out that are not contiguous, shapes that do not
-  agree and operands on different devices or not on a GPU.
+  contiguous, bfloat16 or float16, or float32 (to add into but on gfx950); out = (a_scale_inv * op(a)) @
+  (b_scale_inv * op(b)) (NT, NN, TN), write="add" adds it to out. Computed by hipBLASLt through the launcher the
+  package builds at install (torch.ops.primus_turbo_cpp_extension.hipblaslt_gemm_fp8), on torch's current stream,
+  not synchronized. Raises ValueError, writing nothing, for another layout or write, other dtypes, scales of
+  another size, an fp32 out to overwrite but on gfx950, operands or an out that are not contiguous, shapes that do
+  not agree and operands on different devices or not on a GPU.
 entry: src/entry.py:run
 supports: src/supports.py:supports
 takes:
@@ -41,4 +41,5 @@ provenance:
   changes: >-
     the tensorwise part of the library backend GEMMFP8HipBLASLtBackend becomes a Cell of the harness
     gemm_fp8_tensorwise: its forms are the manifest's takes, its admission the manifest and supports; the
-    launcher and its arguments are unchanged. trans_c is the dispatch's.
+    launcher and its arguments are unchanged. trans_c is the dispatch's. An fp32 out is overwritten too on gfx950
+    (beta 0), which the backend refused and hipBLASLt computes right there.

@@ -8,6 +8,8 @@
 The kernels are hipBLASLt's: this calls the launcher the package builds at install, which the PyTorch extension
 registers."""
 
+import functools
+
 import torch
 
 _TRANS = {"NT": (False, True), "NN": (False, False), "TN": (True, False)}
@@ -42,11 +44,18 @@ def _common(a, b, out, scales, layout, outs):
     return _mnk(a, b, layout)
 
 
+@functools.lru_cache(maxsize=None)
+def _arch(index):
+    return torch.cuda.get_device_properties(index).gcnArchName.split(":")[0]
+
+
 def run(a, a_scale_inv, b, b_scale_inv, out, *, layout, write="overwrite"):
     """``out = (sa op(a)) @ (sb op(b))``, or added to ``out`` for ``write="add"``."""
     if write not in ("overwrite", "add"):
         raise ValueError(f"write {write!r} is not 'overwrite' or 'add'")
-    outs = {torch.bfloat16, torch.float16} | ({torch.float32} if write == "add" else set())
+    # an fp32 out to overwrite is validated on gfx950 only
+    fp32 = write == "add" or (a.is_cuda and _arch(a.device.index) == "gfx950")
+    outs = {torch.bfloat16, torch.float16} | ({torch.float32} if fp32 else set())
     m, n, _ = _common(a, b, out, (a_scale_inv, b_scale_inv), layout, outs)
     for name, scale in (("a_scale_inv", a_scale_inv), ("b_scale_inv", b_scale_inv)):
         if scale.dtype != torch.float32 or scale.numel() != 1:
