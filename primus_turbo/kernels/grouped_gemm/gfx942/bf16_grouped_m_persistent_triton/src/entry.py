@@ -31,7 +31,12 @@ def _check(a, b, group_offs, out, layout, cap_cu):
     if trans_b is None:
         raise ValueError(f"layout {layout!r} is not NT or NN")
     tensors = (a, b, group_offs, out)
-    if not all(isinstance(t, torch.Tensor) for t in tensors):
+    if not (
+        isinstance(a, torch.Tensor)
+        and isinstance(b, torch.Tensor)
+        and isinstance(group_offs, torch.Tensor)
+        and isinstance(out, torch.Tensor)
+    ):
         raise ValueError("a, b, group_offs and out are torch tensors")
     if a.dim() != 2 or b.dim() != 3 or group_offs.dim() != 1 or out.dim() != 2:
         raise ValueError(f"a is 2-D, b 3-D, group_offs 1-D and out 2-D, not {[t.dim() for t in tensors]}")
