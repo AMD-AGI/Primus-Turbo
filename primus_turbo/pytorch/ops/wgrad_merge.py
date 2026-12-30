@@ -222,13 +222,14 @@ def merge_mx_columns(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``[(a [M, T_i], a_scale, b [N, T_i], b_scale, group_offs [G + 1]), ...]`` in gfx1250's MX GEMM layout
     (16x16 blocks of codes, scales packed ``[rows / 32, T_i / 128, 32, 4]``, each expert's columns padded to
-    128) -> ``(a, a_scale, b, b_scale, group_lens, group_offs)`` over all the micro-batches' columns, each
-    expert's 128-padded runs next to each other."""
+    128, ``group_offs`` from 0) -> ``(a, a_scale, b, b_scale, group_lens, group_offs)`` over all the
+    micro-batches' columns, each expert's 128-padded runs next to each other."""
     sizes = tuple(s[0].shape[1] // 128 for s in sets)
 
     def build():
         offs = torch.stack([s[4] for s in sets]) // 128
-        groups = _Plan(offs[:, 1:] - offs[:, :-1], offs[:, :-1], sizes)
+        # the experts' runs follow each other from column 0: the rows plan (one launch) of their lengths
+        groups = _Plan.of_rows(offs[:, 1:] - offs[:, :-1], sizes)
         return groups, groups.finer(8), groups.lens * 128, groups.offs * 128
 
     # the scales' plan, in 128-column groups, and the codes', in blocks of 16 columns
