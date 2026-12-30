@@ -32,12 +32,27 @@ def _check(a, a_scale_inv, b, b_scale_inv, group_offs, out, layout):
     if trans_b is None:
         raise ValueError(f"layout {layout!r} is not NT or NN")
     tensors = (a, a_scale_inv, b, b_scale_inv, group_offs, out)
-    if not all(isinstance(t, torch.Tensor) for t in tensors):
+    if not (
+        isinstance(a, torch.Tensor)
+        and isinstance(a_scale_inv, torch.Tensor)
+        and isinstance(b, torch.Tensor)
+        and isinstance(b_scale_inv, torch.Tensor)
+        and isinstance(group_offs, torch.Tensor)
+        and isinstance(out, torch.Tensor)
+    ):
         raise ValueError("the operands, their scales, group_offs and out are torch tensors")
     if a.dim() != 2 or b.dim() != 3 or group_offs.dim() != 1 or out.dim() != 2:
         raise ValueError(f"a is 2-D, b 3-D, group_offs 1-D and out 2-D, not {[t.dim() for t in tensors]}")
     index = torch.cuda.current_device()
-    if tuple(t.get_device() for t in tensors) != (index,) * 6:
+    if not (
+        a.get_device()
+        == a_scale_inv.get_device()
+        == b.get_device()
+        == b_scale_inv.get_device()
+        == group_offs.get_device()
+        == out.get_device()
+        == index
+    ):
         raise ValueError(f"the operands, their scales, group_offs and out are on the current GPU {index}")
     if a.dtype not in FP8 or b.dtype not in FP8:
         raise ValueError(f"a and b are one of {FP8}, not {a.dtype} and {b.dtype}")
@@ -88,8 +103,8 @@ def run(a, a_scale_inv, b, b_scale_inv, group_offs, out, *, layout):
     launch(
         _readable(a),
         _readable(b),
-        a_scale_inv.contiguous(),
-        b_scale_inv.contiguous(),
+        a_scale_inv if a_scale_inv.is_contiguous() else a_scale_inv.contiguous(),
+        b_scale_inv if b_scale_inv.is_contiguous() else b_scale_inv.contiguous(),
         group_offs,
         out,
         trans_b,
