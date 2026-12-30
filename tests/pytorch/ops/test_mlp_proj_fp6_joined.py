@@ -318,6 +318,32 @@ def test_an_o_the_joined_packers_cannot_read_in_place_is_copied_as_in_the_split_
     assert kernels.gemms()[-1] == ((M, H, KO + F_), "tilescale", False)
 
 
+@pytest.mark.parametrize(
+    "plan,packer", [(PAIR_PLAN, "quantize_mxfp6_pair_dual"), (TS_PLAN, "quantize_mxfp6_joined_dual")]
+)
+def test_a_contiguous_o_at_an_odd_storage_offset_is_copied_to_an_aligned_buffer(monkeypatch, plan, packer):
+    """``o.contiguous()`` returns a contiguous tensor whose base is misaligned unchanged, so it does not align ``o``: the forward
+    hands the packers a ``clone(memory_format=torch.contiguous_format)`` of it, and the packers, which refuse an unaligned base,
+    get an operand they can read."""
+    kernels = _install(monkeypatch)
+    seen = []
+    real = getattr(a6w6set, packer)
+
+    def spy(x, *args, **kw):
+        seen.append((x.is_contiguous(), x.data_ptr() % 16))
+        return real(x, *args, **kw)
+
+    monkeypatch.setattr(a6w6set, packer, spy)
+    _use_plan(monkeypatch, plan)
+    x, w1, b1, _, w_o, b_out = _operands(requires_grad=False)
+    o = torch.randn(M * KO + 16).to(BF16)[1 : 1 + M * KO].view(M, KO)
+    assert o.is_contiguous() and o.contiguous() is o and o.data_ptr() % 16 == 2
+    out = _call((x, w1, b1, o, w_o, b_out))
+    assert out.shape == (M, H)
+    assert seen == [(True, 0)]
+    assert kernels.gemms()[-1] == ((M, H, KO + F_), "tilescale", False)
+
+
 def test_the_forward_without_grad_returns_empty_saved_tensors_and_no_weight_column_pack(monkeypatch):
     _install(monkeypatch)
     _use_plan(monkeypatch, PAIR_PLAN)
