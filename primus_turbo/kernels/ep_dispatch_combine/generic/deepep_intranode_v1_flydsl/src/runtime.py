@@ -553,6 +553,17 @@ def _check_context(ctx) -> None:
         _check(False, f"the context of this Cell (the entry 'context'), not {type(ctx)}")
 
 
+_DEFAULT_CONFIGS = {}
+
+
+def _default_config(make, num_ranks):
+    """main's default config of a group size, made once (the calls only read it)."""
+    config = _DEFAULT_CONFIGS.get((make, num_ranks))
+    if config is None:
+        config = _DEFAULT_CONFIGS[(make, num_ranks)] = make(num_ranks)
+    return config
+
+
 def _unpack_bias(bias):
     if bias is None:
         return None, None
@@ -583,7 +594,7 @@ def dispatch(
     ``handle`` (from an earlier dispatch) makes a cached dispatch without top-k; ``event`` is an
     ``EventHandle`` when ``async_finish``, else ``None``."""
     _check_context(context)
-    config = dispatch_config(context.num_ranks) if config is None else config
+    config = _default_config(dispatch_config, context.num_ranks) if config is None else config
     x, x_scales = x if isinstance(x, tuple) else (x, None)
     if handle is not None:
         _check(topk_idx is None and topk_weights is None, "a cached dispatch takes no top-k")
@@ -673,7 +684,7 @@ def combine(
     """``Buffer.combine`` of main, intranode: ``(combined_x, combined_topk_weights, event)``; the sum without
     weights of the rows each token sent, plus the biases."""
     _check_context(context)
-    config = combine_config(context.num_ranks) if config is None else config
+    config = _default_config(combine_config, context.num_ranks) if config is None else config
     # the second entry of the handle is the sender's channel prefix matrix; the combine takes the receiver's
     rank_prefix_matrix, _, channel_prefix_matrix, src_idx, _, send_head = handle
     bias_0, bias_1 = _unpack_bias(bias)
