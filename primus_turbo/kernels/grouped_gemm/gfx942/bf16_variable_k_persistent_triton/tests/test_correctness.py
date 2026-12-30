@@ -67,6 +67,8 @@ BOUNDS = [
     (2, 64, 65536, 256),
     (2, 64, 64, 4194304),
     (1, 32768, 65535, 32),
+    # a and b with more than 2^31 elements: the rows of a group start past 2^31 elements of a
+    (2, 65536, 64, 40000),
 ]
 
 
