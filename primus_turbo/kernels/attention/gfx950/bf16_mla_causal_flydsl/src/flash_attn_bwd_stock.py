@@ -33,8 +33,9 @@ from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 from flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
 
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops
-from .gemm_helper import xcd_remap_pid
 from primus_turbo.common.flydsl.launch_cache.launch_cache import run_launcher_cached
+
+from .gemm_helper import xcd_remap_pid
 
 _LOG2E = host_math.log2(host_math.e)
 # q rows one dkdv work-group folds per q-loop step. A wider tile, and warp specialisation,

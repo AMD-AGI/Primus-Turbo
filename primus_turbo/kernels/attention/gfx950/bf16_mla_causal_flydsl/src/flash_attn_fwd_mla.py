@@ -21,8 +21,8 @@ persistent job loop over a host schedule.
 
 from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 
-from .flash_attn_fwd_stock import build_dualwave_swp_launcher
 from .attn_helper_stock import _make_dualwave_swp_traits
+from .flash_attn_fwd_stock import build_dualwave_swp_launcher
 
 
 def make_mla_traits(

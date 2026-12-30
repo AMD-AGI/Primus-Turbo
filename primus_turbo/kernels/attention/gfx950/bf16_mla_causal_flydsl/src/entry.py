@@ -20,6 +20,7 @@ launchers as main has them. What is here is what the main impl layer
 the checks, now ``ValueError`` before anything is launched, and the choice of the byte order.
 """
 
+import contextlib
 import math
 
 import torch
@@ -30,6 +31,7 @@ D_QK, D_V = 192, 128
 SEQ_MULTIPLE = 256  # the forward runs 256-row q blocks (the backward 32-row ones)
 MAX_BATCH, MAX_HEADS, MAX_Q_BLOCKS = 1 << 7, 1 << 9, 1 << 15  # the forward's persistent job packing
 I32_MAX = 2**31 - 1  # q's elements, as int32 buffer offsets
+_BF16, _F32 = torch.bfloat16, torch.float32
 
 
 def _default_scale():
@@ -73,6 +75,13 @@ def unsupported_reason(b, sq, sk, hq, hk, dqk, dv):
     return None
 
 
+def _on(device):
+    """The device guard of a launch on ``device``: none when it is the current one already (most calls)."""
+    return (
+        contextlib.nullcontext() if device.index == torch.cuda.current_device() else torch.cuda.device(device)
+    )
+
+
 def _order(tensors):
     """'bshd' or 'sbhd': the byte order every one of these [b, s, h, d]-shaped tensors has; ValueError for others."""
     if all(t.is_contiguous() for t in tensors):
@@ -86,20 +95,25 @@ def _order(tensors):
 
 
 def _check_qkv(q, k, v):
-    for name, t, d in (("q", q, D_QK), ("k", k, D_QK), ("v", v, D_V)):
-        if not isinstance(t, torch.Tensor) or t.dim() != 4:
-            raise ValueError(f"{name} must be a 4-D [b, s, h, d] torch tensor")
-        if t.dtype != torch.bfloat16:
-            raise ValueError(f"{name} must be bfloat16, not {t.dtype}")
-        if not t.is_cuda or t.device != q.device:
-            raise ValueError(f"{name} must be on the GPU of q ({q.device}), not {t.device}")
-        if t.shape[-1] != d:
-            raise ValueError(f"{name} must have head dim {d}, not {t.shape[-1]}")
-    b, sq, hq, _ = q.shape
-    if k.shape[0] != b or tuple(v.shape[:3]) != tuple(k.shape[:3]):
-        raise ValueError(f"k {tuple(k.shape)} / v {tuple(v.shape)} must match each other and q's batch {b}")
-    sk, hk = k.shape[1], k.shape[2]
-    reason = unsupported_reason(b, sq, sk, hq, hk, q.shape[-1], v.shape[-1])
+    """(b, s, h, byte order) of q / k / v; ValueError for a call outside the contract. Written for few attribute
+    reads: on small shapes the host time of a call is what it costs."""
+    try:
+        b, sq, hq, dqk = q.shape
+        bk, sk, hk, dk = k.shape
+        bv, sv, hv, dv = v.shape
+        dtypes, device = (q.dtype, k.dtype, v.dtype), q.device
+        same_device = k.device == device and v.device == device
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError("q, k and v must be 4-D [b, s, h, d] torch tensors") from None
+    if dtypes != (_BF16, _BF16, _BF16):
+        raise ValueError(f"q, k and v must be bfloat16, not {dtypes}")
+    if device.type != "cuda" or not same_device:
+        raise ValueError(f"q, k and v must be on one GPU, not {q.device} / {k.device} / {v.device}")
+    if dk != dqk or (bk, bv, sv, hv) != (b, b, sk, hk):
+        raise ValueError(
+            f"k {tuple(k.shape)} / v {tuple(v.shape)} must match each other and q {tuple(q.shape)}"
+        )
+    reason = unsupported_reason(b, sq, sk, hq, hk, dqk, dv)
     if reason is not None:
         raise ValueError(reason)
     return b, sq, hq, _order((q, k, v))
@@ -113,7 +127,7 @@ def fwd(q, k, v, *, softmax_scale=None):
     stream of q's GPU. See ``contract`` in the manifest; ValueError, with nothing launched, outside it."""
     scale = _baked_scale(_scale(softmax_scale))
     b, sq, hq, order = _check_qkv(q, k, v)
-    with torch.cuda.device(q.device):
+    with _on(q.device):
         if order == "bshd":
             out, lse = ops_fwd.mla_fwd_bshd(q, k, v, causal=True, return_lse=True, softmax_scale=scale)
         else:
@@ -133,19 +147,23 @@ def bwd(dout, q, k, v, out, lse, *, softmax_scale=None):
     scale = _scale(softmax_scale)
     scale = _default_scale() if scale is None else scale
     b, sq, hq, order = _check_qkv(q, k, v)
-    for name, t in (("dout", dout), ("out", out)):
-        if not isinstance(t, torch.Tensor) or tuple(t.shape) != (b, sq, hq, D_V):
-            raise ValueError(f"{name} must be a [b, s, h, {D_V}] = {[b, sq, hq, D_V]} tensor")
-        if t.dtype != torch.bfloat16 or t.device != q.device:
-            raise ValueError(f"{name} must be bfloat16 on {q.device}")
-    if _order((out,)) != order and b > 1:
+    try:
+        shapes, dtypes = (dout.shape, out.shape, lse.shape), (dout.dtype, out.dtype, lse.dtype)
+        same_device = dout.device == q.device and out.device == q.device and lse.device == q.device
+    except AttributeError:
+        raise ValueError("dout, out and lse must be torch tensors") from None
+    if shapes != ((b, sq, hq, D_V), (b, sq, hq, D_V), (b, hq, sq)) or dtypes != (_BF16, _BF16, _F32):
+        raise ValueError(
+            f"dout and out must be bfloat16 [b, s, h, {D_V}] = {[b, sq, hq, D_V]}, lse fp32 [b, h, s] = {[b, hq, sq]}"
+        )
+    if not same_device:
+        raise ValueError(f"dout, out and lse must be on the GPU of q ({q.device})")
+    if b > 1 and _order((out,)) != order:
         raise ValueError(f"out must be in the byte order of q ({order}), as fwd returned it")
-    if not isinstance(lse, torch.Tensor) or tuple(lse.shape) != (b, hq, sq):
-        raise ValueError(f"lse must be the [b, h, s] = {[b, hq, sq]} tensor fwd returned")
-    if lse.dtype != torch.float32 or lse.device != q.device or not lse.permute(0, 2, 1).is_contiguous():
-        raise ValueError("lse must be the fp32 [b, h, s] view of [b, s, h] storage that fwd returned")
-    lse_k = lse.permute(0, 2, 1).reshape(b * sq, hq)
-    with torch.cuda.device(q.device):
+    if not lse.transpose(1, 2).is_contiguous():
+        raise ValueError("lse must be the [b, h, s] view of [b, s, h] storage that fwd returned")
+    lse_k = lse.transpose(1, 2).view(b * sq, hq)
+    with _on(q.device):
         if order == "bshd":
             return ops_bwd.mla_bwd_bshd(dout.contiguous(), q, k, v, out, lse_k, softmax_scale=scale)
         qs, ks, vs, outs, dos = (t.permute(1, 0, 2, 3) for t in (q, k, v, out, dout))

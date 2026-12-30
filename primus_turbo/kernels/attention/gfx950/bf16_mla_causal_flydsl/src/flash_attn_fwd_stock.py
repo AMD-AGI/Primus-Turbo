@@ -31,6 +31,7 @@ from flydsl.expr.utils.arith import _to_raw as as_mlir_value
 from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 
 from primus_turbo.common.flydsl.buffer_ops import buffer_ops
+
 from .attn_helper_stock import (
     NUM_XCD,
     DualwaveKernelContext,

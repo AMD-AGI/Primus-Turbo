@@ -185,7 +185,15 @@ def test_refuses_what_the_kernels_lack(case):
     with pytest.raises(ValueError):
         entry.fwd(q, k, v)
     b, s, h, _ = q.shape
-    request = {"b": b, "sq": s, "sk": k.shape[1], "hq": h, "hk": k.shape[2], "dqk": q.shape[-1], "dv": v.shape[-1]}
+    request = {
+        "b": b,
+        "sq": s,
+        "sk": k.shape[1],
+        "hq": h,
+        "hk": k.shape[2],
+        "dqk": q.shape[-1],
+        "dv": v.shape[-1],
+    }
     covered = b <= 128 and h <= 512 and k.shape[2] <= 512 and 256 <= s <= 32768  # the manifest's shapes
     if case.get("dtype") is None:  # a dtype is not a shape: only the entry refuses it
         assert not (covered and supports(request))

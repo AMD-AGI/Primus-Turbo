@@ -14,6 +14,7 @@ interleaved rounds, compilation outside the timed region) and prints TFLOP/s. Th
 of the same kernels, is not importable from this tree: the comparison with it is run from outside (see the PR).
 """
 
+import functools
 import statistics
 
 import torch
@@ -74,13 +75,12 @@ def main():
         out, lse = fwd(q, k, v)
         bwd(dout, q, k, v, out, lse)
         torch.cuda.synchronize()
-        tf = time_ms(lambda: fwd(q, k, v))
-        tb = time_ms(lambda: bwd(dout, q, k, v, out, lse))
+        tf = time_ms(functools.partial(fwd, q, k, v))
+        tb = time_ms(functools.partial(bwd, dout, q, k, v, out, lse))
         print(
             f"{b:>3} {s:>6} {h:>4} {order:>5} {tf:8.3f} {flops(b, s, h) / tf / 1e9:6.0f}"
             f" {tb:8.3f} {flops(b, s, h, True) / tb / 1e9:6.0f}"
         )
-        del q, k, v, dout, out, lse
 
 
 if __name__ == "__main__":
