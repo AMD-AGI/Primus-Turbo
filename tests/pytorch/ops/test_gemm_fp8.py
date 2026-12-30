@@ -750,7 +750,7 @@ def test_gemm_fp8_user_backend_overrides_config_default(dispatch_state):
     [
         (ScalingGranularity.ROWWISE, BackendType.TRITON),
         (ScalingGranularity.BLOCKWISE, BackendType.TRITON),
-        (ScalingGranularity.MX_BLOCKWISE, BackendType.HIPBLASLT),
+        (ScalingGranularity.MX_BLOCKWISE, BackendType.TURBO),
     ],
 )
 def test_gemm_fp8_config_default_backend_other_granularities(dispatch_state, granularity, builtin):
@@ -759,7 +759,7 @@ def test_gemm_fp8_config_default_backend_other_granularities(dispatch_state, gra
         require_mxfp8()
         require_gfx950("the TURBO MXFP8 GEMM")
         kwargs = dict(block_size=MXFP8_BLOCK_SIZE, scale_dtype=ScaleDtype.E8M0)
-        preferred = BackendType.TURBO
+        preferred = BackendType.HIPBLASLT
     else:
         kwargs = dict(block_size=128) if granularity == ScalingGranularity.BLOCKWISE else {}
         preferred = BackendType.CK
@@ -1131,8 +1131,6 @@ DET_MX_SHAPES = [(1024, 2048, 1536), (4096, 6144, 4096)]
 )
 @pytest.mark.deterministic
 def test_det_gemm_fp8_mx(request, det_seed, m, n, k, fmt, dtype, backend):
-    if backend == BackendType.TURBO:
-        pytest.skip("TURBO backend is not deterministic")
     require_mxfp8()
     GlobalBackendManager.set_gemm_backend(backend)
     _check_gemm_fp8_det(

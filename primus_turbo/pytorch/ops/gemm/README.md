@@ -88,8 +88,8 @@ What the dense GEMM's dispatch adds to those rules is small:
 - **The defaults** are in `dispatch/gemm/policies/<arch>.py`, data only: per contract the backend that runs it, the
   Cell each backend runs (hipBLASLt and CK their libraries' Cells, TRITON its four Triton Cells, FLYDSL on gfx1250 its
   two, TURBO on gfx950 its MXFP8 Cell) and whether it runs it above the shapes its manifest claims (`any_shape`), and the contracts with one kernel.
-  bf16, fp16 and fp32 run hipBLASLt. FP8 follows the scales: hipBLASLt for one per tensor and for MXFP8, Triton per row
-  and per block. gfx1250 has one MXFP8 kernel, a FlyDSL Cell. A new architecture without a file
+  bf16, fp16 and fp32 run hipBLASLt. FP8 follows the scales: hipBLASLt for one per tensor, Triton per row and per block; MXFP8
+  runs TURBO's HIP Cell on gfx950. gfx1250 has one MXFP8 kernel, a FlyDSL Cell. A new architecture without a file
   has the common backends and no default Cell.
 - **How a call reads in the words of its contract** is `_bf16.py` and `_fp8.py` (their `CELLS`): architecture,
   layout, precision, shape, and the form (adding into `out`, the dtype of `out`, a transposed `out`, the operand format).

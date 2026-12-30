@@ -49,8 +49,6 @@ BACKEND: Dict[str, BackendType] = {
     "gemm_fp8_tensorwise": BackendType.HIPBLASLT,
     "gemm_fp8_rowwise": BackendType.TRITON,
     "gemm_fp8_blockwise": BackendType.TRITON,
-    # The Turbo HIP Cell of gfx950 is faster on most shapes but does not repeat bit for bit, so it runs only where it
-    # is asked for.
     "gemm_mxfp8": BackendType.HIPBLASLT,
 }
 

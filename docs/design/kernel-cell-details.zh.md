@@ -223,7 +223,7 @@ JAX 不使用 PyTorch 的默认 ID，也不加载 Torch Cell。
 ### 现有 defaults 中，哪些信息属于 Ops
 
 现有 [dense 默认表][dense] 按技术和契约指定 Cell，[grouped 默认表][grouped] 还区分布局。
-以当前 MXFP8 GEMM 为例。[gfx950][dense950] 有 HIP Cell，但常规执行默认选 hipBLASLt；
+以当前 MXFP8 GEMM 为例。[gfx950][dense950] 有 HIP Cell 和 hipBLASLt Cell，常规执行默认选 HIP Cell；
 [gfx1250][dense1250] 的配置则注明 hipBLASLt 的结果不正确，默认选 FlyDSL。
 前者是两个可用实现之间的取舍，后者还包含一条正确性限制。即使用户显式指定了库，也不能绕过这条限制。
 

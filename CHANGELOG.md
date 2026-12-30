@@ -323,6 +323,10 @@ The entries after this section are of `main`; the operators of the branch are in
   `ck_grouped_gemm_fp8_variable_k` take `out=None`: given, it is contiguous and of the shape and dtype they write,
   and they write into it and return it. The CK Cells and `bf16_grouped_m_hipblaslt` hand them the harness's `out`
   instead of copying a new tensor into it; a blockwise `trans_c` in NT and NN still does.
+- The dense MXFP8 GEMM runs TURBO (`gemm/gfx950/mxfp8_nt_4wave_hip`) by default on gfx950, as on `main`, no more
+  hipBLASLt: it is faster on most recorded shapes and repeats bit for bit (every gfx950 record of the Cell;
+  `test_det_gemm_fp8_mx` no longer skips TURBO). It replaces `out`: a call that adds into `out` falls back to
+  hipBLASLt, and `mx_wgrad_accum_supported` answers False for the dense GEMM unless hipBLASLt is pinned.
 - The grouped GEMM's bf16 / fp16 libraries are Cells too: `grouped_gemm/generic/bf16_grouped_m_ck` and
   `bf16_variable_k_ck` (gfx942, gfx950; `cap_cu`; `requires: [ck]`), `bf16_grouped_m_hipblaslt` and
   `bf16_variable_k_hipblaslt` (gfx942, gfx950, gfx1250; the variable-K one adds into `out`, writes fp32 and takes

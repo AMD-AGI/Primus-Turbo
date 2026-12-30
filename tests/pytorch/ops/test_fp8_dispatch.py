@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from primus_turbo.common.backend import BackendChoice
-from primus_turbo.common.device import build_ck, is_gfx1250
+from primus_turbo.common.device import build_ck, is_gfx950, is_gfx1250
 from primus_turbo.common.operand_format import mx
 from primus_turbo.dispatch import _cells as _dispatch_cells
 from primus_turbo.dispatch.gemm import _fp8 as fp8
@@ -70,7 +70,7 @@ def test_the_default_backends(arch, name):
     arch(name)
     a = torch.zeros(1)
     dense = {g: dispatch._default(fp8.CONTRACT[g], a).name for g in ScalingGranularity}
-    mx = "FLYDSL" if name == "gfx1250" else "HIPBLASLT"
+    mx = {"gfx950": "TURBO", "gfx1250": "FLYDSL"}.get(name, "HIPBLASLT")
     assert dense == {TENSORWISE: "HIPBLASLT", ROWWISE: "TRITON", BLOCKWISE: "TRITON", MX: mx}
     assert dispatch._default("gemm", a) is BackendType.HIPBLASLT
     assert dispatch._default(fp8.CONTRACT[TENSORWISE], a, BackendType.CK) is BackendType.CK
@@ -356,23 +356,25 @@ def test_what_runs_the_mxfp8_gemms_takes(name):
     if name == "gfx942":  # no MXFP8 GEMM runs there
         assert dense is None and grouped is None
     elif name == "gfx950":
-        assert dense == _dispatch_cells.cell_of("gemm/gfx950/mxfp8_hipblaslt").takes
+        assert dense == _dispatch_cells.cell_of("gemm/gfx950/mxfp8_nt_4wave_hip").takes
         assert grouped == _dispatch_cells.cell_of("grouped_gemm/gfx950/mxfp8_nt_variable_k_flydsl").takes
     else:
         assert dense == _dispatch_cells.cell_of("gemm/gfx1250/mxfp8_nt_tdm_flydsl").takes
     assert _dispatch_cells.operand_formats(dense)[0] == (mx.BLOCK16 if name == "gfx1250" else mx.ROW_MAJOR)
     fp32, half = torch.zeros(64, 64), torch.zeros(64, 64, dtype=BF16)
-    for takes in (dense, grouped):
-        assert _dispatch_cells.adds_into(takes, fp32) is (name != "gfx942")
-        assert _dispatch_cells.adds_into(takes, half) is (name != "gfx942")
+    # the dense default of gfx950, TURBO's Cell, replaces out
+    adds = {"gfx942": (False, False), "gfx950": (False, True), "gfx1250": (True, True)}[name]
+    for takes, expected in zip((dense, grouped), adds):
+        assert _dispatch_cells.adds_into(takes, fp32) is expected
+        assert _dispatch_cells.adds_into(takes, half) is expected
         assert not _dispatch_cells.adds_into(takes, fp32[:, ::2])
 
     pin = lambda backend: fp8.GEMMFP8KernelDispatcher.takes(  # noqa: E731
         name, "gemm_mxfp8", "NT", BackendChoice(backend=backend)
     )
     assert pin(BackendType.CK) is None  # no MXFP8 GEMM of CK
-    if name == "gfx950":  # TURBO's Cell replaces out
-        assert not _dispatch_cells.adds_into(pin(BackendType.TURBO), fp32)
+    if name == "gfx950":  # hipBLASLt's Cell adds into out
+        assert _dispatch_cells.adds_into(pin(BackendType.HIPBLASLT), fp32)
     assert dispatch_grouped._default_adds(name) is (name == "gfx1250")
 
 
@@ -405,9 +407,17 @@ def test_a_library_runs_the_forms_it_names(arch):
 def test_mx_wgrad_accum_supported_asks_the_gemm():
     """A framework asks before it lets the MXFP8 weight gradient be added into ``main_grad``: answered by the GEMM of
     the GPU, whatever runs it there, a Cell or a library. True for a contiguous fp32 ``main_grad`` where the GPU runs
-    MXFP8, False where it does not, and for a ``main_grad`` that is not contiguous."""
+    MXFP8 with a kernel that adds, False where it does not (the dense default of gfx950 replaces out), and for a
+    ``main_grad`` that is not contiguous."""
     supported = check_mxfp8_support()[0]
     for grouped in (False, True):
         main_grad = torch.zeros((2, 256, 256) if grouped else (256, 256), device="cuda")
-        assert mx_wgrad_accum_supported(grouped, main_grad) is supported, grouped
+        adds = supported and (grouped or not is_gfx950())
+        assert mx_wgrad_accum_supported(grouped, main_grad) is adds, grouped
         assert not mx_wgrad_accum_supported(grouped, main_grad[..., ::2]), grouped
+    if supported and is_gfx950():
+        GlobalBackendManager.set_gemm_backend(BackendType.HIPBLASLT, PrecisionType.FP8)
+        try:
+            assert mx_wgrad_accum_supported(False, torch.zeros(256, 256, device="cuda"))
+        finally:
+            GlobalBackendManager.reset()
