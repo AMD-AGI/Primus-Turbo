@@ -48,11 +48,65 @@ def run(
         raise ValueError(
             f"layout must be one of {list(TRANSPOSED)} and write one of {list(WRITES)}, not {layout!r} and {write!r}"
         )
-    _check(a, a_scale_inv, b, b_scale_inv, out, *flags)
+    if not _taken(a, a_scale_inv, b, b_scale_inv, out, *flags):
+        _check(a, a_scale_inv, b, b_scale_inv, out, *flags)
+        raise ValueError("a call outside the contract")  # not reached: _check names what is wrong
     gemm_fp8_tensorwise_flydsl_kernel(a, a_scale_inv, b, b_scale_inv, *flags, out.dtype, False, beta, out)
 
 
+def _taken(a, sa, b, sb, out, trans_a, trans_b):
+    """Whether the call is one the Cell runs: ``_check``'s conditions, with as few tensor queries as each takes (the
+    host time of every call). False for a call that ``_check`` refuses; RuntimeError on a GPU that is not gfx950."""
+    tensor = torch.Tensor
+    if not (
+        isinstance(a, tensor)
+        and isinstance(b, tensor)
+        and isinstance(out, tensor)
+        and isinstance(sa, tensor)
+        and isinstance(sb, tensor)
+        and a.ndim == 2
+        and b.ndim == 2
+        and out.ndim == 2
+        and a.dtype in DTYPES
+        and b.dtype in DTYPES
+        and out.dtype in OUT_DTYPES
+        and sa.dtype == torch.float32
+        and sb.dtype == torch.float32
+        and sa.numel() == 1
+        and sb.numel() == 1
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and out.is_contiguous()
+    ):
+        return False
+    gpu = a.get_device()
+    if (
+        gpu < 0
+        or b.get_device() != gpu
+        or out.get_device() != gpu
+        or sa.get_device() != gpu
+        or sb.get_device() != gpu
+    ):
+        return False
+    (a0, a1), (b0, b1) = a.shape, b.shape
+    k, m = (a0, a1) if trans_a else (a1, a0)
+    n, b_k = (b0, b1) if trans_b else (b1, b0)
+    if not (
+        b_k == k
+        and out.shape == (m, n)
+        and 1 <= m <= MAX_MN
+        and 1 <= n <= MAX_MN
+        and K_MIN <= k <= MAX_K
+        and not (a1 | b1) % ROW_MULTIPLE
+    ):
+        return False
+    if not _is_gfx950(gpu):
+        raise RuntimeError("gemm/gfx950/fp8_tensorwise_autotune_flydsl runs on gfx950 only")
+    return True
+
+
 def _check(a, a_scale_inv, b, b_scale_inv, out, trans_a, trans_b):
+    """Raise ValueError naming what puts a call outside the contract."""
     for name, t in (("a", a), ("b", b), ("out", out)):
         if not isinstance(t, torch.Tensor) or t.ndim != 2:
             raise ValueError(f"{name} must be a 2-D torch tensor")
