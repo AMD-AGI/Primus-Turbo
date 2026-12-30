@@ -151,6 +151,9 @@ def test_bwd_fake_shapes():
         (dict(k=1536), "K and F of 1024"),
         (dict(f=1536), "K and F of 1024"),
         (dict(h=384), "F and H must be multiples of 256"),
+        (dict(k=0), r"K and F positive multiples of 1024.*K=0 F=\d+ H=\d+"),
+        (dict(f=0), r"K and F positive multiples of 1024.*F=0"),
+        (dict(h=0), r"F and H must be positive multiples of 256.*H=0"),
     ],
 )
 def test_the_ops_and_their_fakes_refuse_shapes_the_a6w4_linears_do_not_take(shapes, match):
@@ -159,6 +162,20 @@ def test_the_ops_and_their_fakes_refuse_shapes_the_a6w4_linears_do_not_take(shap
     with FakeTensorMode(allow_non_fake_inputs=True):
         with pytest.raises(ValueError, match=match):
             impl.mlp_fp6_a6w4_fwd_impl(*_operands(**shapes), True)
+
+
+@pytest.mark.parametrize("zero", ["k", "f", "h"])
+def test_a_zero_size_is_refused_before_a_kernel_set_is_built(monkeypatch, zero):
+    """A zero K, F or H passed the ``%`` checks (0 is a multiple of everything) and then failed on a stride in the packer or in a
+    launch with an invalid argument. The body refuses it first: the kernel set that holds every packer and GEMM is never built."""
+
+    def tripwire(*args, **kwargs):
+        raise AssertionError("a kernel set was built for a zero-sized operand")
+
+    monkeypatch.setattr(impl, "A6W4KernelSet", tripwire)
+    for want_grad in (False, True):
+        with pytest.raises(ValueError, match="positive multiples"):
+            impl._mlp_fp6_a6w4_fwd(*_operands(**{zero: 0}), want_grad)
 
 
 def test_operand_rules_name_the_operand():
