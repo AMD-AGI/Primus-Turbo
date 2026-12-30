@@ -319,8 +319,8 @@ __global__ void __launch_bounds__(kFinalThreads)
                                              (size_t) t * a.K + lane)
                     : 0.f;
         }
-        // Rows and weights of the valid entries; up to the next multiple of kReduceRows the last
-        // row repeats with weight 0, so the loads go out in groups without branches.
+        // Rows and weights of the valid entries; up to the next multiple of kPlacedReduceRows the
+        // last row repeats with weight 0, so the loads go out in groups without branches.
         const int   n   = __popc(valid);
         const int   vec = a.row / 16;
         const auto *base =
@@ -331,7 +331,7 @@ __global__ void __launch_bounds__(kFinalThreads)
         uint32_t     v = valid;
 #pragma unroll
         for (int j = 0; j < kMaxTopk; j++) {
-            if (j < (n + kReduceRows - 1) / kReduceRows * kReduceRows) {
+            if (j < (n + kPlacedReduceRows - 1) / kPlacedReduceRows * kPlacedReduceRows) {
                 const bool has = v != 0;
                 k              = has ? __ffs(v) - 1 : k;
                 v &= v - 1;
@@ -347,32 +347,32 @@ __global__ void __launch_bounds__(kFinalThreads)
             }
         }
         uint4 *o = out + (size_t) t * vec;
-        for (int c0 = lane; c0 < vec; c0 += kReduceChunks * kWave) {
-            int c[kReduceChunks];
+        for (int c0 = lane; c0 < vec; c0 += kPlacedReduceChunks * kWave) {
+            int c[kPlacedReduceChunks];
 #pragma unroll
-            for (int u = 0; u < kReduceChunks; u++)
+            for (int u = 0; u < kPlacedReduceChunks; u++)
                 c[u] = min(c0 + u * kWave, vec - 1);
-            float acc[kReduceChunks][8] = {};
+            float acc[kPlacedReduceChunks][8] = {};
 #pragma unroll
-            for (int j = 0; j < kMaxTopk; j += kReduceRows) {
+            for (int j = 0; j < kMaxTopk; j += kPlacedReduceRows) {
                 if (j >= n)
                     break;
-                u32x4 r[kReduceRows][kReduceChunks];
+                u32x4 r[kPlacedReduceRows][kPlacedReduceChunks];
 #pragma unroll
-                for (int u = 0; u < kReduceRows; u++) {
+                for (int u = 0; u < kPlacedReduceRows; u++) {
                     const zero_arch::EngineRows rows(src[j + u], a.row);
 #pragma unroll
-                    for (int w = 0; w < kReduceChunks; w++)
+                    for (int w = 0; w < kPlacedReduceChunks; w++)
                         r[u][w] = rows[c[w]];
                 }
 #pragma unroll
-                for (int u = 0; u < kReduceRows; u++)
+                for (int u = 0; u < kPlacedReduceRows; u++)
 #pragma unroll
-                    for (int w = 0; w < kReduceChunks; w++)
+                    for (int w = 0; w < kPlacedReduceChunks; w++)
                         fma8(acc[w], ws[j + u], r[u][w]);
             }
 #pragma unroll
-            for (int w = 0; w < kReduceChunks; w++)
+            for (int w = 0; w < kPlacedReduceChunks; w++)
                 o[c[w]] = pack8(acc[w]);
         }
     }

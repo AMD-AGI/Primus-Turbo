@@ -58,6 +58,10 @@ constexpr int kCopyUnroll   = 16; // uint4 loads in flight per lane in the local
 constexpr int kReduceChunks = 4;  // 16-byte chunks per lane and row in a combine reduce step
 constexpr int kReduceRows   = 2;  // rows loaded together in a combine reduce step
 constexpr int kRedTok       = 2;  // tokens per combine reduce block
+// kReduceChunks and kReduceRows for the placed combine final (gfx1250 transfers; compiled here,
+// never launched).
+constexpr int kPlacedReduceChunks = kReduceChunks;
+constexpr int kPlacedReduceRows   = kReduceRows;
 // Tokens per combine post step. A step is a few round trips (its tags, the ring stores, the write
 // pointer in host memory, the doorbell); a queue per source walks all of the source's tokens
 // (64 -> 256: combine_kernel 1104 -> 404 us at EP8 T=8192).
