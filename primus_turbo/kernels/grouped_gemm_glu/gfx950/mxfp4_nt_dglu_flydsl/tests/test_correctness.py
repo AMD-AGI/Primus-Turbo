@@ -111,9 +111,12 @@ def _gate(x, act):
     if act == "silu":
         s = torch.sigmoid(x)
         return x * s, s + x * s * (1 - s)
+    # gelu (tanh approximation) as x * sigmoid(2u), u = a (x + b x^3): the same function as 0.5 x (1 + tanh u),
+    # which underflows to exactly 0 in fp64 below x = -8 while the value is still ~1e-20 (an MX block of such values
+    # gets a scale of its own)
     a, b = 0.7978845608028654, 0.044715
-    t = torch.tanh(a * (x + b * x**3))
-    return 0.5 * x * (1 + t), 0.5 * (1 + t) + 0.5 * x * (1 - t * t) * a * (1 + 3 * b * x * x)
+    s = torch.sigmoid(2 * a * (x + b * x**3))
+    return x * s, s + x * s * (1 - s) * 2 * a * (1 + 3 * b * x * x)
 
 
 class Case:
@@ -196,7 +199,7 @@ def _close(name, got, ref):
     assert snr >= 45, f"{name}: SNR {float(snr):.1f} dB"
 
 
-def _quantized(name, values, scales, ref):
+def _quantized(name, values, scales, ref, sr=False):
     """Dequantized-free values [n, c] (E2M1 in fp64) and the scale bytes of each, against ``ref`` [n, c]."""
     sc = torch.exp2(scales.double() - 127)
     got = values * sc
@@ -205,7 +208,9 @@ def _quantized(name, values, scales, ref):
     block = torch.nn.functional.pad(ref.abs(), (0, pad)).view(ref.shape[0], -1, 32).amax(-1)
     block = block.repeat_interleave(32, dim=1)[:, : ref.shape[1]]
     # the bfloat16 roundings of the values a rotated element mixes are relative to the block, not to the element
-    bound = torch.exp2(e - 1) * sc + 2**-8 * ref.abs() + 2**-7 * block
+    # stochastic rounding: main's kernels may round a value just below a power of two past it, to the second
+    # neighbour, so its error reaches the step of the binade above (twice the value's own)
+    bound = torch.exp2(e - 1) * sc * (2 if sr else 1) + 2**-8 * ref.abs() + 2**-7 * block
     worst = float(((got - ref).abs() / bound).max()) if ref.numel() else 0.0
     assert worst <= 1.0, f"{name}: off by {worst:.3g} of the bound"
 
@@ -214,7 +219,7 @@ def _check_copies(c, ref):
     rows = torch.cat([torch.arange(c.rows[j], c.rows[j] + n, device=DEV) for j, n in enumerate(c.lens)])
     cols = torch.cat([torch.arange(c.cols[j], c.cols[j] + n, device=DEV) for j, n in enumerate(c.lens)])
     row_sc = c.row_scale.view(torch.uint8).repeat_interleave(32, dim=1)
-    _quantized("row-wise copy", _values(c.row)[rows, : c.n_out], row_sc[rows, : c.n_out], ref)
+    _quantized("row-wise copy", _values(c.row)[rows, : c.n_out], row_sc[rows, : c.n_out], ref, c.form.get("row_sr", False))
     # the col-wise copy holds, per row of the transpose, H16 / 4 applied to every 16 consecutive columns; a group's
     # columns past its length (to its multiple of 256) hold zeros, which the rotation mixes with nothing else
     full = torch.zeros(c.n_out, c.col.shape[1] * 2, dtype=torch.float64, device=DEV)
@@ -224,7 +229,7 @@ def _check_copies(c, ref):
     inside = torch.zeros(full.shape[1], dtype=torch.bool, device=DEV)
     for j, n in enumerate(c.lens):
         inside[c.cols[j] : c.cols[j + 1]] = True
-    _quantized("col-wise copy", _values(c.col)[:, inside], col_sc[:, inside], rotated[:, inside])
+    _quantized("col-wise copy", _values(c.col)[:, inside], col_sc[:, inside], rotated[:, inside], c.form.get("col_sr", False))
     if 2 * c.row.shape[1] != c.n_out:  # the columns past n_out: zero codes and scale bytes
         assert (c.row.view(torch.uint8)[:, c.n_out // 2 :] == 0).all()
         assert (c.row_scale.view(torch.uint8)[:, c.n_out // 32 :] == 0).all()

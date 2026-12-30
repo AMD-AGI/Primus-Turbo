@@ -98,9 +98,12 @@ def _gate(x, act):
     if act == "silu":
         s = torch.sigmoid(x)
         return x * s, s + x * s * (1 - s)
+    # gelu (tanh approximation) as x * sigmoid(2u), u = a (x + b x^3): the same function as 0.5 x (1 + tanh u),
+    # which underflows to exactly 0 in fp64 below x = -8 while the value is still ~1e-20 (an MX block of such values
+    # gets a scale of its own)
     a, b = 0.7978845608028654, 0.044715
-    t = torch.tanh(a * (x + b * x**3))
-    return 0.5 * x * (1 + t), 0.5 * (1 + t) + 0.5 * x * (1 - t * t) * a * (1 + 3 * b * x * x)
+    s = torch.sigmoid(2 * a * (x + b * x**3))
+    return x * s, s + x * s * (1 - s) * 2 * a * (1 + 3 * b * x * x)
 
 
 class Case:
