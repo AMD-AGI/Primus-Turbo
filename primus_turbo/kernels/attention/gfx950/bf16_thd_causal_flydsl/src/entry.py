@@ -19,6 +19,7 @@ The two entries are one Cell because ``bwd`` consumes what ``fwd`` saved: the ou
 ``[total_q, Hq]`` float32, natural log and sink-inclusive.
 """
 
+import contextlib
 import functools
 import math
 
@@ -198,8 +199,9 @@ def _fwd_module(Hq, Hkv, D, causal, cross_seqlen, emit_lse, window_left, sbhd=Fa
 _PROCESS_GPU = None
 
 
-def _pin_gpu(device):
-    """ValueError when ``device`` is not the GPU of the process's first call; records it on the first."""
+def _on_gpu(device):
+    """The context to launch on ``device`` in: ValueError when it is not the GPU of the process's first call
+    (recorded on the first); the device made current only when it is not (as main's custom-op wrapper does)."""
     global _PROCESS_GPU
     index = device.index if device.index is not None else torch.cuda.current_device()
     if _PROCESS_GPU is None:
@@ -209,6 +211,7 @@ def _pin_gpu(device):
             f"this process runs these kernels on cuda:{_PROCESS_GPU} (its first call); a call on cuda:{index} "
             "cannot launch the code compiled there: one GPU per process"
         )
+    return contextlib.nullcontext() if index == torch.cuda.current_device() else torch.cuda.device(index)
 
 
 _CURRENT_STREAMS = {}
@@ -252,8 +255,7 @@ def fwd(
     _check_window_offset(window_left, sq, skv)
     _check_scale(softmax_scale, d)
     sink = _check_sink(sink, hq, q.device)
-    _pin_gpu(q.device)
-    with torch.cuda.device(q.device):
+    with _on_gpu(q.device):
         # Grid tiles by the max per-segment length; equal-length is max_seqlen == per-seg length.
         mod = _fwd_module(
             hq, hk, d, True, sq != skv, bool(return_lse), window_left, has_sink=sink is not None
@@ -323,8 +325,7 @@ def bwd(
         or not lse.is_contiguous()
     ):
         raise ValueError(f"lse must be contiguous float32 [B * Sq, Hq] = [{b * sq}, {hq}] on {q.device}")
-    _pin_gpu(q.device)
-    with torch.cuda.device(q.device):
+    with _on_gpu(q.device):
         # rect16 wants head-major [B,Hq,Sq]; left non-contiguous so the -log2e prescale
         # inside the backward materialises it in one pass instead of copy-then-scale.
         lse_bhsq = lse.reshape(b, sq, hq).permute(0, 2, 1)
