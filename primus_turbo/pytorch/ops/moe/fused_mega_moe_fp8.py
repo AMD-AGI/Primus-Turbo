@@ -472,7 +472,14 @@ class FusedMegaMoEFP8Stage2PostNormFunction(torch.autograd.Function):
         with torch.profiler.record_function("mega_moe_fp8_stage2_post_norm_forward"):
             handle = tuple(handle)
             y, state.act_colwise, l2, rstd = _mx1250().stage2_post_norm_forward(
-                l1, w2, handle, topk_idx, dispatch_weights, norm_weight, eps, activation,
+                l1,
+                w2,
+                handle,
+                topk_idx,
+                dispatch_weights,
+                norm_weight,
+                eps,
+                activation,
                 save_bwd=ctx.needs_input_grad[3],
             )
             ctx.set_materialize_grads(False)
@@ -613,7 +620,15 @@ def fused_mega_moe_fp8_stage2(
         if not is_gfx1250() or fc1_bias is not None or fc2_bias is not None:
             raise NotImplementedError("MXFP8 MegaMoE's post norm: gfx1250 only, without expert biases")
         return FusedMegaMoEFP8Stage2PostNormFunction.apply(
-            l1, dispatch_weights, topk_idx, w2, post_norm_weight, float(post_norm_eps), state, activation, *handle
+            l1,
+            dispatch_weights,
+            topk_idx,
+            w2,
+            post_norm_weight,
+            float(post_norm_eps),
+            state,
+            activation,
+            *handle,
         )
     y = FusedMegaMoEFP8Stage2Function.apply(
         l1,

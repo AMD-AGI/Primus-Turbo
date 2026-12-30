@@ -82,8 +82,19 @@ class MegaMoEMXFP8PostNormGfx1250EPTest(MultiProcContinuousTest):
     def device(self) -> torch.device:
         return torch.device("cuda", self.rank)
 
-    def _run(self, num_tokens, hidden, inter, experts_per_rank, num_topk, *, token_step=0, calls=2, fp32_accum=False,
-             skew=False):
+    def _run(
+        self,
+        num_tokens,
+        hidden,
+        inter,
+        experts_per_rank,
+        num_topk,
+        *,
+        token_step=0,
+        calls=2,
+        fp32_accum=False,
+        skew=False,
+    ):
         torch.cuda.set_device(self.device)
         group, rank = dist.group.WORLD, self.rank
         num_experts = experts_per_rank * self.world_size
