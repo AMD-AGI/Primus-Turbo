@@ -12,15 +12,15 @@ One gfx942 GPU. For each shape and precision the Cell is checked against the ref
 on ragged groups in one interleaved run with the baselines:
 
   ck                  the Cell grouped_gemm/generic/bf16_variable_k_ck (Composable Kernel)
-  hipblaslt           hipBLASLt, one call per group, with the copy into ``out`` it needs
+  hipblaslt           the Cell grouped_gemm/generic/bf16_variable_k_hipblaslt (one GEMM per group)
 
 ``--record`` appends a validate and a bench record per shape to the Cell's results.jsonl.
 """
 
 import primus_turbo.pytorch  # noqa: F401  registers the ops of the baselines
-from primus_turbo.dispatch.grouped_gemm.contracts import _baselines
 from primus_turbo.kernels import _bench
 from primus_turbo.kernels.grouped_gemm.generic.bf16_variable_k_ck.src.entry import run as ck
+from primus_turbo.kernels.grouped_gemm.generic.bf16_variable_k_hipblaslt.src.entry import run as hipblaslt
 
 PRECISIONS = ("bf16", "fp16")
 SHAPES = [  # (g, m, n, k)
@@ -33,7 +33,7 @@ SHAPES = [  # (g, m, n, k)
     (4, 256, 256, 1024),  # small: launch overhead dominates
     (5, 1000, 776, 3000),  # m and n not multiples of a tile
 ]
-BASELINES = {"ck": ck, "hipblaslt": _baselines.hipblaslt_variable_k}
+BASELINES = {"ck": ck, "hipblaslt": hipblaslt}
 
 if __name__ == "__main__":
     _bench.main(__file__)
