@@ -215,6 +215,22 @@ def test_refuses_a_q_past_the_int32_offsets():
     assert entry.unsupported_reason(1, 32768, 32768, 341, 341, D_QK, D_V) is None
 
 
+def test_sbhd_dk_bound():
+    """At b > 1 in sbhd bytes the backward's last kv band addresses dK rows past s; past 4 GiB of them main's kernel
+    wraps around (b 4, s 8192, h 340: dK 6 dB). The largest shape inside the bound runs right, the next is refused."""
+    assert entry.sbhd_dk_bytes(4, 8192, 338) < 2**32 <= entry.sbhd_dk_bytes(4, 8192, 339)
+    check(4, 8192, 338, order="sbhd", heads=(0, 337))
+    q, k, v = (
+        t.permute(1, 0, 2, 3)
+        for t in (
+            torch.empty(8192, 4, 339, d, device="cuda", dtype=torch.bfloat16) for d in (D_QK, D_QK, D_V)
+        )
+    )
+    with pytest.raises(ValueError):
+        entry.fwd(q, k, v)
+    check(1, 32768, 340, order="bshd", heads=(0, 339))  # b 1 (and bshd): no such bound
+
+
 def test_backward_refuses_state_that_is_not_the_forwards():
     q, k, v = _qkv(b=2)
     out, lse = entry.fwd(q, k, v)

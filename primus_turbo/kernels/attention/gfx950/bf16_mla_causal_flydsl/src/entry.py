@@ -31,6 +31,8 @@ D_QK, D_V = 192, 128
 SEQ_MULTIPLE = 256  # the forward runs 256-row q blocks (the backward 32-row ones)
 MAX_BATCH, MAX_HEADS, MAX_Q_BLOCKS = 1 << 7, 1 << 9, 1 << 15  # the forward's persistent job packing
 I32_MAX = 2**31 - 1  # q's elements, as int32 buffer offsets
+U32_MAX = 2**32 - 1
+BLOCK_KV = 192  # the backward's kv band (ops_bwd.mla_bwd_*'s block_kv)
 _BF16, _F32 = torch.bfloat16, torch.float32
 
 
@@ -54,6 +56,12 @@ def _scale(softmax_scale):
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError(f"softmax_scale must be finite and positive, not {scale}")
     return scale
+
+
+def sbhd_dk_bytes(b, sk, hk):
+    """The byte extent of the sbhd dK workspace that the backward's kv bands address: the last band of 192 rows runs
+    past sk, and at b > 1 its rows sit after every batch's."""
+    return -(-sk // BLOCK_KV) * BLOCK_KV * b * hk * D_QK * 2
 
 
 def unsupported_reason(b, sq, sk, hq, hk, dqk, dv):
@@ -116,7 +124,13 @@ def _check_qkv(q, k, v):
     reason = unsupported_reason(b, sq, sk, hq, hk, dqk, dv)
     if reason is not None:
         raise ValueError(reason)
-    return b, sq, hq, _order((q, k, v))
+    order = _order((q, k, v))
+    if order == "sbhd" and b > 1 and sbhd_dk_bytes(b, sk, hk) > U32_MAX:
+        raise ValueError(
+            "sbhd at b > 1: the backward's dK rows of the last kv band reach past 4 GiB, where main's kernel wraps "
+            "around and overwrites other rows of dK (b * ceil(s / 192) * 192 * h * 384 bytes must stay under 2**32)"
+        )
+    return b, sq, hq, order
 
 
 def fwd(q, k, v, *, softmax_scale=None):

@@ -22,4 +22,5 @@ def supports(request) -> bool:
         and hq == hk
         and sq % SEQ_MULTIPLE == 0
         and b * sq * hq * request["dqk"] <= I32_MAX
+        # at b > 1 in sbhd bytes also b * ceil(s / 192) * 192 * h * 384 < 2**32 (entry.py): no byte order here
     )

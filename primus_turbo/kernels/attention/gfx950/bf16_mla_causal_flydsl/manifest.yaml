@@ -18,7 +18,9 @@ contract: >-
   fwd returned them, dout [b, s, h, 128] bfloat16 in any byte order (copied to the order of q when not in it);
   dq, dk, dv are new, in the order of q, k, v; softmax_scale must be the forward's. dQ is accumulated with bf16
   atomics over several images, so the backward is not bitwise repeatable (the forward is). s is a multiple of 256,
-  b at most 128, h at most 512, s / 256 at most 32768, b * s * h * 192 at most 2**31 - 1. Both enqueue on torch's
+  b at most 128, h at most 512, s / 256 at most 32768, b * s * h * 192 at most 2**31 - 1, and in sbhd bytes at b > 1
+  b * ceil(s / 192) * 192 * h * 384 under 2**32 (past it main's backward writes dK rows of its last kv band
+  wrapped onto others: refused here). Both enqueue on torch's
   current stream of q's GPU and do not synchronize. The first call of a new (h, scale, order) for the forward and
   of a new (b, s, h, scale, order) for the backward compiles with FlyDSL (seconds); the forward keeps up to 64
   compiled modules and job tables, the backward every compiled set. Raises ValueError, launching nothing, for any
