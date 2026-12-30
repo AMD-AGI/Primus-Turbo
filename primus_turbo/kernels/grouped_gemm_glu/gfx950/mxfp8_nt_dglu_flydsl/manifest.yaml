@@ -1,0 +1,77 @@
+operator: grouped_gemm_glu
+arch: gfx950
+backend: flydsl
+precision: [mxfp8_e4m3, mxfp8_e5m2, mxfp8_e5m2xe4m3, mxfp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: NT
+operand_format: [row_major, b_k_blocked]
+shapes:
+  - {g: [1, 256], m: [1, 262144], i: [64, 16384], k: [256, 16384]}
+contract: >-
+  run(a, a_scale, b, b_scale, probs, group_offs, group_offs_out, intermediate, grad_row, grad_row_scale, grad_col,
+  grad_col_scale, grad_probs, *, activation="silu", clamp_limit=None, operand_format="row_major") -> None, the fc2
+  dgrad of an MXFP8 MoE MLP: for each group j, dact = (a * sa)[rows from group_offs[j]] @ (b[j] * sb[j]).T with b
+  [g, i, k] (fc2's weight in the copy quantized along its rows: NT), then [f'(gate) * up, f(gate)] * dact * probs[row],
+  gate and up read from intermediate [m, 2i] (what the forward wrote, at the rows of group_offs_out), quantized to
+  MXFP8 twice: grad_row [m_pad, ceil128(2i)] with grad_row_scale [m_pad, ceil128(2i) / 32], group j at the rows that
+  start at the sum of the earlier lengths rounded up to 64, and grad_col [2i, m_col] with grad_col_scale
+  [2i, m_col / 32], group j at the columns that start at the sum of the earlier lengths rounded up to 128, a group's
+  columns up to that multiple written as zeros; grad_probs [m] float32 gets the sum over the i columns of
+  dact * f(gate) * up. The gradient passes where the clamp left the value unchanged (also at exactly L; torch's
+  autograd of clamp gives 0 there).
+  a [m_pad, k] and b are float8_e4m3fn or float8_e5m2, each its own, the scales float8_e8m0fnu (or their bytes as
+  uint8), one per row and 32 elements of k; the copies are one FP8 format (their dtype) with E8M0 scales, each value
+  rounded from its bfloat16 value. In operand_format b_k_blocked (common/operand_format/mx.py) each group's codes of b
+  are stored [k / 128, rows, 128]. f is silu or gelu (tanh approximation); with clamp_limit L the gate is
+  min(gate, L) and up clamp(up, -L, L). group_offs int64 [g + 1]: where each group starts in a, group_offs_out int64
+  [g + 1]: the prefix sums of the lengths, from 0; both read on the GPU and not checked; a group may be empty. m_pad is
+  a multiple of 64 and at least m + 63 g, m_col a multiple of 128 and at least m + 127 g; k a multiple of 128 from 256,
+  i of 64. The columns of the row-wise copy past its width are set to code 0 and scale 127 by the entry, as main's
+  allocation does. All tensors contiguous, on the current device, aligned to 16 bytes; no output overlaps an input.
+  Two launches (the grouped GEMM, then the GLU with its dual quantization), plus the grad_probs partials (zeros) folded with torch.sum; dact goes through a bfloat16 workspace kept per
+  (m, i, device, stream); enqueued on torch's current stream,
+  not synchronized. The first call of a new shape compiles with FlyDSL, and races the GEMM's tiles where auto-tune is
+  on. Raises ValueError, writing nothing, for anything else, and RuntimeError on a GPU that is not gfx950.
+entry: src/entry.py:run
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives only; the algorithm is in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores
+  - flydsl/prims        # LDS barrier, integer helpers, wave-level reads
+  - flydsl/launch_cache # compiled launchers of the helpers
+  - flydsl/autotune     # the engine that races the GEMM's tiles and keeps the pick
+description: >-
+  Grouped MXFP8 NT GEMM followed by the gradient of the GLU and the MXFP8 quantization of the result in both
+  directions, for MI355X: the fc2 dgrad of an MoE MLP, in two launches as on main (dact through a bfloat16 workspace).
+  Production on main: grouped_gemm_mxfp8_dglu_impl (ops/grouped_mlp_fp8.py, MX_BLOCKWISE) on gfx950. Its forward is
+  grouped_gemm_glu/gfx950/mxfp8_nt_glu_flydsl. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_mxfp8_glu_kernel.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_mxfp8_kernel.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_fp8_glu_kernel.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_fp8_kernel.py
+    - primus_turbo/flydsl/gemm/gemm_mxfp8_kernel.py
+    - primus_turbo/flydsl/utils/gemm_epilogue_helper.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/flydsl/quantization/mxfp4_quant_kernel_stock.py
+    - primus_turbo/flydsl/quantization/mxfp8_quant_flydsl.py
+    - primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp8_impl.py
+  changes: >-
+    The src/ files are the upstream files with their imports pointed at this Cell and at the common FlyDSL
+    components, nothing else changed (glu_kernel.py is grouped_gemm_mxfp8_glu_kernel.py, fp8_glu_kernel.py
+    grouped_gemm_fp8_glu_kernel.py); gemm_helper.py and mxfp4_quant_kernel.py are the stock variants, which main
+    selects unless FLUX_FP4_PASSES is set. src/entry.py does what main's grouped_gemm_mxfp8_epi_dglu_quant_flydsl_kernel
+    and the host part of grouped_gemm_mxfp8_dglu_impl do, with given outputs and both group tables, ValueError for
+    every refusal, and dglu's dact workspace kept per stream (main keeps one per shape and device)
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team
