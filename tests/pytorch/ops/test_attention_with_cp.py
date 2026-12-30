@@ -31,6 +31,12 @@ common_distributed.TIMEOUT_DEFAULT = 600
 # the FP8 path needs every global length to be a multiple of 64.
 FP8_BLOCK = 64
 
+# bf16, q != kv: SNR bar (dB) of the sharded run against single-GPU flash_attn_func on the full tensors. The same kernels
+# see the same values, so the runs agree to a few bf16 roundings: above 45 dB in the worst layout, bit-equal in most. One
+# kv row of dk lost to a wrong split is 27 to 31 dB, and under 40 dB on the rank whose row carries the energy (rank 0
+# with a causal mask).
+FLASH_REF_SNR = 42
+
 # q != kv (joint text + image keys): both lengths divisible by every Ulysses degree
 test_cases_q_ne_kv = [
     AttnConfig(seqlen_q=2040, seqlen_kv=2072, num_head_q=16, num_head_kv=16, head_dim_qk=128, head_dim_v=128),
@@ -55,6 +61,34 @@ def shard_cp_input(input_tensors: List[torch.Tensor], cp_group, seq_dim=1) -> Li
         output_list.append(t.chunk(cp_size, seq_dim)[cp_rank].contiguous())
 
     return output_list
+
+
+def as_bshd_view(t: torch.Tensor, qkv_format: str) -> torch.Tensor:
+    """[b, s, h, d] view of a tensor in `qkv_format`; the kernels take the format in the strides."""
+    if qkv_format == "sbhd":
+        return t.transpose(0, 1)
+    if qkv_format == "bhsd":
+        return t.transpose(1, 2)
+    return t
+
+
+def single_gpu_flash_attn(query, key, value, grad_out, sm_scale, causal, qkv_format):
+    """flash_attn_func on the full tensors of one GPU: output, dq, dk, dv in `qkv_format`.
+
+    Same kernels as the sequence-sharded run, so the difference to it is the sharding and
+    the all-to-alls and not the precision of a different reference.
+    """
+    q, k, v = (t.detach().clone().requires_grad_() for t in (query, key, value))
+    o = pt.ops.flash_attn_func(
+        as_bshd_view(q, qkv_format),
+        as_bshd_view(k, qkv_format),
+        as_bshd_view(v, qkv_format),
+        softmax_scale=sm_scale,
+        causal=causal,
+    )
+    o.backward(as_bshd_view(grad_out, qkv_format))
+    # the transposes are their own inverse: back to `qkv_format`
+    return as_bshd_view(o.detach(), qkv_format), q.grad, k.grad, v.grad
 
 
 @instantiate_parametrized_tests
@@ -150,7 +184,18 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
                 # limit holds for the single-GPU flash_attn_fp8_func.
                 continue
             func = pt.ops.flash_attn_fp8_usp_func if fp8 else pt.ops.flash_attn_usp_func
-            self.run_attn_with_cp(func, batch, config, causal, qkv_format, self.world_size, 1, device, dtype)
+            self.run_attn_with_cp(
+                func,
+                batch,
+                config,
+                causal,
+                qkv_format,
+                self.world_size,
+                1,
+                device,
+                dtype,
+                flash_ref=not fp8,
+            )
         dist.destroy_process_group()
 
     @skip_if_lt_x_gpu(2)
@@ -175,8 +220,19 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
         dist.destroy_process_group()
 
     def run_attn_with_cp(
-        self, func, batch, config, causal, qkv_format, ulysses_degree, ring_degree, device, dtype
+        self,
+        func,
+        batch,
+        config,
+        causal,
+        qkv_format,
+        ulysses_degree,
+        ring_degree,
+        device,
+        dtype,
+        flash_ref=False,
     ):
+        """flash_ref: also compare with single-GPU flash_attn_func on the full tensors, at a tight bar"""
         cp_group = dist.group.WORLD
         device_mesh = init_device_mesh(
             "cuda",
@@ -283,3 +339,27 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
         assert query_grad_snr > 15, "query_grad_snr too low"
         assert key_grad_snr > 15, "key_grad_snr too low"
         assert value_grad_snr > 15, "value_grad_snr too low"
+
+        if flash_ref:
+            # The bars above are loose enough to pass a gradient with a few wrong rows. Against the same
+            # kernel on one GPU the sharded run differs only by the all-to-alls and the shard order.
+            ref_out, ref_dq, ref_dk, ref_dv = single_gpu_flash_attn(
+                query, key, value, grad_ref, sm_scale, causal, qkv_format
+            )
+            ref_out, ref_dq, ref_dk, ref_dv = shard_cp_input(
+                [ref_out, ref_dq, ref_dk, ref_dv], cp_group, seq_dim
+            )
+            where = (
+                f"seqlen_q={config.seqlen_q} seqlen_kv={config.seqlen_kv} heads_q={config.num_head_q} "
+                f"heads_kv={config.num_head_kv} head_dim_qk={config.head_dim_qk} causal={causal} {qkv_format}"
+            )
+            for name, want, got in (
+                ("out", ref_out, o),
+                ("dq", ref_dq, dq),
+                ("dk", ref_dk, dk),
+                ("dv", ref_dv, dv),
+            ):
+                snr = compute_snr(want, got)
+                assert snr > FLASH_REF_SNR, (
+                    f"{name} differs from single-GPU flash_attn_func: snr {snr:.1f} dB, {where}"
+                )
