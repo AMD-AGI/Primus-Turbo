@@ -443,6 +443,27 @@ noncausal_autotune_configs = _extend_bwd_configs(noncausal_autotune_configs)
 causal_autotune_configs = _sanitize_nonkdim(causal_autotune_configs)
 
 
+# --- primus_turbo.kernels flex_attention/generic/bf16_triton: a fix of main -------------------------
+# With a score_grad_hook (a tl.store into the score gradient inside the dQ sweep), some configurations
+# write NaN or wrong values to dQ: on gfx942 the non-causal kernel's two-stage ones and
+# (64, 128, 128, 64, slice 1), on gfx950 the causal kernel's (64, 128, 128, 64, slice 1) (varlen, rel_bias
+# hook; every other configuration agrees with the reference there). Main's autotuner may pick any of
+# them. A call with a hook runs only the one-stage, slice-2 configurations, in kernels of their own.
+def _hook_safe(configs):
+    return [c for c in configs if c.num_stages == 1 and c.kwargs.get("BLK_SLICE_FACTOR") == 2] or [
+        c for c in configs if c.num_stages == 1
+    ][:1]
+
+
+causal_hook_configs = _hook_safe(causal_autotune_configs)
+noncausal_hook_configs = _hook_safe(noncausal_autotune_configs)
+
+
+def hook_safe_sparse_candidates(candidates):
+    """The block-list knob sets a call with a hook may run: one stage."""
+    return [c for c in candidates if c.get("num_stages", 1) == 1]
+
+
 @triton.autotune(
     configs=preprocess_autotune_configs,
     key=PREPROCESS_AUTOTUNE_KEYS,
@@ -2008,6 +2029,14 @@ def bwd_kernel_fused_noncausal(
             tl.store(DQ + adj_dq + offs_dq, dq, mask=mask_q)
 
 
+bwd_kernel_fused_causal_hook = triton.autotune(configs=causal_hook_configs, key=CAUSAL_AUTOTUNE_KEYS)(
+    bwd_kernel_fused_causal.fn
+)
+bwd_kernel_fused_noncausal_hook = triton.autotune(configs=noncausal_hook_configs, key=NONCAUSAL_AUTOTUNE_KEYS)(
+    bwd_kernel_fused_noncausal.fn
+)
+
+
 def is_contiguous(x, name):
     if x.is_contiguous():
         return x
@@ -2368,9 +2397,8 @@ def attention_backward_triton_impl(
     if use_causal_kernel:
         if DEBUG_TRITON:
             print(f"bwd_kernel: grid = {grid}")
-        causal_launcher = (
-            bwd_kernel_fused_causal.fn[grid] if bwd_block_overrides else bwd_kernel_fused_causal[grid]
-        )
+        causal_kernel = bwd_kernel_fused_causal if score_grad_hook is None else bwd_kernel_fused_causal_hook
+        causal_launcher = causal_kernel.fn[grid] if bwd_block_overrides else causal_kernel[grid]
         causal_launcher(
             q,
             k,
@@ -2444,9 +2472,10 @@ def attention_backward_triton_impl(
             **bwd_block_overrides,
         )
     else:
-        noncausal_launcher = (
-            bwd_kernel_fused_noncausal.fn[grid] if bwd_block_overrides else bwd_kernel_fused_noncausal[grid]
+        noncausal_kernel = (
+            bwd_kernel_fused_noncausal if score_grad_hook is None else bwd_kernel_fused_noncausal_hook
         )
+        noncausal_launcher = noncausal_kernel.fn[grid] if bwd_block_overrides else noncausal_kernel[grid]
 
         def _launch_noncausal(_overrides):
             """The non-causal launch, parameterised by tile/knob overrides, so the
@@ -2556,9 +2585,11 @@ def attention_backward_triton_impl(
                 nheads_q,
                 nheads_k,
             )
+            knob_sets = sparse_bwd_candidates(bs_kv)
+            if score_grad_hook is not None:
+                knob_sets = hook_safe_sparse_candidates(knob_sets) or knob_sets[:1]
             candidates = [
-                dict(BLOCK_M1=bs_q, BLOCK_N1=bs_kv, BLOCK_M2=bs_q, BLOCK_N2=bs_kv, **knobs)
-                for knobs in sparse_bwd_candidates(bs_kv)
+                dict(BLOCK_M1=bs_q, BLOCK_N1=bs_kv, BLOCK_M2=bs_q, BLOCK_N2=bs_kv, **knobs) for knobs in knob_sets
             ]
             bwd_block_overrides = pick_knobs(_SPARSE_BWD_CHOICE, tune_key, candidates, _launch_noncausal)
 

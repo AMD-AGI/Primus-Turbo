@@ -400,6 +400,7 @@ def test_varlen_softcap():
 # (Hq/Hk, seqlens, rel_extent, window_left): Inkling's layouts, windows shorter than, equal to
 # and longer than the extent, ragged tails
 REL_BIAS_CASES = [
+    ((8, 2), (300, 129, 64), 160, None),
     ((16, 2), (256,), 48, None),
     ((16, 4), (256, 96), 48, 47),
     ((16, 2), (300, 106), 130, None),
@@ -413,6 +414,8 @@ def test_rel_bias(heads, seqlens, rel_extent, window_left):
     Hq, Hk = heads
     cu = _cu(seqlens)
     T, D, m = cu[-1].item(), 128, max(seqlens)
+    if (Hq, Hk, rel_extent) == (8, 2, 160):
+        D = 64
     q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 4), (Hk, 5), (Hk, 6)))
     rel = _randn(T, Hq, rel_extent, dtype=torch.float32, seed=7) * 0.5
     spec = ("causal",) if window_left is None else ("sliding_window", window_left, 0)
@@ -490,6 +493,72 @@ def test_window_and_extent_bounds():
             score_fn=score_fn, cu_q=cu, cu_k=cu, max_q=m, max_k=m, rel=rel,
         )  # fmt: skip
 
+
+
+@pytest.mark.parametrize("mod", ["rel_bias_hook", "softcap"])
+@pytest.mark.parametrize("mask_name", ["causal", "none", "blocks"])
+def test_every_backward_config(mask_name, mod):
+    """Every configuration the backward's autotuner may pick for the call, forced one at a time, on
+    varlen sequences with a score mod: with rel_bias's gradient hook, the table of hook calls (main's
+    full table wrote NaN to dQ with some of them); with softcap, main's table. "blocks" runs the
+    block-list path over each knob set it may pick."""
+    from primus_turbo.kernels.flex_attention.generic.bf16_triton.src import entry
+
+    seqlens = (300, 129, 64)
+    cu = _cu(seqlens)
+    cu_k = cu.clone() if mask_name == "blocks" else cu
+    T, m, Hq, Hk, D, RE = cu[-1].item(), 300, 8, 2, 64, 160
+    q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 41), (Hk, 42), (Hk, 43)))
+    rel = _randn(T, Hq, RE, dtype=torch.float32, seed=44) * 0.5
+    mask = None
+    if mask_name != "none":
+        mask = prepare(("causal",), batch=3, heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu_k)
+    starts = cu[:-1].long()
+    hook = mod == "rel_bias_hook"
+
+    def rel_score_fn(rel_leaf):
+        def fn(s, b, h, qi, ki):
+            row, hh, rd = torch.broadcast_tensors(starts[b] + qi, h, qi - ki)
+            bias = rel_leaf[row.clamp(max=T - 1), hh, rd.clamp(0, RE - 1)]
+            return torch.where((rd >= 0) & (rd < RE), s + bias, s)
+
+        return fn
+
+    kw = dict(scale=D**-0.5, mask=mask, keep_fn=keep_causal if mask is not None else None, cu_q=cu, cu_k=cu_k, max_q=m, max_k=m)
+    if hook:
+        kw.update(score_mod=("rel_bias", rel), score_fn=rel_score_fn, rel=rel)
+    else:
+        kw.update(score_mod=("softcap", 2.0), score_fn=lambda s, *_: 2.0 * torch.tanh(s / 2.0))
+    if mask is not None:
+        assert (mask.dq_plan is None) == (mask_name == "causal")  # causal path, or block lists of 64
+    bwd = entry._kernels()[2]
+    if mask_name == "blocks":
+        choices = bwd.sparse_bwd_candidates(64)
+        if hook:
+            choices = bwd.hook_safe_sparse_candidates(choices)
+        original = bwd.sparse_bwd_candidates
+        try:
+            for knobs in choices:
+                bwd._SPARSE_BWD_CHOICE.clear()
+                bwd.sparse_bwd_candidates = lambda kv_block, knobs=knobs: [knobs]
+                run_case(q, k, v, **kw)
+        finally:
+            bwd.sparse_bwd_candidates = original
+            bwd._SPARSE_BWD_CHOICE.clear()
+        return
+    if mask_name == "causal":
+        tuner = bwd.bwd_kernel_fused_causal_hook if hook else bwd.bwd_kernel_fused_causal
+    else:
+        tuner = bwd.bwd_kernel_fused_noncausal_hook if hook else bwd.bwd_kernel_fused_noncausal
+    configs = list(tuner.configs)
+    try:
+        for config in configs:
+            tuner.configs = [config]
+            tuner.cache.clear()
+            run_case(q, k, v, **kw)
+    finally:
+        tuner.configs = configs
+        tuner.cache.clear()
 
 # ---------------------------------------------------------------- layouts and range bounds
 
