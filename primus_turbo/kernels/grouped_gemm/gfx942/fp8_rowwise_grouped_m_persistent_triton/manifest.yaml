@@ -1,0 +1,62 @@
+operator: grouped_gemm
+harness: grouped_gemm_fp8_rowwise
+arch: gfx942
+backend: triton
+precision: [fp8_e4m3, fp8_e5m2, fp8_e5m2xe4m3, fp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN]
+shapes:
+  - {g: [1, 1024], m: [1, 4194304], n: [1, 65536], k: [256, 65536]}
+contract: >-
+  run(a, a_scale_inv, b, b_scale_inv, group_offs, out, *, layout) -> None, the entry of
+  dispatch/grouped_gemm/contracts/grouped_gemm_fp8_rowwise.py: a [m, k] and b [g, n, k] (NT) or [g, k, n] (NN) of
+  float8_e4m3fnuz or float8_e5m2fnuz (the formats of the precisions claimed), float32 a_scale_inv (m,) and b_scale_inv (g, n), out [m, n]
+  bfloat16 or float16, int64 group_offs [g + 1], all on torch's current GPU; out[r, j] = a_scale_inv[r] * b_scale_inv[i, j] * (a @ op(b[i]))[r, j] on the rows of each group i,
+  accumulated in fp32 and rounded once; the rows group_offs covers are overwritten, no other row is written. The
+  offsets are read on the GPU and not checked. a and b may be any views: one that is not contiguous or does not start
+  at a multiple of 16 bytes is copied first (an expanded operand made the original hang the GPU); out is contiguous
+  and overlaps neither operand. m * k, m * n and n * k are at most 2^31 - 1 (32-bit offsets within a group).
+  k is a multiple of 16 from 256: the kernel (main's too) hung the GPU on k = 1 and aborted on k = 31 for some shapes. No cap_cu: the kernel uses
+  every CU. Enqueued on torch's current stream, not synchronized; the first call for a new launch configuration
+  compiles with Triton. Raises ValueError, writing nothing, for anything else: another layout, other dtypes, scales
+  of another shape or dtype, other ranks, shapes that do not agree, a field outside the shapes, tensors
+  not on the current GPU, a strided out. Validated on gfx942 (MI300X).
+entry: src/entry.py:run
+supports: src/supports.py:supports
+takes:
+  out: [bf16, fp16]
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  - triton/gemm_host   # the scoped AMD compiler knobs, and the architecture of the GPU
+description: >-
+  The persistent Triton grouped-M FP8 GEMM scaled per row of
+  BackendType.TRITON of main's FP8 grouped GEMM (GroupedGEMMFP8TritonBackend, ScalingGranularity.ROWWISE,
+  including the hybrid formats; the forward and the dgrad of an FP8 mixture of experts) on gfx942: one launch of a
+  persistent grid walks every tile of every group, mapping tiles to groups on the GPU from group_offs, so no CPU
+  synchronization; its launch configuration is the branch main runs on every architecture but gfx950, tuned on gfx942. Imports from the rest of primus_turbo only the
+  component triton/gemm_host. Needs triton.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7a
+  upstream_paths:
+    - primus_turbo/triton/grouped_gemm/grouped_gemm_fp8_kernel.py
+    - primus_turbo/triton/grouped_gemm/grouped_gemm_helper.py
+    - primus_turbo/triton/utils/origami.py
+    - primus_turbo/triton/utils/triton_knobs_helper.py
+    - primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp8_impl.py
+  changes: >-
+    device code unchanged; the launcher is grouped_gemm_fp8_rowwise_triton_kernel with the gfx942 branch of its
+    configuration, writing into a given out; operand checks in entry.py raise ValueError;
+    operands that are not contiguous or not aligned to 16 bytes are copied (main passed their strides, and hung the
+    GPU on expanded ones); k below 256 or not a multiple of 16, on some of which main crashed or computed
+    wrong, is refused;
+    get_num_cus is copied from primus_turbo/pytorch/core/utils.py; origami.py is copied as src/origami_select.py,
+    with is_gfx950 from the component triton/gemm_host and the package logger replaced by warnings;
+    triton_knobs_helper.py is the component triton/gemm_host
+  license: MIT
+  acknowledgement: >-
+    upstream header: persistent kernels adapted from tritonBLAS (https://github.com/ROCm/tritonBLAS)
