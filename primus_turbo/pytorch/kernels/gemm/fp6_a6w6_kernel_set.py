@@ -180,7 +180,7 @@ def joined_pack_error(layouts: str, m: int, w0: int, w1: int) -> Optional[str]:
         return None
     how = (
         ": only the FLYDSL_HYBRID backend reads them, so pass a Float6QuantConfig with "
-        "default_backend=BackendType.FLYDSL_HYBRID"
+        "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend (set_gemm_backend, PRIMUS_TURBO_GEMM_BACKEND)"
         if "aiter" in roles.layouts
         else ""
     )
