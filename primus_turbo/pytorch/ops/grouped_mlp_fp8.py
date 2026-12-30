@@ -602,7 +602,8 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
         fuse_w1_accum, w1_main_grad = _setup_fused_grad_accum(w1, fuse_wgrad_accum_pattern)
         fuse_w2_accum, w2_main_grad = _setup_fused_grad_accum(w2, fuse_wgrad_accum_pattern)
 
-        M = int(probs.shape[0])
+        # probs None: unit probs (gfx1250); the permuted rows, x's (a lazy permute placeholder has its shape)
+        M = int(probs.shape[0]) if probs is not None else int(x.shape[0])
         x_dtype = _get_fp8_dtype(config.format, True)
         x_rec = x_t_rec = ScalingRecipe()  # the activations' row / column copies
         quant_kw, glu = {}, grouped_gemm_mxfp8_glu_impl
@@ -674,6 +675,7 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
             activation=activation,
             clamp_limit=clamp_limit,
             b_k_blocked=w1_row_kblk,
+            **({"num_rows": M} if glu is grouped_gemm_mxfp8_glu_gfx1250 else {}),
         )
 
         # act_row shares x_row's padded rows, so it reads under ``offs_row`` and writes
@@ -710,6 +712,7 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
             group_offs,
         )
         ctx.activation = activation
+        ctx.num_rows = M
         ctx.clamp_limit = clamp_limit
         ctx.config = config
         ctx.out_dtype = out_dtype
@@ -751,7 +754,7 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
             group_offs,
         ) = ctx.saved_tensors
 
-        M = int(probs.shape[0])
+        M = ctx.num_rows
         grad_out_dtype = _get_fp8_dtype(ctx.config.format, False)
         (
             go_row,
@@ -814,6 +817,7 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
             activation=ctx.activation,
             clamp_limit=ctx.clamp_limit,
             b_k_blocked=ctx.w2_col_kblk,
+            **({"num_rows": M} if dglu is grouped_gemm_mxfp8_glu_gfx1250 else {}),
         )
         # grad_x = grad_l1 @ w1_col^T, contracting 2I. grad_l1 reuses gradO's tables --
         # the two have the same M and group_lens.
@@ -879,7 +883,7 @@ def grouped_mlp_fp8(
     w1: torch.Tensor,
     w2: torch.Tensor,
     group_lens: torch.Tensor,
-    probs: torch.Tensor,
+    probs: Optional[torch.Tensor] = None,
     group_offs: torch.Tensor | None = None,
     trans_w1: bool = False,
     trans_w2: bool = False,
@@ -893,6 +897,8 @@ def grouped_mlp_fp8(
     """Grouped FP8 MLP: ``fc2(f(gate) * up * probs)`` with fc1's GLU fused into its epilogue.
 
     Args:
+        probs: the routing weight of each permuted row, or None for unit probs (the GLU unweighted, no
+            routing-weight gradient; gfx1250's MX epilogues then skip it, the other paths scale by ones).
         activation: the GLU gate, one of ``("silu", "gelu")``. "gelu" is the tanh
             approximation, i.e. ``F.gelu(approximate="tanh")``.
         clamp_limit: DeepSeek-V4's pre-multiplication clamp bound ``L``, or None for no
@@ -915,8 +921,6 @@ def grouped_mlp_fp8(
 
     clamp_limit = _check_activation(activation, clamp_limit)
 
-    assert probs is not None, "probs is required: the fused GLU epilogues always scale by it"
-
     if group_offs is None:
         group_offs = group_offs_from_lens(group_lens)
 
@@ -938,6 +942,10 @@ def grouped_mlp_fp8(
     if out_dtype is None:
         assert w1_data.dtype == w2_data.dtype, "w1 and w2 must have the same dtype"
         out_dtype = torch.promote_types(x_data.dtype, w1_data.dtype)
+
+    if probs is None and not (config.granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250()):
+        # only gfx1250's MX epilogues run unweighted; the others scale by a probs tensor
+        probs = torch.ones(x_data.shape[0], dtype=torch.float32, device=x_data.device)
 
     if config.granularity == ScalingGranularity.TENSORWISE:
         # TENSORWISE has a single scalar scale (no col-wise trans cache needed);
