@@ -18,8 +18,7 @@ contract: >-
   (main takes any multiple of 32: 32 heads fail to launch, 96 or 160 leave the last 32 heads unwritten), topk a
   multiple of 32, kv under 4 GiB. A token whose row names no kv row and that has no sink gets NaN. For heads other
   than 64 and the shapes of a DeepSeek-V4 window (kv_rows == tokens, topk 128) or window plus causal pool, the
-  indices are checked against that band on the GPU (one Triton launch and one synchronization of the host; top-k
-  above 256 is not checked and takes the index-driven kernel) and the closed-form kernel runs only when every row
+  indices are checked against that band on the GPU (one Triton launch and one synchronization of the host) and the closed-form kernel runs only when every row
   names exactly its band rows, in any slot order; otherwise the index-driven kernel runs. Enqueued on torch's current stream of q's GPU; deterministic. The first call of
   a new configuration compiles with FlyDSL (seconds); compiled kernels are kept per configuration. Raises ValueError,
   launching nothing, for other dtypes, ranks, head dims, heads not a multiple of 64, topk not a multiple of 32, a kv of 4 GiB or more, a
