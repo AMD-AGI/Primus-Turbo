@@ -1,0 +1,75 @@
+operator: grouped_gemm
+harness: grouped_gemm_fp8_tensorwise_variable_k
+arch: gfx950
+backend: flydsl
+precision: [fp8_e4m3, fp8_e5m2, fp8_e5m2xe4m3, fp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: TN
+shapes:
+  - {g: [1, 1024], m: [4, 65536], n: [4, 65536], k: [1, 1048576]}
+contract: >-
+  run(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens, out, *, write="overwrite") -> None, the call of
+  dispatch/grouped_gemm/contracts/grouped_gemm_fp8_tensorwise_variable_k.py: a [k, m] and b [k, n] in FP8 E4M3 or E5M2
+  (float8_e4m3fn, float8_e5m2), each its own; float32 scales of one element each; int64 group_offs [g + 1] and
+  group_lens [g], which may leave padding rows between the groups (never read); out [g, m, n] bfloat16, float16 or
+  float32, preallocated. Accumulated in fp32, scaled; write="overwrite" replaces every element of out, a group without
+  rows giving zeros; write="add" adds the product to out, rounded once, except where the masked kernel runs, whose
+  staged store rounds the product first. m and n are multiples of 4 (the copies to LDS read each row of a and b from a
+  4-byte aligned offset), any k, a and b at any byte address, one group's out below 2^31 bytes; an fp32 out needs m *
+  k and n * k below 2^32 (the 4-wave kernel, the only one that stores fp32). All tensors are contiguous and on torch's current device; out overlaps no input. The offsets and lengths
+  are read on the GPU and not checked. Enqueued on torch's current stream, not synchronized; for an fp16 or fp32 out a
+  workspace for the partials of deep groups (bands of out's size and their flags) is kept per (m, n, g, out dtype, GPU,
+  stream); a bfloat16 out is computed without cutting deep groups. The
+  first call for a new (m, n, g, formats, out dtype, write) compiles with FlyDSL, which takes seconds, and checks the
+  first 4-wave configuration on balanced synthetic operands of k rows (allocated, about k * (m + n) bytes); where
+  auto-tune is on it races every 4-wave configuration that matches it, timed at the call's write. k may change every
+  call. Raises ValueError, writing nothing, for anything else, and RuntimeError on a GPU that is not gfx950.
+entry: src/entry.py:run
+takes:
+  write: [overwrite, add]
+  out: [bf16, fp16, fp32]
+supports: src/supports.py:supports
+explain: src/config.py:explain
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives and the engine of the race only; the algorithm is in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores
+  - flydsl/prims        # LDS barrier, integer helpers, wave-level reads, scans and ballots
+  - flydsl/autotune     # the engine that checks and races candidates and caches the pick; what is raced is in src/config.py
+description: >-
+  Variable-K FP8 TN GEMM with per-tensor scales for MI355X, the gradient of the weights of a mixture of experts: 4 waves
+  per tile of 256 x 256 at occupancy 1, both operands read transposed from LDS, a whole-loop body in bare assembly with
+  three LDS buffers over a K loop whose length is read on the GPU, AGPR accumulators; the tiles take the groups longest
+  first, deep groups are cut into pieces at fixed token chunks whose partials a second kernel of the same launch folds
+  back, and empty groups are zero-filled by that kernel. The masked 8-wave kernel with a chunked K loop is the fallback
+  (64-bit addressing, or where the 4-wave kernel does not build). Production on main: the TENSORWISE path of the FLYDSL
+  backend of the FP8 variable-K grouped GEMM on gfx950. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_fp8_kernel.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp8_impl.py
+  changes: >-
+    src/kernel.py is the variable-K part of grouped_gemm_fp8_kernel.py (_compile_grouped_tn_wgrad_4wave with its
+    whole-loop tile bodies and the deep-K split, _compile_grouped_tn_wgrad_masked) without the padded extents of out
+    (m_real, n_real, c_tight), which no caller of this contract asks for, and with one fix: main takes group g as the
+    rows from group_offs[g] to group_offs[g + 1] and ignores group_lens, so padding rows between groups enter the
+    product; here every kernel reads the end of group g as group_offs[g] + group_lens[g] (the tile bounds, the
+    longest-first order, the pieces of a cut group, the fold and the zero fill). Without that fix the kernels compiled
+    to the same machine code as main's. For a bfloat16 out the deep-K split is off (main's partials, banked in
+    bfloat16 and rounded again by the fold, miss the contract's elementwise bound on hundreds of elements of a deep
+    group). src/config.py is its pick (_wgrad_4wave_cands, _pick_wgrad, the masked
+    fallback); src/helpers.py is what they use of gemm_helper_stock.py, unchanged. src/entry.py is the host wrapper
+    of grouped_gemm_fp8_variable_k_tensorwise_flydsl_kernel with a given out, ValueError for every refusal (an fp32
+    out where the masked kernel would store bfloat16 into it, as main does), the workspace kept per stream, and the
+    launches kept per GPU
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the Primus-Turbo team
