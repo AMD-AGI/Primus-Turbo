@@ -75,6 +75,8 @@ __all__ = [
     "MXFP6_PAIR_LAYOUTS",
     "mxfp6_pair_pack_error",
     "quantize_mxfp6_pair_dual",
+    "mxfp6_joined_pack_error",
+    "quantize_mxfp6_joined_dual",
 ]
 
 

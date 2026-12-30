@@ -106,6 +106,18 @@ def test_joined_pack_error(m, w0, w1, row, col, ok):
     assert (mxfp6_joined_pack_error(m, w0, w1, row, col) == "") is ok
 
 
+def test_the_joined_packer_and_its_shape_check_are_exported():
+    """``from ... import *`` takes what ``__all__`` lists: the joined packer and its shape check are listed beside the
+    pair packer's, and every listed name exists."""
+    for name in ("quantize_mxfp6_joined_dual", "mxfp6_joined_pack_error"):
+        assert name in impl.__all__ and callable(getattr(impl, name)), name
+    assert all(hasattr(impl, name) for name in impl.__all__)
+    namespace = {}
+    exec("from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import *", namespace)
+    assert namespace["quantize_mxfp6_joined_dual"] is quantize_mxfp6_joined_dual
+    assert namespace["mxfp6_joined_pack_error"] is mxfp6_joined_pack_error
+
+
 @pytest.mark.parametrize("row, col", _LAYOUTS)
 @pytest.mark.parametrize("want_sum", [False, True])
 def test_joined_fake_sizes_are_those_of_one_operand(row, col, want_sum):
