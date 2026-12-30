@@ -572,6 +572,9 @@ def test_a_row_count_in_reach_borrows_its_tier(kind, name, a, b, tile, monkeypat
     assert gg._AVG_M_REACH == 4 and gg._DSV3_TUNED_AVG_M == (1024, 2048, 4096), (
         "the reach or the tiers moved; the row counts below were chosen against the old ones"
     )
+    # A variable-K overwrite keys rows below the reach on the lowest tier at any reach, which would hide the
+    # reach there; that floor has its own test below.
+    monkeypatch.setattr(gg, "_VK_DSV3_FLOOR_AVG_M", min(gg._DSV3_TUNED_AVG_M))
     # Kept small on purpose: _launched builds real CPU tensors of G x avg_m rows. The upper edge of the reach
     # (16384 in, 16385 out) is asserted on the lookup itself rather than through a 1.9 GB allocation.
     out_of_reach, borrowed = (64, 128, 255), (256, 512, 1449, 2896)
@@ -605,6 +608,40 @@ def test_a_row_count_in_reach_borrows_its_tier(kind, name, a, b, tile, monkeypat
             f"{kind} {name}: avg_m={m} is in reach of {nearest[m]} but narrowing the reach changed "
             f"nothing, so the schedule it runs is not the tier's"
         )
+
+
+@pytest.mark.parametrize("name", list(VK_SHAPES))
+def test_variable_k_overwrite_below_the_reach_keys_on_the_lowest_tier(name, monkeypatch):
+    """Below the reach of the lowest tier a variable-K overwrite still keys on it, down to the floor.
+
+    The tier-1024 persistent stack runs 1.2-1.5x the untuned default from ~94 to 255 rows per expert
+    (DeepSeek-V3 at EP4 and 2048 tokens a rank has ~255), is a wash at ~64 and loses at ~32. So a row count
+    above ``_VK_DSV3_FLOOR_AVG_M`` and below the reach launches the lowest tier's schedule, the floor and below
+    keep the untuned one, and only the DeepSeek-V3 shapes have a tier to raise to. Raising the floor to the
+    lowest tier turns it off, which has to change the launch exactly in that range.
+    """
+    out_m, out_n = VK_SHAPES[name]
+    low = min(gg._DSV3_TUNED_AVG_M)
+    assert gg._VK_DSV3_FLOOR_AVG_M == 64 and low == 1024, (
+        "the floor or the tiers moved; the rows below assume them"
+    )
+    for m in (65, 128, 255):
+        assert gg._dsv3_vk_floor_avg_m(out_m, out_n, gg._dsv3_key_avg_m(out_m, out_n, m)) == low, (
+            f"{name}: avg_m={m} should key on {low}"
+        )
+    for m in (32, 64, 1449, 16385):
+        key = gg._dsv3_key_avg_m(out_m, out_n, m)
+        assert gg._dsv3_vk_floor_avg_m(out_m, out_n, key) == key, f"{name}: avg_m={m} should keep key {key}"
+    assert gg._dsv3_vk_floor_avg_m(out_m + 256, out_n, 128) == 128, "only the DeepSeek-V3 shapes have tiers"
+
+    raised, kept = (128, 255), (64,)
+    on = {m: _launched("vk", out_m, out_n, m, NUMERIC_G, monkeypatch) for m in raised + kept}
+    monkeypatch.setattr(gg, "_VK_DSV3_FLOOR_AVG_M", low)
+    off = {m: _launched("vk", out_m, out_n, m, NUMERIC_G, monkeypatch) for m in raised + kept}
+    for m in raised:
+        assert on[m] != off[m], f"{name}: avg_m={m} should launch the {low} tier's schedule"
+    for m in kept:
+        assert on[m] == off[m], f"{name}: avg_m={m} is at the floor and keeps the untuned launch"
 
 
 # ---------------------------------------------------------------------------
