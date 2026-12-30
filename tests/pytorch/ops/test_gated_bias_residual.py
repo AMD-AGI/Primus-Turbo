@@ -10,16 +10,14 @@ import pytest
 import torch
 
 pytest.importorskip("triton")
-from primus_turbo.pytorch.core.utils import is_gfx950  # noqa: E402
 from primus_turbo.pytorch.kernels.gated_residual.gated_bias_residual_impl import (  # noqa: E402
     gated_bias_residual_bwd,
 )
 from primus_turbo.pytorch.ops import gated_bias_residual  # noqa: E402
 
-# supported on gfx950 only (docs/supported_ops.md): the gfx942 CI job builds the package but does not run these
-pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and is_gfx950()), reason="gated_bias_residual is supported on gfx950 only"
-)
+# Triton kernels and torch ops with no gfx950-only instruction: they run on any GPU, the gfx942 CI job included
+# (docs/supported_ops.md keeps "—" for gfx942 until that job has run them)
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 BF16 = torch.bfloat16
 
