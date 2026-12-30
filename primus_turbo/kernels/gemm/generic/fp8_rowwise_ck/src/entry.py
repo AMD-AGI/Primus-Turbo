@@ -68,7 +68,7 @@ def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
         raise ValueError(f"out is {list(want)}, not {list(out.shape)}")
     trans_a, trans_b = _TRANS[layout]
     lhs, rhs, lhs_scale, rhs_scale, trans_lhs, trans_rhs = a, b, a_scale_inv, b_scale_inv, trans_a, trans_b
-    product = torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8(
+    torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8(
         lhs,
         rhs,
         lhs_scale,
@@ -78,5 +78,5 @@ def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
         out.dtype,
         "ROWWISE",
         tile(_arch(a.device.index), n, k),
+        out=out,
     )
-    out.copy_(product)

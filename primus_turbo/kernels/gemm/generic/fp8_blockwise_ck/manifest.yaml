@@ -16,8 +16,8 @@ contract: >-
   and op(b) (NT, NN, TN), transposed for trans_c: in TN CK computes the exchanged product b.T a, whose operands
   both have a scale per block of k; in NT and NN, where exchanging would pair the 128x128 scale blocks of b with
   the rows of out, the product is transposed into out. Computed by Composable Kernel through the launcher the package builds at install with
-  PRIMUS_TURBO_BUILD_CK (torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8), which returns a new tensor that is
-  copied into out, on torch's current stream, not synchronized. Raises ValueError, writing nothing, for what is
+  PRIMUS_TURBO_BUILD_CK (torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8), which writes into
+  out (for trans_c in NT and NN into a new tensor, transposed into out), on torch's current stream, not synchronized. Raises ValueError, writing nothing, for what is
   outside this; the shapes CK computes wrong are refused by supports.
 entry: src/entry.py:run
 supports: src/supports.py:supports
@@ -43,5 +43,5 @@ provenance:
     the blockwise part of the library backend GEMMFP8CKBackend becomes a Cell of the harness gemm_fp8_blockwise: its
     forms are the manifest's takes, its admission (the limits measured on gfx942 and gfx950) supports; the launcher is
     unchanged but for the tile configuration, which the Cell chooses by the rule the launcher had (src/entry.py), and
-    its result is copied into the out the harness gives. trans_c, which the backend ran by exchanging the operands in
+    for writing into the out the harness gives. trans_c, which the backend ran by exchanging the operands in
     every layout, is exchanged in TN only and transposed into out in NT and NN, where exchanging computes it wrong.

@@ -256,14 +256,29 @@ at::Tensor hipblaslt_gemm_fp8_meta(at::Tensor A, at::Tensor scaleA_inv, at::Tens
                                    const std::string &granularity, const double beta,
                                    c10::optional<at::Tensor> out);
 
+// What a CK launcher writes into: out when given, contiguous and of the shape and type it writes,
+// else a new tensor.
+inline at::Tensor ck_output(const c10::optional<at::Tensor> &out, at::IntArrayRef shape,
+                            at::ScalarType dtype) {
+    if (!out.has_value()) {
+        return at::empty(shape, at::dtype(dtype).device(at::kCUDA));
+    }
+    const at::Tensor &c = out.value();
+    TORCH_CHECK(c.is_cuda() && c.is_contiguous(), "out must be a contiguous GPU tensor");
+    TORCH_CHECK(c.scalar_type() == dtype && c.sizes() == shape, "out must be ", dtype, " ", shape,
+                ", not ", c.scalar_type(), " ", c.sizes());
+    return c;
+}
+
 at::Tensor ck_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::Tensor &b_scales,
                        const bool transA, const bool transB, at::ScalarType out_dtype,
-                       const std::string &granularity, const std::string &tile);
+                       const std::string &granularity, const std::string &tile,
+                       c10::optional<at::Tensor> out);
 
 at::Tensor ck_gemm_fp8_meta(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
                             at::Tensor &b_scales, const bool transA, const bool transB,
                             at::ScalarType out_dtype, const std::string &granularity,
-                            const std::string &tile);
+                            const std::string &tile, c10::optional<at::Tensor> out);
 
 //==================================================================
 //  Grouped GEMM
@@ -271,47 +286,51 @@ at::Tensor ck_gemm_fp8_meta(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
 
 at::Tensor ck_grouped_gemm(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
                            at::Tensor &group_offs, const bool transA, const bool transB,
-                           const std::string &tile, c10::optional<int64_t> num_cu);
+                           const std::string &tile, c10::optional<int64_t> num_cu,
+                           c10::optional<at::Tensor> out);
 
 at::Tensor ck_grouped_gemm_meta(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
                                 at::Tensor &group_offs, const bool transA, const bool transB,
-                                const std::string &tile, c10::optional<int64_t> num_cu);
+                                const std::string &tile, c10::optional<int64_t> num_cu,
+                                c10::optional<at::Tensor> out);
 
 at::Tensor ck_grouped_gemm_variable_k(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
                                       at::Tensor &group_offs, const bool transA, const bool transB,
-                                      const std::string &tile, c10::optional<int64_t> num_cu);
+                                      const std::string &tile, c10::optional<int64_t> num_cu,
+                                      c10::optional<at::Tensor> out);
 
 at::Tensor ck_grouped_gemm_variable_k_meta(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
                                            at::Tensor &group_offs, const bool transA,
                                            const bool transB, const std::string &tile,
-                                           c10::optional<int64_t> num_cu);
+                                           c10::optional<int64_t>    num_cu,
+                                           c10::optional<at::Tensor> out);
 
 at::Tensor ck_grouped_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
                                at::Tensor &b_scales, at::Tensor &group_lens, at::Tensor &group_offs,
                                const bool transA, const bool transB, at::ScalarType out_dtype,
                                const std::string &granularity, const std::string &tile,
-                               c10::optional<int64_t> num_cu);
+                               c10::optional<int64_t> num_cu, c10::optional<at::Tensor> out);
 
 at::Tensor ck_grouped_gemm_fp8_meta(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
                                     at::Tensor &b_scales, at::Tensor &group_lens,
                                     at::Tensor &group_offs, const bool transA, const bool transB,
                                     at::ScalarType out_dtype, const std::string &granularity,
-                                    const std::string &tile, c10::optional<int64_t> num_cu);
+                                    const std::string &tile, c10::optional<int64_t> num_cu,
+                                    c10::optional<at::Tensor> out);
 
 at::Tensor ck_grouped_gemm_fp8_variable_k(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
                                           at::Tensor &b_scales, at::Tensor &group_lens,
                                           at::Tensor &group_offs, const bool transA,
                                           const bool transB, at::ScalarType out_dtype,
                                           const std::string &granularity, const std::string &tile,
-                                          c10::optional<int64_t> num_cu);
+                                          c10::optional<int64_t>    num_cu,
+                                          c10::optional<at::Tensor> out);
 
-at::Tensor ck_grouped_gemm_fp8_variable_k_meta(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales,
-                                               at::Tensor &b_scales, at::Tensor &group_lens,
-                                               at::Tensor &group_offs, const bool transA,
-                                               const bool transB, at::ScalarType out_dtype,
-                                               const std::string     &granularity,
-                                               const std::string     &tile,
-                                               c10::optional<int64_t> num_cu);
+at::Tensor ck_grouped_gemm_fp8_variable_k_meta(
+    at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::Tensor &b_scales,
+    at::Tensor &group_lens, at::Tensor &group_offs, const bool transA, const bool transB,
+    at::ScalarType out_dtype, const std::string &granularity, const std::string &tile,
+    c10::optional<int64_t> num_cu, c10::optional<at::Tensor> out);
 
 at::Tensor hipblaslt_grouped_gemm(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
                                   at::Tensor &group_offs, const bool transA, const bool transB,

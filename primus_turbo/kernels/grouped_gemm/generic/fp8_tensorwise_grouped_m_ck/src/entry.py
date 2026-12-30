@@ -79,7 +79,7 @@ def run(a, a_scale_inv, b, b_scale_inv, group_offs, out, *, layout, cap_cu=0):
     _check(a, a_scale_inv, b, b_scale_inv, group_offs, out, layout, (torch.bfloat16, torch.float16))
     lens = group_offs[1:] - group_offs[:-1]
     ops = torch.ops.primus_turbo_cpp_extension
-    product = ops.ck_grouped_gemm_fp8(
+    ops.ck_grouped_gemm_fp8(
         a,
         b,
         a_scale_inv,
@@ -92,5 +92,5 @@ def run(a, a_scale_inv, b, b_scale_inv, group_offs, out, *, layout, cap_cu=0):
         _GRANULARITY,
         tile(_arch(a.device.index), a.dtype != b.dtype, out.shape[1]),
         int(cap_cu),
+        out=out,
     )
-    out.copy_(product)

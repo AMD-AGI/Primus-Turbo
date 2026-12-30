@@ -81,6 +81,7 @@ def run(a, a_scale_inv, b, b_scale_inv, out, *, layout, trans_c=False):
     exchanged = trans_c and layout == "TN"
     if exchanged:
         lhs, rhs, lhs_scale, rhs_scale = b, a, b_scale_inv, a_scale_inv
+    transposed = trans_c and not exchanged
     product = torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8(
         lhs,
         rhs,
@@ -91,5 +92,7 @@ def run(a, a_scale_inv, b, b_scale_inv, out, *, layout, trans_c=False):
         out.dtype,
         "BLOCKWISE",
         _TILE[_arch(a.device.index)],
+        out=None if transposed else out,
     )
-    out.copy_(product.T if trans_c and not exchanged else product)
+    if transposed:
+        out.copy_(product.T)

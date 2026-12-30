@@ -50,4 +50,4 @@ def run(a, b, group_offs, out, *, layout):
     _check(a, b, group_offs, out, layout)
     lens = group_offs[1:] - group_offs[:-1]
     ops = torch.ops.primus_turbo_cpp_extension
-    out.copy_(ops.hipblaslt_grouped_gemm(a, b, lens, group_offs, False, layout == "NT", True))
+    ops.hipblaslt_grouped_gemm(a, b, lens, group_offs, False, layout == "NT", True, 0.0, out)

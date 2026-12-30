@@ -60,4 +60,4 @@ def run(a, b, group_offs, out, *, layout, cap_cu=0):
     lens = group_offs[1:] - group_offs[:-1]
     ops = torch.ops.primus_turbo_cpp_extension
     config = tile(_arch(a.device.index), layout, out.shape[1])
-    out.copy_(ops.ck_grouped_gemm(a, b, lens, group_offs, False, layout == "NT", config, int(cap_cu)))
+    ops.ck_grouped_gemm(a, b, lens, group_offs, False, layout == "NT", config, int(cap_cu), out=out)

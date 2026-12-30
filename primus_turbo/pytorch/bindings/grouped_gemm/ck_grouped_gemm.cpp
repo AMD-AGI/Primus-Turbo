@@ -75,7 +75,8 @@ uint32_t get_grouped_gemm_num_cu(c10::optional<int64_t> num_cu) {
 
 at::Tensor ck_grouped_gemm(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
                            at::Tensor &group_offs, const bool transA, const bool transB,
-                           const std::string &tile, c10::optional<int64_t> num_cu) {
+                           const std::string &tile, c10::optional<int64_t> num_cu,
+                           c10::optional<at::Tensor> out) {
     auto out_dtype = a.scalar_type();
 
     // Check
@@ -94,7 +95,7 @@ at::Tensor ck_grouped_gemm(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
     const int32_t m  = transA ? a.size(1) : a.size(0);
     const int32_t n  = transB ? b.size(1) : b.size(2);
     const int32_t k  = transA ? a.size(0) : a.size(1);
-    at::Tensor    c  = at::empty({m, n}, at::dtype(out_dtype).device(at::kCUDA));
+    at::Tensor    c  = ck_output(out, {m, n}, out_dtype);
 
     auto stream = at::cuda::getCurrentCUDAStream();
     if (a.dtype() == at::kHalf) {
@@ -123,7 +124,7 @@ at::Tensor ck_grouped_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scale
                                at::Tensor &b_scales, at::Tensor &group_lens, at::Tensor &group_offs,
                                const bool transA, const bool transB, at::ScalarType out_dtype,
                                const std::string &granularity, const std::string &tile,
-                               c10::optional<int64_t> num_cu) {
+                               c10::optional<int64_t> num_cu, c10::optional<at::Tensor> out) {
     // Check
     PRIMUS_TURBO_CHECK(is_8bit_floating_point_dtype(a.scalar_type()));
     PRIMUS_TURBO_CHECK(is_8bit_floating_point_dtype(b.scalar_type()));
@@ -164,7 +165,7 @@ at::Tensor ck_grouped_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scale
     at::Tensor aq_tensor = a_scales.contiguous();
     at::Tensor bq_tensor = b_scales.contiguous();
 
-    at::Tensor c      = at::empty({m, n}, at::dtype(out_dtype).device(at::kCUDA));
+    at::Tensor c      = ck_output(out, {m, n}, out_dtype);
     auto       stream = at::cuda::getCurrentCUDAStream();
 
     TORCH_SCALAR_TYPE_TO_CK_TILE_TYPE_SWITCH_F16(
@@ -194,7 +195,8 @@ at::Tensor ck_grouped_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scale
 
 at::Tensor ck_grouped_gemm_variable_k(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
                                       at::Tensor &group_offs, const bool transA, const bool transB,
-                                      const std::string &tile, c10::optional<int64_t> num_cu) {
+                                      const std::string &tile, c10::optional<int64_t> num_cu,
+                                      c10::optional<at::Tensor> out) {
     // TODO: output datatype
     auto out_dtype = a.scalar_type();
 
@@ -214,7 +216,7 @@ at::Tensor ck_grouped_gemm_variable_k(at::Tensor &a, at::Tensor &b, at::Tensor &
     const int64_t m  = transA ? a.size(1) : a.size(0);
     const int64_t n  = transB ? b.size(0) : b.size(1);
     const int64_t k  = transA ? a.size(0) : a.size(1);
-    at::Tensor    c  = at::empty({bs, m, n}, at::dtype(out_dtype).device(at::kCUDA));
+    at::Tensor    c  = ck_output(out, {bs, m, n}, out_dtype);
 
     auto stream = at::cuda::getCurrentCUDAStream();
     if (a.dtype() == at::kHalf) {
@@ -245,7 +247,8 @@ at::Tensor ck_grouped_gemm_fp8_variable_k(at::Tensor &a, at::Tensor &b, at::Tens
                                           at::Tensor &group_offs, const bool transA,
                                           const bool transB, at::ScalarType out_dtype,
                                           const std::string &granularity, const std::string &tile,
-                                          c10::optional<int64_t> num_cu) {
+                                          c10::optional<int64_t>    num_cu,
+                                          c10::optional<at::Tensor> out) {
     // Check
     PRIMUS_TURBO_CHECK(is_8bit_floating_point_dtype(a.scalar_type()));
     PRIMUS_TURBO_CHECK(is_8bit_floating_point_dtype(b.scalar_type()));
@@ -277,7 +280,7 @@ at::Tensor ck_grouped_gemm_fp8_variable_k(at::Tensor &a, at::Tensor &b, at::Tens
     at::Tensor    args_tensor =
         at::empty({args_sizes}, at::TensorOptions().dtype(at::kByte).device(group_lens.device()));
 
-    at::Tensor c = at::empty({bs, m, n}, at::dtype(out_dtype).device(at::kCUDA));
+    at::Tensor c = ck_output(out, {bs, m, n}, out_dtype);
 
     // Handle scale tensor transpose for BLOCKWISE
     if (granularity == "BLOCKWISE") {
@@ -319,7 +322,8 @@ at::Tensor ck_grouped_gemm_fp8_variable_k(at::Tensor &a, at::Tensor &b, at::Tens
 
 at::Tensor ck_grouped_gemm(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
                            at::Tensor &group_offs, const bool transA, const bool transB,
-                           const std::string &tile, c10::optional<int64_t> num_cu) {
+                           const std::string &tile, c10::optional<int64_t> num_cu,
+                           c10::optional<at::Tensor> out) {
     PRIMUS_TURBO_ERROR("ck_grouped_gemm is unavailable: CK backend not built (disabled via "
                        "PRIMUS_TURBO_BUILD_CK, or unsupported on gfx1250). "
                        "Rebuild on a supported architecture with PRIMUS_TURBO_BUILD_CK=1.");
@@ -327,7 +331,8 @@ at::Tensor ck_grouped_gemm(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
 
 at::Tensor ck_grouped_gemm_variable_k(at::Tensor &a, at::Tensor &b, at::Tensor &group_lens,
                                       at::Tensor &group_offs, const bool transA, const bool transB,
-                                      const std::string &tile, c10::optional<int64_t> num_cu) {
+                                      const std::string &tile, c10::optional<int64_t> num_cu,
+                                      c10::optional<at::Tensor> out) {
     PRIMUS_TURBO_ERROR("ck_grouped_gemm_variable_k is unavailable: CK backend not built (disabled "
                        "via PRIMUS_TURBO_BUILD_CK, or unsupported on gfx1250). "
                        "Rebuild on a supported architecture with PRIMUS_TURBO_BUILD_CK=1.");
@@ -337,7 +342,7 @@ at::Tensor ck_grouped_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scale
                                at::Tensor &b_scales, at::Tensor &group_lens, at::Tensor &group_offs,
                                const bool transA, const bool transB, at::ScalarType out_dtype,
                                const std::string &granularity, const std::string &tile,
-                               c10::optional<int64_t> num_cu) {
+                               c10::optional<int64_t> num_cu, c10::optional<at::Tensor> out) {
     PRIMUS_TURBO_ERROR("ck_grouped_gemm_fp8 is unavailable: CK backend not built (disabled via "
                        "PRIMUS_TURBO_BUILD_CK, or unsupported on gfx1250). "
                        "Rebuild on a supported architecture with PRIMUS_TURBO_BUILD_CK=1.");
@@ -348,7 +353,8 @@ at::Tensor ck_grouped_gemm_fp8_variable_k(at::Tensor &a, at::Tensor &b, at::Tens
                                           at::Tensor &group_offs, const bool transA,
                                           const bool transB, at::ScalarType out_dtype,
                                           const std::string &granularity, const std::string &tile,
-                                          c10::optional<int64_t> num_cu) {
+                                          c10::optional<int64_t>    num_cu,
+                                          c10::optional<at::Tensor> out) {
     PRIMUS_TURBO_ERROR("ck_grouped_gemm_fp8_variable_k is unavailable: CK backend not built "
                        "(disabled via PRIMUS_TURBO_BUILD_CK, or unsupported on gfx1250). "
                        "Rebuild on a supported architecture with PRIMUS_TURBO_BUILD_CK=1.");

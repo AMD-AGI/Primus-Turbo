@@ -37,7 +37,8 @@ make_ck_gemm_fp8_params(const at::Tensor &a, const at::Tensor &b, at::Tensor &c,
 
 at::Tensor ck_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::Tensor &b_scales,
                        const bool transA, const bool transB, at::ScalarType out_dtype,
-                       const std::string &granularity, const std::string &tile) {
+                       const std::string &granularity, const std::string &tile,
+                       c10::optional<at::Tensor> out) {
 
     // Check
     PRIMUS_TURBO_CHECK(is_8bit_floating_point_dtype(a.scalar_type()));
@@ -79,7 +80,7 @@ at::Tensor ck_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::T
 
     at::Tensor aq_tensor = a_scales.contiguous();
     at::Tensor bq_tensor = b_scales.contiguous();
-    at::Tensor c         = at::empty({m, n}, at::dtype(out_dtype).device(at::kCUDA));
+    at::Tensor c         = ck_output(out, {m, n}, out_dtype);
     auto       stream    = at::cuda::getCurrentCUDAStream();
 
     TORCH_SCALAR_TYPE_TO_CK_TILE_TYPE_SWITCH_F16(
@@ -111,7 +112,8 @@ at::Tensor ck_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::T
 
 at::Tensor ck_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::Tensor &b_scales,
                        const bool transA, const bool transB, at::ScalarType out_dtype,
-                       const std::string &granularity, const std::string &tile) {
+                       const std::string &granularity, const std::string &tile,
+                       c10::optional<at::Tensor> out) {
     PRIMUS_TURBO_ERROR("ck_gemm_fp8 is unavailable: CK backend not built (disabled via "
                        "PRIMUS_TURBO_BUILD_CK, or unsupported on gfx1250). "
                        "Rebuild on a supported architecture with PRIMUS_TURBO_BUILD_CK=1.");

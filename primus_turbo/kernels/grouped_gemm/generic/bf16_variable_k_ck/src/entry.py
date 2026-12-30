@@ -62,5 +62,4 @@ def run(a, b, group_offs, group_lens, out, *, cap_cu=0):
     _check(a, b, group_offs, group_lens, out, False, (a.dtype,))
     ops = torch.ops.primus_turbo_cpp_extension
     config = tile(_arch(a.device.index), b.shape[1])
-    product = ops.ck_grouped_gemm_variable_k(a, b, group_lens, group_offs, True, False, config, int(cap_cu))
-    out.copy_(product)
+    ops.ck_grouped_gemm_variable_k(a, b, group_lens, group_offs, True, False, config, int(cap_cu), out=out)

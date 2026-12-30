@@ -13,8 +13,7 @@ contract: >-
   run(a, b, group_offs, out, *, layout) -> None, the entry of dispatch/grouped_gemm/contracts/grouped_gemm.py: contiguous
   a [m, k], b [g, n, k] (NT) or [g, k, n] (NN) and out [m, n] of one dtype, bfloat16 or float16, on one GPU,
   group_offs int64 [g + 1]. Computed by hipBLASLt, one GEMM per group, through the launcher the package builds at
-  install (torch.ops.primus_turbo_cpp_extension.hipblaslt_grouped_gemm); its result, a new tensor, is copied into
-  out. It synchronizes, which the harness otherwise rules out: the launcher reads the group lengths on the host and
+  install (torch.ops.primus_turbo_cpp_extension.hipblaslt_grouped_gemm), which writes into out. It synchronizes, which the harness otherwise rules out: the launcher reads the group lengths on the host and
   waits for torch's current stream first, so it cannot be captured in a graph. It runs on every CU: no cap_cu.
   Raises ValueError, writing nothing, for what is outside this.
 entry: src/entry.py:run
@@ -34,5 +33,5 @@ provenance:
   upstream_paths: [primus_turbo/kernels/grouped_gemm/libraries/hipblaslt.py]
   changes: >-
     the bf16 / fp16 library backend of hipBLASLt becomes a Cell of the harness grouped_gemm: its forms are the
-    manifest's takes, its admission the manifest; the launcher and its arguments are unchanged. The work-stealing
+    manifest's takes, its admission the manifest; the launcher is unchanged, and writes into the out the harness gives. The work-stealing
     schedule is left out.

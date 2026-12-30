@@ -87,7 +87,7 @@ def run(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens, out, *, trans_c=
         (b, b_scale_inv, a, a_scale_inv) if trans_c else (a, a_scale_inv, b, b_scale_inv)
     )
     ops = torch.ops.primus_turbo_cpp_extension
-    product = ops.ck_grouped_gemm_fp8_variable_k(
+    ops.ck_grouped_gemm_fp8_variable_k(
         lhs,
         rhs,
         lhs_scale,
@@ -100,5 +100,5 @@ def run(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens, out, *, trans_c=
         _GRANULARITY,
         tile(_arch(a.device.index), lhs.dtype != rhs.dtype, rhs.shape[1]),
         int(cap_cu),
+        out=out,
     )
-    out.copy_(product)

@@ -15,7 +15,7 @@ contract: >-
   float16, on one GPU, group_offs int64 [g + 1] and group_lens int64 [g], out [g, m, n] contiguous of that dtype,
   overwritten. Computed by Composable Kernel through the launcher the package builds at install with
   PRIMUS_TURBO_BUILD_CK (torch.ops.primus_turbo_cpp_extension.ck_grouped_gemm_variable_k), on at most cap_cu CUs
-  when it is above 0; its result, a new tensor, is copied into out. Enqueued on torch's current stream, not
+  when it is above 0; it writes into out. Enqueued on torch's current stream, not
   synchronized. Raises ValueError, writing nothing, for what is outside this; the shapes CK computes wrong are refused
   by supports (m a multiple of 2, n of 8).
 entry: src/entry.py:run
@@ -41,5 +41,5 @@ provenance:
   changes: >-
     the bf16 / fp16 library backend of Composable Kernel becomes a Cell of the harness grouped_gemm_variable_k: its
     forms are the manifest's takes, its admission the manifest and supports; the launcher is unchanged but for the
-    tile configuration, which the Cell chooses by the rule the launcher had (src/tiles.py). The work-stealing schedule
+    tile configuration, which the Cell chooses by the rule the launcher had (src/tiles.py), and for the out it writes into. The work-stealing schedule
     is left out. New: the shapes CK computes wrong (measured on gfx950), which the library backend ran, are refused.

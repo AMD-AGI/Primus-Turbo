@@ -14,8 +14,8 @@ contract: >-
   FP8 of one format (E4M3 or E5M2, the fnuz formats on gfx942; CK computes one of each wrong), a_scale_inv float32 with m elements and b_scale_inv with n, out contiguous, bfloat16 or
   float16 [m, n]; out = the product of the scaled op(a)
   and op(b) (NT, NN, TN). Computed by Composable Kernel through the launcher the package builds at install with
-  PRIMUS_TURBO_BUILD_CK (torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8), which returns a new tensor that is
-  copied into out, on torch's current stream, not synchronized. Raises ValueError, writing nothing, for what is
+  PRIMUS_TURBO_BUILD_CK (torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8), which writes into
+  out, on torch's current stream, not synchronized. Raises ValueError, writing nothing, for what is
   outside this; the shapes CK computes wrong are refused by supports.
 entry: src/entry.py:run
 supports: src/supports.py:supports
@@ -40,4 +40,4 @@ provenance:
     the rowwise part of the library backend GEMMFP8CKBackend becomes a Cell of the harness gemm_fp8_rowwise: its forms
     are the manifest's takes, its admission (the limits measured on gfx942 and gfx950) supports; the launcher is
     unchanged but for the tile configuration, which the Cell chooses by the rule the launcher had (src/tiles.py), and
-    its result is copied into the out the harness gives.
+    for writing into the out the harness gives.
