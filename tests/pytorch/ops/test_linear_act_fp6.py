@@ -268,6 +268,7 @@ def test_consumer_fwd_and_bwd_fake_shapes(want_grad):
             "K must be a multiple of 1024",
         ),
         (lambda a: a.update(w=_t(N + 128, K)), "N must be a positive multiple of 256"),
+        (lambda a: a.update(x=_t(M, 0), w=_t(N, 0)), r"K must be a positive multiple of 1024.*K=0"),
         (lambda a: a.update(w=_t(N, K * 2)), "K mismatch"),
         (lambda a: a.update(w=_t(N)), "expected 2D"),
         (lambda a: a.update(x=_t(M, K, dtype=torch.float32)), "must be bf16"),
@@ -297,6 +298,22 @@ def test_the_producers_fake_and_body_raise_the_shape_error_before_any_work(host)
     assert host.log == []
 
 
+def test_a_zero_k_is_refused_before_any_kernel_or_packer_runs(host):
+    """K=0 passed the ``%`` check (0 is a multiple of 1024) and then failed on a stride inside the packer; N=0 was refused already.
+    The check names it with the A6W6 wording, and no stand-in kernel or packer was called."""
+    x, w = _t(M, 0), _t(N, 0)
+    err = impl.linear_act_fp6_a6w4_shape_error(x, w, None, F)
+    assert err is not None and "K must be a positive multiple of 1024" in err and "K=0" in err
+    with (
+        FakeTensorMode(allow_non_fake_inputs=True),
+        pytest.raises(ValueError, match="A6W4 linear.*K must be a positive multiple of 1024"),
+    ):
+        impl.linear_act_fp6_a6w4_fwd_impl(x, w, None, True)
+    with pytest.raises(ValueError, match="A6W4 linear.*K must be a positive multiple of 1024"):
+        impl._linear_act_fp6_a6w4_fwd(x, w, None, True)
+    assert host.log == []
+
+
 def test_the_consumer_shape_rules_name_what_does_not_fit():
     o, act, w_o = _t(M, KO), _t(M, F), _t(H, KP)
     assert proj_impl.mlp_proj_fp6_a6w4_act_shape_error(o, act, w_o) is None
@@ -309,6 +326,10 @@ def test_the_consumer_shape_rules_name_what_does_not_fit():
         (_t(M, KO + 256), _t(M, F), _t(H, KP + 256), "multiples of 1024"),
         (o, act, _t(H + 128, KP), "H must be a multiple of 256"),
         (o, act.float(), w_o, "must be bf16"),
+        # a zero size passed the ``%`` checks (0 is a multiple of everything) and failed inside the kernels
+        (o, act, _t(0, KP), r"H must be a positive multiple of 256.*H=0"),
+        (_t(M, 0), act, _t(H, F), r"F and Ko must be positive multiples of 1024.*Ko=0"),
+        (o, _t(M, 0), _t(H, KO), r"F and Ko must be positive multiples of 1024.*F=0"),
     ]
     for o_, a_, w_, match in cases:
         err = proj_impl.mlp_proj_fp6_a6w4_act_shape_error(o_, a_, w_)

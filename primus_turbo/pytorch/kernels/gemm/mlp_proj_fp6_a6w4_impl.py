@@ -434,8 +434,15 @@ def mlp_proj_fp6_a6w4_act_shape_error(o: torch.Tensor, act: torch.Tensor, w_o: t
     m, ko, f, h = o.shape[0], o.shape[1], act.shape[1], w_o.shape[0]
     if m <= 0 or m % A6W4_M_ALIGN:
         return f"M must be a positive multiple of {A6W4_M_ALIGN} (the packs cover whole tiles), got M={m}"
+    if h <= 0:
+        return f"H must be a positive multiple of {A6W4_N_ALIGN} (the out-projection's N), got H={h}"
     if h % A6W4_N_ALIGN:
         return f"H must be a multiple of {A6W4_N_ALIGN} (the out-projection's N), got H={h}"
+    if f <= 0 or ko <= 0:
+        return (
+            f"F and Ko must be positive multiples of {A6W4_K_ALIGN} (the out-projection's K is Ko + F, its legs are Ko and F), "
+            f"got F={f} Ko={ko}"
+        )
     if f % A6W4_K_ALIGN or ko % A6W4_K_ALIGN:
         return (
             f"F and Ko must be multiples of {A6W4_K_ALIGN} (the out-projection's K is Ko + F, its legs are Ko and F), "
