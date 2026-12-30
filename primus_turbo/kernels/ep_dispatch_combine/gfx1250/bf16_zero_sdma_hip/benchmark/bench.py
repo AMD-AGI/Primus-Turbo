@@ -112,6 +112,19 @@ def bench(impl, group, T, H, E, K, iters, warmup, variants):
     return results, overflowed
 
 
+def _outside_tree():
+    """(primus_turbo modules loaded, those loaded from outside the tree of primus_turbo itself): a baseline run with
+    main's package on PYTHONPATH must take every module from that tree, not from another installed copy."""
+    import sys
+
+    import primus_turbo
+
+    root = os.path.dirname(os.path.dirname(os.path.realpath(primus_turbo.__file__)))
+    mods = {n: getattr(m, "__file__", None) for n, m in list(sys.modules.items()) if n.split(".")[0] == "primus_turbo"}
+    outside = sorted(n for n, f in mods.items() if f and not os.path.realpath(f).startswith(root + os.sep))
+    return root, len(mods), outside
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--impl", choices=("cell", "main"), default="cell")
@@ -134,6 +147,9 @@ def main():
                         f"{name:24s} {us:9.1f} us{' OVERFLOW' if overflowed else ''}",
                         flush=True,
                     )
+    root, loaded, outside = _outside_tree()
+    if group.rank() == 0:
+        print(f"{args.impl}: {loaded} primus_turbo modules from {root}, {len(outside)} from elsewhere {outside[:5]}")
     torch.cuda.synchronize()
     dist.barrier()
     os._exit(0)
