@@ -14,7 +14,7 @@ element within 2^-7 of its reference plus 2^-8 of the largest one, SNR >= 45 dB.
 with their own scales, against the reference in their layout: every element within one quantization step at its
 block's scale (rounding to nearest is half a step), 2^-7 of itself (the bfloat16 roundings before the quantization),
 what saturation takes off, and 2^-10 of the block's largest value (the fp32 sums of the product, on elements that
-cancel); every scale the one of its block's largest reference value, or one binade off for at most 1% of the blocks;
+cancel); every scale 2^(e - emax) for the exponent e of its block's largest value, rounded (OCP MX);
 the padding as the layout says. grad_probs as
 the product. Needs one gfx950 GPU, torch and flydsl; skipped with the reason otherwise.
 """
@@ -193,9 +193,9 @@ def _quantized(name, codes, scales, ref, fmt):
     zeros where the layout pads. Every element within one quantization step at its block's scale, plus 2^-7 of
     itself (the bfloat16 roundings before the quantization), plus what saturation at the format's largest value
     takes off, plus 2^(emax - 10) of the scale (2^-10 of the block's largest value: the fp32 sums of the product err
-    by that much on elements that cancel). Every block's scale is the one of its largest reference value, or one
-    binade off where the kernel's value and the reference fall on two sides of a power of two; no saturation by
-    more than that."""
+    by that much on elements that cancel). Every block's scale is 2^(e - emax), e the exponent of the block's
+    largest value (the OCP MX rule, which saturates what lies above the format's largest value), that value rounded
+    first: one binade up for a mantissa from 1.875, one down just above a power of two."""
     mant, emin = STEP[fmt]
     top = FMAX[fmt]
     emax = math.floor(math.log2(top))
@@ -210,11 +210,14 @@ def _quantized(name, codes, scales, ref, fmt):
     pad = (-blocks.shape[1]) % 32
     blocks = torch.nn.functional.pad(blocks, (0, pad)).view(blocks.shape[0], -1, 32).amax(-1)
     live = blocks > 0
-    want = torch.floor(torch.log2(blocks.clamp_min(1e-300))) - emax
-    have = torch.log2(s[:, : blocks.shape[1]])
-    diff = (have - want)[live]
-    assert diff.abs().max() <= 1, f"{name}: a block scale off by {float(diff.abs().max())} binades"
-    assert float((diff != 0).double().mean()) <= 0.01, f"{name}: {float((diff != 0).double().mean()):.3%} of the scales differ"
+    octave = torch.floor(torch.log2(blocks.clamp_min(1e-300)))
+    mantissa = blocks / torch.exp2(octave)  # of the block's largest value, in [1, 2)
+    diff = torch.log2(s[:, : blocks.shape[1]]) - (octave - emax)
+    # the kernel takes the exponent of its largest value after rounding it (a mantissa from 1.875 may round up to
+    # the next binade), and of bfloat16 values (one just above a power of two may round down below it)
+    ok = (diff == 0) | ((diff == 1) & (mantissa >= 1.875)) | ((diff == -1) & (mantissa < 1 + 2**-7))
+    bad = int((live & ~ok).sum())
+    assert bad == 0, f"{name}: {bad} block scales are not the one of the block's largest value"
 
 
 def _check_copies(c, ref):
