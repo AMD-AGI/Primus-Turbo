@@ -910,10 +910,11 @@ def test_no_public_gemm_a6w4_no_public_h16_quantizer_and_no_flux_name():
     for module in (impl, fp6_ops, plan_impl):
         assert not [n for n in dir(module) if "flux" in n.lower() and not n.startswith("__")], module.__name__
     assert not hasattr(torch.ops.primus_turbo, "gemm_a6w4_fwd_impl")
+    assert not hasattr(torch.ops.primus_turbo, "quantize_mxfp4_h16_impl")
     assert [n for n in impl.__all__ if "flux" in n.lower()] == []
-    registered = [
-        n for n in dir(torch.ops.primus_turbo) if "a6w4" in n or "h16" in n
-    ]  # the ops this change adds, and no other
+    # the A6W4 ops this change adds, and no other; the H16 ops of other branches (the tensorwise FP8 + MXFP4 ones) have no
+    # "a6w4" in their names and are not this test's to list, so a registered H16 quantizer is guarded by name above
+    registered = [n for n in dir(torch.ops.primus_turbo) if "a6w4" in n]
     assert sorted(registered) == ["gemm_fp6_a6w4_bwd_impl", "gemm_fp6_a6w4_fwd_impl"], registered
 
 
