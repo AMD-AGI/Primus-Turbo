@@ -29,6 +29,7 @@ CK = kernels.by_id("grouped_gemm/generic/fp8_tensorwise_grouped_m_ck")
 
 PRECISIONS = ("fp8_e4m3",)
 CHECK_ONLY_PRECISIONS = ("fp8_e5m2", "fp8_e5m2xe4m3", "fp8_e4m3xe5m2")
+SKIP_UNSUPPORTED = True  # NN with n not a multiple of 16 is refused here (src/supports.py)
 SHAPES = [  # (g, m, n, k)
     (8, 32768, 2048, 7168),  # DeepSeek-V3, 8 experts of a rank, 4096 tokens each: first layer
     (8, 32768, 7168, 2048),  # and second layer; the other way round, their dgrads
