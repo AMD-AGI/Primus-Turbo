@@ -29,12 +29,29 @@ def _readable(t):
 
 def _check(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens, out, write):
     tensors = (a, a_scale_inv, b, b_scale_inv, group_offs, group_lens, out)
-    if not all(isinstance(t, torch.Tensor) for t in tensors):
+    if not (
+        isinstance(a, torch.Tensor)
+        and isinstance(a_scale_inv, torch.Tensor)
+        and isinstance(b, torch.Tensor)
+        and isinstance(b_scale_inv, torch.Tensor)
+        and isinstance(group_offs, torch.Tensor)
+        and isinstance(group_lens, torch.Tensor)
+        and isinstance(out, torch.Tensor)
+    ):
         raise ValueError("the operands, their scales, the offsets and out are torch tensors")
     if a.dim() != 2 or b.dim() != 2 or group_offs.dim() != 1 or group_lens.dim() != 1 or out.dim() != 3:
         raise ValueError(f"a and b are 2-D, the offsets 1-D and out 3-D, not {[t.dim() for t in tensors]}")
     index = torch.cuda.current_device()
-    if tuple(t.get_device() for t in tensors) != (index,) * 7:
+    if not (
+        a.get_device()
+        == a_scale_inv.get_device()
+        == b.get_device()
+        == b_scale_inv.get_device()
+        == group_offs.get_device()
+        == group_lens.get_device()
+        == out.get_device()
+        == index
+    ):
         raise ValueError(f"the operands, their scales, the offsets and out are on the current GPU {index}")
     if a.dtype not in FP8 or b.dtype not in FP8:
         raise ValueError(f"a and b are one of {FP8}, not {a.dtype} and {b.dtype}")
@@ -84,8 +101,8 @@ def run(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens, out, *, write="o
     launch(
         _readable(a),
         _readable(b),
-        a_scale_inv.contiguous(),
-        b_scale_inv.contiguous(),
+        a_scale_inv if a_scale_inv.is_contiguous() else a_scale_inv.contiguous(),
+        b_scale_inv if b_scale_inv.is_contiguous() else b_scale_inv.contiguous(),
         group_offs,
         group_lens,
         out,
