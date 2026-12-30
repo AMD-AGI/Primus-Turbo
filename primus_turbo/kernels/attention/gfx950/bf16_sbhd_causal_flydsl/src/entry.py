@@ -17,6 +17,7 @@ and sink-inclusive, which ``fwd`` returns as ``[B * Sq, Hq]`` (batch-major) and 
 ``[B, Hq, Sq]`` view of it (``lse.view(B, Sq, Hq).permute(0, 2, 1)``, as main's op layer passes it).
 """
 
+import contextlib
 import functools
 import math
 
@@ -180,8 +181,9 @@ def _fwd_module(Hq, Hkv, D, causal, cross_seqlen, emit_lse, window_left, sbhd=Fa
 _PROCESS_GPU = None
 
 
-def _pin_gpu(device):
-    """ValueError when ``device`` is not the GPU of the process's first call; records it on the first."""
+def _on_gpu(device):
+    """The context to launch on ``device`` in: ValueError when it is not the GPU of the process's first call
+    (recorded on the first); the device made current only when it is not (as main's custom-op wrapper does)."""
     global _PROCESS_GPU
     index = device.index if device.index is not None else torch.cuda.current_device()
     if _PROCESS_GPU is None:
@@ -191,6 +193,7 @@ def _pin_gpu(device):
             f"this process runs these kernels on cuda:{_PROCESS_GPU} (its first call); a call on cuda:{index} "
             "cannot launch the code compiled there: one GPU per process"
         )
+    return contextlib.nullcontext() if index == torch.cuda.current_device() else torch.cuda.device(index)
 
 
 _CURRENT_STREAMS = {}
@@ -220,8 +223,7 @@ def fwd(q, k, v, softmax_scale=None, causal=True, window_size=(-1, -1), return_l
     _check_window_offset(window_left, sq, skv)
     _check_scale(softmax_scale, d)
     sink = _check_sink(sink, hq, q.device)
-    _pin_gpu(q.device)
-    with torch.cuda.device(q.device):
+    with _on_gpu(q.device):
         mod = _fwd_module(
             hq, hk, d, True, sq != skv, bool(return_lse), window_left, sbhd=True, has_sink=sink is not None
         )
@@ -286,8 +288,7 @@ def bwd(
         or lse.device != q.device
     ):
         raise ValueError(f"lse must be float32 [B, Hq, Sq] = [{b}, {hq}, {sq}] on {q.device}")
-    _pin_gpu(q.device)
-    with torch.cuda.device(q.device):
+    with _on_gpu(q.device):
         grads = flydsl_varlen_backward(
             dout.contiguous(),
             q,
