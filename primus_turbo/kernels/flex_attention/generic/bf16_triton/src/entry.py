@@ -249,11 +249,15 @@ def prepare(
 # ---------------------------------------------------------------- checks of a call
 
 
+_OUTPUTS = ("out", "dq", "dk", "dv")
+
+
 def _check_tensor(name, t, dims, dtype, device):
+    """An input may be expanded (zero strides: main's kernels read them right); an output may not."""
     # the common case in a few cheap reads: this runs for every tensor of every call
     if isinstance(t, torch.Tensor) and t.dtype is dtype and t.dim() == dims and t.get_device() == device.index:
         strides = t.stride()
-        if strides[-1] == 1 and 0 not in strides and t.numel():
+        if strides[-1] == 1 and (0 not in strides or name not in _OUTPUTS) and t.numel():
             return
     if not isinstance(t, torch.Tensor):
         _fail(f"{name} must be a tensor")
@@ -267,8 +271,8 @@ def _check_tensor(name, t, dims, dtype, device):
         _fail(f"{name} is empty")
     if t.stride(-1) != 1:
         _fail(f"{name} needs a unit stride in its last dimension")
-    if any(s == 0 for s, n in zip(t.stride(), t.shape) if n > 1):
-        _fail(f"{name} has a zero stride (an expanded tensor): give a materialized one")
+    if name in _OUTPUTS and any(s == 0 for s, n in zip(t.stride(), t.shape) if n > 1):
+        _fail(f"{name} has a zero stride: an output's elements may not overlap")
 
 
 def _check_call(q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, extra=()):

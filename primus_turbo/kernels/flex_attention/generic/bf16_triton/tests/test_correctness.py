@@ -564,6 +564,23 @@ def test_backward_is_deterministic():
         assert all(torch.equal(a, b) for a, b in zip(*grads))
 
 
+
+@pytest.mark.parametrize("what", ["k_batch", "q_batch", "kv_heads"])
+def test_expanded_inputs(what):
+    """Inputs with zero strides (expanded views), as main's kernels take them: read right, same results
+    as the materialized tensors."""
+    B, Hq, Hk, S, D = 2, 4, 4, 256, 64
+    q, k, v = _dense(B, Hq, Hk, S, S, D, seed=31)
+    if what == "k_batch":
+        k = k[:1].expand(B, S, Hk, D)
+    elif what == "q_batch":
+        q = q[:1].expand(B, S, Hq, D)
+    else:
+        k, v = k[:, :, :1].expand(B, S, Hk, D), v[:, :, :1].expand(B, S, Hk, D)
+    assert 0 in q.stride() + k.stride()
+    mask = prepare(("causal",), batch=B, heads=Hq, seqlen_q=S, seqlen_k=S)
+    run_case(q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep_causal)
+
 # ---------------------------------------------------------------- what the Cell refuses
 
 
@@ -581,7 +598,6 @@ def test_refuses_what_is_outside_the_claim():
         "mixed dtypes": ((q, k.half(), v), dict()),
         "inputs on the CPU": ([t.cpu() for t in (q, k, v)], dict()),
         "q of another rank": ((q[0], k, v), dict()),
-        "an expanded k": ((q, k[:, :1].expand(B, S, Hk, D), v), dict()),
         "a k without a unit last stride": ((q, k.transpose(1, 3).contiguous().transpose(1, 3), v), dict()),
         "heads that do not divide": ((q[:, :, :3].contiguous(), k, v), dict()),
         "a head dim outside the claim": (
@@ -611,6 +627,8 @@ def test_refuses_what_is_outside_the_claim():
             pytest.fail(f"accepted {what}")
     with pytest.raises(ValueError):
         forward(q, k, v, out[:, :-1], lse, scale=0.125)
+    with pytest.raises(ValueError):  # an expanded output
+        forward(q, k, v, out[:, :1].expand(B, S, Hq, D), lse, scale=0.125)
     with pytest.raises(ValueError):
         forward(q, k, v, out, lse.transpose(1, 2).contiguous().transpose(1, 2), scale=0.125)
     torch.cuda.synchronize()

@@ -28,7 +28,7 @@ contract: >-
   kv_idx] for 0 <= q_idx - kv_idx < RE; rel_logits contiguous fp32 [Tq, Hq, RE], 1 <= RE <= 512; score_grad, fp32 like
   it, receives its gradient). Dense: q [b, sq, hq, dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv], out /
   dout [b, sq, hq, dv], dq / dk / dv like q / k / v, any strides with a unit stride in the last
-  dimension and none zero (transposed views of [b, h, s, d] tensors included); lse / dlse contiguous
+  dimension (inputs may be expanded, outputs have no zero stride) (transposed views of [b, h, s, d] tensors included); lse / dlse contiguous
   fp32 [b, hq, sq]. Varlen (cu_seqlens_q / cu_seqlens_k: contiguous int32, b + 1 offsets each, sq / sk
   their longest sequences as max_seqlen_q / max_seqlen_k): q [Tq, hq, dqk], k / v [Tk, hk, d], lse
   [hq, Tq]. lse is the natural log; scale multiplies q.k before the score mod. q, k, v, out, dout, dq,
@@ -39,7 +39,7 @@ contract: >-
   with PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE on (the default, read at the first call), times the
   configurations of the kernel's table; a block-list pass also picks its knobs once per shape. Raises
   ValueError, writing nothing, for anything else: other dtypes or mixed ones, ranks, shapes that do not
-  agree or lie outside the ranges, tensors not on the current GPU, a zero stride or a non-unit last
+  agree or lie outside the ranges, tensors not on the current GPU, an output with a zero stride, a non-unit last
   stride, a mask or score mod outside the menu, a mask context of another shape, layout or device.
   Validated on gfx942 (MI300X) and gfx950 (MI355X).
 entry:
