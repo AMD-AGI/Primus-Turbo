@@ -288,6 +288,8 @@ def _wgrad_accum_ok(
     ):
         return False
     if main_grad.dtype == torch.float32 and allow_fp32:
+        if supported is not None:  # the caller's wgrad kernel (e.g. the MX variable-K, fp32 out too)
+            return supported(w)
         from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
             grouped_gemm_bf16_variable_k_supported,
         )
