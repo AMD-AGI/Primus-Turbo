@@ -203,6 +203,16 @@ def _check_bwd(
             f"A6W4 MLP backward: grad_out is {tuple(grad_out.shape)}, preact {tuple(preact.shape)}, w1 "
             f"{tuple(w1.shape)} and w2 {tuple(w2.shape)}, which are not one forward's shapes"
         )
+    if m <= 0:
+        raise ValueError(
+            f"A6W4 MLP backward: M must be a positive multiple of {A6W4_M_ALIGN} (the epilogue's packs cover whole tiles), "
+            f"got M={m}"
+        )
+    if f <= 0 or h <= 0 or k <= 0:
+        raise ValueError(
+            f"A6W4 MLP backward: F and H must be positive multiples of {A6W4_N_ALIGN} and K and F positive multiples of "
+            f"{A6W4_K_ALIGN} (each linear: N a multiple of {A6W4_N_ALIGN}, K of {A6W4_K_ALIGN}), got K={k} F={f} H={h}"
+        )
     if m % A6W4_M_ALIGN or f % A6W4_K_ALIGN or k % A6W4_K_ALIGN or h % A6W4_N_ALIGN:
         raise ValueError(
             f"A6W4 MLP backward: M must be a multiple of {A6W4_M_ALIGN}, K and F of {A6W4_K_ALIGN} and H of "

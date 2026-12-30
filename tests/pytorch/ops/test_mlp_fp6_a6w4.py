@@ -222,6 +222,59 @@ def test_the_backward_op_refuses_operands_that_do_not_fit():
                 impl.mlp_fp6_a6w4_bwd_impl(*args)
 
 
+def _bwd_operands(m=M, k=K, f=F, h=H):
+    """The backward's operands for the forward of ``x [m, k]``, ``w1 [f, k]`` and ``w2 [h, f]``."""
+    return [
+        _t(m, h),
+        _t(m, f),
+        _u8(k, m // 2),
+        _u8(k, m // 32),
+        _u8(f, m // 2),
+        _u8(f, m // 32),
+        _t(f, k),
+        _t(h, f),
+    ]
+
+
+@pytest.mark.parametrize(
+    "shapes,match",
+    [
+        (dict(m=0), r"M must be a positive multiple of 256.*M=0"),
+        (dict(k=0), r"K and F positive multiples of 1024.*K=0 F=1024 H=256"),
+        (dict(f=0), r"K and F positive multiples of 1024.*K=1024 F=0 H=256"),
+        (dict(h=0), r"F and H must be positive multiples of 256.*K=1024 F=1024 H=0"),
+    ],
+    ids=["M=0", "K=0", "F=0", "H=0"],
+)
+def test_a_zero_size_is_refused_by_the_backward_before_a_kernel_set_is_built(monkeypatch, shapes, match):
+    """A zero M, K, F or H passed the ``%`` checks of the backward (0 is a multiple of everything); a direct call then failed in a
+    launch with an invalid argument (M) or on a stride in the packer (F, H), or returned empty gradients without an error (K).
+    The check refuses it with the forward's wording, and the body does so before the kernel set that holds every packer and GEMM
+    is built."""
+
+    def tripwire(*args, **kwargs):
+        raise AssertionError("a kernel set was built for a zero-sized operand")
+
+    monkeypatch.setattr(impl, "A6W4KernelSet", tripwire)
+    args = _bwd_operands(**shapes)
+    with pytest.raises(ValueError, match=match):
+        impl._check_bwd(*args)
+    with pytest.raises(ValueError, match=match):
+        impl._mlp_fp6_a6w4_bwd(*args)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        with pytest.raises(ValueError, match=match):
+            impl.mlp_fp6_a6w4_bwd_impl(*args)
+
+
+@pytest.mark.parametrize("m,k,f,h", [(M, K, F, H), (512, 2048, 3072, 768)])
+def test_the_backward_check_still_takes_positive_aligned_sizes(m, k, f, h):
+    args = _bwd_operands(m, k, f, h)
+    impl._check_bwd(*args)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        gx, gw1, gb1, gw2 = impl.mlp_fp6_a6w4_bwd_impl(*args)
+    assert (gx.shape, gw1.shape, gb1.shape, gw2.shape) == ((m, k), (f, k), (f,), (h, f))
+
+
 # ── the bodies, with the packers and the GEMMs stubbed ───────────────────────────────────────────────────────
 
 

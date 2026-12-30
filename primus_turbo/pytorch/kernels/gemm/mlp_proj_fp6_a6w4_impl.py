@@ -236,6 +236,19 @@ def _check_bwd(
             f"{tuple(w1.shape)} and w_o {tuple(w_o.shape)}, which are not one forward's shapes "
             "(w_o is [H, Ko + F], the whole out-projection weight)"
         )
+    if m <= 0:
+        raise ValueError(
+            f"A6W4 MLP backward: M must be a positive multiple of {A6W4_M_ALIGN} (the packs cover whole tiles), got M={m}"
+        )
+    if h <= 0:
+        raise ValueError(
+            f"A6W4 MLP backward: H must be a positive multiple of {A6W4_N_ALIGN} (the out-projection's N), got H={h}"
+        )
+    if k <= 0 or f <= 0:
+        raise ValueError(
+            f"A6W4 MLP backward: K, F and Ko must be positive multiples of {A6W4_K_ALIGN} (each linear: K a multiple of "
+            f"{A6W4_K_ALIGN}; the out-projection's K is Ko + F), got K={k} F={f} Ko={kp - f}"
+        )
     if (
         m % A6W4_M_ALIGN
         or h % A6W4_N_ALIGN
