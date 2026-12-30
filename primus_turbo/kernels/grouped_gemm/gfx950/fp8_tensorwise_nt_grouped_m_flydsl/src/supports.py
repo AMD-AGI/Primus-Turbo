@@ -1,0 +1,23 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Which requests inside the declared shapes this Cell executes. Pure: no framework, no GPU."""
+
+LIMIT = 1 << 31  # what a 32-bit offset reaches
+ROW_ALIGN = (
+    4  # bytes: the copies to LDS read each row of a and b from a 4-byte aligned offset, or read wrong bytes
+)
+
+
+def fits(m: int, n: int, k: int) -> bool:
+    """Whether the rows of a and b (k bytes) start 4-byte aligned, the offsets of the groups (int32 low words) reach
+    every row, and 32-bit offsets the 256 rows of a, of one b and of out (2 bytes an element) that a tile reads or
+    writes."""
+    return k % ROW_ALIGN == 0 and m < LIMIT and 512 * max(n, k) < LIMIT
+
+
+def supports(request) -> bool:
+    return request["contiguous"] and fits(request["m"], request["n"], request["k"])
