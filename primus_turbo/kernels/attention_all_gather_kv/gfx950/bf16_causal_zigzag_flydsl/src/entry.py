@@ -254,9 +254,13 @@ def forward(q, k, v, *, ctx, save=True):
     out ``[remote | own first | own second]`` for the backward (else None)."""
     _check_ctx(ctx)
     n, r, c, B, Hq, Hk, D = _geometry(q, k, v, ctx)
-    fwd_kernel = _kernels()[0]
+    fwd_kernel, bwd_kernel, _, _ = _kernels()
     if not fwd_kernel.supported(Hq, Hk, D, c):
         _fail(f"the fused forward does not take hq {Hq}, hk {Hk}, d {D}, chunk {c}")
+    # a forward that saves for a backward takes only what the backward takes too (main's op checks it
+    # when an input needs a gradient)
+    if save and not bwd_kernel.supported(B, c, n, Hq, Hk, D, 1.0 / math.sqrt(D)):
+        _fail(f"the fused backward does not take b {B}, chunk {c}, ranks {n}, hq {Hq}, hk {Hk}, d {D}")
     # attention_agkv._forward of main
     tail_shape, dtype = k.shape[1:], k.dtype
     tok = k[0].numel() * k.element_size()
