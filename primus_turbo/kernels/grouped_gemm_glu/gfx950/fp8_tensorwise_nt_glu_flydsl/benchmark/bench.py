@@ -4,12 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Benchmark of grouped_gemm_glu/gfx950/fp8_tensorwise_flydsl. No contract defines this operator yet, so
+"""Benchmark of grouped_gemm_glu/gfx950/fp8_tensorwise_nt_glu_flydsl. No contract defines this operator yet, so
 ``python -m primus_turbo.kernels bench`` does not run it and it records nothing; run it as a script on one gfx950 GPU:
 
-    python primus_turbo/kernels/grouped_gemm_glu/gfx950/fp8_tensorwise_flydsl/benchmark/bench.py
+    python primus_turbo/kernels/grouped_gemm_glu/gfx950/fp8_tensorwise_nt_glu_flydsl/benchmark/bench.py
 
-For each shape it times both entries (CUDA events, after warm-up, median of rounds), on ragged groups, beside the
+For each shape it times the entry (CUDA events, after warm-up, median of rounds), on ragged groups, beside the
 unfused baseline:
 
   torch_bf16   one torch.matmul per group on the dequantized bfloat16 operands, then the GLU (or its gradient) in
@@ -20,7 +20,7 @@ import statistics
 
 import torch
 
-from primus_turbo.kernels.grouped_gemm_glu.gfx950.fp8_tensorwise_flydsl.src import entry
+from primus_turbo.kernels.grouped_gemm_glu.gfx950.fp8_tensorwise_nt_glu_flydsl.src import entry
 
 SHAPES = [  # (g, m, i, k)
     (8, 32768, 2048, 7168),  # DeepSeek-V3, 8 experts of a rank, 4096 tokens each
@@ -101,10 +101,7 @@ def main():
                 out[lo:hi, :i] = d * up * (s + gt * s * (1 - s))
                 out[lo:hi, i:] = d * f
 
-        rows = {
-            "glu": (lambda: entry.glu(a, sa, b1, sb1, probs, offs, inter, act), torch_glu),
-            "dglu": (lambda: entry.dglu(a, sa, b2, sb2, probs, offs, l1, out, gp), torch_dglu),
-        }
+        rows = {"glu": (lambda: entry.run(a, sa, b1, sb1, probs, offs, inter, act), torch_glu)}
         for name, (cell, base) in rows.items():
             print(f"{str((g, m, i, k)):28} {name:6} {_time(cell):10.1f} {_time(base):14.1f}", flush=True)
 

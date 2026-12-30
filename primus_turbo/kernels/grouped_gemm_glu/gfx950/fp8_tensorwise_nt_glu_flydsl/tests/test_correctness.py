@@ -4,10 +4,10 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Correctness of grouped_gemm_glu/gfx950/fp8_tensorwise_flydsl against an fp64 reference written here, at the ends
+"""Correctness of grouped_gemm_glu/gfx950/fp8_tensorwise_nt_glu_flydsl against an fp64 reference written here, at the ends
 of the claimed range, on shapes that are not tile multiples, in every form the entries take, and its refusals.
 
-    python -m primus_turbo.kernels test grouped_gemm_glu/gfx950/fp8_tensorwise_flydsl
+    python -m primus_turbo.kernels test grouped_gemm_glu/gfx950/fp8_tensorwise_nt_glu_flydsl
 
 No contract defines this operator yet, so the bounds are the Cell's: every element of an output within
 2^-7 of its reference value plus 2^-8 of the largest reference value of that output (bfloat16 rounds to 2^-9; the
@@ -25,7 +25,7 @@ if not torch.cuda.is_available():
 if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("this Cell is written and validated for gfx950", allow_module_level=True)
 
-from primus_turbo.kernels.grouped_gemm_glu.gfx950.fp8_tensorwise_flydsl.src import (  # noqa: E402
+from primus_turbo.kernels.grouped_gemm_glu.gfx950.fp8_tensorwise_nt_glu_flydsl.src import (  # noqa: E402
     entry,
 )
 
@@ -50,7 +50,6 @@ SHAPES = [
     (8, 32768, 2048, 7168, {}),  # DeepSeek-V3, 8 experts of a rank
 ]
 GLU_ONLY = [(1, 1, 1, 132, {}), (2, 300, 7, 260, {"clamp": 1.0}), (3, 700, 33, 300, {"act": "gelu"})]  # odd i
-DGLU_PITCH = {(8, 4096, 104, 1000): 128, (3, 1536, 384, 1152): 512}  # fc2's weight padded on i
 
 
 def _split(m, g, gen, kind):
@@ -108,20 +107,13 @@ def _close(name, got, ref, end):
     assert snr >= 45, f"{name}: SNR {float(snr):.1f} dB"
 
 
-def _operands(g, m, i, k, form, seed, direction):
+def _operands(g, m, i, k, form, seed, direction="glu"):
     gen = torch.Generator(device=DEV).manual_seed(seed)
     offs = _split(m, g, gen, form.get("split", "ragged"))
     probs = torch.rand(m, generator=gen, device=DEV) + 0.25
     a, sa = _quant(torch.randn(m, k, generator=gen, device=DEV) * 0.1, FP8[form.get("a", "e4m3")])
-    if direction == "glu":
-        b, sb = _quant(torch.randn(g, 2 * i, k, generator=gen, device=DEV) * 0.3, FP8[form.get("b", "e4m3")])
-        return a, sa, b, sb, probs, offs
-    pitch = DGLU_PITCH.get((g, m, i, k), i)
-    w = torch.zeros(g, k, pitch, device=DEV)
-    w[:, :, :i] = torch.randn(g, k, i, generator=gen, device=DEV) * 0.02
-    b, sb = _quant(w, FP8[form.get("b", "e4m3")])
-    l1 = (torch.randn(m, 2 * i, generator=gen, device=DEV) * 1.5).to(OUT[form.get("out", "bf16")])
-    return a, sa, b, sb, probs, offs, l1
+    b, sb = _quant(torch.randn(g, 2 * i, k, generator=gen, device=DEV) * 0.3, FP8[form.get("b", "e4m3")])
+    return a, sa, b, sb, probs, offs
 
 
 def _kwargs(form):
@@ -132,14 +124,14 @@ def _kwargs(form):
 
 
 @pytest.mark.parametrize("shape", SHAPES + GLU_ONLY, ids=lambda s: f"g{s[0]}_m{s[1]}_i{s[2]}_k{s[3]}")
-def test_glu(shape):
+def test_correctness(shape):
     g, m, i, k, form = shape
     a, sa, b, sb, probs, offs = _operands(g, m, i, k, form, 1, "glu")
     dtype = OUT[form.get("out", "bf16")]
     l1 = torch.full((m, 2 * i), float("nan"), device=DEV, dtype=dtype)
     act = torch.full((m, i), float("nan"), device=DEV, dtype=dtype)
     amax = torch.zeros(SLOTS, device=DEV) if form.get("amax", True) else None
-    entry.glu(a, sa, b, sb, probs, offs, l1, act, amax_partial=amax, **_kwargs(form))
+    entry.run(a, sa, b, sb, probs, offs, l1, act, amax_partial=amax, **_kwargs(form))
     torch.cuda.synchronize()
     end = int(offs[-1])
     ref = _products(a, sa, b, sb, offs, 2 * i)
@@ -153,34 +145,8 @@ def test_glu(shape):
     if amax is not None:
         assert float(amax.max()) == float(act[:end].float().abs().max())
     again = torch.empty_like(act)
-    entry.glu(a, sa, b, sb, probs, offs, torch.empty_like(l1), again, **_kwargs(form))
+    entry.run(a, sa, b, sb, probs, offs, torch.empty_like(l1), again, **_kwargs(form))
     assert torch.equal(again[:end], act[:end]), "not deterministic"
-
-
-@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: f"g{s[0]}_m{s[1]}_i{s[2]}_k{s[3]}")
-def test_dglu(shape):
-    g, m, i, k, form = shape
-    a, sa, b, sb, probs, offs, l1 = _operands(g, m, i, k, form, 2, "dglu")
-    out = torch.full((m, 2 * i), float("nan"), device=DEV, dtype=l1.dtype)
-    gp = torch.full((m,), float("nan"), device=DEV)
-    amax = torch.zeros(SLOTS, device=DEV) if form.get("amax", True) else None
-    entry.dglu(a, sa, b, sb, probs, offs, l1, out, gp, amax_partial=amax, **_kwargs(form))
-    torch.cuda.synchronize()
-    end = int(offs[-1])
-    dact = _products(a, sa, b, sb, offs, i, nn=True)
-    gate, up = l1[:, :i].double(), l1[:, i:].double()
-    kept_g = kept_u = 1.0
-    L = form.get("clamp")
-    if L is not None:  # the gradient passes where the clamp kept the value, |x| == L included
-        kept_g, kept_u = (gate <= L).double(), (up.abs() <= L).double()
-        gate, up = gate.clamp(max=L), up.clamp(-L, L)
-    f, df = _gate(gate, form.get("act", "silu"))
-    d = dact * probs.double()[:, None]
-    _close("out", out, torch.cat([kept_g * d * up * df, kept_u * d * f], dim=1), end)
-    _close("grad_probs", gp, (dact * f * up).sum(1), end)
-    assert torch.isnan(out[end:].float()).all() and (gp[end:] == 0).all(), "wrote past the groups"
-    if amax is not None:
-        assert float(amax.max()) == float(out[:end].float().abs().max())
 
 
 def _small(direction="glu"):
@@ -197,12 +163,12 @@ def test_refusals():
     m, i = a.shape[0], b.shape[1] // 2
     l1, act = torch.empty(m, 2 * i, device=DEV, dtype=torch.bfloat16), torch.empty(m, i, device=DEV, dtype=torch.bfloat16)
     ok = (a, sa, b, sb, probs, offs, l1, act)
-    entry.glu(*ok)
+    entry.run(*ok)
 
     def glu_with(pos, value, **kw):
         args = list(ok)
         args[pos] = value
-        _refused(entry.glu, *args, **kw)
+        _refused(entry.run, *args, **kw)
 
     glu_with(0, a.float())  # not FP8
     glu_with(0, a[:1, :1].expand(m, 256))  # stride 0
@@ -220,36 +186,16 @@ def test_refusals():
     glu_with(7, act.half())  # not the dtype of intermediate
     glu_with(7, torch.empty(m, 2 * i, device=DEV, dtype=torch.bfloat16)[:, ::2])  # not contiguous
     glu_with(7, torch.empty(m * i + 1, device=DEV, dtype=torch.bfloat16)[1:].view(m, i))  # misaligned
-    _refused(entry.glu, *ok, activation="relu")
-    _refused(entry.glu, *ok, clamp_limit=0.0)
-    _refused(entry.glu, *ok, clamp_limit=-1.0)
-    _refused(entry.glu, *ok, cap_cu=-1)
-    _refused(entry.glu, *ok, amax_partial=torch.zeros(512, device=DEV))
+    _refused(entry.run, *ok, activation="relu")
+    _refused(entry.run, *ok, clamp_limit=0.0)
+    _refused(entry.run, *ok, clamp_limit=-1.0)
+    _refused(entry.run, *ok, cap_cu=-1)
+    _refused(entry.run, *ok, amax_partial=torch.zeros(512, device=DEV))
     for k in (128, 129, 130, 255, 257):  # below two steps of 128, or not a multiple of 4: main sums those wrong
         short = _operands(1, 16, 64, k, {}, 4, "glu")
-        _refused(entry.glu, *short, torch.empty(16, 128, device=DEV, dtype=torch.bfloat16),
+        _refused(entry.run, *short, torch.empty(16, 128, device=DEV, dtype=torch.bfloat16),
                  torch.empty(16, 64, device=DEV, dtype=torch.bfloat16))
     big = _operands(G + 1, G + 1, 2, 256, {}, 6, "glu")  # past the claimed g
-    _refused(entry.glu, *big, torch.empty(G + 1, 4, device=DEV, dtype=torch.bfloat16),
+    _refused(entry.run, *big, torch.empty(G + 1, 4, device=DEV, dtype=torch.bfloat16),
              torch.empty(G + 1, 2, device=DEV, dtype=torch.bfloat16))
-
-    a, sa, b, sb, probs, offs, l1 = _small("dglu")
-    out, gp = torch.empty_like(l1), torch.empty(m, device=DEV)
-    ok = (a, sa, b, sb, probs, offs, l1, out, gp)
-    entry.dglu(*ok)
-
-    def dglu_with(pos, value, **kw):
-        args = list(ok)
-        args[pos] = value
-        _refused(entry.dglu, *args, **kw)
-
-    dglu_with(2, b[:, :, :32].contiguous())  # pitch below i
-    dglu_with(2, b[:, :128].contiguous())  # k differs
-    dglu_with(6, l1[:, :-1].contiguous())  # 2i odd
-    dglu_with(7, out.half())
-    odd = _operands(1, 16, 12, 256, {}, 5, "dglu")  # i not a multiple of 8
-    _refused(entry.dglu, *odd, torch.empty(16, 24, device=DEV, dtype=torch.bfloat16), torch.empty(16, device=DEV))
-    dglu_with(8, gp[:-1].contiguous())
-    dglu_with(8, gp.double())
-    _refused(entry.dglu, *ok, amax_partial=torch.zeros(SLOTS, device=DEV, dtype=torch.float16))
     torch.cuda.synchronize()

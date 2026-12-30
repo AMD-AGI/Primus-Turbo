@@ -4,13 +4,11 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The entries of grouped_gemm_glu/gfx950/fp8_tensorwise_flydsl: checks, then the launchers of ``glu_kernel.py``
+"""The entry of grouped_gemm_glu/gfx950/fp8_tensorwise_nt_glu_flydsl: checks, then the launcher of ``glu_kernel.py``
 unchanged. See ``contract`` in the manifest.
 
-``glu``: the fc1 forward, ``intermediate = (a * a_scale) @ (b[g] * b_scale).T`` per group and
-``act = f(gate) * up * probs`` in one launch. ``dglu``: the fc2 dgrad,
-``dact = (a * a_scale) @ (b[g] * b_scale)`` per group consumed in registers into ``out`` (the gradient of
-``intermediate``) and ``grad_probs``.
+The fc1 forward: ``intermediate = (a * a_scale) @ (b[g] * b_scale).T`` per group and ``act = f(gate) * up * probs``
+in one launch.
 """
 
 import functools
@@ -18,11 +16,7 @@ import functools
 import torch
 
 from .gemm_epilogue_helper import AMAX_PARTIAL_SLOTS, SUPPORTED_ACTIVATIONS
-from .glu_kernel import (
-    grouped_gemm_fp8_dglu_grad_probs_partial_spec,
-    grouped_gemm_fp8_tensorwise_epi_dglu_flydsl_kernel,
-    grouped_gemm_fp8_tensorwise_epi_glu_flydsl_kernel,
-)
+from .glu_kernel import grouped_gemm_fp8_tensorwise_epi_glu_flydsl_kernel
 
 _FP8 = (torch.float8_e4m3fn, torch.float8_e5m2)
 _OUT = (torch.bfloat16, torch.float16)
@@ -71,10 +65,7 @@ def _common(name, a, b, a_scale, b_scale, probs, group_offs, outs, activation, c
                 f"{name}: every tensor is contiguous, on the current device cuda:{cur} and aligned to 16 bytes"
             )
     if not _is_gfx950(cur):
-        raise RuntimeError("grouped_gemm_glu/gfx950/fp8_tensorwise_flydsl runs on gfx950 only")
-
-
-DGLU_I_STEP = 8  # dglu's epilogue moves 8 columns of 16 bits per access and masks whole runs past i
+        raise RuntimeError("grouped_gemm_glu/gfx950/fp8_tensorwise_nt_glu_flydsl runs on gfx950 only")
 
 
 def _range(name, g, m, i, k):
@@ -85,11 +76,9 @@ def _range(name, g, m, i, k):
         )
     if k % K_STEP:
         raise ValueError(f"{name}: k is a multiple of {K_STEP}, got {k}")
-    if name == "dglu" and i % DGLU_I_STEP:
-        raise ValueError(f"dglu: i is a multiple of {DGLU_I_STEP}, got {i}")
 
 
-def glu(
+def run(
     a, a_scale, b, b_scale, probs, group_offs, intermediate, act, *, activation="silu", clamp_limit=None, cap_cu=0,
     amax_partial=None,
 ):
@@ -127,47 +116,3 @@ def glu(
     )
 
 
-def dglu(
-    a, a_scale, b, b_scale, probs, group_offs, intermediate, out, grad_probs, *, activation="silu", clamp_limit=None,
-    cap_cu=0, amax_partial=None,
-):
-    """fc2 dgrad: ``a`` [m, k] FP8 (the gradient of fc2's output), ``b`` [g, k, i_pitch] FP8 (NN, fc2's weight; the
-    columns past ``i`` of a padded pitch are not read), ``intermediate`` [m, 2i] (what ``glu`` wrote); writes ``out``
-    [m, 2i] (the gradient of ``intermediate``, its dtype) and ``grad_probs`` [m] float32, and, when given, the abs-max
-    of ``out`` into ``amax_partial``."""
-    _common("dglu", a, b, a_scale, b_scale, probs, group_offs, (intermediate, out, grad_probs), activation,
-            clamp_limit, cap_cu, amax_partial)
-    (m, k), (g, k_b, pitch) = a.shape, b.shape
-    if intermediate.dim() != 2 or intermediate.shape[0] != m or intermediate.shape[1] % 2:
-        raise ValueError(f"dglu: intermediate is [{m}, 2i], got {tuple(intermediate.shape)}")
-    i = intermediate.shape[1] // 2
-    if k_b != k or pitch < i:
-        raise ValueError(f"dglu: b is [g, {k}, i_pitch >= {i}], got {tuple(b.shape)}")
-    _range("dglu", g, m, i, k)
-    if intermediate.dtype not in _OUT or out.dtype != intermediate.dtype or tuple(out.shape) != (m, 2 * i):
-        raise ValueError(
-            f"dglu: intermediate is bfloat16 or float16 and out [{m}, {2 * i}] of its dtype, got "
-            f"{intermediate.dtype} and {out.dtype} {tuple(out.shape)}"
-        )
-    if grad_probs.dtype != torch.float32 or tuple(grad_probs.shape) != (m,):
-        raise ValueError(f"dglu: grad_probs is float32 [{m}], got {grad_probs.dtype} {tuple(grad_probs.shape)}")
-    spec = grouped_gemm_fp8_dglu_grad_probs_partial_spec(a, b, i_real=i)
-    partial = (torch.zeros if spec.needs_zero else torch.empty)(spec.shape, device=a.device, dtype=torch.float32)
-    grouped_gemm_fp8_tensorwise_epi_dglu_flydsl_kernel(
-        a,
-        b,
-        a_scale,
-        b_scale,
-        intermediate,
-        group_offs,
-        probs,
-        out,
-        partial,
-        trans_b=False,
-        activation=activation,
-        clamp_limit=clamp_limit,
-        num_cu=cap_cu or None,
-        i_real=i if i != pitch else None,
-        amax_partial=amax_partial,
-    )
-    torch.sum(partial, dim=0, out=grad_probs)
