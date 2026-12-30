@@ -1191,8 +1191,8 @@ def test_merged_act_pack_torch_compile_forward_and_backward():
 @requires_gfx950
 def test_merged_act_pack_with_triton_colsum_at_the_flux_shape():
     """Both options on: the pair packer changes no bit (output and every gradient equal the unmerged step's with the same
-    column sum, b1's included), and ``triton_colsum`` changes only fc1's bias gradient, by at most one bf16 step
-    (the same fp32 partials summed in another order)."""
+    column sum, b1's included), and ``triton_colsum`` changes only fc1's bias gradient (the same fp32 partials summed in
+    another order, within a relative error of 2**-7 here)."""
     shape = (8192, 3072, 12288, 3072, 3072)
     names = ("out", "x", "w1", "b1", "o", "w_o", "w_2", "b_out")
     plain_out, plain_grads = _merged_act_pack_step(shape, merged=False, colsum=True)

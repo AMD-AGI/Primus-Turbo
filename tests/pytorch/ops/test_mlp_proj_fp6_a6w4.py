@@ -159,6 +159,10 @@ def test_bwd_fake_shapes_and_grad_o_is_the_column_view_of_the_projections_input_
         (dict(k=1536), "K, F and Ko must be multiples of 1024"),
         (dict(f=1536), "K, F and Ko must be multiples of 1024"),
         (dict(ko=1536), "K, F and Ko must be multiples of 1024"),
+        (dict(h=0), r"H must be a positive multiple of 256.*H=0"),
+        (dict(k=0), r"K, F and Ko must be positive multiples of 1024.*K=0"),
+        (dict(f=0), r"K, F and Ko must be positive multiples of 1024.*F=0"),
+        (dict(ko=0), r"K, F and Ko must be positive multiples of 1024.*Ko=0"),
     ],
 )
 def test_the_ops_and_their_fakes_refuse_shapes_the_a6w4_linears_do_not_take(shapes, match):
@@ -167,6 +171,21 @@ def test_the_ops_and_their_fakes_refuse_shapes_the_a6w4_linears_do_not_take(shap
     with FakeTensorMode(allow_non_fake_inputs=True):
         with pytest.raises(ValueError, match=match):
             impl.mlp_proj_fp6_a6w4_fwd_impl(*_operands(**shapes), True, True)
+
+
+@pytest.mark.parametrize("zero", ["h", "k", "f", "ko"])
+def test_a_zero_size_is_refused_before_a_kernel_set_is_built(monkeypatch, zero):
+    """A zero H, K, F or Ko passed the ``%`` checks (0 is a multiple of everything); H=0 failed in a launch, K=0 on a stride in the
+    packer, and F=0 or Ko=0 returned without an error until the stream was synchronized. The body refuses it first: no kernel
+    set is built."""
+
+    def tripwire(*args, **kwargs):
+        raise AssertionError("a kernel set was built for a zero-sized operand")
+
+    monkeypatch.setattr(impl, "A6W4KernelSet", tripwire)
+    for want_grad in (False, True):
+        with pytest.raises(ValueError, match="positive multiple"):
+            impl._mlp_proj_fp6_a6w4_fwd(*_operands(**{zero: 0}), True, want_grad)
 
 
 def test_operand_rules_name_the_operand():

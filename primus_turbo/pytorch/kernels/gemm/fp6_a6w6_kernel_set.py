@@ -183,10 +183,17 @@ def _joined_packer(roles: _Roles, m: int, w0: int, w1: int) -> Tuple[Optional[st
 def joined_pack_error(layouts: str, m: int, w0: int, w1: int) -> Optional[str]:
     """Why ``pack_act(..., joined=True)`` cannot pack ``[m, w0] | [m, w1]`` for the linear whose plan is ``layouts`` (the one
     ``[m, w0 + w1]`` operand of its forward GEMM), or None. Pure arithmetic: a caller checks before it packs anything."""
-    packer, why = _joined_packer(_roles(layouts), m, w0, w1)
+    roles = _roles(layouts)
+    packer, why = _joined_packer(roles, m, w0, w1)
     if packer is not None:
         return None
-    return f"{why} (the joined pack needs the tilescale layouts; this linear's are {_roles(layouts).layouts})"
+    how = (
+        ": only the FLYDSL_HYBRID backend reads them, so pass a Float6QuantConfig with "
+        "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend (set_gemm_backend, PRIMUS_TURBO_GEMM_BACKEND)"
+        if "aiter" in roles.layouts
+        else ""
+    )
+    return f"{why} (the joined pack needs the tilescale layouts{how}; this linear's are {roles.layouts})"
 
 
 def grad_joined_pack_error(layouts: str, m: int, w0: int, w1: int) -> Optional[str]:

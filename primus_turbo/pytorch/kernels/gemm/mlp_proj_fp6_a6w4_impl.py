@@ -170,6 +170,13 @@ def _dims_error(m: int, k: int, f: int, ko: int, h: int) -> Optional[str]:
     """Why ``M``, ``K``, ``F``, ``Ko`` and ``H`` do not fit the A6W4 op's tiles, or None."""
     if m <= 0 or m % A6W4_M_ALIGN:
         return f"M must be a positive multiple of {A6W4_M_ALIGN} (the packs cover whole tiles), got M={m}"
+    if h <= 0:
+        return f"H must be a positive multiple of {A6W4_N_ALIGN} (the out-projection's N), got H={h}"
+    if k <= 0 or f <= 0 or ko <= 0:
+        return (
+            f"K, F and Ko must be positive multiples of {A6W4_K_ALIGN} (each linear: K a multiple of {A6W4_K_ALIGN}; the "
+            f"out-projection's K is Ko + F), got K={k} F={f} Ko={ko}"
+        )
     if h % A6W4_N_ALIGN:
         return f"H must be a multiple of {A6W4_N_ALIGN} (the out-projection's N), got H={h}"
     if k % A6W4_K_ALIGN or f % A6W4_K_ALIGN or ko % A6W4_K_ALIGN:
@@ -724,8 +731,15 @@ def _act_dims_error(m: int, ko: int, f: int, h: int) -> Optional[str]:
     """Why ``M``, ``Ko``, ``F`` and ``H`` do not fit the consumer's tiles, or None."""
     if m <= 0 or m % A6W4_M_ALIGN:
         return f"M must be a positive multiple of {A6W4_M_ALIGN} (the packs cover whole tiles), got M={m}"
+    if h <= 0:
+        return f"H must be a positive multiple of {A6W4_N_ALIGN} (the out-projection's N), got H={h}"
     if h % A6W4_N_ALIGN:
         return f"H must be a multiple of {A6W4_N_ALIGN} (the out-projection's N), got H={h}"
+    if f <= 0 or ko <= 0:
+        return (
+            f"F and Ko must be positive multiples of {A6W4_K_ALIGN} (the out-projection's K is Ko + F, its legs are Ko and F), "
+            f"got F={f} Ko={ko}"
+        )
     if f % A6W4_K_ALIGN or ko % A6W4_K_ALIGN:
         return (
             f"F and Ko must be multiples of {A6W4_K_ALIGN} (the out-projection's K is Ko + F, its legs are Ko and F), "

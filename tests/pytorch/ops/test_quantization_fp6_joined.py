@@ -128,6 +128,18 @@ def test_joined_pack_error(m, w0, w1, row, col, ok):
     assert (mxfp6_joined_pack_error(m, w0, w1, row, col) == "") is ok
 
 
+def test_the_joined_packer_and_its_shape_check_are_exported():
+    """``from ... import *`` takes what ``__all__`` lists: the joined packer and its shape check are listed beside the
+    pair packer's, and every listed name exists."""
+    for name in ("quantize_mxfp6_joined_dual", "mxfp6_joined_pack_error"):
+        assert name in impl.__all__ and callable(getattr(impl, name)), name
+    assert all(hasattr(impl, name) for name in impl.__all__)
+    namespace = {}
+    exec("from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import *", namespace)
+    assert namespace["quantize_mxfp6_joined_dual"] is quantize_mxfp6_joined_dual
+    assert namespace["mxfp6_joined_pack_error"] is mxfp6_joined_pack_error
+
+
 @pytest.mark.parametrize("row, col", _LAYOUTS)
 @pytest.mark.parametrize("want_sum", [False, True])
 def test_joined_fake_sizes_are_those_of_one_operand(row, col, want_sum):
@@ -319,6 +331,45 @@ def test_strided_dual_refuses_what_it_cannot_read_in_place_by_copying_it():
         quantize_mxfp6_dual(wide.contiguous(), "ts_a", "fp4_b"),
         "unaligned",
     )
+
+
+def _odd_offset(shape, gen, scale=1.0):
+    """A contiguous bf16 tensor one element (2 bytes) into its storage: ``t.contiguous()`` returns it unchanged, and its base
+    is not 16-byte aligned."""
+    n = 1
+    for d in shape:
+        n *= d
+    flat = torch.empty(n + 16, dtype=torch.bfloat16, device="cuda")
+    t = flat[1 : 1 + n].view(*shape)
+    t.copy_(_rand(shape, gen, scale))
+    assert t.is_contiguous() and t.contiguous() is t and t.data_ptr() % 16 == 2
+    return t
+
+
+@requires_gfx950
+def test_a_contiguous_operand_at_an_odd_storage_offset_is_copied_aligned_or_refused_with_working_advice():
+    """``t.contiguous()`` returns a contiguous tensor whose base is misaligned unchanged. The packers that copy their operand
+    copy it to an aligned buffer (the dual pack, the joined pack's bias); the joined pack reads in place and refuses it,
+    saying to copy it with ``clone(memory_format=torch.contiguous_format)``, which works."""
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    t = _odd_offset((512, 256), gen)
+    _assert_blobs_equal(
+        quantize_mxfp6_dual(t, "ts_a", "fp4_b"),
+        quantize_mxfp6_dual(t.clone(memory_format=torch.contiguous_format), "ts_a", "fp4_b"),
+        "odd offset",
+    )
+    x0, x1 = _rand((512, 256), gen), _rand((512, 512), gen)
+    bias = _odd_offset((512,), gen)
+    _assert_blobs_equal(
+        quantize_mxfp6_joined_dual(x0, x1, None, bias, MXFP6Prologue.BIAS_GELU, False),
+        quantize_mxfp6_joined_dual(x0, x1, None, bias.clone(), MXFP6Prologue.BIAS_GELU, False),
+        "joined bias at an odd offset",
+    )
+    with pytest.raises(
+        ValueError, match=r"data_ptr % 16 = 2.*t\.clone\(memory_format=torch\.contiguous_format\)"
+    ):
+        quantize_mxfp6_joined_dual(t, x1)
+    quantize_mxfp6_joined_dual(t.clone(memory_format=torch.contiguous_format), x1)  # the advice works
 
 
 _JOINED_SHAPES = [(256, 256, 512), (1024, 768, 1280), (2048, 256, 256), (16384, 3072, 12288)]

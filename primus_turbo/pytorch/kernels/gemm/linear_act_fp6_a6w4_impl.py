@@ -100,6 +100,8 @@ def linear_act_fp6_a6w4_shape_error(
         return f"the weight's N must be a positive multiple of {A6W4_N_ALIGN}, got weight {tuple(w.shape)}"
     if m <= 0 or m % A6W4_M_ALIGN:
         return f"M must be a positive multiple of {A6W4_M_ALIGN} (the packs cover whole tiles), got M={m}"
+    if k <= 0:
+        return f"K must be a positive multiple of {A6W4_K_ALIGN}, got K={k}"
     if k % A6W4_K_ALIGN:
         return f"K must be a multiple of {A6W4_K_ALIGN}, got K={k}"
     if bias is not None:

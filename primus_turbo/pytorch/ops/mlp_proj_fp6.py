@@ -25,10 +25,19 @@ Where it differs from ``gemm_fp6`` -> bias -> GELU -> cat -> ``gemm_fp6``:
 
 * everything ``mlp_fp6`` differs in (the packer's GELU rounding, the summation order of fc1's bias gradient);
 * the K split: the projection's contraction over ``Ko + F`` is two GEMMs each rounded to bf16 and summed, not one
-  accumulation; the two weight gradients come back as two tensors (the column blocks of the unfused chain's one
-  gradient, bit for bit), so neither a copy of a weight half nor a concatenation of gradients is needed;
+  accumulation, so the output is not bit-identical to the unfused chain's; the two weight gradients come back as two
+  tensors (the column blocks of the unfused chain's one gradient), so neither a copy of a weight half nor a
+  concatenation of gradients is needed;
 * ``b_out`` is added to the result outside the autograd function (as ``gemm_fp6``'s callers add a linear's bias), so
   a compiler keeps fusing it with the consumer of the output.
+
+What equals the unfused chain bit for bit: the gradients of ``o``, ``w_o`` and ``b_out``, which are computed from
+operands both chains share (``o``, ``w_o`` and the incoming gradient). What does not have to: the output (the K split),
+the gradient of ``w_2`` (it is computed from the activation the packer evaluates, as in the first bullet), the gradient
+of ``b1`` (its summation order) and, through fc1's output gradient, those of ``x`` and ``w1``. Their error against an
+fp32 reference is at most 1.10 times the unfused chain's (checked on gfx950 in ``tests/pytorch/ops/test_mlp_proj_fp6.py``);
+the host tests, whose packers are the reference ones, compare the gradients for equality (``b1``'s up to its summation
+order).
 
 Gradient accumulation into ``main_grad``: with ``fuse_bgrad_accum_pattern="megatron"`` the gradients of ``w1``,
 ``w_o``, ``w_2`` and ``b1`` (each that requires one) are written into the parameter's ``main_grad`` -- the buffer a
@@ -77,8 +86,12 @@ A6W6 form differs from the split one:
   ``main_grad``; a pre-quantized weight (``MXFP6PrequantizedWeight``) is taken for ``w1`` (``[F, K]`` planes) and for ``w_o`` (the
   whole ``[H, Ko + F]`` planes);
 * the projection's plan must have tilescale layouts and M, K, F, H and Ko multiples of 256 (a ``ValueError`` names the layout
-  or the shape otherwise: the aiter layout has no joined pack); ``merged_act_pack`` has no effect (the joined pack is the one
-  launch).
+  or the shape otherwise: the aiter layout has no joined pack). Only the FLYDSL_HYBRID backend reads the tilescale layouts,
+  and the default config plans AITER's layout, so the unsplit A6W6 form needs ``Float6QuantConfig(default_backend=
+  BackendType.FLYDSL_HYBRID)`` and no other backend pinned (``set_gemm_backend``, ``PRIMUS_TURBO_GEMM_BACKEND``; the MXFP4
+  backward is not needed: it only lets the pack take one launch); ``merged_act_pack`` has no effect (that form does not read
+  it, and already packs ``[o | act]`` in one launch whenever the plan has the pair layouts and the shape fits, in two
+  launches otherwise).
 
 **``x`` as a ``PendingActivation``** (``linear_act_fp6``'s ``act``): ``linear_act_fp6`` returns ``(head, act)`` with the first linear's
 pre-activation pending, and ``mlp_proj_fp6(act, None, None, o, w_o, None)`` is the projection over ``cat([o, gelu_tanh(act)])``
@@ -92,7 +105,9 @@ packs were made from; ``mlp_proj_fp6_a6w4_act_planes_{fwd,bwd}_impl``). Under
 the A6W6 recipe it is the joined consumer (``mlp_proj_fp6_joined_act_{fwd,bwd}_impl``): the producer's GEMM adds no bias, so the
 ``PendingActivation`` carries ``b1`` and this op's joined pack adds it with the GELU (the call's ``b1`` stays ``None``), the
 pre-activation is read in place from the producer's output at its row stride, and ``fuse_bgrad_accum_pattern`` /
-``wgrad_overwrite`` (``w_o`` only) and a pre-quantized ``w_o`` work as in the unsplit form. A pending activation of another recipe,
+``wgrad_overwrite`` (``w_o`` only) and a pre-quantized ``w_o`` work as in the unsplit form, where ``merged_act_pack`` also has no
+effect (that form does not read it, and already packs ``[o | act]`` in one launch whenever the plan has the pair layouts and the
+shape fits, in two launches otherwise). A pending activation of another recipe,
 of another kind or with a bias the recipe does not take is refused (``core/pending_activation.py``).
 """
 
@@ -1110,11 +1125,14 @@ def mlp_proj_fp6(
             a launch of its own. Applies to the training forward only: a call that needs no backward (grad disabled, or
             nothing requires grad) packs ``o`` and the activation separately, as without the option, and is never
             refused for it. For the training forward it needs the attention half and fc2 to read their activation
-            operand in the layouts that packer writes (an MXFP6 tilescale forward with an MXFP4 backward, the
-            ``flydsl_hybrid`` plan with ``Format.MXFP4`` backward) and M / 256 even and at least 4; refused with an
-            error otherwise. Under the A6W4 recipe it picks the launch of the ``[o | activation]`` pack for every forward:
-            one launch for both legs (``True``) or one per leg (``False``), the same bytes; never refused. With ``w_2=None``
-            under the A6W6 recipe it has no effect.
+            operand in the layouts that packer writes (an MXFP6 tilescale forward with an MXFP4 backward: the
+            ``flydsl_hybrid`` plan with ``dgrad_format`` and ``wgrad_format`` set to ``Format.E2M1_X2``, the MXFP4
+            format) and M / 256 even and at least 4; refused with an error otherwise. Under the A6W4 recipe it picks the
+            launch of the ``[o | activation]`` pack for every forward: one launch for both legs (``True``) or one per leg
+            (``False``), the same bytes; never refused. With ``w_2=None``
+            under the A6W6 recipe it has no effect (nor for a pending activation of ``linear_act_fp6``, which takes
+            ``w_2=None``): that form does not read it, and already packs ``[o | act]`` in one launch whenever the plan has
+            the pair layouts and the shape fits, in two launches otherwise.
         triton_colsum: finish fc1's bias gradient with one Triton column sum of the packer's partials instead of
             ``.sum(0).to(bf16)`` (two eager kernels); the same fp32 sums in another order. The A6W4 branch accepts it
             and changes nothing: its dGELU pack already finishes the bias gradient.

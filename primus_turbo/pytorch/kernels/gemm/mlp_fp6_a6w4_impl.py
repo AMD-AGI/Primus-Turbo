@@ -138,6 +138,11 @@ def _dims_error(m: int, k: int, f: int, h: int) -> Optional[str]:
     """Why ``M``, ``K``, ``F`` and ``H`` do not fit the A6W4 MLP's tiles, or None."""
     if m <= 0 or m % A6W4_M_ALIGN:
         return f"M must be a positive multiple of {A6W4_M_ALIGN} (the epilogue's packs cover whole tiles), got M={m}"
+    if f <= 0 or h <= 0 or k <= 0:
+        return (
+            f"F and H must be positive multiples of {A6W4_N_ALIGN} and K and F positive multiples of {A6W4_K_ALIGN} "
+            f"(each linear: N a multiple of {A6W4_N_ALIGN}, K of {A6W4_K_ALIGN}), got K={k} F={f} H={h}"
+        )
     if f % A6W4_N_ALIGN or h % A6W4_N_ALIGN or k % A6W4_K_ALIGN or f % A6W4_K_ALIGN:
         return (
             f"F and H must be multiples of {A6W4_N_ALIGN} and K and F of {A6W4_K_ALIGN} (each linear: N a multiple of "

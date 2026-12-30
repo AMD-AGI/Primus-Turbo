@@ -76,6 +76,8 @@ __all__ = [
     "MXFP6_PAIR_LAYOUTS",
     "mxfp6_pair_pack_error",
     "quantize_mxfp6_pair_dual",
+    "mxfp6_joined_pack_error",
+    "quantize_mxfp6_joined_dual",
 ]
 
 
@@ -246,6 +248,14 @@ def _check_input(x: torch.Tensor) -> None:
         )
 
 
+#: What the errors of the packers that read in place tell the caller to do: ``.contiguous()`` returns a contiguous tensor that
+#: starts at an odd storage offset unchanged, so it does not align it.
+_COPY_ADVICE = (
+    "copy it with t.clone(memory_format=torch.contiguous_format) first: t.contiguous() returns a contiguous tensor "
+    "unchanged, whatever its alignment"
+)
+
+
 def _base_16_aligned(t: torch.Tensor) -> bool:
     """Whether ``t``'s first element is on a 16-byte boundary. A fake tensor (a plain body that runs under a trace, as the
     composite ops' bodies do for a pre-quantized weight) has no readable address, and the packer that reads the real tensor later
@@ -270,9 +280,18 @@ def _row_strided_ok(t: torch.Tensor) -> bool:
     )
 
 
+def _aligned_contiguous(t: torch.Tensor) -> torch.Tensor:
+    """``t`` as a contiguous tensor whose base is 16-byte aligned, which the packers read 16-byte vectors from. ``t.contiguous()``
+    returns an already contiguous tensor unchanged, also one that starts at an odd storage offset, so that case is copied here
+    (:func:`_base_16_aligned` asks a fake tensor's storage offset, as it has no address)."""
+    t = t.contiguous()
+    return t if _base_16_aligned(t) else t.clone(memory_format=torch.contiguous_format)
+
+
 def _packer_operand(t: torch.Tensor) -> torch.Tensor:
-    """``t`` itself when the dual and fused packers read it in place (:func:`_row_strided_ok`), else a contiguous copy."""
-    return t if _row_strided_ok(t) else t.contiguous()
+    """``t`` itself when the dual and fused packers read it in place (:func:`_row_strided_ok`), else an aligned contiguous copy
+    (:func:`_aligned_contiguous`)."""
+    return t if _row_strided_ok(t) else _aligned_contiguous(t)
 
 
 def _normalize_axis(axis: int) -> int:
@@ -293,7 +312,7 @@ def quantize_mxfp6_impl(
     _check_input(x)
     code = _layout_code(layout, x.shape[1] if is_row else x.shape[0])
     _require_supported(x.device)
-    packed, scale = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6(x.contiguous(), axis, code)
+    packed, scale = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6(_aligned_contiguous(x), axis, code)
     return packed, scale
 
 
@@ -423,7 +442,7 @@ def quantize_mxfp6_fused_dual_impl(
     blobs = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6_fused_dual(
         _packer_operand(x),
         None if aux is None else _packer_operand(aux),
-        None if bias is None else bias.contiguous(),
+        None if bias is None else _aligned_contiguous(bias),
         int(prologue),
         want_col_sum,
         row_code,
@@ -561,7 +580,7 @@ def quantize_mxfp6_qk_norm_rope_bwd_impl(
     col_code = _layout_code(col_layout, x.shape[0])
     _require_supported(x.device)
     blobs = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6_qk_norm_rope_bwd(
-        *(t.contiguous() for t in (x, dq, dk, dv, cos, sin, wq, wk, rstd_q, rstd_k)),
+        *(_aligned_contiguous(t) for t in (x, dq, dk, dv, cos, sin, wq, wk, rstd_q, rstd_k)),
         want_col_sum,
         row_code,
         col_code,
@@ -707,7 +726,7 @@ def _check_gate_mul_operands(x: torch.Tensor, gate: torch.Tensor, rows: str = "s
         raise ValueError(f"MXFP6 gate pack: x's rows ({rows}) must be a multiple of B={b}, got {x.shape[0]}")
     # A non-contiguous gate is copied (aligned); a contiguous one is read in place with 16-byte loads.
     if gate.is_contiguous() and gate.data_ptr() % 16:
-        raise ValueError("MXFP6 gate pack: gate must be 16-byte aligned")
+        raise ValueError(f"MXFP6 gate pack: gate must be 16-byte aligned ({_COPY_ADVICE})")
 
 
 @torch.library.custom_op("primus_turbo::quantize_mxfp6_gate_mul_impl", mutates_args=(), device_types="cuda")
@@ -725,7 +744,7 @@ def quantize_mxfp6_gate_mul_impl(
     col_code = _layout_code(col_layout, x.shape[0])
     _require_supported(x.device)
     blobs = torch.ops.primus_turbo_cpp_extension.quantize_mxfp6_gate_mul(
-        x.contiguous(), gate.contiguous(), want_col_sum, row_code, col_code, rows == "bshd"
+        _aligned_contiguous(x), gate.contiguous(), want_col_sum, row_code, col_code, rows == "bshd"
     )
     return tuple(blobs)
 
@@ -794,7 +813,7 @@ def _check_joined_operands(
             raise ValueError(
                 f"MXFP6 joined pack: {name} must be a row-strided 2D view (unit column stride, row stride a multiple "
                 f"of 8 elements, 16-byte aligned base), got shape {tuple(t.shape)} strides {tuple(t.stride())} "
-                f"data_ptr % 16 = {t.data_ptr() % 16} (copy it with .contiguous() first)"
+                f"data_ptr % 16 = {t.data_ptr() % 16} ({_COPY_ADVICE})"
             )
     return prologue
 
@@ -820,7 +839,7 @@ def quantize_mxfp6_joined_dual_impl(
         x0,
         x1,
         aux1,
-        None if bias1 is None else bias1.contiguous(),
+        None if bias1 is None else _aligned_contiguous(bias1),
         int(prologue),
         want_col_sum1,
         _layout_code(row_layout, k),
@@ -962,7 +981,7 @@ def _check_pair_operands(
         for name, t in (("x", x), ("y", y)):
             why = input_stride_error(t.shape[1], t.stride(0), t.stride(1))
             if why:
-                raise ValueError(f"MXFP6 joined pair pack: {name} {why} (copy it with .contiguous() first)")
+                raise ValueError(f"MXFP6 joined pair pack: {name} {why} ({_COPY_ADVICE})")
 
 
 def _pair_blob_sizes(m: int, w: int, row_layout: str, col_layout: str) -> Tuple[int, int, int, int]:
@@ -996,8 +1015,8 @@ def quantize_mxfp6_pair_dual_impl(
 
     m, w0 = x.shape
     w1 = y.shape[1]
-    x, y = x.contiguous(), y.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    x, y = _aligned_contiguous(x), _aligned_contiguous(y)
+    bias = None if bias is None else _aligned_contiguous(bias)
     for name, t in (("x", x), ("y", y), ("bias", bias)):
         if t is not None and t.data_ptr() % 16:
             raise ValueError(f"MXFP6 pair pack: {name} must be 16-byte aligned")
@@ -1058,10 +1077,10 @@ def quantize_mxfp6_pair_dual_joined_impl(
 
     m, w0 = x.shape
     w1 = y.shape[1]
-    bias = None if bias is None else bias.contiguous()
+    bias = None if bias is None else _aligned_contiguous(bias)
     for name, t in (("x", x), ("y", y), ("bias", bias)):
         if t is not None and t.data_ptr() % 16:
-            raise ValueError(f"MXFP6 pair pack: {name} must be 16-byte aligned")
+            raise ValueError(f"MXFP6 pair pack: {name} must be 16-byte aligned ({_COPY_ADVICE})")
     with torch.cuda.device(x.device):
         outs = tuple(
             torch.empty((n,), dtype=torch.uint8, device=x.device)

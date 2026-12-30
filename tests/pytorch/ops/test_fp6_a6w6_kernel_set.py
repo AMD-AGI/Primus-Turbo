@@ -448,6 +448,11 @@ def test_joined_pack_error_says_whether_the_linear_can_pack_its_legs_joined(monk
     assert a6w6set.joined_pack_error(TS_LAYOUTS, M, KO, F_) is None
     assert "tilescale layout" in a6w6set.joined_pack_error("aiter,aiter,aiter", M, KO, F_)
     assert "multiples of 256" in a6w6set.joined_pack_error(TS_LAYOUTS, M, 100, F_)
+    # the layout case names the setting that plans the tilescale layouts; the shape case does not need it
+    assert "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend" in a6w6set.joined_pack_error(
+        "aiter,aiter,aiter", M, KO, F_
+    )
+    assert "FLYDSL_HYBRID" not in a6w6set.joined_pack_error(TS_LAYOUTS, M, 100, F_)
 
 
 # ── the two-source gradient pack (two_source_grad_pack): [head grad | dGELU(act grad)] as ONE operand ───────────────────────
