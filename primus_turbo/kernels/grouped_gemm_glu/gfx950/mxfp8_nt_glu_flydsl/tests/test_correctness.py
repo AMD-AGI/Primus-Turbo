@@ -39,6 +39,7 @@ DEV = "cuda"
 FP8 = {"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}
 STEP = {"e4m3": (3, -6), "e5m2": (2, -14)}  # mantissa bits, smallest normal exponent
 FMAX = {"e4m3": 448.0, "e5m2": 57344.0}
+TINY = 2.0**-100  # below this the kernels' fp32 / bfloat16 values flush to zero
 G, M, I, K = entry.G_MAX, entry.M_MAX, entry.I_MAX, entry.K_MAX
 
 # (g, m, i, k, form): form names what differs from silu, no clamp, e4m3 x e4m3 in, e4m3 copies, row_major b, ragged
@@ -197,8 +198,9 @@ def _quantized(name, codes, scales, ref, fmt):
     itself (the bfloat16 roundings before the quantization), plus what saturation at the format's largest value
     takes off, plus 2^(emax - 10) of the scale (2^-10 of the block's largest value: the fp32 sums of the product err
     by that much on elements that cancel). Every block's scale is 2^(e - emax), e the exponent of the block's
-    largest value (the OCP MX rule, which saturates what lies above the format's largest value), that value rounded
-    first: one binade up for a mantissa from 1.875, one down just above a power of two."""
+    largest value with its mantissa rounded to the format's bits (the OCP MX rule as the C++ compute_tile_scale has
+    it, which saturates what lies above the format's largest value), one binade off only within bfloat16 rounding of
+    a threshold."""
     mant, emin = STEP[fmt]
     top = FMAX[fmt]
     emax = math.floor(math.log2(top))
@@ -207,18 +209,24 @@ def _quantized(name, codes, scales, ref, fmt):
     got = codes.double() * sc
     e = torch.floor(torch.log2((ref.abs() / sc).clamp_min(1e-300))).clamp_min(emin)
     bound = torch.exp2(e - mant) * sc + 2**-7 * ref.abs() + (ref.abs() - top * sc).clamp_min(0) + 2.0 ** (emax - 10) * sc
+    bound = bound + TINY
     worst = float(((got - ref).abs() / bound).max()) if ref.numel() else 0.0
     assert worst <= 1.0, f"{name}: off by {worst:.3g} of the bound"
     blocks = ref.abs()
     pad = (-blocks.shape[1]) % 32
     blocks = torch.nn.functional.pad(blocks, (0, pad)).view(blocks.shape[0], -1, 32).amax(-1)
-    live = blocks > 0
+    live = blocks > TINY
+    # the E8M0 exponent of the OCP MX rule as the C++ compute_tile_scale writes it: the exponent of the block's largest
+    # value after rounding its mantissa to the format's bits (up from 1.9375 for e4m3, 1.875 for e5m2), minus emax
+    threshold = {"e4m3": 1.9375, "e5m2": 1.875}[fmt]
     octave = torch.floor(torch.log2(blocks.clamp_min(1e-300)))
-    mantissa = blocks / torch.exp2(octave)  # of the block's largest value, in [1, 2)
-    diff = torch.log2(s[:, : blocks.shape[1]]) - (octave - emax)
-    # the kernel takes the exponent of its largest value after rounding it (a mantissa from 1.875 may round up to
-    # the next binade), and of bfloat16 values (one just above a power of two may round down below it)
-    ok = (diff == 0) | ((diff == 1) & (mantissa >= 1.875)) | ((diff == -1) & (mantissa < 1 + 2**-7))
+    mantissa = blocks / torch.exp2(octave)  # in [1, 2)
+    want = octave + (mantissa >= threshold).double() - emax
+    diff = torch.log2(s[:, : blocks.shape[1]]) - want
+    # the kernel rounds from its own values, the GLU of a bfloat16 product rounded to bfloat16 (measured: up to 0.018
+    # off in the mantissa): one within 2^-5 of the threshold, or of a power of two, may land on the other side
+    near = ((mantissa - threshold).abs() < 2**-5) | (mantissa < 1 + 2**-5) | (mantissa > 2 - 2**-5)
+    ok = (diff == 0) | ((diff.abs() == 1) & near)
     bad = int((live & ~ok).sum())
     assert bad == 0, f"{name}: {bad} block scales are not the one of the block's largest value"
 

@@ -211,6 +211,7 @@ def _quantized(name, values, scales, ref, sr=False):
     # stochastic rounding: main's kernels may round a value just below a power of two past it, to the second
     # neighbour, so its error reaches the step of the binade above (twice the value's own)
     bound = torch.exp2(e - 1) * sc * (2 if sr else 1) + 2**-8 * ref.abs() + 2**-7 * block
+    bound = bound + 2.0**-100  # below this the kernels' fp32 / bfloat16 values flush to zero
     worst = float(((got - ref).abs() / bound).max()) if ref.numel() else 0.0
     assert worst <= 1.0, f"{name}: off by {worst:.3g} of the bound"
 
