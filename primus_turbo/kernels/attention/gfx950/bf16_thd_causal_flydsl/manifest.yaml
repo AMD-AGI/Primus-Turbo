@@ -25,7 +25,7 @@ contract: >-
   max_seqlens as fwd was called, out and lse (contiguous [b * sq, hq]) as it returned them, dout of q's shape
   in any strides (copied when not contiguous), and fwd's window and sink; dq, dk, dv are new, packed like q, k
   and v. deterministic takes a split-K dQ that is bitwise reproducible; otherwise dQ may be summed with fp32
-  atomics. hq / hk is a power of two up to 256, hq * d a multiple of 128 (d 64 needs an even hq), sq <= sk. The
+  atomics. hq / hk is a power of two up to 256, hq * d a multiple of 128 (d 64 needs an even hq), sq <= sk, q and k each under 2 GiB (b * sq * hq * d * 2 < 2**31, likewise k). The backward allocates a dQ workspace of one |dQ| per 128-key (d 128) or 256-key (d 64) band and keeps it for the shape (about 270 GB at b 8, sq = sk 16384, hq = hk 63, d 128, which ran on a 288 GB MI355X); a call whose workspace does not fit raises torch.OutOfMemoryError, as main's does. The
   lengths are checked on the host only (b * max_seqlen = the number of rows), so cu_seqlens must hold the
   equal-length offsets above: other values are outside the contract and are not detected. Both enqueue on
   torch's current stream of q's GPU and do not synchronize. All calls of a process run on one GPU, that of
@@ -35,8 +35,7 @@ contract: >-
   ValueError, launching nothing, for another dtype, rank or head dim, shapes that do not agree, tensors that
   are not contiguous (q, k, v, out, lse) or not on one GPU, cu_seqlens that are not int32 or of different
   batches, a row count other than b * max_seqlen, causal=False, a right window, a left window under 64 or
-  off the sk - sq grid above, a call on another GPU than the process's first, a softmax_scale other than 1/sqrt(d), a sink that is not float32 [hq], a head ratio or hq * d outside the rule
-  above, sq > sk, and shapes outside the declared ranges. No ragged sequences, dropout, bias, ALiBi or returned
+  off the sk - sq grid above, a call on another GPU than the process's first, a softmax_scale other than 1/sqrt(d), a sink that is not float32 [hq], a head ratio, hq * d or tensor size outside the rules above, sq > sk, and shapes outside the declared ranges. No ragged sequences, dropout, bias, ALiBi or returned
   softmax. Written and validated for gfx950 (MI355X).
 entry:
   fwd: src/entry.py:fwd
@@ -77,7 +76,7 @@ provenance:
     ragged and sparse-CP backward paths (main's gate sends only equal lengths to it), with the gate of
     attention_impl.py (_flydsl_common_ok, _gqa_group_ok, _sink_ok, _uniform_cu_seqlens, _MIN_FLYDSL_WINDOW)
     and the impl's asserts as ValueError, the length test done on the host, contiguous operands and int32
-    cu_seqlens required, the declared ranges, sq <= sk, the window offset rule and one GPU per process added, and the device of q made current for the call
+    cu_seqlens required, the declared ranges, the 2 GiB bound, sq <= sk, the window offset rule and one GPU per process added, and the device of q made current for the call
   license: Apache-2.0
   license_file: LICENSE
   acknowledgement: >-

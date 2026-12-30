@@ -396,6 +396,7 @@ def test_supports_agrees_with_the_entry():
         dict(b=1, sq=64, sk=64, hq=6, hk=2, dqk=128, dv=128),  # head ratio 3
         dict(b=1, sq=64, sk=64, hq=1, hk=1, dqk=64, dv=64),  # hq * d = 64
         dict(b=1, sq=256, sk=128, hq=4, hk=4, dqk=128, dv=128),  # sq > sk
+        dict(b=8, sq=16384, sk=16384, hq=64, hk=8, dqk=128, dv=128),  # q of 2**31 bytes
     ]
     for shape in shapes:
         request = kernels.request(cell, shape)
@@ -408,3 +409,34 @@ def test_supports_agrees_with_the_entry():
             ran = False
         assert supports(request) == ran, shape
     assert not supports(kernels.request(cell, shapes[0], contiguous=False))
+
+
+# -- the largest tensors ---------------------------------------------------------------------------
+def _check_slices(got, q, k, v, dout):
+    """got (out, dq, dk, dv as [B, S, H, D] views) against the reference on the first and last batch and
+    kv-head group only: an offset that overflows shows at the high end of the tensors."""
+    b, hq, hk = q.shape[0], q.shape[2], k.shape[2]
+    g = hq // hk
+    for bi in sorted({0, b - 1}):
+        for gi in sorted({0, hk - 1}):
+            hs = slice(gi * g, (gi + 1) * g)
+            sl = slice(bi, bi + 1)
+            ref = reference(q[sl, :, hs], k[sl, :, gi : gi + 1], v[sl, :, gi : gi + 1], dout[sl, :, hs])
+            _check_close("out", got["out"][sl, :, hs], ref["out"])
+            _check_close("dq", got["dq"][sl, :, hs], ref["dq"])
+            _check_close("dk", got["dk"][sl, :, gi : gi + 1], ref["dk"])
+            _check_close("dv", got["dv"][sl, :, gi : gi + 1], ref["dv"])
+
+
+def test_largest_tensors_and_the_2_gib_bound():
+    """q just under 2 GiB (the bound) is right at the high end; at the bound the call is refused. d 64 keeps
+    the backward's dQ workspace (one |dQ| per 256-key band, kept for the shape) at 32 bands, about 68 GB."""
+    q, k, v, dout, _ = _inputs(16, 8192, 8192, 126, 63, 64, False, seed=31)
+    assert q.numel() * 2 < 2**31
+    _check_slices(_run(q, k, v, dout), q, k, v, dout)
+    del q, k, v, dout
+    torch.cuda.empty_cache()
+    big = torch.empty(8 * 16384, 64, 128, device="cuda", dtype=torch.bfloat16)  # 2**31 bytes
+    cu = _cu(8, 16384)
+    with pytest.raises(ValueError, match="2147483648 bytes"):
+        fwd(big, big, big, cu, cu, 16384, 16384)

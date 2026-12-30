@@ -21,4 +21,5 @@ def supports(request) -> bool:
         and group & (group - 1) == 0
         and group <= 256
         and (hq * dqk) % 128 == 0
+        and 2 * dqk * max(request["b"] * request["sq"] * hq, request["b"] * request["sk"] * hk) < 2**31
     )
