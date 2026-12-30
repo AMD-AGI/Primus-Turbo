@@ -379,7 +379,7 @@ if __name__ == "__main__":
         per_rank, in_rank, per_expert = ref_layout(topk_idx, E)
         w = torch.rand((128, 8), device="cuda")
         lay = dict(num_tokens_per_rank=per_rank, is_token_in_rank=in_rank, num_tokens_per_expert=per_expert)
-        expect_refusal(lambda: DISPATCH(ctx, x[:, :4092], **lay), "a row of no multiple of 16 bytes")
+        expect_refusal(lambda: DISPATCH(ctx, x[:, :4092].contiguous(), **lay), "a row of no multiple of 16 bytes")
         expect_refusal(lambda: DISPATCH(ctx, x[:, ::2], **lay), "strided x")
         expect_refusal(lambda: DISPATCH(ctx, x.half(), **lay), "fp16 x")
         expect_refusal(lambda: DISPATCH(ctx, x, topk_idx=topk_idx.int(), topk_weights=w, **lay), "int32 topk_idx")

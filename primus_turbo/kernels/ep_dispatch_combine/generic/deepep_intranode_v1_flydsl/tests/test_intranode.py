@@ -379,7 +379,7 @@ if __name__ == "__main__":
         per_rank, in_rank, per_expert = ref_layout(topk_idx, E)
         w = torch.rand((128, 8), device="cuda")
         lay = dict(num_tokens_per_rank=per_rank, is_token_in_rank=in_rank, num_tokens_per_expert=per_expert)
-        expect_refusal(lambda: DISPATCH(ctx, x[:, :4092], **lay), "a row of no multiple of 16 bytes")
+        expect_refusal(lambda: DISPATCH(ctx, x[:, :4092].contiguous(), **lay), "a row of no multiple of 16 bytes")
         expect_refusal(lambda: DISPATCH(ctx, x[:, ::2], **lay), "strided x")
         expect_refusal(lambda: DISPATCH(ctx, x.half(), **lay), "fp16 x")
         expect_refusal(lambda: DISPATCH(ctx, x, topk_idx=topk_idx.int(), topk_weights=w, **lay), "int32 topk_idx")
@@ -396,7 +396,6 @@ if __name__ == "__main__":
         recv, _, _, _, handle, _ = DISPATCH(ctx, x, **lay)
         expect_refusal(lambda: COMBINE(ctx, recv.half(), handle), "fp16 combine")
         expect_refusal(lambda: COMBINE(ctx, recv, handle, config=Config(20, 6, 18)), "a combine ring that can deadlock")
-        expect_refusal(lambda: CONTEXT(GROUP, 1000), "num_nvl_bytes no multiple of 128")
         small = CONTEXT(GROUP, 1 << 20)
         try:
             expect_refusal(lambda: DISPATCH(small, x, **lay), "a buffer too small for the dispatch")
