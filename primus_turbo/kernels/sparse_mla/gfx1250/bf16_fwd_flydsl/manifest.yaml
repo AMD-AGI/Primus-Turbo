@@ -1,0 +1,56 @@
+operator: sparse_mla
+arch: gfx1250
+backend: flydsl
+precision: bf16
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {tokens: [1, 8192], heads: [32, 256], kv_rows: [1, 40000], topk: [32, 2048], dqk: 576, dv: 512}
+contract: >-
+  The forward of DeepSeek-V4 single-latent sparse MLA attention. fwd(q, kv, topk_indices, *, attn_sink=None,
+  scale=None) -> (o, lse): q [tokens, heads, 576] bfloat16, kv [kv_rows, 1, 576] or [kv_rows, 576] bfloat16 (one
+  latent: K == V == its first 512 columns), topk_indices [tokens, topk] int32 (per token the kv rows it attends, -1
+  for none; every value -1 or in [0, kv_rows); repeats count once each), attn_sink None or [heads] fp32, all
+  contiguous on one GPU. o [tokens, heads, 512] bfloat16 = softmax over the named rows (and the sink logit, when
+  given, in the denominator) of q[..., :512] . kv[..., :512] * scale, times kv[..., :512]; lse [tokens, heads] fp32
+  is the natural log of that denominator, the sink included: what every sparse_mla backward takes. The last 64
+  columns of q and kv are not read (DeepSeek-V4 keeps them zero). scale None is 1/sqrt(576). heads and topk are
+  multiples of 32. When the shapes are those of a DeepSeek-V4 band (kv_rows == tokens and topk == 128, or kv_rows =
+  tokens + P with tokens % P == 0, tokens // P >= 64, topk >= 128 + P), the indices are checked on the device first
+  (one synchronization): rows that are the band, in any slot order, run the closed-form band kernel, other indices
+  the index-driven one. Enqueued on torch's current stream of q's GPU, not synchronized otherwise; deterministic.
+  The first call of a new (heads, topk, scale, sink) compiles with FlyDSL (seconds). Raises ValueError, launching
+  nothing, for other dtypes, ranks, head dims, heads or topk not multiples of 32, a sink of another dtype or shape,
+  tensors not contiguous or not on one GPU, a scale that is not finite and positive.
+entry:
+  fwd: src/entry.py:fwd
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The FlyDSL sparse-MLA forward of gfx1250 (MI455X, wave32 WMMA): an index-driven kernel (one token per workgroup
+  or persistent, the top-k rows gathered by TDM into a 3-stage LDS ring) and a closed-form band kernel for the
+  sliding window (cr 0) and the window plus the causal pool (cr 128), which loads a block of tokens' shared window
+  once and reads no indices. Main picked the band kernel by the shapes alone, so other indices of those shapes
+  (packed sequences) got wrong results; this Cell checks the indices first (src/bands.py). The backward is another
+  Cell (sparse_mla/gfx1250/bf16_bwd_flydsl); every sparse_mla backward takes this o and lse. Needs flydsl. Not run:
+  no gfx1250 GPU was reachable when it was written; the shape ranges are those of the other sparse_mla Cells and
+  main's gate, not validated here. No contract for sparse_mla exists yet: no harness, no records.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7a
+  upstream_paths:
+    - primus_turbo/flydsl/attention/gfx1250_sparse_mla/fwd_kernel.py
+    - primus_turbo/flydsl/attention/gfx1250_sparse_mla/helper.py
+    - primus_turbo/pytorch/kernels/attention/sparse_mla_impl.py
+  changes: >-
+    src/fwd_kernel.py and src/helper.py are main's, unchanged. src/entry.py is new: the gate of
+    SparseMlaFwdFlydslBackend on gfx1250 and the asserts of sparse_mla_fwd_gfx1250 as ValueError, torch's current
+    stream passed by name (main passed None), and use_swa from src/bands.py (new), which keeps the band kernel to
+    rows that are the band.
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the Primus-Turbo team
