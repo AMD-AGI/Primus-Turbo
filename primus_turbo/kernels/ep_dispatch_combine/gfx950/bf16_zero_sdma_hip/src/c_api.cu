@@ -179,8 +179,8 @@ int32_t permuted_probs(void *engine, int64_t rbuf, int64_t rgen, int64_t route_e
 int32_t combine_post(void *engine, int64_t rbuf, int64_t rgen, int64_t route_epoch, int64_t seq,
                      const void *y, int32_t weighted, const float *grad_permuted_probs,
                      void *stream, char *error, int64_t error_size) {
-    ZEP_REQUIRE(engine != nullptr && rbuf >= 0 && rgen >= 1 && y != nullptr,
-                "combine_post needs an engine, a routing buffer and y");
+    ZEP_REQUIRE(engine != nullptr && rbuf >= 0 && rgen >= 1,
+                "combine_post needs an engine and a routing buffer");  // y is empty without rows
     return guarded(error, error_size, [&] {
         ep::combine_post(as_engine(engine), buffer(rbuf, rgen), (uint64_t) route_epoch,
                          (uint64_t) seq, y, weighted != 0, grad_permuted_probs,
@@ -191,9 +191,11 @@ int32_t combine_post(void *engine, int64_t rbuf, int64_t rgen, int64_t route_epo
 int32_t combine_final(void *engine, int64_t rbuf, int64_t rgen, int64_t route_epoch, int64_t seq,
                       int64_t num_tokens, void *out, float *grad_probs, void *stream, char *error,
                       int64_t error_size) {
-    ZEP_REQUIRE(engine != nullptr && rbuf >= 0 && rgen >= 1 && out != nullptr,
-                "combine_final needs an engine, a routing buffer and out");
-    ZEP_REQUIRE(num_tokens >= 0 && num_tokens < (int64_t) 1 << 31, "num_tokens out of range");
+    ZEP_REQUIRE(engine != nullptr && rbuf >= 0 && rgen >= 1,
+                "combine_final needs an engine and a routing buffer");
+    ZEP_REQUIRE(num_tokens >= 0 && num_tokens < (int64_t) 1 << 31 &&
+                    (out != nullptr || num_tokens == 0),
+                "combine_final needs out for its tokens");
     return guarded(error, error_size, [&] {
         ep::combine_final(as_engine(engine), buffer(rbuf, rgen), (uint64_t) route_epoch,
                           (uint64_t) seq, (int) num_tokens, out, grad_probs,
