@@ -334,6 +334,8 @@ def test_the_default_gemm_fp6_validation_traces_without_a_graph_break():
         (_t(8, 1024), _t(256, 1024, device="meta"), None, "one device"),
         (_t(8, 1024), _t(256, 2048), None, "K mismatch"),
         (_t(0, 1024), _t(256, 1024), None, "M must be positive"),
+        (_t(8, 1024), _t(0, 1024), None, "positive multiples of 256 and 1024.*N=0"),
+        (_t(8, 0), _t(256, 0), None, "positive multiples of 256 and 1024.*K=0"),
         (_t(8, 1024), _t(300, 1024), None, "N must be a multiple of 256.*N=300"),
         (_t(8, 1000), _t(256, 1000), None, "K of 1024.*K=1000"),
         (_t(8, 1536), _t(256, 1536), None, "K=1536"),
@@ -346,6 +348,25 @@ def test_operand_rules_name_the_operand(x, w, bias, match):
     with FakeTensorMode(allow_non_fake_inputs=True):
         with pytest.raises(ValueError, match=match):
             impl.gemm_fp6_a6w4_fwd_impl(x, w, bias, False)
+
+
+@pytest.mark.parametrize("n,k", [(0, 1024), (256, 0), (0, 0)])
+def test_a_zero_n_or_k_is_refused_before_any_kernel_or_packer_is_loaded(monkeypatch, n, k):
+    """A zero N or K passed the ``%`` checks; the packers then failed on a stride or the launch on an invalid argument. The check
+    refuses it with the A6W6 wording, and the tripwires show that no FlyDSL kernel or packer module was reached."""
+
+    class Tripwire(types.ModuleType):
+        def __getattr__(self, name):
+            raise AssertionError(f"{self.__name__}.{name} reached for a zero-sized operand")
+
+    for name in ("primus_turbo.flydsl.gemm", "primus_turbo.flydsl.quantization"):
+        monkeypatch.setitem(sys.modules, name, Tripwire(name))
+    x, w = _t(8, k), _t(n, k)
+    err = impl.a6w4_shape_error(x, w, _t(n))
+    assert err is not None and "positive multiples of 256 and 1024" in err and f"N={n} K={k}" in err
+    for want_wgrad in (False, True):
+        with pytest.raises(ValueError, match=f"positive multiples of 256 and 1024.*N={n} K={k}"):
+            impl._a6w4_fwd(x, w, _t(n), want_wgrad)
 
 
 def test_valid_operands_have_no_error_and_m_is_free():
