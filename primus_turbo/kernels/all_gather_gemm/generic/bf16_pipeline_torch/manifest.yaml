@@ -20,7 +20,7 @@ contract: >-
   num_splits (1 to 8); sdma copies with hipMemcpyDeviceToDeviceNoCU. GEMMs are torch.mm, accumulated in
   fp32. The work is enqueued after what is on torch's current stream and the current stream waits for all
   of it; the first call of a larger shape grows the context's symmetric workspace (HIP IPC memory,
-  collective, not under graph capture). ctx.release(): collective, synchronizes the device, frees the
+  collective, not under graph capture; 2 * (R - 1) * m * k elements, a bank per parity of the call). ctx.release(): collective, synchronizes the device, frees the
   workspace once every rank has closed its mappings; the context then refuses calls. Raises ValueError,
   enqueuing nothing, for another layout, dtype or mix of dtypes, a, out or a_out not contiguous, b with a
   stride below 1, tensors that are not 2-D or not on the context's GPU, shapes that do not agree, m not a
@@ -52,10 +52,11 @@ provenance:
   changes: >-
     fused_all_gather_matmul (comm_method "pipeline", unscaled) with one weight and a 2-D shard gathered along
     its rows; the device work, streams and copies of _pipelined_multi_all_gather_and_consume are unchanged but
-    for one barrier over the group (the symmetric memory's) at the start of every call, which main lacks: main
-    lets a rank that has finished a call copy the next call's rows into a peer's bank while that peer's GEMMs
-    still read the previous ones (wrong rows in back-to-back calls of ranks that drift apart, tests/_worker.py
-    --stress); the piece flags start 256 bytes into the signal pad, after the barrier's slots.
+    for the bank, which is two, one per parity of the call: main has one, and a rank that has finished a call
+    copies the next call's rows into a peer's bank while that peer's GEMMs may still read the previous ones
+    (main on 4 x gfx950: wrong rows in 116 of 256 rank-calls of tests/_worker.py --stress); with two, a call
+    writes the bank the call before the previous one read, which every peer has finished before it sends the
+    previous call's rows. The workspace is twice main's.
     The process-wide caches of main (the group's symmetric workspace, bank views, split indices, comm event)
     are fields of the context, which the caller creates and releases; main's own symmetric workspace per
     group (get_symm_mem_workspace) and get_hip_runtime_lib are left out of the copies. Checks raise

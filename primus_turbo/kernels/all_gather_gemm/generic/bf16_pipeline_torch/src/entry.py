@@ -55,6 +55,7 @@ class Context:
         self.comm_event = torch.cuda.Event()
         self.symm_mem = None
         self.shard_bufs = {}
+        self.calls = 0  # the calls run, whose parity picks the bank
         self.split_indices = {}
         self.released = False
 
