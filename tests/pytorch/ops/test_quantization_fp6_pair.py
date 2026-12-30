@@ -221,6 +221,31 @@ def test_pair_pack_equals_the_two_packers(m, w0, w1, with_bias):
     assert mxfp6_pack_layout(got[4]) == ROW and mxfp6_pack_layout(got[6]) == COL
 
 
+def _at_odd_offset(m, w, gen, scale=1.0):
+    """A contiguous ``[m, w]`` bf16 tensor one element (2 bytes) into its storage: ``t.contiguous()`` returns it unchanged and
+    its base is not 16-byte aligned."""
+    flat = torch.empty(m * w + 16, dtype=BF16, device="cuda")
+    t = flat[1 : 1 + m * w].view(m, w)
+    t.copy_(_random(m, w, gen, scale))
+    assert t.is_contiguous() and t.contiguous() is t and t.data_ptr() % 16 == 2
+    return t
+
+
+@requires_gfx950
+@pytest.mark.parametrize("with_bias", [True, False])
+def test_the_pair_pack_copies_a_contiguous_operand_at_an_odd_storage_offset(with_bias):
+    """The split pair pack reads copies: a contiguous operand whose base is misaligned (``.contiguous()`` returns it unchanged)
+    is copied to an aligned buffer and packs the bytes of the aligned operand."""
+    _kernel()
+    gen = torch.Generator(device="cuda").manual_seed(29)
+    m, w0, w1 = 1024, 256, 512
+    x, y = _at_odd_offset(m, w0, gen, 2.0), _at_odd_offset(m, w1, gen, 3.0)
+    bias = _at_odd_offset(1, w1, gen).view(-1) if with_bias else None
+    got = quantize_mxfp6_pair_dual(x, y, bias)
+    aligned = (x.clone(memory_format=torch.contiguous_format), y.clone(memory_format=torch.contiguous_format))
+    _assert_same_blobs(got, quantize_mxfp6_pair_dual(*aligned, None if bias is None else bias.clone()))
+
+
 def _special_groups(x):
     """Overwrite 32-wide row groups of ``x`` (every 4th row, starting at group 0) with the inputs that take the
     packers' special paths."""
@@ -863,6 +888,12 @@ def test_joined_pack_reads_column_slices_in_place(with_bias):
     # the first leg's slice is not 16-byte aligned: refused, not read wrongly
     with pytest.raises(ValueError, match="16-byte aligned"):
         quantize_mxfp6_pair_dual(wide_o[:, 1 : 1 + w0], y, bias, joined=True)
+    # a contiguous operand at an odd storage offset: refused, with the advice that works (``.contiguous()`` returns it unchanged)
+    odd = _at_odd_offset(m, w0, gen)
+    with pytest.raises(
+        ValueError, match=r"16-byte aligned.*t\.clone\(memory_format=torch\.contiguous_format\)"
+    ):
+        quantize_mxfp6_pair_dual(odd, y, bias, joined=True)
     # a row stride that is not a multiple of 8: refused
     with pytest.raises(ValueError, match="multiple of 8"):
         quantize_mxfp6_pair_dual(_random(m, 260, gen)[:, :256], y, bias, joined=True)
