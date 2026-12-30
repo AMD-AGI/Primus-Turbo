@@ -24,6 +24,7 @@ The pytest entries launch this file under torchrun on 1, 2, 3 and 4 ranks (one G
 import os
 import subprocess
 import sys
+import time
 from datetime import timedelta
 
 import pytest
@@ -681,27 +682,35 @@ def _shapes(world):
 
 def run_suite(quick):
     group = dist.group.WORLD
-    failures = []
+    failures, ran = [], []
     world = group.size()
     shapes = _shapes(world)
+    start = time.time()
+
+    def run(check, *args):
+        check(group, failures, *args)
+        ran.append(check.__name__)
+
     for E, K, H, T in shapes:
-        check_rccl_reference(group, failures, E, K, H, T)
-        check_combine_in_flight(group, failures, E, K, H, T)
+        run(check_rccl_reference, E, K, H, T)
+        run(check_combine_in_flight, E, K, H, T)
         if quick:
             continue
-        check_dispatch_in_flight(group, failures, E, K, H, T)
-        check_replay_not_latest(group, failures, E, K, H, T)
+        run(check_dispatch_in_flight, E, K, H, T)
+        run(check_replay_not_latest, E, K, H, T)
         if T >= 64:  # resizing to the rows of the next epochs needs a capacity other than the default
-            check_growth_and_reuse(group, failures, E, K, H, T)
-        check_layers(group, failures, E, K, H, max(1, T // 2))
-    check_overflow(group, failures, 8 * world, 4, 256, 128)
+            run(check_growth_and_reuse, E, K, H, T)
+        run(check_layers, E, K, H, max(1, T // 2))
+    run(check_overflow, 8 * world, 4, 256, 128)
     check_misuse(group, failures)
-    check_lifecycle(group, failures, 8 * world, 4, 512, 256)
+    ran.append("check_misuse")
+    run(check_lifecycle, 8 * world, 4, 512, 256)
     gathered = [None] * world
     dist.all_gather_object(gathered, failures, group=group)
     if group.rank() == 0:
         all_failures = [f"rank {r}: {f}" for r, fs in enumerate(gathered) for f in fs]
-        print("\n".join(all_failures) if all_failures else f"{KERNEL}: all cases passed (n={world}, shapes {shapes})")
+        print(f"{KERNEL}: {len(ran)} checks in {time.time() - start:.0f} s on {world} ranks, shapes (E, K, H, T) {shapes}")
+        print("\n".join(all_failures) if all_failures else f"{KERNEL}: all cases passed (n={world})")
     return not any(gathered)
 
 
