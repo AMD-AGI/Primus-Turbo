@@ -11,9 +11,11 @@ claimed range, on shapes that are not tile multiples, in every form the entries 
 
 No contract defines this operator yet, so the bounds are the Cell's. The bfloat16 product (glu's intermediate): every
 element within 2^-7 of its reference plus 2^-8 of the largest one, SNR >= 45 dB. The quantized copies, dequantized
-with their own scales: every element within one quantization step of the reference at that scale (rounding to
-nearest is half a step; the other half covers the bfloat16 rounding before the quantization and the kernel's fp32
-arithmetic), each block's scale large enough that nothing saturates, the padding as the layout says. grad_probs as
+with their own scales, against the reference in their layout: every element within one quantization step at its
+block's scale (rounding to nearest is half a step), 2^-7 of itself (the bfloat16 roundings before the quantization),
+what saturation takes off, and 2^-10 of the block's largest value (the fp32 sums of the product, on elements that
+cancel); every scale the one of its block's largest reference value, or one binade off for at most 1% of the blocks;
+the padding as the layout says. grad_probs as
 the product. Needs one gfx950 GPU, torch and flydsl; skipped with the reason otherwise.
 """
 
@@ -36,6 +38,7 @@ from primus_turbo.kernels.grouped_gemm_glu.gfx950.mxfp8_nt_glu_flydsl.src import
 DEV = "cuda"
 FP8 = {"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}
 STEP = {"e4m3": (3, -6), "e5m2": (2, -14)}  # mantissa bits, smallest normal exponent
+FMAX = {"e4m3": 448.0, "e5m2": 57344.0}
 G, M, I, K = entry.G_MAX, entry.M_MAX, entry.I_MAX, entry.K_MAX
 
 # (g, m, i, k, form): form names what differs from silu, no clamp, e4m3 x e4m3 in, e4m3 copies, row_major b, ragged
@@ -186,27 +189,47 @@ def _close(name, got, ref):
 
 
 def _quantized(name, codes, scales, ref, fmt):
-    """Codes [n, c] and scales of a copy, at the places of ``ref`` [n, c] already gathered."""
+    """A copy in its own layout (codes [r, c], E8M0 scales [r, c / 32]) against ``ref`` [r, c] in the same layout,
+    zeros where the layout pads. Every element within one quantization step at its block's scale, plus 2^-7 of
+    itself (the bfloat16 roundings before the quantization), plus what saturation at the format's largest value
+    takes off, plus 2^(emax - 10) of the scale (2^-10 of the block's largest value: the fp32 sums of the product err
+    by that much on elements that cancel). Every block's scale is the one of its largest reference value, or one
+    binade off where the kernel's value and the reference fall on two sides of a power of two; no saturation by
+    more than that."""
     mant, emin = STEP[fmt]
-    sc = torch.exp2(scales.view(torch.uint8).double() - 127)
+    top = FMAX[fmt]
+    emax = math.floor(math.log2(top))
+    s = torch.exp2(scales.view(torch.uint8).double() - 127)
+    sc = s.repeat_interleave(32, dim=1)[:, : ref.shape[1]]
     got = codes.double() * sc
     e = torch.floor(torch.log2((ref.abs() / sc).clamp_min(1e-300))).clamp_min(emin)
-    worst = float(((got - ref).abs() / (torch.exp2(e - mant) * sc)).max()) if ref.numel() else 0.0
-    assert worst <= 1.0, f"{name}: off by {worst:.3g} quantization steps"
+    bound = torch.exp2(e - mant) * sc + 2**-7 * ref.abs() + (ref.abs() - top * sc).clamp_min(0) + 2.0 ** (emax - 10) * sc
+    worst = float(((got - ref).abs() / bound).max()) if ref.numel() else 0.0
+    assert worst <= 1.0, f"{name}: off by {worst:.3g} of the bound"
+    blocks = ref.abs()
+    pad = (-blocks.shape[1]) % 32
+    blocks = torch.nn.functional.pad(blocks, (0, pad)).view(blocks.shape[0], -1, 32).amax(-1)
+    live = blocks > 0
+    want = torch.floor(torch.log2(blocks.clamp_min(1e-300))) - emax
+    have = torch.log2(s[:, : blocks.shape[1]])
+    diff = (have - want)[live]
+    assert diff.abs().max() <= 1, f"{name}: a block scale off by {float(diff.abs().max())} binades"
+    assert float((diff != 0).double().mean()) <= 0.01, f"{name}: {float((diff != 0).double().mean()):.3%} of the scales differ"
 
 
 def _check_copies(c, ref):
     fmt = c.form.get("q", "e4m3")
+    q = FP8[fmt]
     rows = torch.cat([torch.arange(c.rows[j], c.rows[j] + n, device=DEV) for j, n in enumerate(c.lens)])
     cols = torch.cat([torch.arange(c.cols[j], c.cols[j] + n, device=DEV) for j, n in enumerate(c.lens)])
-    # a scale per row and 32 columns, repeated over its columns
-    q = FP8[fmt]
-    row_sc = c.row_scale.view(torch.uint8).repeat_interleave(32, dim=1)
-    row = c.row.view(torch.uint8)[rows, : c.n_out].view(q)
-    _quantized("row-wise copy", row, row_sc[rows, : c.n_out], ref, fmt)
-    col_sc = c.col_scale.view(torch.uint8).repeat_interleave(32, dim=1)
-    col = c.col.view(torch.uint8)[:, cols].T.contiguous().view(q)
-    _quantized("col-wise copy", col, col_sc[:, cols].T, ref, fmt)
+    # the row-wise copy at the rows of the tokens (a block is 32 columns of one row); the col-wise copy over the
+    # groups' padded columns (a block is 32 tokens of one group), the reference zero in a group's padding
+    row = c.row.view(torch.uint8)[rows, : c.n_out].contiguous().view(q)
+    _quantized("row-wise copy", row, c.row_scale[rows], ref, fmt)
+    end = c.cols[-1]
+    full = torch.zeros(c.n_out, end, dtype=torch.float64, device=DEV)
+    full[:, cols] = ref.T
+    _quantized("col-wise copy", c.col.view(torch.uint8)[:, :end].contiguous().view(q), c.col_scale[:, : end // 32], full, fmt)
     if c.row.shape[1] != c.n_out:  # the columns past n_out: code 0, scale 2^0
         assert (c.row.view(torch.uint8)[:, c.n_out :] == 0).all() and (c.row_scale.view(torch.uint8)[:, c.n_out // 32 :] == 127).all()
     tail = torch.zeros(c.col.shape[1], dtype=torch.bool, device=DEV)
