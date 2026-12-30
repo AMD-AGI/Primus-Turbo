@@ -26,7 +26,7 @@ contract: >-
   += rel_logits[cu_seqlens_q[b] + q_idx, h, q_idx - kv_idx] for 0 <= q_idx - kv_idx < RE; rel_logits
   contiguous fp32 [Tq, Hq, RE], 1 <= RE <= 512; score_grad, fp32 like it, receives its gradient). Dense: q [b, sq, hq,
   dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv], out / dout [b, sq, hq, dv], dq / dk / dv like q / k / v,
-  any strides with a unit stride in the last dimension and none zero; lse / dlse contiguous fp32 [b,
+  any strides with a unit stride in the last dimension (inputs may be expanded, outputs have no zero stride); lse / dlse contiguous fp32 [b,
   hq, sq]. Varlen (cu_seqlens_q / cu_seqlens_k: contiguous int32, b + 1 offsets each, sq / sk their
   longest sequences as max_seqlen_q / max_seqlen_k): q [Tq, hq, dqk], k / v [Tk, hk, d], lse [hq, Tq].
   lse is the natural log; scale multiplies q.k before the score mod. All of q, k, v, out, dout, dq, dk,
@@ -36,7 +36,7 @@ contract: >-
   head dims, GQA ratio, flags, mods) compiles with FlyDSL; the compiled kernels are kept per
   configuration. The block lists are built by a Triton kernel. Raises ValueError, writing nothing, for
   anything else: other dtypes or mixed ones, ranks, shapes that do not agree or lie outside the ranges,
-  tensors not on the current GPU, a zero stride or a non-unit last stride, a mask or score mod outside
+  tensors not on the current GPU, an output with a zero stride, a non-unit last stride, a mask or score mod outside
   the menu, a mask context of another shape, layout or device. Written and validated for gfx950 (MI355X); on
   another architecture it is outside its claim.
 entry:
