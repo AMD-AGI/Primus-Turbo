@@ -61,6 +61,8 @@ BOUNDS = [
     (2, 256, 65536, 64),
     (2, 256, 64, 65536),
     (1, 262144, 16, 8191),
+    # n * k (one group's b) just below 2^31: b is 4 GB
+    (1, 256, 65536, 32767),
 ]
 
 
@@ -201,6 +203,7 @@ def test_refuses_past_its_bounds():
         shape = {"g": 2, "m": 64, "n": 64, "k": 64, field: MAX_FIELD[field] + 1}
         assert not kernels.accepts(CELL, kernels.request(CELL, shape, "NT")), field
     assert not kernels.accepts(CELL, kernels.request(CELL, {"g": 1, "m": 262144, "n": 16, "k": 8192}, "NT"))
+    assert not kernels.accepts(CELL, kernels.request(CELL, {"g": 1, "m": 64, "n": 65536, "k": 32768}, "NN"))
     g, m, n, k = 1, 300000, 8, 8192  # m * k past 2^31: refused before anything is allocated for it
     a = torch.empty((m, k), dtype=torch.bfloat16, device="cuda")
     b = torch.empty((g, n, k), dtype=torch.bfloat16, device="cuda")
