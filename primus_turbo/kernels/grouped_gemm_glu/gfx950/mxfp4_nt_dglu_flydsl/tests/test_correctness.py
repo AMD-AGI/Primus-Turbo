@@ -201,7 +201,11 @@ def _quantized(name, values, scales, ref):
     sc = torch.exp2(scales.double() - 127)
     got = values * sc
     e = torch.floor(torch.log2((ref.abs() / sc).clamp_min(1e-300))).clamp_min(0)  # E2M1: 1 mantissa bit from 1
-    bound = torch.exp2(e - 1) * sc + 2**-8 * ref.abs()
+    pad = (-ref.shape[1]) % 32
+    block = torch.nn.functional.pad(ref.abs(), (0, pad)).view(ref.shape[0], -1, 32).amax(-1)
+    block = block.repeat_interleave(32, dim=1)[:, : ref.shape[1]]
+    # the bfloat16 roundings of the values a rotated element mixes are relative to the block, not to the element
+    bound = torch.exp2(e - 1) * sc + 2**-8 * ref.abs() + 2**-7 * block
     worst = float(((got - ref).abs() / bound).max()) if ref.numel() else 0.0
     assert worst <= 1.0, f"{name}: off by {worst:.3g} of the bound"
 
