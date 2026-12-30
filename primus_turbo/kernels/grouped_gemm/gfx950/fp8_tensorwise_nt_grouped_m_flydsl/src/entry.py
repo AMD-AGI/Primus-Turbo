@@ -19,7 +19,7 @@ import functools
 import torch
 
 from . import config
-from .supports import fits
+from .supports import fits, persistent_fits
 
 _FP8 = (torch.float8_e4m3fn, torch.float8_e5m2)
 _OUT = (torch.bfloat16, torch.float16)
@@ -37,7 +37,7 @@ def _is_gfx950(device_index: int) -> bool:
     return tuple(torch.cuda.get_device_capability(device_index)) == (9, 5)
 
 
-def _check(a, a_scale_inv, b, b_scale_inv, group_offs, out):
+def _check(a, a_scale_inv, b, b_scale_inv, group_offs, out, cap_cu=0):
     if a.dim() != 2 or b.dim() != 3 or a.shape[1] != b.shape[2]:
         raise ValueError(f"a is [m, k] and b [g, n, k], got {tuple(a.shape)} and {tuple(b.shape)}")
     (m, k), (g, n, _) = a.shape, b.shape
@@ -57,6 +57,10 @@ def _check(a, a_scale_inv, b, b_scale_inv, group_offs, out):
         raise ValueError(
             f"g and n are at least 1, k a multiple of 4 from {MIN_K}, and 32-bit offsets reach, got {(g, m, n, k)}"
         )
+    if cap_cu > 0 and not persistent_fits(n):
+        raise ValueError(
+            f"with cap_cu, n is a multiple of 8 (rows of out stored 16 bytes at once), got n={n}"
+        )
     cur = torch.cuda.current_device()
     for name, t in zip(_NAMES, (a, a_scale_inv, b, b_scale_inv, group_offs, out)):
         if t.get_device() != cur or not t.is_contiguous():
@@ -65,7 +69,7 @@ def _check(a, a_scale_inv, b, b_scale_inv, group_offs, out):
         raise RuntimeError("grouped_gemm/gfx950/fp8_tensorwise_nt_grouped_m_flydsl runs on gfx950 only")
 
 
-def _accepted(a, a_scale_inv, b, b_scale_inv, group_offs, out, cur) -> bool:
+def _accepted(a, a_scale_inv, b, b_scale_inv, group_offs, out, cur, cap_cu) -> bool:
     """``_check`` as one expression, for the calls it lets through: the first refusal stops it."""
     if not (a.dim() == 2 and b.dim() == 3 and a.shape[1] == b.shape[2]):
         return False
@@ -95,6 +99,7 @@ def _accepted(a, a_scale_inv, b, b_scale_inv, group_offs, out, cur) -> bool:
         and b.is_contiguous()
         and out.is_contiguous()
         and group_offs.is_contiguous()
+        and (cap_cu <= 0 or persistent_fits(n))
         and _is_gfx950(cur)
     )
 
@@ -103,8 +108,8 @@ def run(a, a_scale_inv, b, b_scale_inv, group_offs, out, *, cap_cu=0) -> None:
     """The harness's call: ``out[rows of i] = (a * a_scale_inv)[rows of i] @ (b[i] * b_scale_inv).T``;
     ``cap_cu`` > 0 occupies at most that many CUs."""
     dev = torch.cuda.current_device()
-    if not _accepted(a, a_scale_inv, b, b_scale_inv, group_offs, out, dev):
-        _check(a, a_scale_inv, b, b_scale_inv, group_offs, out)  # raises with the reason
+    if not _accepted(a, a_scale_inv, b, b_scale_inv, group_offs, out, dev, cap_cu):
+        _check(a, a_scale_inv, b, b_scale_inv, group_offs, out, cap_cu)  # raises with the reason
         raise AssertionError("_accepted and _check disagree")
     (m, k), (g, n, _) = a.shape, b.shape
     if m == 0:

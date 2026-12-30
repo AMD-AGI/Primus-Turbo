@@ -21,7 +21,8 @@ contract: >-
   FlyDSL, which takes seconds and grows with k (the K loop is unrolled), and, where auto-tune is on, races at most four
   configurations on balanced synthetic operands of 1024 and 8192 rows per group (allocated for the race, g * 8192 * k
   bytes and more). cap_cu > 0 runs at most that many persistent workgroups, compiled once per cap_cu, and leaves the
-  other CUs free. Raises ValueError, writing nothing, for anything else, and RuntimeError on a GPU that is not gfx950.
+  other CUs free; it needs n a multiple of 8 (its
+  store writes 16 bytes of a row of out at once). Raises ValueError, writing nothing, for anything else, and RuntimeError on a GPU that is not gfx950.
 entry: src/entry.py:run
 takes:
   out: [bf16, fp16]
