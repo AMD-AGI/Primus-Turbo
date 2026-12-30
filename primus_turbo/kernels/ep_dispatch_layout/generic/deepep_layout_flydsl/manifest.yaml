@@ -1,0 +1,52 @@
+operator: ep_dispatch_layout
+arch: generic
+archs: [gfx942, gfx950]
+backend: flydsl
+precision: [int64, int32]
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {tokens: [1, 65536], experts: [1, 1024], topk: [1, 32], ranks: [1, 8]}
+contract: >-
+  The DeepEP dispatch layout of an expert-parallel group of `ranks` ranks, intranode form, on a FlyDSL kernel.
+  Called as get_dispatch_layout(topk_idx, num_experts, num_ranks) (src/entry.py): topk_idx a contiguous [tokens,
+  topk] int64 or int32 tensor on a GPU, each entry an expert in [0, num_experts) or -1 for no expert;
+  num_experts a multiple of num_ranks, so that rank r owns the experts [r * E / R, (r + 1) * E / R). Returns
+  (num_tokens_per_rank [ranks] int32, the tokens with at least one expert on the rank; num_tokens_per_expert
+  [experts] int32, the tokens that chose the expert; is_token_in_rank [tokens, ranks] bool), new tensors
+  allocated by torch on the current stream of the device of topk_idx, where the work (a fill and one kernel, one
+  thread per token) is enqueued and not synchronized; the two count vectors are views of one int32 tensor.
+  Exact integer results, deterministic. tokens may be 0. The first call of a (topk, ranks, experts, index type)
+  compiles its kernel (FlyDSL, cached on disk in FLYDSL_RUNTIME_CACHE_DIR). ValueError, nothing enqueued, for
+  topk_idx not a contiguous 2-D int32 / int64 GPU tensor, for ranks outside [1, 8], experts outside [1, 1024]
+  or not a multiple of ranks. Entries outside [-1, num_experts) are not checked (they count nowhere). No state.
+  Validated on gfx942 and gfx950, one GPU (the layout does not communicate).
+entry: src/entry.py:get_dispatch_layout
+common_deps: [flydsl/buffer_ops, flydsl/prims, flydsl/launch_cache]
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_layout.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The FlyDSL DeepEP dispatch layout, which main's FlyDSL intranode runtime runs (gfx1250's DeepEP): one thread
+  per token with shared-memory counters, one global add per block count. The counts a dispatch of
+  ep_dispatch_combine takes; replaceable on its own, its outputs being exact.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/deep_ep/layout_kernel.py
+    - primus_turbo/flydsl/deep_ep/common.py
+    - primus_turbo/flydsl/deep_ep/arch.py
+  changes: >-
+    layout_kernel.py and common.py are verbatim but for their imports (FlyDSL helpers from the components
+    flydsl/buffer_ops, flydsl/prims, flydsl/launch_cache); arch.py without the choice of the DeepEP version of an
+    architecture and its logger. src/entry.py checks the call (ValueError) in front of get_dispatch_layout_flydsl,
+    whose arguments it takes in the order of ep_dispatch_layout (experts, then ranks). The comm-stream options of
+    Buffer.get_dispatch_layout are the caller's. Narrower than main: ranks above 8, experts above 1024 or not a
+    multiple of ranks are refused.
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the Primus-Turbo team
