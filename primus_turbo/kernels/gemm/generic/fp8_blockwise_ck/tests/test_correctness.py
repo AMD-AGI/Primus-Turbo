@@ -66,3 +66,15 @@ def test_forms(shape, form, layout):
         pytest.skip("outside what the Cell takes")
     result = harness.check(_entry(layout), dict(zip(("m", "n", "k"), shape)), layout, precision, form=form)
     assert result["status"] == "pass", result
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_refuses_scales_of_another_shape(layout):
+    """CK would read past them or apply them to other blocks."""
+    shape = {"m": 256, "n": 512, "k": 1024}
+    a, a_scale, b, b_scale = harness.inputs(shape, layout)
+    out = torch.full((256, 512), 7.0, dtype=torch.bfloat16, device="cuda")
+    for scales in ((a_scale.T, b_scale), (a_scale, b_scale[:-1]), (a_scale.repeat(2, 1), b_scale)):
+        with pytest.raises(ValueError, match="block scales"):
+            _entry(layout)(a, scales[0], b, scales[1], out)
+    assert (out == 7.0).all()

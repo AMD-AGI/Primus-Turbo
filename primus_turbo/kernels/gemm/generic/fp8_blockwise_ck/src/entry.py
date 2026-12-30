@@ -52,17 +52,24 @@ def _arch(index):
     return torch.cuda.get_device_properties(index).gcnArchName.split(":")[0]
 
 
+def _scale_shapes(m, n, k, layout):
+    """The shapes of a_scale_inv and b_scale_inv, as dispatch/gemm/contracts/gemm_fp8_blockwise.py has them."""
+    kb, nb = -(-k // 128), -(-n // 128)
+    return {"NT": ((m, kb), (nb, kb)), "NN": ((m, kb), (kb, nb)), "TN": ((kb, m), (kb, n))}[layout]
+
+
 def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
     """``out`` = the product of the scaled ``op(a)`` and ``op(b)``."""
-    m, n, _ = _common(a, b, out, (a_scale_inv, b_scale_inv), layout, {torch.bfloat16, torch.float16})
+    m, n, k = _common(a, b, out, (a_scale_inv, b_scale_inv), layout, {torch.bfloat16, torch.float16})
     if a.dtype != b.dtype:
         raise ValueError(
             f"a and b are of one FP8 format, not {a.dtype} and {b.dtype}: CK computes one of each wrong"
         )
-    for name, scale in (("a_scale_inv", a_scale_inv), ("b_scale_inv", b_scale_inv)):
-        if scale.dtype != torch.float32 or scale.ndim != 2:
+    scales = (("a_scale_inv", a_scale_inv), ("b_scale_inv", b_scale_inv))
+    for (name, scale), want in zip(scales, _scale_shapes(m, n, k, layout)):
+        if scale.dtype != torch.float32 or tuple(scale.shape) != want:
             raise ValueError(
-                f"{name} is a 2-D float32 tensor of block scales, not {scale.dtype} {tuple(scale.shape)}"
+                f"{name} is a float32 tensor of block scales {list(want)}, not {scale.dtype} {tuple(scale.shape)}"
             )
     want = (m, n)
     if tuple(out.shape) != want:
