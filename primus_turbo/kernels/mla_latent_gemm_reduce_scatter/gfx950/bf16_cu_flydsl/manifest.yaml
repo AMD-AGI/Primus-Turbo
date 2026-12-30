@@ -1,0 +1,77 @@
+operator: mla_latent_gemm_reduce_scatter
+arch: gfx950
+backend: flydsl
+precision: bf16
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {t: [1, 16384], cq: 1536, ckv: 512, heads: [16, 64], dn: 128, dr: 64, dv: 128, ranks: [2, 4]}
+  - {t: [1, 2048], cq: 256, ckv: 256, heads: 4, dn: 128, dr: 64, dv: 128, ranks: [2, 4]}
+  - {t: [1, 2048], cq: 256, ckv: 256, heads: 8, dn: 32, dr: 32, dv: 32, ranks: [2, 4]}
+contract: >-
+  The latent-gradient GEMMs of MLA's up-projections for this rank's heads fused with the reduce-scatter of
+  their partials over the sequence (Ulysses), over a torch.distributed process group of `ranks` GPUs, one per
+  rank. ctx = context(group, *, bank_bytes=0) is collective (every rank, same order) and maps a symmetric heap
+  of the group (HIP IPC): a flag region, two banks and the epoch of the fused kernel; ctx.release() is
+  collective and frees it. run(ctx, gq, gk, gv, wq_t, wk_t, wv_t, d_q_latent, d_kv_latent, *, dn, dr, dv) ->
+  None is collective too: gq and gk [ranks * t, heads * (dn + dr)], gv [ranks * t, heads * dv] this rank's
+  heads' gradients over the gathered sequence (rank-major); wq_t [cq, heads * (dn + dr)], wk_t [ckv + dr,
+  heads * (dn + dr)] (every head's Wk_nope over zero rows for k_pe, transposed; its last dr rows are not read)
+  and wv_t [ckv, heads * dv]. The rank's partial P = [gq @ wq_t.T | gk @ wk_t[:ckv].T + gv @ wv_t.T | the sum
+  over heads of gk[..., dn:]], each block rounded to bf16, is summed over the ranks in fp32 in a fixed order
+  (bitwise reproducible); rank r gets rows [r * t, (r + 1) * t): d_q_latent [t, cq] and d_kv_latent [t, ckv +
+  dr], preallocated and overwritten. bf16; contiguous, 16-byte aligned, on the context's GPU, no output
+  overlapping another operand; heads * (dn + dr) and heads * dv multiples of 64. Each rank's partials go to its
+  own bank, flagged per GEMM unit; reduce units of every rank pull their rows of the peers' partials over XGMI.
+  Enqueued on torch's current stream, not synchronized; every call on a context must be stream-ordered on every
+  rank (calls e and e + 2 share a bank). run regrows the banks for a larger shape, collectively; under CUDA
+  graph capture that raises RuntimeError. The first call of a shape compiles with FlyDSL (seconds). ValueError,
+  with nothing launched, for anything else (a released context included).
+entry:
+  context: src/entry.py:context
+  run: src/entry.py:run
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  - flydsl/buffer_ops    # buffer resources, raw buffer loads and stores
+  - flydsl/prims         # atomics, flags, clock, LDS barrier, casts
+  - flydsl/launch_cache  # the compiled launchers (run_launcher)
+description: >-
+  The GemmRS of MLA under Ulysses: a persistent launch, one block per CU, whose GEMM units (the tile of the mega
+  bf16 GEMM) write this rank's partial latent gradients into its bank and raise a flag per unit, and whose
+  reduce units, after the first GEMM wave and after the last GEMM unit, pull this rank's rows of every peer's
+  partials and sum them in a fixed order. Launch knobs from the shape as main picks them. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/fused_collective_gemm/gemm_rs_kernel.py
+    - primus_turbo/flydsl/fused_collective_gemm/split_k_wgrad.py
+    - primus_turbo/flydsl/fused_collective_gemm/common.py
+    - primus_turbo/flydsl/fused_collective_gemm/workspace.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel.py
+    - primus_turbo/flydsl/gemm/gemm_bf16_kernel.py
+    - primus_turbo/flydsl/mega/bf16/gemm_bf16_kernel.py
+    - primus_turbo/flydsl/mega/bf16/gemm_helper.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/flydsl/deep_ep/common.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+  changes: >-
+    The kernel and the files it is built from are copied unchanged but for their imports (the Cell's own
+    files, and the components flydsl/buffer_ops, prims and launch_cache, identical to main's
+    primus_turbo/flydsl/utils modules). src/gemm_helper.py is gemm_helper_stock.py, the implementation main's
+    gemm_helper.py selects unless FLUX_FP4_PASSES and FLUX_FP8_FUSE_BIAS_EPILOGUE are set; src/deep_ep_common.py
+    holds only the four helpers of deep_ep/common.py the kernels use. workspace.py lost its process-wide
+    workspace cache (get_collective_gemm_workspace): the context holds the workspace. src/entry.py and
+    src/supports.py are new: the context and the checks that refuse with ValueError; gemm_rs runs with its own
+    launch defaults and without the weight gradients it can add to the launch (wgrad, lead_wgrad: not taken),
+    the rules of PRIMUS_TURBO_FUSED_GEMM_CONFIG (launch_config.py) are not read, and its debug timeline (trace)
+    is not offered. split_k_wgrad.py comes along because gemm_rs_kernel.py imports it.
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the Primus-Turbo team
