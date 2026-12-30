@@ -769,8 +769,12 @@ def flash_attn_usp_func(
     of one sequence. With ``causal=True`` and a global q longer than kv, the first q - kv query rows
     have no key (the mask is aligned to the bottom right) and their output is undefined; a sliding
     window with q != kv is untested.
-    q != kv requires a ring group of size 1 (``ring_group=None`` means the default world group,
-    so pass an explicit size-1 group); otherwise ``NotImplementedError`` is raised.
+    q != kv requires a ring group of size 1, otherwise ``NotImplementedError`` is raised.
+
+    ``ring_group=None`` is not "no ring": it is the default process group of ``torch.distributed``, so the ring
+    runs over every rank. After the Ulysses all-to-all the ranks of the Ulysses group hold other heads, so with a
+    Ulysses group of more than one rank a ring over them gives a wrong result without an error. For Ulysses-only
+    attention pass a ring group of one rank.
     """
     if qkv_format is None:
         qkv_format = _infer_qkv_format(q, k, v)
