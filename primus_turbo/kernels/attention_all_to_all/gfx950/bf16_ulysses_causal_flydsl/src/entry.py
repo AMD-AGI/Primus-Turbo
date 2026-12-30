@@ -94,7 +94,7 @@ def create_context(group, bank_bytes):
 
 
 def _check_ctx(ctx):
-    if not isinstance(ctx, MegaAttnContext) or ctx.workspace is None:
+    if not isinstance(ctx, MegaAttnContext) or getattr(ctx, "workspace", None) is None:
         _fail("ctx must be a live MegaAttnContext from create_context")
     if ctx.device.index != torch.cuda.current_device():
         _fail("the context belongs to another GPU")
