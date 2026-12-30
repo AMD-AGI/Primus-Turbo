@@ -165,7 +165,7 @@ def _gemm_fp8_and_bias(x, w, b, config):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-@pytest.mark.parametrize("fmt", [Format.E4M3, Format.HYBRID], ids=["e4m3", "hybrid"])
+@pytest.mark.parametrize("fmt", [Format.E4M3, Format.E5M2, Format.HYBRID], ids=["e4m3", "e5m2", "hybrid"])
 @pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
 @pytest.mark.parametrize("x_shape", [(B * S, K), (B, S, K)], ids=["2d", "3d"])
 def test_matches_gemm_fp8_and_the_bias_under_autograd(dtype, fmt, bias, x_shape, nt_bwd):
@@ -276,7 +276,8 @@ def test_default_backend_comes_from_the_config(monkeypatch):
 @pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
 @pytest.mark.parametrize("scaled", [False, True], ids=["dynamic", "scaled"])
 def test_operator_fake(x_shape, bias, scaled):
-    """linear_fp8_impl's fake (shape, dtype, strides, dynamic shapes) agrees with the operator."""
+    """linear_fp8_impl's schema and autograd registration are valid, and its fake (shape, dtype, strides) agrees with
+    the operator. Dynamic shapes are not checked here (``test_aot_dispatch_dynamic`` is left out)."""
     x, w, b, grad = _inputs(bias=bias, shape=x_shape)
     sx, sw, sg = _stored_scales(x, w, grad, "xwg" if scaled else "", Format.HYBRID)
     args = (x, w, b, sx, sw, sg, float8_e4m3, float8_e5m2, BackendType.HIPBLASLT.value, False)

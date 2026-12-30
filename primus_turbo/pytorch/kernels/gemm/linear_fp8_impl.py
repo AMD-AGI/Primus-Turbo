@@ -15,7 +15,10 @@ its casts nor its GEMM. Two choices follow from that:
   leaves the GEMM output as an intermediate of the compiled forward, which Inductor's in-place and buffer reuse may
   overwrite while the policy still holds it. Reproducer: the ``undeclared_biasless_up`` case of AMD-AGI/Primus#1699's
   ``tests/unit_tests/backends/automodel/test_keep_policy_inductor_reuse.py``; upstream issue:
-  https://github.com/pytorch/pytorch/issues/201158.
+  https://github.com/pytorch/pytorch/issues/201158. That alone does not make every block safe: Inductor leaves the
+  kept output alone only where the block's backward saves it (a GELU after the linear does) or the block returns it.
+  After a consumer that saves nothing, such as an add or RoPE's multiply by fixed tables, it is an intermediate like
+  the GEMM output above. The same test file checks this per block, on the graph Inductor compiles.
 * The backward casts the input and the weight again, from the high-precision tensors it saves, rather than saving the
   FP8 operands: a kept operator is not run in the recompute, so no FP8 operand made by it would exist there.
 
