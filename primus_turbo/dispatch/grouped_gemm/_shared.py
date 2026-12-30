@@ -100,9 +100,15 @@ class GroupedDispatcher(AutoKernelDispatcher):
         """What the groups divide: the rows of ``a``."""
         return int(kwargs["a"].size(0))
 
+    @staticmethod
+    def _group_step(kwargs: dict) -> int:
+        """What the contract of the call has every group's length a multiple of."""
+        return 1
+
     @classmethod
     def _tuning_inputs(cls, kwargs: dict) -> dict:
-        lens = _balanced(kwargs["group_lens"], cls._grouped_length(kwargs))
+        step = cls._group_step(kwargs)
+        lens = step * _balanced(kwargs["group_lens"], cls._grouped_length(kwargs) // step)
         offs = group_offs_from_lens(lens)
         inputs = {**kwargs, "group_lens": lens, "group_offs": offs}
         inputs.pop("_worded", None)  # worded again: ``out`` and ``may_store`` may be others than the caller's

@@ -64,6 +64,7 @@ TENSORWISE, ROWWISE, MX = (
     ScalingGranularity.ROWWISE,
     ScalingGranularity.MX_BLOCKWISE,
 )
+_MX_ROW_PAD = 32
 # (granularity, variable-K) -> the contract of the calls: contracts/<contract>.py
 HARNESS = {
     (TENSORWISE, False): "grouped_gemm_fp8_tensorwise",
@@ -567,6 +568,11 @@ class GroupedGEMMFP8KernelDispatcher(CellDispatcher, GroupedDispatcher):
     }
     _cache = TuneCache(1024)
 
+    @staticmethod
+    def _group_step(kwargs):
+        """The rows an MXFP8 quantizer pads every group of ``a`` to (contracts/grouped_gemm_mxfp8.py)."""
+        return _MX_ROW_PAD if kwargs["granularity"] == MX else 1
+
     @classmethod
     def request_meta(cls, **kwargs):
         return grouped_m_meta(**kwargs)
@@ -590,6 +596,11 @@ class GroupedGEMMFP8VariableKKernelDispatcher(CellDispatcher, GroupedDispatcher)
     def _grouped_length(kwargs):
         """The rows of ``a``, or its columns for the column copies of the MX formats."""
         return int(kwargs["a"].size(0 if kwargs["trans_a"] else 1))
+
+    @staticmethod
+    def _group_step(kwargs):
+        """The columns every MXFP8 group is a multiple of (contracts/grouped_gemm_mxfp8_variable_k.py)."""
+        return mx.K_STEP if kwargs["granularity"] == MX else 1
 
     @classmethod
     def request_meta(cls, **kwargs):

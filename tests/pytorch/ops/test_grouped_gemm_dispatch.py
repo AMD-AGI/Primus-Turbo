@@ -196,6 +196,27 @@ def test_auto_tune_writes_a_buffer_of_its_own(monkeypatch):
     assert out.all()
 
 
+@pytest.mark.parametrize(
+    "dispatcher, want",
+    [
+        (dispatch_fp8.GroupedGEMMFP8KernelDispatcher, [256, 256, 256, 224]),
+        (dispatch_fp8.GroupedGEMMFP8VariableKKernelDispatcher, [256, 256, 256, 128]),
+    ],
+)
+def test_mxfp8_auto_tune_keeps_the_groups_padded(monkeypatch, dispatcher, want):
+    """The MXFP8 contracts have every group a multiple of 32 rows of ``a`` (grouped-M) or of 128 of its columns
+    (variable-K), and so have the even groups the candidates are timed on; the rest of ``a`` is left out."""
+    monkeypatch.setattr(
+        grouped_shared, "group_offs_from_lens", lambda lens: torch.cat([lens[:1] * 0, lens.cumsum(0)])
+    )
+    kw = dict(
+        a=torch.zeros(1000, 1000), group_lens=torch.tensor([200, 0, 55, 1]), group_offs=None, trans_a=False
+    )
+    assert dispatcher._tuning_inputs({**kw, "granularity": dispatch_fp8.MX})["group_lens"].tolist() == want
+    tensorwise = dispatcher._tuning_inputs({**kw, "granularity": dispatch_fp8.TENSORWISE})
+    assert tensorwise["group_lens"].tolist() == [250] * 4
+
+
 @needs_gpu
 def test_a_call_is_checked_once_per_kind(monkeypatch):
     """The way of every operator (``CellDispatcher.dispatch``): without auto-tune a call is worded and checked against
