@@ -127,10 +127,11 @@ class WgradTask:
         return out
 
     def release(self) -> None:
-        """Drop the operand references so their memory can be freed. Idempotent."""
+        """Drop the operand and parameter references so their memory can be freed. Idempotent."""
         with self._lock:
             self._operands = None
             self._fn = None
+            self.params = ()
 
     def __repr__(self) -> str:
         return f"WgradTask({self.label!r}, nbytes={self.nbytes}, released={self.released})"
