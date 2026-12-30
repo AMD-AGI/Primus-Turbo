@@ -139,7 +139,8 @@ def test_fc1_bias_grad_triton_colsum_matches_the_eager_sum_on_the_gpu():
     eager = _fc1_bias_grad(parts, BF16, False)
     fused = _fc1_bias_grad(parts, BF16, True)
     assert fused.dtype == BF16 and fused.shape == eager.shape
-    # the same fp32 sums in another order, rounded once to bf16: at most one bf16 step apart
+    # the same fp32 sums in another order, rounded once to bf16: both within 2**-7 of the largest column sum of the
+    # exact sum; in a column whose partial sums cancel they can be more than one bf16 step apart
     ref = parts.double().sum(0)
     assert (fused.double() - ref).abs().max() <= 2**-7 * ref.abs().max()
     assert (eager.double() - ref).abs().max() <= 2**-7 * ref.abs().max()
