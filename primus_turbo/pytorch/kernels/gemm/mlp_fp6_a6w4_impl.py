@@ -319,6 +319,16 @@ def _check_bwd(
 
 def _check_bwd_alignment_and_packs(m: int, k: int, f: int, h: int, x_col, x_col_s, a_col, a_col_s) -> None:
     """The backward's tile rules and the saved packs' shapes for one forward's ``M, K, F, H``."""
+    if m <= 0:
+        raise ValueError(
+            f"A6W4 MLP backward: M must be a positive multiple of {A6W4_M_ALIGN} (the epilogue's packs cover whole tiles), "
+            f"got M={m}"
+        )
+    if f <= 0 or h <= 0 or k <= 0:
+        raise ValueError(
+            f"A6W4 MLP backward: F and H must be positive multiples of {A6W4_N_ALIGN} and K and F positive multiples of "
+            f"{A6W4_K_ALIGN} (each linear: N a multiple of {A6W4_N_ALIGN}, K of {A6W4_K_ALIGN}), got K={k} F={f} H={h}"
+        )
     if m % A6W4_M_ALIGN or f % A6W4_K_ALIGN or k % A6W4_K_ALIGN or h % A6W4_N_ALIGN:
         raise ValueError(
             f"A6W4 MLP backward: M must be a multiple of {A6W4_M_ALIGN}, K and F of {A6W4_K_ALIGN} and H of "

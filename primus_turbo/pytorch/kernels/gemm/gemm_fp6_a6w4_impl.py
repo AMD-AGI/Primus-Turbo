@@ -250,6 +250,11 @@ def _check_bwd_saved(
     """The part of the backward's checks that does not read the weight: ``grad_out [M, N]`` and the saved ``x_col`` /
     ``x_col_s`` against ``N`` and ``K``; returns ``Mp``. Without ``want_wgrad`` the two saved packs are empty and not read."""
     m = grad_out.shape[0]
+    if n <= 0 or k <= 0:
+        raise ValueError(
+            f"A6W4 backward: N and K must be positive multiples of {A6W4_N_ALIGN} and {A6W4_K_ALIGN} "
+            f"(the A6W4 packers' and GEMM's tiles), got N={n} K={k}"
+        )
     if m <= 0 or n % A6W4_N_ALIGN or k % A6W4_K_ALIGN:
         raise ValueError(
             f"A6W4 backward: M must be positive, N a multiple of {A6W4_N_ALIGN} and K of {A6W4_K_ALIGN}, "

@@ -236,6 +236,53 @@ def test_the_backward_op_refuses_operands_that_do_not_fit():
                 impl.mlp_proj_fp6_a6w4_bwd_impl(*args)
 
 
+@pytest.mark.parametrize(
+    "shapes,match",
+    [
+        (dict(m=0), r"M must be a positive multiple of 256.*M=0"),
+        (dict(h=0), r"H must be a positive multiple of 256.*H=0"),
+        (dict(k=0), r"K, F and Ko must be positive multiples of 1024.*K=0 F=1024 Ko=1024"),
+        (dict(f=0), r"K, F and Ko must be positive multiples of 1024.*K=1024 F=0 Ko=1024"),
+        # Ko = 0 makes w_o the split form's [H, F]: the backward has always refused it as not one forward's shapes
+        (dict(ko=0), r"not one forward's shapes"),
+    ],
+    ids=["M=0", "H=0", "K=0", "F=0", "Ko=0"],
+)
+def test_a_zero_size_is_refused_by_the_backward_before_a_kernel_set_is_built(monkeypatch, shapes, match):
+    """A zero M, K, F or H passed the ``%`` checks of the backward (0 is a multiple of everything); a direct call then failed in a
+    launch with an invalid argument (M) or on a stride in the packer (F, H), or returned empty gradients without an error (K).
+    The check refuses it with the forward's wording, and the body does so before a kernel set is built. A zero Ko was refused
+    already."""
+
+    def tripwire(*args, **kwargs):
+        raise AssertionError("a kernel set was built for a zero-sized operand")
+
+    monkeypatch.setattr(impl, "A6W4KernelSet", tripwire)
+    args = _bwd_args(**shapes)
+    with pytest.raises(ValueError, match=match):
+        impl._check_bwd(*args)
+    with pytest.raises(ValueError, match=match):
+        impl._mlp_proj_fp6_a6w4_bwd(*args)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        with pytest.raises(ValueError, match=match):
+            impl.mlp_proj_fp6_a6w4_bwd_impl(*args)
+
+
+@pytest.mark.parametrize("m,k,f,ko,h", [(M, K, F, KO, H), (512, 2048, 3072, 1024, 768)])
+def test_the_backward_check_still_takes_positive_aligned_sizes(m, k, f, ko, h):
+    args = _bwd_args(m, k, f, ko, h)
+    impl._check_bwd(*args)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        gx, gw1, gb1, go, gwo = impl.mlp_proj_fp6_a6w4_bwd_impl(*args)
+    assert (gx.shape, gw1.shape, gb1.shape, go.shape, gwo.shape) == (
+        (m, k),
+        (f, k),
+        (f,),
+        (m, ko),
+        (h, ko + f),
+    )
+
+
 # ── the bodies, with the packers and the GEMMs stubbed ───────────────────────────────────────────────────────
 
 

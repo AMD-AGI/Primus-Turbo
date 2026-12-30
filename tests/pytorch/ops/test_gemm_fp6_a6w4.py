@@ -448,6 +448,66 @@ def test_the_backward_op_refuses_operands_that_do_not_fit(args, match):
             impl.gemm_fp6_a6w4_bwd_impl(*args(), False)
 
 
+def _bwd_operands(m, n, k):
+    """``(grad_out, w, x_col, x_col_s)``: the backward's operands for the forward of ``x [m, k]`` and ``w [n, k]``."""
+    mp = -(-m // 256) * 256
+    return (_t(m, n), _t(n, k), _t(k, mp // 2, dtype=torch.uint8), _t(k, mp // 32, dtype=torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "m,n,k,match",
+    [
+        (256, 0, 1024, r"positive multiples of 256 and 1024.*N=0 K=1024"),
+        (256, 256, 0, r"positive multiples of 256 and 1024.*N=256 K=0"),
+        (256, 0, 0, r"positive multiples of 256 and 1024.*N=0 K=0"),
+        (0, 256, 1024, r"M must be positive.*M=0"),
+    ],
+    ids=["N=0", "K=0", "N=0-K=0", "M=0"],
+)
+def test_a_zero_size_is_refused_by_the_backward_before_any_kernel_or_packer_is_loaded(
+    monkeypatch, m, n, k, match
+):
+    """A zero N or K passed the ``%`` checks of the backward (0 is a multiple of everything); a direct call then failed in the
+    packers on a stride (N=0) or returned empty gradients without an error (K=0). The check refuses both with the forward's
+    wording, for every combination of wanted gradients, and the tripwires show that no FlyDSL kernel or packer module was reached."""
+
+    class Tripwire(types.ModuleType):
+        def __getattr__(self, name):
+            raise AssertionError(f"{self.__name__}.{name} reached for a zero-sized operand")
+
+    for name in ("primus_turbo.flydsl.gemm", "primus_turbo.flydsl.quantization"):
+        monkeypatch.setitem(sys.modules, name, Tripwire(name))
+    monkeypatch.setattr(
+        impl, "_mxfp4_gemm", lambda *a, **kw: pytest.fail("a GEMM was reached for a zero-sized operand")
+    )
+    grad_out, w, x_col, x_col_s = _bwd_operands(m, n, k)
+    for want_dgrad, want_wgrad, want_bias_grad in (
+        (True, True, False),
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ):
+        with pytest.raises(ValueError, match=match):
+            impl._check_bwd(grad_out, w, x_col, x_col_s, want_dgrad, want_wgrad, want_bias_grad)
+        with pytest.raises(ValueError, match=match):
+            impl._a6w4_bwd(grad_out, w, x_col, x_col_s, want_bias_grad, want_dgrad, want_wgrad)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        with pytest.raises(ValueError, match=match):
+            impl.gemm_fp6_a6w4_bwd_impl(grad_out, w, x_col, x_col_s, True)
+
+
+@pytest.mark.parametrize("m,n,k", [(1, 256, 1024), (256, 256, 1024), (300, 512, 2048)])
+def test_the_backward_check_still_takes_positive_aligned_sizes(m, n, k):
+    grad_out, w, x_col, x_col_s = _bwd_operands(m, n, k)
+    mp = -(-m // 256) * 256
+    assert impl._check_bwd(grad_out, w, x_col, x_col_s) == mp
+    assert impl._check_bwd(grad_out, w, x_col, x_col_s, want_wgrad=False) == mp
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        gx, gw, gb = impl.gemm_fp6_a6w4_bwd_impl(grad_out, w, x_col, x_col_s, True)
+    assert (gx.shape, gw.shape, gb.shape) == ((m, k), (n, k), (n,))
+
+
 # ── the two ops under the fake mode ──────────────────────────────────────────────────────────────────────────
 
 
