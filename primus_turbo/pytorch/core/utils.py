@@ -25,8 +25,13 @@ def _uniform_compute_capability() -> Optional[Tuple[int, int]]:
 
 def get_device_compute_capability() -> Tuple[int, int]:
     """CUDA compute capability of current GPU"""
-    # called several times per op: without asking for the current device when every GPU has the same arch
-    return _uniform_compute_capability() or _get_device_compute_capability(torch.cuda.current_device())
+    # called several times per op: without asking for the current device when every GPU has the same arch; traced
+    # code keeps the current-device query (Dynamo cannot trace torch.cuda.device_count)
+    if not torch.compiler.is_compiling():
+        uniform = _uniform_compute_capability()
+        if uniform is not None:
+            return uniform
+    return _get_device_compute_capability(torch.cuda.current_device())
 
 
 def is_gfx950() -> bool:
