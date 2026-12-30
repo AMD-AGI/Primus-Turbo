@@ -165,7 +165,10 @@ class Case:
         i, L, act = self.i, self.form.get("clamp"), self.form.get("act", "silu")
         probs = self.probs.double()[:, None]
         if self.dir == "glu":
-            gate, up = prod[:, :i], prod[:, i:]
+            # the second launch applies the GLU to intermediate as stored, in bfloat16 (checked against prod on its
+            # own): f of the rounded gate, which in gelu's tail moves f by up to a third of itself
+            stored = self.intermediate.double()
+            gate, up = stored[:, :i], stored[:, i:]
             if L is not None:
                 gate, up = gate.clamp(max=L), up.clamp(-L, L)
             return prod, _gate(gate, act)[0] * up * probs, None
