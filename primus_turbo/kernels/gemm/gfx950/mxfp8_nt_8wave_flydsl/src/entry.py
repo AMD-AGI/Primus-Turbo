@@ -42,12 +42,69 @@ def run(
     beta = WRITES.get(write)
     if beta is None:
         raise ValueError(f"write must be one of {list(WRITES)}, not {write!r}")
-    _check(a, a_scale, b, b_scale, out)
+    if not _taken(a, a_scale, b, b_scale, out):
+        _check(a, a_scale, b, b_scale, out)
+        raise ValueError("a call outside the contract")  # not reached: _check names what is wrong
     a_scale, b_scale = a_scale.view(torch.uint8), b_scale.view(torch.uint8)
     gemm_mxfp8_flydsl_kernel(a, a_scale, b, b_scale, out_dtype=out.dtype, beta=beta, out=out)
 
 
+def _taken(a, sa, b, sb, out):
+    """Whether the call is one the Cell runs: ``_check``'s conditions, with as few tensor queries as each takes (the
+    host time of every call). False for a call that ``_check`` refuses; RuntimeError on a GPU that is not gfx950."""
+    tensor, e8m0 = torch.Tensor, torch.float8_e8m0fnu
+    if not (
+        isinstance(a, tensor)
+        and isinstance(b, tensor)
+        and isinstance(out, tensor)
+        and isinstance(sa, tensor)
+        and isinstance(sb, tensor)
+        and a.ndim == 2
+        and b.ndim == 2
+        and out.ndim == 2
+        and sa.ndim == 2
+        and sb.ndim == 2
+        and a.dtype in DTYPES
+        and b.dtype in DTYPES
+        and out.dtype in OUT_DTYPES
+        and sa.dtype == e8m0
+        and sb.dtype == e8m0
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and out.is_contiguous()
+        and sa.is_contiguous()
+        and sb.is_contiguous()
+    ):
+        return False
+    gpu = a.get_device()
+    if (
+        gpu < 0
+        or b.get_device() != gpu
+        or out.get_device() != gpu
+        or sa.get_device() != gpu
+        or sb.get_device() != gpu
+    ):
+        return False
+    (m, k), (n, b_k) = a.shape, b.shape
+    if not (
+        b_k == k
+        and out.shape == (m, n)
+        and 1 <= m <= MAX_MN
+        and 1 <= n <= MAX_MN
+        and K_MIN <= k <= MAX_K
+        and not k % K_MULTIPLE
+        and sa.shape == (m, k // 32)
+        and sb.shape == (n, k // 32)
+        and not (sa.data_ptr() | sb.data_ptr()) % 4
+    ):
+        return False
+    if not _is_gfx950(gpu):
+        raise RuntimeError("gemm/gfx950/mxfp8_nt_8wave_flydsl runs on gfx950 only")
+    return True
+
+
 def _check(a, a_scale, b, b_scale, out):
+    """Raise ValueError naming what puts a call outside the contract."""
     tensors = (("a", a), ("a_scale", a_scale), ("b", b), ("b_scale", b_scale), ("out", out))
     for name, t in tensors:
         if not isinstance(t, torch.Tensor) or t.ndim != 2:
