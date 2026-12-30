@@ -488,6 +488,10 @@ def backward(
     if score_grad is not None:
         if rel is None:
             _fail("score_grad is the gradient of rel_logits: it needs score_mod ('rel_bias', rel_logits)")
+        if mask is None:
+            # main's non-causal backward writes NaN to dQ when the gradient hook runs (gfx950: every
+            # configuration of its table; gfx942: four of nine)
+            _fail("score_grad needs a mask: the backward without one cannot run the gradient hook")
         if (
             not isinstance(score_grad, torch.Tensor)
             or score_grad.shape != rel.shape

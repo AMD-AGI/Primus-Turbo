@@ -496,7 +496,7 @@ def test_window_and_extent_bounds():
 
 
 @pytest.mark.parametrize("mod", ["rel_bias_hook", "softcap"])
-@pytest.mark.parametrize("mask_name", ["causal", "none", "blocks"])
+@pytest.mark.parametrize("mask_name", ["causal", "window", "none", "blocks"])
 def test_every_backward_config(mask_name, mod):
     """Every configuration the backward's autotuner may pick for the call, forced one at a time, on
     varlen sequences with a score mod: with rel_bias's gradient hook, the table of hook calls (main's
@@ -510,11 +510,22 @@ def test_every_backward_config(mask_name, mod):
     T, m, Hq, Hk, D, RE = cu[-1].item(), 300, 8, 2, 64, 160
     q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 41), (Hk, 42), (Hk, 43)))
     rel = _randn(T, Hq, RE, dtype=torch.float32, seed=44) * 0.5
-    mask = None
+    mask, keep = None, None
     if mask_name != "none":
-        mask = prepare(("causal",), batch=3, heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu_k)
+        spec, keep = (("sliding_window", 100, 0), keep_window(100, 0)) if mask_name == "window" else (("causal",), keep_causal)
+        mask = prepare(spec, batch=3, heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu_k)
     starts = cu[:-1].long()
     hook = mod == "rel_bias_hook"
+    if hook and mask is None:
+        # main's non-causal backward writes NaN to dQ with the hook: the Cell refuses it
+        out, lse = torch.empty(T, Hq, D, dtype=q.dtype, device="cuda"), torch.empty(Hq, T, device="cuda")
+        vkw = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=m, max_seqlen_k=m, scale=D**-0.5)
+        forward(q, k, v, out, lse, score_mod=("rel_bias", rel), **vkw)
+        grads = [torch.full_like(t, 7.0) for t in (q, k, v)]
+        with pytest.raises(ValueError):
+            backward(out, q, k, v, out, lse, *grads, score_mod=("rel_bias", rel), score_grad=torch.zeros_like(rel), **vkw)
+        assert all((g == 7.0).all() for g in grads)
+        return
 
     def rel_score_fn(rel_leaf):
         def fn(s, b, h, qi, ki):
@@ -524,13 +535,13 @@ def test_every_backward_config(mask_name, mod):
 
         return fn
 
-    kw = dict(scale=D**-0.5, mask=mask, keep_fn=keep_causal if mask is not None else None, cu_q=cu, cu_k=cu_k, max_q=m, max_k=m)
+    kw = dict(scale=D**-0.5, mask=mask, keep_fn=keep, cu_q=cu, cu_k=cu_k, max_q=m, max_k=m)
     if hook:
         kw.update(score_mod=("rel_bias", rel), score_fn=rel_score_fn, rel=rel)
     else:
         kw.update(score_mod=("softcap", 2.0), score_fn=lambda s, *_: 2.0 * torch.tanh(s / 2.0))
     if mask is not None:
-        assert (mask.dq_plan is None) == (mask_name == "causal")  # causal path, or block lists of 64
+        assert (mask.dq_plan is None) == (mask_name != "blocks")  # causal / window path, or block lists of 64
     bwd = entry._kernels()[2]
     if mask_name == "blocks":
         choices = bwd.sparse_bwd_candidates(64)
@@ -546,7 +557,7 @@ def test_every_backward_config(mask_name, mod):
             bwd.sparse_bwd_candidates = original
             bwd._SPARSE_BWD_CHOICE.clear()
         return
-    if mask_name == "causal":
+    if mask_name in ("causal", "window"):
         tuner = bwd.bwd_kernel_fused_causal_hook if hook else bwd.bwd_kernel_fused_causal
     else:
         tuner = bwd.bwd_kernel_fused_noncausal_hook if hook else bwd.bwd_kernel_fused_noncausal

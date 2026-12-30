@@ -26,7 +26,7 @@ contract: >-
   atomics) and, given, of score_grad. score_mod is None, ("softcap", cap) (cap * tanh(score / cap), cap
   > 0) or ("rel_bias", rel_logits) (varlen: score += rel_logits[cu_seqlens_q[b] + q_idx, h, q_idx -
   kv_idx] for 0 <= q_idx - kv_idx < RE; rel_logits contiguous fp32 [Tq, Hq, RE], 1 <= RE <= 512; score_grad, fp32 like
-  it, receives its gradient). Dense: q [b, sq, hq, dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv], out /
+  it, receives its gradient, with a mask only). Dense: q [b, sq, hq, dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv], out /
   dout [b, sq, hq, dv], dq / dk / dv like q / k / v, any strides with a unit stride in the last
   dimension (inputs may be expanded, outputs have no zero stride) (transposed views of [b, h, s, d] tensors included); lse / dlse contiguous
   fp32 [b, hq, sq]. Varlen (cu_seqlens_q / cu_seqlens_k: contiguous int32, b + 1 offsets each, sq / sk
@@ -79,7 +79,9 @@ provenance:
     only the one-stage, slice-2 configurations (autotuned kernels of their own, and one-stage knob
     sets on block lists), because main's tables hold configurations that write NaN or wrong values
     to dQ with the hook (gfx942: the non-causal two-stage ones and (64, 128, 128, 64, slice 1);
-    gfx950: the causal (64, 128, 128, 64, slice 1)); calls without a hook run main's tables; flex_attention_utils.py reads its three environment
+    gfx950: the causal (64, 128, 128, 64, slice 1)), and the entry refuses the hook without a mask
+    (main's non-causal kernel then writes NaN to dQ on gfx950 with every configuration); calls without
+    a hook run main's tables; flex_attention_utils.py reads its three environment
     variables itself (same names, defaults and parsing as primus_turbo.common.envs). src/mods.py holds
     the menu: causal_mask, sliding_window_mask, make_softcap_score_mod, make_rel_bias_mods and
     identity_score_mod_bwd from flex_attention_masks.py / flex_attention_mods.py, and the document
