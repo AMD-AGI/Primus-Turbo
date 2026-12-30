@@ -450,6 +450,47 @@ def test_rel_bias_without_its_gradient():
     assert all(torch.isfinite(t).all() for t in (out, dq, dk, dv))
 
 
+def test_varlen_range_bounds():
+    """The most sequences (64, of 1 to 255 tokens) and the longest one (16384 tokens)."""
+    gen = torch.Generator().manual_seed(17)
+    lengths = [int(x) for x in torch.randint(1, 256, (64,), generator=gen)]
+    for seqlens, Hq, Hk, D in ((tuple(lengths), 4, 2, 64), ((16384,), 2, 1, 64)):
+        cu = _cu(seqlens)
+        T, m = cu[-1].item(), max(seqlens)
+        q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 1), (Hk, 2), (Hk, 3)))
+        mask = prepare(("causal",), batch=len(seqlens), heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu)
+        run_case(q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep_causal, cu_q=cu, cu_k=cu, max_q=m, max_k=m)
+
+
+def test_window_and_extent_bounds():
+    """A window of the largest claimed extent on both sides, and relative-bias extents of 1 and 512."""
+    B, Hq, Hk, Sq, Sk, D = MQA_RAGGED
+    q, k, v = _dense(B, Hq, Hk, Sq, Sk, D, seed=21)
+    mask = prepare(("sliding_window", 16384, 16384), batch=B, heads=Hq, seqlen_q=Sq, seqlen_k=Sk)
+    run_case(q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep_window(16384, 16384))
+    seqlens = (300, 129)
+    cu = _cu(seqlens)
+    T, m, Hq, Hk, D = cu[-1].item(), 300, 8, 2, 64
+    q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 4), (Hk, 5), (Hk, 6)))
+    mask = prepare(("causal",), batch=2, heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu)
+    starts = cu[:-1].long()
+    for extent in (1, 512):
+        rel = _randn(T, Hq, extent, dtype=torch.float32, seed=7) * 0.5
+
+        def score_fn(rel_leaf, extent=extent):
+            def fn(s, b, h, qi, ki):
+                row, hh, rd = torch.broadcast_tensors(starts[b] + qi, h, qi - ki)
+                bias = rel_leaf[row.clamp(max=T - 1), hh, rd.clamp(0, extent - 1)]
+                return torch.where((rd >= 0) & (rd < extent), s + bias, s)
+
+            return fn
+
+        run_case(
+            q, k, v, scale=1.0 / D, mask=mask, keep_fn=keep_causal, score_mod=("rel_bias", rel),
+            score_fn=score_fn, cu_q=cu, cu_k=cu, max_q=m, max_k=m, rel=rel,
+        )  # fmt: skip
+
+
 # ---------------------------------------------------------------- layouts and range bounds
 
 
@@ -607,6 +648,16 @@ def test_refuses_what_is_outside_the_claim():
         prepare(("document", torch.zeros(2, 64, dtype=torch.int32, device="cuda")), batch=2, heads=Hq, seqlen_q=64, seqlen_k=64, cu_seqlens_q=cu, cu_seqlens_k=cu)
     with pytest.raises(ValueError):
         prepare(("causal",), batch=3, heads=Hq, seqlen_q=64, seqlen_k=64, cu_seqlens_q=cu, cu_seqlens_k=cu)
+    ctx = prepare(("causal",), batch=2, heads=Hq, seqlen_q=64, seqlen_k=64, cu_seqlens_q=cu, cu_seqlens_k=cu)
+    qv, kv, vv = (_randn(128, h, D, dtype=torch.bfloat16, seed=1) for h in (Hq, Hk, Hk))
+    ov, lv = torch.empty(128, Hq, D, dtype=qv.dtype, device="cuda"), torch.empty(Hq, 128, device="cuda")
+    kw = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=64, max_seqlen_k=64, scale=0.125, mask=ctx)
+    for rel in (torch.zeros(128, Hq, 513, device="cuda"), torch.zeros(128, Hq, 8, device="cuda", dtype=torch.bfloat16)):
+        with pytest.raises(ValueError):
+            forward(qv, kv, vv, ov, lv, score_mod=("rel_bias", rel), **kw)
+    other_cu = cu.clone()
+    with pytest.raises(ValueError):
+        forward(qv, kv, vv, ov, lv, **{**kw, "cu_seqlens_q": other_cu, "cu_seqlens_k": other_cu})
 
 
 def test_supports_agrees_with_the_kernel():

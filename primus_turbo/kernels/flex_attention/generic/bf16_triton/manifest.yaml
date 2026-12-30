@@ -25,7 +25,7 @@ contract: >-
   max_seqlen_q=0, max_seqlen_k=0) -> None writes every element of dq, dk, dv (deterministic, no
   atomics) and, given, of score_grad. score_mod is None, ("softcap", cap) (cap * tanh(score / cap), cap
   > 0) or ("rel_bias", rel_logits) (varlen: score += rel_logits[cu_seqlens_q[b] + q_idx, h, q_idx -
-  kv_idx] for 0 <= q_idx - kv_idx < RE; rel_logits contiguous fp32 [Tq, Hq, RE]; score_grad, fp32 like
+  kv_idx] for 0 <= q_idx - kv_idx < RE; rel_logits contiguous fp32 [Tq, Hq, RE], 1 <= RE <= 512; score_grad, fp32 like
   it, receives its gradient). Dense: q [b, sq, hq, dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv], out /
   dout [b, sq, hq, dv], dq / dk / dv like q / k / v, any strides with a unit stride in the last
   dimension and none zero (transposed views of [b, h, s, d] tensors included); lse / dlse contiguous

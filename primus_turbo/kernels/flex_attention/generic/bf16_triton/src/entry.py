@@ -49,25 +49,32 @@ MAX_SEQLEN = 16384
 HEAD_DIM_PAIRS = ((32, 32), (64, 64), (96, 96), (128, 128), (192, 128), (256, 256))
 BLOCK_SIZES = (64, 128)  # of the block lists
 MAX_SPLITS = 16
+MAX_REL_EXTENT = 512  # RE of rel_bias
 _DEFAULT_FWD_BLOCK, _DEFAULT_BWD_BLOCK = 128, 64  # main's untuned choice for a block-sparse mask
 MASKS = ("causal", "sliding_window", "document")
 SCORE_MODS = ("softcap", "rel_bias")
 
 
-def _kernels():
-    from . import (
-        flex_attention_block_mask_utils,
-        flex_attention_bwd_kernel,
-        flex_attention_combine_kernel,
-        flex_attention_fwd_kernel,
-    )
+_KERNELS = []
 
-    return (
-        flex_attention_block_mask_utils,
-        flex_attention_fwd_kernel,
-        flex_attention_bwd_kernel,
-        flex_attention_combine_kernel,
-    )
+
+def _kernels():
+    """The kernel modules, imported on the first call (they read the GPU when imported)."""
+    if not _KERNELS:
+        from . import (
+            flex_attention_block_mask_utils,
+            flex_attention_bwd_kernel,
+            flex_attention_combine_kernel,
+            flex_attention_fwd_kernel,
+        )
+
+        _KERNELS[:] = (
+            flex_attention_block_mask_utils,
+            flex_attention_fwd_kernel,
+            flex_attention_bwd_kernel,
+            flex_attention_combine_kernel,
+        )
+    return _KERNELS
 
 
 def _fail(message):
@@ -243,6 +250,11 @@ def prepare(
 
 
 def _check_tensor(name, t, dims, dtype, device):
+    # the common case in a few cheap reads: this runs for every tensor of every call
+    if isinstance(t, torch.Tensor) and t.dtype is dtype and t.dim() == dims and t.get_device() == device.index:
+        strides = t.stride()
+        if strides[-1] == 1 and 0 not in strides and t.numel():
+            return
     if not isinstance(t, torch.Tensor):
         _fail(f"{name} must be a tensor")
     if t.dim() != dims:
@@ -263,7 +275,7 @@ def _check_call(q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max
     """The geometry of a call: ``(varlen, batch, heads_q, heads_k, seqlen_q, seqlen_k, dqk, dv)``."""
     if not isinstance(q, torch.Tensor) or q.dtype not in DTYPES:
         _fail(f"q must be a bfloat16 or float16 tensor, got {getattr(q, 'dtype', type(q))}")
-    if not q.is_cuda or q.device.index != torch.cuda.current_device():
+    if q.get_device() != torch.cuda.current_device():
         _fail("the tensors must be on the current GPU")
     device, dtype = q.device, q.dtype
     _cu_seqlens(cu_seqlens_q, cu_seqlens_k, device)
@@ -344,8 +356,8 @@ def _score_mod(score_mod, varlen, hq, tq, cu_seqlens_q, device, *, backward):
         _fail("rel_bias is for varlen calls (its rows are the packed query tokens)")
     if rel.dtype != torch.float32 or rel.dim() != 3 or tuple(rel.shape[:2]) != (tq, hq):
         _fail(f"rel_logits must be a float32 [{tq}, {hq}, RE] tensor")
-    if not rel.is_contiguous() or rel.device != device or not 1 <= rel.shape[2] <= MAX_SEQLEN:
-        _fail(f"rel_logits must be contiguous, on {device}, with 1 <= RE <= {MAX_SEQLEN}")
+    if not rel.is_contiguous() or rel.device != device or not 1 <= rel.shape[2] <= MAX_REL_EXTENT:
+        _fail(f"rel_logits must be contiguous, on {device}, with 1 <= RE <= {MAX_REL_EXTENT}")
     fwd, hook = mods.make_rel_bias_mods(hq, rel.shape[2])
     return fwd, mods.identity_score_mod_bwd, [rel.detach(), cu_seqlens_q], hook, rel
 
