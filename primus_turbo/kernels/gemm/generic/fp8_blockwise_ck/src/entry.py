@@ -58,8 +58,8 @@ def _scale_shapes(m, n, k, layout):
     return {"NT": ((m, kb), (nb, kb)), "NN": ((m, kb), (kb, nb)), "TN": ((kb, m), (kb, n))}[layout]
 
 
-def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
-    """``out`` = the product of the scaled ``op(a)`` and ``op(b)``."""
+def run(a, a_scale_inv, b, b_scale_inv, out, *, layout, trans_c=False):
+    """``out`` = the product of the scaled ``op(a)`` and ``op(b)``, transposed for ``trans_c``."""
     m, n, k = _common(a, b, out, (a_scale_inv, b_scale_inv), layout, {torch.bfloat16, torch.float16})
     if a.dtype != b.dtype:
         raise ValueError(
@@ -71,11 +71,16 @@ def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
             raise ValueError(
                 f"{name} is a float32 tensor of block scales {list(want)}, not {scale.dtype} {tuple(scale.shape)}"
             )
-    want = (m, n)
+    want = (n, m) if trans_c else (m, n)
     if tuple(out.shape) != want:
         raise ValueError(f"out is {list(want)}, not {list(out.shape)}")
     trans_a, trans_b = _TRANS[layout]
     lhs, rhs, lhs_scale, rhs_scale, trans_lhs, trans_rhs = a, b, a_scale_inv, b_scale_inv, trans_a, trans_b
+    # (a.T b).T = b.T a, with a scale per block of k on both sides; NT and NN would pair the 128 x 128 blocks of b with
+    # the rows of out, so their product is transposed instead
+    exchanged = trans_c and layout == "TN"
+    if exchanged:
+        lhs, rhs, lhs_scale, rhs_scale = b, a, b_scale_inv, a_scale_inv
     product = torch.ops.primus_turbo_cpp_extension.ck_gemm_fp8(
         lhs,
         rhs,
@@ -87,4 +92,4 @@ def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
         "BLOCKWISE",
         _TILE[_arch(a.device.index)],
     )
-    out.copy_(product)
+    out.copy_(product.T if trans_c and not exchanged else product)

@@ -24,7 +24,8 @@ from primus_turbo import kernels  # noqa: E402
 from primus_turbo.dispatch.gemm.contracts import gemm_fp8_tensorwise as harness  # noqa: E402
 
 CELL = kernels.by_id("gemm/generic/fp8_tensorwise_ck")
-if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in CELL.archs:
+ARCH = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+if ARCH not in CELL.archs:
     pytest.skip(f"this Cell is for {CELL.archs}", allow_module_level=True)
 if kernels.missing(CELL):
     pytest.skip(f"this installation has no {kernels.missing(CELL)}", allow_module_level=True)
@@ -42,9 +43,18 @@ def _entry(layout):
     return entry
 
 
-def _accepted(shape, layout, precision, form=None):
-    request = kernels.request(CELL, dict(zip(("m", "n", "k"), shape)), layout, precision, True, form or {})
+def _accepted(shape, layout, precision, form=None, arch=ARCH):
+    request = kernels.request(
+        CELL, dict(zip(("m", "n", "k"), shape)), layout, precision, True, form or {}, arch
+    )
     return kernels.accepts(CELL, request)
+
+
+@pytest.mark.parametrize("precision", ("fp8_e5m2xe4m3", "fp8_e4m3xe5m2"))
+def test_two_formats_on_gfx950_only(precision):
+    assert _accepted((256, 512, 1024), "NT", precision, arch="gfx950")
+    assert not _accepted((256, 512, 1024), "NT", precision, arch="gfx942")
+    assert not _accepted((256, 512, 1024), "NT", precision, arch=None)
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)

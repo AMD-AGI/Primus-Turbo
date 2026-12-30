@@ -315,10 +315,11 @@ The entries after this section are of `main`; the operators of the branch are in
   and CK backends of `turbo.ops.gemm_fp8` run Cells only, by default these (`policies`: `library_cells(ck=...)`);
   `GEMMFP8HipBLASLtBackend`, `GEMMFP8CKBackend`, `kernels/gemm/libraries/ck.py` and the FP8 lines of
   `libraries.COMPUTES` are gone. Behaviour: their kernel IDs are the Cells' (no more `legacy/hipblaslt`, `legacy/ck`
-  for dense FP8); CK no longer takes a non-contiguous call, nor one of two FP8 formats (it computed them wrong:
-  blockwise always, tensorwise and rowwise at k = 64 on gfx942) or a blockwise `trans_c` (exchanging the operands
-  paired the 128x128 scale blocks of b with the rows of the output); hipBLASLt or Triton takes those; a CK call writes
-  into `out` with one more copy.
+  for dense FP8); CK no longer takes a non-contiguous call, nor operands of two FP8 formats, except tensorwise on
+  gfx950 (it computed them wrong: blockwise always, tensorwise and rowwise at k = 64 on gfx942); hipBLASLt or Triton
+  takes those. A blockwise `trans_c` exchanges the operands in TN only; in NT and NN, where that paired the 128x128 scale
+  blocks of b with the rows of the output, the product is transposed into `out`. A CK call writes into `out` with one
+  more copy.
 - The grouped GEMM's bf16 / fp16 libraries are Cells too: `grouped_gemm/generic/bf16_grouped_m_ck` and
   `bf16_variable_k_ck` (gfx942, gfx950; `cap_cu`; `requires: [ck]`), `bf16_grouped_m_hipblaslt` and
   `bf16_variable_k_hipblaslt` (gfx942, gfx950, gfx1250; the variable-K one adds into `out`, writes fp32 and takes

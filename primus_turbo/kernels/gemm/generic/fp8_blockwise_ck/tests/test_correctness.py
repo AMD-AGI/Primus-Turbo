@@ -30,7 +30,7 @@ if kernels.missing(CELL):
     pytest.skip(f"this installation has no {kernels.missing(CELL)}", allow_module_level=True)
 
 LAYOUTS = ("NT", "NN", "TN")
-FORMS = [{"out": "bf16"}, {"out": "fp16"}]
+FORMS = [{"out": out, "trans_c": trans_c} for trans_c in (False, True) for out in ("bf16", "fp16")]
 
 
 def _name(shape):

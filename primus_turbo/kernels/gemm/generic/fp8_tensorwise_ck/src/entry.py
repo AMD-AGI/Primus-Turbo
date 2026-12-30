@@ -54,9 +54,10 @@ def _arch(index):
 def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
     """``out`` = the product of the scaled ``op(a)`` and ``op(b)``."""
     m, n, k = _common(a, b, out, (a_scale_inv, b_scale_inv), layout, {torch.bfloat16, torch.float16})
-    if a.dtype != b.dtype:
+    arch = _arch(a.device.index)
+    if a.dtype != b.dtype and arch != "gfx950":
         raise ValueError(
-            f"a and b are of one FP8 format, not {a.dtype} and {b.dtype}: CK computes one of each wrong"
+            f"a and b are of one FP8 format on {arch}, not {a.dtype} and {b.dtype}: CK computes one of each wrong"
         )
     for name, scale in (("a_scale_inv", a_scale_inv), ("b_scale_inv", b_scale_inv)):
         if scale.dtype != torch.float32 or scale.numel() != 1:
@@ -75,6 +76,6 @@ def run(a, a_scale_inv, b, b_scale_inv, out, *, layout):
         trans_rhs,
         out.dtype,
         "TENSORWISE",
-        tile(_arch(a.device.index), n, k),
+        tile(arch, n, k),
     )
     out.copy_(product)
