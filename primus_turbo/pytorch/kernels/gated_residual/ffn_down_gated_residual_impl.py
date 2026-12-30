@@ -239,6 +239,7 @@ def _backward_fp8_impl(g, a, weight, bias, gate, fwd_dtype, bwd_dtype, default_b
     from primus_turbo.pytorch.core.low_precision import ScalingGranularity
     from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import gemm_fp8_impl
     from primus_turbo.pytorch.kernels.gemm.linear_fp8_impl import (
+        _transposed,
         linear_fp8_cast,
         linear_fp8_use_nt_layout_in_bwd,
     )
@@ -302,7 +303,7 @@ def _backward_fp8_impl(g, a, weight, bias, gate, fwd_dtype, bwd_dtype, default_b
         dy8, dy_scale_inv = linear_fp8_cast(dy, bwd_dtype, None)
         w8, w_scale_inv = linear_fp8_cast(weight, fwd_dtype, None)
         # NT: [B * S, D] @ ([F, D])^T against the transposed FP8 weight; NN: [B * S, D] @ [D, F]
-        w_op = w8.t().contiguous() if nt else w8
+        w_op = _transposed(w8, plain_ops=False) if nt else w8
         da = gemm_fp8_impl(dy8, dy_scale_inv, False, w_op, w_scale_inv, nt, a.dtype, False, **opts)
         da = da.reshape(a.shape)
     db_out = db.to(bias.dtype) if bias is not None else None

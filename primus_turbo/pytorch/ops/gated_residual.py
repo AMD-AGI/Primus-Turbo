@@ -80,6 +80,10 @@ def ffn_down_gated_residual(
     FP8 products P_b = g_b^T a_b, so dW is computed from g in FP8 rather than from gate * g as in the unfused block,
     and dgate carries the FP8 cast of g, which the unfused block's dgate (from the bf16 g and y) does not.
 
+    The FP8 mode is meant for a selective activation-checkpoint policy that keeps its output
+    (``FFN_DOWN_GATED_RESIDUAL_KEPT_OPS``). Without checkpointing it holds less memory between the forward and the
+    backward (no FFN-down output), but the unfused FP8 block (``linear_fp8`` and the gated residual) can be faster.
+
     The FP8 backward runs only what the needed gradients ask for: the per-batch products and their reduce when the
     weight or the gate needs a gradient, the input-gradient GEMM when ``a`` does."""
     fp8 = config is not None
