@@ -151,10 +151,11 @@ TUNER = Op("grouped_gemm_fp8_tensorwise_variable_k", off="first_valid")
 RACE = Race.interleaved(5, 80, warmup=250, margin=RACE_MARGIN, compare="worst", check="match")
 
 
-def splits(out_fp16, out_fp32):
-    """Whether the 4-wave kernel may cut deep groups into pieces: for an fp16 or fp32 out, whose partials keep enough
-    bits through their second rounding; not for a bfloat16 one."""
-    return out_fp16 or out_fp32
+def splits(out_fp16, out_fp32, n):
+    """Whether the 4-wave kernel may cut deep groups into pieces: for an fp32 out, and for an fp16 one whose rows the
+    fold can read 16 bytes at once (n a multiple of 8; else that kernel does not build and the masked one, which
+    stores such rows wrong, would run); never for a bfloat16 out, which the split computes wrong."""
+    return out_fp32 or (out_fp16 and n % 8 == 0)
 
 
 def balanced_groups(m_total, G, device):
@@ -178,11 +179,12 @@ def pick(
     Two stages: the reference is the first candidate that builds and stays finite (the first 4-wave one, then
     masked), then every 4-wave candidate that matches it is timed against it. i64 shapes take masked as reference.
 
-    A bfloat16 out is never split (``splits``): a piece of a cut group banks its partial in out's dtype and the fold
-    rounds the sum again, which in bfloat16 misses the contract's bound (main splits it all the same)."""
+    Deep groups are cut only where ``splits`` says so; main also cuts them for a bfloat16 out, where the result misses
+    the contract's bound by up to 0.075 of the group's rms, and for an fp16 out with n % 8 != 0, where the 4-wave
+    kernel does not build and the masked one stores rows wrong."""
     ncu = torch.cuda.get_device_properties(args[0].device).multi_processor_count
     wave4 = four_wave_candidates(OUT_M, OUT_N, G, ncu)
-    split_ok = splits(out_fp16, out_fp32)
+    split_ok = splits(out_fp16, out_fp32, OUT_N)
 
     def four_wave(gm, gn, xcd, aff, half, split, beta=False):
         return compile_grouped_tn_wgrad_4wave(

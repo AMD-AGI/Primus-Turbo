@@ -26,9 +26,16 @@ def fits(m: int, n: int, k: int, out_bytes: int) -> bool:
     return m % ROW_ALIGN == 0 and n % ROW_ALIGN == 0 and k < LIMIT and m * n * out_bytes < LIMIT
 
 
+def masked_fits(n: int, out: str, write: str) -> bool:
+    """Whether the masked kernel computes a call right: it stores out through LDS 16 bytes of a row at once (rows of
+    out 16-byte aligned), in bfloat16 or float16 only, and rounds the product before an addition, which a bfloat16
+    out does not take within the bound of the contract."""
+    return n % 8 == 0 and out != "fp32" and not (out == "bf16" and write == "add")
+
+
 def supports(request) -> bool:
     m, n, k, out = request["m"], request["n"], request["k"], request["out"]
     if not request["contiguous"] or not fits(m, n, k, _BYTES[out]):
         return False
-    # An fp32 out is stored by the 4-wave kernel only.
-    return out != "fp32" or not wide(m, n, k)
+    # Shapes that need 64-bit addresses run on the masked kernel only.
+    return not wide(m, n, k) or masked_fits(n, out, request["write"])

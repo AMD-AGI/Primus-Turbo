@@ -119,30 +119,58 @@ def test_every_configuration(dims, cfg, monkeypatch):
 
 
 def test_the_masked_kernel(monkeypatch):
-    """The fallback, where the first 4-wave configuration does not build: bfloat16 and float16 only."""
+    """The fallback, where the first 4-wave configuration does not build: n a multiple of 8, bfloat16 or float16, and
+    no addition into bfloat16 (it rounds the product first); the rest is refused, writing nothing."""
     monkeypatch.setattr(config, "four_wave_candidates", lambda *a, **k: (("does not build",),))
     runtime.clear()
     try:
         for dims in ((5, 1000, 776, 3000), (8, 2048, 1024, 4096)):
-            for form in ({}, {"out": "fp16"}, {"write": "add"}, {"write": "add", "out": "fp16"}):
+            for form in ({}, {"out": "fp16"}, {"write": "add", "out": "fp16"}):
                 assert_right(run, dims, form=form)
-        a, sa, b, sb, offs, lens = inputs((5, 1000, 776, 3000))
-        out = torch.full((5, 1000, 776), 7.0, dtype=torch.float32, device="cuda")
-        with pytest.raises(ValueError, match="4-wave"):
-            run(a, sa, b, sb, offs, lens, out)
-        torch.cuda.synchronize()
-        assert (out == 7.0).all()
+        for dims, dtype, write in (
+            ((5, 1000, 776, 3000), torch.float32, "overwrite"),
+            ((5, 1000, 776, 3000), BF16, "add"),
+            ((5, 1000, 772, 3000), BF16, "overwrite"),
+        ):
+            a, sa, b, sb, offs, lens = inputs(dims)
+            out = torch.full(dims[:3], 7.0, dtype=dtype, device="cuda")
+            with pytest.raises(ValueError, match="masked"):
+                run(a, sa, b, sb, offs, lens, out, write=write)
+            torch.cuda.synchronize()
+            assert (out == 7.0).all()
     finally:
         runtime.clear()
 
 
 def test_64_bit_addresses():
-    """m * k past 2^32: the masked kernel with 64-bit addresses for every load; an fp32 out is refused."""
+    """m * k past 2^32: the masked kernel with 64-bit addresses for every load; what it cannot store is refused."""
     assert_right(run, (2, 4096, 256, 1 << 20))
     assert_right(run, (2, 4096, 256, 1 << 20), form={"write": "add", "out": "fp16"})
     cell = kernels.by_id(KERNEL_ID)
-    request = kernels.request(cell, _shape((2, 4096, 256, 1 << 20)), "TN", form={"out": "fp32"})
-    assert not kernels.accepts(cell, request)
+    for dims, form in (
+        ((2, 4096, 256, 1 << 20), {"out": "fp32"}),
+        ((2, 4096, 256, 1 << 20), {"write": "add"}),
+        ((2, 4096, 252, 1 << 20), {}),
+    ):
+        assert not kernels.accepts(cell, kernels.request(cell, _shape(dims), "TN", form=form)), (dims, form)
+    a, sa, b, sb, offs, lens = inputs((2, 4096, 256, 1 << 20))
+    out = torch.full((2, 4096, 256), 7.0, dtype=BF16, device="cuda")
+    with pytest.raises(ValueError, match="masked"):
+        run(a, sa, b, sb, offs, lens, out, write="add")
+    torch.cuda.synchronize()
+    assert (out == 7.0).all()
+
+
+@pytest.mark.parametrize(
+    "dims,out",
+    [((8, 2048, 7168, 32768), "bf16"), ((32, 2048, 2048, 131072), "bf16"), ((32, 2048, 2044, 8192), "fp16")],
+    ids=str,
+)
+def test_deep_groups_where_main_splits_wrong(dims, out):
+    """A deep group (skewed, single) with a bfloat16 out, and an fp16 out of n % 8 != 0 where the split would leave the
+    masked kernel: computed without the split here, in both forms."""
+    for write in ("overwrite", "add"):
+        assert_right(run, dims, form={"out": out, "write": write})
 
 
 def test_the_race():

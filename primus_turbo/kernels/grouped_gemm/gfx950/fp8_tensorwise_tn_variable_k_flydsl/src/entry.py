@@ -20,11 +20,12 @@ import torch
 
 from . import config
 from .kernel import _wgrad_flag_rows, _wgrad_split_geom
-from .supports import fits, wide
+from .supports import fits, masked_fits, wide
 
 _FP8 = (torch.float8_e4m3fn, torch.float8_e5m2)
 _OUT = (torch.bfloat16, torch.float16, torch.float32)
 _F32, _I64 = torch.float32, torch.int64
+_NAME = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
 _SCALAR = torch.Size([1])
 _NAMES = ("a", "a_scale_inv", "b", "b_scale_inv", "group_offs", "group_lens", "out")
 _raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None) or (
@@ -144,8 +145,12 @@ def run(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens, out, *, write="o
     accumulate = write == "add"
     out_fp32 = out.dtype == torch.float32
     i64 = wide(m, n, k)
-    if out_fp32 and i64:
-        raise ValueError("an fp32 out runs on the 4-wave kernel only, for m * k and n * k below 2^32")
+    name = _NAME[out.dtype]
+    if i64 and not masked_fits(n, name, write):
+        raise ValueError(
+            f"m * k or n * k reach 2^32 bytes: only the masked kernel runs, which takes n a multiple of 8, bf16 or fp16 "
+            f"and no add into bf16; got n={n}, out {name}, write={write}"
+        )
     if k == 0:
         if not accumulate:
             out.zero_()
@@ -162,7 +167,7 @@ def run(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens, out, *, write="o
         # The kernels read the low words of the int64 offsets and lengths: rows are below 2^31.
         group_offs.view(torch.int32),
         group_lens.view(torch.int32),
-        _workspace(m, n, g, out, dev, stream, config.splits(out.dtype == torch.float16, out_fp32)),
+        _workspace(m, n, g, out, dev, stream, config.splits(out.dtype == torch.float16, out_fp32, n)),
         k,
         stream,
     )
@@ -171,9 +176,10 @@ def run(a, a_scale_inv, b, b_scale_inv, group_offs, group_lens, out, *, write="o
     entry = config.TUNER.entry(
         key, lambda: config.pick(key, *static[:6], args, i64, out_fp32=out_fp32, beta_is_one=accumulate)
     )
-    if out_fp32 and entry.config == config.MASKED:
-        # The masked kernel stores bfloat16 or float16 only.
+    if entry.config == config.MASKED and not masked_fits(n, name, write):
+        # The 4-wave kernel did not build or stay finite for this shape, and the masked one cannot store this call.
         raise ValueError(
-            f"an fp32 out runs on the 4-wave kernel only, which does not build for {(g, m, n, k)}"
+            f"the 4-wave kernel does not run {(g, m, n, k)} and the masked one takes n a multiple of 8, bf16 or "
+            f"fp16 and no add into bf16; got out {name}, write={write}"
         )
     config.TUNER.launch(entry, args)

@@ -13,18 +13,19 @@ contract: >-
   dispatch/grouped_gemm/contracts/grouped_gemm_fp8_tensorwise_variable_k.py: a [k, m] and b [k, n] in FP8 E4M3 or E5M2
   (float8_e4m3fn, float8_e5m2), each its own; float32 scales of one element each; int64 group_offs [g + 1] and
   group_lens [g], which may leave padding rows between the groups (never read); out [g, m, n] bfloat16, float16 or
-  float32, preallocated. Accumulated in fp32, scaled; write="overwrite" replaces every element of out, a group without
-  rows giving zeros; write="add" adds the product to out, rounded once, except where the masked kernel runs, whose
-  staged store rounds the product first. m and n are multiples of 4 (the copies to LDS read each row of a and b from a
-  4-byte aligned offset), any k, a and b at any byte address, one group's out below 2^31 bytes; an fp32 out needs m *
-  k and n * k below 2^32 (the 4-wave kernel, the only one that stores fp32). All tensors are contiguous and on torch's current device; out overlaps no input. The offsets and lengths
-  are read on the GPU and not checked. Enqueued on torch's current stream, not synchronized; for an fp16 or fp32 out a
-  workspace for the partials of deep groups (bands of out's size and their flags) is kept per (m, n, g, out dtype, GPU,
-  stream); a bfloat16 out is computed without cutting deep groups. The
-  first call for a new (m, n, g, formats, out dtype, write) compiles with FlyDSL, which takes seconds, and checks the
-  first 4-wave configuration on balanced synthetic operands of k rows (allocated, about k * (m + n) bytes); where
-  auto-tune is on it races every 4-wave configuration that matches it, timed at the call's write. k may change every
-  call. Raises ValueError, writing nothing, for anything else, and RuntimeError on a GPU that is not gfx950.
+  float32, preallocated. Accumulated in fp32, scaled, rounded once; write="overwrite" replaces every element of out, a
+  group without rows giving zeros; write="add" adds the product to out. m and n are multiples of 4 (the copies to LDS
+  read each row of a and b from a 4-byte aligned offset); any k; a and b at any byte address; one group's out below
+  2^31 bytes. Where m * k or n * k reach 2^32 bytes only the masked kernel runs, which takes n a multiple of 8, a
+  bfloat16 or float16 out, and no write="add" into bfloat16 (it rounds the product before the addition). All tensors
+  are contiguous and on torch's current device; out overlaps no input. The offsets and lengths are read on the GPU and
+  not checked. Enqueued on torch's current stream, not synchronized. Deep groups are cut into pieces for an fp32 out
+  and for an fp16 out with n a multiple of 8, never for a bfloat16 out; where they may be, a workspace for the
+  partials (bands of out's size and their flags) is kept per (m, n, g, out dtype, GPU, stream). The first call for a
+  new (m, n, g, formats, out dtype, write) compiles with FlyDSL, which takes seconds, and checks the first 4-wave
+  configuration on balanced synthetic operands of k rows (allocated, about k * (m + n) bytes); where auto-tune is on
+  it races every 4-wave configuration that matches it, timed at the call's write. k may change every call. Raises
+  ValueError, writing nothing, for anything else, and RuntimeError on a GPU that is not gfx950.
 entry: src/entry.py:run
 takes:
   write: [overwrite, add]
@@ -62,13 +63,14 @@ provenance:
     rows from group_offs[g] to group_offs[g + 1] and ignores group_lens, so padding rows between groups enter the
     product; here every kernel reads the end of group g as group_offs[g] + group_lens[g] (the tile bounds, the
     longest-first order, the pieces of a cut group, the fold and the zero fill). Without that fix the kernels compiled
-    to the same machine code as main's. For a bfloat16 out the deep-K split is off (main's partials, banked in
-    bfloat16 and rounded again by the fold, miss the contract's elementwise bound on hundreds of elements of a deep
-    group). src/config.py is its pick (_wgrad_4wave_cands, _pick_wgrad, the masked
+    to the same machine code as main's. The deep-K split is off for a bfloat16 out (main's result there misses the
+    contract's bound on hundreds of elements of a deep group, by up to 0.075 of its rms) and for an fp16 out with n % 8
+    != 0 (main's 4-wave kernel does not build there and its masked fallback stores the rows wrong). src/config.py is its pick (_wgrad_4wave_cands, _pick_wgrad, the masked
     fallback); src/helpers.py is what they use of gemm_helper_stock.py, unchanged. src/entry.py is the host wrapper
-    of grouped_gemm_fp8_variable_k_tensorwise_flydsl_kernel with a given out, ValueError for every refusal (an fp32
-    out where the masked kernel would store bfloat16 into it, as main does), the workspace kept per stream, and the
-    launches kept per GPU
+    of grouped_gemm_fp8_variable_k_tensorwise_flydsl_kernel with a given out, ValueError for every refusal (among
+    them what main computes wrong: rows off 4-byte alignment, strided operands, and the masked kernel's calls it
+    cannot store: an fp32 out, into which main's stores bfloat16, n % 8 != 0, an addition into bfloat16), the workspace
+    kept per stream, and the launches kept per GPU
   license: Apache-2.0
   license_file: LICENSE
   acknowledgement: >-
