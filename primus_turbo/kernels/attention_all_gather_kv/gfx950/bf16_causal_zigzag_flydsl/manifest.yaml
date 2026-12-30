@@ -19,7 +19,7 @@ contract: >-
   head: q / out / dout / dq [2c, b, hq, d], k / v / dk / dv [2c, b, hk, d], sbhd, contiguous bfloat16;
   lse fp32 [2, b * c, hq] (natural log, first chunk then second); saved K / V [(2 * ranks - 2 - r) * c
   + 2c, b, hk, d]. dk / dv are this rank's, every rank's contributions summed. Causal, softmax scale d
-  ** -0.5. c a multiple of 128, at least 256; (hq, hk, d) one of (32, 4, 128), (32, 8, 128), (64, 8,
+  ** -0.5. c a multiple of 128 (of 256 with d 64), at least 256; (hq, hk, d) one of (32, 4, 128), (32, 8, 128), (64, 8,
   64); b 1 or 2; s = 2 * ranks * c at most 32768. The context counts calls on the host (they pick its
   double-buffered banks): no graph capture. The kernels wait on the peers' kernels: collectives of the
   same processes must use other hardware queues (GPU_MAX_HW_QUEUES >= 8). The first call of a shape

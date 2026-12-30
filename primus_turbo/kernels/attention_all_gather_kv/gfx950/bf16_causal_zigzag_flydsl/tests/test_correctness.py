@@ -131,6 +131,7 @@ def run_refusals(entry, ctx, n):
     failures += _expect_refused("chunks of 320", lambda: entry.forward(t(640, 32), t(640, 8), t(640, 8), ctx=ctx))
     failures += _expect_refused("heads outside the claim", lambda: entry.forward(t(2 * c, 16), k, k, ctx=ctx))
     failures += _expect_refused("an odd group ratio", lambda: entry.forward(q, t(2 * c, 32), t(2 * c, 32), ctx=ctx))
+    failures += _expect_refused("chunks of 384 with head dim 64", lambda: entry.forward(t(768, 64, 64), t(768, 8, 64), t(768, 8, 64), ctx=ctx, save=False))
     failures += _expect_refused("head dim 96", lambda: entry.forward(t(2 * c, 32, 96), t(2 * c, 8, 96), t(2 * c, 8, 96), ctx=ctx))
     failures += _expect_refused("batch 3", lambda: entry.forward(torch.zeros(2 * c, 3, 32, 128, device=dev, dtype=torch.bfloat16), torch.zeros(2 * c, 3, 8, 128, device=dev, dtype=torch.bfloat16), torch.zeros(2 * c, 3, 8, 128, device=dev, dtype=torch.bfloat16), ctx=ctx))
     failures += _expect_refused("a sequence above 32768", lambda: entry.forward(t(32768 // n + 256, 32), t(32768 // n + 256, 8), t(32768 // n + 256, 8), ctx=ctx))
@@ -153,7 +154,7 @@ def run_suite(quick):
     n = dist.get_world_size()
     # (global sequence, batch, heads): the smallest chunk (256), one that is not a multiple of 256, main's
     # quick case for every head layout, batch 2, and the longest sequence
-    cases = [(2 * n * 256, 1, "llama3_8b"), (2 * n * 384, 1, "gpt_oss_120b")]
+    cases = [(2 * n * 256, 1, "llama3_8b"), (2 * n * 384, 1, "qwen3_30b_a3b"), (2 * n * 768, 1, "gpt_oss_120b")]
     cases += [(4096, 1, h) for h in HEADS]
     if not quick:
         cases += [(4096, 2, "qwen3_30b_a3b"), (32768, 1, "llama3_8b")]

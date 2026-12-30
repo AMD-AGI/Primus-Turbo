@@ -240,6 +240,9 @@ def _geometry(q, k, v, ctx):
         _fail(f"batch {B} is outside [1, {MAX_BATCH}]")
     if c % 128 or c < 256 or 2 * n * c > MAX_SEQLEN:
         _fail(f"chunks of {c} tokens: a multiple of 128, at least 256, the sequence at most {MAX_SEQLEN}")
+    if D == 64 and c % 256:
+        # the backward's plan for head dim 64 takes key blocks of 256 (main's supported() turns the rest down)
+        _fail(f"chunks of {c} tokens with head dim 64: a multiple of 256")
     if context_bytes(n, c, B, Hk, D) > ctx.nbytes:
         _fail(f"the context holds {ctx.nbytes} bytes, this call needs {context_bytes(n, c, B, Hk, D)}")
     return n, ctx.r, c, B, Hq, Hk, D
