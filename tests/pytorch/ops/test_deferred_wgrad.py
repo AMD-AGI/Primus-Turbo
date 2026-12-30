@@ -479,6 +479,39 @@ def test_push_on_engine_thread_compute_on_main():
     assert _same_bits(box[0], i_dw)
 
 
+def test_compute_in_a_fresh_thread_runs_on_the_backward_device():
+    """A new thread starts on device 0. compute() must still run the dW GEMM, and the stream wait, on the device the
+    backward ran on; run on device 0 with the operands on device 1 the GEMM faults or returns dW on the wrong device."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs 2 GPUs")
+    case = CASES["bf16"]
+    dev = torch.device("cuda", 1)
+    with torch.cuda.device(dev):
+        a0, w0, g = (t.to(dev) for t in make_inputs(256, 512, 384, torch.bfloat16, seed=43))
+        _, _, i_dw, _ = _immediate(case, a0, w0, g, "fresh", 0x7D)
+        sink = ListSink()
+        case.call(a0.clone().requires_grad_(True), torch.nn.Parameter(w0.clone()), sink).backward(g)
+    task = sink.tasks[0]
+    assert task._stream.device == dev
+    box, errors = [], []
+
+    def work():
+        assert torch.cuda.current_device() == 0  # what the test is about
+        try:
+            box.append(task.compute()[0])
+        except BaseException as exc:  # noqa: BLE001  (re-raised below, in the test thread)
+            errors.append(exc)
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join()
+    if errors:
+        raise errors[0]
+    torch.cuda.synchronize(dev)
+    assert box[0].device == dev
+    assert _same_bits(box[0], i_dw)
+
+
 @pytest.mark.parametrize("case_name", ["bf16", "mxfp8"])
 def test_compute_on_other_stream_waits_for_push_stream(case_name):
     case = CASES[case_name]
