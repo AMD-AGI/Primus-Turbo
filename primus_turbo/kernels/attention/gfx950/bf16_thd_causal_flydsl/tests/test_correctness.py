@@ -57,7 +57,7 @@ def reference(q, k, v, dout, window_left=-1, sink=None):
         torch.zeros(B, Sk, Hk, D, **f32),
         torch.zeros(B, Sk, Hk, D, **f32),
     )
-    dsink = torch.zeros(Hq, **f32)
+    dsink, dsink_scale = torch.zeros(Hq, **f32), torch.zeros(Hq, **f32)
     chunk = max(1, min(Hq, (1 << 28) // (Sq * Sk)))
     for b in range(B):
         for h0 in range(0, Hq, chunk):
@@ -88,8 +88,13 @@ def reference(q, k, v, dout, window_left=-1, sink=None):
                 dk[b, :, h // G] += dkh[:, n]
                 dv[b, :, h // G] += dvh[:, n]
             if sink is not None:
-                dsink[hs] -= (torch.exp(sink[hs].float().view(-1, 1, 1) - row_lse) * delta).sum(dim=(1, 2))
-    return dict(out=out, lse=lse, dq=dq, dk=dk, dv=dv, dsink=dsink if sink is not None else None)
+                terms = torch.exp(sink[hs].float().view(-1, 1, 1) - row_lse) * delta
+                dsink[hs] -= terms.sum(dim=(1, 2))
+                dsink_scale[hs] += terms.abs().sum(dim=(1, 2))
+    has_sink = sink is not None
+    return dict(
+        out=out, lse=lse, dq=dq, dk=dk, dv=dv, dsink=dsink if has_sink else None, dsink_scale=dsink_scale
+    )
 
 
 # -- tolerances ------------------------------------------------------------------------------------
@@ -99,12 +104,22 @@ def reference(q, k, v, dout, window_left=-1, sink=None):
 # norm), so a block that is wrong or missing shows even in a large tensor; the median keeps rows whose
 # reference is near zero (dq of a query that sees few keys) from failing on rounding alone. The kernels round
 # operands and results to bf16 (2**-8 relative). Measured on gfx950 over the cases below: whole-tensor errors
-# under 4e-3 for out and 6e-3 for the gradients, row ratios under 0.03; a lost band or a wrong mask costs a
-# row its whole value (ratio 1) or, spread over a block, 0.1 and more.
-REL = {"out": 1e-2, "dq": 1.5e-2, "dk": 1.5e-2, "dv": 1.5e-2, "dsink": 3e-2}
+# under 3e-3 for out and 5.1e-3 for the gradients, row ratios under 0.045 for dq and 0.011 for out, dk and dv;
+# a lost band or a wrong mask costs a row its whole value (ratio 1) or, spread over a block, 0.1 and more.
+# dsink[h] = -sum_i exp(sink_h - lse_i) * delta_i is a sum of terms of both signs, so it is held to its terms:
+# |x - ref| <= DSINK * sum_i |term_i| per head (delta is formed from the bf16 out: 2**-8 relative per term).
+REL = {"out": 1e-2, "dq": 1.5e-2, "dk": 1.5e-2, "dv": 1.5e-2}
+DSINK = 1e-2
 ROW = 0.06
 FLOOR = 1e-4
 LSE_ATOL = 2e-2  # natural log; the bf16-rounded scores move it by about 1e-3 of its value
+
+
+def _check_dsink(x, ref, scale):
+    err = (x.float() - ref).abs()
+    bound = DSINK * scale + FLOOR
+    print(f"METRIC dsink terms={(err / scale.clamp_min(FLOOR)).max().item():.3e}")
+    assert (err <= bound).all(), f"dsink: errors {err.tolist()} above {bound.tolist()}"
 
 
 def _check_close(name, x, ref):
@@ -113,8 +128,6 @@ def _check_close(name, x, ref):
     err = (x - ref).norm().item()
     bound = REL[name] * ref.norm().item() + FLOOR * math.sqrt(ref.numel())
     assert err <= bound, f"{name}: |x - ref| = {err:.4g} > {bound:.4g} (|ref| = {ref.norm().item():.4g})"
-    if name == "dsink":
-        return
     rows, ref_rows = x.reshape(-1, x.shape[-1]), ref.reshape(-1, ref.shape[-1])
     row_err = (rows - ref_rows).norm(dim=-1)
     ref_norm = ref_rows.norm(dim=-1)
@@ -151,7 +164,7 @@ def _run(q, k, v, dout, window_left=-1, sink=None, deterministic=False):
     sk, hk = k.shape[1], k.shape[2]
     ws = (window_left, 0) if window_left >= 0 else (-1, -1)
     qt, kt, vt = _packed(q), _packed(k), _packed(v)
-    cq, ck = _cu(b, sq), _cu(b, sk)
+    cq, ck = _cu(b, sq, q.device), _cu(b, sk, q.device)
     out, lse = fwd(qt, kt, vt, cq, ck, sq, sk, causal=True, window_size=ws, return_lse=True, sink=sink)
     grads = bwd(
         _packed(dout),
@@ -210,13 +223,16 @@ CASES = [
     (2, 1024, 1024, 8, 8, 128, -1, False, False),
     (2, 1024, 1024, 8, 1, 64, -1, False, False),
     (2, 8192, 8192, 16, 2, 128, -1, False, False),
-    # left windows: the narrowest, off the tile grid, one that covers everything, and on rectangular shapes
+    # left windows: the narrowest, off the tile grid, ones that cover everything (any sk - sq), and on rectangular
+    # shapes (sk - sq a multiple of 64)
     (1, 1024, 1024, 4, 1, 64, 64, False, False),
     (1, 1024, 1024, 4, 1, 128, 64, False, False),
     (1, 1000, 1000, 4, 2, 128, 100, False, False),
     (1, 1000, 1000, 4, 2, 128, 100, False, True),
-    (2, 777, 1500, 4, 2, 64, 200, True, False),
-    (2, 1001, 1003, 4, 4, 128, 128, False, False),
+    (2, 777, 1481, 4, 2, 64, 200, True, False),
+    (1, 999, 1127, 4, 2, 64, 300, True, True),
+    (2, 1001, 1065, 4, 4, 128, 128, False, False),
+    (1, 1000, 1002, 4, 4, 128, 1001, False, False),
     (1, 1024, 1024, 4, 4, 128, 1023, False, False),
     (1, 1024, 1024, 4, 4, 128, 5000, True, True),
     (1, 4096, 4096, 8, 1, 128, 4032, False, False),
@@ -242,12 +258,14 @@ def test_matches_the_reference(case):
     got = _run(q, k, v, dout, window_left, sink, deterministic)
     ref = reference(q, k, v, dout, window_left, sink)
     assert (got["lse"] - ref["lse"]).abs().max().item() <= LSE_ATOL
-    for name in ("out", "dq", "dk", "dv") + (("dsink",) if has_sink else ()):
+    for name in ("out", "dq", "dk", "dv"):
         _check_close(name, got[name], ref[name])
+    if has_sink:
+        _check_dsink(got["dsink"], ref["dsink"], ref["dsink_scale"])
 
 
 def test_deterministic_is_reproducible_and_fwd_returns_out_alone():
-    q, k, v, dout, sink = _inputs(2, 1001, 1003, 8, 2, 128, True, seed=5)
+    q, k, v, dout, sink = _inputs(2, 1001, 1065, 8, 2, 128, True, seed=5)
     first = _run(q, k, v, dout, 128, sink, deterministic=True)
     again = _run(q, k, v, dout, 128, sink, deterministic=True)
     for name in ("out", "lse", "dq", "dk", "dv", "dsink"):
@@ -257,9 +275,9 @@ def test_deterministic_is_reproducible_and_fwd_returns_out_alone():
         _packed(k),
         _packed(v),
         _cu(2, 1001),
-        _cu(2, 1003),
+        _cu(2, 1065),
         1001,
-        1003,
+        1065,
         window_size=(128, 0),
         sink=sink,
     )
@@ -280,15 +298,20 @@ def test_on_another_stream():
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
-def test_operands_on_a_gpu_that_is_not_current():
+def test_operands_on_a_gpu_that_is_not_current_and_one_gpu_per_process():
+    """The operands' GPU is made current for the call; a call on another GPU than the process's first is
+    refused (its compiled kernels cannot launch there), launching nothing."""
     q, k, v, dout, sink = _inputs(1, 600, 600, 4, 2, 128, True, seed=13)
-    want = _run(q, k, v, dout, -1, sink, deterministic=True)
-    other = torch.device("cuda", 1)
-    with torch.cuda.device(0):
-        got = _run(*(t.to(other) for t in (q, k, v, dout)), -1, sink.to(other), deterministic=True)
-    torch.cuda.synchronize(other)
+    want = _run(q, k, v, dout, -1, sink, deterministic=True)  # cuda:0, the process's GPU from here on
+    with torch.cuda.device(1):
+        got = _run(q, k, v, dout, -1, sink, deterministic=True)
+    torch.cuda.synchronize(0)
     for name in ("out", "lse", "dq", "dk", "dv", "dsink"):
-        assert got[name].device == other and torch.equal(want[name].cpu(), got[name].cpu()), name
+        assert torch.equal(want[name], got[name]), name
+    other = torch.device("cuda", 1)
+    with pytest.raises(ValueError, match="one GPU per process"):
+        _run(*(t.to(other) for t in (q, k, v, dout)), -1, sink.to(other), deterministic=True)
+    torch.cuda.synchronize(other)
 
 
 def _thd_operands(sq=128, sk=128, b=2, hq=4, hk=2, d=128, dtype=torch.bfloat16, device="cuda"):
@@ -319,6 +342,7 @@ def test_fwd_refuses_what_is_outside_the_contract():
         "causal=False": dict(args=(q, k, v, cq, ck, sq, sk), kw=dict(causal=False)),
         "a right window": dict(args=(q, k, v, cq, ck, sq, sk), kw=dict(window_size=(-1, 16))),
         "a left window of 63": dict(args=(q, k, v, cq, ck, sq, sk), kw=dict(window_size=(63, 0))),
+        "a window with sk - sq = 2": dict(args=_thd_operands(sq=126, sk=128), kw=dict(window_size=(64, 0))),
         "another softmax_scale": dict(args=(q, k, v, cq, ck, sq, sk), kw=dict(softmax_scale=0.1)),
         "a sink of another length": dict(
             args=(q, k, v, cq, ck, sq, sk), kw=dict(sink=torch.zeros(3, device="cuda"))

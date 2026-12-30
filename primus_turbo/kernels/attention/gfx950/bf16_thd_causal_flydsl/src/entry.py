@@ -33,6 +33,10 @@ HEAD_DIMS = (64, 128)
 # Narrowest left window the backward is correct on (main's _MIN_FLYDSL_WINDOW): below one 64-row q block a
 # band is narrower than the block and the dQ reduce sums workspace the body never wrote.
 MIN_WINDOW = 64
+# main's windowed backward returns a NaN or irreproducible dQ when the causal offset sk - sq is off the 64-row
+# grid (measured on gfx950 at offsets 1, 2, 66 and 500; main's own test notes it as a known issue). A window
+# is taken only on that grid, unless it covers every key (then the backward runs as full causal).
+WINDOW_OFFSET_MULTIPLE = 64
 # The claimed ranges (manifest ``shapes``); the entry refuses calls outside them.
 MAX_BATCH = 16
 MAX_SEQ = 16384
@@ -60,6 +64,15 @@ def _window_left(window_size):
     if 0 <= wl < MIN_WINDOW:
         raise ValueError(f"a left window must be at least {MIN_WINDOW} keys wide, got {wl}")
     return wl if wl >= 0 else -1
+
+
+def _check_window_offset(window_left, sq, skv):
+    """ValueError for a left window that the backward computes wrong: see WINDOW_OFFSET_MULTIPLE."""
+    if 0 <= window_left < skv - 1 and (skv - sq) % WINDOW_OFFSET_MULTIPLE:
+        raise ValueError(
+            f"a left window needs sk - sq to be a multiple of {WINDOW_OFFSET_MULTIPLE} (got sq={sq}, sk={skv}): "
+            "the backward's dQ is wrong off that grid"
+        )
 
 
 def _check_scale(softmax_scale, d):
@@ -178,6 +191,26 @@ def _fwd_module(Hq, Hkv, D, causal, cross_seqlen, emit_lse, window_left, sbhd=Fa
     )
 
 
+# The GPU of this process's compiled kernels. The launchers here and FlyDSL's own JIT cache key compiled code
+# by shape, not by device, and a kernel loaded on one GPU does not launch on another: in main a forward compiled on
+# one GPU and then called on a second fails to launch there (FlyDSL prints hipErrorInvalidDevice, the call returns
+# an unwritten output, and the next torch call raises). So every call of a process runs on the GPU of its first.
+_PROCESS_GPU = None
+
+
+def _pin_gpu(device):
+    """ValueError when ``device`` is not the GPU of the process's first call; records it on the first."""
+    global _PROCESS_GPU
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if _PROCESS_GPU is None:
+        _PROCESS_GPU = index
+    elif index != _PROCESS_GPU:
+        raise ValueError(
+            f"this process runs these kernels on cuda:{_PROCESS_GPU} (its first call); a call on cuda:{index} "
+            "cannot launch the code compiled there: one GPU per process"
+        )
+
+
 _CURRENT_STREAMS = {}
 
 
@@ -216,8 +249,10 @@ def fwd(
     if causal is not True:
         raise ValueError("only bottom-right causal attention (causal=True)")
     window_left = _window_left(window_size)
+    _check_window_offset(window_left, sq, skv)
     _check_scale(softmax_scale, d)
     sink = _check_sink(sink, hq, q.device)
+    _pin_gpu(q.device)
     with torch.cuda.device(q.device):
         # Grid tiles by the max per-segment length; equal-length is max_seqlen == per-seg length.
         mod = _fwd_module(
@@ -270,6 +305,7 @@ def bwd(
     if causal is not True:
         raise ValueError("only bottom-right causal attention (causal=True)")
     window_left = _window_left(window_size)
+    _check_window_offset(window_left, sq, skv)
     scale = _check_scale(softmax_scale, d)
     sink = _check_sink(sink, hq, q.device)
     for name, t in (("dout", dout), ("out", out)):
@@ -287,6 +323,7 @@ def bwd(
         or not lse.is_contiguous()
     ):
         raise ValueError(f"lse must be contiguous float32 [B * Sq, Hq] = [{b * sq}, {hq}] on {q.device}")
+    _pin_gpu(q.device)
     with torch.cuda.device(q.device):
         # rect16 wants head-major [B,Hq,Sq]; left non-contiguous so the -log2e prescale
         # inside the backward materialises it in one pass instead of copy-then-scale.
