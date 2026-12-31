@@ -1,0 +1,71 @@
+operator: gemm
+harness: gemm_mxfp8
+arch: gfx950
+backend: flydsl
+precision: [mxfp8_e4m3, mxfp8_e5m2, mxfp8_e5m2xe4m3, mxfp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - {m: [1, 65536], n: [1, 65536], k: [256, 65536]}
+contract: >-
+  run(a, a_scale, b, b_scale, out, *, write="overwrite") -> None, the entry of
+  dispatch/gemm/contracts/gemm_mxfp8.py for row_major operands: a [m, k] and b [n, k] float8_e4m3fn or
+  float8_e5m2, each its own, a_scale [m, k / 32] and b_scale [n, k / 32] float8_e8m0fnu, one power of two per row
+  and block of 32 elements along k, starting at a multiple of 4 bytes; out [m, n] preallocated, bfloat16 or
+  float16; every tensor 2-D, contiguous and on one GPU. out = the product of the dequantized operands,
+  accumulated in fp32; write="overwrite" replaces every element of out, write="add" sets out = round(out +
+  product). out overlaps no input. k is a multiple of 128 and at least 256 (the software pipeline needs two K
+  blocks of 128); m and n are free. The work, the preshuffle of the scales into a workspace allocated per call
+  from torch's caching allocator and the GEMM, is enqueued on torch's current stream of that GPU, not
+  synchronized. The first call for a new (m, n, k, formats, out dtype, write) compiles with FlyDSL, which takes
+  seconds; with PRIMUS_TURBO_AUTO_TUNE on it also races launch configurations of that shape (tile order, N bands,
+  the C-store policy; no split of K), each checked for reproducible output. State for the life of the process: the
+  compiled
+  launches and picks (until primus_turbo.common.flydsl.autotune.runtime.clear()). Raises ValueError, writing
+  nothing, for another write, operands that are not FP8, scales that are not float8_e8m0fnu of these shapes or
+  not aligned to 4 bytes, an out of another dtype or shape, other ranks, tensors that are not contiguous or not
+  on one GPU, m or n outside [1, 65536] and k outside [256, 65536] or of no multiple of 128; RuntimeError on a
+  GPU that is not gfx950 (it needs mfma_scale_f32_16x16x128_f8f6f4).
+entry: src/entry.py:run
+takes:
+  write: [overwrite, add]
+  out: [bf16, fp16]
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives and the tuning engine only; the kernels, their tiles and the candidates raced are in src/.
+  - flydsl/buffer_ops     # buffer resources, raw buffer loads and stores
+  - flydsl/prims          # LDS barrier, integer helpers, wave-level reads
+  - flydsl/launch_cache   # run_launcher: a launch without the per-call marshalling
+  - flydsl/autotune       # the engine that races the candidates of a shape and caches the pick
+description: >-
+  The FlyDSL MXFP8 GEMM of gfx950: NT, an 8-wave 256 x 256 tile with the scaled MFMA (16x16x128 f8f6f4, one
+  E8M0 scale per 32 elements along k), the preshuffle of the scales in the same launch, tile order and N bands
+  raced per shape. On main (cacd0a7a) it is what the FLYDSL backend of gemm_fp8 runs for MX_BLOCKWISE scales on
+  gfx950 (GEMMFP8FlyDSLBackend in primus_turbo/pytorch/kernels/gemm/gemm_fp8_impl.py), the default backend of
+  the MXFP8 linear there. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7a
+  upstream_paths:
+    - primus_turbo/flydsl/gemm/gemm_mxfp8_kernel.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/pytorch/kernels/gemm/gemm_fp8_impl.py
+  changes: >-
+    src/kernel.py is gemm_mxfp8_kernel.py and src/gemm_helper.py is gemm_helper_stock.py, both unchanged but for
+    their import lines (the helpers are this Cell's copy; buffer_ops, prims, launch_cache and autotune are the
+    components). main's gemm_helper.py picks the stock variant or, with FLUX_FP4_PASSES and
+    FLUX_FP8_FUSE_BIAS_EPILOGUE set, the flux fork; the Cell has the stock variant, which main runs by default.
+    One fix in src/kernel.py, marked (Cell): the race has no split-K stage (main's may split the K of the tail
+    round in two through bf16 partial sums, which misses the bounds of the contract; only with
+    PRIMUS_TURBO_AUTO_TUNE on, the untuned base does not split). src/entry.py is new: the contract's checks with
+    ValueError and the call of gemm_mxfp8_flydsl_kernel with the caller's out (beta=1 for write="add") and the
+    scales as bytes, as GEMMFP8FlyDSLBackend.execute calls it without trans_c
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the Primus-Turbo team

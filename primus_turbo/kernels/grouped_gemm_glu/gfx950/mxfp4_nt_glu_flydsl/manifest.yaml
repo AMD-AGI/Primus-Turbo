@@ -1,0 +1,76 @@
+operator: grouped_gemm_glu
+arch: gfx950
+backend: flydsl
+precision: mxfp4_e2m1
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - {g: [1, 256], m: [1, 262144], i: [32, 16384], k: [896, 16256]}
+contract: >-
+  run(a, a_scale, b, b_scale, probs, group_offs, intermediate, act_row, act_row_scale, act_col, act_col_scale, *,
+  activation="silu", clamp_limit=None, row_sr=False, col_sr=False, sr_seed=0, scale_rounding=0) -> None, the fc1
+  forward of an MXFP4 MoE MLP: for each group j, the rows group_offs[j] to group_offs[j + 1] of intermediate [m, 2i]
+  bfloat16 get (a * sa)[rows] @ (b[j] * sb[j]).T (b [g, 2i, k / 2] holds the gate rows, then the up rows: NT), and
+  act = f(gate) * up * probs[row], from the fp32 accumulators, is quantized to MXFP4 twice in the same launch: act_row
+  [m, ceil128(i) / 2] with act_row_scale [m, ceil128(i) / 32], and act_col [i, m_col / 2] with act_col_scale
+  [i, m_col / 32], the transpose after the 16-point Hadamard rotation (H16 / 4) of every 16 consecutive rows, group j
+  at the columns that start at the sum of the earlier lengths rounded up to 256, a group's columns up to that multiple
+  written as zeros. k is a multiple of 128 with k / 128 odd, from 896 (main's fused epilogue needs the in-mainloop
+  store slot of a trailing 128 block and at least 4 K iterations; main's own check also lets k = 128 and 640 through,
+  whose compile then asserts); i a multiple of 32.
+  a [m, k / 2] and b are float4_e2m1fn_x2 (or their bytes), the first element of a pair in the low nibble; the scales
+  float8_e8m0fnu (or bytes), one per row and 32 elements of k; the copies the same, each value rounded from its
+  bfloat16 value. row_sr / col_sr round that copy stochastically, seeded by sr_seed (an int32; main draws it from the
+  package's sr_next_seed at every call); scale_rounding is Float4QuantConfig.scale_rounding_mode (0, 1 or 2). f is
+  silu or gelu (tanh approximation); with clamp_limit L the gate is min(gate, L) and up clamp(up, -L, L). group_offs
+  int64 [g + 1] from 0, the prefix sums of the lengths, read on the GPU and not checked; a group may be empty. m_col is
+  a multiple of 256 and at least m + 255 g. The columns of the row-wise copy past its width are zeroed by the entry, as
+  main's allocation does. All tensors contiguous, on the current device, aligned to 16 bytes; no output overlaps an
+  input. One launch; the repacked scales are kept per (n, k, g, device), not per stream, so two streams must not
+  run the same shape at once. Enqueued on torch's current stream, not synchronized. The first call of a new shape
+  compiles with FlyDSL; nothing is raced. Raises ValueError, writing nothing, for anything else, and RuntimeError on a
+  GPU that is not gfx950.
+entry: src/entry.py:run
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives only; the algorithm is in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores
+  - flydsl/prims        # LDS barrier, integer helpers, wave-level reads
+  - flydsl/launch_cache # compiled launchers of the helpers
+  - flydsl/autotune     # the engine that keeps the compiled blocking per shape
+description: >-
+  Grouped MXFP4 NT GEMM with the GLU and the MXFP4 quantization of the activation in both directions fused into its
+  epilogue, for MI355X: the fc1 forward of an MoE MLP in one launch; the activation never reaches memory in bfloat16.
+  Production on main: grouped_gemm_fp4_glu_impl (ops/grouped_mlp_fp4.py) on gfx950. Its backward is
+  grouped_gemm_glu/gfx950/mxfp4_nt_dglu_flydsl. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_mxfp4_glu_kernel.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_mxfp4_kernel.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_fp8_glu_kernel.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_fp8_kernel.py
+    - primus_turbo/flydsl/gemm/gemm_mxfp4_kernel_stock.py
+    - primus_turbo/flydsl/quantization/mxfp4_grouped_quant.py
+    - primus_turbo/flydsl/utils/gemm_epilogue_helper.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/flydsl/quantization/mxfp4_quant_kernel_stock.py
+    - primus_turbo/flydsl/quantization/mxfp8_quant_flydsl.py
+    - primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp4_impl.py
+  changes: >-
+    The src/ files are the upstream files with their imports pointed at this Cell and at the common FlyDSL
+    components (glu_kernel.py is grouped_gemm_mxfp4_glu_kernel.py, fp8_glu_kernel.py grouped_gemm_fp8_glu_kernel.py,
+    gemm_mxfp4_kernel.py the stock variant gemm_mxfp4_kernel_stock.py, gemm_helper.py and mxfp4_quant_kernel.py the
+    stock variants, which main selects unless FLUX_FP4_PASSES is set). One change: glu_kernel.py takes the stochastic
+    rounding seed as an argument, sr_seed, where main calls _next_sr_seed() (the package's binding sr_next_seed).
+    src/entry.py replaces the host part of grouped_gemm_fp4_glu_impl: given outputs, ValueError for every refusal
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team

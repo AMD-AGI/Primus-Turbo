@@ -1,0 +1,62 @@
+operator: grouped_gemm
+harness: grouped_gemm
+arch: gfx1250
+backend: triton
+precision: [bf16, fp16]
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN]
+shapes:
+  - {g: [1, 1024], m: [1, 4194304], n: [1, 65536], k: [1, 65536]}
+contract: >-
+  run(a, b, group_offs, out, *, layout, cap_cu=0) -> None, the entry of
+  dispatch/grouped_gemm/contracts/grouped_gemm.py: a [m, k], b [g, n, k] (NT) or [g, k, n] (NN) and out [m, n] all
+  bfloat16 or all float16, int64 group_offs [g + 1], on torch's current GPU; out = a @ op(b[i]) on the rows of each
+  group, accumulated in fp32 and rounded once; the rows group_offs covers are overwritten, no other row is written.
+  The offsets are read on the GPU and not checked. a and b may be any views: one that is not contiguous or does not
+  start at a multiple of 16 bytes is copied first (an expanded operand made the original crash); out is contiguous
+  and overlaps neither operand. m * k, m * n and n * k are at most 2^31 - 1 (32-bit offsets within a group). NN takes
+  n a multiple of 8 only: for other n the kernel (and main's) reads b past the end of a row in the last tile and
+  writes wrong first columns, so they are refused.
+  cap_cu > 0 launches that many persistent workgroups, so at most that many CUs are busy. Enqueued on torch's current
+  stream, not synchronized; the first call for a new launch configuration compiles with Triton. Raises ValueError,
+  writing nothing, for anything else: another layout, other dtypes or mixed ones, other ranks, shapes that do not
+  agree, a field outside the shapes, NN with n not a multiple of 8, tensors not on the current GPU, a strided out, a
+  negative cap_cu. Written for gfx1250; not run there (no gfx1250 GPU was reachable): outside its claim until it is.
+entry: src/entry.py:run
+supports: src/supports.py:supports
+takes:
+  cap_cu: true
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  - triton/gemm_host   # the scoped AMD compiler knobs, and the architecture of the GPU
+description: >-
+  The persistent Triton grouped-M GEMM of BackendType.TRITON of main's grouped GEMM (GroupedGEMMTritonBackend, the
+  forward and the dgrad of a mixture of experts) on gfx1250, static stride: one launch of one workgroup per CU walks
+  every tile of every group, mapping tiles to groups on the GPU from group_offs, so no CPU synchronization; its launch configuration is the branch main runs on every architecture but gfx950, tuned on gfx942; it was not tuned for gfx1250
+  (origami tile selection where origami is installed). Imports from the rest of primus_turbo only the component
+  triton/gemm_host. Needs triton.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7a
+  upstream_paths:
+    - primus_turbo/triton/grouped_gemm/grouped_gemm_kernel.py
+    - primus_turbo/triton/grouped_gemm/grouped_gemm_helper.py
+    - primus_turbo/triton/utils/origami.py
+    - primus_turbo/triton/utils/triton_knobs_helper.py
+    - primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_impl.py
+  changes: >-
+    device code unchanged (the weight segments included, one passed); the launcher is the static-stride branch of
+    grouped_gemm_triton_kernel with the gfx1250 branch of _get_gg_bf16_fwd_config, writing into a given out; the
+    work-stealing kernel (schedule="work_steal", which keeps a counter per device between calls) and the clearing of
+    the rows past the last group (the public op's) are left out; operand checks in entry.py raise ValueError;
+    operands that are not contiguous or not aligned to 16 bytes are copied (main passed their strides, and crashed on
+    expanded ones); NN with n not a multiple of 8, which main computed wrong, is refused; origami.py is copied as src/origami_select.py, with is_gfx950 from the component
+    triton/gemm_host and the package logger replaced by warnings; triton_knobs_helper.py is the component
+    triton/gemm_host
+  license: MIT
+  acknowledgement: >-
+    upstream header: persistent kernels adapted from tritonBLAS (https://github.com/ROCm/tritonBLAS)

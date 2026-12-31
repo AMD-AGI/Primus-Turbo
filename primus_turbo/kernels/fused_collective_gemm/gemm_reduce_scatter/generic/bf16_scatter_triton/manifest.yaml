@@ -1,0 +1,64 @@
+operator: gemm_reduce_scatter
+arch: generic
+archs: [gfx942, gfx950]
+backend: triton
+precision: [bf16, fp16]
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {m: [1024, 16384], n: [256, 32768], k: [256, 32768], ranks: [2, 4]}
+contract: >-
+  Stateful, three calls. context(group) -> ctx: collective over a torch.distributed process group of 2 to
+  4 ranks, one GPU each (the current device); allocates nothing. run(ctx, a, b, out, *, layout="NT",
+  reduce_op="sum") -> None, issued by every rank of the group in the same order with the same shapes:
+  out [m, n] = rows [rank * m, (rank + 1) * m) of the sum (reduce_op "sum") or mean ("avg") over the R
+  ranks of a @ op(b), a [R * m, k] and b [n, k] with layout NT (op(b) = b.T) or [k, n] with NN, both this
+  rank's; a, b, out of one dtype, bfloat16 or float16, on the context's GPU; a and out contiguous, b any
+  positive strides; out preallocated, every element overwritten. m is a multiple of 1024, n and k of 256,
+  R * m * n below 2^31. One Triton GEMM (fp32 accumulation, rounded to the dtype) stores its tiles into
+  the peers' symmetric buffers between two barriers on the current stream, then a Triton kernel sums this
+  rank's slots in fp32 on the current stream. The first call of a shape (R * m, n, k) in a process runs
+  triton.autotune over 16 configurations, which compiles and times them; the first call of a larger shape
+  grows the context's symmetric workspace (HIP IPC memory, collective, not under graph capture).
+  ctx.release(): collective, synchronizes the device, frees the workspace once every rank has closed its
+  mappings; the context then refuses calls. Raises ValueError, enqueuing nothing, for another layout,
+  reduce_op, dtype or mix of dtypes, a or out not contiguous, b with a stride below 1, tensors that are not
+  2-D or not on the context's GPU, shapes that do not agree, rows of a not a multiple of R, m not a
+  multiple of 1024, n or k not of 256, a group of one rank, R * m * n at or above 2^31, and a context
+  released or not of this Cell. No CUDA graph capture claimed.
+entry:
+  context: src/entry.py:context
+  run: src/entry.py:run
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  Async TP's GEMM + reduce-scatter, "tile" method: a Triton GEMM whose epilogue stores each tile into the
+  slot of this rank in the symmetric buffer of the rank that owns the rows (next rank's rows first), a
+  barrier, a Triton reduce of this rank's slots. Generic: torch, triton and the HIP runtime only; validated
+  on gfx942 and gfx950 with 2, 3 and 4 ranks.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/pytorch/ops/async_tp.py
+    - primus_turbo/pytorch/kernels/async_tp/gemm_rs_impl.py
+    - primus_turbo/triton/async_tp/gemm_rs_kernel.py
+    - primus_turbo/triton/reduce/reduce_kernel.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+  changes: >-
+    fused_matmul_reduce_scatter with comm_method "tile" on a 2-D a scattered along its rows; the Triton
+    kernels and the launch of _tiled_fused_matmul_scatter_out_impl are unchanged. The process-wide caches of
+    main (the group's symmetric workspace, the device table of the buffers) are fields of the context, which
+    the caller creates and releases. Checks raise ValueError and refuse what main computes wrong: m not a
+    multiple of 1024 (main asks only m >= 256 and R * m a multiple of 256, but the GEMM's rank swizzle maps
+    the row tiles right only when m is a multiple of the M_PER_COPY_CHUNK of the configuration autotune
+    picks, up to 1024: main gave wrong rows at m = 256 and 768). Not taken: the output copy of the whole
+    scatter buffer, scatter_dim other than the rows of a 2-D a.
+    The HIP runtime is the one torch links to (src/hip_runtime.py find_hip_runtime_library): main loads
+    libamdhip64.so by name, which with the ROCm SDK wheels is a second copy of the runtime beside torch's; that copy
+    is handed torch's streams and memory, and its copies between torch tensors take a slow synchronous path
+    (main's all-gather GEMM at 4096 x 10240 x 8192 on 2 x gfx942: 1.65 s per call, the Cell 2.7 ms).

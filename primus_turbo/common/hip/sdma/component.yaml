@@ -1,0 +1,15 @@
+owner: turbo-core
+description: >-
+  User-mode SDMA queues that a GPU kernel posts to, on gfx950 and gfx1250: the packets of each
+  architecture (gfx950/packets.cuh, gfx1250/packets.cuh), a queue created through the KFD thunk
+  (sdma_queue.cuh), reserving and committing in its ring from the device (ring.cuh), the queues of the
+  process and their leases (registry.cuh), and the loads, stores and flags at system scope that order the
+  memory between compute units and engines (arch.cuh, sys_sync.cuh). target.h names the architecture of the
+  build. Headers only; add -I$COMMON/hip/sdma and include them by file name. Link the static thunk
+  (libhsakmt.a) with what it needs (libdrm, libdrm_amdgpu, libnuma).
+common_deps: [hip/base]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: cacd0a7a
+  paths: [csrc/kernels/zero/common]

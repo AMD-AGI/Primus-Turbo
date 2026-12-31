@@ -1,0 +1,79 @@
+operator: gemm_reduce_scatter
+arch: gfx950
+backend: hip
+precision: bf16
+frameworks: [pytorch]
+abi: c
+shapes:
+  - {m: [256, 8192], n: [2, 16384], k: [8, 8192], ranks: 2}
+  - {m: [256, 8192], n: [2, 16384], k: [8, 8192], ranks: 4}
+contract: >-
+  out [m, n] = rows [rank * m, (rank + 1) * m) of the sum over the ranks of a @ b.T, over a
+  torch.distributed process group: a [ranks * m, k] (this rank's slice of the reduction dimension),
+  b [n, k], out preallocated, bf16 tensors on the current GPU, one GPU per rank, out contiguous and
+  overlapping neither operand, every element of out overwritten; each partial is accumulated in fp32
+  and rounded to bf16, the ranks' partials summed in fp32 by the own tiles.  fp32 accumulation. State is an explicit context (src/entry.py): ctx = context(group, num_queues=None)
+  holds the group's symmetric heap (flag regions and two banks, mapped over HIP IPC) and its SDMA
+  posters (user-mode queues created through the KFD thunk) with the call epochs; the first call makes
+  them and calls that need more grow the heap, collectively; ctx.release() frees them (collective).
+  run(ctx, a, b, out, chunks=None) is collective: every rank calls it with the same shapes, in the
+  same order on its current stream; the post kernel, the GEMM and a join kernel are enqueued there,
+  so out is complete and a may be reused once the stream moves past the call; nothing synchronizes
+  the host. m is a multiple of chunks * 256 (chunks pieces per peer, default 2, 1 to 64), n even, k a
+  multiple of 8. An operand that is not contiguous is copied first (as production). Every other call
+  raises ValueError before anything is enqueued (a call refused on some ranks only leaves the others
+  waiting, as production); a GPU that is not gfx950 raises RuntimeError. Not capturable in a CUDA graph on gfx950 (production's host epochs). Run with HSA_ENABLE_SDMA=0 (production's rule: ROCr's
+  own SDMA copies share the engines).
+entry:
+  context: libzero_collective_gemm.so:zero_symbol
+  run: libzero_collective_gemm.so:zero_symbol
+build: bash src/build.sh
+supports: src/supports.py:supports
+common_deps: [hip/base, hip/sdma, hip/sdma_poster]
+owner: turbo-core
+tests: [tests/test_gemm_reduce_scatter.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  Zero* GEMM reduce-scatter: the GEMM computes the peers' rows first, chunk by chunk, into a staging
+  buffer; each finished chunk's tiles bump a counter that a POLL_REGMEM in the SDMA queue waits for,
+  so the engines copy the chunk into the peer's bank as soon as it is written (no CU and no host
+  copies), raising its flag; the own tiles run last and add the peers' partials once their flags
+  hold the call's epoch. The SDMA layer is common/hip/sdma and hip/sdma_poster; production's collective GEMM
+  kernels and host code are copies in this Cell, built into a library of its own with a C entry; it needs the
+  HipKittens headers of the 3rdparty/hipkittens submodule and the KFD thunk (libhsakmt.a) of the ROCm SDK.
+  Validated on gfx950 with 2 and 4 ranks (tests/).
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - csrc/kernels/zero/collective_gemm
+    - csrc/kernels/zero/gemm
+    - csrc/include/primus_turbo/zero_collective_gemm.h
+    - csrc/include/primus_turbo/zero_gemm.h
+    - csrc/pytorch/zero_collective
+    - csrc/pytorch/zero_collective_gemm
+    - primus_turbo/pytorch/kernels/zero/plan.py
+    - primus_turbo/pytorch/kernels/zero/pusher.py
+    - primus_turbo/pytorch/kernels/zero/runtime.py
+    - primus_turbo/pytorch/kernels/zero/workspace.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+    - primus_turbo/pytorch/ops/zero_collective_gemm.py
+    - primus_turbo/pytorch/ops/zero_gemm.py
+  changes: >-
+    the SDMA layer and the poster are the components hip/sdma and hip/sdma_poster; the other native code
+    unchanged under src/zero/ (include paths only; the other architecture's directories, the plain GEMM's
+    unit and the DeepEP queue header left out); the pybind layer replaced by a C layer (src/c_api.cu) with
+    the same checks and deferred / paired posts, bound with ctypes (src/native.py); the host code copied with
+    its module-level caches of a workspace, a pusher and the checked plans per group moved into the explicit
+    context (src/context.py), SymmetricMemory without its Triton barrier and workspace cache; the op is
+    production's zero_gemm_rs without the benchmark-only parts, the in-op weight gradient and the grouped
+    variant, its asserts raised as ValueError, and the checks of a call made before anything is enqueued
+    (src/device.py).
+  license: MIT
+  license_file: LICENSE
+  acknowledgement: >-
+    src/zero/gemm/*/mainloop.cuh and tile_config.cuh are adapted from HipKittens
+    (https://github.com/HazyResearch/HipKittens at aa66af163255c742201f6c2b1dfc81b6cb9b09eb),
+    Copyright (c) 2024 HazyResearch, MIT

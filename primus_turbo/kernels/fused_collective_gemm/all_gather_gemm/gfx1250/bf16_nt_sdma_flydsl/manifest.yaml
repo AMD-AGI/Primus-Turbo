@@ -1,0 +1,76 @@
+operator: all_gather_gemm
+arch: gfx1250
+backend: flydsl
+precision: bf16
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {m: [512, 4096], n: [512, 4096], k: [576, 4096], ranks: [2, 4]}
+contract: >-
+  out = all_gather(a) @ b.T: a [m, k] per rank, b [n, k], out [ranks * m, n], rank-major rows, over a torch.distributed process group of `ranks` gfx1250 GPUs, one per rank. ctx = context(group)
+  holds the state of the calls; run(ctx, a, b, out) -> None is collective (every rank, same order): the first
+  call maps a symmetric heap of the group (HIP IPC) of flag regions and two banks, with the SDMA pusher's copy stream,
+  a larger shape regrows it (collectively; under CUDA graph capture RuntimeError); ctx.release() is collective
+  and frees it. out preallocated, every element overwritten. bf16, accumulated in fp32; contiguous, 16-byte
+  aligned, on the context's GPU, out overlapping no operand; m a multiple of 512, n of 8, k of 64.
+  this rank's rows go to every peer's bank in two pieces per peer by the copy engines (hipMemcpyBatchAsync on a copy stream of the context, then the epoch into the peer's flag); the GEMM tiles of a piece wait for its flag. Enqueued on torch's current stream, not synchronized; every call on a context must be
+  stream-ordered on every rank (calls e and e + 2 share a bank); host-side epochs and counter totals make the calls unsafe to capture in a CUDA graph.
+  The first call of a shape compiles with FlyDSL. ValueError, with nothing launched, for anything else (a
+  released context included). Written for gfx1250 (MI455X); not run in this migration: the claims are the shapes
+  of main's tests.
+entry:
+  context: src/entry.py:context
+  run: src/entry.py:run
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  - flydsl/buffer_ops    # buffer resources, raw buffer loads and stores
+  - flydsl/prims         # lane reads, casts
+description: >-
+  ag_gemm_sdma (head 0, chunks 2, 256 x 256 tiles, tile_k 128 where it divides k, else 64) of main's FlyDSL fused collective GEMMs for gfx1250, on the TDM NT GEMM tile of the gfx1250 mega
+  kernels. A chunked pipeline: the copies run outside the GEMM's kernel, on the SDMA copy engines, and the host
+  issues them after it has launched the GEMM. Each piece goes to all peers in one hipMemcpyBatchAsync on the
+  context's copy stream; a second batch on that stream copies the epoch into the peers' flags, so a flag lands
+  after its piece.
+  One launch, one output tile per workgroup: the tiles of the own rows run first and read `a` directly; the
+  tiles of the peers' rows follow in the order the pieces are expected, each spinning until the flag of its
+  piece reaches the call's epoch, then reading the rows from this rank's bank. So the GEMM starts before the
+  all-gather ends, and a tile waits for one piece only.
+  At the end of the call the caller's stream waits for an event of the copy stream. Needs flydsl and
+  hipMemcpyBatchAsync in the HIP runtime.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/fused_collective_gemm/gfx1250/ag_gemm_kernel.py
+    - primus_turbo/flydsl/fused_collective_gemm/gfx1250/sdma.py
+    - primus_turbo/flydsl/fused_collective_gemm/workspace.py
+    - primus_turbo/flydsl/fused_collective_gemm/common.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_consts.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_device_helpers.py
+    - primus_turbo/flydsl/mega/gfx1250/bf16/gemm_nt_tile.py
+    - primus_turbo/flydsl/mega/gfx1250/ep_intranode.py
+    - primus_turbo/flydsl/mega/gfx1250/prims.py
+    - primus_turbo/flydsl/mega/gfx1250/symm_buffer.py
+    - primus_turbo/flydsl/deep_ep/common.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+  changes: >-
+    The kernels and the files they are built from are copied unchanged but for their imports (the Cell's own
+    files, renamed where a name held a gfx ID: tdm_prims.py for mega/gfx1250/prims.py; the components
+    flydsl/buffer_ops and prims, identical to main's primus_turbo/flydsl/utils modules) and for where the state
+    of a group lives: main's process-wide caches keyed by the group's name (the workspaces of
+    get_collective_gemm_workspace, the pushers of get_sdma_pusher, the CU path's epochs) are dicts of the
+    Cell's context, which the kernel code takes in place of the group. src/deep_ep_common.py holds only the four
+    helpers of deep_ep/common.py the kernels use; src/grouped_gemm_tdm.py only what they use of
+    grouped_gemm_bf16_kernel_gfx1250.py (the re-export of gfx1250/_consts.py and _device_helpers.py, copied into
+    src/tdm/, and _gcn_arch, _require_gfx1250, _as_ptr). src/entry.py and src/supports.py are new: the context, the
+    checks that refuse with ValueError, ag_gemm_sdma with its defaults; its benchmark split (parts) is not offered.
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the Primus-Turbo team

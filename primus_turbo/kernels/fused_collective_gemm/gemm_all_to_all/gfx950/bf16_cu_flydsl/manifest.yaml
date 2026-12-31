@@ -1,0 +1,71 @@
+operator: gemm_all_to_all
+arch: gfx950
+backend: flydsl
+precision: bf16
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {m: [1, 16384], n: [64, 8192], k: [128, 8192], ranks: [2, 4]}
+contract: >-
+  out = all_to_all(a @ b.T) over a torch.distributed process group of `ranks` GPUs, one per rank.
+  ctx = context(group, *, bank_bytes=0) is collective (every rank, same order) and maps a symmetric heap of
+  the group (HIP IPC): a flag region and two banks, the epoch of the fused kernel; ctx.release() is
+  collective and frees it. run(ctx, a, b, out) -> None is collective too: a [m, k] per rank; b [ranks * n, k],
+  row block d making the columns bound for rank d; out [ranks * m, n], preallocated, every element
+  overwritten: rows [s * m, (s + 1) * m) hold (a_s @ b_s.T)[:, rank * n:(rank + 1) * n] of rank s. bf16,
+  accumulated in fp32, rounded once; contiguous, 16-byte aligned, on the context's GPU, out overlapping no
+  operand; n and k multiples of 64, k at least 128 (two K steps of the tile), ranks * n % 256 not 64 (main's
+  tile writes a last column tile of 64 columns wrong). Each rank's GEMM tiles go to its own bank, flagged per tile; compute
+  units of every rank pull their column block of each tile from the producers' banks over XGMI into out.
+  Enqueued on torch's current stream, not synchronized; every call on a context must be stream-ordered on
+  every rank (calls e and e + 2 share a bank). run regrows the banks for a larger shape, collectively; under
+  CUDA graph capture that raises RuntimeError. The first call of a shape compiles with FlyDSL (seconds).
+  ValueError, with nothing launched, for anything else (a released context included).
+entry:
+  context: src/entry.py:context
+  run: src/entry.py:run
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  - flydsl/buffer_ops    # buffer resources, raw buffer loads and stores
+  - flydsl/prims         # atomics, flags, clock, LDS barrier, casts
+  - flydsl/launch_cache  # the compiled launchers (run_launcher)
+description: >-
+  The GemmA2A of Ulysses sequence parallelism in its plain form (one output, the q-only block of a rank):
+  128 x 256 GEMM tiles (the tile of the mega bf16 GEMM) store into this rank's bank and raise a flag each;
+  pull blocks, dispatched after the first wave of GEMM tiles and after the last, copy each source's tiles of
+  this rank's columns into out at the source's rows. One launch; the launch knobs are gemm_a2a's defaults.
+  Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/fused_collective_gemm/gemm_a2a_kernel.py
+    - primus_turbo/flydsl/fused_collective_gemm/common.py
+    - primus_turbo/flydsl/fused_collective_gemm/workspace.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel.py
+    - primus_turbo/flydsl/gemm/gemm_bf16_kernel.py
+    - primus_turbo/flydsl/mega/bf16/gemm_bf16_kernel.py
+    - primus_turbo/flydsl/mega/bf16/gemm_helper.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/flydsl/deep_ep/common.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+  changes: >-
+    The kernel and the files it is built from are copied unchanged but for their imports (the Cell's own
+    files, and the components flydsl/buffer_ops, prims and launch_cache, identical to main's
+    primus_turbo/flydsl/utils modules). src/gemm_helper.py is gemm_helper_stock.py, the implementation main's
+    gemm_helper.py selects unless FLUX_FP4_PASSES and FLUX_FP8_FUSE_BIAS_EPILOGUE are set; src/deep_ep_common.py
+    holds only the four helpers of deep_ep/common.py the kernels use. workspace.py lost its process-wide
+    workspace cache (get_collective_gemm_workspace): the context holds the workspace. src/entry.py and
+    src/supports.py are new: the context, the checks that refuse with ValueError, gemm_a2a called in the
+    plain form (layout nt, sbhd, one group of q pieces of 128 columns, or 64 where n is not a multiple of 128,
+    no weight gradient) with its own launch defaults; the rules of PRIMUS_TURBO_FUSED_GEMM_CONFIG
+    (launch_config.py) are not read.
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the Primus-Turbo team

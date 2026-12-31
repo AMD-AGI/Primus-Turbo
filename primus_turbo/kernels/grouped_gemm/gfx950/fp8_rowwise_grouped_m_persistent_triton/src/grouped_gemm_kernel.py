@@ -1,0 +1,343 @@
+###############################################################################
+# Copyright (c) 2025, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Persistent Triton grouped-M GEMM (CPU-sync-free) of FP8 operands scaled per row (a) and per column of each group (b),
+NT and NN, with the launch configuration for gfx950.
+
+Migrated from main cacd0a7a: the device code of ``primus_turbo/triton/grouped_gemm/grouped_gemm_fp8_kernel.py``
+(``_grouped_fp8_rowwise_persistent_gemm_kernel``)
+and the XCD swizzle of ``grouped_gemm_helper.py`` are unchanged. ``_get_gg_fp8_rw_fwd_config`` is main's, reduced to
+the gfx950 branch. ``launch`` is ``grouped_gemm_fp8_rowwise_triton_kernel`` writing into a given ``out``. See ``provenance`` in the manifest.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import torch
+import triton
+import triton.language as tl
+
+from primus_turbo.common.triton.gemm_host.knobs import scoped_amd_knobs
+
+from .origami_select import (
+    origama_calculate_lds_usage,
+    origama_hardware_info,
+    origama_select_params,
+)
+
+NUM_XCDS = 8
+
+
+@functools.lru_cache(maxsize=None)
+def _cus_of(index: int) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def get_num_cus() -> int:
+    """The CUs of the current GPU: main's ``primus_turbo.pytorch.core.utils.get_num_cus``, which is cached for the
+    process; here once per GPU."""
+    return _cus_of(torch.cuda.current_device())
+
+
+@functools.lru_cache(maxsize=256)
+def _get_gg_fp8_rw_fwd_config(
+    avg_m,
+    N,
+    K,
+    out_dtype,
+    a_dtype,
+    b_dtype,
+    trans_b,
+    G,
+    num_sms,
+    M_total,
+    stride_ak,
+    stride_bk,
+):
+    """Cached kernel config for FP8 rowwise grouped GEMM forward."""
+    blk_m, blk_n = 256, 256
+    blk_k = 128
+    num_stages_val = 2
+    group_m = 4
+    cache_a, cache_b = ".ca", ".ca"
+    chunk_size = 32
+
+    origami_params = origama_select_params(
+        avg_m,
+        N,
+        K,
+        out_dtype,
+        a_dtype,
+        b_dtype,
+        trans_a=False,
+        trans_b=trans_b,
+    )
+    if origami_params is not None:
+        om, on, ok, ogm, oc_a, oc_b = origami_params
+        tiles_default = G * ((avg_m + 255) // 256) * ((N + 255) // 256)
+        if min(om, on) >= 128 and ok == blk_k:
+            blk_m, blk_n, group_m = om, on, ogm
+            cache_a, cache_b = oc_a, oc_b
+        elif tiles_default < num_sms and min(om, on) >= 64:
+            proposed_stages = 2 if ok >= 128 else 3
+            lds = origama_calculate_lds_usage(om, on, ok, 1, 1, proposed_stages)
+            if lds <= origama_hardware_info().lds_capacity:
+                blk_m, blk_n, blk_k = om, on, ok
+                group_m = ogm
+                cache_a, cache_b = oc_a, oc_b
+                num_stages_val = proposed_stages
+    return blk_m, blk_n, blk_k, group_m, cache_a, cache_b, num_stages_val, chunk_size
+
+
+# ===============================================================================
+# Device code, unchanged
+# ===============================================================================
+
+
+@triton.jit
+def _chiplet_transform_chunked(
+    pid,
+    NUM_SMS: tl.constexpr,
+    NUM_XCDS: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
+):
+    if pid > (NUM_SMS // (NUM_XCDS * CHUNK_SIZE)) * (NUM_XCDS * CHUNK_SIZE):
+        return pid
+    local_pid = pid // NUM_XCDS
+    chunk_idx = local_pid // CHUNK_SIZE
+    pos_in_chunk = local_pid % CHUNK_SIZE
+    xcd = pid % NUM_XCDS
+    return chunk_idx * NUM_XCDS * CHUNK_SIZE + xcd * CHUNK_SIZE + pos_in_chunk
+
+
+@triton.jit()
+def _grouped_fp8_rowwise_persistent_gemm_kernel(
+    # Pointers
+    A,  # [M_total, K] FP8
+    B,  # [G, ?, ?]  FP8 — (K,N) or (N,K) depending on trans_b
+    C,  # [M_total, N] output (BF16/FP16)
+    A_scale_ptr,  # (M_total,) fp32 — per-row scale for A
+    B_scale_ptr,  # (G, N)    fp32 — per-col scale per group for B
+    group_offs_ptr,  # [G+1] int64
+    # Dimensions
+    G,  # number of groups (runtime)
+    N,
+    K,
+    # Strides
+    stride_am,  # A row stride
+    stride_bg,  # B group stride: b.stride(0)
+    stride_bn,  # B N-stride (within a group)
+    stride_cm,  # C row stride
+    stride_cn,  # C col stride
+    stride_bscale_g,  # B_scale group stride
+    # Constexpr strides (for compiler optimisation)
+    stride_ak: tl.constexpr,  # A K-stride (=1 when trans_a=False, contiguous)
+    stride_bk: tl.constexpr,  # B K-stride (=1 when trans_b=True)
+    # Tile config
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    NUM_SMS: tl.constexpr,
+    NUM_XCDS: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    CACHE_MODIFIER_A: tl.constexpr,
+    CACHE_MODIFIER_B: tl.constexpr,
+):
+    """Persistent grouped FP8 GEMM kernel (CPU-sync-free, per-row/per-col vector scaling)."""
+    pid = tl.program_id(0)
+    if NUM_XCDS != 1:
+        pid = _chiplet_transform_chunked(pid, NUM_SMS, NUM_XCDS, CHUNK_SIZE)
+
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+
+    # ── Compute total tiles across all groups ──
+    total_tiles: tl.int32 = 0
+    for _g in range(G):
+        m_g = (tl.load(group_offs_ptr + _g + 1) - tl.load(group_offs_ptr + _g)).to(tl.int32)
+        total_tiles += tl.cdiv(m_g, BLOCK_SIZE_M) * num_pid_n
+
+    tl.assume(stride_am > 0)
+    tl.assume(stride_ak > 0)
+    tl.assume(stride_bn > 0)
+    tl.assume(stride_bk > 0)
+    tl.assume(stride_cm > 0)
+    tl.assume(stride_cn > 0)
+
+    acc_dtype = tl.float32
+
+    for global_tile_id in range(pid, total_tiles, NUM_SMS):
+        # ── Find group via linear scan (O(G)) ──
+        group_idx: tl.int32 = 0
+        tile_start: tl.int32 = 0
+        cumsum: tl.int32 = 0
+        for _g in range(G):
+            m_g_i = (tl.load(group_offs_ptr + _g + 1) - tl.load(group_offs_ptr + _g)).to(tl.int32)
+            tiles_g = tl.cdiv(m_g_i, BLOCK_SIZE_M) * num_pid_n
+            new_cumsum = cumsum + tiles_g
+            if global_tile_id >= new_cumsum:
+                group_idx = _g + 1
+                tile_start = new_cumsum
+            cumsum = new_cumsum
+
+        # ── Group-local tile → (pid_m, pid_n) with GROUP_SIZE_M swizzle ──
+        local_tile = global_tile_id - tile_start
+        m_start_g = tl.load(group_offs_ptr + group_idx)  # keep int64 to avoid address overflow
+        M_g = (tl.load(group_offs_ptr + group_idx + 1) - tl.load(group_offs_ptr + group_idx)).to(tl.int32)
+        tiles_m_g = tl.cdiv(M_g, BLOCK_SIZE_M)
+
+        num_pid_in_group = GROUP_SIZE_M * num_pid_n
+        swizzle_group = local_tile // num_pid_in_group
+        first_pid_m = swizzle_group * GROUP_SIZE_M
+        group_size_m = min(tiles_m_g - first_pid_m, GROUP_SIZE_M)
+        pid_m = first_pid_m + ((local_tile % num_pid_in_group) % group_size_m)
+        pid_n = (local_tile % num_pid_in_group) // group_size_m
+        tl.assume(pid_m >= 0)
+        tl.assume(pid_n >= 0)
+
+        # ── Address computation ──
+        rm = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M_g
+        rn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+        rk = tl.arange(0, BLOCK_SIZE_K)
+        rn = tl.max_contiguous(tl.multiple_of(rn, BLOCK_SIZE_N), BLOCK_SIZE_N)
+
+        # Cast group_idx to int64 to prevent overflow in B group offset
+        group_offset_b = group_idx.to(tl.int64) * stride_bg
+
+        A_BASE = A + m_start_g * stride_am + rm[:, None] * stride_am + rk[None, :] * stride_ak
+        B_BASE = B + group_offset_b + rk[:, None] * stride_bk + rn[None, :] * stride_bn
+
+        # ── K-loop ──
+        loop_k = tl.cdiv(K, BLOCK_SIZE_K)
+        if not EVEN_K:
+            loop_k -= 1
+        tl.assume(loop_k > 1)
+
+        acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype)
+        for k in range(0, loop_k):
+            if stride_ak == 1:
+                a = tl.load(tl.multiple_of(A_BASE, (1, 16)), cache_modifier=CACHE_MODIFIER_A)
+            else:
+                a = tl.load(tl.multiple_of(A_BASE, (16, 1)), cache_modifier=CACHE_MODIFIER_A)
+
+            if stride_bk == 1:
+                b = tl.load(tl.multiple_of(B_BASE, (16, 1)), cache_modifier=CACHE_MODIFIER_B)
+            else:
+                b = tl.load(tl.multiple_of(B_BASE, (1, 16)), cache_modifier=CACHE_MODIFIER_B)
+
+            acc += tl.dot(a, b)
+            A_BASE += BLOCK_SIZE_K * stride_ak
+            B_BASE += BLOCK_SIZE_K * stride_bk
+
+        if not EVEN_K:
+            rk_last = loop_k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+            A_LAST = A + m_start_g * stride_am + rm[:, None] * stride_am + rk_last[None, :] * stride_ak
+            B_LAST = B + group_offset_b + rk_last[:, None] * stride_bk + rn[None, :] * stride_bn
+            if stride_ak == 1:
+                A_LAST = tl.multiple_of(A_LAST, (1, 16))
+            else:
+                A_LAST = tl.multiple_of(A_LAST, (16, 1))
+            if stride_bk == 1:
+                B_LAST = tl.multiple_of(B_LAST, (16, 1))
+            else:
+                B_LAST = tl.multiple_of(B_LAST, (1, 16))
+            a = tl.load(A_LAST, mask=rk_last[None, :] < K, other=0.0, cache_modifier=CACHE_MODIFIER_A)
+            b = tl.load(B_LAST, mask=rk_last[:, None] < K, other=0.0, cache_modifier=CACHE_MODIFIER_B)
+            acc += tl.dot(a, b)
+
+        # ── Apply per-row/per-col vector scales and store ──
+        a_scale = tl.load(A_scale_ptr + (m_start_g + rm).to(tl.int64))
+        b_scale = tl.load(B_scale_ptr + group_idx.to(tl.int64) * stride_bscale_g + rn)
+        acc *= a_scale[:, None] * b_scale[None, :]
+        c = acc.to(C.type.element_ty)
+        rm_s = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M_g
+        rn_s = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+        rn_s = tl.max_contiguous(tl.multiple_of(rn_s, BLOCK_SIZE_N), BLOCK_SIZE_N)
+        c_mask = (rm_s[:, None] < M_g) & (rn_s[None, :] < N)
+        C_ = C + m_start_g * stride_cm + rm_s[:, None] * stride_cm + rn_s[None, :] * stride_cn
+        tl.store(C_, c, c_mask)
+
+
+# ===============================================================================
+# Launcher
+# ===============================================================================
+
+
+@scoped_amd_knobs
+def launch(a, b, a_scale, b_scale, group_offs, out, trans_b):
+    """``out[offs[g]:offs[g+1]] = a[offs[g]:offs[g+1]] @ op(b[g])``, scaled, for every group, ``op`` a transposition
+    with ``trans_b``; ``a_scale`` is float32 (m,), ``b_scale`` float32 (g, n). The caller has checked the operands (``entry.py``).
+
+    Main's ``grouped_gemm_fp8_rowwise_triton_kernel`` with ``out`` given."""
+    M_total, K = a.shape
+    G = b.shape[0]
+    if trans_b:
+        N = b.shape[1]
+        stride_bk = b.stride(2)
+        stride_bn = b.stride(1)
+    else:
+        N = b.shape[2]
+        stride_bk = b.stride(1)
+        stride_bn = b.stride(2)
+    stride_bg = b.stride(0)
+    stride_ak = a.stride(1)  # =1 for contiguous a
+    out_dtype = out.dtype
+
+    # Kernel config (cached -- origami + LDS check run only on first call per shape)
+    num_sms = get_num_cus()
+    avg_m = max(M_total // max(G, 1), 256)
+    blk_m, blk_n, blk_k, group_m, cache_a, cache_b, num_stages_val, chunk_size = _get_gg_fp8_rw_fwd_config(
+        avg_m,
+        N,
+        K,
+        out_dtype,
+        a.dtype,
+        b.dtype,
+        trans_b,
+        G,
+        num_sms,
+        M_total,
+        stride_ak,
+        stride_bk,
+    )
+    even_k = K % blk_k == 0
+
+    _grouped_fp8_rowwise_persistent_gemm_kernel[(num_sms,)](
+        a,
+        b,
+        out,
+        a_scale,
+        b_scale,
+        group_offs,
+        G,
+        N,
+        K,
+        a.stride(0),  # stride_am
+        stride_bg,
+        stride_bn,
+        out.stride(0),  # stride_cm
+        out.stride(1),  # stride_cn
+        b_scale.stride(0),  # stride_bscale_g
+        stride_ak=stride_ak,
+        stride_bk=stride_bk,
+        BLOCK_SIZE_M=blk_m,
+        BLOCK_SIZE_N=blk_n,
+        BLOCK_SIZE_K=blk_k,
+        GROUP_SIZE_M=group_m,
+        NUM_SMS=num_sms,
+        NUM_XCDS=NUM_XCDS,
+        CHUNK_SIZE=chunk_size,
+        EVEN_K=even_k,
+        CACHE_MODIFIER_A=cache_a,
+        CACHE_MODIFIER_B=cache_b,
+        num_warps=8,
+        num_stages=num_stages_val,
+        waves_per_eu=0,
+        matrix_instr_nonkdim=16,
+        kpack=1,
+    )

@@ -23,6 +23,8 @@ Code shared across Primus-Turbo. Two kinds of things live here:
 | `hip/group_offsets` | The offset of each group from the group lengths, computed on the device (group_offsets.h) |
 | `hip/hipblaslt_matmul` | One hipBLASLt matmul with optional operand scales: descriptors, algorithm heuristic and launch (hipblaslt_matmul.h) |
 | `hip/quantization` | The HIP quantizers and dequantizers of FP8, MXFP8, MXFP4 and MXFP6, the stochastic rounding seed, and the layout shuffles of scales and weights (quantization.h) |
+| `hip/sdma` | User-mode SDMA queues that a GPU kernel posts to: the packets of gfx950 and gfx1250, the queue and its ring, the queues of the process and their leases, and the memory ordering between compute units and engines |
+| `hip/sdma_poster` | The kernels that post a collective's copies to the SDMA engines and wait for them (zero_collective.h); a Cell compiles zero_collective.cu into its own library |
 | `hip/transpose` | The transpose of a 2-D tensor on the device (transpose.h) |
 | `operand_format` | How the operands of the MXFP8 GEMMs are stored (mx.py): `row_major` and gfx1250's `block16`, the shape of their scales, alignment and the storage after an operand, packing, unpacking and the check of a call; a Cell names the one it reads (`operand_format` in its manifest) |
 | `triton/gemm_host` | Host-side helpers of the persistent Triton GEMMs: the AMD compiler knobs set for a launch (knobs.py) and the architecture of the current GPU (arch.py); which tiles and knobs a kernel uses, and its tile selection, stay in its Cell |

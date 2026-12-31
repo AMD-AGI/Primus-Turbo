@@ -322,6 +322,59 @@ def test_an_identity_that_is_not_the_path_is_rejected(tmp_path, kernel_id, chang
     assert message in str(error.value)
 
 
+def make_grouped_cell(root, kernel_id="all_gather_gemm/gfx950/exact_4096", **kwargs):
+    """``make_cell`` in the group ``fused_collective_gemm/``."""
+    group = root / "kernels" / "fused_collective_gemm"
+    group.mkdir(parents=True, exist_ok=True)
+    path = make_cell(root, kernel_id, **kwargs)
+    operator = kernel_id.split("/")[0]
+    (root / "kernels" / operator).rename(group / operator)
+    return group / path.relative_to(root / "kernels")
+
+
+def test_a_group_of_operators_is_no_part_of_the_kernel_id(tmp_path):
+    kernel_id = "all_gather_gemm/gfx950/exact_4096"
+    make_cell(tmp_path, "gemm/gfx950/exact_4096")
+    path = make_grouped_cell(tmp_path, kernel_id)
+    for readme in (path.parents[1] / "README.md", path.parents[2] / "README.md"):
+        readme.write_text("")
+    assert kernels.check(tmp_path) == []
+    assert [c.kernel_id for c in kernels.discover(tmp_path)[0]] == [kernel_id, "gemm/gfx950/exact_4096"]
+    assert [c.path for c in kernels.discover(tmp_path, operator="all_gather_gemm")[0]] == [path]
+    cell = kernels.by_id(kernel_id, tmp_path)
+    assert (cell.path, cell.kernel_id) == (path, kernel_id)
+    assert cell.module == "primus_turbo.kernels.fused_collective_gemm.all_gather_gemm.gfx950.exact_4096"
+    assert _cell.root_of(path) == tmp_path == _cell.root_of(tmp_path / "kernels/gemm/gfx950/exact_4096")
+    listed = _cell.package_files(tmp_path)
+    group = "kernels/fused_collective_gemm"
+    assert {f"{group}/README.md", f"{group}/all_gather_gemm/README.md"} < set(listed)
+    assert f"{group}/{kernel_id}/manifest.yaml" in listed
+    with pytest.raises(CellError, match="invalid kernel ID"):
+        kernels.by_id(f"fused_collective_gemm/{kernel_id}", tmp_path)
+
+
+def test_an_operator_is_in_a_group_or_not_but_has_one_directory(tmp_path):
+    path = make_grouped_cell(tmp_path)
+    (path.parents[2] / "notes.txt").write_text("")
+    make_cell(tmp_path, "all_gather_gemm/gfx950/other")
+    where = "(a Cell is kernels/<operator>/<arch>/<cell>/)"
+    assert kernels.check(tmp_path) == [
+        f"kernels/fused_collective_gemm/notes.txt: not inside a Cell {where}",
+        "kernels/fused_collective_gemm/all_gather_gemm/: the operator is kernels/all_gather_gemm/ already "
+        "(a kernel ID names no group)",
+    ]
+
+
+def test_an_include_of_a_cell_in_a_group_is_a_boundary_violation(tmp_path):
+    make_grouped_cell(tmp_path)
+    include = (
+        '#include "primus_turbo/kernels/fused_collective_gemm/all_gather_gemm/gfx950/exact_4096/src/t.h"\n'
+    )
+    make_cell(tmp_path, files={"src/k.cu": include})
+    (error,) = kernels.check(tmp_path)
+    assert error.endswith("reaches into the Cell all_gather_gemm/gfx950/exact_4096")
+
+
 def test_a_manifest_above_or_inside_a_cell_is_reported(tmp_path):
     path = make_cell(tmp_path)
     assert kernels.check(tmp_path) == []

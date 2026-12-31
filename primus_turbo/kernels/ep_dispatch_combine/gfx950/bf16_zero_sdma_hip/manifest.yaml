@@ -1,0 +1,91 @@
+operator: ep_dispatch_combine
+arch: gfx950
+backend: hip
+precision: bf16
+frameworks: [pytorch]
+abi: c
+shapes:
+  - {tokens: [1, 4096], hidden: [8, 7168], experts: [1, 1024], topk: [1, 16], ranks: [1, 4]}
+contract: >-
+  MoE expert-parallel dispatch and combine of bf16 rows over a process group (one process per GPU, one host), the
+  rows moved by the SDMA engines (ZeroEP). Three entries, bound by src/bind.py from zero_ep_api of the Cell's
+  library (the C table of src/c_api.cu): context(group, *, experts, topk, hidden, max_tokens, capacity=None,
+  num_queues=None) -> ctx, collective over group (every rank, same order, same arguments), creates this rank's
+  engine (SDMA queues of the device, shared by the contexts of the process: drive them from one stream) and the
+  symmetric combine buffers, and grows routing and staging buffers on use; ctx.release() (collective) frees them,
+  after which the context refuses every call. dispatch(ctx, x, topk_idx, probs) -> (recv_x, permuted_probs,
+  group_lens, group_offs, transfer): x bf16 [tokens, hidden] contiguous, tokens <= max_tokens (0 allowed),
+  topk_idx int64 [tokens, topk] with distinct experts per token in [0, experts), any other id meaning none (main:
+  -1 and below; an id from experts on lost its route and wrote past the routing lists, from 1024 on faulted the
+  GPU), probs fp32
+  [tokens, topk]; rank r owns experts [r * experts / ranks, (r + 1) * experts / ranks); recv_x bf16
+  [group_offs[-1], hidden] holds the rows routed to this rank's experts, expert-contiguous, the sources in rank
+  order inside an expert (the order inside a source is free), permuted_probs fp32 the prob of each row, group_lens
+  int64 [experts / ranks] and group_offs int64 [experts / ranks + 1] their counts and exclusive prefix, transfer
+  the handle of the call. The host blocks until every rank's counts are known (no stream sync); the rows are ready
+  on torch's current stream. combine(ctx, y, transfer, weighted=True, grad_permuted_probs=None) -> out bf16
+  [tokens, hidden], out[t] = sum over k of w[t, k] * y[row of (t, k)] (w the probs if weighted, else 1; zero for a
+  token without experts), y bf16 with a row per received row; with grad_permuted_probs (fp32, one per received
+  row) also grad_probs fp32 [tokens, topk]. Partial sums are rounded to bf16 per rank, then summed in fp32 and
+  rounded. The context's methods are the whole protocol of main's ZeroEPPool (dispatch / wait / permuted_probs /
+  replay / combine_post / combine_final / release_transfers / overflowed / reset_overflow / resize_capacity /
+  memory): a transfer holds its routing buffer until ctx.release_transfers(transfer), on every rank in the same
+  order. A dispatch that would deliver more than the capacity (rows of a staging buffer, default 1.5 x max_tokens
+  x topk) to some rank is dropped on every rank: zero rows, zero outputs, ctx.overflowed() true; the caller checks
+  it and resizes. Refused with ValueError, before any work: a configuration outside the shapes above, experts not a
+  multiple of ranks, hidden not a multiple of 8, num_queues other than 1, a capacity below 1, and tensors of
+  another dtype, rank, layout, device or shape. Protocol errors (a wait twice, a combine before its wait, a
+  release between the halves of a combine) are RuntimeError. Needs HSA_ENABLE_SDMA=0 (ROCr's own SDMA copies
+  share the engines). Validated on gfx950 only, with 1 to 4 ranks of one host.
+entry:
+  context: libzero_ep.so:zero_ep_api
+  dispatch: libzero_ep.so:zero_ep_api
+  combine: libzero_ep.so:zero_ep_api
+build: bash src/build.sh
+common_deps: [hip/base, hip/sdma]
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_zero_ep.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  ZeroEP of main: the MoE token dispatch and combine whose rows only the SDMA copy engines move between the GPUs
+  (user-mode SDMA queues created through the KFD thunk, packets written by a GPU kernel), the received rows
+  expert-contiguous for the grouped GEMM without a permute. The device code and the engine are main's, unchanged;
+  the C entry, the PyTorch binding and the context are this Cell's, built into a library of its own with the
+  static libhsakmt.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - csrc/kernels/zero/ep/zero_ep.cu
+    - csrc/kernels/zero/ep/common.cuh
+    - csrc/kernels/zero/ep/dispatch.cuh
+    - csrc/kernels/zero/ep/wait.cuh
+    - csrc/kernels/zero/ep/combine.cuh
+    - csrc/kernels/zero/ep/gfx950/tuning.cuh
+    - csrc/kernels/zero/ep/gfx950/queues.cuh
+    - csrc/kernels/zero/ep/gfx950/post.cuh
+    - csrc/kernels/zero/ep/gfx950/expand.cuh
+    - csrc/include/primus_turbo/zero_ep.h
+    - csrc/pytorch/zero_ep/zero_ep.cpp
+    - primus_turbo/pytorch/kernels/moe/zero_ep_impl.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+  changes: >-
+    The SDMA layer (csrc/kernels/zero/common) is the component hip/sdma. The native sources under src/ep and
+    src/zero_ep.h are main's files with their include paths only rewritten (kernels/zero/ep/ -> ep/,
+    primus_turbo/zero_ep.h -> zero_ep.h, primus_turbo/macros.h -> macros.h of common/hip/base); main's
+    gfx1250 headers are not copied, the #if branches that include them are dead in this gfx950 build. New:
+    src/c_api.cu (zero_ep.h as C functions with a status and a message, in one table), src/engine.py (the
+    checks and methods of main's pybind Engine, csrc/pytorch/zero_ep/zero_ep.cpp, over that table; ValueError
+    for a tensor it cannot take), src/bind.py, src/supports.py and src/build.sh. src/context.py is main's
+    ZeroEPPool of zero_ep_impl.py as ZeroEPContext: the engine is passed in, no process-wide registry of
+    pools (ZeroEPPool.get, zero_ep_overflow_check and zero_ep_grow_capacity are not here), release ->
+    release_transfers and destroy -> release, and dispatch and replay refuse x of another dtype than bf16
+    (main moves its bytes and returns them as bf16). One fix in the device code, src/ep/dispatch.cuh route():
+    an expert id from E on counts as no expert (main counted ids up to 1024 into the block's counts and wrote
+    their token lists past the routing buffer's, over the next buffers' metadata, and from 1024 on faulted
+    the GPU). src/symm_mem.py is main's SymmetricMemory without its triton barrier kernel and workspace
+    cache; src/hip_runtime.py is pyhip_runtime_wrapper.py unchanged. The autograd functions of main's
+    ops/moe/zero_ep_dispatch.py stay with the front end.

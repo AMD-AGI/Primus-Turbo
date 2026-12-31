@@ -1,0 +1,85 @@
+operator: all_gather_gemm
+arch: gfx1250
+backend: flydsl
+precision: bf16
+frameworks: [pytorch]
+abi: c
+shapes:
+  - {m: [512, 4096], n: [512, 4096], k: [576, 4096], ranks: [2, 4]}
+contract: >-
+  out [ranks * m, n] = all_gather(a) @ b.T, rank src's rows at src * m: a [m, k] this rank's rows, b [n, k], out preallocated, bf16 tensors on the current GPU, over a torch.distributed process group,
+  one gfx1250 GPU per rank, out contiguous and overlapping neither operand, every element of out
+  overwritten, fp32 accumulation; within the shapes, those that src/supports.py refusal allows
+  (production's ag_gemm_sdma launch limits) and m a multiple of chunks * 256. The GEMM is FlyDSL's
+  ag_gemm_sdma launch; its copies go on the SDMA engines, posted by the GPU into user-mode queues
+  (the Zero* pusher of the HIP backend). State is an explicit context (src/entry.py): ctx =
+  context(group, num_queues=None) holds the group's symmetric heap, SDMA posters and call epochs;
+  the first call makes them, larger ones grow the heap (collectively); ctx.release() frees them
+  (collective). run(ctx, a, b, out, chunks=None) is collective: every rank, same shapes, same order
+  on its current stream (the post kernel, the FlyDSL launch, a join kernel); out is complete and a
+  may be reused once the stream moves past the call. The first call of a shape compiles the
+  launch. Every call this Cell cannot compute raises ValueError before anything is enqueued; a GPU
+  that is not gfx1250 raises RuntimeError. Run with HSA_ENABLE_SDMA=0.
+entry:
+  context: libzero_sdma.so:zero_symbol
+  run: libzero_sdma.so:zero_symbol
+build: bash src/build.sh
+supports: src/supports.py:supports
+common_deps: [flydsl/buffer_ops, flydsl/prims, hip/base, hip/sdma, hip/sdma_poster]
+owner: turbo-core
+tests: [tests/test_all_gather_gemm.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  Production's FlyDSL backend of the Zero* collective GEMMs on gfx1250: the FlyDSL ag_gemm_sdma GEMM
+  launch with the collective's copies posted by the GPU on the SDMA engines through the Zero* pusher
+  (main runs it over the HIP backend's workspace, so the two may be mixed on a group; here each Cell
+  has its own context). A chunked pipeline: a small kernel on the caller's stream, before the GEMM, writes the
+  packets into user-mode SDMA queues and rings their doorbells: per piece and peer a COPY_LINEAR, then a FENCE
+  that writes the epoch into the peer's flag. No CU and no host moves the data.
+  One launch, one output tile per workgroup: the tiles of the own rows run first and read `a` directly; the
+  tiles of the peers' rows follow in the order the pieces are expected, each spinning until the flag of its
+  piece reaches the call's epoch, then reading the rows from this rank's bank. So the GEMM starts before the
+  all-gather ends, and a tile waits for one piece only.
+  A join kernel after the GEMM waits until this rank's copies are done.
+  NOT validated: gfx1250 was unreachable when it was migrated (and
+  communication is not tested there in this round); the shapes are those of
+  all_gather_gemm/gfx1250/bf16_nt_sdma_flydsl, whose kernel files it copies; its library compiles for gfx1250,
+  the FlyDSL launch compiles at its first call, neither has run.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/fused_collective_gemm/gfx1250/zero_collective_gemm.py
+    - primus_turbo/flydsl/fused_collective_gemm/gfx1250/ag_gemm_kernel.py
+    - primus_turbo/flydsl/fused_collective_gemm/gfx1250/sdma.py
+    - primus_turbo/flydsl/fused_collective_gemm/workspace.py
+    - primus_turbo/flydsl/fused_collective_gemm/common.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_consts.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_device_helpers.py
+    - primus_turbo/flydsl/mega/gfx1250/bf16/gemm_nt_tile.py
+    - primus_turbo/flydsl/mega/gfx1250/ep_intranode.py
+    - primus_turbo/flydsl/mega/gfx1250/prims.py
+    - primus_turbo/flydsl/mega/gfx1250/symm_buffer.py
+    - primus_turbo/flydsl/deep_ep/common.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+    - csrc/pytorch/zero_collective
+    - primus_turbo/pytorch/kernels/zero/pusher.py
+    - primus_turbo/pytorch/kernels/zero/runtime.py
+    - primus_turbo/pytorch/kernels/zero/workspace.py
+  changes: >-
+    src/op.py is production's zero_ag_gemm without its benchmark split (parts), on the context, asserts
+    raised as ValueError. The FlyDSL kernel files are those of all_gather_gemm/gfx1250/bf16_nt_sdma_flydsl
+    (themselves production's, see its provenance) with their imports sorted. The Zero* parts are
+    those of the HIP Cells (all_gather_gemm/gfx1250/bf16_zero_sdma_hip): the SDMA layer and the poster of the
+    components hip/sdma and hip/sdma_poster, the C layer src/c_api.cu, and the host code renamed zero_*.py
+    beside the FlyDSL files of the same names, with the group's workspace and pusher held by the explicit
+    context.
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    the FlyDSL kernel files: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team, Apache-2.0; src/c_api.cu and src/zero_*.py are Primus-Turbo's own
+    code (MIT, the repository's LICENSE).
