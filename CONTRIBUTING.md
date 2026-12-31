@@ -38,8 +38,9 @@ Primus-Turbo/
 │   │   ├── ops/<operator>/    # one folder per operator: public API and autograd, contracts/, dispatch/
 │   │   └── core/dispatch/     # what the operators share of the choice of a kernel
 │   ├── jax/               # JAX front end, bindings/ (C++)
-│   ├── kernels/           # Kernel Cells, <operator>/<arch>/<cell>/, and the tools that read them
-│   ├── common/            # components several Cells are built from; package utilities
+│   ├── kernels/           # Kernel Cells, <operator>/<arch>/<cell>/, and the tools that read them;
+│   │                      #   <operator>/_common/: components that implement that operator
+│   ├── common/            # components of no one operator that several Cells are built from; package utilities
 │   └── capabilities.py    # what an installed Primus-Turbo has, for other repositories to ask
 ├── tools/, setup.py       # build: compiles what the manifests of Cells and components list
 ├── tests/                 # public operators and tooling (a Cell's tests are in the Cell)
@@ -57,7 +58,7 @@ How a call reaches a kernel, and what each directory is for: [docs/architecture.
 |---|---|---|
 | a new kernel, or a faster one for some shapes | a new Kernel Cell, `primus_turbo/kernels/<operator>/<arch>/<cell>/` | [Kernel Cell rules](primus_turbo/kernels/README.md), [kernel-develop](agent/skills/kernel-develop/SKILL.md) |
 | a fix or tuning of an existing kernel | that Cell's directory only | the same |
-| code several kernels are built from | a component, in a PR of its own | [components](primus_turbo/common/README.md) |
+| code several kernels are built from | a component, in a PR of its own: `primus_turbo/kernels/<operator>/_common/` when it implements that operator, `primus_turbo/common/` when it is of no operator | [components](primus_turbo/common/README.md) |
 | which kernel an operator runs: default, limits, fallback | `primus_turbo/pytorch/ops/<operator>/dispatch/` | [develop-feature](agent/skills/primus-turbo-develop/develop-feature/SKILL.md) |
 | an operator's arguments or autograd | `primus_turbo/pytorch/ops` | the same |
 | what correct means or how time is measured | `primus_turbo/pytorch/ops/<operator>/contracts/`, in a PR of its own | [Kernel Cell rules](primus_turbo/kernels/README.md) |

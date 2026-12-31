@@ -32,7 +32,7 @@ Decide before writing code, and do one kind per PR. Where each kind of code live
 | **New Cell** | one new directory and nothing else: no README above it lists Cells | its tests pass, it is timed against the baselines in one run, `evidence` says pass |
 | **Existing Cell** | that Cell's directory, contract unchanged | the same on the final source, plus old against new version in one run, no claimed shape lost. If production runs the Cell, also the public operator's tests |
 | **Legacy migration** | the legacy file, the lines that call it, the Cell | same results and no slower than the old code, which is then deleted. One kernel per PR |
-| **Common component** | `primus_turbo/common/<component>/` | every dependent Cell is validated and recorded again |
+| **Common component** | `primus_turbo/common/<component>/`, or `primus_turbo/kernels/<operator>/_common/<path>/` for one that implements that operator | every dependent Cell is validated and recorded again |
 | **New operator** | `kernels/<operator>/README.md`, its contracts in `pytorch/ops/<operator>/contracts/`, its row in `kernels/README.md`, the contracts' tests | each contract accepts a correct kernel and rejects each kind of wrong one; its Cells follow, one PR each |
 | **Contract** | `pytorch/ops/<operator>/contracts/<contract>.py` and its tests | every Cell it judges is recorded again |
 
@@ -47,7 +47,7 @@ stop and raise that as a separate change: the operator around a kernel follows
 1. **Independence before reuse.** Share primitives and knowledge, not kernel implementations.
    Copying an algorithm into your Cell is fine; depending on someone else's is not. Similar code
    in two Cells is not a reason to refactor either, to extract a component, or to edit
-   `common/`. Tiles, main loops, pipelines and tuning strategies stay local.
+   `common/` or an operator's `_common/`. Tiles, main loops, pipelines and tuning strategies stay local.
 2. **Claim only what you validated.** Shapes, architectures, precisions, frameworks and device
    counts in the manifest are claims. Narrow the claim rather than loosen a test.
 3. **Never fabricate.** Report only tests and benchmarks you ran. A CPU check is not GPU evidence,
@@ -152,7 +152,9 @@ same PR.
 
 **A common component.** Name every Cell that depends on it (`list --json`, and components that
 include it), then validate, benchmark and record each. If only one Cell wants the change, it belongs
-in that Cell.
+in that Cell. A new component goes where what it is puts it: in `kernels/<operator>/_common/<path>/`
+when it implements that operator (its Cells declare `<operator>/_common/<path>`; nothing of another operator
+and nothing under `common/` may use it), in `common/<technology>/<component>/` when it is of no operator.
 
 ## Judgment calls that go wrong most often
 

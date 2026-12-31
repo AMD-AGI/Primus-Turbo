@@ -79,7 +79,8 @@ primus_turbo/pytorch/modules              layers
 primus_turbo/pytorch/core                 backend settings, quantization configs, gradient ownership
 primus_turbo/jax                          JAX bindings of grouped GEMM and quantization
 primus_turbo/kernels/<op>/<arch>/<cell>   Kernel Cells: one kernel each, with tests, benchmark, records
-primus_turbo/common/<tech>/<component>    what several Cells are built from
+primus_turbo/kernels/<op>/_common/<path>  what implements that operator and several of its Cells are built from
+primus_turbo/common/<tech>/<component>    what several Cells are built from and is of no one operator
 primus_turbo/pytorch/bindings, jax/bindings   C++: operator registration and tensor conversion
 ```
 
@@ -103,7 +104,7 @@ Each operator registers several backends and picks one per call: a pin in code, 
 
 | Backend | Kernels |
 |---|---|
-| `HIPBLASLT`, `CK` | library kernels, through launchers in `common/hip` |
+| `HIPBLASLT`, `CK` | library kernels, through launchers: `common/hip/hipblaslt_matmul`, `kernels/<op>/_common/ck` |
 | `TRITON` | Triton kernels |
 | `FLYDSL` | FlyDSL kernels |
 | `TURBO` | HIP kernels of this repository |

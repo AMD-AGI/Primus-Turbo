@@ -100,7 +100,10 @@ an independent review.
 - **Blocking**: correctness, safety, compatibility, invalid benchmark claims, or a fundamental
   architecture violation. The PR must not merge until it is resolved. In particular:
   - production implementation that depends directly on another Cell;
-  - an algorithm-specific main loop, tile implementation or scheduling moved into `common/`;
+  - an algorithm-specific main loop, tile implementation or scheduling moved into `common/` or into an
+    operator's `_common/`;
+  - code that implements one operator added under `common/` (it is that operator's,
+    `kernels/<operator>/_common/<path>/`), or a component of one operator used by another;
   - a shared dependency change that introduces production behavior nobody validated;
   - correctness or performance evidence from one Cell presented as evidence for another Cell
     that was modified;

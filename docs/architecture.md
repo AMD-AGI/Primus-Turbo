@@ -31,7 +31,8 @@ primus_turbo/
   kernels/                          Kernel Cells and the tools that read them; imports nothing of the dispatch, and
                                     reads a contract by its name
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
-  common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
+    <operator>/_common/<path>/      source that implements this operator and several of its kernels are built from
+  common/<technology>/<component>/  source of no one operator that several kernels are built from (hip, flydsl, triton)
   capabilities.py                   what an installation has, for other repositories to ask
 tests/                              the public operators and the tooling
 benchmark/                          the GEMMs of whole models through the public operators
@@ -45,7 +46,7 @@ Every source file has one owner, and it is changed in its owner's directory:
 | Code | Owner |
 |---|---|
 | a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
-| source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
+| source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `kernels/<operator>/_common/<path>/` when it implements that operator, `common/<technology>/<component>/` when it is of no operator |
 | registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
 | the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator's dispatch: `pytorch/ops/<operator>/dispatch/`, with its defaults as data in `dispatch/policies/<arch>.py` (the dense and the grouped GEMM); what every operator shares of it is `pytorch/core/dispatch/` |
 | what a Cell of one signature implements, and how it is judged | the operator: `pytorch/ops/<operator>/contracts/<contract>.py` |
@@ -265,8 +266,9 @@ Times of different protocols are not compared; a harness names its protocol in e
 ## Library backends
 
 Every kernel of Primus-Turbo's own is a Cell. hipBLASLt and Composable Kernel are libraries: their
-calls are the components `common/hip/hipblaslt_matmul`, `common/hip/ck_gemm` and
-`common/hip/ck_grouped_gemm`, which the front end binds as the HIPBLASLT and CK backends.
+calls are the components `common/hip/hipblaslt_matmul` (one matmul, which the dense and the grouped GEMM both
+launch), `kernels/gemm/_common/ck` and `kernels/grouped_gemm/_common/ck` (CK's GEMM of each operator, in that
+operator), which the front end binds as the HIPBLASLT and CK backends.
 
 A library becomes a Cell like any other kernel: hipBLASLt's bf16 / fp16 / fp32 GEMM is the Cell
 `gemm/generic/bf16_hipblaslt`, which calls the launcher the package builds at install and declares the library it

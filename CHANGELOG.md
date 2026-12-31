@@ -481,6 +481,24 @@ The entries after this section are of `main`; the operators of the branch are in
   imports: a contract imports nothing of the front ends but its own package; `pytorch/core/dispatch` no operator and
   no other module of a front end; an operator's `dispatch/`, of the front ends, only `pytorch/core/dispatch` and the
   `dispatch/` and `contracts/` of operators. Nothing under `kernels/` imports either dispatch.
+- A component that implements one operator is in that operator's directory,
+  `primus_turbo/kernels/<operator>/_common/<path>/`; `primus_turbo/common/` keeps what is of no one operator.
+  The launchers of Composable Kernel's GEMMs moved, their files unchanged. The entries above name the paths of their
+  time.
+
+  | Was | Is | Its Cells declare |
+  |---|---|---|
+  | `primus_turbo/common/hip/ck_gemm/` | `primus_turbo/kernels/gemm/_common/ck/` | `common_deps: [gemm/_common/ck]`, was `[hip/ck_gemm]` |
+  | `primus_turbo/common/hip/ck_grouped_gemm/` | `primus_turbo/kernels/grouped_gemm/_common/ck/` | `common_deps: [grouped_gemm/_common/ck]`, was `[hip/ck_grouped_gemm]` |
+
+  `common_deps` names such a component by its path under `kernels/`, and a build command reaches it as
+  `$OPERATOR_COMMON/<path>`. `python -m primus_turbo.kernels check` rejects its use by another operator or by
+  anything under `common/`, and holds an operator's `_common/` to components. The package is built as it was: the
+  same compile units go into `libprimus_turbo_kernels` (those of the two launchers after the ones of `common/`), and
+  a binding includes a component's header by its file name. The source hash of the nine CK Cells
+  (`gemm/generic/fp8_*_ck`, `grouped_gemm/generic/*_ck`) changed with the path of their component: a signature whose
+  winner auto-tune keeps on disk and that one of them competes for is timed again once. Their records are as they
+  were.
 
 ### New features
 
