@@ -40,7 +40,8 @@ batch dim first. One kernel family, one 128 x 128 bf16 tile per workgroup (8 wav
   rows / blocks: scale 127, Turbo's grouped contract); HIP's 8-tuple with both padded lens / offsets.
 * producers of the tile besides a plain load: fused GLU / dGLU (MoE), gather (permute), gather of E4M3 rows with
   raw E8M0 scales (``P_FP8``, MegaMoE's dispatched rows: dequantized exactly, the row copy keeps their codes and
-  scales, the column copy re-quantizes).
+  scales, the column copy re-quantizes), and Muse Spark's head norm times its sigmoid gate (``P_ONORM``, dense:
+  Primus's Triton o_norm gate kernel's values, bit for bit).
 """
 
 from __future__ import annotations
@@ -85,7 +86,7 @@ CPITCH = BM + 32  # LDS bytes per staged column-copy row (2-way bank conflicts o
 NT = 256  # 8 waves
 # TDM group-1 word 0: 2-byte elements, LDS padding 4 dwords after every 64 (one tile row)
 TDM_W0 = (1 << 16) | (1 << 20) | (5 << 22) | (3 << 25)
-P_DENSE, P_GROUPED, P_GLU, P_DGLU, P_GATHER, P_FP8 = range(6)  # producers of the bf16 tile
+P_DENSE, P_GROUPED, P_GLU, P_DGLU, P_GATHER, P_FP8, P_ONORM = range(7)  # producers of the bf16 tile
 O_ROWS, O_COLS = 1, 2  # outputs
 SHUF_ROW, SHUF_COL = 4, 8  # ``layout`` bits: the row / column copy's codes in 16x16 blocks
 _PACK = 1  # the kernel's layout bit of a row copy with packed scales (all but the wire rows)
@@ -272,6 +273,25 @@ def _dact8(d, g, u, prob, act, clamp, alpha=1.0, offset=0.0):
     return _glu_kept(dp * uc * da, kept_g, lanes=8), _glu_kept(dp * a, kept_u, lanes=8), gp
 
 
+def _onorm8(x, g, eps):
+    """Primus's Triton o_norm gate (``_o_norm_gate_fwd_kernel``) on 8 columns of a 64-column head (f32, the head on 8
+    consecutive lanes), its instructions in its order: the sum of squares as that kernel compiles it (per lane
+    (fma(x0, x0, x2 x2) + fma(x4, x4, x6 x6)) + (fma(x1, x1, x3 x3) + fma(x5, x5, x7 x7)); lanes by DPP xor 4, 2, 1),
+    times 1 / 64 plus eps, the hardware rsqrt; x r rounded to bf16 times 1 / (1 + 2^(-g log2 e)), an exact division
+    (the exp2 differs from llvm.exp2's only below 2^-126, where 1 + it rounds to 1 either way)."""
+    p = [fx.Float32(fx.fma(x[i], x[i], x[i + 2] * x[i + 2])) for i in (0, 1, 4, 5)]
+    s = (p[0] + p[2]) + (p[1] + p[3])
+    for k in (4, 2, 1):
+        s = s + _dpp(s.bitcast(I32), 0x160 + k).bitcast(fx.Float32)
+    r = fx.Float32(_rocdl.rsq(T.f32, _raw(s * fx.Float32(1.0 / 64) + fx.Float32(eps))))
+    y = (x * r).to(fx.BFloat16).to(fx.Float32)
+    ex = Vec.from_elements(
+        [fx.Float32(rocdl.exp2(T.f32, _raw(g[i] * fx.Float32(-1.4426950408889634)))) for i in range(8)],
+        fx.Float32,
+    )
+    return y * (_splat_f32(fx.Float32(1.0), 8) / (ex + fx.Float32(1.0)))
+
+
 def _bf8(v):
     return v.to(fx.BFloat16).bitcast(I32)
 
@@ -310,6 +330,9 @@ def _launch(
     ALPHA: Constexpr[float],
     OFFSET: Constexpr[float],
     NOPROB: Constexpr[int],
+    ONPG: Constexpr[int],
+    ONSG: Constexpr[int],
+    ONEPS: Constexpr[float],
 ):
     NKT = (K + BK - 1) // BK
     # A TDM load addresses whole BK-column tile rows (its inner extent bounds the data, not the addressing): in a
@@ -318,12 +341,12 @@ def _launch(
     # masked 16-byte loads instead (K % 8 == 0: whole 16-byte chunks). Inputs with K % 8 != 0 or K < 64 (a row
     # reads several rows ahead) get storage past their end from the entries instead (``_check``).
     TAIL = K % BK != 0 and K % 8 == 0
-    EXP = PROD != P_DENSE  # the MoE producers: expert-padded copies
+    EXP = PROD not in (P_DENSE, P_ONORM)  # the MoE producers: expert-padded copies
     HALVES = 2 if PROD == P_DGLU else 1  # dGLU quantizes dgate (columns [0, K)) and dup ([K, 2K))
     KV = NKT * BK  # columns of a half in the row copy: K padded to 128 (zero codes, byte-0 scales)
     OW = HALVES * KV  # row-copy width
     KBO, RT = OW // 32, OW // BK  # 32-blocks / 128-column steps of a row
-    NTILE = {P_GLU: 2, P_DGLU: 3}.get(PROD, 1)
+    NTILE = {P_GLU: 2, P_DGLU: 3, P_ONORM: 2}.get(PROD, 1)
     TILE = BM * PITCH
     O_SR = NTILE * TILE  # scale bytes: the row copy's [BM][4], then the column copy's [BK][4]
     O_SC, O_TAB = O_SR + BM * 4, O_SR + (BM + BK) * 4
@@ -401,6 +424,18 @@ def _launch(
                     for w in range_constexpr(NTILE):
                         if wave == I32(w):
                             _tdm_load(base + I32(w * TILE), src[w], cols, nreal, K if w == 2 else 2 * K)
+                    rocdl.s_wait_tensorcnt(0)
+            elif const_expr(PROD == P_ONORM):  # x and its gate's heads (a view: rows i32_t elements apart)
+                if wave < I32(2):  # heads of 64 columns, ONPG per group of ONSG gate elements
+                    h0 = k0 // I32(64)
+                    goff = (h0 // I32(ONPG)) * I32(ONSG) + (h0 % I32(ONPG)) * I32(64)
+                    src = [
+                        _addr(arg_x) + (row0 * I64(K) + I64(k0)) * I64(2),
+                        _addr(arg_x2) + (row0 * I64(i32_t) + I64(goff)) * I64(2),
+                    ]
+                    for w in range_constexpr(2):
+                        if wave == I32(w):
+                            _tdm_load(base + I32(w * TILE), src[w], cols, nreal, K if w == 0 else i32_t)
                     rocdl.s_wait_tensorcnt(0)
             elif const_expr(PROD == P_GATHER):
                 # row r is x[dest2src[in0 + r]]: one 16-byte async load per lane and chunk
@@ -482,6 +517,22 @@ def _launch(
                         if const_expr(DBG):
                             at = (r * I32(OW) + I32(w * K) + k0 + c8) * I32(2)
                             buffer_store(res[w], dbg, at, mask=r < nreal, offset_is_bytes=True)
+                gpu.barrier()
+            if const_expr(PROD == P_ONORM):  # bf16(bf16(x * r) * sigmoid(gate)) in place, r per row and head
+                if const_expr(DBG):  # the bf16 values, for the tests
+                    dbg = _rsrc(_addr(arg_dbg) + row0 * I64(K * 2), nreal * I32(K * 2))
+                for i in range_constexpr(BM * BK // 8 // NT):
+                    q = t + I32(i * NT)
+                    r, c8 = q // I32(16), (q % I32(16)) * I32(8)  # a head's 8-column chunks on 8 lanes
+                    off = base + r * I32(PITCH) + c8 * I32(2)
+                    xv = Vec(_lds_v4(off)).bitcast(fx.BFloat16).to(fx.Float32)
+                    gv = Vec(_lds_v4(off + I32(TILE))).bitcast(fx.BFloat16).to(fx.Float32)
+                    res = _bf8(_onorm8(xv, gv, ONEPS))
+                    _lds_st(off, res, 16)
+                    if const_expr(DBG):
+                        buffer_store(
+                            res, dbg, (r * I32(K) + k0 + c8) * I32(2), mask=r < nreal, offset_is_bytes=True
+                        )
                 gpu.barrier()
             if const_expr(B2D):  # 32 x 32 block maxima: 16 lanes per block, 2 rows each
                 bi, sub = t // I32(16), t % I32(16)
@@ -679,6 +730,7 @@ def _run(
     clamp=0.0,
     alpha=1.0,
     offset=0.0,
+    onorm=(0, 0, 0.0),
 ):
     """Launch one kernel of the family: ``mc`` / 128 token tiles x ceil(``k`` / 128). ``outs`` = (q_row, s_row,
     q_col, s_col, lens / offs of the column copy, of the row copy (int64 [2, G + 1]: lens, offsets)), any None. The
@@ -695,7 +747,21 @@ def _run(
     G, zprob = 0 if go is None else go.shape[0] - 1, int(prod == P_GATHER and p is not None)
     glu = (float(alpha), float(offset))
     noprob = int(prod in (P_GLU, P_DGLU) and p is None)
-    tail = (k, prod, out, b2d, G, act, float(clamp or 0.0), int(dbg is not None), zprob, lay, *glu, noprob)
+    tail = (
+        k,
+        prod,
+        out,
+        b2d,
+        G,
+        act,
+        float(clamp or 0.0),
+        int(dbg is not None),
+        zprob,
+        lay,
+        *glu,
+        noprob,
+        *onorm,
+    )
     dev = torch.cuda.current_device()
     # one device (the outputs are on x's), so the compiling call and the later ones launch on the same stream
     for a in (x, x2, go, p, gp, dbg):
@@ -885,6 +951,61 @@ def quant_mxfp8(x, out_dtype=torch.float8_e4m3fn, blk_2d=False, rows=True, cols=
 def quant_mxfp8_rows(x, out_dtype=torch.float8_e4m3fn):
     """MegaMoE's wire format, the row copy of x [M, K] with raw scales: (q [M, K'], s [M, K' / 32] e8m0)."""
     return _dense(x, out_dtype, False, O_ROWS, 0)[:2]
+
+
+def o_norm_gate_quant_mxfp8(x, gate, heads_per_group, group_stride, eps, layout=0, out=None):
+    """Muse Spark's o_norm gate + dual cast: y = bf16(bf16(x * rsqrt(mean(x^2) + eps)) * sigmoid(gate)) per 64-column
+    head of x [M, K] bf16 (K % 128 == 0), quantized as ``quant_mxfp8(y, layout=layout)`` would quantize it, in its
+    allocations; y as Primus's Triton ``_o_norm_gate_fwd_kernel`` computes it, bit for bit. ``gate``: bf16 with
+    token rows (stride(0) elements apart) of groups ``group_stride`` elements apart, ``heads_per_group`` (even) heads
+    of 64 elements each (the gate slice of a packed QKV, read in place). ``out`` [M, K] bf16: also receives y (the
+    tests check it)."""
+    M, K = x.shape
+    if (
+        x.dtype != torch.bfloat16
+        or gate.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or K % BK
+        or heads_per_group % 2
+        or gate.shape[0] != M
+        or gate.stride(-1) != 1
+        or (K // 64) % heads_per_group
+        or x.data_ptr() % 16
+        or gate.data_ptr() % 16
+        or gate.stride(0) % 8
+        or group_stride % 8
+    ):
+        raise ValueError(
+            f"mxfp8_quant_gfx1250: o_norm gate needs contiguous bf16 x [M, K % 128 == 0] and a bf16 gate of M "
+            f"16-byte aligned rows, even heads per group; got x {x.dtype} {tuple(x.shape)}, gate {gate.dtype} "
+            f"{tuple(gate.shape)} stride {gate.stride()}, {heads_per_group} heads per group, group stride "
+            f"{group_stride}"
+        )
+    if out is not None and (out.shape != x.shape or out.dtype != torch.bfloat16 or not out.is_contiguous()):
+        raise ValueError(f"mxfp8_quant_gfx1250: out must be contiguous bf16 {tuple(x.shape)}")
+    o, lay = _copies(True, True, layout)
+    Mc = _ceil128(M)
+    Mb = -(-M // 16) * 16 if lay & SHUF_ROW else M
+    qr, sr = _carve(_spec((), Mb, K, lay & SHUF_ROW), x.device)
+    if Mb != M:
+        qr = qr[:M]
+    qc, sc = _carve(_spec((), K, Mc, lay & SHUF_COL), x.device)
+    onorm = (int(heads_per_group), int(group_stride), float(eps))
+    _run(
+        P_ONORM,
+        o,
+        lay,
+        x,
+        (qr, sr, qc, sc, None, None),
+        M,
+        Mc,
+        K,
+        x2=gate,
+        t=gate.stride(0),
+        dbg=out,
+        onorm=onorm,
+    )
+    return qr, sr, qc, sc
 
 
 def _grouped(prod, x, group_lens, group_offs, k, M, layout, rows=True, cols=True, **kw):
