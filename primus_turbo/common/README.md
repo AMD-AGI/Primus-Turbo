@@ -96,7 +96,7 @@ Kernel Cell  ──▶  common components  ──▶  external libraries
   external libraries. Dependencies between components form no cycle.
 - Nothing under `common/`, component or existing utility, Python or native, depends on
   `primus_turbo.kernels` or on any Cell.
-- A component that only the collective + GEMM Cells use is in
+- A component that only the Cells of one group use is in the `_common/` of the group, e.g.
   [`kernels/fused_collective_gemm/_common/`](../kernels/fused_collective_gemm/_common/README.md), which other Cells
   and `common/` cannot depend on. It may hold the kernel code those Cells share.
 - Components do not nest, and a component does no work at import (no GPU initialization, no

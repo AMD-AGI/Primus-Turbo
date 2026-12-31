@@ -18,6 +18,7 @@ recursive-include primus_turbo/pytorch *.md
 recursive-exclude primus_turbo/kernels *.pyc
 prune primus_turbo/kernels/*/*/*/_built
 prune primus_turbo/kernels/fused_collective_gemm/*/*/*/_built
+prune primus_turbo/kernels/moe/*/*/*/_built
 # What hipify writes beside a source when the extensions are built.
 global-exclude *.hip *_hip.h *_hip.hpp *_hip.cuh *_hip.cpp *_hip.cu
 recursive-include 3rdparty/composable_kernel/include *

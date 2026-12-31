@@ -17,12 +17,13 @@ kernels/<operator>/<arch>/<cell>/   # <arch>: a gfx ID, or "generic" for source 
   benchmark/                        # the shapes and baselines it is timed on
   results.jsonl                     # recorded runs, appended by --record
 
-kernels/fused_collective_gemm/<operator>/<arch>/<cell>/   # the same, for a collective fused with a GEMM
-kernels/fused_collective_gemm/_common/                    # components for the Cells of that directory only
+kernels/<group>/<operator>/<arch>/<cell>/   # the same, for the operators of a group
+kernels/<group>/_common/                    # components for the Cells of that group only
 ```
 
 - `<operator>/<arch>/<cell>` is the **kernel ID**. It is never renamed or reused.
-- The ID of a Cell in [`fused_collective_gemm/`](fused_collective_gemm/README.md) leaves that directory out:
+- The groups are [`fused_collective_gemm/`](fused_collective_gemm/README.md) (a collective fused with a GEMM) and
+  [`moe/`](moe/README.md) (the token exchange of a mixture of experts). An ID leaves the group out:
   `all_gather_gemm/gfx1250/bf16_nt_sdma_flydsl`. An operator's name is unique in all of `kernels/`.
 - A Cell is named `<precision>_<layout>_<specialization>_<backend>[_<variant>]`, in lowercase, each part only where it
   helps: `bf16_persistent_triton`, `mxfp8_nt_4wave_hip`.
@@ -34,8 +35,8 @@ kernels/fused_collective_gemm/_common/                    # components for the C
    never another Cell.
 2. **Copy, don't share.** Algorithm code (tiles, loops, pipelines, tuning) stays in each Cell; a copy records its
    origin in `parent` or `provenance`. Stable low-level primitives go to [`common/`](../common/README.md), in a PR of
-   their own. The collective + GEMM Cells also share kernel code that is the same in all of them, in
-   [`fused_collective_gemm/_common/`](fused_collective_gemm/_common/README.md).
+   their own. The Cells of a group also share kernel code that is the same in several of them, in the group's `_common/`,
+   e.g. [`fused_collective_gemm/_common/`](fused_collective_gemm/_common/README.md).
 3. **A fixed contract.** A Cell implements one contract. A different contract, algorithm or technology is a new Cell.
    Claims may widen with the tests; they do not narrow.
 4. **Honest claims.** Claim what the tests cover. A Cell refuses every other call; it never computes a wrong result
@@ -72,6 +73,7 @@ python -m primus_turbo.kernels build [KERNEL_ID ...] # native code, after an edi
 | write, change or migrate a kernel | [kernel-develop](../../agent/skills/kernel-develop/SKILL.md) |
 | see what an operator computes | the README in its directory, e.g. [`gemm/`](gemm/README.md), [`grouped_gemm/`](grouped_gemm/README.md) |
 | find or add a collective fused with a GEMM | [`fused_collective_gemm/`](fused_collective_gemm/README.md) |
+| find or add a dispatch or combine of a mixture of experts | [`moe/`](moe/README.md) |
 | review a kernel PR | [kernel-review](../../agent/skills/kernel-review/SKILL.md) |
 | know what a Cell implements and how it is judged | the operator's contracts, e.g. [`dispatch/gemm/contracts/`](../dispatch/gemm/contracts/__init__.py) |
 | know how the layers fit and why | [architecture](../../docs/architecture.md) |

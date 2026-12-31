@@ -601,13 +601,13 @@ def test_the_contract_replaces_the_majority_rule_and_only_for_its_operator(tmp_p
     make_cell(tmp_path, "gemm/gfx950/a", shapes=[{"rows": 1, "cols": 1}], layout=None, precision="fp8")
     make_cell(tmp_path, "gemm/gfx950/b", shapes=[{"rows": 1, "cols": 1}], layout=None)
     make_cell(tmp_path, "gemm/gfx950/c", layout="whatever")
-    make_cell(tmp_path, "moe/gfx950/x", shapes=[{"tokens": 1, "experts": 8}])
-    make_cell(tmp_path, "moe/gfx950/y", shapes=[{"tokens": 1, "groups": 8}])
+    make_cell(tmp_path, "routing/gfx950/x", shapes=[{"tokens": 1, "experts": 8}])
+    make_cell(tmp_path, "routing/gfx950/y", shapes=[{"tokens": 1, "groups": 8}])
     assert kernels.check(tmp_path) == [
         f"gemm/gfx950/a: shapes use the fields ['cols', 'rows'], but {WHERE} defines ['k', 'm', 'n']",
         f"gemm/gfx950/b: shapes use the fields ['cols', 'rows'], but {WHERE} defines ['k', 'm', 'n']",
-        "moe/gfx950/y: shapes use the fields ['groups', 'tokens'], but the Cells of operator moe use "
-        "['experts', 'tokens'] (as moe/gfx950/x)",
+        "routing/gfx950/y: shapes use the fields ['groups', 'tokens'], but the Cells of operator routing use "
+        "['experts', 'tokens'] (as routing/gfx950/x)",
     ]
 
 
@@ -647,13 +647,13 @@ def test_damaged_words_are_an_error_not_an_exception(tmp_path, source, error):
 def test_a_contract_belongs_to_its_operator(tmp_path):
     """Two operators may use one contract name; each Cell is held to the file of its own operator."""
     _contract(tmp_path, 'FIELDS = ("m", "n", "k")\n', name="fp8")
-    _contract(tmp_path, 'FIELDS = ("tokens", "experts")\n', operator="moe", name="fp8")
+    _contract(tmp_path, 'FIELDS = ("tokens", "experts")\n', operator="routing", name="fp8")
     make_cell(tmp_path, "gemm/gfx950/a", harness="fp8")
-    make_cell(tmp_path, "moe/gfx950/b", harness="fp8", shapes=[{"tokens": 1, "experts": 8}])
+    make_cell(tmp_path, "routing/gfx950/b", harness="fp8", shapes=[{"tokens": 1, "experts": 8}])
     assert kernels.check(tmp_path) == []
-    make_cell(tmp_path, "moe/gfx950/c", harness="fp8")
+    make_cell(tmp_path, "routing/gfx950/c", harness="fp8")
     assert kernels.check(tmp_path) == [
-        "moe/gfx950/c: shapes use the fields ['k', 'm', 'n'], but dispatch/moe/contracts/fp8.py defines "
+        "routing/gfx950/c: shapes use the fields ['k', 'm', 'n'], but dispatch/routing/contracts/fp8.py defines "
         "['experts', 'tokens']"
     ]
 
@@ -909,9 +909,11 @@ def test_cells_of_one_operator_use_the_same_shape_fields(tmp_path):
         "['k', 'm', 'n'] (as gemm/gfx942/a)",
     ]
     # two Cells that disagree: the later one by kernel ID is the one reported
-    make_cell(tmp_path, "moe/gfx950/x", shapes=[{"tokens": 1, "experts": 8}])
-    make_cell(tmp_path, "moe/gfx950/y", shapes=[{"tokens": 1, "groups": 8}])
-    assert kernels.check(tmp_path)[-1].startswith("moe/gfx950/y: shapes use the fields ['groups', 'tokens']")
+    make_cell(tmp_path, "routing/gfx950/x", shapes=[{"tokens": 1, "experts": 8}])
+    make_cell(tmp_path, "routing/gfx950/y", shapes=[{"tokens": 1, "groups": 8}])
+    assert kernels.check(tmp_path)[-1].startswith(
+        "routing/gfx950/y: shapes use the fields ['groups', 'tokens']"
+    )
 
 
 # ---- nothing under kernels/ escapes the checks ----
@@ -1174,7 +1176,7 @@ def test_the_package_files_and_caches_are_not_kernels(tmp_path):
     _write(tmp_path, "kernels/attention/__pycache__/x.pyc")
     _write(tmp_path, "kernels/gemm/gfx950/.pytest_cache/README.md")
     _write(tmp_path, "kernels/gemm/README.md")  # a family's README
-    (tmp_path / "kernels" / "moe" / "gfx942" / "empty").mkdir(parents=True)
+    (tmp_path / "kernels" / "routing" / "gfx942" / "empty").mkdir(parents=True)
     assert kernels.check(tmp_path) == []
 
 
@@ -1325,8 +1327,13 @@ def test_a_group_component_is_for_the_cells_of_its_group(tmp_path):
     only = f"kernels/{GROUP_TILE} is for the Cells of kernels/{GROUP}/ only"
     make_cell(tmp_path, "gemm/gfx950/other", common_deps=[GROUP_TILE])
     make_component(tmp_path, "hip/base", common_deps=[GROUP_TILE])
-    errors = kernels.check(tmp_path)
-    assert errors == [f"gemm/gfx950/other: common_deps: {only}", f"common/hip/base: common_deps: {only}"]
+    other = f"{_cell.GROUPS[1]}/_common/hip/other"
+    make_component(tmp_path, other, common_deps=[GROUP_TILE])
+    assert sorted(kernels.check(tmp_path)) == [
+        f"common/hip/base: common_deps: {only}",
+        f"gemm/gfx950/other: common_deps: {only}",
+        f"kernels/{other}: common_deps: {only}",
+    ]
 
 
 def test_a_group_component_is_declared(tmp_path):

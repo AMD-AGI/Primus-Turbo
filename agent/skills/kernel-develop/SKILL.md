@@ -33,7 +33,7 @@ Decide before writing code, and do one kind per PR. Where each kind of code live
 | **Existing Cell** | that Cell's directory, contract unchanged | the same on the final source, plus old against new version in one run, no claimed shape lost. If production runs the Cell, also the public operator's tests |
 | **Legacy migration** | the legacy file, the lines that call it, the Cell | same results and no slower than the old code, which is then deleted. One kernel per PR |
 | **Common component** | `primus_turbo/common/<component>/` | every dependent Cell is validated and recorded again |
-| **New operator** | `kernels/<operator>/README.md` (a collective fused with a GEMM: `kernels/fused_collective_gemm/<operator>/`), its contracts in `dispatch/<operator>/contracts/`, its row in `kernels/README.md`, the contracts' tests | each contract accepts a correct kernel and rejects each kind of wrong one; its Cells follow, one PR each |
+| **New operator** | `kernels/<operator>/README.md` (a collective fused with a GEMM: `kernels/fused_collective_gemm/<operator>/`; a dispatch or combine of a mixture of experts: `kernels/moe/<operator>/`), its contracts in `dispatch/<operator>/contracts/`, its row in `kernels/README.md`, the contracts' tests | each contract accepts a correct kernel and rejects each kind of wrong one; its Cells follow, one PR each |
 | **Contract** | `dispatch/<operator>/contracts/<contract>.py` and its tests | every Cell it judges is recorded again |
 
 The path below is written for a new Cell; [what differs](#the-other-kinds) for the others follows it.

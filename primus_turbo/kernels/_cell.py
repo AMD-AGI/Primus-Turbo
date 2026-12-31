@@ -30,7 +30,7 @@ KERNELS = "kernels"
 COMMON = "common"
 # Directories of kernels/ that hold operators instead of being one: kernels/<group>/<operator>/<arch>/<cell>/. A group
 # sorts the tree for its readers and is no part of an identity: the kernel ID stays <operator>/<arch>/<cell>.
-GROUPS = ("fused_collective_gemm",)
+GROUPS = ("fused_collective_gemm", "moe")
 # kernels/<group>/_common/<path>/: a component for the Cells of that group only. ``common_deps`` names it by its path
 # under kernels/, <group>/_common/<path>; the Cells that use it compile it, the build of the package does not.
 GROUP_COMMON = "_common"
