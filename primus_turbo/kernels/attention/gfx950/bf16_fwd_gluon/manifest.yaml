@@ -1,0 +1,62 @@
+operator: attention
+arch: gfx950
+backend: gluon
+precision: [bf16, fp16]
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {b: [1, 64], sq: [1, 16384], sk: [1, 16384], hq: [1, 128], hk: [1, 128], dqk: [1, 256], dv: [1, 256]}
+contract: >-
+  fwd(q, k, v, *, causal=False, softmax_scale=None, window=(-1, -1), sink=None) -> (out, lse). q [b, sq, hq, dqk],
+  k [b, sk, hk, dqk] and v [b, sk, hk, dv] are torch tensors on one gfx950 GPU, all bfloat16 or all float16, shaped
+  [b, s, h, d] and stored either all as dense bshd (contiguous) or all as dense bhsd (the [b, s, h, d] transpose of a
+  contiguous [b, h, s, d] tensor), at any address (one that does not start on 16 bytes is copied first); 0 < dv <=
+  dqk <= 256 and hq a multiple of hk (GQA, MQA). out = softmax(q k^T *
+  scale) v per query head, its key/value head being head // (hq / hk), computed in fp32 and rounded to the input
+  dtype; scale is softmax_scale (any finite number) or dqk ** -0.5. With causal, key j is seen by query i only when
+  j <= i + sk - sq (bottom-right aligned), and sq <= sk is required. out is [b, sq, hq, dv], allocated by the call, in
+  the storage order of q; lse is a new contiguous float32 [b, hq, sq] tensor, the natural-log log-sum-exp of each row
+  of the scaled scores. No sliding window (window must be (-1, -1)), no attention sink, no dropout, bias or ALiBi.
+  Enqueued on torch's current stream of the operands' device, not synchronized. The first call of a new combination
+  of shape, dtype, scale, causal and storage order compiles and autotunes the kernel (seconds to minutes); the
+  second one records a launch plan (it runs the call three more times on perturbed copies to check it) and later
+  calls replay it. Raises ValueError, launching nothing, for every other call (dtypes, ranks, devices, shapes that
+  do not agree, storage orders, window, sink, a non-finite scale, causal with sq > sk, another architecture), and
+  RuntimeError when the installed Triton has no Gluon CDNA4 compiler support. Each field's range is tested at its
+  bounds; tensors of more than 2^27 elements (the largest the tests and the benchmark ran) are taken but outside the
+  claim. Validated on gfx950 (MI355X) only.
+entry:
+  fwd: src/entry.py:fwd
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The Gluon flash-attention forward for gfx950 (CDNA4): a non-persistent kernel with a rotated four-cluster
+  schedule, its short-causal variant and its autotune search space, with the host launcher and the cached launch
+  plans. In main it is the forward of BackendType.GLUON (turbo.ops.flash_attn_func), taken for forward-only calls
+  over its whole domain and for calls that need a backward only where the Gluon backward
+  (attention/gfx950/bf16_bwd_gluon) covers the shape. Needs a Triton with triton.experimental.gluon CDNA4 support.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/gluon/attention/f16_fa_gfx950_rotated_4cluster.py
+    - primus_turbo/gluon/attention/f16_fa_gfx950_common.py
+    - primus_turbo/gluon/attention/launch_plan.py
+    - primus_turbo/pytorch/kernels/attention/attention_gluon_impl.py
+    - primus_turbo/pytorch/kernels/attention/attention_impl.py
+  changes: >-
+    kernels, launcher and launch plans unchanged, the files renamed (src/f16_fa_rotated_4cluster.py,
+    src/f16_fa_common.py: a Python module of one architecture is not named after it inside its Cell) with the one
+    relative import between them adjusted; the host side of the forward (attention_gluon_impl.py) is src/entry.py
+    without the torch custom op (the operator's, for tracing), and it takes the gate of DenseAttnFwdGluonBackend
+    (attention_impl.py) as checks that raise ValueError. Fixed: an operand that does not start on 16 bytes is copied
+    to aligned memory first (main launches it as it is, and the compile fails with "PassManager::run failed" for a
+    misaligned k or v, and q at head dim 128).
+  license: MIT
+  acknowledgement: >-
+    the kernel files are vendored in upstream from https://github.com/AMD-Triton/gluon-kernels
+    (kernels/cdna4/fa/, branch bangtian/fa-fwd-gfx950-gluon-optimized, commit
+    05b349b545ef713cd0ba41a3d89ddf3e3eb6b2c3)

@@ -1,0 +1,63 @@
+operator: attention
+arch: generic
+archs: [gfx942, gfx950]
+backend: aiter-triton
+precision: [bf16, fp16]
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {b: [1, 64], sq: [1, 16384], sk: [1, 16384], hq: [1, 128], hk: [1, 128], dqk: [16, 256], dv: [16, 256]}
+contract: >-
+  Dense softmax attention with a learned sink, two entries used together. fwd(q, k, v, *, causal=False,
+  softmax_scale=None, window=(-1, -1), sink) -> (out, lse); bwd(dout, q, k, v, out, lse, *, causal=False,
+  softmax_scale=None, window=(-1, -1), sink) -> (dq, dk, dv, dsink), for the q, k, v, out and lse of one fwd
+  call with the same options. q [b, sq, hq, d], k and v [b, sk, hk, d] and dout [b, sq, hq, d] are torch
+  tensors on one GPU, all bfloat16 or all float16, shaped [b, s, h, d] and stored in one of the orders bshd,
+  sbhd or bhsd (q, k and v the same one), unit stride along d; d (dqk == dv) one of 16, 32, 64, 128, 256; hq
+  a multiple of hk. sink is a floating-point tensor [hq] (required): one more logit per query head in the
+  softmax denominator, with no value behind it. out [b, sq, hq, d] is stored bshd (contiguous) whatever the
+  order of q; lse is fp32 [b, hq, sq], natural log, the sink included (the sink logit for a row that sees
+  no key); dq, dk and dv are stored in the orders of q, k and v, dsink is fp32 [hq]. softmax_scale defaults
+  to d**-0.5. Query i sees key j when j - i - (sk - sq) is in [-left, right] for window (left, right), -1
+  leaving a side unbounded; causal sets right to 0 (bottom-right aligned), and the only right bound taken
+  is that one: window (left, -1) or (left, 0) with causal, (left, -1) without, left -1 or at least 1.
+  b, s and h beyond the declared shapes are taken but outside the claim. Enqueued on torch's current stream on the operands' GPU, not synchronized; the first call of a shape
+  compiles AITER's Triton kernels. Raises ValueError, launching nothing, for no sink or one of another
+  shape or dtype, options of another type, other dtypes or mixed ones, other ranks, shapes that do not
+  agree, hq not a multiple of hk, other head dims, mixed or other storage orders, operands not on one GPU, a
+  GPU other than gfx942 or gfx950, and the other windows. No dropout, attention bias, ALiBi or returned
+  softmax. Needs amd-aiter (and triton), imported at the first call.
+entry:
+  fwd: src/entry.py:fwd
+  bwd: src/entry.py:bwd
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  AITER's Triton flash attention with a learned sink (GPT-OSS), forward and one-kernel backward, as a Cell:
+  the AITER backend of turbo.ops.flash_attn_func on main runs it for every call with a sink that FlyDSL and
+  Triton do not take. It builds nothing; it calls the aiter Python package, imported at the first call.
+  Validated with amd-aiter 0.1.29.dev (gfx942) and 0.1.24.post1 (gfx950).
+provenance:
+  kind: external-library-adapter
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/pytorch/kernels/attention/attention_aiter_impl.py
+    - primus_turbo/pytorch/ops/attention/flash_attn_interface.py
+  changes: >-
+    the sink calls of AttnFwdAiterBackend and AttnBwdAiterBackend (aiter's Triton _flash_attn_forward and
+    flash_attn_onekernel_backward, the causal window (left, 0) passed as (left, -1), the dq rows of queries
+    that see no key zeroed), with the AITER branch of FlashAttnFunc around them (gradients in the storage
+    order of q, k and v, dsink fp32), become the entries fwd and bwd; the aiter calls and their arguments are
+    unchanged (philox seed and offset 0: no dropout). Fixed: a window with left bound 0 is refused (aiter
+    reads 0 as no window, so main computed window (0, 0) with a sink as plain causal attention), and the lse
+    of a row that sees no key is the sink logit (the kernel leaves 0); gradients are the same. On gfx950 the
+    backward of head dim 128, causal without a window, gets a window of sk keys (the same mask): without one
+    AITER's one-kernel backward returned wrong dq and dsink there (amd-aiter 0.1.24.post1; main has the
+    defect). Not taken
+    over: the torch custom ops (the op layer's), dropout and the returned softmax, the aiter version
+    warning. New: the entry refuses what it does not take (main's can_handle took any call whose head dims
+    were equal powers of two and let aiter fail on the rest); launches on the operands' GPU.
+  license: MIT
