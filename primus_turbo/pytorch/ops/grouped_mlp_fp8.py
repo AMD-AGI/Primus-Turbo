@@ -675,7 +675,9 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
             activation=activation,
             clamp_limit=clamp_limit,
             b_k_blocked=w1_row_kblk,
-            **({"num_rows": M} if glu is grouped_gemm_mxfp8_glu_gfx1250 else {}),
+            **(
+                {"num_rows": M, "group_offs_out": group_offs} if glu is grouped_gemm_mxfp8_glu_gfx1250 else {}
+            ),
         )
 
         # act_row shares x_row's padded rows, so it reads under ``offs_row`` and writes
@@ -817,7 +819,11 @@ class FP8GroupedMLPMXFunc(torch.autograd.Function):
             activation=ctx.activation,
             clamp_limit=ctx.clamp_limit,
             b_k_blocked=ctx.w2_col_kblk,
-            **({"num_rows": M} if dglu is grouped_gemm_mxfp8_glu_gfx1250 else {}),
+            **(
+                {"num_rows": M, "group_offs_out": group_offs}
+                if dglu is grouped_gemm_mxfp8_glu_gfx1250
+                else {}
+            ),
         )
         # grad_x = grad_l1 @ w1_col^T, contracting 2I. grad_l1 reuses gradO's tables --
         # the two have the same M and group_lens.
