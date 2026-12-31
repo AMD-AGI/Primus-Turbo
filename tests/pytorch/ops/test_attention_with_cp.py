@@ -340,7 +340,8 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
         self._init_process()
         mesh = init_device_mesh("cuda", (1, self.world_size), mesh_dim_names=("ring", "ulysses"))
 
-        def in_place_exchange(input, group):
+        def in_place_exchange(input, group, relay_group=None, relay_chunk_bytes=None):
+            assert relay_group is None, "these calls do not relay"
             out = torch.empty_like(input)
             dist.all_to_all_single(out, input, group=group)
             return out
