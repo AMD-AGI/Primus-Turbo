@@ -18,6 +18,10 @@ from torch.testing._internal.common_distributed import (
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
 
 import primus_turbo.pytorch as pt
+from primus_turbo.pytorch.core.low_precision import (
+    Float8QuantConfig,
+    ScalingGranularity,
+)
 from tests.pytorch.ref.attention_ref import (
     AttnConfig,
     attention_vanilla_forward_pytorch_ref_impl,
@@ -176,8 +180,8 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
             [2], configs, [True, False], [True, False], ["bshd", "sbhd", "bhsd"]
         ):
             if causal and config.seqlen_q > config.seqlen_kv:
-                # Bottom-right causal masking leaves the first q - kv query rows with no key. That
-                # edge case has no single-GPU coverage, so it is not tested here.
+                # Bottom-right causal masking leaves the first q - kv query rows with no key, so the call
+                # is refused (test_attention_with_cp_causal_q_longer_than_kv_refused).
                 continue
             if fp8 and (config.seqlen_q % FP8_BLOCK or config.seqlen_kv % FP8_BLOCK):
                 # The 2040 / 2072 (Nucleus-like) config is not a multiple of 64: bf16 only. The same
@@ -217,6 +221,198 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
                 ring_group=device_mesh["ring"].get_group(),
                 qkv_format="bshd",
             )
+        dist.destroy_process_group()
+
+    @skip_if_lt_x_gpu(2)
+    def test_attention_with_cp_causal_q_longer_than_kv_refused(self):
+        """Causal attention with a global q longer than kv is refused before any communication, bf16 and FP8 alike.
+        The same shapes without the mask run, and so does a causal call with q <= kv."""
+        ws = self.world_size
+        self._init_process()
+        device = torch.device("cuda", self.rank)
+        group = init_device_mesh("cuda", (1, ws), mesh_dim_names=("ring", "ulysses"))
+        ulysses, ring = group["ulysses"].get_group(), group["ring"].get_group()
+        heads = 2 * ws
+        # local lengths: global q = 128 * ws and kv = 64 * ws, both multiples of the FP8 block
+        q = torch.randn(1, 128, heads, 64, device=device, dtype=torch.bfloat16)
+        k = torch.randn(1, 64, heads, 64, device=device, dtype=torch.bfloat16)
+        for func in (pt.ops.flash_attn_usp_func, pt.ops.flash_attn_fp8_usp_func):
+            with self.assertRaisesRegex(ValueError, "causal attention with q longer than kv"):
+                func(q, k, k.clone(), causal=True, ulysses_group=ulysses, ring_group=ring)
+            out = func(q, k, k.clone(), causal=False, ulysses_group=ulysses, ring_group=ring)
+            self.assertEqual(tuple(out.shape), tuple(q.shape))
+            out = func(
+                k, q, q.clone(), causal=True, ulysses_group=ulysses, ring_group=ring
+            )  # q shorter than kv
+            self.assertEqual(tuple(out.shape), tuple(k.shape))
+        dist.destroy_process_group()
+
+    def _meshes(self):
+        """(ring, ulysses) layouts of the device count: Ulysses only, ring only, and 2 x (n / 2) when n >= 4 is even."""
+        ws = self.world_size
+        out = [(1, ws), (ws, 1)]
+        if ws >= 4 and ws % 2 == 0:
+            out.append((2, ws // 2))
+        return out
+
+    def _usp_once(self, func, mesh, q, k, v, grad, causal, **kwargs):
+        """``func`` on this rank's contiguous shards of the full bshd ``q`` / ``k`` / ``v`` with the matching shard of
+        ``grad``: returns ``(out, lse or None, dq, dk, dv)``, all local."""
+        ws, rank = self.world_size, self.rank
+        shards = [t.detach().chunk(ws, 1)[rank].contiguous().requires_grad_() for t in (q, k, v)]
+        res = func(
+            *shards,
+            softmax_scale=q.shape[-1] ** -0.5,
+            causal=causal,
+            ulysses_group=mesh["ulysses"].get_group(),
+            ring_group=mesh["ring"].get_group(),
+            **kwargs,
+        )
+        out, lse = res if isinstance(res, tuple) else (res, None)
+        out.backward(grad.chunk(ws, 1)[rank].contiguous())
+        return out.detach(), lse, *(t.grad for t in shards)
+
+    def _warm_up(self, func, mesh, q, k, v, grad, causal, **kwargs):
+        """Two throwaway calls before runs are compared to the bit. The ring merge (``_update_out_and_lse``) is a
+        TorchScript function: its first two calls in a process run the profiling executor and differ from the later,
+        fused ones in a few elements by one bf16 step (the repeats after them are identical; ``PYTORCH_JIT=0`` removes
+        the difference), with ``deterministic=True`` too."""
+        for _ in range(2):
+            self._usp_once(func, mesh, q, k, v, grad, causal, **kwargs)
+
+    def _full_bshd(self, s_q, s_kv, heads_q, heads_kv, head_dim=128, batch=2):
+        device = torch.device("cuda", self.rank)
+        mk = lambda s, h: torch.randn(batch, s, h, head_dim, device=device, dtype=torch.bfloat16)  # noqa: E731
+        q, k, v = mk(s_q, heads_q), mk(s_kv, heads_kv), mk(s_kv, heads_kv)
+        return q, k, v, mk(s_q, heads_q)
+
+    @skip_if_lt_x_gpu(2)
+    def test_attention_with_cp_return_lse(self):
+        """``return_lse=True`` returns ``(out, lse)``. The lse is the one of the rank's local heads and of the query
+        segment its ring position holds (the Ulysses all-to-all concatenates the shards of one row of the mesh), and it
+        matches the single-GPU ``flash_attn_func`` lse of the same rows; the output is unchanged by asking for it."""
+        ws = self.world_size
+        self._init_process()
+        for (ring_degree, ulysses_degree), causal in itertools.product(self._meshes(), [True, False]):
+            mesh = init_device_mesh("cuda", (ring_degree, ulysses_degree), mesh_dim_names=("ring", "ulysses"))
+            heads, s = 2 * ws, 256 * ws
+            q, k, v, grad = self._full_bshd(s, s, heads, heads)
+            ref_out, ref_lse = pt.ops.flash_attn_func(
+                q, k, v, softmax_scale=q.shape[-1] ** -0.5, causal=causal, return_lse=True
+            )
+            row, u = divmod(self.rank, ulysses_degree)
+            h_local, s_local = heads // ulysses_degree, s // ring_degree
+            want = ref_lse[:, u * h_local : (u + 1) * h_local, row * s_local : (row + 1) * s_local]
+            out, lse, *_ = self._usp_once(
+                pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal, return_lse=True
+            )
+            where = f"ring={ring_degree} ulysses={ulysses_degree} causal={causal}"
+            self.assertEqual(tuple(lse.shape), tuple(want.shape), where)
+            self.assertEqual(lse.dtype, torch.float32, where)
+            torch.testing.assert_close(
+                lse, want, atol=2e-2, rtol=0, msg=lambda m, where=where: f"{where}: {m}"
+            )
+            self._warm_up(pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal)
+            out, *_ = self._usp_once(pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal, return_lse=True)
+            plain, *_ = self._usp_once(pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal)
+            self.assertTrue(torch.equal(out, plain), f"return_lse changed the output, {where}")
+            # q != kv (Ulysses only): the lse covers the global q rows
+            if ring_degree == 1:
+                s_kv = s + 128 * ws
+                q, k, v, grad = self._full_bshd(s, s_kv, heads, heads)
+                _, ref_lse = pt.ops.flash_attn_func(
+                    q, k, v, softmax_scale=q.shape[-1] ** -0.5, causal=causal, return_lse=True
+                )
+                _, lse, *_ = self._usp_once(
+                    pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal, return_lse=True
+                )
+                want = ref_lse[:, u * h_local : (u + 1) * h_local]
+                self.assertEqual(tuple(lse.shape), tuple(want.shape), f"q != kv, {where}")
+                torch.testing.assert_close(
+                    lse, want, atol=2e-2, rtol=0, msg=lambda m, where=where: f"q != kv, {where}: {m}"
+                )
+        dist.destroy_process_group()
+
+    @skip_if_lt_x_gpu(2)
+    def test_attention_with_cp_deterministic(self):
+        """``deterministic=True`` through Ulysses and ring: two runs give the same out, dq, dk and dv to the bit, and
+        they agree with single-GPU ``flash_attn_func`` at the bar of the other q = kv comparisons."""
+        ws = self.world_size
+        self._init_process()
+        for (ring_degree, ulysses_degree), causal in itertools.product(self._meshes(), [True, False]):
+            mesh = init_device_mesh("cuda", (ring_degree, ulysses_degree), mesh_dim_names=("ring", "ulysses"))
+            heads, s = 2 * ws, 256 * ws
+            q, k, v, grad = self._full_bshd(s, s, heads, heads)
+            self._warm_up(pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal, deterministic=True)
+            first = self._usp_once(
+                pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal, deterministic=True
+            )
+            again = self._usp_once(
+                pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal, deterministic=True
+            )
+            where = f"ring={ring_degree} ulysses={ulysses_degree} causal={causal}"
+            for name, x, y in zip(("out", "lse", "dq", "dk", "dv"), first, again):
+                if x is not None:
+                    self.assertTrue(
+                        torch.equal(x, y), f"deterministic run differs from its repeat: {name}, {where}"
+                    )
+            ref = single_gpu_flash_attn(q, k, v, grad, q.shape[-1] ** -0.5, causal, "bshd")
+            ref = [t.chunk(ws, 1)[self.rank] for t in ref]
+            for name, want, got in zip(("out", "dq", "dk", "dv"), ref, (first[0], *first[2:])):
+                snr = compute_snr(want, got)
+                self.assertGreater(snr, FLASH_REF_SNR, f"{name} snr {snr:.1f} dB, {where}")
+        dist.destroy_process_group()
+
+    @skip_if_lt_x_gpu(2)
+    def test_turbo_attention_module_with_cp(self):
+        """``TurboAttention`` with a Ulysses group (and a ring group) runs the USP functions with the module's options:
+        the output and the gradients equal a direct call, to the bit, for ``flash_attn_usp_func`` (``return_lse`` and
+        ``deterministic`` forwarded) and for the FP8 path (``fp8_config`` set)."""
+        ws = self.world_size
+        self._init_process()
+        heads, s = 2 * ws, 256 * ws
+        for (ring_degree, ulysses_degree), causal in itertools.product(self._meshes(), [True, False]):
+            mesh = init_device_mesh("cuda", (ring_degree, ulysses_degree), mesh_dim_names=("ring", "ulysses"))
+            q, k, v, grad = self._full_bshd(s, s, heads, heads)
+            module = pt.modules.TurboAttention(
+                softmax_scale=q.shape[-1] ** -0.5,
+                causal=causal,
+                deterministic=True,
+                return_lse=True,
+                ulysses_group=mesh["ulysses"].get_group(),
+                ring_group=mesh["ring"].get_group(),
+            )
+            self.assertIs(module.attention_fn, pt.ops.flash_attn_usp_func)
+            as_module = lambda *a, module=module, **kw: module(*a)  # noqa: E731
+            self._warm_up(as_module, mesh, q, k, v, grad, causal)
+            via_module = self._usp_once(as_module, mesh, q, k, v, grad, causal)
+            direct = self._usp_once(
+                pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal, deterministic=True, return_lse=True
+            )
+            where = f"ring={ring_degree} ulysses={ulysses_degree} causal={causal}"
+            for name, x, y in zip(("out", "lse", "dq", "dk", "dv"), via_module, direct):
+                self.assertTrue(
+                    torch.equal(x, y), f"TurboAttention differs from the direct call: {name}, {where}"
+                )
+            if ring_degree == 1:  # FP8: Ulysses only
+                module = pt.modules.TurboAttention(
+                    softmax_scale=q.shape[-1] ** -0.5,
+                    causal=causal,
+                    fp8_config=Float8QuantConfig(granularity=ScalingGranularity.BLOCKWISE, block_size=64),
+                    ulysses_group=mesh["ulysses"].get_group(),
+                    ring_group=mesh["ring"].get_group(),
+                )
+                self.assertIs(module.attention_fn, pt.ops.flash_attn_fp8_usp_func)
+                as_module = lambda *a, module=module, **kw: module(*a)  # noqa: E731
+                self._warm_up(as_module, mesh, q, k, v, grad, causal)
+                via_module = self._usp_once(as_module, mesh, q, k, v, grad, causal)
+                direct = self._usp_once(pt.ops.flash_attn_fp8_usp_func, mesh, q, k, v, grad, causal)
+                for name, x, y in zip(("out", "lse", "dq", "dk", "dv"), via_module, direct):
+                    if x is not None:
+                        self.assertTrue(
+                            torch.equal(x, y),
+                            f"FP8 TurboAttention differs from the direct call: {name}, {where}",
+                        )
         dist.destroy_process_group()
 
     def run_attn_with_cp(

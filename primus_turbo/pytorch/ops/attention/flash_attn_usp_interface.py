@@ -34,6 +34,7 @@ from primus_turbo.pytorch.ops.attention.attention_utils import (
 from primus_turbo.triton.attention.attention_kernel import FIXED_BLOCK_M
 
 from .usp.attention_a2a_helper import (
+    check_usp_causal_lengths,
     check_usp_fp8_seqlens,
     check_usp_qkv_shapes,
     get_attention_cp_a2a_helper,
@@ -113,6 +114,7 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
 
         s = s * n
         s_kv = s_kv * n
+        check_usp_causal_lengths(causal, s, s_kv, "flash_attn_usp")
         attn_helper = get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n, s_kv)
 
         qkv = attn_helper.combine_qkv_before_a2a(q, k, v)
@@ -360,6 +362,7 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
         _, s_kv, h_kv, d_v = v.shape
         s = s * n
         s_kv = s_kv * n
+        check_usp_causal_lengths(causal, s, s_kv, "flash_attn_fp8_usp")
         if use_fp8:
             # block_scaling_node splits each (global, post all-to-all) length into FIXED_BLOCK_M blocks
             check_usp_fp8_seqlens(s, s_kv, FIXED_BLOCK_M)
@@ -766,10 +769,15 @@ def flash_attn_usp_func(
     must be divisible by the Ulysses group size, otherwise a ``ValueError`` is raised. After the
     all-to-all the global kv is the rank-ordered concatenation of the local kv shards: this is exact
     for non-causal attention; causal attention with q != kv needs the shards to be contiguous chunks
-    of one sequence. With ``causal=True`` and a global q longer than kv, the first q - kv query rows
-    have no key (the mask is aligned to the bottom right) and their output is undefined; a sliding
-    window with q != kv is untested.
+    of one sequence. ``causal=True`` with a global q longer than kv raises ``ValueError``: the mask is
+    aligned to the bottom right, so the first q - kv query rows would have no key. A sliding window
+    with q != kv is untested.
     q != kv requires a ring group of size 1, otherwise ``NotImplementedError`` is raised.
+
+    Every rank of the Ulysses group must pass the same local q length and the same local kv length: the
+    all-to-all splits are equal and the global lengths are the local ones times the group size. The
+    lengths are not compared across ranks (that would take a collective), and ranks that pass different
+    ones get an error from the all-to-all or a hang.
 
     ``ring_group=None`` is not "no ring": it is the default process group of ``torch.distributed``, so the ring
     runs over every rank. After the Ulysses all-to-all the ranks of the Ulysses group hold other heads, so with a
@@ -874,7 +882,10 @@ def flash_attn_fp8_usp_func(
     q and kv may have different sequence lengths; each head count must be divisible by the
     Ulysses group size (``ValueError`` otherwise). The global kv is the
     rank-ordered concatenation of the local kv shards (exact for non-causal attention; causal
-    needs contiguous chunks). ``ring_group`` must have size 1.
+    needs contiguous chunks). ``causal=True`` with a global q longer than kv raises ``ValueError``.
+    Every rank of the Ulysses group must pass the same local q length and the same local kv length
+    (not compared across ranks: the all-to-all errors or hangs when they differ). ``ring_group`` must
+    have size 1.
 
     q and kv are scaled per block of 64 tokens after the all-to-all, so each global length must
     also be a multiple of 64 (``ValueError`` otherwise, before any communication); the same limit
