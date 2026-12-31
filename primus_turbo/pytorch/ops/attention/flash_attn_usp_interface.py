@@ -9,6 +9,8 @@ from typing import Optional
 import torch
 import torch.distributed as dist
 
+from primus_turbo.common.logger import logger
+from primus_turbo.pytorch.core.attention_config import get_attention_config
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     ScalingGranularity,
@@ -398,6 +400,220 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
             None,
             None,
             None,
+            None,  # ulysses_relay_group
+            None,  # ulysses_relay_chunk_bytes
+        )
+
+
+def _pack_head_blocks(x: torch.Tensor, n: int) -> torch.Tensor:
+    """Local tokens [b, s / n, h, d] (any layout) -> contiguous send buffer [n, s / n, b, h / n, d] whose block
+    r is head block r: one copy."""
+    b, s_local, h, d = x.shape
+    return x.unflatten(2, (n, h // n)).permute(2, 1, 0, 3, 4).contiguous()
+
+
+def _as_sbhd(buf: torch.Tensor) -> torch.Tensor:
+    """[n, s / n, b, h / n, d] whose block r is sequence chunk r, i.e. [s, b, h / n, d] in memory -> a
+    [b, s, h / n, d] view with SBHD strides: no copy."""
+    n, s_local, b, h_local, d = buf.shape
+    return buf.view(n * s_local, b, h_local, d).transpose(0, 1)
+
+
+def _unpack_head_blocks(buf: torch.Tensor, qkv_format: str) -> torch.Tensor:
+    """Received [n, s / n, b, h / n, d] whose block r is head block r -> local tokens [b, s / n, h, d] laid out
+    as ``qkv_format`` (layout in strides, like the inputs): one copy."""
+    n, s_local, b, h_local, d = buf.shape
+    if qkv_format == "sbhd":
+        return buf.permute(1, 2, 0, 3, 4).contiguous().view(s_local, b, n * h_local, d).transpose(0, 1)
+    if qkv_format == "bhsd":
+        return buf.permute(2, 0, 3, 1, 4).contiguous().view(b, n * h_local, s_local, d).transpose(1, 2)
+    return buf.permute(2, 1, 0, 3, 4).contiguous().view(b, s_local, n * h_local, d)
+
+
+@torch.compiler.assume_constant_result  # a trace keeps the attention config it is traced with (attention_config)
+def _v4_forward_enabled() -> bool:
+    return get_attention_config().v4_bf16_fwd
+
+
+@torch.compiler.assume_constant_result  # runs while torch.compile traces, which cannot trace a logger call
+def _log_copy_light_unused(why: str) -> bool:
+    logger.warning(f"ulysses_copy_light is not used, the call takes the default exchange: {why}", once=True)
+    return True
+
+
+def _copy_light_applies(
+    q, v, causal, dropout_p, bias, alibi_slopes, return_attn_probs, ring_group, qkv_format
+) -> bool:
+    """Whether ``AttentionCKFunctionCPA2ACopyLight`` handles the call: Ulysses only (a ring group of one
+    rank), no dropout, bias or ALiBi, no attention probabilities returned, equal q / k and v head sizes
+    that need no padding, and not a call the default exchange may run on the v4 forward: that kernel reads
+    BSHD only, and copy-light hands the kernels SBHD. Every other call takes ``AttentionCKFunctionCPA2A``,
+    logged once per reason."""
+    d_qk, d_v = q.shape[-1], v.shape[-1]
+    if dist.get_world_size(ring_group) != 1:
+        why = "the ring group has more than one rank"
+    elif dropout_p != 0.0 or bias is not None or alibi_slopes is not None or return_attn_probs:
+        why = "dropout, bias, ALiBi or returned attention probabilities"
+    elif d_qk != d_v or d_qk % 8 != 0:
+        why = "the q / k and v head sizes differ or are not a multiple of 8"
+    elif qkv_format == "bshd" and not causal and _v4_forward_enabled():
+        why = "the v4 forward is on (AttentionConfig.v4_bf16_fwd) and reads BSHD only"
+    else:
+        return True
+    _log_copy_light_unused(why)
+    return False
+
+
+class AttentionCKFunctionCPA2ACopyLight(torch.autograd.Function):
+    """Ulysses attention with one all-to-all per tensor, in layouts the attention kernels read and write
+    in place (``flash_attn_usp_func(..., ulysses_copy_light=True)``).
+
+    ``AttentionCKFunctionCPA2A`` concatenates q, k and v into one buffer and moves every tensor into and out
+    of the exchange layout with a copy on each side of the all-to-all. Here each rank holds local tokens
+    [b, s / n, h, d] of q, k and v (BSHD, SBHD or BHSD in strides) and:
+      - q, k, v: one copy each into a send buffer [n, s / n, b, h / n, d] whose block r is head block r.
+        Block r of the received buffer is then sequence chunk r: the buffer is the full sequence of this
+        rank's heads in SBHD order, and the kernel reads it as it is (``qkv_format="sbhd"``).
+      - out: the kernel writes it in SBHD, which is already its send layout (block r = sequence chunk r);
+        one copy puts the received head blocks into the inputs' layout.
+      - backward: dout is packed like q; the kernel writes dq, dk and dv in SBHD straight into their send
+        buffers; one copy each puts the received head blocks into the inputs' layout.
+    That is four exchanges per direction instead of two, each of one tensor, with one copy per tensor.
+    The attention kernels are those of ``AttentionCKFunctionCPA2A`` with a ring group of one rank, always
+    called with ``qkv_format="sbhd"``, where that function passes the inputs' format.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        q,
+        k,
+        v,
+        softmax_scale,
+        causal,
+        window_size,
+        deterministic,
+        return_lse,
+        is_grad_enabled,
+        ulysses_group,
+        how_v3_bf16_cvt: Optional[int] = 1,
+        qkv_format: Optional[str] = "bshd",
+        ulysses_relay_group: Optional[dist.ProcessGroup] = None,
+        ulysses_relay_chunk_bytes: Optional[int] = None,
+    ):
+        # As in AttentionCKFunctionCPA2A.
+        is_v3_atomic_fp32 = _resolve_is_v3_atomic_fp32_from_env()
+        if get_device_compute_capability() >= (9, 5):
+            how_v3_bf16_cvt = 0
+
+        is_grad = is_grad_enabled and any(x.requires_grad for x in [q, k, v])
+        if softmax_scale is None:
+            softmax_scale = q.shape[-1] ** (-0.5)
+
+        n = ulysses_group.size()
+        assert q.shape[2] % n == 0
+        assert k.shape[2] % n == 0
+
+        def exchange(x):
+            return _all_to_all_forward(x, ulysses_group, ulysses_relay_group, ulysses_relay_chunk_bytes)
+
+        q_local_heads, k_local_heads, v_local_heads = (
+            _as_sbhd(exchange(_pack_head_blocks(x, n))) for x in (q, k, v)
+        )
+        out, softmax_lse, _, rng_state = attention_aiter_forward_impl(
+            q_local_heads,
+            k_local_heads,
+            v_local_heads,
+            softmax_scale=softmax_scale,
+            dropout_p=0.0,
+            causal=causal,
+            window_size_left=window_size[0],
+            window_size_right=window_size[1],
+            bias=None,
+            alibi_slopes=None,
+            return_lse=True,
+            return_softmax=False,
+            qkv_format="sbhd",
+        )
+
+        if is_grad:
+            ctx.save_for_backward(q_local_heads, k_local_heads, v_local_heads, out, softmax_lse, rng_state)
+            ctx.softmax_scale = softmax_scale
+            ctx.causal = causal
+            ctx.window_size = window_size
+            ctx.deterministic = deterministic
+            ctx.is_v3_atomic_fp32 = is_v3_atomic_fp32
+            ctx.how_v3_bf16_cvt = how_v3_bf16_cvt
+            ctx.ulysses_group = ulysses_group
+            ctx.ulysses_relay_group = ulysses_relay_group
+            ctx.ulysses_relay_chunk_bytes = ulysses_relay_chunk_bytes
+            ctx.qkv_format = qkv_format
+
+        # out is [b, s, h / n, d] over [s, b, h / n, d] memory: its transpose is the send buffer.
+        b, s, h_local, d_v = out.shape
+        out_send = out.transpose(0, 1).contiguous().view(n, s // n, b, h_local, d_v)
+        output = _unpack_head_blocks(exchange(out_send), qkv_format)
+
+        if return_lse:
+            return output, softmax_lse
+        return output
+
+    @staticmethod
+    def backward(ctx, dout, *args):
+        q_local_heads, k_local_heads, v_local_heads, out, softmax_lse, rng_state = ctx.saved_tensors
+        n = ctx.ulysses_group.size()
+
+        def exchange(x):
+            return _all_to_all_backward(
+                x, ctx.ulysses_group, ctx.ulysses_relay_group, ctx.ulysses_relay_chunk_bytes
+            )
+
+        dout_local_heads = _as_sbhd(exchange(_pack_head_blocks(dout, n)))
+        # Send buffers [n, s / n, b, h / n, d] (block r = sequence chunk r); the kernel writes their SBHD views.
+        grad_sends = []
+        for x in (q_local_heads, k_local_heads, v_local_heads):
+            b, s, h_local, d = x.shape
+            grad_sends.append(torch.empty((n, s // n, b, h_local, d), dtype=x.dtype, device=x.device))
+        dq, dk, dv = (_as_sbhd(g) for g in grad_sends)
+
+        attention_aiter_backward_impl(
+            dout_local_heads,
+            q_local_heads,
+            k_local_heads,
+            v_local_heads,
+            out,
+            softmax_lse,
+            dq=dq,
+            dk=dk,
+            dv=dv,
+            dropout_p=0.0,
+            softmax_scale=ctx.softmax_scale,
+            causal=ctx.causal,
+            window_size_left=ctx.window_size[0],
+            window_size_right=ctx.window_size[1],
+            bias=None,
+            alibi_slopes=None,
+            deterministic=ctx.deterministic,
+            rng_state=rng_state,
+            is_v3_atomic_fp32=ctx.is_v3_atomic_fp32,
+            how_v3_bf16_cvt=ctx.how_v3_bf16_cvt,
+            qkv_format="sbhd",
+        )
+
+        dq, dk, dv = (_unpack_head_blocks(exchange(g), ctx.qkv_format) for g in grad_sends)
+        return (
+            dq,
+            dk,
+            dv,
+            None,  # softmax_scale
+            None,  # causal
+            None,  # window_size
+            None,  # deterministic
+            None,  # return_lse
+            None,  # is_grad_enabled
+            None,  # ulysses_group
+            None,  # how_v3_bf16_cvt
+            None,  # qkv_format
             None,  # ulysses_relay_group
             None,  # ulysses_relay_chunk_bytes
         )
@@ -839,6 +1055,7 @@ def flash_attn_usp_func(
     qkv_format: Optional[str] = None,
     ulysses_relay_group: Optional[dist.ProcessGroup] = None,
     ulysses_relay_chunk_bytes: Optional[int] = None,
+    ulysses_copy_light: bool = False,
 ):
     """Ulysses (and ring) context-parallel attention.
 
@@ -852,9 +1069,39 @@ def flash_attn_usp_func(
     Every rank of the relay group must make the same calls in the same order with the same shapes, or a call
     can hang or return wrong data without an error: with data-parallel replicas on the node, all their batches
     need the same shape.
+    ``ulysses_copy_light``: exchange q, k, v and the output one tensor at a time, in layouts the attention
+    kernels read and write in place (``AttentionCKFunctionCPA2ACopyLight``): fewer layout copies around the
+    exchanges, for twice as many all-to-all calls. In our training runs it paid off with two-rank Ulysses
+    groups, most together with the relay, and not with eight-rank groups at long sequences. It applies to
+    Ulysses-only calls (a ring group of one rank) without dropout, bias or ALiBi and with equal q / k and v
+    head sizes that are multiples of 8. With the v4 forward on (``AttentionConfig(v4_bf16_fwd=True)``),
+    non-causal BSHD calls are excluded too, since that kernel does not read the SBHD that copy-light gives
+    it. Other calls take the default exchange, which is logged once. The relay applies to each exchange of at
+    least ``MIN_RELAY_BYTES``: with grouped-query attention, those of k and v can be below it while those of
+    q and the output are relayed.
     """
     if qkv_format is None:
         qkv_format = _infer_qkv_format(q, k, v)
+
+    if ulysses_copy_light and _copy_light_applies(
+        q, v, causal, dropout_p, bias, alibi_slopes, return_attn_probs, ring_group, qkv_format
+    ):
+        return AttentionCKFunctionCPA2ACopyLight.apply(
+            q,
+            k,
+            v,
+            softmax_scale,
+            causal,
+            window_size,
+            deterministic,
+            return_lse,
+            torch.is_grad_enabled(),
+            ulysses_group,
+            1,
+            qkv_format,
+            ulysses_relay_group,
+            ulysses_relay_chunk_bytes,
+        )
 
     return AttentionCKFunctionCPA2A.apply(
         q,
