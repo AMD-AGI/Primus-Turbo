@@ -1,0 +1,21 @@
+owner: turbo-core
+description: >-
+  ZeroEP: the dispatch and combine of a mixture of experts whose rows the SDMA copy engines move, for gfx950 and
+  gfx1250. zero_ep.h is its host API, the Engine of a process group: dispatch and replay post the rows, a wait
+  copies them as they land, combine sums the partials. ep/zero_ep.cu is the Engine and the one file to compile;
+  ep/{dispatch,wait,combine}.cuh are the kernels and ep/<arch>/ what differs per architecture: the queues, the
+  posting of the packets, the copies of the wait and the tuning. A Cell adds -I$GROUP_COMMON/hip/zero_ep, defines
+  PRIMUS_TURBO_GFX950 or PRIMUS_TURBO_GFX1250 and links the static thunk as hip/sdma says.
+common_deps: [hip/base, hip/sdma]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: cacd0a7a
+  paths:
+    - csrc/kernels/zero/ep
+    - csrc/include/primus_turbo/zero_ep.h
+  changes: >-
+    Include paths (kernels/zero/ep/ -> ep/, primus_turbo/zero_ep.h -> zero_ep.h, primus_turbo/macros.h -> macros.h
+    of hip/base). One fix, ep/dispatch.cuh route(): an expert id from E on counts as no expert (main counted ids up
+    to 1024 into the block's counts and wrote their token lists past the routing buffer's, over the next buffers'
+    metadata, and from 1024 on faulted the GPU).

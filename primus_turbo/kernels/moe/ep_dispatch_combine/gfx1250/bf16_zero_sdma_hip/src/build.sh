@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build of ep_dispatch_combine/gfx1250/bf16_zero_sdma_hip, run by `python -m primus_turbo.kernels build` in the
-# Cell directory: libzero_ep.so in $OUT, from main's ZeroEP (src/ep/zero_ep.cu, one translation unit with
-# its headers) and the C entry (src/c_api.cu). The compile flags are those setup.py gives the device sources
+# Cell directory: libzero_ep.so in $OUT, from ZeroEP (ep/zero_ep.cu of moe/_common/hip/zero_ep, one
+# translation unit with its headers) and the C entry (src/c_api.cu). The compile flags are those setup.py gives the device sources
 # of the package, for one arch. The SDMA queues are created through the KFD thunk: the static libhsakmt,
 # linked with its symbols hidden (ROCr carries its own copy, and an exported one here would interpose on
 # it), and the libraries it needs, as setup.py's zero_link_args() links the package.
@@ -39,6 +39,7 @@ rm -f "$probe"
     -U__HIP_NO_BFLOAT162_OPERATORS__ -U__HIP_NO_BFLOAT162_CONVERSIONS__ \
     -fno-offload-uniform-block -mllvm --lsr-drop-solution=1 -mllvm -enable-post-misched=0 \
     -mllvm -amdgpu-early-inline-all=true "${OPTIONAL[@]}" -Wno-unknown-warning-option \
-    -DPRIMUS_TURBO_GFX1250 -Isrc -I"$COMMON/hip/base" -I"$COMMON/hip/sdma" -I"$ROCM_HOME/include" \
+    -DPRIMUS_TURBO_GFX1250 -Isrc -I"$COMMON/hip/base" -I"$COMMON/hip/sdma" \
+    -I"$GROUP_COMMON/hip/zero_ep" -I"$ROCM_HOME/include" \
     -Wl,-Bsymbolic \
-    src/ep/zero_ep.cu src/c_api.cu -o "$OUT/libzero_ep.so" -x none "${LINK[@]}"
+    "$GROUP_COMMON/hip/zero_ep/ep/zero_ep.cu" src/c_api.cu -o "$OUT/libzero_ep.so" -x none "${LINK[@]}"
