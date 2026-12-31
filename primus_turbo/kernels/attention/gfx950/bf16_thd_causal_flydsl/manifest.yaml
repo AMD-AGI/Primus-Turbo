@@ -1,0 +1,83 @@
+operator: attention
+arch: gfx950
+backend: flydsl
+precision: bf16
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {b: [1, 16], sq: [1, 16384], sk: [1, 16384], hq: [1, 128], hk: [1, 128], dqk: 64, dv: 64}
+  - {b: [1, 16], sq: [1, 16384], sk: [1, 16384], hq: [1, 128], hk: [1, 128], dqk: 128, dv: 128}
+contract: >-
+  Bottom-right causal flash attention on packed THD tensors of b sequences of one length each, forward and
+  backward, as two entries used together (the backward consumes the forward's out and lse). fwd(q, k, v,
+  cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale=None, causal=True, window_size=(-1,
+  -1), return_lse=False, sink=None) -> out, or (out, lse) with return_lse: q [b * sq, hq, d], k and v [b * sk,
+  hk, d], contiguous torch bfloat16 on one gfx950 GPU, d (= dqk = dv) 64 or 128; cu_seqlens_q = [0, sq, 2 sq,
+  ..., b sq] and cu_seqlens_k likewise, contiguous int32 on that GPU; max_seqlen_q = sq and max_seqlen_k = sk.
+  out [b * sq, hq, d] bfloat16 is new and contiguous; lse [b * sq, hq] float32 is the natural-log softmax
+  normalizer, including the sink. In each sequence query i attends keys j with i + sk - sq - W <= j <= i + sk -
+  sq, W the left window (window_size (W, 0) or (W, -1), W >= 64, and sk - sq a multiple of 64 unless W >= sk - 1;
+  (-1, -1) or (-1, 0) is none). softmax_scale is
+  1/sqrt(d), compiled into the kernel: None or that value. sink, when given, is a float32 [hq] logit per q head
+  added to every row's softmax denominator. bwd(dout, q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k,
+  max_seqlen_q, max_seqlen_k, softmax_scale=None, causal=True, window_size=(-1, -1), sink=None,
+  deterministic=False) -> (dq, dk, dv), plus dsink [hq] float32 with a sink: q, k, v, the cu_seqlens and
+  max_seqlens as fwd was called, out and lse (contiguous [b * sq, hq]) as it returned them, dout of q's shape
+  in any strides (copied when not contiguous), and fwd's window and sink; dq, dk, dv are new, packed like q, k
+  and v. deterministic takes a split-K dQ that is bitwise reproducible; otherwise dQ may be summed with fp32
+  atomics. hq / hk is a power of two up to 256, hq * d a multiple of 128 (d 64 needs an even hq), sq <= sk, q and k each under 2 GiB (b * sq * hq * d * 2 < 2**31, likewise k). The backward allocates a dQ workspace of one |dQ| per 128-key (d 128) or 256-key (d 64) band and keeps it for the shape (about 270 GB at b 8, sq = sk 16384, hq = hk 63, d 128, which ran on a 288 GB MI355X); a call whose workspace does not fit raises torch.OutOfMemoryError, as main's does. The
+  lengths are checked on the host only (b * max_seqlen = the number of rows), so cu_seqlens must hold the
+  equal-length offsets above: other values are outside the contract and are not detected. Both enqueue on
+  torch's current stream of q's GPU and do not synchronize. All calls of a process run on one GPU, that of
+  its first call (the compiled kernels launch only there); the backward may also run work on a side stream of
+  its own that it joins before returning. The first call of a new configuration compiles with FlyDSL and
+  Triton (seconds); compiled launchers, backward plans and some workspaces are kept per process. Raises
+  ValueError, launching nothing, for another dtype, rank or head dim, shapes that do not agree, tensors that
+  are not contiguous (q, k, v, out, lse) or not on one GPU, cu_seqlens that are not int32 or of different
+  batches, a row count other than b * max_seqlen, causal=False, a right window, a left window under 64 or
+  off the sk - sq grid above, a call on another GPU than the process's first, a softmax_scale other than 1/sqrt(d), a sink that is not float32 [hq], a head ratio, hq * d or tensor size outside the rules above, sq > sk, and shapes outside the declared ranges. No ragged sequences, dropout, bias, ALiBi or returned
+  softmax. Written and validated for gfx950 (MI355X).
+entry:
+  fwd: src/entry.py:fwd
+  bwd: src/entry.py:bwd
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives only; the kernels and their schedules are in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores, pointer helpers
+  - flydsl/prims        # LOG2E
+  - flydsl/launch_cache # the backward's compiled-launcher cache (in-process for a Cell)
+description: >-
+  The FlyDSL flash attention of main for packed THD tensors on gfx950, for the calls main's FLYDSL varlen
+  backend takes (every sequence of one length): the dual-wave software-pipelined forward in its varlen build
+  (FLUX off, the "stock" module) and the 16x16x32 backward on its uniform path. main runs it as the FLYDSL
+  backend of turbo.ops.flash_attn_varlen_func on gfx950. Needs flydsl and triton (the key-norm bound of the
+  head dim 64 forward).
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/attention/flash_attn_fwd_stock.py
+    - primus_turbo/flydsl/attention/flash_attn_bwd_stock.py
+    - primus_turbo/flydsl/utils/attn_helper_stock.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/triton/attention/score_bound.py
+    - primus_turbo/pytorch/kernels/attention/attention_flydsl_impl.py
+    - primus_turbo/pytorch/kernels/attention/attention_impl.py
+  changes: >-
+    src/flash_attn_fwd.py is flash_attn_fwd_stock.py, src/flash_attn_bwd.py flash_attn_bwd_stock.py,
+    src/attn_helper.py attn_helper_stock.py and src/score_bound.py score_bound.py, unchanged except for imports
+    (buffer_ops, prims and launch_cache from common/flydsl); src/xcd.py is xcd_remap_pid of
+    gemm_helper_stock.py. The FLUX and MLPerf forks that main selects by environment are not part of this Cell.
+    src/entry.py is the varlen part of attention_flydsl_impl.py without the torch custom ops and without the
+    ragged and sparse-CP backward paths (main's gate sends only equal lengths to it), with the gate of
+    attention_impl.py (_flydsl_common_ok, _gqa_group_ok, _sink_ok, _uniform_cu_seqlens, _MIN_FLYDSL_WINDOW)
+    and the impl's asserts as ValueError, the length test done on the host, contiguous operands and int32
+    cu_seqlens required, the declared ranges, the 2 GiB bound, sq <= sk, the window offset rule and one GPU per process added, and the device of q made current for the call
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the Primus-Turbo team
