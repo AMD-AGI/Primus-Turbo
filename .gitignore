@@ -18,3 +18,4 @@ primus_turbo/_version.py
 .coverage*
 # native builds of Kernel Cells made for packaging (python -m primus_turbo.kernels build --into-package)
 primus_turbo/kernels/*/*/*/_built/
+primus_turbo/kernels/fused_collective_gemm/*/*/*/_built/

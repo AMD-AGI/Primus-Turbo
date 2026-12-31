@@ -27,7 +27,10 @@ PACKAGE = "primus_turbo"
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent  # the directory holding kernels/ and common/
 KERNELS = "kernels"
 COMMON = "common"
-FAMILY_README = "README.md"  # an operator directory (kernels/<operator>/) holds it and its Cells
+# Directories of kernels/ that hold operators instead of being one: kernels/<group>/<operator>/<arch>/<cell>/. A group
+# sorts the tree for its readers and is no part of an identity: the kernel ID stays <operator>/<arch>/<cell>.
+GROUPS = ("fused_collective_gemm",)
+FAMILY_README = "README.md"  # what an operator directory or a group holds beside its directories
 MANIFEST = "manifest.yaml"
 COMPONENT = "component.yaml"
 RESULTS = "results.jsonl"
@@ -121,8 +124,9 @@ TEST_DIR, BENCHMARK_DIR = "tests", "benchmark"
 NATIVE_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".cu", ".h", ".hpp", ".cuh", ".hip", ".inc")
 
 # Operator, arch, Cell and component names are directory names inside the primus_turbo package, so they
-# are Python identifiers: a Cell is importable as primus_turbo.kernels.<operator>.<arch>.<cell>. They
-# start with a letter, which keeps them apart from this package's own modules (_cell.py, __main__.py).
+# are Python identifiers: a Cell is importable as primus_turbo.kernels.<operator>.<arch>.<cell> (of a group,
+# primus_turbo.kernels.<group>.<operator>.<arch>.<cell>). They start with a letter, which keeps them apart from this
+# package's own modules (_cell.py, __main__.py).
 _IDENT = re.compile(r"[a-z][a-z0-9_]*\Z")
 _ARCH = re.compile(r"gfx[0-9][0-9a-z]*\Z")
 _GFX_ID = re.compile(r"gfx[0-9]", re.I)
@@ -132,7 +136,9 @@ _LAYOUT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 _PARENT_DIR = re.compile(r"(^|[\s'\"=:/])\.\.([/\s'\"]|$)")
 _BUILD_COMMON = re.compile(r"\$\{?COMMON\}?/([A-Za-z0-9_/]*)")
 _INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*([\"<])([^\">\n]+)[\">]", re.M)
-_CELL_IN_PATH = re.compile(rf"/{KERNELS}/([a-z][a-z0-9_]*)/(gfx[0-9][0-9a-z]*|{GENERIC})/([a-z][a-z0-9_]*)/")
+_CELL_IN_PATH = re.compile(
+    rf"/{KERNELS}/(?:(?:{'|'.join(GROUPS)})/)?([a-z][a-z0-9_]*)/(gfx[0-9][0-9a-z]*|{GENERIC})/([a-z][a-z0-9_]*)/"
+)
 _MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
 _COMMON_IN_PATH = re.compile(rf"/{COMMON}/(.+)$")
 
@@ -155,13 +161,14 @@ class Cell:
 
     @property
     def kernel_id(self):
-        """``<operator>/<arch>/<cell>``: the Cell's path under ``kernels/``, hence unique."""
+        """``<operator>/<arch>/<cell>``: the Cell's path under ``kernels/``, or under its group there (``GROUPS``).
+        Unique, as an operator has one directory (``layout_errors``)."""
         return f"{self.manifest['operator']}/{self.manifest['arch']}/{self.name}"
 
     @property
     def module(self):
         """The package the Cell's files import each other by."""
-        return ".".join((PACKAGE, KERNELS, self.manifest["operator"], self.manifest["arch"], self.name))
+        return ".".join((PACKAGE, *self.path.relative_to(self.root).parts))
 
     def __getattr__(self, key):
         if key in REQUIRED or key in OPTIONAL:
@@ -268,6 +275,25 @@ def _strings(value):
     return isinstance(value, list) and all(isinstance(v, str) and v for v in value)
 
 
+# -- where Cells are ------------------------------------------------------------------------------
+def _operator_parents(root):
+    """The directories that hold operator directories: ``kernels/`` and the groups in it."""
+    base = Path(root) / KERNELS
+    return [base, *(base / group for group in GROUPS)]
+
+
+def _manifests(root, operator=None):
+    """The ``manifest.yaml`` of every Cell (of an operator if given), in the order of the kernel IDs."""
+    found = [m for d in _operator_parents(root) for m in d.glob(f"{operator or '*'}/*/*/{MANIFEST}")]
+    return sorted(found, key=lambda manifest: manifest.parts[-4:])
+
+
+def root_of(cell_dir):
+    """The package directory, which holds ``kernels/`` and ``common/``, of the Cell in ``cell_dir``."""
+    parents = Path(cell_dir).resolve().parents
+    return parents[4] if parents[2].name in GROUPS else parents[3]
+
+
 # -- manifest -------------------------------------------------------------------------------------
 def validate(manifest, path, root=PACKAGE_ROOT):
     """Check a Cell's manifest and directory against the contract; returns error strings."""
@@ -289,6 +315,8 @@ def validate(manifest, path, root=PACKAGE_ROOT):
         rel = path.relative_to(root).parts
     except ValueError:
         rel = ()
+    if rel[1:2] and rel[1] in GROUPS:
+        rel = (rel[0], *rel[2:])
     if len(rel) != 4 or rel[0] != KERNELS or rel[1] != operator or rel[2] != arch:
         errors.append(
             f"path must be {KERNELS}/{operator}/{arch}/<cell> (operator and arch name the directories)"
@@ -676,13 +704,13 @@ def native_include_dirs(root=PACKAGE_ROOT):
 
 def package_files(root=PACKAGE_ROOT):
     """What a package of ``root`` must carry besides its Python packages, relative to ``root``: the
-    files of the Cells (their directories are not packages), the READMEs of the operators, and what a component holds
-    besides modules. File by file, because a build writes beside the sources: what hipify generates (``x_hip.h``,
-    ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
+    files of the Cells (their directories are not packages), the READMEs of the operators and groups, and
+    what a component holds besides modules. File by file, because a build writes beside the sources: what
+    hipify generates (``x_hip.h``, ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
     root = Path(root)
     files = [root / KERNELS / "README.md", root / COMMON / "README.md"]
-    files += sorted((root / KERNELS).glob("*/README.md"))
-    for manifest in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
+    files += sorted(f for d in _operator_parents(root) for f in d.glob(f"*/{FAMILY_README}"))
+    for manifest in _manifests(root):
         files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
     for component in component_paths(root):
         files += sorted(
@@ -793,14 +821,14 @@ def load(path, root=PACKAGE_ROOT):
 
 def discover(root=PACKAGE_ROOT, operator=None, arch=None):
     """``(cells, errors)`` for every Cell (of an operator and arch if given), found by its
-    ``kernels/<operator>/<arch>/<cell>/manifest.yaml``. There is no list of Cells to keep: a directory
+    ``kernels/[<group>/]<operator>/<arch>/<cell>/manifest.yaml``. There is no list of Cells to keep: a directory
     with a manifest is a Cell. An ``arch`` also selects the generic Cells validated on it. An invalid Cell is reported and does not hide the others. Files that
     are in no Cell are ``check``'s to report."""
     for part in (operator, arch):
         if part is not None and not (isinstance(part, str) and _IDENT.fullmatch(part)):
             raise CellError(f"invalid operator or arch {part!r}")
     cells, errors = [], []
-    for manifest in sorted(Path(root).glob(f"{KERNELS}/{operator or '*'}/*/*/{MANIFEST}")):
+    for manifest in _manifests(root, operator):
         if arch is not None and manifest.parent.parent.name not in (arch, GENERIC):
             continue
         try:
@@ -815,13 +843,13 @@ def discover(root=PACKAGE_ROOT, operator=None, arch=None):
 
 
 def by_id(kernel_id, root=PACKAGE_ROOT):
-    """The Cell with this kernel ID; only its manifest is read."""
+    """The Cell with this kernel ID, in a group or not; only its manifest is read."""
     if not is_kernel_id(kernel_id):
         raise CellError(f"invalid kernel ID {kernel_id!r}: expected <operator>/<arch>/<cell>")
-    path = Path(root) / KERNELS / kernel_id
-    if not (path / MANIFEST).is_file():
-        raise CellError(f"no kernel {kernel_id}")
-    return load(path, root)
+    for parent in _operator_parents(root):
+        if (parent / kernel_id / MANIFEST).is_file():
+            return load(parent / kernel_id, root)
+    raise CellError(f"no kernel {kernel_id}")
 
 
 def _ignored(name):
@@ -845,9 +873,9 @@ def _has_files(directory):
 
 def layout_errors(root=PACKAGE_ROOT):
     """What is under ``kernels/`` without being in a Cell: a file at the operator or architecture
-    level (an operator has only its README.md there), a directory there that is not named like one, a Cell directory
-    without a manifest, and a manifest inside a Cell. Found by walking the tree, so code cannot avoid the checks by not
-    having a manifest. The package's own files directly in ``kernels/`` are not kernels; directories that hold nothing
+    level (an operator has only its README.md there, and so has a group), a directory there that is not
+    named like one, an operator with two directories, a Cell directory without a manifest, and a manifest
+    inside a Cell. Found by walking the tree, so code cannot avoid the checks by not having a manifest. The package's own files directly in ``kernels/`` are not kernels; directories that hold nothing
     but caches are skipped."""
     base, errors = Path(root) / KERNELS, []
     if not base.is_dir():
@@ -858,12 +886,23 @@ def layout_errors(root=PACKAGE_ROOT):
         rel = directory.relative_to(root).as_posix()
         return [f"{rel}/{name}: not inside a Cell ({where})" for name in files]
 
-    for operator in _children(base)[0]:
-        op_dir = base / operator
+    op_dirs = [base / name for name in _children(base)[0] if name not in GROUPS]
+    for group in (d for d in _operator_parents(root)[1:] if d.is_dir()):
+        names, files = _children(group)
+        errors += stray(group, [f for f in files if f != FAMILY_README])
+        op_dirs += [group / name for name in names]
+    seen = {}
+    for op_dir in op_dirs:
         if not _has_files(op_dir):
             continue
-        if not _IDENT.fullmatch(operator):
+        operator = op_dir.relative_to(base).as_posix()
+        if not _IDENT.fullmatch(op_dir.name):
             errors.append(f"{KERNELS}/{operator}/: an operator directory is a lowercase identifier")
+        if seen.setdefault(op_dir.name, operator) != operator:
+            errors.append(
+                f"{KERNELS}/{operator}/: the operator is {KERNELS}/{seen[op_dir.name]}/ already "
+                "(a kernel ID names no group)"
+            )
         arch_dirs, files = _children(op_dir)
         errors += stray(op_dir, [f for f in files if f != FAMILY_README])
         for arch in arch_dirs:

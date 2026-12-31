@@ -167,7 +167,7 @@ def source_hash(cell_dir, root=None):
     of a component counts only for a Cell that builds it. ``root`` is the package directory that holds ``kernels/``
     and ``common/``; by default the one this Cell is in."""
     cell_dir = Path(cell_dir)
-    root = Path(root) if root is not None else cell_dir.resolve().parents[3]
+    root = Path(root) if root is not None else _cell.root_of(cell_dir)
     parts = {_cell.MANIFEST: (cell_dir / _cell.MANIFEST).read_bytes()}
     parts.update((p.relative_to(cell_dir).as_posix(), p.read_bytes()) for p in _files(cell_dir / "src"))
     units = {}

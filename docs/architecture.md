@@ -30,6 +30,7 @@ primus_turbo/
   kernels/                          Kernel Cells and the tools that read them; imports nothing of dispatch/, and
                                     reads a contract by its name
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
+    fused_collective_gemm/<operator>/...   the same, for the operators that fuse a collective with a GEMM
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
   capabilities.py                   what an installation has, for other repositories to ask
 tests/                              the public operators and the tooling
