@@ -1,0 +1,231 @@
+###############################################################################
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Correctness of grouped_gemm/gfx1250/mxfp8_nt_grouped_m_triton against the harness (fp64 reference), for every split
+of the rows it knows, in every form it takes.
+
+    pytest --import-mode=importlib primus_turbo/kernels/grouped_gemm/gfx1250/mxfp8_nt_grouped_m_triton
+
+Needs one gfx1250 GPU, torch and triton; skipped with the reason otherwise.
+"""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("triton")
+
+if not torch.cuda.is_available():
+    pytest.skip("needs a GPU", allow_module_level=True)
+if tuple(torch.cuda.get_device_capability()) != (12, 5):
+    pytest.skip("this Cell is written for gfx1250", allow_module_level=True)
+
+from primus_turbo import kernels  # noqa: E402
+from primus_turbo.dispatch.grouped_gemm.contracts import (  # noqa: E402
+    grouped_gemm_mxfp8 as harness,
+)
+from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_nt_grouped_m_triton.src import (  # noqa: E402
+    entry,
+    kernel,
+)
+
+run = entry.run
+BF16 = torch.bfloat16
+G_HI, M_HI, N_HI, K_HI = 1024, 4194304, 65536, 131072  # the claimed range; from 1, k from 128
+
+SHAPES = [  # (g, m, n, k)
+    # the ends of the claimed range
+    (1, 1, 1, 128),
+    (G_HI, 5000, 48, 128),
+    (2, M_HI, 1, 128),
+    (3, 40, N_HI, 128),
+    (3, 40, 33, K_HI),
+    (1, 40, 16383, K_HI),  # n * k just below 2^31, the limit of the kernel's 32-bit offsets
+    # around a tile (256 x 256 x 128): whole, one short, one over, odd sizes
+    (4, 1024, 256, 256),
+    (5, 1283, 255, 384),
+    (3, 700, 257, 640),
+    (7, 65, 513, 1152),
+    (6, 999, 1000, 896),
+    (5, 3000, 1056, 512),
+    # DeepSeek-V3: 8 experts of a rank, both layers of an expert, forward and dgrad; 128 rows per expert
+    (8, 32768, 2048, 7168),
+    (8, 32768, 7168, 2048),
+    (32, 4096, 2048, 7168),
+]
+
+
+def _shape(g, m, n, k):
+    return {"g": g, "m": m, "n": n, "k": k}
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
+def test_matches_the_reference(shape):
+    result = harness.check(run, _shape(*shape))
+    assert result["status"] == "pass", result
+
+
+@pytest.mark.parametrize("out", ("bf16", "fp16"))
+@pytest.mark.parametrize("precision", harness.PRECISIONS)
+def test_formats(precision, out):
+    result = harness.check(run, _shape(6, 1500, 600, 896), precision=precision, form={"out": out})
+    assert result["status"] == "pass", result
+
+
+class _Grid:
+    """Stands for the kernel and records the grids it is launched with."""
+
+    def __init__(self, fn):
+        self.fn, self.grids = fn, []
+
+    def __getitem__(self, grid):
+        self.grids.append(grid)
+        return self.fn[grid]
+
+
+@pytest.mark.parametrize("cap_cu", (1, 7, 32, 100000))
+def test_honours_a_limit_of_cus(cap_cu, monkeypatch):
+    """At most ``cap_cu`` persistent workgroups, which share every tile, and the same bits as without a limit."""
+    spy = _Grid(kernel._grouped_mxfp8_persistent_gemm_kernel)
+    monkeypatch.setattr(kernel, "_grouped_mxfp8_persistent_gemm_kernel", spy)
+    operands = harness.inputs(_shape(5, 2900, 600, 512), split="skewed")
+    free, capped = (torch.zeros((2900, 600), dtype=BF16, device="cuda") for _ in range(2))
+    run(*operands, free)
+    run(*operands, capped, cap_cu=cap_cu)
+    torch.cuda.synchronize()
+    assert spy.grids[-1][0] <= cap_cu
+    assert torch.equal(free.view(torch.int16), capped.view(torch.int16))
+    for shape in ((5, 2900, 600, 256), (3, 900, 300, 640)):
+        result = harness.check(run, _shape(*shape), form={"cap_cu": True})
+        assert result["status"] == "pass", result
+
+
+def test_repeats_bit_for_bit():
+    operands = harness.inputs(_shape(8, 5000, 1000, 1024), split="skewed")
+    outs = [torch.zeros((5000, 1000), dtype=BF16, device="cuda") for _ in range(4)]
+    for out in outs:
+        run(*operands, out)
+    for out in outs[1:]:
+        assert torch.equal(out.view(torch.int16), outs[0].view(torch.int16))
+
+
+def test_no_rows():
+    a, a_scale, b, b_scale, offs, _ = harness.inputs(_shape(3, 60, 48, 256))
+    offs = torch.zeros_like(offs)
+    run(a[:0], a_scale[:0], b, b_scale, offs, offs, torch.empty((0, 48), dtype=BF16, device="cuda"))
+    out = torch.full((60, 48), 7.0, dtype=BF16, device="cuda")
+    run(a, a_scale, b, b_scale, offs, offs, out)  # rows of out that no group covers
+    torch.cuda.synchronize()
+    assert (out == 7.0).all()
+
+
+def test_uint8_scales():
+    operands = harness.inputs(_shape(4, 700, 300, 512))
+    a, a_scale, b, b_scale, offs, offs_out = operands
+    want, got = (torch.zeros((700, 300), dtype=BF16, device="cuda") for _ in range(2))
+    run(*operands, want)
+    run(a, a_scale.view(torch.uint8), b, b_scale.view(torch.uint8), offs, offs_out, got)
+    torch.cuda.synchronize()
+    assert torch.equal(want.view(torch.int16), got.view(torch.int16))
+
+
+def test_replays_in_a_graph():
+    """A captured call reads the offsets again at each replay: the groups may be cut differently."""
+    operands, others = (
+        harness.inputs(_shape(8, 3000, 600, 512), split=split) for split in ("ragged", "skewed")
+    )
+    got, want = (torch.zeros((3000, 600), dtype=BF16, device="cuda") for _ in range(2))
+    run(*operands, got)  # compiles, which a capture cannot
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(*operands, got)
+    run(*others, want)
+    for tensor, other in zip(operands, others):
+        tensor.copy_(other)
+    got.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(got, want)
+
+
+def test_runs_on_every_gpu():
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs two visible GPUs")
+    for index in (0, 1, 0):
+        with torch.cuda.device(index):
+            result = harness.check(run, _shape(3, 300, 520, 256), device=f"cuda:{index}")
+        assert result["status"] == "pass", result
+
+
+def _operands():
+    operands = harness.inputs(_shape(3, 256, 48, 512))
+    return (*operands, torch.full((256, 48), 7.0, dtype=BF16, device="cuda"))
+
+
+def test_refuses_what_is_outside_the_contract():
+    a, a_scale, b, b_scale, offs, offs_out, out = _operands()
+    scales = (a_scale[:, :6].contiguous(), b_scale[..., :6].contiguous())
+    shifted = torch.zeros(a.numel() + 1, dtype=torch.uint8, device="cuda")[1:].view(a.shape).view(a.dtype)
+    big_b = torch.empty((1, 16384, K_HI), dtype=b.dtype, device="cuda")  # n * k = 2^31
+    big_sb = torch.empty((1, 16384, K_HI // 32), dtype=b_scale.dtype, device="cuda")
+    big_a = torch.empty((256, K_HI), dtype=a.dtype, device="cuda")
+    big_sa = torch.empty((256, K_HI // 32), dtype=a_scale.dtype, device="cuda")
+    big_out = torch.full((256, 16384), 7.0, dtype=BF16, device="cuda")
+    refused = {
+        "k that is not a multiple of 128": (
+            *(a[:, :192].contiguous(), scales[0], b[..., :192].contiguous(), scales[1]),
+            *(offs, offs_out, out),
+        ),
+        "n * k of 2^31": (
+            big_a,
+            big_sa,
+            big_b,
+            big_sb,
+            offs[:2].contiguous(),
+            offs_out[:2].contiguous(),
+            big_out,
+        ),
+        "an operand that is not contiguous": (a[:, ::2], a_scale, b[..., ::2], b_scale, offs, offs_out, out),
+        "an expanded operand": (a[:1].expand(a.shape), a_scale, b, b_scale, offs, offs_out, out),
+        "an operand that is not aligned": (shifted, a_scale, b, b_scale, offs, offs_out, out),
+        "scales of another shape": (a, a_scale[:-1], b, b_scale, offs, offs_out, out),
+        "scales of floats": (a, a_scale.view(torch.uint8).float(), b, b_scale, offs, offs_out, out),
+        "a bf16 operand": (a.to(BF16), a_scale, b, b_scale, offs, offs_out, out),
+        "a 2-D b": (a, a_scale, b[0], b_scale[0], offs, offs_out, out),
+        "offsets of int32": (a, a_scale, b, b_scale, offs.int(), offs_out, out),
+        "offsets of another number of groups": (a, a_scale, b, b_scale, offs, offs_out[:-1], out),
+        "an fp32 output": (a, a_scale, b, b_scale, offs, offs_out, out.float()),
+        "an output of another n": (a, a_scale, b, b_scale, offs, offs_out, out[:, :-1].contiguous()),
+        "an output that is not contiguous": (
+            *(a, a_scale, b, b_scale, offs, offs_out),
+            torch.full((48, 256), 7.0, dtype=BF16, device="cuda").t(),
+        ),
+        "operands that are not on a GPU": tuple(
+            t.cpu() for t in (a, a_scale, b, b_scale, offs, offs_out, out)
+        ),
+    }
+    for what, operands in refused.items():
+        with pytest.raises(ValueError):
+            run(*operands)
+            pytest.fail(f"accepted {what}")
+        torch.cuda.synchronize()
+        assert (operands[-1] == 7.0).all(), f"wrote to the output of {what}"
+    for form in ({"cap_cu": -1}, {"cap_cu": 2.5}, {"cap_cu": True}):
+        with pytest.raises(ValueError):
+            run(a, a_scale, b, b_scale, offs, offs_out, out, **form)
+            pytest.fail(f"accepted {form}")
+    with pytest.raises(TypeError):  # row_major only: the entry has no operand_format
+        run(a, a_scale, b, b_scale, offs, offs_out, out, operand_format="b_k_blocked")
+    assert (out == 7.0).all()
+
+
+def test_supports_agrees_with_the_kernel():
+    cell = kernels.by_id("grouped_gemm/gfx1250/mxfp8_nt_grouped_m_triton")
+    for shape in ((3, 256, 48, 512), (1, 1, 1, 128)):
+        operands = harness.inputs(_shape(*shape))
+        run(*operands, torch.empty(shape[1:3], dtype=BF16, device="cuda"))
+        assert kernels.accepts(cell, kernels.request(cell, _shape(*shape)))
+    assert not kernels.accepts(cell, kernels.request(cell, _shape(3, 256, 48, 512), contiguous=False))
+    assert not kernels.accepts(cell, kernels.request(cell, _shape(1, 256, 16384, K_HI)))  # n * k = 2^31

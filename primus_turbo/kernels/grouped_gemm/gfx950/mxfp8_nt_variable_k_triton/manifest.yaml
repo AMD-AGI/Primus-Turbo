@@ -1,0 +1,61 @@
+operator: grouped_gemm
+harness: grouped_gemm_mxfp8_variable_k
+arch: gfx950
+backend: triton
+precision: [mxfp8_e4m3, mxfp8_e5m2, mxfp8_e5m2xe4m3, mxfp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: NT
+shapes:
+  - {g: [1, 1024], m: [1, 65536], n: [1, 65536], k: [128, 16777216]}
+contract: >-
+  run(a, a_scale, b, b_scale, group_offs, out, *, write="overwrite") -> None, the call of
+  dispatch/grouped_gemm/contracts/grouped_gemm_mxfp8_variable_k.py for operands in row_major: a [m, k] and b [n, k]
+  in FP8 E4M3 or E5M2, each its own; one E8M0 scale per row and 32 elements (float8_e8m0fnu, or its
+  bytes as uint8), [m, k / 32] and [n, k / 32]; int64 group_offs [g + 1], every offset a multiple of
+  128; out bfloat16, float16 or float32 [g, m, n], preallocated. Accumulated in fp32, rounded once;
+  write="overwrite" overwrites every element of out, a group without columns giving zeros; write="add"
+  adds the product to out, rounded once, and leaves the part of a group without columns alone. An fp32
+  out is not accurate to fp32: the scaled dot products of the hardware round. k is a multiple of 128;
+  m * k, n * k and m * n are below 2^31 (past them the kernel's 32-bit offsets wrap). All tensors are
+  contiguous and on torch's current device, a and b start at a multiple of 16 bytes; out overlaps no
+  input. The offsets are read on the GPU and not checked; a group that is no multiple of 128 columns
+  loses its last ones. Enqueued on torch's current stream, not synchronized. The first call for a new
+  launch configuration compiles with Triton. Raises ValueError, writing nothing, for anything else, and
+  RuntimeError on a GPU that is not gfx950. It also takes k = 0.
+entry: src/entry.py:run
+takes:
+  write: [overwrite, add]
+  out: [bf16, fp16, fp32]
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  - triton/gemm_host   # the scoped AMD compiler knobs of a launch
+description: >-
+  Variable-K MXFP8 NT GEMM in Triton for MI355X, the gradient of the weights of a mixture of experts:
+  persistent workgroups, as many as tiles up to the CU count, tiles of 256 x 128 per group with a K
+  loop of 128 columns over the group's own columns, tl.dot_scaled on E8M0 scales read through their
+  strides, the addition into out in the epilogue. On main (cacd0a7a) the MX_BLOCKWISE path of
+  GroupedGEMMFP8VariableKTritonBackend (backend TRITON of the MXFP8 variable-K grouped GEMM), which is not
+  the default there (FLYDSL is). Imports from the rest of primus_turbo only the component
+  triton/gemm_host. Needs triton.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7a
+  upstream_paths:
+    - primus_turbo/triton/grouped_gemm/grouped_gemm_fp8_kernel.py
+    - primus_turbo/triton/grouped_gemm/grouped_gemm_helper.py
+    - primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp8_impl.py
+  changes: >-
+    src/kernel.py holds _resolve_variable_k_out, _grouped_mxfp8_variable_k_gemm_kernel and
+    grouped_gemm_mxfp8_variable_k_triton_kernel of grouped_gemm_fp8_kernel.py and NUM_XCDS and
+    _chiplet_transform_chunked of grouped_gemm_helper.py, unchanged; scoped_amd_knobs is the component
+    triton/gemm_host. src/entry.py is the MX_BLOCKWISE branch of GroupedGEMMFP8VariableKTritonBackend
+    (can_handle and execute; the exchange of the operands for trans_c is the caller's, the contract has
+    no trans_c) with ValueError for every call outside the contract, which main did not check: k not a
+    multiple of 128, m * k, n * k or m * n of 2^31 or more (main faulted the GPU), non-contiguous or
+    unaligned operands
+  license: MIT
