@@ -1,5 +1,10 @@
 # Kernel Cell 落地设计：文件归属、接口与迁移代价（讨论稿）
 
+> **更新：dispatch 归算子。** 本文里的顶层包 `primus_turbo/dispatch/` 后来取消了：`dispatch/<operator>/contracts/`
+> 现在是 `pytorch/ops/<operator>/contracts/`，`dispatch/<operator>/` 下的其它文件是 `pytorch/ops/<operator>/dispatch/`，
+> `dispatch/_*.py` 是 `pytorch/core/dispatch/_*.py`。正文保留讨论时的写法。3.4 节和 Q3 讨论的“`dispatch/` 不依赖
+> 具体框架”随之不再成立，JAX 接入时要重新决定。现行布局见 [architecture.md](../architecture.md)。
+
 [设计方针](kernel-cell.zh.md)和[详细设计](kernel-cell-details.zh.md)确定了分界：**Kernels 提供实现，Ops 决定使用谁。**
 本文是它们的下一层：把这个分界对到当前分支的每个文件上，写出几个接口的具体形状，并列出工具和证据要付的代价。
 

@@ -56,7 +56,7 @@ The entries after this section are of `main`; the operators of the branch are in
     `schedule="work_steal"` raises, with `primus_turbo.common.hip.ck_grouped_gemm.work_steal`.
   - `Float4QuantConfig.use_contention_aware_launch` is gone.
   - `AutoKernelDispatcher`, `KernelBackend`, `TuneCache` and `BackendEntry` are no longer in
-    `primus_turbo.pytorch.core.backend`: they are internals of `primus_turbo.dispatch`.
+    `primus_turbo.pytorch.core.backend`: they are internals of `primus_turbo.pytorch.core.dispatch`.
 - `primus_turbo/flydsl/`, `primus_turbo/triton/` and `csrc/` are gone. Every kernel of Primus-Turbo's
   own is a Kernel Cell in `primus_turbo/kernels/`; what several are built from is in
   `primus_turbo/common/`.
@@ -77,9 +77,9 @@ The entries after this section are of `main`; the operators of the branch are in
   know.
   `normalize_arch` and `device_arch` are in `primus_turbo.common.device`. `pyyaml` is a dependency of
   the package.
-- `primus_turbo/pytorch/kernels/` is gone. Which kernel runs a call is decided in
-  `primus_turbo/dispatch/<operator>/`; `primus_turbo/pytorch/ops` keeps the operators, their
-  autograd and the registered ops, and `primus_turbo.pytorch.core.backend` the settings. What
+- `primus_turbo/pytorch/kernels/` is gone. Which kernel runs a call is decided in the operator's folder,
+  `primus_turbo/pytorch/ops/<operator>/dispatch/`; the other files of `primus_turbo/pytorch/ops/<operator>/` keep the
+  operators, their autograd and the registered ops, and `primus_turbo.pytorch.core.backend` the settings. What
   `primus_turbo.pytorch.ops`, `.modules` and `.core` keep is at the same path (what they lost is listed above); code
   that imported the internal modules changes as follows:
 
@@ -89,11 +89,11 @@ The entries after this section are of `main`; the operators of the branch are in
   | `gemm.gemm_fp8_impl`: `gemm_fp8_impl`, `gemm_fp8_accum_impl` | `primus_turbo.pytorch.ops.gemm.fp8`; `default_backend` is a `BackendType` value or `None` for the operator's default |
   | `gemm.gemm_fp4_impl`, `gemm.gemm_fp6_impl` | gone with `gemm_fp4` and `gemm_fp6` (below) |
   | `grouped_gemm.grouped_gemm_impl`, `grouped_gemm_fp8_impl`: the registered ops | `primus_turbo.pytorch.ops.grouped_gemm`, `grouped_gemm_fp8` |
-  | `grouped_gemm.grouped_gemm_utils`: `group_offs_from_lens` | `primus_turbo.dispatch.grouped_gemm.api` |
+  | `grouped_gemm.grouped_gemm_utils`: `group_offs_from_lens` | `primus_turbo.pytorch.ops.grouped_gemm.dispatch.api` |
   | `quantization.quantization_impl`: `*_impl` | `primus_turbo.pytorch.ops.quantization` |
-  | `quantization.quantization_fp6_impl`: the packers | `primus_turbo.pytorch.ops.quantization_fp6`; the fused ones (`quantize_mxfp6_fused_dual`, `quantize_mxfp6_qk_norm_rope_bwd`, `quantize_mxfp6_gate_mul`, `mxfp6_col_sum_rows`) are gone |
+  | `quantization.quantization_fp6_impl`: the packers | `primus_turbo.pytorch.ops.quantization.fp6`; the fused ones (`quantize_mxfp6_fused_dual`, `quantize_mxfp6_qk_norm_rope_bwd`, `quantize_mxfp6_gate_mul`, `mxfp6_col_sum_rows`) are gone |
   | `quantization.quantization_fp6_impl`: sizes, layouts, `check_mxfp6_support` | `primus_turbo.common.mxfp6` |
-  | the backends and dispatchers of any of them | `primus_turbo.dispatch.<operator>`; dense GEMM: `primus_turbo.dispatch.gemm` (`api`, `_bf16`, `_fp8`) |
+  | the backends and dispatchers of any of them | `primus_turbo.pytorch.ops.<operator>.dispatch`; dense GEMM: `primus_turbo.pytorch.ops.gemm.dispatch` (`api`, `_bf16`, `_fp8`) |
 
   The schemas of the registered FP8, FP4 and grouped ops changed: clear the Inductor cache after updating.
 - Fixed: with auto-tune on, an FP8 weight gradient added into `main_grad` could run on the backend tuned
@@ -454,6 +454,33 @@ The entries after this section are of `main`; the operators of the branch are in
 - `BackendType.DEEP_EP`, `GLUON` and `FLYDSL_HYBRID` are gone with their operators. Every other member of
   `BackendType` and `PrecisionType` keeps its value of `main`, and no value is reused: the custom ops'
   `default_backend` and a saved configuration hold the value.
+- `primus_turbo/pytorch/ops` is one folder per operator, and an operator's dispatch and contracts are in its folder.
+  `primus_turbo/dispatch/` is gone: what the operators share of the choice of a kernel is
+  `primus_turbo/pytorch/core/dispatch/`. A move: what runs is unchanged. The entries above name the paths of their
+  time; they read as follows.
+
+  | Was | Is |
+  |---|---|
+  | `primus_turbo/dispatch/_select.py`, `_cells.py`, `_request.py`, `_backend.py`, `_tune_store.py` | `primus_turbo/pytorch/core/dispatch/`, same names |
+  | `primus_turbo/dispatch/<operator>/contracts/` | `primus_turbo/pytorch/ops/<operator>/contracts/` |
+  | `primus_turbo/dispatch/<operator>/`: `api.py`, `_<family>.py`, `_cells.py`, `policies/` | `primus_turbo/pytorch/ops/<operator>/dispatch/`, same names |
+  | `primus_turbo/dispatch/quantization/README.md` | `primus_turbo/pytorch/ops/quantization/README.md` |
+  | `pytorch/ops/grouped_gemm.py`, `grouped_gemm_fp8.py`, `wgrad_merge.py` | `pytorch/ops/grouped_gemm/`: `bf16.py`, `fp8.py`, `wgrad_merge.py` |
+  | `pytorch/ops/quantization.py`, `quantization_fp6.py` | `pytorch/ops/quantization/`: `fp8_fp4.py`, `fp6.py` |
+
+  `primus_turbo.pytorch.ops.grouped_gemm` and `primus_turbo.pytorch.ops.quantization` are packages; every name that
+  was imported from them, and from `primus_turbo.pytorch.ops`, is imported as it was. The modules
+  `primus_turbo.pytorch.ops.grouped_gemm_fp8`, `quantization_fp6` and `wgrad_merge` are
+  `primus_turbo.pytorch.ops.grouped_gemm.fp8`, `quantization.fp6` and `grouped_gemm.wgrad_merge`; a name of
+  `quantization.py` that is not in its `__all__` is imported from `primus_turbo.pytorch.ops.quantization.fp8_fp4`.
+  A Cell's test and benchmark import their contract from `primus_turbo.pytorch.ops.<operator>.contracts`. A contract,
+  and an operator's dispatch, are modules of the PyTorch front end now: importing one imports `primus_turbo.pytorch`
+  first, so torch, the native extension and every operator. A contract was imported without a framework, and the
+  dispatch without a front end; a front end other than PyTorch that wants the dispatch imports PyTorch. `python -m
+  primus_turbo.kernels check` still reads a contract's words without importing it, and holds the three to their
+  imports: a contract imports nothing of the front ends but its own package; `pytorch/core/dispatch` no operator and
+  no other module of a front end; an operator's `dispatch/`, of the front ends, only `pytorch/core/dispatch` and the
+  `dispatch/` and `contracts/` of operators. Nothing under `kernels/` imports either dispatch.
 
 ### New features
 
