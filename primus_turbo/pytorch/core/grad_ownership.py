@@ -39,7 +39,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set
 import torch
 
 import primus_turbo.common.envs as envs
-from primus_turbo.dispatch._select import AutoKernelDispatcher
+from primus_turbo.pytorch.core.dispatch._select import AutoKernelDispatcher
 
 __all__ = [
     "record_overwrite",

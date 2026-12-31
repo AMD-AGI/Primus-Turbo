@@ -23,8 +23,8 @@ if not torch.cuda.is_available():
 if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("this Cell is written for gfx950", allow_module_level=True)
 
-from primus_turbo.dispatch.gemm.contracts import gemm as harness  # noqa: E402
 from primus_turbo.kernels.gemm.gfx950.bf16_persistent_triton.src.entry import run  # noqa: E402
+from primus_turbo.pytorch.ops.gemm.contracts import gemm as harness  # noqa: E402
 
 LAYOUTS = ("NT", "NN", "TN", "TT")
 PRECISIONS = ("bf16", "fp16")

@@ -49,7 +49,7 @@ class Float8QuantConfig(metaclass=OpaqueBaseMeta):
     """FP8 quantization settings.
 
     ``default_backend`` (opt-in, ``None`` keeps each GEMM's default, that of
-    ``dispatch/gemm/policies/<arch>.py``): the backend ``gemm_fp8`` tries first for every
+    ``pytorch/ops/gemm/dispatch/policies/<arch>.py``): the backend ``gemm_fp8`` tries first for every
     GEMM it runs, forward and backward, in place of that default. It is a default, not a pin: a backend set with
     ``set_gemm_backend()`` / ``PRIMUS_TURBO_GEMM_BACKEND`` or chosen by auto-tune still
     takes precedence, and a shape the backend cannot run falls back to another one as any

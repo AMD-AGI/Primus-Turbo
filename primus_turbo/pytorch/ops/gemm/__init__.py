@@ -6,7 +6,7 @@
 
 """The dense GEMM of PyTorch: :func:`gemm` (bf16 / fp16 / fp32, ``bf16.py``) and :func:`gemm_fp8` (FP8 and MXFP8, with
 their quantization, ``fp8.py``). Which kernel runs a call is the operator's dispatch,
-``primus_turbo/dispatch/gemm/api.py``.
+``primus_turbo/pytorch/ops/gemm/dispatch/api.py``.
 
 ``primus_turbo.pytorch.ops.gemm`` is this package to an import statement and the function to attribute access
 (``turbo.ops.gemm(...)``), because ``ops/__init__.py`` exports the function under the package's name. So take a module

@@ -10,8 +10,6 @@ import torch
 
 from primus_turbo.common.backend import BackendType
 from primus_turbo.common.operand_format import mx
-from primus_turbo.dispatch.gemm import api as dispatch
-from primus_turbo.dispatch.quantization import api as quantization_dispatch
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
@@ -25,7 +23,9 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     check_quantized_tensor,
 )
 from primus_turbo.pytorch.ops.gemm.bf16 import _out_shape
-from primus_turbo.pytorch.ops.quantization import (
+from primus_turbo.pytorch.ops.gemm.dispatch import api as dispatch
+from primus_turbo.pytorch.ops.quantization.dispatch import api as quantization_dispatch
+from primus_turbo.pytorch.ops.quantization.fp8_fp4 import (
     quantize_fp8,
     quantize_fp8_with_trans,
     quantize_mxfp8_impl,

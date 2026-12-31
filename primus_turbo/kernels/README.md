@@ -5,7 +5,8 @@ its implementation, metadata, tests and benchmark. It is usually one GPU kernel,
 together. Several Cells may implement the same contract; measurements decide between them.
 
 `kernels/` holds the Cells and the tools that check, test, benchmark and build them. What a Cell implements (its
-contract) and which Cell runs a call (the dispatch) are the operator's, in `primus_turbo/dispatch/<operator>/`.
+contract) and which Cell runs a call (the dispatch) are the operator's, in its package
+`primus_turbo/pytorch/ops/<operator>/`: `contracts/` and `dispatch/`.
 
 ## Layout and names
 
@@ -65,5 +66,5 @@ python -m primus_turbo.kernels build [KERNEL_ID ...] # native code, after an edi
 |---|---|
 | write, change or migrate a kernel | [kernel-develop](../../agent/skills/kernel-develop/SKILL.md) |
 | review a kernel PR | [kernel-review](../../agent/skills/kernel-review/SKILL.md) |
-| know what a Cell implements and how it is judged | the operator's contracts, e.g. [`dispatch/gemm/contracts/`](../dispatch/gemm/contracts/__init__.py) |
+| know what a Cell implements and how it is judged | the operator's contracts, e.g. [`pytorch/ops/gemm/contracts/`](../pytorch/ops/gemm/contracts/__init__.py) |
 | know how the layers fit and why | [architecture](../../docs/architecture.md) |

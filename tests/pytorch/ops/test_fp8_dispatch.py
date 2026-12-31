@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The operators' choice of a kernel for low-precision operands (``dispatch/gemm/api.py``, ``_fp8.py``,
-``dispatch/grouped_gemm/_fp8.py``): the defaults per architecture, what a tuned choice may serve, how an MXFP8 grouped
-call reads in the words of its harnesses, and what the Cell that runs a call takes."""
+"""The operators' choice of a kernel for low-precision operands (``pytorch/ops/gemm/dispatch/api.py``, ``_fp8.py``,
+``pytorch/ops/grouped_gemm/dispatch/_fp8.py``): the defaults per architecture, what a tuned choice may serve, how an
+MXFP8 grouped call reads in the words of its harnesses, and what the Cell that runs a call takes."""
 
 import pytest
 import torch
@@ -14,11 +14,6 @@ import torch
 from primus_turbo.common.backend import BackendChoice
 from primus_turbo.common.device import build_ck, is_gfx950, is_gfx1250
 from primus_turbo.common.operand_format import mx
-from primus_turbo.dispatch import _cells as _dispatch_cells
-from primus_turbo.dispatch.gemm import _fp8 as fp8
-from primus_turbo.dispatch.gemm import api as dispatch
-from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_grouped_fp8
-from primus_turbo.dispatch.grouped_gemm import api as dispatch_grouped
 from primus_turbo.kernels import _build
 from primus_turbo.pytorch.core.backend import (
     BackendType,
@@ -27,6 +22,7 @@ from primus_turbo.pytorch.core.backend import (
     dispatch_report,
     reset_dispatch_report,
 )
+from primus_turbo.pytorch.core.dispatch import _cells as _dispatch_cells
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     ScalingGranularity,
@@ -35,6 +31,10 @@ from primus_turbo.pytorch.core.low_precision import (
     float8_e5m2,
 )
 from primus_turbo.pytorch.ops import gemm_fp8, grouped_gemm_fp8, mx_wgrad_accum_supported
+from primus_turbo.pytorch.ops.gemm.dispatch import _fp8 as fp8
+from primus_turbo.pytorch.ops.gemm.dispatch import api as dispatch
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import _fp8 as dispatch_grouped_fp8
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import api as dispatch_grouped
 
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -65,8 +65,9 @@ def arch(monkeypatch):
 @pytest.mark.parametrize("name", ["gfx942", "gfx950", "gfx1250"])
 def test_the_default_backends(arch, name):
     """The dense GEMM's default follows the scales, and a config may name another one; gfx1250's MXFP8 GEMMs have one
-    kernel (``dispatch/gemm/policies``). The grouped GEMM's is CK where it runs and accumulates nothing, and for MXFP8
-    that of ``dispatch/grouped_gemm/policies``: FlyDSL's Cells where an architecture has them."""
+    kernel (``pytorch/ops/gemm/dispatch/policies``). The grouped GEMM's is CK where it runs and accumulates nothing,
+    and for MXFP8 that of ``pytorch/ops/grouped_gemm/dispatch/policies``: FlyDSL's Cells where an architecture has
+    them."""
     arch(name)
     a = torch.zeros(1)
     dense = {g: dispatch._default(fp8.CONTRACT[g], a).name for g in ScalingGranularity}

@@ -15,12 +15,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import primus_turbo.dispatch.grouped_gemm._fp8 as grouped_dispatch
 import primus_turbo.pytorch.core.quantized_tensor as qt_mod
 import primus_turbo.pytorch.ops.utils as ops_utils
-from primus_turbo.dispatch import _cells as dispatch_cells
-from primus_turbo.dispatch.gemm import _fp8 as gemm_fp8_kernels
-from primus_turbo.dispatch.gemm import api as gemm_dispatch
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -29,6 +25,7 @@ from primus_turbo.pytorch.core.backend import (
     dispatch_report,
     reset_dispatch_report,
 )
+from primus_turbo.pytorch.core.dispatch import _cells as dispatch_cells
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     Format,
@@ -48,12 +45,15 @@ from primus_turbo.pytorch.ops import (
     grouped_gemm_fp8,
     mx_wgrad_accum_supported,
 )
+from primus_turbo.pytorch.ops.gemm.dispatch import _fp8 as gemm_fp8_kernels
+from primus_turbo.pytorch.ops.gemm.dispatch import api as gemm_dispatch
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import _fp8 as grouped_dispatch
 from primus_turbo.pytorch.ops.utils import MX_A, MX_B, MX_W, mx1250_recipes
 from tests.pytorch.ref.mxfp8_ref import dequant, quant_2d, quant_dual, snr_db
 
 # the modules (``primus_turbo.pytorch.ops`` re-exports the functions under the same names)
 gemm_fp8_mod = importlib.import_module("primus_turbo.pytorch.ops.gemm.fp8")
-grouped_gemm_fp8_mod = importlib.import_module("primus_turbo.pytorch.ops.grouped_gemm_fp8")
+grouped_gemm_fp8_mod = importlib.import_module("primus_turbo.pytorch.ops.grouped_gemm.fp8")
 
 on_gfx1250 = pytest.mark.skipif(
     not (torch.cuda.is_available() and is_gfx1250()), reason="gfx1250 MXFP8 kernels"

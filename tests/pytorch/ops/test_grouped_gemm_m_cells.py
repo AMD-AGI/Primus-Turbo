@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The Kernel Cells of the grouped-M GEMM in its dispatch (``dispatch/grouped_gemm/_cells.py``): how a call
-reads in the words of the harness, what runs it by default (``dispatch/grouped_gemm/policies/``), and the Cells pinned by
-their ID or found by auto-tune. On the GPU of the run: the Cells named are its defaults."""
+"""The Kernel Cells of the grouped-M GEMM in its dispatch (``pytorch/ops/grouped_gemm/dispatch/_cells.py``): how a call
+reads in the words of the harness, what runs it by default (``pytorch/ops/grouped_gemm/dispatch/policies/``), and the
+Cells pinned by their ID or found by auto-tune. On the GPU of the run: the Cells named are its defaults."""
 
 import json
 import os
@@ -16,10 +16,6 @@ import pytest
 import torch
 
 from primus_turbo.common.device import arch_of
-from primus_turbo.dispatch import _cells as dispatch_cells
-from primus_turbo.dispatch.grouped_gemm import api as dispatch
-from primus_turbo.dispatch.grouped_gemm import policies
-from primus_turbo.dispatch.grouped_gemm._cells import GROUPED_M
 from primus_turbo.kernels._cell import form_name
 from primus_turbo.pytorch.core.backend import (
     GlobalBackendManager,
@@ -27,6 +23,10 @@ from primus_turbo.pytorch.core.backend import (
     dispatch_report,
     reset_dispatch_report,
 )
+from primus_turbo.pytorch.core.dispatch import _cells as dispatch_cells
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import api as dispatch
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import policies
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch._cells import GROUPED_M
 
 pytestmark = pytest.mark.gfx1250
 

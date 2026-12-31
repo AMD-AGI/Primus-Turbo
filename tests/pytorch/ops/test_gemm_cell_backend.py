@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Kernel Cells in the GEMM dispatch (``dispatch/_cells.py``): the three selection modes, what
+"""Kernel Cells in the GEMM dispatch (``pytorch/core/dispatch/_cells.py``): the three selection modes, what
 auto-tune times and caches, and the kernel the dispatch report names."""
 
 import pytest
@@ -12,8 +12,6 @@ import torch
 
 import primus_turbo.pytorch as turbo
 from primus_turbo import kernels
-from primus_turbo.dispatch import _cells as dispatch_cells
-from primus_turbo.dispatch.gemm._bf16 import _GEMM_BACKENDS, CELLS, GEMMKernelDispatcher
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -22,7 +20,9 @@ from primus_turbo.pytorch.core.backend import (
     dispatch_report,
     reset_dispatch_report,
 )
+from primus_turbo.pytorch.core.dispatch import _cells as dispatch_cells
 from primus_turbo.pytorch.ops.gemm import gemm_accum_impl
+from primus_turbo.pytorch.ops.gemm.dispatch._bf16 import _GEMM_BACKENDS, CELLS, GEMMKernelDispatcher
 from tests.pytorch.test_utils import get_tolerances
 
 if not torch.cuda.is_available():
@@ -117,8 +117,8 @@ def test_nothing_pinned_runs_the_default_cell(layout):
 
 
 def test_each_backend_runs_its_default_cell():
-    """No Cell runs but the ones a backend runs by default (``dispatch/gemm/policies``), and a backend without a
-    default Cell here handles nothing, so it is no default or fallback."""
+    """No Cell runs but the ones a backend runs by default (``pytorch/ops/gemm/dispatch/policies``), and a backend
+    without a default Cell here handles nothing, so it is no default or fallback."""
     pin()
     a, b = operands(512, 258, 136, "NT", torch.bfloat16)
     forward_and_backward(a, b, "NT", torch.bfloat16)
@@ -347,7 +347,7 @@ def test_cells_compete_without_records_when_they_can_be_built_here(monkeypatch):
 
 
 def test_a_kernel_pin_is_refused_by_a_dispatcher_without_cells():
-    from primus_turbo.dispatch._select import AutoKernelDispatcher
+    from primus_turbo.pytorch.core.dispatch._select import AutoKernelDispatcher
 
     with pytest.raises(ValueError, match="has no Kernel Cells"):
         AutoKernelDispatcher.dispatch(

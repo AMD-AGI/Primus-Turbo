@@ -4,16 +4,16 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Which kernel quantizes a tensor (``dispatch/quantization/api.py``) and what torch.compile traces for it
-(``pytorch/ops/quantization.py``). Host logic with the kernels stubbed: no gfx950 needed."""
+"""Which kernel quantizes a tensor (``pytorch/ops/quantization/dispatch/api.py``) and what torch.compile traces for it
+(``pytorch/ops/quantization/fp8_fp4.py``). Host logic with the kernels stubbed: no gfx950 needed."""
 
 import pytest
 import torch
 from torch._library import opaque_object
 
-from primus_turbo.dispatch.quantization import api as dispatch
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity, ScalingRecipe
 from primus_turbo.pytorch.ops import quantize_fp4_with_trans, quantize_fp8_with_trans
+from primus_turbo.pytorch.ops.quantization.dispatch import api as dispatch
 
 E4M3, E2M1 = torch.float8_e4m3fn, torch.float4_e2m1fn_x2
 MX = dict(granularity=ScalingGranularity.MX_BLOCKWISE, block_size=32)

@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``primus_turbo/dispatch/_cells.py``: a Cell that cannot be loaded here (its native build fails) is tried
+"""``primus_turbo/pytorch/core/dispatch/_cells.py``: a Cell that cannot be loaded here (its native build fails) is tried
 once per process, and what a backend runs under the same kernel ID stays in the race. Host-only: the Cell, its words
 and its backend are stand-ins."""
 
@@ -13,8 +13,8 @@ from types import SimpleNamespace
 import pytest
 
 from primus_turbo import kernels
-from primus_turbo.dispatch import _cells as dispatch_cells
-from primus_turbo.dispatch._select import BackendEntry, KernelBackend
+from primus_turbo.pytorch.core.dispatch import _cells as dispatch_cells
+from primus_turbo.pytorch.core.dispatch._select import BackendEntry, KernelBackend
 
 CELL = "gemm/gfx950/fake_mxfp8_hip"
 CALL = dispatch_cells.Call("gfx950", "NT", "mxfp8_e4m3", (("m", 256), ("n", 256), ("k", 512)))

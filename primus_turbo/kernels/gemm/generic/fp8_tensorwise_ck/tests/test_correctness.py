@@ -21,7 +21,7 @@ if not torch.cuda.is_available():
 
 import primus_turbo.pytorch  # noqa: E402, F401  loads the extension that holds the launcher
 from primus_turbo import kernels  # noqa: E402
-from primus_turbo.dispatch.gemm.contracts import gemm_fp8_tensorwise as harness  # noqa: E402
+from primus_turbo.pytorch.ops.gemm.contracts import gemm_fp8_tensorwise as harness  # noqa: E402
 
 CELL = kernels.by_id("gemm/generic/fp8_tensorwise_ck")
 ARCH = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]

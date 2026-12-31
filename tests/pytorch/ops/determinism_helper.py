@@ -22,8 +22,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from primus_turbo.dispatch._select import AutoKernelDispatcher
 from primus_turbo.pytorch.core.backend import BackendType, GlobalBackendManager
+from primus_turbo.pytorch.core.dispatch._select import AutoKernelDispatcher
 from primus_turbo.pytorch.core.low_precision import (
     MXFP8_BLOCK_SIZE,
     Float8QuantConfig,

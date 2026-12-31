@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The Kernel Cells of the variable-K grouped GEMM in its dispatch (``dispatch/grouped_gemm/_cells.py``):
+"""The Kernel Cells of the variable-K grouped GEMM in its dispatch (``pytorch/ops/grouped_gemm/dispatch/_cells.py``):
 how a call reads in the words of the harness, and the ways to choose a kernel that every operator with
-``dispatch/_cells.py`` has: pinned by its ID, or found by auto-tune with the winners kept on disk. The last
+``pytorch/core/dispatch/_cells.py`` has: pinned by its ID, or found by auto-tune with the winners kept on disk. The last
 test is what the shared code is for: a new Cell joins by its directory alone."""
 
 import json
@@ -22,9 +22,6 @@ import yaml
 
 import primus_turbo
 from primus_turbo import kernels
-from primus_turbo.dispatch import _cells as dispatch_cells
-from primus_turbo.dispatch.grouped_gemm import api as dispatch
-from primus_turbo.dispatch.grouped_gemm._cells import VARIABLE_K
 from primus_turbo.kernels import _records as records
 from primus_turbo.kernels._cell import form_name
 from primus_turbo.pytorch.core.backend import (
@@ -34,6 +31,9 @@ from primus_turbo.pytorch.core.backend import (
     dispatch_report,
     reset_dispatch_report,
 )
+from primus_turbo.pytorch.core.dispatch import _cells as dispatch_cells
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import api as dispatch
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch._cells import VARIABLE_K
 
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
@@ -259,8 +259,8 @@ import primus_turbo
 primus_turbo.__git_commit__ = "0" * 40  # this copy is no git checkout
 from primus_turbo import kernels
 from primus_turbo.kernels import _records
-from primus_turbo.dispatch.grouped_gemm import api as dispatch
-from primus_turbo.dispatch.grouped_gemm.contracts import grouped_gemm_variable_k as harness
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import api as dispatch
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import grouped_gemm_variable_k as harness
 from primus_turbo.pytorch.core.backend import GlobalBackendManager, PrecisionType, dispatch_report
 
 NEW, OLD = sys.argv[1:]

@@ -18,7 +18,7 @@ import torch
 
 from primus_turbo.common.mxfp6 import MXFP6_LAYOUTS, mxfp6_data_region, mxfp6_pack_sizes
 from primus_turbo.pytorch.core.utils import is_gfx950
-from primus_turbo.pytorch.ops.quantization_fp6 import (
+from primus_turbo.pytorch.ops.quantization.fp6 import (
     _quantize_mxfp6_dual_impl_fake,
     quantize_mxfp6_col,
     quantize_mxfp6_dual,

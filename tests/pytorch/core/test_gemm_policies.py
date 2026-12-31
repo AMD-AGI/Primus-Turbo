@@ -4,9 +4,9 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``primus_turbo/dispatch/gemm/policies``: what runs a dense GEMM on each architecture when nobody asks for anything
-else. Every name in it is a Cell that is there, of its architecture (or generic and listing it), its technology and its
-contract. Host-only."""
+"""``primus_turbo/pytorch/ops/gemm/dispatch/policies``: what runs a dense GEMM on each architecture when nobody asks for
+anything else. Every name in it is a Cell that is there, of its architecture (or generic and listing it), its technology
+and its contract. Host-only."""
 
 import pkgutil
 
@@ -14,9 +14,9 @@ import pytest
 
 from primus_turbo import kernels
 from primus_turbo.common.backend import BackendType
-from primus_turbo.dispatch import _cells as dispatch_cells
-from primus_turbo.dispatch.gemm import _fp8 as fp8
-from primus_turbo.dispatch.gemm import policies
+from primus_turbo.pytorch.core.dispatch import _cells as dispatch_cells
+from primus_turbo.pytorch.ops.gemm.dispatch import _fp8 as fp8
+from primus_turbo.pytorch.ops.gemm.dispatch import policies
 
 ARCHS = sorted(m.name for m in pkgutil.iter_modules(policies.__path__))
 CONTRACTS = {"gemm", *fp8.CONTRACT.values()}
