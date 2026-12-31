@@ -45,8 +45,10 @@ FRONT_ENDS = ("pytorch", "jax")
 # primus_turbo.kernels offers; and what would hide an import from the check.
 HARNESS_FRAMEWORKS = ("torch",)
 # The words of a contract: the shape fields; the operand layouts; the precisions; the positional arguments of an entry,
-# in order; the forms of a call, {field: values}, the default first.
-CONTRACT_CONSTANTS = ("FIELDS", "LAYOUTS", "PRECISIONS", "OPERANDS", "TAKES")
+# in order; the forms of a call, {field: values}, the default first. A contract whose calls take several entries that
+# work together (an attention's fwd and the bwd that reads what it saved) names them in ENTRIES; its OPERANDS then
+# give each entry's positional arguments, {entry: names}, and KEYWORDS the keyword arguments every Cell's entry has.
+CONTRACT_CONSTANTS = ("FIELDS", "LAYOUTS", "PRECISIONS", "OPERANDS", "TAKES", "ENTRIES", "KEYWORDS")
 # The shapes that the evidence of every Cell has to include, for the first form a Cell takes and for each other one.
 HARNESS_CONSTANTS = ("REQUIRED", "REQUIRED_FORMS")
 # The one name of a Python entry, and the field of TAKES that a manifest gives as a key of its own.
@@ -305,7 +307,7 @@ def validate(manifest, path, root=PACKAGE_ROOT):
     ):
         errors.append("precision must be a lowercase name, or a nonempty list of distinct ones")
     if "layout" in manifest:
-        errors += _layout_errors(manifest)
+        errors += _layout_errors(manifest, _contract_entries(manifest, root))
     errors += _framework_errors(manifest) + _shapes_errors(manifest["shapes"])
     if not isinstance(manifest["contract"], str) or not manifest["contract"].strip():
         errors.append("contract must state the entry's inputs, outputs and calling convention")
@@ -376,11 +378,25 @@ def _arch_errors(manifest):
     return []
 
 
-def _layout_errors(manifest):
+def _contract_entries(manifest, root):
+    """The ``ENTRIES`` of the contract a manifest names, or None (no such contract, or one of a single entry). Read from
+    the contract's literals, as ``check`` reads them; an unreadable contract is reported there."""
+    operator = manifest.get("operator")
+    harness = manifest.get("harness") or operator
+    if not (isinstance(operator, str) and _IDENT.fullmatch(operator) and isinstance(harness, str)):
+        return None
+    if not harness.isidentifier():
+        return None
+    constants, _ = contract_constants(root, operator, harness)
+    return (constants or {}).get("ENTRIES")
+
+
+def _layout_errors(manifest, entries=None):
     """``layout`` is one name, or a list of names. A Python Cell of a list has one entry, which takes the layout by
     keyword; a native one has a symbol, and so an entry, named after each (lowercase). Of several entries of a Cell of
     one layout, the one named after it is what the tools check and time; whether there may be others is said by the
-    contract (``_signature_errors``)."""
+    contract (``_signature_errors``). Under a contract of several ``ENTRIES`` the layout is how the operands are
+    stored, which the tensors say: the entries are the contract's, whatever the layouts."""
     layout, entry = manifest["layout"], manifest.get("entry")
     names = [layout] if isinstance(layout, str) else layout
     if (
@@ -390,6 +406,8 @@ def _layout_errors(manifest):
         or (names is layout and len(names) < 2)
     ):
         return ["layout must be a short name (for example NT) or a list of distinct ones"]
+    if entries:
+        return []  # the entries are held to the contract's by _entries_signature_errors
     want = sorted(name.lower() for name in names)
     if len(names) == 1:
         if isinstance(entry, dict) and len(entry) > 1 and want[0] not in entry:
@@ -527,6 +545,8 @@ def _signature_errors(cell, constants, where):
     one function, ``run``, with these by position, and by keyword the layout, if the Cell has several, and each field
     of ``TAKES`` it takes another value than the default of. A field named after an operand (``out``) is not an
     argument: the tensor says it."""
+    if "ENTRIES" in constants:
+        return _entries_signature_errors(cell, constants, where)
     references = list(cell.entries.values())
     file, symbol = references[0].split(":")
     if "OPERANDS" not in constants or not file.endswith(".py"):
@@ -547,6 +567,29 @@ def _signature_errors(cell, constants, where):
         f"the entry is {ENTRY}({', '.join([*want[0], '*', *want[1]] if want[1] else want[0])}) as {where} and the "
         f"manifest say, not {symbol}({', '.join([*found[0], '*', *found[1]] if found[1] else found[0])})"
     ]
+
+
+def _entries_signature_errors(cell, constants, where):
+    """For a contract of several ``ENTRIES``: a Cell has exactly those entries, and each Python one takes the entry's
+    ``OPERANDS`` by position, in order, and at least its ``KEYWORDS`` by keyword (more keywords of its own, with their
+    defaults, are the Cell's). A native entry's signature is its ``src/bind.py``'s, which no text check can see."""
+    names = list(constants["ENTRIES"])
+    if sorted(cell.entries) != sorted(names):
+        return [f"the entries are {names} as {where} says, not {sorted(cell.entries)}"]
+    errors, keywords = [], constants.get("KEYWORDS") or {}
+    for name in names:
+        file, symbol = cell.entries[name].split(":")
+        found = function_signature(cell.path / file, symbol) if file.endswith(".py") else None
+        if found is None:
+            continue  # native, or reported by _symbol_errors
+        operands, wanted = constants["OPERANDS"][name], keywords.get(name, [])
+        if found[0] != operands or not set(wanted) <= set(found[1]):
+            want = ", ".join([*operands, *(["*", *wanted] if wanted else [])])
+            errors.append(
+                f"entry {name} is {symbol}({want}) as {where} says (more keywords of its own may follow), not "
+                f"{symbol}({', '.join([*found[0], *(['*', *found[1]] if found[1] else [])])})"
+            )
+    return errors
 
 
 def _symbol_errors(cell):
@@ -1333,6 +1376,7 @@ def contract_constants(root, operator, contract):
     if "FIELDS" not in found:
         return None, f"{label}: a contract states the operator's shape fields as a literal FIELDS"
     constants, fields = {}, found["FIELDS"]
+    entries = found.get("ENTRIES")
     for name in CONTRACT_CONSTANTS:
         value = found.get(name)
         if value is None:
@@ -1345,6 +1389,20 @@ def contract_constants(root, operator, contract):
             isinstance(value, dict) and all(isinstance(v, tuple) and v for v in value.values())
         ):
             return None, f"{label}: TAKES maps each field to a tuple of values, the default first"
+        if entries is not None and name in ("OPERANDS", "KEYWORDS"):
+            per_entry = isinstance(value, dict) and all(
+                isinstance(v, tuple) and all(isinstance(n, str) for n in v) for v in value.values()
+            )
+            if (
+                not per_entry
+                or set(value) - set(entries)
+                or (name == "OPERANDS" and set(value) != set(entries))
+            ):
+                return None, f"{label}: {name} maps each entry of ENTRIES to a tuple of argument names"
+            constants[name] = {e: list(v) for e, v in value.items()}
+            continue
+        if name == "KEYWORDS":
+            return None, f"{label}: KEYWORDS belongs to a contract of several ENTRIES"
         constants[name] = {f: list(v) for f, v in value.items()} if name == "TAKES" else list(value)
     for name in HARNESS_CONSTANTS:
         value = found.get(name)

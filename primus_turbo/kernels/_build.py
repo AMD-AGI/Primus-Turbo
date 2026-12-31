@@ -438,7 +438,8 @@ def entry(cell, layout=None):
     to it where the Cell has several. A native one (``abi: c``) has a symbol per layout, which ``bind(function, name)``
     of the Cell's ``src/bind.py`` makes that callable, ``name`` being the entry's name in the manifest; the framework
     that owns the GPU runtime must already be imported. ``layout`` may be left out for a Cell of one; for an operator
-    without layouts it names one of several entries."""
+    without layouts it names one of several entries. Under a contract of several ``ENTRIES`` (fwd and bwd) the result
+    is ``{entry: callable}``, which the contract's harness calls, and an entry's name returns that one alone."""
     if isinstance(cell, str):
         cell = _cell.by_id(cell)
     absent = missing(cell)
@@ -447,6 +448,13 @@ def entry(cell, layout=None):
             f"{cell.kernel_id}: it calls {', '.join(absent)}, which this installation does not have"
         )
     entries, layouts = cell.entries, {name.lower(): name for name in cell.layouts}
+    named = _words(cell.root, cell.operator, cell.harness).get("ENTRIES")
+    if named:  # a contract of several entries: the layout is how the operands are stored, not an argument
+        if layout is not None and layout in entries:
+            return _load(cell, layout)
+        if layout is not None and layouts and layout.lower() not in layouts:
+            raise BuildError(f"{cell.kernel_id}: no layout {layout!r} (it has {cell.layouts})")
+        return {name: _load(cell, name) for name in named}
     asked = layout.lower() if layout is not None else next(iter(layouts)) if len(layouts) == 1 else None
     if asked is not None and layouts and asked not in layouts:
         raise BuildError(f"{cell.kernel_id}: no layout {layout!r} (it has {cell.layouts})")
@@ -455,13 +463,20 @@ def entry(cell, layout=None):
     name = asked if len(entries) > 1 else next(iter(entries))
     if name not in entries:
         raise BuildError(f"{cell.kernel_id}: no entry {name!r} (it has {sorted(entries)})")
-    file, symbol = entries[name].rsplit(":", 1)
+    function = _load(cell, name)
+    if entries[name].rsplit(":", 1)[0].endswith(".py") and len(layouts) > 1:
+        return functools.partial(function, layout=layouts[asked])
+    return function
+
+
+def _load(cell, name):
+    """The entry ``name`` of a Cell as a callable: a Python one imported, a native one bound by its ``src/bind.py``."""
+    file, symbol = cell.entries[name].rsplit(":", 1)
     if file.endswith(".py"):
         if cell.root.resolve() != _cell.PACKAGE_ROOT.resolve():
             raise BuildError(f"{cell.kernel_id}: a Python entry is imported from this package only")
         module = ".".join((cell.module, *Path(file).with_suffix("").parts))
-        function = getattr(importlib.import_module(module), symbol)
-        return functools.partial(function, layout=layouts[asked]) if len(layouts) > 1 else function
+        return getattr(importlib.import_module(module), symbol)
     abi = cell.abis[name]
     if abi != "c":
         raise BuildError(
@@ -531,7 +546,8 @@ def accepts(cell, request):
     if isinstance(cell, str):
         cell = _cell.by_id(cell)
     words = _words(cell.root, cell.operator, cell.harness)
-    if request["layout"] not in cell.layouts or request["precision"] not in cell.precisions:
+    layout_ok = request["layout"] in cell.layouts if cell.layouts else request["layout"] is None
+    if not layout_ok or request["precision"] not in cell.precisions:
         return False
     takes = words.get("TAKES") or {}
     if not all(request[f] in cell.takes.get(f, values[:1]) for f, values in takes.items()):
