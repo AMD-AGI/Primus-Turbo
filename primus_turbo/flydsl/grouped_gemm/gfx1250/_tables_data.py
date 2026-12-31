@@ -265,6 +265,10 @@ _KWARGS_KEYS = {
         (8192, 4096, 1024): _MUSE_NT,
         (4096, 4096, 512): _MUSE_NT,
         (4096, 4096, 1024): _MUSE_NT,
+        # fwd fc1 at 1536 rows (EP4 MBS 3): the persistent set with GROUP_M 8. It serves 1255-1773 rows, which took
+        # the 1024 set below 1449 and the co-scheduled 2048 one above: 12% faster than the latter inside the
+        # training step, 4.7% / 11.5% faster than the set it replaces at 1300 / 1750 rows on the op.
+        (8192, 4096, 1536): dict(_MUSE_NT, GROUP_M=8),
         # fwd fc1 at 2048 / 4096 rows (EP8 MBS 2, EP16): the non-persistent path with the LDS co-scheduled fragment
         # reads and the next stage issued first.
         (8192, 4096, 2048): _MUSE_COSCHED,
@@ -431,6 +435,8 @@ _KWARGS_KEYS = {
         (4096, 8192, 2048): _MUSE_NN,
         (4096, 4096, 1024): _MUSE_NN,
         (4096, 4096, 2048): _MUSE_NN,
+        # dgrad fc2 at 1536 rows (EP4 MBS 3): the set with GROUP_M 4, 1% faster inside the training step.
+        (4096, 4096, 1536): dict(_MUSE_NN, GROUP_M=4),
         # Muse dgrad fc1 / fc2 at 512 rows (EP4 MBS 1): the same set, 10-13% faster than the co-scheduled one.
         (4096, 8192, 512): _MUSE_NN,
         (4096, 4096, 512): _MUSE_NN,
@@ -733,6 +739,9 @@ _KWARGS_KEYS = {
         (4096, 4096, 2048): {"lds_cosched": 2},
         (4096, 4096, 4096): {"lds_cosched": 2},
         (4096, 4096, 8192): {"lds_cosched": 2},
+        # wgrad fc2 merged over two micro-batches at EP4 MBS 3 (3072 rows): with the XCD band remap, 2% faster inside
+        # the training step. fc1 measured no gain from it.
+        (4096, 4096, 3072): {"lds_cosched": 2, "num_xcd": 8, "xcd_band": 128},
         # Kimi K3.1 Pro wgrad fc1 (OUT 6144 x 3584) and fc2 (OUT 3584 x 3072), into its bf16 main_grad, at the row
         # counts its overwrite sets were tuned at.
         (6144, 3584, 293): _KIMI_VK_ACCUM_FC1,
