@@ -38,6 +38,59 @@ from .usp.attention_a2a_helper import (
 )
 from .usp.attention_ring import ring_attn_bwd, ring_attn_fwd
 
+# The functional all-to-all and the selective-checkpoint dispatch modes are private PyTorch APIs, checked on
+# torch 2.16.0a0 (ROCm builds). Look them up once and fall back to the in-place collective when they are
+# missing.
+_HAS_FUNCTIONAL_ALL_TO_ALL = hasattr(torch.ops._c10d_functional, "all_to_all_single") and hasattr(
+    torch.ops._c10d_functional, "wait_tensor"
+)
+try:
+    from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
+    from torch.utils.checkpoint import (
+        _CachedTorchDispatchMode,
+        _CachingTorchDispatchMode,
+    )
+
+    _SELECTIVE_CHECKPOINT_MODES = (_CachingTorchDispatchMode, _CachedTorchDispatchMode)
+except ImportError:
+    _SELECTIVE_CHECKPOINT_MODES = ()
+
+
+def _in_selective_checkpoint() -> bool:
+    """Whether the call runs under a selective activation checkpoint, in its forward or its recompute."""
+    return bool(_SELECTIVE_CHECKPOINT_MODES) and any(
+        isinstance(mode, _SELECTIVE_CHECKPOINT_MODES) for mode in _get_current_dispatch_mode_stack()
+    )
+
+
+def _all_to_all_forward(input: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+    """Equal-split all-to-all along dim 0, for the forward passes.
+
+    Under a selective activation checkpoint, goes through the functional collective so that the
+    checkpoint can keep its output: policies that save ``_c10d_functional.all_to_all_single`` then
+    reuse it when they recompute the forward. ``dist.all_to_all_single`` fills a preallocated buffer
+    and returns only a work handle, so a recompute has to exchange the data again. The functional op
+    costs more per call than the in-place one, which shows on small exchanges, so other calls keep the
+    in-place exchange. Under ``torch.compile`` the in-place call is kept as well: Dynamo traces it into
+    the functional op.
+    """
+    n = group.size()
+    assert input.shape[0] % n == 0, (
+        f"all-to-all dim 0 ({input.shape[0]}) is not divisible by the group size ({n})"
+    )
+    if (
+        not torch.compiler.is_compiling()
+        and _HAS_FUNCTIONAL_ALL_TO_ALL
+        and getattr(group, "group_name", None)
+        and _in_selective_checkpoint()
+    ):
+        splits = [input.shape[0] // n] * n
+        out = torch.ops._c10d_functional.all_to_all_single(input, splits, splits, group.group_name)
+        return torch.ops._c10d_functional.wait_tensor(out)
+    out = torch.empty_like(input)
+    dist.all_to_all_single(out, input, group=group)
+    return out
+
 
 class AttentionCKFunctionCPA2A(torch.autograd.Function):
     """
@@ -107,8 +160,7 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
         attn_helper = get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n)
 
         qkv = attn_helper.combine_qkv_before_a2a(q, k, v)
-        qkv_out = torch.empty_like(qkv)
-        torch.distributed.all_to_all_single(qkv_out, qkv, group=ulysses_group, async_op=False)
+        qkv_out = _all_to_all_forward(qkv, ulysses_group)
         q_local_heads, k_local_heads, v_local_heads = attn_helper.splits_qkv_after_a2a(qkv_out)
 
         if d_qk % 8 != 0:
@@ -177,10 +229,7 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
             output_local_heads = output_local_heads.transpose(1, 2)
 
         output_local_heads = attn_helper.reshape_o_before_a2a(output_local_heads)
-        output_local_tokens = torch.empty_like(output_local_heads)
-        torch.distributed.all_to_all_single(
-            output_local_tokens, output_local_heads, group=ulysses_group, async_op=False
-        )
+        output_local_tokens = _all_to_all_forward(output_local_heads, ulysses_group)
         output_local_tokens = attn_helper.reshape_o_after_a2a(output_local_tokens)
 
         if qkv_format == "sbhd":
@@ -356,8 +405,7 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
         attn_helper = get_attention_cp_a2a_helper(b, s, h_q, h_kv, d_qk, d_v, seq_dim, n)
 
         qkv = attn_helper.combine_qkv_before_a2a(q, k, v)
-        qkv_out = torch.empty_like(qkv)
-        torch.distributed.all_to_all_single(qkv_out, qkv, group=ulysses_group, async_op=False)
+        qkv_out = _all_to_all_forward(qkv, ulysses_group)
         q_local_heads, k_local_heads, v_local_heads = attn_helper.splits_qkv_after_a2a(qkv_out)
 
         q_local_heads, q_descale = block_scaling_node(q_local_heads, use_fp8=use_fp8)
@@ -413,10 +461,7 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
             ctx.ulysses_group = ulysses_group
 
         output_local_heads = attn_helper.reshape_o_before_a2a(output_local_heads)
-        output_local_tokens = torch.empty_like(output_local_heads)
-        torch.distributed.all_to_all_single(
-            output_local_tokens, output_local_heads, group=ulysses_group, async_op=False
-        )
+        output_local_tokens = _all_to_all_forward(output_local_heads, ulysses_group)
         output_local_tokens = attn_helper.reshape_o_after_a2a(output_local_tokens)
 
         result = [output_local_tokens]
@@ -560,8 +605,7 @@ class AttentionVarlenCKFunctionCPA2A(torch.autograd.Function):
         attn_helper = get_attention_varlen_cp_a2a_helper(t, h_q, h_kv, d_qk, d_v, n)
 
         qkv = attn_helper.combine_qkv_before_a2a(q, k, v)
-        qkv_out = torch.empty_like(qkv)
-        torch.distributed.all_to_all_single(qkv_out, qkv, group=ulysses_group, async_op=False)
+        qkv_out = _all_to_all_forward(qkv, ulysses_group)
         q_local_heads, k_local_heads, v_local_heads = attn_helper.splits_qkv_after_a2a(qkv_out)
 
         # Post-A2A each rank holds the full packed sequence [t, h//n, d] in GLOBAL
@@ -623,10 +667,7 @@ class AttentionVarlenCKFunctionCPA2A(torch.autograd.Function):
         # make the tensor non-contiguous, so force contiguous before the view.
         output_local_heads = out_padded[..., :head_size_v_og].contiguous()
         output_local_heads = attn_helper.reshape_o_before_a2a(output_local_heads)
-        output_local_tokens = torch.empty_like(output_local_heads)
-        torch.distributed.all_to_all_single(
-            output_local_tokens, output_local_heads, group=ulysses_group, async_op=False
-        )
+        output_local_tokens = _all_to_all_forward(output_local_heads, ulysses_group)
         output_local_tokens = attn_helper.reshape_o_after_a2a(output_local_tokens)
 
         result = [output_local_tokens]

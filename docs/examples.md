@@ -118,6 +118,10 @@ torch.distributed.destroy_process_group()
 # run with torchrun --nproc_per_node=8 --nnodes=1 --node_rank=0 --master_addr=127.0.0.1 --master_port=12355 this_code.py
 ```
 
+Under selective activation checkpointing, a policy that saves `torch.ops._c10d_functional.all_to_all_single.default`
+keeps the results of the forward's all-to-alls, so the recompute does not exchange again. It costs the memory of the
+exchanged q / k / v and output of every attention layer until the backward.
+
 + Flex Attention
 
 Same interface as `torch.nn.attention.flex_attention`, with `score_mod` / `mask_mod`
