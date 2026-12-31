@@ -137,6 +137,8 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         deepep_v2_sdma: DeepEP ``v2`` peer copies on the SDMA engines (gfx1250,
             experimental); ``None`` (default) keeps them on the CUs. See
             ``set_buffer_global_config``.
+        deepep_v2_host_copy: DeepEP ``v2`` rows moved by the host with batched copy-engine copies
+            (gfx1250; worst-case dispatches and every combine); see ``primus_turbo.pytorch.deep_ep.Buffer``.
         permute_backend: ``moe_permute`` / ``moe_unpermute`` backend. TURBO (default) is the
             faster scatter / gather; it skips tokens past the routed count, which is safe
             here because DeepEP receives only routed tokens (worst-case padding rows trail).
@@ -165,6 +167,7 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         deepep_use_cuda_num_tokens_per_expert: Optional[bool] = False,
         deepep_autotune_config: Optional[Config] = None,
         deepep_v2_sdma: Optional[V2SdmaConfig] = None,
+        deepep_v2_host_copy: bool = False,
         permute_backend: BackendType = BackendType.TURBO,
     ):
         super().__init__(num_experts, router_topk, ep_group, tp_group, tp_ep_group)
@@ -214,6 +217,7 @@ class DeepEPTokenDispatcher(TokenDispatcher):
             num_use_cu=deepep_num_use_cu,
             autotune_config=deepep_autotune_config,
             v2_sdma=deepep_v2_sdma,
+            v2_host_copy=deepep_v2_host_copy,
         )
 
     def _pre_dispatch(self, hidden_states, probs, routing_map=None, token_indices=None):

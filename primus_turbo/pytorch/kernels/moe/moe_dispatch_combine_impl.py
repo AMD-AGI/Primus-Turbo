@@ -60,6 +60,8 @@ class EPBufferConfig:
             experimental): a ``primus_turbo.pytorch.deep_ep.V2SdmaConfig``,
             passed to the in-tree backend's ``Buffer``; ``None`` (default)
             keeps them on the CUs.
+        v2_host_copy: DeepEP ``v2``: the host moves the rows with batched copy-engine copies (see
+            ``primus_turbo.pytorch.deep_ep.Buffer``); in-tree backend only.
     """
 
     num_sms: int = 32
@@ -67,6 +69,7 @@ class EPBufferConfig:
     combine_config: Any = None
     num_max_tokens_per_rank: int = 0
     v2_sdma: Any = None
+    v2_host_copy: bool = False
 
 
 _DEFAULT_BUFFER_CONFIG = EPBufferConfig(
@@ -83,6 +86,7 @@ def set_buffer_global_config(
     autotune_config: Optional[tuple] = None,
     num_max_tokens_per_rank: int = 0,
     v2_sdma: Any = None,
+    v2_host_copy: bool = False,
 ) -> None:
     """Store the SM count and optional per-operation configs.
 
@@ -102,6 +106,7 @@ def set_buffer_global_config(
             backend's built-in defaults for the current EP group size.
         num_max_tokens_per_rank: See ``EPBufferConfig``.
         v2_sdma: See ``EPBufferConfig``.
+        v2_host_copy: See ``EPBufferConfig``.
     """
     global _buffer_config
     dispatch_cfg, combine_cfg = autotune_config if autotune_config is not None else (None, None)
@@ -111,6 +116,7 @@ def set_buffer_global_config(
         combine_config=combine_cfg,
         num_max_tokens_per_rank=num_max_tokens_per_rank,
         v2_sdma=v2_sdma,
+        v2_host_copy=v2_host_copy,
     )
     if new_config != _buffer_config:
         for name, backend in _backend_instances.items():
@@ -500,7 +506,10 @@ class TurboEPBackend(_DeepEPLikeBackend):
         return turbo_ep
 
     def _make_buffer_kwargs(self, group: dist.ProcessGroup, config: EPBufferConfig) -> dict:
-        return {} if config.v2_sdma is None else {"v2_sdma": config.v2_sdma}
+        kwargs = {} if config.v2_sdma is None else {"v2_sdma": config.v2_sdma}
+        if config.v2_host_copy:
+            kwargs["v2_host_copy"] = True
+        return kwargs
 
 
 class DeepEPBackend(_DeepEPLikeBackend):
@@ -525,6 +534,10 @@ class DeepEPBackend(_DeepEPLikeBackend):
         if config.v2_sdma is not None:
             raise ValueError(
                 "set_buffer_global_config(v2_sdma=...) takes the in-tree TURBO backend, not deep_ep"
+            )
+        if config.v2_host_copy:
+            warnings.warn(
+                "set_buffer_global_config(v2_host_copy=True) takes the in-tree TURBO backend; deep_ep copies"
             )
         BufferClass = self._get_module().Buffer
         try:

@@ -452,6 +452,72 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
         for buffer in (tdm, sdma):
             buffer.destroy()
 
+    @unittest.skipUnless(IS_GFX1250, "v2 runs on gfx1250 only")
+    @skip_if_lt_x_gpu(2)
+    @parametrize("worst_case", [True, False])
+    def test_v2_host_copy_matches_tdm(self, worst_case: bool):
+        """``v2_host_copy`` moves the bytes the TDM path moves, call after call past the wrap of the dispatch
+        epoch: with worst-case receive (host-copied dispatch, ranks with different token counts) and without
+        (the dispatch falls back to the kernels' copies, the combine still copies from the host)."""
+        if flydsl_intranode._hip_batch_copy() is None:
+            self.skipTest("the HIP runtime has no hipExtMemcpyBatchAsync")
+        tdm = self._init_process("v2", explicitly_destroy=True)
+        host = pt.deep_ep.Buffer(
+            dist.group.WORLD, int(1e9), intranode_backend="v2", explicitly_destroy=True, v2_host_copy=True
+        )
+        assert host.intranode_runtime.host_copy
+        torch.manual_seed(42 + self.rank)
+        max_tokens, hidden, num_topk, num_experts = 512, 4096, 8, 32
+        num_tokens = max_tokens - 37 * self.rank
+        num_worst_tokens = max_tokens * self.world_size if worst_case else 0
+        for call in range(MAX_EPOCH + 3):
+            x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+            topk_idx = torch.topk(torch.rand((num_tokens, num_experts), device="cuda"), num_topk, dim=-1)[1]
+            topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
+            outputs = []
+            for buffer in (tdm, host):
+                num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank, _ = (
+                    buffer.get_dispatch_layout(topk_idx, num_experts)
+                )
+                recv_x, recv_topk_idx, recv_topk_weights, _, handle, _ = buffer.dispatch(
+                    x,
+                    num_tokens_per_rank=num_tokens_per_rank,
+                    is_token_in_rank=is_token_in_rank,
+                    num_tokens_per_expert=num_tokens_per_expert,
+                    topk_idx=topk_idx,
+                    topk_weights=topk_weights,
+                    num_worst_tokens=num_worst_tokens,
+                )
+                # with worst-case receive the rows past the received ones are not written
+                received = int(handle[0][self.world_size - 1][self.rank])
+                combined_x, combined_topk_weights, _ = buffer.combine(
+                    recv_x, handle, topk_weights=recv_topk_weights
+                )
+                # a combine's backward: a cached dispatch with the handle (host-copied after worst-case ones)
+                cached_x = buffer.dispatch(combined_x, handle=handle)[0]
+                outputs.append(
+                    (
+                        recv_x[:received],
+                        recv_topk_idx[:received],
+                        recv_topk_weights[:received],
+                        combined_x,
+                        combined_topk_weights,
+                        cached_x[:received],
+                    )
+                )
+            names = (
+                "recv_x",
+                "recv_topk_idx",
+                "recv_topk_weights",
+                "combined_x",
+                "combined_topk_weights",
+                "cached dispatch x",
+            )
+            for name, a, b in zip(names, *outputs):
+                self.assertTrue(torch.equal(a, b), f"call {call}: host copy {name} differs from TDM")
+        for buffer in (tdm, host):
+            buffer.destroy()
+
     @skip_if_lt_x_gpu(2)
     def test_v2_sdma_needs_v2(self):
         """``v2_sdma`` on a buffer that does not run v2 raises instead of being ignored."""
