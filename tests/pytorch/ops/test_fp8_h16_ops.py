@@ -220,3 +220,26 @@ def test_the_backward_check_still_takes_positive_aligned_sizes(m, n, k):
     with FakeTensorMode(allow_non_fake_inputs=True):
         gx, gw = torch.ops.primus_turbo.gemm_mxfp4_h16_bwd_impl(*args)
     assert (gx.shape, gw.shape) == ((m, k), (n, k))
+
+
+@pytest.mark.parametrize(
+    "m,n,k,match",
+    [
+        (256, 0, 256, r"N and K must be positive multiples of 256.*N=0 K=256"),
+        (256, 256, 0, r"N and K must be positive multiples of 256.*N=256 K=0"),
+        (256, 0, 0, r"N and K must be positive multiples of 256.*N=0 K=0"),
+        (0, 256, 256, r"M must be positive.*M=0"),
+    ],
+    ids=["N=0", "K=0", "N=0-K=0", "M=0"],
+)
+def test_the_operand_check_of_the_route_refuses_a_zero_size(m, n, k, match):
+    """A zero N or K passed the ``%`` test of the route's operand check (0 is a multiple of everything): the route then cast the
+    activation, and only the weight's cast refused the empty weight, naming R and C of ``x``. The check refuses it first, in the
+    forward's N and K. A zero M was refused already."""
+    err = dual_impl.fp8_h16_operands_error(_t(m, k), _t(n, k))
+    assert err is not None and re.search(match, err), err
+
+
+@pytest.mark.parametrize("m,n,k", [(1, 256, 256), (256, 256, 256), (300, 512, 1280)])
+def test_the_operand_check_of_the_route_still_takes_positive_aligned_sizes(m, n, k):
+    assert dual_impl.fp8_h16_operands_error(_t(m, k), _t(n, k)) is None

@@ -266,6 +266,9 @@ def _gemm(x, w, state, **kwargs):
         ("state_device", ValueError, "scaling_state is on"),
         ("k_not_256", ValueError, "N and K must be multiples of 256"),
         ("n_not_256", ValueError, "N and K must be multiples of 256"),
+        # 0 is a multiple of 256: a zero N was refused only by the weight's cast, after the activation's had run
+        ("n_zero", ValueError, "N and K must be positive multiples of 256.*N=0 K=512"),
+        ("k_zero", ValueError, "N and K must be positive multiples of 256.*N=256 K=0"),
         ("fp16", ValueError, "operands must be bf16"),
         ("k_mismatch", ValueError, "K mismatch"),
         ("m_zero", ValueError, "M must be positive"),
@@ -303,6 +306,10 @@ def test_every_refusal_of_the_route_comes_before_any_kernel(host_gfx950, monkeyp
         x, w = _t(300, 384), _t(256, 384)
     elif case == "n_not_256":
         w = _t(384, 512)
+    elif case == "n_zero":
+        w = _t(0, 512)
+    elif case == "k_zero":
+        x, w = _t(300, 0), _t(256, 0)
     elif case == "fp16":
         x = _t(300, 512, dtype=torch.float16)
     elif case == "k_mismatch":
