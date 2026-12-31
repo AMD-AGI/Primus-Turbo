@@ -42,6 +42,9 @@ from primus_turbo.pytorch.core import grad_ownership  # noqa: E402
 from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import (  # noqa: E402
     advance_weight_generation,
 )
+from primus_turbo.pytorch.ops.moe.fused_mega_moe import (  # noqa: E402
+    fused_mega_moe_dispatch_prologue,
+)
 from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8 import (  # noqa: E402
     fused_mega_moe_fp8_stage1,
     fused_mega_moe_fp8_stage2,
@@ -287,6 +290,64 @@ class MegaMoEMXFP8PostNormGfx1250EPTest(MultiProcContinuousTest):
         ]
         # the same products, summed over the columns in one GEMM instead of two
         assert_snr_all_ranks(self, results, 80, _snr)
+
+    @skip_if_lt_x_gpu(2)
+    def test_prologue_launched_ahead(self):
+        """Stage1 with its dispatch prologue launched ahead (other work queued in between) gives the same bits as
+        stage1 running the prologue itself, forward and backward."""
+        torch.cuda.set_device(self.device)
+        group, rank = dist.group.WORLD, self.rank
+        num_tokens, hidden, inter, experts_per_rank, num_topk = 1024, 4096, 4096, 16, 8
+        activation = GLUActivation.swiglu()
+        gen = torch.Generator(device=self.device).manual_seed(4321 + rank)
+
+        def randn(*shape, scale=1.0):
+            return (torch.randn(*shape, device=self.device, generator=gen) * scale).to(torch.bfloat16)
+
+        w1 = randn(experts_per_rank, 2 * inter, hidden, scale=2 / hidden**0.5)
+        w2 = randn(experts_per_rank, hidden, inter, scale=2 / inter**0.5)
+        norm_weight = (
+            torch.randn(hidden, device=self.device, generator=torch.Generator(self.device).manual_seed(7))
+            * 0.1
+        ).to(torch.bfloat16)
+        for _ in range(3):
+            x, dy = randn(num_tokens, hidden), randn(num_tokens, hidden)
+            logits = torch.randn(
+                num_tokens, experts_per_rank * self.world_size, device=self.device, generator=gen
+            )
+            topk_w, topk_idx = logits.sigmoid().topk(num_topk, dim=-1)
+            outs = []
+            for ahead in (False, True):
+                advance_weight_generation()
+                lx, ltw, lw1, lw2, lnw = (
+                    t.clone().requires_grad_() for t in (x, topk_w, w1, w2, norm_weight)
+                )
+                prologue = None
+                if ahead:
+                    prologue = fused_mega_moe_dispatch_prologue(num_tokens, hidden, topk_idx, ltw, lw1, group)
+                # the work a launched-ahead prologue runs before (in a model, the projection and norm that make x)
+                lx = (lx.float() @ torch.eye(hidden, device=self.device)).to(torch.bfloat16)
+                l1, dispatch_weights, handle, state = fused_mega_moe_fp8_stage1(
+                    lx, topk_idx, ltw, lw1, group, activation=activation, prologue=prologue
+                )
+                y = fused_mega_moe_fp8_stage2(
+                    l1,
+                    dispatch_weights,
+                    handle,
+                    state,
+                    topk_idx,
+                    ltw,
+                    lw2,
+                    group,
+                    activation,
+                    post_norm_weight=lnw,
+                    post_norm_eps=EPS,
+                )
+                y.backward(dy)
+                outs.append([y.detach(), ltw.grad, lw1.grad, lw2.grad, lnw.grad])
+            for name, got, want in zip(("y", "d topk_w", "dW1", "dW2", "d norm_weight"), outs[1], outs[0]):
+                assert torch.equal(got, want), f"rank {rank}: {name} differs with the prologue launched ahead"
+        dist.barrier()
 
     @skip_if_lt_x_gpu(2)
     def test_muse_spark_shape(self):
