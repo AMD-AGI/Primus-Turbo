@@ -6,8 +6,8 @@
 
 """FlyDSL flash-attention forward/backward impls (THD varlen and SBHD), gfx950 / MI355X.
 
-Bottom-right causal, GQA, D in {64, 128}, bf16. The forward bakes softmax_scale to
-1/sqrt(D); the backward takes it explicitly. Mirrors the ``attention_aiter_impl`` /
+Bottom-right causal, GQA, D in {64, 128}, bf16, any positive softmax_scale (the forward bakes it
+into the kernel, one kernel per value). Mirrors the ``attention_aiter_impl`` /
 ``attention_triton_impl`` layer -- dispatch and autograd wiring belong to the caller.
 """
 
@@ -17,6 +17,7 @@ from typing import Optional, Tuple
 
 import torch
 
+from primus_turbo.common.flux import enabled as flux_enabled
 from primus_turbo.flydsl.attention.flash_attn_bwd import (
     flydsl_varlen_backward,
 )
@@ -79,6 +80,29 @@ def _current_stream():
     return stream
 
 
+def _live_window(window_left: int, seqlen_kv: int) -> int:
+    """``window_left``, or -1 (no window) where it reaches every key a causal row sees: the last row sits at
+    key seqlen_kv - 1. The mask is the same and the windowed kernels have nothing left to skip."""
+    return -1 if window_left >= int(seqlen_kv) - 1 else window_left
+
+
+def _is_default_scale(softmax_scale, head_dim) -> bool:
+    return softmax_scale is None or abs(softmax_scale - 1.0 / math.sqrt(head_dim)) < 1e-6
+
+
+def flydsl_scale_ok(softmax_scale: Optional[float], head_dim: int) -> bool:
+    """Whether the forward takes ``softmax_scale``: 1/sqrt(D), or any other positive finite value where the
+    selected implementation can bake one (the FLUX fork cannot)."""
+    if _is_default_scale(softmax_scale, head_dim):
+        return True
+    return math.isfinite(softmax_scale) and softmax_scale > 0 and not flux_enabled("FLUX_ATTN_FLYDSL")
+
+
+def _fwd_scale(softmax_scale: Optional[float], head_dim: int) -> float:
+    """The scale to bake into the forward; 0 stands for its default, 1/sqrt(D)."""
+    return 0.0 if _is_default_scale(softmax_scale, head_dim) else float(softmax_scale)
+
+
 def _check_bwd(q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, head_dim, sbhd=False):
     """Shared backward preconditions; returns (softmax_scale, normalized left window)."""
     assert causal, "flydsl flash-attn backward is bottom-right causal only"
@@ -105,10 +129,9 @@ def _check_fwd(q, k, v, softmax_scale, causal, window_size, sink, num_heads_q, h
             "SBHD tensors must be contiguous"
         )
     assert head_dim in (64, 128), f"flydsl flash-attn forward supports D in (64,128), got {head_dim}"
-    if softmax_scale is not None:
-        assert abs(softmax_scale - 1.0 / math.sqrt(head_dim)) < 1e-6, (
-            "flydsl flash-attn forward bakes softmax_scale=1/sqrt(D)"
-        )
+    assert flydsl_scale_ok(softmax_scale, head_dim), (
+        f"flydsl flash-attn forward does not take softmax_scale={softmax_scale}"
+    )
     wl, wr = window_size
     assert wr in (0, -1), "only left-window (W,0) / full (-1,-1) supported"
     if sink is not None:
@@ -130,12 +153,16 @@ def _uniform_shape(cu_seqlens: "torch.Tensor", max_seqlen, total):
 
 
 @functools.lru_cache(maxsize=64)
-def _fwd_module(Hq, Hkv, D, causal, cross_seqlen, emit_lse, window_left, sbhd=False, has_sink=False):
+def _fwd_module(
+    Hq, Hkv, D, causal, cross_seqlen, emit_lse, window_left, sbhd=False, has_sink=False, sm_scale=0.0
+):
     # D in (64,128): stagger-off lifts MFMA utilization, and the raw 8-wave build default
     # halves occupancy. Other head dims keep the build defaults.
     cfg = {}
     if D in (64, 128):
         cfg = dict(waves_per_eu=2, dualwave_swp_enable_stagger=False, block_m=64 if D == 64 else 128)
+    if sm_scale:
+        cfg["sm_scale"] = sm_scale
     return build_flash_attn_dualwave_swp_module(
         num_heads=Hq,
         head_dim=D,
@@ -164,6 +191,7 @@ def _varlen_forward_op(
     window_left: int,
     return_lse: bool,
     sink: Optional[torch.Tensor],
+    sm_scale: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     B = cu_seqlens_q.numel() - 1
     # Grid tiles by the max per-segment length; equal-length is max_seqlen == per-seg length.
@@ -172,7 +200,17 @@ def _varlen_forward_op(
     Hkv = k.shape[1]
     sink = sink.contiguous() if sink is not None else None
 
-    mod = _fwd_module(Hq, Hkv, D, True, Sq != Skv, bool(return_lse), window_left, has_sink=sink is not None)
+    mod = _fwd_module(
+        Hq,
+        Hkv,
+        D,
+        True,
+        Sq != Skv,
+        bool(return_lse),
+        window_left,
+        has_sink=sink is not None,
+        sm_scale=sm_scale,
+    )
     out = torch.empty_like(q)
     stream = _current_stream()
     kw = dict(
@@ -194,7 +232,7 @@ def _varlen_forward_op(
 
 @_varlen_forward_op.register_fake
 def _varlen_forward_op_fake(
-    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, window_left, return_lse, sink
+    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, window_left, return_lse, sink, sm_scale
 ):
     lse_shape = (q.shape[0], q.shape[1]) if return_lse else (0,)
     return torch.empty_like(q), q.new_empty(lse_shape, dtype=torch.float32)
@@ -221,6 +259,7 @@ def flash_attn_varlen_flydsl_forward_impl(
     Hq, D = q.shape[1], q.shape[2]
     assert cu_seqlens_q.numel() == cu_seqlens_k.numel(), "q/k batch mismatch"
     window_left = _check_fwd(q, k, v, softmax_scale, causal, window_size, sink, Hq, D)
+    window_left = _live_window(window_left, max_seqlen_k)
     out, lse = _varlen_forward_op(
         q,
         k,
@@ -232,6 +271,7 @@ def flash_attn_varlen_flydsl_forward_impl(
         window_left,
         bool(return_lse),
         sink,
+        _fwd_scale(softmax_scale, D),
     )
     return (out, lse) if return_lse else out
 
@@ -407,6 +447,7 @@ def flash_attn_varlen_flydsl_backward_impl(
     only -- dQ/dK/dV are sink-agnostic since the saved LSE already includes it)."""
     Hq, D = q.shape[1], q.shape[2]
     softmax_scale, window_left = _check_bwd(q, k, v, softmax_scale, causal, window_size, sink, Hq, D)
+    window_left = _live_window(window_left, max_seqlen_k)
     dq, dk, dv, dsink = _varlen_backward_op(
         dout,
         q,
@@ -434,13 +475,23 @@ def _sbhd_forward_op(
     window_left: int,
     return_lse: bool,
     sink: Optional[torch.Tensor],
+    sm_scale: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     Sq, B, Hq, D = q.shape
     Skv, _, Hkv, _ = k.shape
     sink = sink.contiguous() if sink is not None else None
 
     mod = _fwd_module(
-        Hq, Hkv, D, True, Sq != Skv, bool(return_lse), window_left, sbhd=True, has_sink=sink is not None
+        Hq,
+        Hkv,
+        D,
+        True,
+        Sq != Skv,
+        bool(return_lse),
+        window_left,
+        sbhd=True,
+        has_sink=sink is not None,
+        sm_scale=sm_scale,
     )
     out = torch.empty_like(q)
     stream = _current_stream()
@@ -462,7 +513,7 @@ def _sbhd_forward_op(
 
 
 @_sbhd_forward_op.register_fake
-def _sbhd_forward_op_fake(q, k, v, window_left, return_lse, sink):
+def _sbhd_forward_op_fake(q, k, v, window_left, return_lse, sink, sm_scale):
     Sq, B, Hq, _ = q.shape
     lse_shape = (B * Sq, Hq) if return_lse else (0,)
     return torch.empty_like(q), q.new_empty(lse_shape, dtype=torch.float32)
@@ -483,7 +534,8 @@ def flash_attn_sbhd_flydsl_forward_impl(
     LSE [B*Sq,Hq] fp32 when ``return_lse``)."""
     Hq, D = q.shape[2], q.shape[3]
     window_left = _check_fwd(q, k, v, softmax_scale, causal, window_size, sink, Hq, D, sbhd=True)
-    out, lse = _sbhd_forward_op(q, k, v, window_left, bool(return_lse), sink)
+    window_left = _live_window(window_left, k.shape[0])
+    out, lse = _sbhd_forward_op(q, k, v, window_left, bool(return_lse), sink, _fwd_scale(softmax_scale, D))
     return (out, lse) if return_lse else out
 
 
@@ -558,6 +610,7 @@ def flash_attn_sbhd_flydsl_backward_impl(
     softmax_scale, window_left = _check_bwd(
         q, k, v, softmax_scale, causal, window_size, sink, Hq, D, sbhd=True
     )
+    window_left = _live_window(window_left, k.shape[0])
     dq, dk, dv, dsink = _sbhd_backward_op(
         dout.contiguous(), q, k, v, out, lse, softmax_scale, window_left, sink, bool(deterministic)
     )

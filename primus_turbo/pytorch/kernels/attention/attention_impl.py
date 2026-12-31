@@ -16,7 +16,6 @@ conventions differ), so the op layer resolves once per call and carries the enum
 FP8 (triton) stays on its own ``flash_attn_fp8_func`` path.
 """
 
-import math
 from numbers import Real
 from typing import Optional
 
@@ -52,6 +51,7 @@ from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mla_impl im
 from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (
     flash_attn_sbhd_flydsl_forward_impl,
     flash_attn_varlen_flydsl_forward_impl,
+    flydsl_scale_ok,
 )
 from primus_turbo.pytorch.kernels.attention.attention_hipkittens_impl import (
     flash_attn_sbhd_hipkittens_forward_impl,
@@ -67,11 +67,6 @@ _GFX950 = (9, 5)
 # band range. Below BLOCK_Q=64 a band is narrower than the block, so odd bands start mid-block
 # and the reduce sums workspace the body never wrote (NaN). Narrower windows go to aiter.
 _MIN_FLYDSL_WINDOW = 64
-
-
-def _scale_ok(softmax_scale: Optional[float], head_dim: int) -> bool:
-    """FlyDSL bakes softmax_scale = 1/sqrt(D); accept only None or that value."""
-    return softmax_scale is None or abs(softmax_scale - 1.0 / math.sqrt(head_dim)) < 1e-6
 
 
 def _sink_ok(sink: Optional[torch.Tensor], num_heads_q: int) -> bool:
@@ -126,7 +121,7 @@ def _flydsl_common_ok(
         and head_dim in (64, 128)
         and int(window_size[1]) in (0, -1)
         and (int(window_size[0]) < 0 or int(window_size[0]) >= _MIN_FLYDSL_WINDOW)
-        and _scale_ok(softmax_scale, head_dim)
+        and flydsl_scale_ok(softmax_scale, head_dim)
         and dropout_p == 0.0
         and bias is None
         and alibi_slopes is None
