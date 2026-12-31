@@ -27,25 +27,22 @@ entry:
   run: libzero_collective.so:zero_symbol
 build: bash src/build.sh
 supports: src/supports.py:supports
-common_deps: [hip/base]
+common_deps: [hip/base, hip/sdma, hip/sdma_poster]
 owner: turbo-core
 tests: [tests/test_reduce_scatter.py]
 benchmarks: [benchmark/bench.py]
 description: >-
-  Zero* standalone reduce-scatter (gfx1250): production's SDMA layer, post kernels, the reduce kernel and host code
-  copied into this Cell and built into a library of its own with a C entry; it needs the KFD thunk
-  (libhsakmt.a) of the ROCm SDK. NOT validated: gfx1250 was unreachable when it was migrated (and
-  communication is not tested there in this round); the shapes and dtypes are those of production's
-  tests, it compiles for gfx1250, it has not run.
+  Zero* standalone reduce-scatter (gfx1250): on the SDMA layer and post kernels of common/hip/sdma and
+  hip/sdma_poster; production's reduce kernel and host code copied into this Cell and built into a library of
+  its own with a C entry; it needs the KFD thunk (libhsakmt.a) of the ROCm SDK. NOT validated: gfx1250 was
+  unreachable when it was migrated (and communication is not tested there in this round); the shapes and
+  dtypes are those of production's tests, it compiles for gfx1250, it has not run.
 provenance:
   kind: migrated
   upstream: Primus-Turbo
   upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
   upstream_paths:
-    - csrc/kernels/zero/collective/zero_collective.cu
     - csrc/kernels/zero/collective/gfx1250/zero_reduce.cu
-    - csrc/kernels/zero/common
-    - csrc/include/primus_turbo/zero_collective.h
     - csrc/pytorch/zero_collective
     - primus_turbo/pytorch/kernels/zero/plan.py
     - primus_turbo/pytorch/kernels/zero/pusher.py
@@ -55,10 +52,10 @@ provenance:
     - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
     - primus_turbo/pytorch/ops/zero_collective.py
   changes: >-
-    native code unchanged under src/zero/ (include paths only; gfx950's directories and the GEMM
-    left out); the pybind layer replaced by a C layer (src/c_api.cu) with the same checks and
-    deferred / paired posts, bound with ctypes (src/native.py); the host code copied with its
-    module-level caches (workspace, pusher, checked plans, symmetric buffers per group) and the
-    PRIMUS_TURBO_ZERO_BANK_MB bank cap moved into the explicit context (src/context.py,
-    src/context_coll.py); the op is production's zero_reduce_scatter with its asserts raised as ValueError and
-    the checks of a call made before anything is enqueued.
+    the SDMA layer and the poster are the components hip/sdma and hip/sdma_poster; the other native code
+    unchanged under src/zero/ (include paths only; gfx950's directories and the GEMM left out); the pybind
+    layer replaced by a C layer (src/c_api.cu) with the same checks and deferred / paired posts, bound with
+    ctypes (src/native.py); the host code copied with its module-level caches (workspace, pusher, checked
+    plans, symmetric buffers per group) and the PRIMUS_TURBO_ZERO_BANK_MB bank cap moved into the explicit
+    context (src/context.py, src/context_coll.py); the op is production's zero_reduce_scatter with its
+    asserts raised as ValueError and the checks of a call made before anything is enqueued.

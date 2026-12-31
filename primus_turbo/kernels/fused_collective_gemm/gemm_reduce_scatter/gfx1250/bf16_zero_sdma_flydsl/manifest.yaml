@@ -25,7 +25,7 @@ entry:
   run: libzero_sdma.so:zero_symbol
 build: bash src/build.sh
 supports: src/supports.py:supports
-common_deps: [flydsl/buffer_ops, flydsl/prims, hip/base]
+common_deps: [flydsl/buffer_ops, flydsl/prims, hip/base, hip/sdma, hip/sdma_poster]
 owner: turbo-core
 tests: [tests/test_gemm_reduce_scatter.py]
 benchmarks: [benchmark/bench.py]
@@ -61,9 +61,6 @@ provenance:
     - primus_turbo/flydsl/deep_ep/common.py
     - primus_turbo/pytorch/core/symm_mem.py
     - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
-    - csrc/kernels/zero/collective/zero_collective.cu
-    - csrc/kernels/zero/common
-    - csrc/include/primus_turbo/zero_collective.h
     - csrc/pytorch/zero_collective
     - primus_turbo/pytorch/kernels/zero/pusher.py
     - primus_turbo/pytorch/kernels/zero/runtime.py
@@ -72,13 +69,13 @@ provenance:
     src/op.py is production's zero_gemm_rs without its benchmark split (parts), on the context, asserts
     raised as ValueError. The FlyDSL kernel files are those of gemm_reduce_scatter/gfx1250/bf16_nt_sdma_flydsl
     (themselves production's, see its provenance) with their imports sorted. The Zero* parts are
-    those of the HIP Cells (gemm_reduce_scatter/gfx1250/bf16_zero_sdma_hip): native code under src/zero/ unchanged
-    (include paths only, the poster without the collective GEMMs), the C layer src/c_api.cu, and the
-    host code renamed zero_*.py beside the FlyDSL files of the same names, with the group's workspace
-    and pusher held by the explicit context.
+    those of the HIP Cells (gemm_reduce_scatter/gfx1250/bf16_zero_sdma_hip): the SDMA layer and the poster of
+    the components hip/sdma and hip/sdma_poster, the C layer src/c_api.cu, and the host code renamed
+    zero_*.py beside the FlyDSL files of the same names, with the group's workspace and pusher held by the
+    explicit context.
   license: Apache-2.0
   license_file: LICENSE
   acknowledgement: >-
     the FlyDSL kernel files: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
-    Primus-Turbo team, Apache-2.0; src/zero/, src/c_api.cu and src/zero_*.py are Primus-Turbo's own
+    Primus-Turbo team, Apache-2.0; src/c_api.cu and src/zero_*.py are Primus-Turbo's own
     code (MIT, the repository's LICENSE).

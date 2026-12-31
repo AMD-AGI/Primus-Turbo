@@ -8,9 +8,9 @@
 // slot of a piece, for the collective GEMMs' schedules and epilogues.
 #pragma once
 
-#include "zero/common/sync/sys_sync.cuh"
+#include "sys_sync.cuh"
 #include "zero/gemm/operand.cuh"
-#include "zero/include/zero_collective.h"
+#include "zero_collective.h"
 
 namespace primus_turbo::zero_collective_gemm::gemm_tile {
 

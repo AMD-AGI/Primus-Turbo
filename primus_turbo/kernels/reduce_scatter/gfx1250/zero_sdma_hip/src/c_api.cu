@@ -4,19 +4,19 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// The C entry of this Cell's library: production's Zero* SDMA poster (zero/collective/
-// zero_collective.cu) and the reduce of the standalone collectives (zero/collective/gfx1250/
+// The C entry of this Cell's library: production's Zero* SDMA poster (common/hip/
+// sdma_poster) and the reduce of the standalone collectives (zero/collective/gfx1250/
 // zero_reduce.cu), unchanged, behind C functions
 // over plain pointers and integers, so that the Cell binds them with ctypes (src/native.py) instead
 // of the package's torch extension. It replaces the pybind layer of production
-// (csrc/pytorch/zero_collective/zero_collective.cpp): the same argument checks and the same deferred / paired posts, with a
-// status and a message instead of an exception.
+// (csrc/pytorch/zero_collective/zero_collective.cpp): the same argument checks and the same
+// deferred / paired posts, with a status and a message instead of an exception.
 //
 // One symbol is exported, zero_symbol(name): the address of the function of that name below (null
 // for an unknown name), which src/native.py looks up by name with the C signature it knows. Every
-// function returns 0, or with a message in `error` 1 for an invalid argument (a ValueError in Python)
-// and 3 for a failure of production's code or of HIP (a RuntimeError).
-#include "zero/common/arch/target.h"
+// function returns 0, or with a message in `error` 1 for an invalid argument (a ValueError in
+// Python) and 3 for a failure of production's code or of HIP (a RuntimeError).
+#include "target.h"
 
 #if !defined(PRIMUS_TURBO_ZERO_SKIP_PASS)
 
@@ -27,7 +27,7 @@
 #include <string>
 #include <vector>
 
-#include "zero/include/zero_collective.h"
+#include "zero_collective.h"
 
 namespace {
 

@@ -1,0 +1,14 @@
+owner: turbo-core
+description: >-
+  The kernels that post a collective's copies to the SDMA engines and wait for them (zero_collective.h,
+  zero_collective.cu): a post writes, per piece, an optional POLL_REGMEM, the COPY_LINEAR packets and a FENCE
+  per flag into the queues of a Poster; a join waits until the copies are done. What is copied, in which
+  pieces and what they wait for is the Cell's. A Cell compiles zero_collective.cu into its own library
+  ($COMMON/hip/sdma_poster/zero_collective.cu); the package's library does not hold it, so it is not in
+  `sources`.
+common_deps: [hip/base, hip/sdma]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: cacd0a7a
+  paths: [csrc/kernels/zero/collective/zero_collective.cu, csrc/include/primus_turbo/zero_collective.h]

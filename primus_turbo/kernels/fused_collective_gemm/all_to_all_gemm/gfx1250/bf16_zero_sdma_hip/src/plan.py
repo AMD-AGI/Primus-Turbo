@@ -13,7 +13,7 @@ the reduce) wait for, read, write and signal. A plan is built once per shape for
 checked, cached, and launched through the pusher, which writes the packets a direct call would.
 
 The checks take every rank's plan together, with each post expanded into its queues' items as the post
-kernel lays them out (``csrc/kernels/zero/collective/zero_collective.cu``):
+kernel lays them out (``common/hip/sdma_poster/zero_collective.cu``):
 
 - every polled flag or counter has a producer in the call (else its queue waits forever);
 - no flag or counter has two producers (a poll for at least the value lets the first one through);
@@ -201,7 +201,7 @@ def _prepare(plan: Plan, pusher) -> list:
     return out
 
 
-# ---- expansion into queue items (csrc/kernels/zero/collective/zero_collective.cu: PushItems, XferItems) ----
+# ---- expansion into queue items (common/hip/sdma_poster/zero_collective.cu: PushItems, XferItems) ----
 
 
 class _Item:

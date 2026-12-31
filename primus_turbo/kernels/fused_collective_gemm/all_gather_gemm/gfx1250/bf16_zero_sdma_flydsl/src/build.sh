@@ -37,9 +37,9 @@ rm -f "$probe"
     -fno-offload-uniform-block -mllvm --lsr-drop-solution=1 -mllvm -enable-post-misched=0 \
     -mllvm -amdgpu-early-inline-all=true "${OPTIONAL[@]}" -Wno-unknown-warning-option \
     -DPRIMUS_TURBO_GFX1250 -DBUILD_ZERO_BACKEND \
-    -Isrc -I"$COMMON/hip/base" \
+    -Isrc -I"$COMMON/hip/base" -I"$COMMON/hip/sdma" -I"$COMMON/hip/sdma_poster" \
     -Wl,-Bsymbolic \
-    src/c_api.cu src/zero/collective/zero_collective.cu \
+    src/c_api.cu "$COMMON/hip/sdma_poster/zero_collective.cu" \
     -x none "$THUNK/libhsakmt.a" -L"$SYSDEPS" -Wl,-rpath,"$SYSDEPS" -ldrm -ldrm_amdgpu -lnuma \
     -Wl,--exclude-libs,libhsakmt.a \
     -o "$OUT/libzero_sdma.so"

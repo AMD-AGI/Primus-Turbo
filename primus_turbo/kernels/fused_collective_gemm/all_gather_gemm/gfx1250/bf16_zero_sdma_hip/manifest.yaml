@@ -28,7 +28,7 @@ entry:
   run: libzero_collective_gemm.so:zero_symbol
 build: bash src/build.sh
 supports: src/supports.py:supports
-common_deps: [hip/base]
+common_deps: [hip/base, hip/sdma, hip/sdma_poster]
 owner: turbo-core
 tests: [tests/test_all_gather_gemm.py]
 benchmarks: [benchmark/bench.py]
@@ -37,19 +37,19 @@ description: >-
   on the stream writes into user-mode queues (no CU and no host moves a byte); each of the chunks
   pieces of a reaches every peer's bank followed by a FENCE raising its flag, and the HipKittens tile
   (256 x 256) GEMM computes the own rows first and each peer's piece once its flag holds the call's
-  epoch. Production's SDMA layer, collective GEMM kernels and host code are copies in this Cell,
-  built into a library of its own with a C entry; it needs the HipKittens headers of the
-  3rdparty/hipkittens submodule and the KFD thunk (libhsakmt.a) of the ROCm SDK. NOT validated: written for gfx1250, which was unreachable when it was migrated (and communication is never tested there in this round); the shapes are those of its gfx950 sibling, it compiles for gfx1250, it has not run.
+  epoch. The SDMA layer is common/hip/sdma and hip/sdma_poster; production's collective GEMM kernels and host
+  code are copies in this Cell, built into a library of its own with a C entry; it needs the HipKittens
+  headers of the 3rdparty/hipkittens submodule and the KFD thunk (libhsakmt.a) of the ROCm SDK. NOT
+  validated: written for gfx1250, which was unreachable when it was migrated (and communication is never
+  tested there in this round); the shapes are those of its gfx950 sibling, it compiles for gfx1250, it has
+  not run.
 provenance:
   kind: migrated
   upstream: Primus-Turbo
   upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
   upstream_paths:
-    - csrc/kernels/zero/collective/zero_collective.cu
     - csrc/kernels/zero/collective_gemm
-    - csrc/kernels/zero/common
     - csrc/kernels/zero/gemm
-    - csrc/include/primus_turbo/zero_collective.h
     - csrc/include/primus_turbo/zero_collective_gemm.h
     - csrc/include/primus_turbo/zero_gemm.h
     - csrc/pytorch/zero_collective
@@ -63,14 +63,14 @@ provenance:
     - primus_turbo/pytorch/ops/zero_collective_gemm.py
     - primus_turbo/pytorch/ops/zero_gemm.py
   changes: >-
-    native code unchanged under src/zero/ (include paths only; the other architecture's directories,
-    the plain GEMM's unit and the DeepEP queue header left out); the pybind layer replaced by a C
-    layer (src/c_api.cu) with the same checks and deferred / paired posts, bound with ctypes
-    (src/native.py); the host code copied with its module-level caches of a workspace, a pusher and
-    the checked plans per group moved into the explicit context (src/context.py), SymmetricMemory
-    without its Triton barrier and workspace cache; the op is production's zero_ag_gemm without the
-    benchmark-only parts and the grouped variant, its asserts raised as ValueError, and the checks of
-    a call made before anything is enqueued (src/device.py).
+    the SDMA layer and the poster are the components hip/sdma and hip/sdma_poster; the other native code
+    unchanged under src/zero/ (include paths only; the other architecture's directories, the plain GEMM's
+    unit and the DeepEP queue header left out); the pybind layer replaced by a C layer (src/c_api.cu) with
+    the same checks and deferred / paired posts, bound with ctypes (src/native.py); the host code copied with
+    its module-level caches of a workspace, a pusher and the checked plans per group moved into the explicit
+    context (src/context.py), SymmetricMemory without its Triton barrier and workspace cache; the op is
+    production's zero_ag_gemm without the benchmark-only parts and the grouped variant, its asserts raised as
+    ValueError, and the checks of a call made before anything is enqueued (src/device.py).
   license: MIT
   license_file: LICENSE
   acknowledgement: >-

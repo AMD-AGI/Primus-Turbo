@@ -5,7 +5,7 @@
  **************************************************************************************************/
 
 // How the wait finds the rows from the other ranks on gfx950 (MI355X): every row is copied once
-// it landed, read past the CU's L1 (common/arch/gfx950/arch.cuh), as the progress words of the
+// it landed, read past the CU's L1 (common/hip/sdma/gfx950/arch.cuh), as the progress words of the
 // queues that carry them say (ep/gfx950/post.cuh). Included by ep/wait.cuh.
 #pragma once
 

@@ -14,7 +14,7 @@
 """``zero_ag_gemm`` of production's primus_turbo/flydsl/fused_collective_gemm/gfx1250/zero_collective_gemm.py (cacd0a7a): the
 FlyDSL gfx1250 GEMM launch of ``ag_gemm_sdma`` (the kernel files beside this one, copied from
 production as all_gather_gemm/gfx1250/bf16_nt_sdma_flydsl copies them) with its copies posted on the SDMA engines by the
-GPU through the Zero* pusher (``zero_*.py``, ``c_api.cu``, ``zero/``: the HIP backend's), on the Cell's context instead
+GPU through the Zero* pusher (``zero_*.py``, ``c_api.cu``, common/hip/sdma_poster), on the Cell's context instead
 of the group's cached workspace and pusher. Left out: ``parts`` (benchmark splits that leave ``out`` wrong);
 ``assert`` raised as ``ValueError``.
 

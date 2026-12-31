@@ -8,7 +8,7 @@
 // serves its own set of the other ranks: the receivers of its dispatch rows and the sources whose
 // combine partial rows it returns. KFD recommends all 16 SDMA engines for every xGMI link, so here
 // one group of all Q queues serves every other rank, queue i on engine i % 16, leased from the
-// queue registry (common/sdma/registry.cuh) on its "ep" lane, else "main".
+// queue registry (common/hip/sdma/registry.cuh) on its "ep" lane, else "main".
 // Every architecture's queues.cuh defines the same names: num_groups, qg, group_of, qloc,
 // group_sources, group_source, group_to, serves, meta_queue (device), queue_rows, make_queues
 // (host). Included by ep/common.cuh, after Args.
