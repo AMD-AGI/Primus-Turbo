@@ -7,7 +7,7 @@ to the output projection.
 
 Not here: the plain GEMM ([`gemm/`](../../gemm/README.md)) and the collectives alone.
 
-The operators of this kind, how they work and where a new one goes: [`fused_collective_gemm/`](../README.md).
+All operators that fuse a collective with a GEMM: [`fused_collective_gemm/`](../README.md).
 
 This directory is for people who write kernels; which Cell runs a call is the operator's dispatch, which
 `all_to_all_gemm` does not have yet.

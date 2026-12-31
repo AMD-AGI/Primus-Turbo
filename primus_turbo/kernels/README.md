@@ -21,8 +21,8 @@ kernels/fused_collective_gemm/<operator>/<arch>/<cell>/   # the same, for a coll
 ```
 
 - `<operator>/<arch>/<cell>` is the **kernel ID**. It is never renamed or reused.
-- [`fused_collective_gemm/`](fused_collective_gemm/README.md) only groups operators and is not part of the ID:
-  `all_gather_gemm/gfx1250/bf16_nt_sdma_flydsl` names a Cell in it. An operator's name is unique in all of `kernels/`.
+- The ID of a Cell in [`fused_collective_gemm/`](fused_collective_gemm/README.md) leaves that directory out:
+  `all_gather_gemm/gfx1250/bf16_nt_sdma_flydsl`. An operator's name is unique in all of `kernels/`.
 - A Cell is named `<precision>_<layout>_<specialization>_<backend>[_<variant>]`, in lowercase, each part only where it
   helps: `bf16_persistent_triton`, `mxfp8_nt_4wave_hip`.
 - A new Cell edits nothing outside its directory.
