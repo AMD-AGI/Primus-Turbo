@@ -45,13 +45,26 @@ from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 
 VEC = 8
 CENTERED_ROWS, GATED_ROWS = 8, 16
-# lanes per wave -> (centered, gated) waves per workgroup
+# lanes per wave -> (centered, gated) waves per workgroup every supported width can fill
 _WAVES = {32: (8, 16), 64: (4, 8)}
+_GFX950_CUS = 256
 
 
 def _lanes() -> int:
     """Lanes of a wave on the current GPU: 32 on gfx1250, 64 on gfx950."""
     return 32 if is_gfx1250() else 64
+
+
+def _launch_shape(gated: bool, n_rows: int, h: int):
+    """(rows, waves) per workgroup. gfx950 (measured at 2048 - 16384 rows): 16 rows while that leaves a workgroup per
+    CU, else 8; the gated residual on 1024 threads where the width fills them."""
+    lanes = _lanes()
+    waves = _WAVES[lanes][gated]
+    if lanes == 32:
+        return (GATED_ROWS if gated else CENTERED_ROWS), waves
+    if gated and h % (lanes * 16 * VEC) == 0:
+        waves = 16
+    return (16 if n_rows >= 16 * _GFX950_CUS else 8), waves
 
 
 def muse_norm_bwd_supported(x: torch.Tensor) -> bool:
@@ -231,7 +244,7 @@ def muse_centered_norm_bwd_accum(
     eps,
     main,
     param_dtype,
-    rows_per_wg=CENTERED_ROWS,
+    rows_per_wg=None,
     finish_cfg=(64, 64, 16),
     waves=None,
 ):
@@ -240,6 +253,8 @@ def muse_centered_norm_bwd_accum(
     h, lanes = x.shape[-1], _lanes()
     x2, g2 = x.reshape(-1, h).contiguous(), g.reshape(-1, h).contiguous()
     n_rows = x2.shape[0]
+    rows, wv = _launch_shape(False, n_rows, h)
+    rows_per_wg, waves = rows_per_wg or rows, waves or wv
     dx = torch.empty_like(x2)
     part = torch.empty(n_rows // rows_per_wg, h, dtype=torch.float32, device=x.device)
     run_launcher(
@@ -253,7 +268,7 @@ def muse_centered_norm_bwd_accum(
         n_rows,
         rows_per_wg,
         float(eps),
-        waves or _WAVES[lanes][0],
+        waves,
         lanes,
         torch.cuda.current_stream(x.device),
     )
@@ -475,7 +490,7 @@ def muse_gated_residual_bwd_accum(
     gate_main,
     post_main,
     post_dtype=None,
-    rows_per_wg=GATED_ROWS,
+    rows_per_wg=None,
     finish_cfg=(64, 64, 16),
     waves=None,
 ):
@@ -485,6 +500,8 @@ def muse_gated_residual_bwd_accum(
     h, lanes = branch.shape[-1], _lanes()
     b2, r2, g2 = (t.reshape(-1, h).contiguous() for t in (branch, residual, g))
     n_rows = b2.shape[0]
+    rows, wv = _launch_shape(True, n_rows, h)
+    rows_per_wg, waves = rows_per_wg or rows, waves or wv
     d_branch, d_res = torch.empty_like(b2), torch.empty_like(r2)
     part = torch.empty(n_rows // rows_per_wg, 3, h, dtype=torch.float32, device=branch.device)
     has_post = post_gain is not None
@@ -507,7 +524,7 @@ def muse_gated_residual_bwd_accum(
         float(eps),
         1.0 / float(temperature),
         has_post,
-        waves or _WAVES[lanes][1],
+        waves,
         lanes,
         torch.cuda.current_stream(branch.device),
     )

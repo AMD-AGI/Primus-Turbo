@@ -82,7 +82,7 @@ def _inputs(rows, h, seed, gate_dtype=BF):
     return x, res, g, gain, gate
 
 
-@pytest.mark.parametrize("rows,h", [(256, 4096), (512, 8192)])
+@pytest.mark.parametrize("rows,h", [(256, 4096), (512, 8192), (4096, 8192)])
 def test_centered_norm_bwd(rows, h):
     x, _, g, gain, _ = _inputs(rows, h, 0)
     assert muse_norm_bwd_supported(x)
@@ -94,7 +94,7 @@ def test_centered_norm_bwd(rows, h):
     assert _rel(m - 0.5, m_ref - 0.5) < 1e-3
 
 
-@pytest.mark.parametrize("rows,h", [(256, 4096), (512, 8192)])
+@pytest.mark.parametrize("rows,h", [(256, 4096), (512, 8192), (4096, 8192)])
 @pytest.mark.parametrize("post", [False, True])
 @pytest.mark.parametrize("gate_dtype", [torch.float32, BF])  # Muse Spark keeps the gate fp32
 def test_gated_residual_bwd(rows, h, post, gate_dtype):

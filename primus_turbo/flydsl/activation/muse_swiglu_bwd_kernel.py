@@ -88,10 +88,12 @@ def _launch_swiglu_bwd(
     )
 
 
-def muse_swiglu_bwd(x, g, threads=_THREADS):
+def muse_swiglu_bwd(x, g, threads=None):
     """dx of ``silu(a) * b`` for x = [a | b] (rows, 2I) and its output gradient g (rows, I). The caller checks
     :func:`muse_swiglu_bwd_supported`."""
     inter = x.shape[-1] // 2
+    if threads is None:  # gfx950: 512 lanes per row measured 2-5 % faster where the width fills them
+        threads = 512 if is_gfx950() and inter % (512 * VEC) == 0 else _THREADS
     x2, g2 = x.reshape(-1, 2 * inter).contiguous(), g.reshape(-1, inter).contiguous()
     dx = torch.empty_like(x2)
     if x2.shape[0]:
