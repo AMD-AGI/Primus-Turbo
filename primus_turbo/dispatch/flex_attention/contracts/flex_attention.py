@@ -9,18 +9,18 @@ and backward, dense calls, bf16 / fp16 operands.
 
 A Cell has three entries used together (``frameworks: [pytorch]``)::
 
-    prepare(mask, *, batch, heads, seqlen_q, seqlen_k, device) -> context
+    prepare(mask, *, batch, heads, seqlen_q, seqlen_k) -> context
     forward(q, k, v, out, lse, *, scale, mask, score_mod, num_splits) -> None
     backward(dout, q, k, v, out, lse, dq, dk, dv, *, scale, mask, score_mod) -> None
 
-``prepare`` makes the explicit mask context of a mask spec for calls of that geometry, which the caller keeps for as long
-as it runs calls with it and releases by dropping it; ``forward`` and ``backward`` take it as ``mask`` (None: no mask).
-q ``[b, sq, hq, dqk]``, k ``[b, sk, hk, dqk]``, v ``[b, sk, hk, dv]`` and dout ``[b, sq, hq, dv]`` are torch tensors on
-one GPU, all of the dtype of the precision, stored in the order of the layout (``bshd`` contiguous, ``bhsd`` a view of a
-contiguous [b, h, s, d]); hq is a multiple of hk. The caller owns every output: ``out`` [b, sq, hq, dv] and dq, dk, dv
-(of the shapes, dtype and storage order of q, k and v) are preallocated and every element written; ``lse`` is a
-contiguous float32 [b, hq, sq], the natural-log logsumexp of the modified, masked scores. ``scale`` multiplies ``q . k``
-before the score mod. Both enqueue on torch's current stream.
+``prepare`` makes the explicit mask context of a mask spec for calls of that geometry on torch's current device, which
+the caller keeps for as long as it runs calls with it and releases by dropping it; ``forward`` and ``backward`` take
+it as ``mask`` (None: no mask). q ``[b, sq, hq, dqk]``, k ``[b, sk, hk, dqk]``, v ``[b, sk, hk, dv]`` and dout
+``[b, sq, hq, dv]`` are torch tensors on one GPU, all of the dtype of the precision, stored in the order of the layout
+(``bshd`` contiguous, ``bhsd`` a view of a contiguous [b, h, s, d]); hq is a multiple of hk. The caller owns every
+output: ``out`` [b, sq, hq, dv] and dq, dk, dv (of the shapes, dtype and storage order of q, k and v) are preallocated
+and every element written; ``lse`` is a contiguous float32 [b, hq, sq], the natural-log logsumexp of the modified,
+masked scores. ``scale`` multiplies ``q . k`` before the score mod. Both enqueue on torch's current stream.
 
 The forms of a call (``TAKES``): ``mask`` ``none``, ``causal`` (``("causal",)``: key j seen by query i iff j <= i, aligned
 to the top left), ``sliding_window`` (``("sliding_window", left, right)``: i - left <= j <= i + right; the harness uses
@@ -50,7 +50,7 @@ OPERANDS = {
     "backward": ("dout", "q", "k", "v", "out", "lse", "dq", "dk", "dv"),
 }
 KEYWORDS = {
-    "prepare": ("batch", "heads", "seqlen_q", "seqlen_k", "device"),
+    "prepare": ("batch", "heads", "seqlen_q", "seqlen_k"),
     "forward": ("scale", "mask", "score_mod", "num_splits"),
     "backward": ("scale", "mask", "score_mod"),
 }
@@ -238,7 +238,7 @@ def check(fns, shape, layout, precision, form=None, seed=0):
         ctx = (
             None
             if spec is None
-            else fns["prepare"](spec, batch=b, heads=hq, seqlen_q=sq, seqlen_k=shape["sk"], device=device)
+            else fns["prepare"](spec, batch=b, heads=hq, seqlen_q=sq, seqlen_k=shape["sk"])
         )
         out = _empty(dims["dout"], dt, layout, device).fill_(float("nan"))
         lse = torch.full((b, hq, sq), float("nan"), dtype=torch.float32, device=device)
@@ -298,7 +298,7 @@ def bench(fns, shape, layout, precision, form=None, seed=0):
         ctx = (
             None
             if spec is None
-            else entries["prepare"](spec, batch=b, heads=hq, seqlen_q=sq, seqlen_k=shape["sk"], device=device)
+            else entries["prepare"](spec, batch=b, heads=hq, seqlen_q=sq, seqlen_k=shape["sk"])
         )
         out = _empty(dims["dout"], dt, layout, device)
         lse = torch.empty((b, hq, sq), dtype=torch.float32, device=device)
