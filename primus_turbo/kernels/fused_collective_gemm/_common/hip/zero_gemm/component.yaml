@@ -1,0 +1,26 @@
+owner: turbo-core
+description: >-
+  The bf16 GEMM of the HIP Cells of this group, on HipKittens, for gfx950 and gfx1250. tile/ is the GEMM of one
+  output tile: its K loop per architecture (tile/<arch>/mainloop.cuh), the compiled tile sizes
+  (tile/<arch>/tile_config.cuh), the operands, the order of the tiles and the launch. collective/ puts it in a
+  collective: the order in which tiles wait for the flags of the pieces they read, and the stores and counters
+  that release a finished piece to be sent. zero_collective_gemm.h has the entry points: ag_gemm, a2a_gemm,
+  gemm_rs and gemm_a2a. Which tile a shape runs and how the operands are cut into pieces is the Cell's. A Cell
+  adds -I$GROUP_COMMON/hip/zero_gemm and compiles collective/<arch>/zero_collective_gemm.cu; it needs the
+  HipKittens headers of 3rdparty/hipkittens.
+common_deps: [hip/base, hip/sdma, hip/sdma_poster]
+provenance:
+  kind: migrated
+  upstream: AMD-AGI/Primus-Turbo
+  revision: cacd0a7a
+  paths:
+    - csrc/kernels/zero/gemm
+    - csrc/kernels/zero/collective_gemm
+    - csrc/include/primus_turbo/zero_gemm.h
+    - csrc/include/primus_turbo/zero_collective_gemm.h
+  license: MIT
+  license_file: LICENSE
+  acknowledgement: >-
+    tile/*/mainloop.cuh and tile_config.cuh are adapted from HipKittens
+    (https://github.com/HazyResearch/HipKittens at aa66af163255c742201f6c2b1dfc81b6cb9b09eb), Copyright (c) 2024
+    HazyResearch, MIT

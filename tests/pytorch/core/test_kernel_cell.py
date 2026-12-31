@@ -10,6 +10,7 @@ temporary directory; none of them is a kernel."""
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -66,7 +67,7 @@ def make_cell(root, kernel_id="gemm/gfx950/exact_4096", files=None, **changes):
 def make_component(root, path="flydsl/buffer_ops", files=None, **changes):
     manifest = {"owner": "turbo-core", "description": "buffer loads and stores", **changes}
     manifest = {k: v for k, v in manifest.items() if v is not None}
-    base = root / "common" / path
+    base = _cell.component_dir(path, root)
     for name, text in {"buffer_ops.py": "", **(files or {})}.items():
         (base / name).parent.mkdir(parents=True, exist_ok=True)
         (base / name).write_text(text)
@@ -1293,6 +1294,92 @@ def test_native_use_of_common_components(tmp_path):
     ]
 
 
+# ---- components of a group ----
+
+GROUP = _cell.GROUPS[0]
+GROUP_TILE = f"{GROUP}/_common/hip/tile"
+
+
+def make_group_cell(root, **changes):
+    """``ag_gemm/gfx950/exact_4096`` in the group's directory."""
+    path = make_cell(root, "ag_gemm/gfx950/exact_4096", **changes)
+    target = root / "kernels" / GROUP / "ag_gemm" / "gfx950" / "exact_4096"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(target, ignore_errors=True)
+    path.rename(target)
+    shutil.rmtree(root / "kernels" / "ag_gemm")
+    return target
+
+
+def test_a_group_component_is_for_the_cells_of_its_group(tmp_path):
+    make_component(tmp_path, GROUP_TILE, files={"tile.cuh": "", "tile.py": ""})
+    use = {
+        "common_deps": [GROUP_TILE],
+        "build": "hipcc -shared -I$GROUP_COMMON/hip/tile src/k.cu -o $OUT/libcell.so",
+        "files": {"src/plan.py": f"from primus_turbo.kernels.{GROUP}._common.hip.tile import tile\n"},
+    }
+    make_group_cell(tmp_path, **use)
+    assert kernels.check(tmp_path) == []
+    assert kernels.by_id("ag_gemm/gfx950/exact_4096", tmp_path).group == GROUP
+
+    only = f"kernels/{GROUP_TILE} is for the Cells of kernels/{GROUP}/ only"
+    make_cell(tmp_path, "gemm/gfx950/other", common_deps=[GROUP_TILE])
+    make_component(tmp_path, "hip/base", common_deps=[GROUP_TILE])
+    errors = kernels.check(tmp_path)
+    assert errors == [f"gemm/gfx950/other: common_deps: {only}", f"common/hip/base: common_deps: {only}"]
+
+
+def test_a_group_component_is_declared(tmp_path):
+    make_component(tmp_path, GROUP_TILE, files={"tile.cuh": "", "tile.py": ""})
+    make_component(tmp_path, "hip/tile")  # the same path in common/ does not stand for it
+    make_group_cell(
+        tmp_path,
+        common_deps=["hip/tile"],
+        files={"src/plan.py": f"from primus_turbo.kernels.{GROUP}._common.hip.tile import tile\n"},
+    )
+    where = f"kernels/{GROUP}/ag_gemm/gfx950/exact_4096/src/plan.py"
+    assert kernels.check(tmp_path) == [
+        f"{where}: uses kernels/{GROUP_TILE} without declaring it in common_deps"
+    ]
+    make_group_cell(
+        tmp_path,
+        common_deps=["hip/tile"],
+        build="hipcc -shared -I$GROUP_COMMON/hip/tile src/k.cu -o $OUT/libcell.so",
+    )
+    (error,) = kernels.check(tmp_path)
+    assert error.endswith("build uses $GROUP_COMMON/hip/tile without declaring the component in common_deps")
+
+
+def test_a_group_component_is_not_built_or_found_by_the_package(tmp_path):
+    base = make_component(tmp_path, GROUP_TILE, files={"tile.cuh": "", "launch.cu": "", "tile.py": ""})
+    make_component(tmp_path, "hip/base", files={"tile.cuh": ""})  # no clash: only common/ is included by name
+    assert kernels.check(tmp_path) == []
+    assert _cell.native_include_dirs(tmp_path) == [tmp_path / "common/hip/base"]
+    listed = _cell.package_files(tmp_path)
+    assert {f"kernels/{GROUP_TILE}/{f}" for f in ("tile.cuh", "launch.cu", "tile.py")} <= set(listed)
+
+    make_component(tmp_path, GROUP_TILE, sources=["launch.cu"])
+    assert kernels.check(tmp_path) == [
+        f"kernels/{GROUP_TILE}: sources: the package does not compile a group's component; "
+        "the Cells that use it do"
+    ]
+    make_component(tmp_path, GROUP_TILE)
+    (base.parent / "loose.cuh").write_text("")
+    assert kernels.check(tmp_path) == [
+        f"kernels/{GROUP}/_common/hip/loose.cuh: in no component (no component.yaml beside or above it)"
+    ]
+
+
+def test_a_change_to_a_group_component_rebuilds_its_cells(tmp_path):
+    base = make_component(tmp_path, GROUP_TILE, files={"gfx950/tile.cuh": ""})
+    path = make_group_cell(tmp_path, common_deps=[GROUP_TILE])
+    before = _build.source_hash(path)
+    (base / "gfx950/tile.cuh").write_text("int more;\n")
+    assert _build.source_hash(path) != before
+    env = _build.environment(kernels.load(path, tmp_path), tmp_path)
+    assert env["GROUP_COMMON"] == str(tmp_path / "kernels" / GROUP / "_common")
+
+
 # ---- component cycles ----
 
 
@@ -2094,9 +2181,10 @@ def test_packaging_covers_every_file_of_the_cells_and_components():
     operators = [p for p in root.glob("kernels/*") if p.is_dir() and p.name != "__pycache__"]
     assert not [p for d in operators for p in d.iterdir() if p.is_file() and p.name != "README.md"]
     for component in _cell.component_paths():
-        for path in (root / "common" / component).rglob("*"):
-            # a component is a package: find_packages installs its modules
-            packaged = path.suffix == ".py" or _cell._generated_by_hipify(path)
+        for path in _cell.component_dir(component, root).rglob("*"):
+            # a component of common/ is a package: find_packages installs its modules
+            module = path.suffix == ".py" and _cell.component_parts(component)[0] is None
+            packaged = module or _cell._generated_by_hipify(path)
             if path.is_file() and "__pycache__" not in path.parts and not packaged and path not in covered:
                 missing.append(path.relative_to(root).as_posix())
     assert missing == [], missing

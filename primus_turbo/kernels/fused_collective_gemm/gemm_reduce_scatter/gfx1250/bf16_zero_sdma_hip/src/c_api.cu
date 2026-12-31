@@ -5,7 +5,7 @@
  **************************************************************************************************/
 
 // The C entry of this Cell's library: production's Zero* SDMA poster (common/hip/
-// sdma_poster) and collective GEMMs (zero/collective_gemm/), unchanged, behind C functions
+// sdma_poster) and collective GEMMs (_common/hip/zero_gemm), unchanged, behind C functions
 // over plain pointers and integers, so that the Cell binds them with ctypes (src/native.py) instead
 // of the package's torch extension. It replaces the pybind layer of production
 // (csrc/pytorch/zero_collective/zero_collective.cpp, csrc/pytorch/zero_collective_gemm/
@@ -27,12 +27,12 @@
 #include <string>
 #include <vector>
 
-#include "zero/include/zero_collective_gemm.h"
+#include "zero_collective_gemm.h"
 #include "zero_collective.h"
 #if defined(PRIMUS_TURBO_ZERO_GFX1250)
-#include "zero/gemm/gfx1250/tile_config.cuh"
+#include "tile/gfx1250/tile_config.cuh"
 #else
-#include "zero/gemm/gfx950/tile_config.cuh"
+#include "tile/gfx950/tile_config.cuh"
 #endif
 
 namespace {

@@ -42,9 +42,10 @@ rm -f "$probe"
     -mllvm -amdgpu-early-inline-all=true "${OPTIONAL[@]}" -Wno-unknown-warning-option \
     -DKITTENS_CDNA4 -DPRIMUS_TURBO_GFX950 -DBUILD_ZERO_BACKEND \
     -I"$HK" -Isrc -I"$COMMON/hip/base" -I"$COMMON/hip/sdma" -I"$COMMON/hip/sdma_poster" \
+    -I"$GROUP_COMMON/hip/zero_gemm" \
     -Wl,-Bsymbolic \
     src/c_api.cu "$COMMON/hip/sdma_poster/zero_collective.cu" \
-    src/zero/collective_gemm/gfx950/zero_collective_gemm.cu  \
+    "$GROUP_COMMON/hip/zero_gemm/collective/gfx950/zero_collective_gemm.cu" \
     -x none "$THUNK/libhsakmt.a" -L"$SYSDEPS" -Wl,-rpath,"$SYSDEPS" -ldrm -ldrm_amdgpu -lnuma \
     -Wl,--exclude-libs,libhsakmt.a \
     -o "$OUT/libzero_collective_gemm.so"

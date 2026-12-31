@@ -18,6 +18,7 @@ kernels/<operator>/<arch>/<cell>/   # <arch>: a gfx ID, or "generic" for source 
   results.jsonl                     # recorded runs, appended by --record
 
 kernels/fused_collective_gemm/<operator>/<arch>/<cell>/   # the same, for a collective fused with a GEMM
+kernels/fused_collective_gemm/_common/                    # components for the Cells of that directory only
 ```
 
 - `<operator>/<arch>/<cell>` is the **kernel ID**. It is never renamed or reused.
@@ -33,7 +34,8 @@ kernels/fused_collective_gemm/<operator>/<arch>/<cell>/   # the same, for a coll
    never another Cell.
 2. **Copy, don't share.** Algorithm code (tiles, loops, pipelines, tuning) stays in each Cell; a copy records its
    origin in `parent` or `provenance`. Stable low-level primitives go to [`common/`](../common/README.md), in a PR of
-   their own.
+   their own. The collective + GEMM Cells also share kernel code that is the same in all of them, in
+   [`fused_collective_gemm/_common/`](fused_collective_gemm/_common/README.md).
 3. **A fixed contract.** A Cell implements one contract. A different contract, algorithm or technology is a new Cell.
    Claims may widen with the tests; they do not narrow.
 4. **Honest claims.** Claim what the tests cover. A Cell refuses every other call; it never computes a wrong result
