@@ -8,8 +8,8 @@
 // arrive or their results leave, and the waits for the peers' pieces.
 #pragma once
 
+#include "sys_sync.cuh"
 #include "zero/collective_gemm/operand.cuh"
-#include "zero/common/sync/sys_sync.cuh"
 #include "zero/gemm/schedule.cuh"
 
 namespace primus_turbo::zero_collective_gemm::gemm_tile {

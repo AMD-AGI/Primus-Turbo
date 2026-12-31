@@ -4,8 +4,8 @@
  * See LICENSE for license information.
  **************************************************************************************************/
 
-// The C entry of this Cell's library: production's Zero* SDMA poster (zero/collective/
-// zero_collective.cu) and collective GEMMs (zero/collective_gemm/), unchanged, behind C functions
+// The C entry of this Cell's library: production's Zero* SDMA poster (common/hip/
+// sdma_poster) and collective GEMMs (zero/collective_gemm/), unchanged, behind C functions
 // over plain pointers and integers, so that the Cell binds them with ctypes (src/native.py) instead
 // of the package's torch extension. It replaces the pybind layer of production
 // (csrc/pytorch/zero_collective/zero_collective.cpp, csrc/pytorch/zero_collective_gemm/
@@ -14,9 +14,9 @@
 //
 // One symbol is exported, zero_symbol(name): the address of the function of that name below (null
 // for an unknown name), which src/native.py looks up by name with the C signature it knows. Every
-// function returns 0, or with a message in `error` 1 for an invalid argument (a ValueError in Python)
-// and 3 for a failure of production's code or of HIP (a RuntimeError).
-#include "zero/common/arch/target.h"
+// function returns 0, or with a message in `error` 1 for an invalid argument (a ValueError in
+// Python) and 3 for a failure of production's code or of HIP (a RuntimeError).
+#include "target.h"
 
 #if !defined(PRIMUS_TURBO_ZERO_SKIP_PASS)
 
@@ -27,8 +27,8 @@
 #include <string>
 #include <vector>
 
-#include "zero/include/zero_collective.h"
 #include "zero/include/zero_collective_gemm.h"
+#include "zero_collective.h"
 #if defined(PRIMUS_TURBO_ZERO_GFX1250)
 #include "zero/gemm/gfx1250/tile_config.cuh"
 #else

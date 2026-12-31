@@ -18,7 +18,7 @@
 //   ep/<arch>/queues.cuh   the queue model (which queues serve which ranks) and queue creation
 //   ep/<arch>/post.cuh     how a queue sends its rows and signals them (dispatch, replay)
 //   ep/<arch>/expand.cuh   how the wait finds the rows that landed and copies them out
-//   common/arch/arch.cuh, common/arch/<arch>/arch.cuh, common/sdma/<arch>/packets.cuh:
+//   common/hip/sdma/arch.cuh, common/hip/sdma/<arch>/arch.cuh, common/hip/sdma/<arch>/packets.cuh:
 //                          wave width, waits, cache behavior, SDMA packets
 // A change under ep/<arch>/ or common/*/<arch>/ affects that architecture only; a change to a
 // shared file affects both (gfx1250 is tested on MI455X, gfx950 on MI355X). Tuning starts from
@@ -95,7 +95,7 @@
 // The control words carry the epoch or generation they belong to; one ahead of what a reader
 // expects means a buffer was reused under it, and traps.
 
-#include "arch/target.h"
+#include "target.h"
 
 #if !defined(PRIMUS_TURBO_ZERO_SKIP_PASS)
 

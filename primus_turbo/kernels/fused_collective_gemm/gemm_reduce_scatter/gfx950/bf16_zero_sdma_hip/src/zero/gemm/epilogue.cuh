@@ -10,8 +10,8 @@
 // collective_gemm/epilogue.cuh.
 #pragma once
 
-#include "zero/common/arch/arch.cuh"
-#include "zero/common/sync/sys_sync.cuh"
+#include "arch.cuh"
+#include "sys_sync.cuh"
 #include "zero/gemm/operand.cuh"
 
 namespace primus_turbo::zero_gemm::gemm_tile {

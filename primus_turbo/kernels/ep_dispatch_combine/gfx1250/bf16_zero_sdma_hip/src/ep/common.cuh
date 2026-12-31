@@ -12,11 +12,11 @@
 
 #include "zero_ep.h"
 
-#include "arch/arch.cuh"
-#include "sdma/registry.cuh"
-#include "sdma/ring.cuh"
-#include "sdma/sdma_queue.cuh"
-#include "sync/sys_sync.cuh"
+#include "arch.cuh"
+#include "registry.cuh"
+#include "ring.cuh"
+#include "sdma_queue.cuh"
+#include "sys_sync.cuh"
 
 namespace primus_turbo::zero_ep {
 

@@ -39,6 +39,6 @@ rm -f "$probe"
     -U__HIP_NO_BFLOAT162_OPERATORS__ -U__HIP_NO_BFLOAT162_CONVERSIONS__ \
     -fno-offload-uniform-block -mllvm --lsr-drop-solution=1 -mllvm -enable-post-misched=0 \
     -mllvm -amdgpu-early-inline-all=true "${OPTIONAL[@]}" -Wno-unknown-warning-option \
-    -DPRIMUS_TURBO_GFX1250 -Isrc -I"$COMMON/hip/base" -I"$ROCM_HOME/include" \
+    -DPRIMUS_TURBO_GFX1250 -Isrc -I"$COMMON/hip/base" -I"$COMMON/hip/sdma" -I"$ROCM_HOME/include" \
     -Wl,-Bsymbolic \
     src/ep/zero_ep.cu src/c_api.cu -o "$OUT/libzero_ep.so" -x none "${LINK[@]}"

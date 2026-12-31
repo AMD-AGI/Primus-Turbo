@@ -8,9 +8,9 @@
 // engines poll, and the sum of the received partials.
 #pragma once
 
+#include "arch.cuh"
+#include "sys_sync.cuh"
 #include "zero/collective_gemm/operand.cuh"
-#include "zero/common/arch/arch.cuh"
-#include "zero/common/sync/sys_sync.cuh"
 #include "zero/gemm/epilogue.cuh"
 
 namespace primus_turbo::zero_collective_gemm::gemm_tile {

@@ -7,7 +7,7 @@
 // The Zero* collective GEMMs on gfx950 (MI355X): the Zero GEMM tile (gemm/gfx950/kernel.cuh) with
 // the collective schedules and epilogues, launched by the shared host side
 // (kernels/zero/collective_gemm/launch.cuh).
-#include "zero/common/arch/target.h"
+#include "target.h"
 
 #if !defined(PRIMUS_TURBO_ZERO_SKIP_PASS)
 

@@ -44,7 +44,7 @@ entry:
   dispatch: libzero_ep.so:zero_ep_api
   combine: libzero_ep.so:zero_ep_api
 build: bash src/build.sh
-common_deps: [hip/base]
+common_deps: [hip/base, hip/sdma]
 supports: src/supports.py:supports
 owner: turbo-core
 tests: [tests/test_zero_ep.py]
@@ -70,33 +70,25 @@ provenance:
     - csrc/kernels/zero/ep/gfx1250/queues.cuh
     - csrc/kernels/zero/ep/gfx1250/post.cuh
     - csrc/kernels/zero/ep/gfx1250/expand.cuh
-    - csrc/kernels/zero/common/arch/arch.cuh
-    - csrc/kernels/zero/common/arch/target.h
-    - csrc/kernels/zero/common/arch/gfx1250/arch.cuh
-    - csrc/kernels/zero/common/sdma/registry.cuh
-    - csrc/kernels/zero/common/sdma/ring.cuh
-    - csrc/kernels/zero/common/sdma/sdma_queue.cuh
-    - csrc/kernels/zero/common/sdma/gfx1250/packets.cuh
-    - csrc/kernels/zero/common/sync/sys_sync.cuh
     - csrc/include/primus_turbo/zero_ep.h
     - csrc/pytorch/zero_ep/zero_ep.cpp
     - primus_turbo/pytorch/kernels/moe/zero_ep_impl.py
     - primus_turbo/pytorch/core/symm_mem.py
     - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
   changes: >-
-    The native sources under src/ep, src/arch, src/sdma, src/sync and src/zero_ep.h are main's files with their
-    include paths only rewritten (kernels/zero/common/<x>/ -> <x>/, kernels/zero/ep/ -> ep/, primus_turbo/zero_ep.h
-    -> zero_ep.h, primus_turbo/macros.h -> macros.h of common/hip/base); main's gfx950 headers are not copied, the
-    #if branches that include them are dead in this gfx1250 build. New: src/c_api.cu (zero_ep.h as C functions with
-    a status and a message, in one table), src/engine.py (the checks and methods of main's pybind Engine,
-    csrc/pytorch/zero_ep/zero_ep.cpp, over that table; ValueError for a tensor it cannot take), src/bind.py,
-    src/supports.py and src/build.sh. src/context.py is main's ZeroEPPool of zero_ep_impl.py as ZeroEPContext: the
-    engine is passed in, no process-wide registry of pools (ZeroEPPool.get, zero_ep_overflow_check and
-    zero_ep_grow_capacity are not here), release -> release_transfers and destroy -> release, and dispatch and
-    replay refuse x of another dtype than bf16 (main moves its bytes and returns them as bf16). One fix in the
-    device code, src/ep/dispatch.cuh route(): an expert id from E on counts as no expert (main counted ids up to
-    1024 into the block's counts and wrote their token lists past the routing buffer's, over the next buffers'
-    metadata, and from 1024 on faulted the GPU). src/symm_mem.py is
-    main's SymmetricMemory without its triton barrier kernel and workspace cache; src/hip_runtime.py is
-    pyhip_runtime_wrapper.py unchanged. The autograd functions of main's ops/moe/zero_ep_dispatch.py stay with the
-    front end.
+    The SDMA layer (csrc/kernels/zero/common) is the component hip/sdma. The native sources under src/ep and
+    src/zero_ep.h are main's files with their include paths only rewritten (kernels/zero/ep/ -> ep/,
+    primus_turbo/zero_ep.h -> zero_ep.h, primus_turbo/macros.h -> macros.h of common/hip/base); main's gfx950
+    headers are not copied, the #if branches that include them are dead in this gfx1250 build. New:
+    src/c_api.cu (zero_ep.h as C functions with a status and a message, in one table), src/engine.py (the
+    checks and methods of main's pybind Engine, csrc/pytorch/zero_ep/zero_ep.cpp, over that table; ValueError
+    for a tensor it cannot take), src/bind.py, src/supports.py and src/build.sh. src/context.py is main's
+    ZeroEPPool of zero_ep_impl.py as ZeroEPContext: the engine is passed in, no process-wide registry of
+    pools (ZeroEPPool.get, zero_ep_overflow_check and zero_ep_grow_capacity are not here), release ->
+    release_transfers and destroy -> release, and dispatch and replay refuse x of another dtype than bf16
+    (main moves its bytes and returns them as bf16). One fix in the device code, src/ep/dispatch.cuh route():
+    an expert id from E on counts as no expert (main counted ids up to 1024 into the block's counts and wrote
+    their token lists past the routing buffer's, over the next buffers' metadata, and from 1024 on faulted
+    the GPU). src/symm_mem.py is main's SymmetricMemory without its triton barrier kernel and workspace
+    cache; src/hip_runtime.py is pyhip_runtime_wrapper.py unchanged. The autograd functions of main's
+    ops/moe/zero_ep_dispatch.py stay with the front end.

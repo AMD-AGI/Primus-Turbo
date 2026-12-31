@@ -5,8 +5,8 @@
  **************************************************************************************************/
 
 // The Zero* collective GEMMs: the Zero GEMM tile (gemm/zero_gemm.h) fused with the SDMA pushes of
-// collective/zero_collective.h. The caller posts the pushes (its flags, counters and bank in a
-// symmetric heap); the GEMMs here wait on the flags of the pieces they read and count the tiles
+// hip/sdma_poster's zero_collective.h. The caller posts the pushes (its flags, counters and bank in
+// a symmetric heap); the GEMMs here wait on the flags of the pieces they read and count the tiles
 // whose results the pushes copy. Shapes as gemm/zero_gemm.h.
 #pragma once
 
@@ -14,8 +14,8 @@
 
 #include <hip/hip_runtime.h>
 
-#include "zero/include/zero_collective.h"
 #include "zero/include/zero_gemm.h"
+#include "zero_collective.h"
 
 namespace primus_turbo::zero_collective_gemm {
 

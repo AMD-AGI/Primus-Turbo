@@ -12,13 +12,13 @@
 // per workgroup. The bank is read with plain loads after the flags are seen at system scope: on
 // gfx1250 a system-scope acquire only invalidates the caches below the L2 (the engines' writes
 // reach the L2), and the poisoned-bank tests check it.
-#include "zero/common/arch/target.h"
+#include "target.h"
 
 #if !defined(PRIMUS_TURBO_ZERO_SKIP_PASS)
 
-#include "zero/include/zero_collective.h"
+#include "zero_collective.h"
 
-#include "zero/common/sync/sys_sync.cuh"
+#include "sys_sync.cuh"
 
 #include "macros.h"
 
