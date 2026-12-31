@@ -339,7 +339,7 @@ def test_the_geometric_midpoint_splits_two_keys(monkeypatch):
     bounds every key, not only the outer ones, so keys more than a factor 16 apart leave the row counts midway
     between them unserved."""
     for kind, n, k in FAMILIES:
-        if {512, 1024, 2048} <= set(_keyed_avg_m(kind, n, k)):
+        if [m for m in _keyed_avg_m(kind, n, k) if 512 <= m <= 2048] == [512, 1024, 2048]:
             got = [gg._kwargs_key(kind, (n, k, avg_m))[2] for avg_m in (724, 725, 1448, 1449)]
             assert got == [512, 1024, 1024, 2048], (kind, n, k)
     monkeypatch.setitem(gg._KWARGS_KEYS, "nt", {(1, 1, 400): {}, (1, 1, 484): {}})
@@ -882,6 +882,35 @@ def test_forward_above_32_experts_runs_untuned(kind, name, n, k):
     G = 64
     args, kw = _operands(kind, n, k, [KEYED_AVG_M] * G)
     assert not gg._keyed_kwargs(kind, (n, k, KEYED_AVG_M), G, 0, kw)
+    got = _call_four_times(_PUBLIC[kind], *args, **kw)
+    plain = _call_four_times(_PUBLIC[kind], *args, persist=0, **kw)
+    torch.testing.assert_close(got, plain, rtol=0, atol=0)
+
+
+# Muse Spark EP4 MBS 3 (G = 64): fwd fc1 and dgrad fc2 are keyed at 1536 rows, between the 1024 and 2048 keys.
+MUSE_MBS3 = (("nt", 8192, 4096), ("nn", 4096, 4096))
+
+
+@pytest.mark.parametrize("kind, n, k", MUSE_MBS3, ids=["fwd_fc1", "dgrad_fc2"])
+def test_muse_mbs3_key_serves_between_its_neighbours(kind, n, k):
+    """The 1536 key serves from its midpoint with 1024 (1254.1 rows) to the one with 2048 (1773.6); the neighbours
+    keep the row counts outside, so the MBS 2 key's own row counts are unchanged."""
+    got = [gg._kwargs_key(kind, (n, k, avg_m))[2] for avg_m in (1024, 1254, 1255, 1773, 1774, 2048)]
+    assert got == [1024, 1024, 1536, 1536, 2048, 2048]
+    want = gg._KWARGS_KEYS[kind][(n, k, 1536)]
+    assert gg._keyed_kwargs(kind, (n, k, 1539), 64, 0, {"out_dtype": torch.bfloat16}) == want
+
+
+@needs_gfx1250
+@pytest.mark.parametrize("kind, n, k", MUSE_MBS3, ids=["fwd_fc1", "dgrad_fc2"])
+def test_muse_mbs3_key_numeric(kind, n, k):
+    """64 experts at 1536 rows each on average, with an empty, a one-row and ragged experts: bit-identical to the
+    untuned path."""
+    G = 64
+    rows = [0, 1, 40, 255, 1543, 2 * 1536, 3 * 1536] + [1536] * (G - 8)
+    rows.append(G * 1536 - sum(rows))
+    args, kw = _operands(kind, n, k, rows)
+    assert gg._keyed_kwargs(kind, (n, k, 1536), G, 0, kw) == gg._KWARGS_KEYS[kind][(n, k, 1536)]
     got = _call_four_times(_PUBLIC[kind], *args, **kw)
     plain = _call_four_times(_PUBLIC[kind], *args, persist=0, **kw)
     torch.testing.assert_close(got, plain, rtol=0, atol=0)

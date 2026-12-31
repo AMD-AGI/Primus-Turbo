@@ -392,6 +392,8 @@ def test_dispatcher_key_tells_the_out_dtypes_apart():
 
 MUSE_WGRAD_OUTS = [(2 * FFN, LATENT), (LATENT, FFN)]  # fc1, fc2
 MUSE_WGRAD_KEYS = [(m, n, avg) for m, n in MUSE_WGRAD_OUTS for avg in (512, 1024, 2048, 4096, 8192)]
+# fc2 merged over two micro-batches at MBS 3
+MUSE_WGRAD_KEYS.append((LATENT, FFN, 3072))
 
 
 def test_muse_wgrad_keys_reach_accumulating_calls_only():
@@ -414,6 +416,23 @@ def test_muse_wgrad_key_is_bit_identical(out_m, out_n):
     old = _old_out((lens.numel(), out_m, out_n))
     keyed, untuned = old.clone(), old.clone()
     run = _vk().grouped_gemm_bf16_variable_k_flydsl_kernel
+    run(a, b, offs, masked_k=lens, out=keyed, accumulate=1)
+    run(a, b, offs, masked_k=lens, out=untuned, accumulate=1, group_m=16)
+    assert torch.equal(keyed, untuned)
+
+
+def test_muse_mbs3_merged_wgrad_fc2_key_is_bit_identical():
+    """fc2's wgrad merged over two micro-batches of 3 x 4096 tokens (3072 rows per expert) takes its own key."""
+    vk = _vk()
+    lens, offs = _routing(0, tokens=6 * TOKENS)
+    m = int(offs[-1])
+    assert vk._kwargs_key("vk_accum", (LATENT, FFN, m // NUM_EXPERTS)) == (LATENT, FFN, 3072)
+    g = torch.Generator(device="cuda").manual_seed(1)
+    a = torch.randn(m, LATENT, device="cuda", generator=g).to(torch.bfloat16)
+    b = torch.randn(m, FFN, device="cuda", generator=g).to(torch.bfloat16)
+    old = _old_out((NUM_EXPERTS, LATENT, FFN))
+    keyed, untuned = old.clone(), old.clone()
+    run = vk.grouped_gemm_bf16_variable_k_flydsl_kernel
     run(a, b, offs, masked_k=lens, out=keyed, accumulate=1)
     run(a, b, offs, masked_k=lens, out=untuned, accumulate=1, group_m=16)
     assert torch.equal(keyed, untuned)
