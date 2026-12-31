@@ -184,7 +184,7 @@ def _launch_dispatch_gemm_nt(
     arena_bytes = tile_geometry(tile_m, tile_n, tile_k, B_NN)[3]
     if DISPATCH_TDM:
         # the comm workgroups' TDM row buffers, one token row per warp, at the start of the same arena
-        arena_bytes = max(arena_bytes, block // WAVE * HIDDEN * (1 if MX else 2))
+        arena_bytes = max(arena_bytes, block // WAVE * (HIDDEN + HIDDEN // 32 if MX else 2 * HIDDEN))
     if arena_bytes > GFX1250_LDS_BYTES:
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
     num_experts_per_rank = NUM_EXPERTS // NUM_RANKS
@@ -311,6 +311,7 @@ def _launch_dispatch_gemm_nt(
                 scale_res=create_buffer_resource_from_addr(_addr(arg_x_scale)) if const_expr(MX) else None,
                 input_ptr=_addr(arg_x) if const_expr(DISPATCH_TDM) else None,
                 row_lds=fx.arith.ArithValue(lds_base(), signed=True) if const_expr(DISPATCH_TDM) else None,
+                scale_ptr=_addr(arg_x_scale) if const_expr(MX and DISPATCH_TDM) else None,
             )
             if const_expr(BALANCE):
                 # The first micro-batch of a weight generation pushes. Later ones keep the slots.
