@@ -32,7 +32,7 @@ literals below, as are the shapes the evidence requires: ``python -m primus_turb
 importing this module and holds the manifests and the entries of the Cells to them.
 """
 
-from primus_turbo.dispatch.attention.contracts import _attention
+from primus_turbo.pytorch.ops.attention.contracts import _attention
 
 FIELDS = ("b", "sq", "sk", "hq", "hk", "dqk", "dv")
 ENTRIES = ("fwd", "bwd")

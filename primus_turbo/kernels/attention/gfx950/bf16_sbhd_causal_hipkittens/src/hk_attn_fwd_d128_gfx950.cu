@@ -75,8 +75,8 @@
 
 #include <cassert>
 
-#include "kittens.cuh"
 #include "attention.h"
+#include "kittens.cuh"
 #include "tensor_gl.h"
 
 using namespace kittens;

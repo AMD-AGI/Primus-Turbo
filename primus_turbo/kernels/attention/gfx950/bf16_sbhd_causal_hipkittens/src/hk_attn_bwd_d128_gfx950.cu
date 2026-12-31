@@ -87,8 +87,8 @@
 
 #include <cassert>
 
-#include "kittens.cuh"
 #include "attention.h"
+#include "kittens.cuh"
 #include "tensor_gl.h"
 
 using namespace kittens;
@@ -3916,8 +3916,7 @@ static void launch_bwd(const HkTensorDesc &q, const HkTensorDesc &k, const HkTen
                        const HkTensorDesc &dk, const HkTensorDesc &dv, const HkTensorDesc &lse,
                        const HkTensorDesc &delta, const HkTensorDesc &lneg, const HkTensorDesc &wsk,
                        const HkTensorDesc &wsv, int Sq, int Skv, int B, int Hq, int Hkv,
-                       int window_left, float softmax_scale, int n_split_req,
-                       hipStream_t stream) {
+                       int window_left, float softmax_scale, int n_split_req, hipStream_t stream) {
     auto Qg  = make_gl_from_desc<_gl_QKVO>(q);
     auto Kg  = make_gl_from_desc<_gl_QKVO>(k);
     auto Vg  = make_gl_from_desc<_gl_QKVO>(v);
@@ -4049,10 +4048,12 @@ static void launch_bwd(const HkTensorDesc &q, const HkTensorDesc &k, const HkTen
     if (!vm_dl(vm)) {
         if (vm_pneg(vm))
             hk_attn_bwd_prep_ker<D, 1>
-                <<<dim3(prep_blocks, Hq, B), dim3(PREP_NUM_THREADS), 0, stream>>>(Og, dOg, Dg, Lg, Lng, Sq);
+                <<<dim3(prep_blocks, Hq, B), dim3(PREP_NUM_THREADS), 0, stream>>>(Og, dOg, Dg, Lg,
+                                                                                  Lng, Sq);
         else
             hk_attn_bwd_prep_ker<D, 0>
-                <<<dim3(prep_blocks, Hq, B), dim3(PREP_NUM_THREADS), 0, stream>>>(Og, dOg, Dg, Lg, Lng, Sq);
+                <<<dim3(prep_blocks, Hq, B), dim3(PREP_NUM_THREADS), 0, stream>>>(Og, dOg, Dg, Lg,
+                                                                                  Lng, Sq);
     }
 
     const int q_tiles = (Sq + DQ_Q_BLOCK - 1) / DQ_Q_BLOCK;
@@ -4070,7 +4071,7 @@ static void launch_bwd(const HkTensorDesc &q, const HkTensorDesc &k, const HkTen
         const int     ny_ = (q_tiles + RG_ - 1) / RG_;                                             \
         const dim3    g_  = (HPW) == 1 ? dim3(Hq, ny_, B) : dim3(Hq / (HPW), B, ny_);              \
         hk_attn_bwd_dq_ker<D, HPW, KVBW, PN, SWV, CSV, PKV, DLV>                                   \
-            <<<g_, dim3(DQ_NUM_THREADS), ((KVBW) == 64 ? dq_smem : dq_smem_w), stream>>>(                  \
+            <<<g_, dim3(DQ_NUM_THREADS), ((KVBW) == 64 ? dq_smem : dq_smem_w), stream>>>(          \
                 Qg, Kg, Vg, dOg, dQg, LgSel, Dg, Sq, Skv, Hq, Hkv, window_left, softmax_scale, Og, \
                 Lg);                                                                               \
     } while (0)
@@ -4141,16 +4142,16 @@ static void launch_bwd(const HkTensorDesc &q, const HkTensorDesc &k, const HkTen
         b11b ? dim3(Hkv, kv_blocks * n_split, B) : dim3(Hkv, B, kv_blocks * n_split);
     const dim3 dkdv_blk(DKDV_NUM_THREADS);
 #define HK_DKDV_LAUNCH_M(NS, VMV, GV, BV, BMV)                                                     \
-    hk_attn_bwd_dkdv_ker<D, NS, VMV, GV, BV, BMV>                                                  \
-        <<<dkdv_grid, dkdv_blk, dkdv_smem, stream>>>(Qg, Kg, Vg, dOg, WSKg, WSVg, LgSel, Dg, Sq, Skv, Hq,  \
-                                             Hkv, window_left, softmax_scale, kv_tiles_pad)
+    hk_attn_bwd_dkdv_ker<D, NS, VMV, GV, BV, BMV><<<dkdv_grid, dkdv_blk, dkdv_smem, stream>>>(     \
+        Qg, Kg, Vg, dOg, WSKg, WSVg, LgSel, Dg, Sq, Skv, Hq, Hkv, window_left, softmax_scale,      \
+        kv_tiles_pad)
 #define HK_DKDV_LAUNCH_B(NS, VMV, GV, BV) HK_DKDV_LAUNCH_M(NS, VMV, GV, BV, 1)
 // The D-chunk ladder, on the shipped rung only. QC 0 is HK_DKDV_LAUNCH_M(..., 15), i.e.
 // byte-identical to the un-chunked kernel, so the anchor block launches the same kernel.
 #define HK_DKDV_LAUNCH_Q(NS, VMV, GV, BV, BMV, QV)                                                 \
-    hk_attn_bwd_dkdv_ker<D, NS, VMV, GV, BV, BMV, QV>                                              \
-        <<<dkdv_grid, dkdv_blk, dkdv_smem, stream>>>(Qg, Kg, Vg, dOg, WSKg, WSVg, LgSel, Dg, Sq, Skv, Hq,  \
-                                             Hkv, window_left, softmax_scale, kv_tiles_pad)
+    hk_attn_bwd_dkdv_ker<D, NS, VMV, GV, BV, BMV, QV><<<dkdv_grid, dkdv_blk, dkdv_smem, stream>>>( \
+        Qg, Kg, Vg, dOg, WSKg, WSVg, LgSel, Dg, Sq, Skv, Hq, Hkv, window_left, softmax_scale,      \
+        kv_tiles_pad)
 #define HK_DKDV_LAUNCH_QC(NS, VMV, GV, BV)                                                         \
     do {                                                                                           \
         switch (d128_qc()) {                                                                       \

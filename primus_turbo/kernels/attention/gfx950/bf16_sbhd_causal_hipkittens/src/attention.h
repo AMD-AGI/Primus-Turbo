@@ -10,7 +10,6 @@
 
 #include <cstdint>
 
-
 namespace primus_turbo::hipkittens {
 
 // HipKittens flash attention, gfx950 (CDNA4).
@@ -44,13 +43,11 @@ void hk_attn_fwd_d128_blocks(int64_t *q_block, int64_t *kv_block);
 
 void hk_attn_fwd_d64(const HkTensorDesc &q, const HkTensorDesc &k, const HkTensorDesc &v,
                      const HkTensorDesc &o, const HkTensorDesc &lse, int Sq, int Skv, int B, int Hq,
-                     int Hkv, int window_left, float softmax_scale,
-                     hipStream_t stream);
+                     int Hkv, int window_left, float softmax_scale, hipStream_t stream);
 
 void hk_attn_fwd_d128(const HkTensorDesc &q, const HkTensorDesc &k, const HkTensorDesc &v,
                       const HkTensorDesc &o, const HkTensorDesc &lse, int Sq, int Skv, int B,
-                      int Hq, int Hkv, int window_left, float softmax_scale,
-                      hipStream_t stream);
+                      int Hq, int Hkv, int window_left, float softmax_scale, hipStream_t stream);
 
 // The backward runs three kernels with different tile shapes (prep, dq, dkdv) plus the fused
 // single-pass variant (left out of this Cell: upstream never dispatched it), so it reports seven

@@ -63,7 +63,7 @@ struct Plan {
 // The padding of the backward, which the forward uses as well, so that one rule decides
 // whether a shape fits: the lcm of every tile size the kernels step the sequences by.
 void aligns(int64_t d, int64_t *q_align, int64_t *kv_align) {
-    int64_t        fwd_q = 0, fwd_kv = 0;
+    int64_t         fwd_q = 0, fwd_kv = 0;
     hk::HkBwdBlocks b{};
     if (d == 64) {
         hk::hk_attn_fwd_d64_blocks(&fwd_q, &fwd_kv);
@@ -123,17 +123,18 @@ Plan backward_plan(int64_t sq, int64_t skv, int64_t b, int64_t hq, int64_t hkv, 
                    int64_t window_left) {
     int64_t q_align = 0, kv_align = 0;
     aligns(d, &q_align, &kv_align);
-    Plan plan{round_up(sq, q_align), round_up(skv, kv_align), 1};
-    const int args[6] = {static_cast<int>(sq), static_cast<int>(skv), static_cast<int>(b),
-                         static_cast<int>(hq), static_cast<int>(hkv), static_cast<int>(window_left)};
-    int n = d == 64 ? hk::hk_attn_bwd_d64_dkdv_head_split(args[0], args[1], args[2], args[3],
-                                                           args[4], args[5])
-                    : hk::hk_attn_bwd_d128_dkdv_head_split(args[0], args[1], args[2], args[3],
-                                                            args[4], args[5]);
+    Plan      plan{round_up(sq, q_align), round_up(skv, kv_align), 1};
+    const int args[6] = {static_cast<int>(sq),  static_cast<int>(skv),
+                         static_cast<int>(b),   static_cast<int>(hq),
+                         static_cast<int>(hkv), static_cast<int>(window_left)};
+    int       n = d == 64 ? hk::hk_attn_bwd_d64_dkdv_head_split(args[0], args[1], args[2], args[3],
+                                                                args[4], args[5])
+                          : hk::hk_attn_bwd_d128_dkdv_head_split(args[0], args[1], args[2], args[3],
+                                                                 args[4], args[5]);
     // The launcher has a case for these splits only; another one would run the one-way kernel
     // against a grid built for n ways.
-    const bool instantiated =
-        d == 64 ? (n == 1 || n == 2 || n == 4 || n == 8) : (n == 1 || n == 2 || n == 4 || n == 5 || n == 8);
+    const bool instantiated = d == 64 ? (n == 1 || n == 2 || n == 4 || n == 8)
+                                      : (n == 1 || n == 2 || n == 4 || n == 5 || n == 8);
     if (!instantiated) {
         n = 1;
     }
@@ -167,12 +168,12 @@ CELL_EXPORT int32_t hk_attn_fwd(int64_t *plan, const void *q, const void *k, con
     if (q == nullptr || k == nullptr || v == nullptr || o == nullptr || lse == nullptr) {
         return fail(BAD_ARGUMENT, error, error_size, "q, k, v, o and lse are device buffers");
     }
-    const int        sqp = static_cast<int>(p.sq_pad), skp = static_cast<int>(p.skv_pad);
-    const int        B = static_cast<int>(b), Hq = static_cast<int>(hq), Hkv = static_cast<int>(hkv);
-    const int        D = static_cast<int>(d);
+    const int sqp = static_cast<int>(p.sq_pad), skp = static_cast<int>(p.skv_pad);
+    const int B = static_cast<int>(b), Hq = static_cast<int>(hq), Hkv = static_cast<int>(hkv);
+    const int D = static_cast<int>(d);
     const hk::HkTensorDesc dq{q, sqp, B, Hq, D}, dk{k, skp, B, Hkv, D}, dv{v, skp, B, Hkv, D};
     const hk::HkTensorDesc dout{o, sqp, B, Hq, D}, dlse{lse, B, Hq, 1, sqp};
-    const auto s = static_cast<hipStream_t>(stream);
+    const auto             s = static_cast<hipStream_t>(stream);
     if (D == 64) {
         hk::hk_attn_fwd_d64(dq, dk, dv, dout, dlse, static_cast<int>(sq), static_cast<int>(skv), B,
                             Hq, Hkv, static_cast<int>(window_left),

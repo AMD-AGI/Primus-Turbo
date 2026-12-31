@@ -1180,7 +1180,7 @@ def test_a_contract_of_several_entries_holds_each_to_its_operands_and_keywords(t
     cell("no_scale", good.replace("def bwd(dy, x, y, *, scale, extra=0)", "def bwd(dy, x, y)"))
     cell("one_entry", good, entry="src/entry.py:fwd")
     errors = {e.split(":")[0].split("/")[-1]: e for e in kernels.check(tmp_path)}
-    says = "as dispatch/pair/contracts/pair.py says (more keywords of its own may follow)"
+    says = "as pytorch/ops/pair/contracts/pair.py says (more keywords of its own may follow)"
     assert errors.pop("renamed").endswith(f"entry fwd is fwd(x, *, scale) {says}, not fwd(z, *, scale)")
     assert errors.pop("no_scale").endswith(f"entry bwd is bwd(dy, x, y, *, scale) {says}, not bwd(dy, x, y)")
     assert "the entries are ['fwd', 'bwd']" in errors.pop("one_entry")
@@ -1206,7 +1206,7 @@ def test_the_words_of_a_contract_of_several_entries_are_per_entry(tmp_path, chan
     _contract(tmp_path, source.replace("ENTRIES = None\n", "") + "\n", operator="pair", name="pair")
     assert _cell.contract_constants(tmp_path, "pair", "pair") == (
         None,
-        f"dispatch/pair/contracts/pair.py: {error}",
+        f"pytorch/ops/pair/contracts/pair.py: {error}",
     )
 
 

@@ -21,7 +21,7 @@ edits nothing in this file.
 
 ## Contract
 
-The Cells implement [`dispatch/flex_attention/contracts/flex_attention.py`](../../dispatch/flex_attention/contracts/flex_attention.py):
+The Cells implement [`pytorch/ops/flex_attention/contracts/flex_attention.py`](../../pytorch/ops/flex_attention/contracts/flex_attention.py):
 dense calls, bf16 / fp16, operands stored `bshd` or `bhsd`. A call has three entries used together (the contract's
 `ENTRIES`): `prepare` makes the explicit mask context of a mask spec, which the caller keeps while it runs calls with
 it and releases by dropping it; `forward` writes `out` and `lse`, `backward` writes `dq`, `dk` and `dv`, all of them

@@ -27,7 +27,7 @@ nothing in this file.
 ## Contract
 
 A Cell implements one contract, a module of
-[`dispatch/attention/contracts/`](../../dispatch/attention/contracts/__init__.py), and names it with `harness`:
+[`pytorch/ops/attention/contracts/`](../../pytorch/ops/attention/contracts/__init__.py), and names it with `harness`:
 
 | Contract | Operands |
 |---|---|

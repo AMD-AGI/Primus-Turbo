@@ -8,8 +8,8 @@
 
 #include <cstdint>
 
-#include "kittens.cuh"
 #include "attention.h"
+#include "kittens.cuh"
 
 namespace primus_turbo::hipkittens {
 
