@@ -36,4 +36,5 @@ from .flex_attention_mods import (
     make_rel_bias_mods,
     make_softcap_score_mod,
 )
+from .sparse_mla_fp8_interface import quantize_sparse_mla_fp8, sparse_mla_fp8_fwd_func
 from .sparse_mla_interface import sparse_mla_func
