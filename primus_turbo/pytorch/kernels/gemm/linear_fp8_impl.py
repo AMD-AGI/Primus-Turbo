@@ -22,10 +22,11 @@ its casts nor its GEMM. Two choices follow from that:
 * The backward casts the input and the weight again, from the high-precision tensors it saves, rather than saving the
   FP8 operands: a kept operator is not run in the recompute, so no FP8 operand made by it would exist there.
 
-The backward GEMMs take the layouts ``gemm_fp8``'s tensorwise backward takes on the same device
+By default the backward GEMMs take the layouts ``gemm_fp8``'s tensorwise backward takes on the same device
 (``_deter_use_nt_layout_gemm_in_bwd``): NT input- and weight-gradient GEMMs against transposed FP8 operands where that
 helper asks for them, NN and TN otherwise. With the same scales the gradients are those of ``gemm_fp8`` followed by
-the bias.
+the bias. A caller can choose either layout itself (``grad_x_nt``, ``grad_w_nt``): the product is the same, but
+another layout is another kernel, which may round differently and take a different time.
 
 Its autograd formula is plain Python over the public ``quantize_fp8`` and the ``gemm_fp8_impl`` operator, so
 ``torch.compile`` traces the backward into the graph.
@@ -33,7 +34,7 @@ Its autograd formula is plain Python over the public ``quantize_fp8`` and the ``
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 
@@ -97,6 +98,23 @@ def linear_fp8_check(x, weight, bias, scales) -> None:
                     else type(s).__name__
                 )
             )
+
+
+def linear_fp8_backward_layouts(layouts: Optional[Sequence[str]]) -> Tuple[Optional[bool], Optional[bool]]:
+    """``backward_layouts`` of ``linear_fp8`` as the operator's ``(grad_x_nt, grad_w_nt)``; ``None``: this device's."""
+    if layouts is None:
+        return None, None
+    choices = ({"nn": False, "nt": True}, {"tn": False, "nt": True})
+    if (
+        isinstance(layouts, str)
+        or len(layouts) != 2
+        or any(layout not in c for layout, c in zip(layouts, choices))
+    ):
+        raise ValueError(
+            'linear_fp8: backward_layouts must be None or (input gradient: "nn" or "nt", weight gradient: "tn" or '
+            f'"nt"), got {layouts!r}'
+        )
+    return choices[0][layouts[0]], choices[1][layouts[1]]
 
 
 def linear_fp8_cast(
@@ -179,11 +197,14 @@ def linear_fp8_impl(
     bwd_dtype: torch.dtype,
     default_backend: int,
     plain_scaled_casts: bool,
+    grad_x_nt: Optional[bool],
+    grad_w_nt: Optional[bool],
 ) -> torch.Tensor:
     """``x @ weight.T + bias`` with tensorwise FP8 operands; the bias is added after the GEMM, in ``x``'s dtype.
 
     ``scale_x`` / ``scale_w``: cast with these scales instead of measuring the operand (``None``: dynamic).
-    ``scale_grad``, ``bwd_dtype`` and ``plain_scaled_casts`` are read by the backward only.
+    ``scale_grad``, ``bwd_dtype``, ``plain_scaled_casts`` and the backward GEMMs' layouts (``grad_x_nt``: NT or NN,
+    ``grad_w_nt``: NT or TN, ``None``: this device's) are read by the backward only.
     """
     return linear_fp8_forward(x, weight, bias, scale_x, scale_w, fwd_dtype, default_backend)
 
@@ -200,6 +221,8 @@ def _linear_fp8_impl_fake(
     bwd_dtype,
     default_backend,
     plain_scaled_casts,
+    grad_x_nt,
+    grad_w_nt,
 ):
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
@@ -208,16 +231,20 @@ def _setup_context(ctx, inputs, output):
     x, weight, bias, scale_x, scale_w, scale_grad = inputs[:6]
     ctx.save_for_backward(x, weight, scale_x, scale_w, scale_grad)
     ctx.bias_shape = None if bias is None else bias.shape
-    ctx.fwd_dtype, ctx.bwd_dtype, ctx.default_backend, ctx.plain_scaled_casts = inputs[6:]
+    ctx.fwd_dtype, ctx.bwd_dtype, ctx.default_backend, ctx.plain_scaled_casts = inputs[6:10]
+    ctx.grad_x_nt, ctx.grad_w_nt = inputs[10:]
 
 
 def _backward(ctx, grad):
-    """The input, weight and bias gradients, each only if autograd asks for it, in ``gemm_fp8``'s layouts for this
-    device (``linear_fp8_use_nt_layout_in_bwd``). The input and the weight are cast again, with the forward's scales."""
+    """The input, weight and bias gradients, each only if autograd asks for it, in the caller's layouts or
+    ``gemm_fp8``'s for this device (``linear_fp8_use_nt_layout_in_bwd``). The input and the weight are cast again, with
+    the forward's scales."""
     x, weight, scale_x, scale_w, scale_grad = ctx.saved_tensors
     need_x, need_weight, need_bias = ctx.needs_input_grad[:3]
     plain = ctx.plain_scaled_casts
-    nt = linear_fp8_use_nt_layout_in_bwd()
+    device_nt = linear_fp8_use_nt_layout_in_bwd()
+    grad_x_nt = device_nt if ctx.grad_x_nt is None else ctx.grad_x_nt
+    grad_w_nt = device_nt if ctx.grad_w_nt is None else ctx.grad_w_nt
     opts = dict(granularity=_TENSORWISE.value, default_backend=ctx.default_backend)
     grad_x = grad_w = grad_b = None
     if need_x or need_weight:
@@ -225,12 +252,14 @@ def _backward(ctx, grad):
     if need_x:
         w_fp8, w_scale_inv = linear_fp8_cast(weight, ctx.fwd_dtype, scale_w, plain)
         # NT: [M, N] @ ([K, N])^T; NN: [M, N] @ [N, K]
-        w_op = _transposed(w_fp8, plain) if nt else w_fp8
-        grad_x = gemm_fp8_impl(g_fp8, g_scale_inv, False, w_op, w_scale_inv, nt, x.dtype, False, **opts)
+        w_op = _transposed(w_fp8, plain) if grad_x_nt else w_fp8
+        grad_x = gemm_fp8_impl(
+            g_fp8, g_scale_inv, False, w_op, w_scale_inv, grad_x_nt, x.dtype, False, **opts
+        )
         grad_x = grad_x.reshape(x.shape)
     if need_weight:
         x_fp8, x_scale_inv = linear_fp8_cast(x, ctx.fwd_dtype, scale_x, plain)
-        if nt:
+        if grad_w_nt:
             # ([K, M] @ ([N, M])^T)^T
             grad_w = gemm_fp8_impl(
                 _transposed(x_fp8, plain),
@@ -249,7 +278,7 @@ def _backward(ctx, grad):
     if need_bias and ctx.bias_shape is not None:
         # reduced as autograd reduces the broadcast ``out + bias``
         grad_b = grad.sum_to_size(ctx.bias_shape)
-    return (grad_x, grad_w, grad_b) + (None,) * 7
+    return (grad_x, grad_w, grad_b) + (None,) * 9
 
 
 linear_fp8_impl.register_autograd(_backward, setup_context=_setup_context)

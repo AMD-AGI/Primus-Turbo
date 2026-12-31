@@ -7,7 +7,8 @@
 """linear_fp8: the tensorwise FP8 linear as one keepable operator.
 
 Checked against the same public calls made by hand (``quantize_fp8`` and the ``gemm_fp8_impl`` operator, bitwise), in
-both backward layouts (``gemm_fp8``'s NT and NN / TN, forced through its layout helper whatever the device); against
+both backward layouts (``gemm_fp8``'s NT and NN / TN, forced through its layout helper whatever the device) and in each
+combination a caller can ask for (``backward_layouts``); against
 ``gemm_fp8`` + bias under autograd (output and every gradient bitwise, both layouts); against a high-precision linear
 (close); with stored scales (equal to the dynamic ones: the dynamic result; others: the calls by hand) and plain-op
 backward casts; frozen inputs; ``torch.compile`` (one graph, bitwise equal to eager); the operator's fake; selective
@@ -87,8 +88,9 @@ def _cast(t, dtype, scale, plain=False):
 
 
 def _reference(x, w, b, grad, nt, fmt=Format.E4M3, scales=(None, None, None), plain=False):
-    """The linear by hand from the same public calls, in the NT or NN / TN backward layout: (out, grad_x, grad_w,
-    grad_b)."""
+    """The linear by hand from the same public calls, in the NT or NN / TN backward layout (``nt``: one bool, or one
+    each for the input and the weight gradient): (out, grad_x, grad_w, grad_b)."""
+    nt_x, nt_w = nt if isinstance(nt, tuple) else (nt, nt)
     fwd, bwd = (
         (float8_e4m3, float8_e5m2)
         if fmt == Format.HYBRID
@@ -108,13 +110,17 @@ def _reference(x, w, b, grad, nt, fmt=Format.E4M3, scales=(None, None, None), pl
     gq, gs = _cast(grad.contiguous(), bwd, sg, plain)
     wq, ws = _cast(w, fwd, sw, plain)
     xq, xs = _cast(x, fwd, sx, plain)
-    if nt:
+    if nt_x:
         gx = gemm_fp8_impl(gq, gs, False, wq.t().contiguous(), ws, True, x.dtype, False, **opts)
+    else:
+        gx = gemm_fp8_impl(gq, gs, False, wq, ws, False, x.dtype, False, **opts)
+    if nt_w:
         xt, gt = xq.t().contiguous(), gq.t().contiguous()
         gw = gemm_fp8_impl(xt, xs, False, gt, gs, True, x.dtype, True, **opts)
     else:
-        gx = gemm_fp8_impl(gq, gs, False, wq, ws, False, x.dtype, False, **opts)
         gw = gemm_fp8_impl(xq, xs, True, gq, gs, False, x.dtype, True, **opts)
+        # the same GEMM written as g^T @ x, as a linear of its own may call it
+        assert torch.equal(gw, gemm_fp8_impl(gq, gs, True, xq, xs, False, x.dtype, False, **opts))
     gb = None if b is None else grad.sum_to_size(b.shape)
     return out, gx.reshape(x.shape), gw, gb
 
@@ -155,6 +161,40 @@ def test_stored_scales_match_the_calls_by_hand(which, plain, nt_bwd):
     kw = dict(config=Float8QuantConfig(format=fmt), scales=scales, plain_scaled_casts=plain)
     got = _run(linear_fp8, x, w, b, grad, **kw)
     _equal(got, _reference(x, w, b, grad, nt_bwd, fmt, scales, plain))
+
+
+LAYOUTS = [("nn", "tn"), ("nn", "nt"), ("nt", "tn"), ("nt", "nt")]
+
+
+@pytest.mark.parametrize("layouts", LAYOUTS, ids="-".join)
+@pytest.mark.parametrize(
+    "which,plain", [("", False), ("xwg", False), ("xwg", True)], ids=["dynamic", "turbo_cast", "plain_cast"]
+)
+def test_backward_layouts_are_the_callers(layouts, which, plain, nt_bwd, monkeypatch):
+    """``backward_layouts`` picks the input- and the weight-gradient GEMM's layout, each on its own and whatever the
+    device's choice (``nt_bwd``): the GEMMs run in those layouts, and the gradients are bitwise those of the calls by
+    hand."""
+    import primus_turbo.pytorch.kernels.gemm.linear_fp8_impl as impl
+
+    fmt = Format.HYBRID
+    x, w, b, grad = _inputs()
+    scales = _stored_scales(x, w, grad, which, fmt)
+    nt = tuple(layout == "nt" for layout in layouts)
+    want = _reference(x, w, b, grad, nt, fmt, scales, plain)
+
+    seen = []
+    real = impl.gemm_fp8_impl
+
+    def spy(a, a_s, trans_a, b_, b_s, trans_b, *rest, **k):
+        seen.append((trans_a, trans_b))
+        return real(a, a_s, trans_a, b_, b_s, trans_b, *rest, **k)
+
+    monkeypatch.setattr(impl, "gemm_fp8_impl", spy)
+    kw = dict(config=Float8QuantConfig(format=fmt), scales=scales, plain_scaled_casts=plain)
+    got = _run(linear_fp8, x, w, b, grad, backward_layouts=layouts, **kw)
+    flags = {"nn": (False, False), "nt": (False, True), "tn": (True, False)}
+    assert seen == [(False, True), flags[layouts[0]], flags[layouts[1]]]
+    _equal(got, want)
 
 
 def _gemm_fp8_and_bias(x, w, b, config):
@@ -280,7 +320,8 @@ def test_operator_fake(x_shape, bias, scaled):
     the operator. Dynamic shapes are not checked here (``test_aot_dispatch_dynamic`` is left out)."""
     x, w, b, grad = _inputs(bias=bias, shape=x_shape)
     sx, sw, sg = _stored_scales(x, w, grad, "xwg" if scaled else "", Format.HYBRID)
-    args = (x, w, b, sx, sw, sg, float8_e4m3, float8_e5m2, BackendType.HIPBLASLT.value, False)
+    layouts = (True, False) if scaled else (None, None)
+    args = (x, w, b, sx, sw, sg, float8_e4m3, float8_e5m2, BackendType.HIPBLASLT.value, False, *layouts)
     torch.library.opcheck(
         torch.ops.primus_turbo.linear_fp8_impl.default,
         args,
@@ -290,7 +331,8 @@ def test_operator_fake(x_shape, bias, scaled):
 
 @pytest.mark.parametrize("scaled", [False, True], ids=["dynamic", "scaled"])
 @pytest.mark.parametrize("plain", [False, True], ids=["turbo_cast", "plain_cast"])
-def test_torch_compile_matches_eager(scaled, plain, nt_bwd):
+@pytest.mark.parametrize("layouts", [None, ("nt", "tn")], ids=["device_layouts", "nt-tn"])
+def test_torch_compile_matches_eager(scaled, plain, layouts, nt_bwd):
     """fullgraph compile, one graph; the output and the input and weight gradients bitwise equal to eager, the bias
     gradient (an Inductor reduction in the compiled backward) to rounding.
 
@@ -300,6 +342,7 @@ def test_torch_compile_matches_eager(scaled, plain, nt_bwd):
     x, w, b, grad = _inputs()
     scales = _stored_scales(x, w, grad, "xwg" if scaled else "", Format.HYBRID)
     kw = dict(config=Float8QuantConfig(format=Format.HYBRID), scales=scales, plain_scaled_casts=plain)
+    kw["backward_layouts"] = layouts
 
     def fn(x, w, b):
         return F.gelu(linear_fp8(x, w, b, **kw))
@@ -409,6 +452,9 @@ class _Sub(torch.Tensor):
         ("scale_cpu", "scale_grad must be None or a one-element float32"),
         ("scales_len", r"scales must be \(scale_x, scale_w, scale_grad\)"),
         ("subclass", "not a plain tensor"),
+        ("layouts_swapped", "backward_layouts must be None or"),
+        ("layouts_one", "backward_layouts must be None or"),
+        ("layouts_string", "backward_layouts must be None or"),
     ],
 )
 def test_refusals_raise_before_any_kernel(case, match, monkeypatch):
@@ -442,6 +488,12 @@ def test_refusals_raise_before_any_kernel(case, match, monkeypatch):
         kw["scales"] = (one, one)
     elif case == "subclass":
         w = w.as_subclass(_Sub)
+    elif case == "layouts_swapped":
+        kw["backward_layouts"] = ("tn", "nn")
+    elif case == "layouts_one":
+        kw["backward_layouts"] = ("nt",)
+    elif case == "layouts_string":
+        kw["backward_layouts"] = "nt"
     monkeypatch.setattr(impl, "gemm_fp8_impl", boom)
     monkeypatch.setattr(impl, "quantize_fp8", boom)
     with pytest.raises(ValueError, match=match):

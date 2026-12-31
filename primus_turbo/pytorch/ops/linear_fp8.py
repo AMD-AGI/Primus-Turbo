@@ -4,13 +4,14 @@
 # See LICENSE for license information.
 ###############################################################################
 
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Tuple
 
 import torch
 
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import Float8QuantConfig
 from primus_turbo.pytorch.kernels.gemm.linear_fp8_impl import (
+    linear_fp8_backward_layouts,
     linear_fp8_check,
     linear_fp8_impl,
 )
@@ -31,6 +32,7 @@ def linear_fp8(
     *,
     scales: Optional[Sequence[Optional[torch.Tensor]]] = None,
     plain_scaled_casts: bool = False,
+    backward_layouts: Optional[Tuple[str, str]] = None,
 ) -> torch.Tensor:
     """``x @ weight.T + bias`` with tensorwise FP8 GEMMs, as one operator whose output an activation-checkpoint
     policy can keep (``LINEAR_FP8_KEPT_OPS``).
@@ -59,12 +61,17 @@ def linear_fp8(
         plain_scaled_casts: write the backward's scaled casts (and the transposes of the NT layout) as plain tensor
             ops with the same bytes, which Inductor can fuse into the kernels that produce the operands under
             ``torch.compile``. The forward's casts run inside the operator and are not affected.
+        backward_layouts: the layouts of the input-gradient GEMM (``"nn"`` or ``"nt"``) and of the weight-gradient
+            GEMM (``"tn"`` or ``"nt"``), for a caller that has chosen its own, for example to keep the results or the
+            speed of an existing linear. NT runs against transposed FP8 operands. Layouts are different kernels: the
+            gradients may differ in rounding. None: ``gemm_fp8``'s layouts for this device.
 
     Returns:
         ``[..., N]`` in ``x``'s dtype.
 
-    The backward GEMMs take ``gemm_fp8``'s layouts for this device (NT against transposed FP8 operands, or NN and
-    TN); with the same scales the gradients are those of ``gemm_fp8`` followed by the bias.
+    Without ``backward_layouts``, the backward GEMMs take ``gemm_fp8``'s layouts for this device (NT against
+    transposed FP8 operands, or NN and TN); with the same scales the gradients are then those of ``gemm_fp8`` followed
+    by the bias.
     """
     if config is None:
         config = Float8QuantConfig()
@@ -78,6 +85,7 @@ def linear_fp8(
         raise ValueError(
             f"linear_fp8: scales must be (scale_x, scale_w, scale_grad), got {len(scales)} entries"
         )
+    grad_x_nt, grad_w_nt = linear_fp8_backward_layouts(backward_layouts)
     linear_fp8_check(x, weight, bias, scales)
     default_backend = (config.default_backend or BackendType.HIPBLASLT).value
     return linear_fp8_impl(
@@ -89,4 +97,6 @@ def linear_fp8(
         _get_fp8_dtype(config.format, False),
         default_backend,
         bool(plain_scaled_casts),
+        grad_x_nt,
+        grad_w_nt,
     )
