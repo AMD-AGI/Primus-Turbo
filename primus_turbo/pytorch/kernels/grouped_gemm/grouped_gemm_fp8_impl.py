@@ -1985,6 +1985,7 @@ def grouped_gemm_mxfp8_glu_gfx1250(
     intermediate=None,
     b_k_blocked=False,
     num_rows=None,
+    group_offs_out=None,
 ):
     """:func:`grouped_gemm_mxfp8_glu_impl` or, with ``intermediate``, :func:`grouped_gemm_mxfp8_dglu_impl` on
     gfx1250: the same call and results, the two quantized copies in the layouts the out recipes ask for. NT with
@@ -1994,7 +1995,8 @@ def grouped_gemm_mxfp8_glu_gfx1250(
     A plain function, in two phases: the grouped MX GEMM, then the GLU / dGLU fused with the dual quantization of
     its result (bf16 only between the two). Results may share an allocation (a copy's codes and scales).
     ``probs`` None: unit probs (the GLU unweighted, no routing-weight gradient, which comes back None); the row
-    count is then ``num_rows``.
+    count is then ``num_rows``. ``group_offs_out``: the tight offsets (``group_lens``' prefix sums, ``[G + 1]``)
+    when the caller has them, else computed here.
     """
     from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
         _gfx1250_mxfp8,
@@ -2006,8 +2008,10 @@ def grouped_gemm_mxfp8_glu_gfx1250(
     # GLU: the activation is fc2's K, which fc2's weight copies pad to 128 (grouped_mlp_fp8 refuses another I)
     assert not glu or (b.shape[1] // 2) % _MX_ROW_ALIGN == 0, "I must be a multiple of 128"
     quant_dtype = _get_fp8_dtype(config.format, glu)
-    offs = torch.zeros(group_lens.shape[0] + 1, device=a.device, dtype=torch.int64)
-    torch.cumsum(group_lens, 0, out=offs[1:])  # the tight offsets; group_offs: a's padded rows
+    offs = group_offs_out
+    if offs is None:
+        offs = torch.zeros(group_lens.shape[0] + 1, device=a.device, dtype=torch.int64)
+        torch.cumsum(group_lens, 0, out=offs[1:])  # the tight offsets; group_offs: a's padded rows
     out = grouped_gemm_fp8_direct(
         a,
         b,

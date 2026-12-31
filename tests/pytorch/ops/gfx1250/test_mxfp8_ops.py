@@ -361,6 +361,33 @@ def test_grouped_mlp_unit_probs(skew):
 
 
 @on_gfx1250
+@pytest.mark.parametrize("skew", [False, True])
+def test_grouped_mlp_reuses_group_offs(skew, monkeypatch):
+    """The fused GLU and dGLU take grouped_mlp_fp8's tight group_offs instead of a prefix sum of their own: y and
+    every gradient bit for bit as with the offsets recomputed there."""
+    x, w1, w2, probs, dy, lens = _mlp_data(TOY, skew)
+    offs = torch.cat([lens.new_zeros(1), lens.cumsum(0)])
+    glu = grouped_mlp_fp8_mod.grouped_gemm_mxfp8_glu_gfx1250
+    seen, runs = [], []
+
+    def reuse(*a, **k):
+        seen.append(k["group_offs_out"])
+        return glu(*a, **k)
+
+    for fn in (reuse, lambda *a, **k: glu(*a, **{**k, "group_offs_out": None})):
+        monkeypatch.setattr(grouped_mlp_fp8_mod, "grouped_gemm_mxfp8_glu_gfx1250", fn)
+        xl, w1l, w2l, pl = _leaves(x, w1, w2, probs)
+        y = grouped_mlp_fp8(
+            xl, w1l, w2l, lens, pl, offs, trans_w1=True, trans_w2=True, config=MX, activation="silu"
+        )
+        y.backward(dy)
+        runs.append((y.detach(), xl.grad, w1l.grad, w2l.grad, pl.grad))
+    assert len(seen) == 2 and all(o is offs for o in seen)  # the GLU, then the dGLU
+    for name, a, b in zip(("y", "dx", "dw1", "dw2", "dprobs"), *runs):
+        assert torch.equal(a, b), f"{name} differs with the offsets reused"
+
+
+@on_gfx1250
 @pytest.mark.parametrize(
     "shape, main_grad_dtype", _cases([torch.bfloat16, torch.float32], dsv3=(torch.float32,))
 )
