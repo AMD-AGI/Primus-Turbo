@@ -8,11 +8,11 @@
 
 Checked against the same public calls made by hand (``quantize_fp8`` and the ``gemm_fp8_impl`` operator, bitwise), in
 both backward layouts (``gemm_fp8``'s NT and NN / TN, forced through its layout helper whatever the device) and in each
-combination a caller can ask for (``backward_layouts``); against
-``gemm_fp8`` + bias under autograd (output and every gradient bitwise, both layouts); against a high-precision linear
-(close); with stored scales (equal to the dynamic ones: the dynamic result; others: the calls by hand) and plain-op
-backward casts; frozen inputs; ``torch.compile`` (one graph, bitwise equal to eager); the operator's fake; selective
-activation checkpointing, eager and around a compiled call; and the input checks.
+combination a caller can ask for (``backward_layouts``); against ``gemm_fp8`` + bias under autograd (output and every
+gradient bitwise, both layouts); against a high-precision linear (close); with stored scales (equal to the dynamic
+ones: the dynamic result; others: the calls by hand) and plain-op backward casts; frozen inputs; ``torch.compile`` (one
+graph, bitwise equal to eager, and its cache keeps the default layouts of different devices apart); the operator's fake;
+selective activation checkpointing, eager and around a compiled call; and the input checks.
 """
 
 import importlib
@@ -21,6 +21,7 @@ import pytest
 import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.core.low_precision import (
@@ -320,7 +321,7 @@ def test_operator_fake(x_shape, bias, scaled):
     the operator. Dynamic shapes are not checked here (``test_aot_dispatch_dynamic`` is left out)."""
     x, w, b, grad = _inputs(bias=bias, shape=x_shape)
     sx, sw, sg = _stored_scales(x, w, grad, "xwg" if scaled else "", Format.HYBRID)
-    layouts = (True, False) if scaled else (None, None)
+    layouts = (True, False) if scaled else (False, True)
     args = (x, w, b, sx, sw, sg, float8_e4m3, float8_e5m2, BackendType.HIPBLASLT.value, False, *layouts)
     torch.library.opcheck(
         torch.ops.primus_turbo.linear_fp8_impl.default,
@@ -357,6 +358,40 @@ def test_torch_compile_matches_eager(scaled, plain, layouts, nt_bwd):
     for e, c in zip(eager[:3], compiled[:3]):
         assert torch.equal(e, c)
     torch.testing.assert_close(compiled[3], eager[3], rtol=1e-2, atol=1e-2)
+
+
+class _GemmLayouts(TorchDispatchMode):
+    """Records the layout of every FP8 GEMM that runs, eager or called by a compiled graph."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.name() == "primus_turbo::gemm_fp8_impl":
+            self.seen.append(("T" if args[2] else "N") + ("T" if args[5] else "N"))
+        return func(*args, **(kwargs or {}))
+
+
+def test_compile_cache_does_not_mix_the_default_layouts(monkeypatch, tmp_path):
+    """The default layouts are arguments of the operator: a graph compiled under one device's default, cached on disk
+    with its backward, is not reused under the other's. Checked on the layouts that run, since on some devices both
+    give the same bits."""
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    x, w, b, grad = _inputs()
+
+    def fn(x, w, b):
+        return F.gelu(linear_fp8(x, w, b))
+
+    for nt in (True, False):
+        monkeypatch.setattr(
+            _gemm_fp8_module, "_deter_use_nt_layout_gemm_in_bwd", lambda trans_a, trans_b, nt=nt: nt
+        )
+        torch._dynamo.reset()
+        out = torch.compile(fn, fullgraph=True)(x, w, b)
+        with _GemmLayouts() as gemms:
+            out.backward(grad)
+        assert sorted(gemms.seen) == (["NT", "NT"] if nt else ["NN", "TN"])
 
 
 def _forward_gemms(monkeypatch):

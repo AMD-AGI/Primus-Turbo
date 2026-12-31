@@ -85,8 +85,8 @@ def linear_fp8(
         raise ValueError(
             f"linear_fp8: scales must be (scale_x, scale_w, scale_grad), got {len(scales)} entries"
         )
-    grad_x_nt, grad_w_nt = linear_fp8_backward_layouts(backward_layouts)
     linear_fp8_check(x, weight, bias, scales)
+    grad_x_nt, grad_w_nt = linear_fp8_backward_layouts(backward_layouts)
     default_backend = (config.default_backend or BackendType.HIPBLASLT).value
     return linear_fp8_impl(
         x,
