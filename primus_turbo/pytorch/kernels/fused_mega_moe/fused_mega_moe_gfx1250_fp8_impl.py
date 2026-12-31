@@ -224,11 +224,6 @@ def stage2_backward(grad_y, l1, dispatch_weights, w2, handle, act_col, activatio
     return (gr, sgr), (gc, sgc), grad_gate, (_wgrad((dc, sdc), act_col, handle, dw2_out) if dw2 else None)
 
 
-def _ones(rows: int, like: torch.Tensor) -> torch.Tensor:
-    """Unit routing weights of the pool rows: the post-norm stage2's GLU runs unweighted."""
-    return torch.ones(rows, dtype=torch.float32, device=like.device)
-
-
 def stage2_post_norm_forward(
     l1, w2, handle, topk_idx, dispatch_weights, norm_weight, eps, activation, save_bwd=True
 ):
@@ -241,7 +236,7 @@ def stage2_post_norm_forward(
     handle = DispatchHandle(*handle)
     ar, sar, ac, sac, *_ = Q.grouped_glu_quant_mxfp8(
         l1,
-        _ones(l1.shape[0], l1),
+        None,
         handle.num_tokens_per_expert,
         handle.num_tokens_per_expert_prefix,
         layout=_LAYOUT,
@@ -291,7 +286,7 @@ def stage2_post_norm_backward(
     _, gr, sgr, gc, sgc, *_ = Q.grouped_dglu_quant_mxfp8(
         _grouped(dr, sdr, W2t, sW2t, handle),
         l1,
-        _ones(l1.shape[0], l1),
+        None,
         counts,
         prefix,
         layout=_LAYOUT,

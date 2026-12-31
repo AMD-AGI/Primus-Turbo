@@ -1984,6 +1984,7 @@ def grouped_gemm_mxfp8_glu_gfx1250(
     clamp_limit,
     intermediate=None,
     b_k_blocked=False,
+    num_rows=None,
 ):
     """:func:`grouped_gemm_mxfp8_glu_impl` or, with ``intermediate``, :func:`grouped_gemm_mxfp8_dglu_impl` on
     gfx1250: the same call and results, the two quantized copies in the layouts the out recipes ask for. NT with
@@ -1992,6 +1993,8 @@ def grouped_gemm_mxfp8_glu_gfx1250(
 
     A plain function, in two phases: the grouped MX GEMM, then the GLU / dGLU fused with the dual quantization of
     its result (bf16 only between the two). Results may share an allocation (a copy's codes and scales).
+    ``probs`` None: unit probs (the GLU unweighted, no routing-weight gradient, which comes back None); the row
+    count is then ``num_rows``.
     """
     from primus_turbo.pytorch.kernels.quantization.quantization_impl import (
         _gfx1250_mxfp8,
@@ -2019,9 +2022,9 @@ def grouped_gemm_mxfp8_glu_gfx1250(
         num_cu,
         BackendType.FLYDSL.value,
         group_offs_out=offs,
-    )[: probs.shape[0]]
+    )[: probs.shape[0] if probs is not None else num_rows]
     Q, layout = _gfx1250_mxfp8(out, quant_dtype, out_row_scaling_recipe, out_col_scaling_recipe)
-    args = (probs.float(), group_lens, offs, activation, clamp_limit)
+    args = (None if probs is None else probs.float(), group_lens, offs, activation, clamp_limit)
     if glu:
         return (out, *Q.grouped_glu_quant_mxfp8(out, *args, out_dtype=quant_dtype, layout=layout)[:4])
     return Q.grouped_dglu_quant_mxfp8(out, intermediate, *args, out_dtype=quant_dtype, layout=layout)[:5]

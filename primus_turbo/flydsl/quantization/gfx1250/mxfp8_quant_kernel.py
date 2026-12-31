@@ -309,6 +309,7 @@ def _launch(
     LAY: Constexpr[int],
     ALPHA: Constexpr[float],
     OFFSET: Constexpr[float],
+    NOPROB: Constexpr[int],
 ):
     NKT = (K + BK - 1) // BK
     # A TDM load addresses whole BK-column tile rows (its inner extent bounds the data, not the addressing): in a
@@ -458,7 +459,10 @@ def _launch(
                     q = t + I32(i * NT)
                     r, c8 = q // I32(16), (q % I32(16)) * I32(8)
                     off = base + r * I32(PITCH) + c8 * I32(2)
-                    prob = fx.Float32(buffer_load(rp, in0 + r, vec_width=1, dtype=T.f32))
+                    if const_expr(NOPROB):  # unit probs: the GLU unweighted, no grad_probs
+                        prob = fx.Float32(1.0)
+                    else:
+                        prob = fx.Float32(buffer_load(rp, in0 + r, vec_width=1, dtype=T.f32))
                     gv, uv = [
                         Vec(_lds_v4(off + I32(w * TILE))).bitcast(fx.BFloat16).to(fx.Float32)
                         for w in range(2)
@@ -469,9 +473,10 @@ def _launch(
                         dv = Vec(_lds_v4(off + I32(2 * TILE))).bitcast(fx.BFloat16).to(fx.Float32)
                         dg, du, gsum = _dact8(dv, gv, uv, prob, ACT, CLAMP, ALPHA, OFFSET)
                         res = [_bf8(dg), _bf8(du)]
-                        # lane 15 of each 16-lane row: the row's sum over the tile
-                        gsum = _row16_sum_f32(gsum)
-                        buffer_store(gsum, gpr, in0 + r, mask=(r < nreal) & (q % I32(16) == I32(15)))
+                        if const_expr(not NOPROB):
+                            # lane 15 of each 16-lane row: the row's sum over the tile
+                            gsum = _row16_sum_f32(gsum)
+                            buffer_store(gsum, gpr, in0 + r, mask=(r < nreal) & (q % I32(16) == I32(15)))
                     for w in range_constexpr(len(res)):
                         _lds_st(off + I32(w * TILE), res[w], 16)
                         if const_expr(DBG):
@@ -689,7 +694,8 @@ def _run(
         )
     G, zprob = 0 if go is None else go.shape[0] - 1, int(prod == P_GATHER and p is not None)
     glu = (float(alpha), float(offset))
-    tail = (k, prod, out, b2d, G, act, float(clamp or 0.0), int(dbg is not None), zprob, lay, *glu)
+    noprob = int(prod in (P_GLU, P_DGLU) and p is None)
+    tail = (k, prod, out, b2d, G, act, float(clamp or 0.0), int(dbg is not None), zprob, lay, *glu, noprob)
     dev = torch.cuda.current_device()
     # one device (the outputs are on x's), so the compiling call and the later ones launch on the same stream
     for a in (x, x2, go, p, gp, dbg):
@@ -917,7 +923,7 @@ def _glu_args(l1, M, I, probs, vals, width, activation, clamp_limit, alpha, glu_
         raise ValueError(
             f"mxfp8_quant_gfx1250: l1 must be [M, 2I] with I % 128 == 0, got {tuple(l1.shape)}, I = {I}"
         )
-    if tuple(probs.shape) != (M,) or probs.dtype != torch.float32:
+    if probs is not None and (tuple(probs.shape) != (M,) or probs.dtype != torch.float32):
         raise ValueError(
             f"mxfp8_quant_gfx1250: probs must be fp32 [{M}], got {probs.dtype} {tuple(probs.shape)}"
         )
@@ -937,7 +943,8 @@ def _glu_args(l1, M, I, probs, vals, width, activation, clamp_limit, alpha, glu_
         )
     if alpha != 1.0 and act != "silu":
         raise ValueError(f"mxfp8_quant_gfx1250: alpha scales the silu gate's sigmoid only, got {act!r}")
-    return dict(p=probs.contiguous(), dbg=vals, act=act, clamp=clamp, alpha=alpha, offset=glu_offset)
+    p = None if probs is None else probs.contiguous()
+    return dict(p=p, dbg=vals, act=act, clamp=clamp, alpha=alpha, offset=glu_offset)
 
 
 def grouped_glu_quant_mxfp8(
@@ -955,7 +962,7 @@ def grouped_glu_quant_mxfp8(
     glu_offset=0.0,
 ):
     """GLU forward + MoE dual cast: act = bf16(f(min(gate, L)) * (clamp(up, -L, L) + glu_offset) * probs[row])
-    from l1 [M, 2I] bf16 (gate | up, Turbo's fc1 layout; I % 128 == 0; probs [M] fp32), quantized as
+    from l1 [M, 2I] bf16 (gate | up, Turbo's fc1 layout; I % 128 == 0; probs [M] fp32, None: unit probs), quantized as
     ``grouped_quant_mxfp8`` would quantize it (the 8-tuple, act [M, I]). ``cols`` False leaves the column copy out
     (None). ``act_out`` [M, I] bf16: also receives act (the tests check the quantization against it).
     ``alpha`` (> 0, silu only): f(g) = g * sigmoid(alpha * g); with ``glu_offset`` (>= 0) this is Megatron's
@@ -983,12 +990,14 @@ def grouped_dglu_quant_mxfp8(
     """GLU backward + MoE dual cast: from grad_act [M, I] bf16 (the fc2 dgrad; I % 128 == 0), l1 [M, 2I] and
     probs [M]: grad_l1 = [dgate | dup] [M, 2I] (bf16, then quantized like ``grouped_quant_mxfp8``; the column
     copy [2I, Mp]) and grad_probs [M] fp32 = sum_j grad_act * f(gate) * (up + glu_offset) (per-128-column
-    partials, summed in a fixed order). Returns (grad_probs, *the 8-tuple). ``grad_out`` [M, 2I] bf16: also
+    partials, summed in a fixed order; None with probs None, unit probs). Returns (grad_probs, *the 8-tuple). ``grad_out`` [M, 2I] bf16: also
     receives grad_l1 (the tests check the quantization against it). ``alpha`` and ``glu_offset`` as in
     ``grouped_glu_quant_mxfp8``."""
     grad_act, l1 = _check(grad_act, out_dtype, (2,)), _check(l1, out_dtype, (2,))
     M, I = grad_act.shape
     kw = _glu_args(l1, M, I, probs, grad_out, 2 * I, activation, clamp_limit, alpha, glu_offset)
+    if probs is None:  # unit probs: no grad_probs
+        return (None, *_grouped(P_DGLU, grad_act, group_lens, group_offs, I, M, layout, x2=l1, **kw))
     part = torch.zeros(I // BK, M, dtype=torch.float32, device=l1.device)
     out = _grouped(P_DGLU, grad_act, group_lens, group_offs, I, M, layout, x2=l1, gp=part, **kw)
     return (part.sum(0), *out)

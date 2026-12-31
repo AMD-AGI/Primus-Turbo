@@ -333,6 +333,21 @@ def test_dglu(case, I, act, clamp, alpha, offset):
 
 
 @gpu
+@pytest.mark.parametrize("case,I,act,clamp,alpha,offset", GLU_CASES[:3])
+def test_unit_probs(case, I, act, clamp, alpha, offset):
+    """probs None (unit probs) gives the GLU / dGLU copies bit for bit as probs of ones, and no grad_probs."""
+    lens, lens_d, offs, l1, dact, probs = _glu_inputs(case, I, I + 2)
+    glu = dict(alpha=alpha, glu_offset=offset)
+    ones = torch.ones_like(probs)
+    got = Q.grouped_glu_quant_mxfp8(l1, None, lens_d, offs, act, clamp, layout=OPND, **glu)
+    _same(got, Q.grouped_glu_quant_mxfp8(l1, ones, lens_d, offs, act, clamp, layout=OPND, **glu), OPND, "glu")
+    gp, *got = Q.grouped_dglu_quant_mxfp8(dact, l1, None, lens_d, offs, act, clamp, layout=OPND, **glu)
+    _, *ref = Q.grouped_dglu_quant_mxfp8(dact, l1, ones, lens_d, offs, act, clamp, layout=OPND, **glu)
+    assert gp is None
+    _same(got, ref, OPND, "dglu")
+
+
+@gpu
 def test_glu_alpha_offset_rejected():
     """alpha is the silu gate's (a positive finite number) and the offset is finite and not negative (the zero
     padding rows would become -0): anything else raises before a kernel is built."""

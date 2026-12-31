@@ -344,6 +344,23 @@ def test_grouped_mlp(shape, skew):
 
 
 @on_gfx1250
+@pytest.mark.parametrize("skew", [False, True])
+def test_grouped_mlp_unit_probs(skew):
+    """probs=None (unit probs: the GLU unweighted, no routing-weight gradient) gives y and every weight / input
+    gradient bit for bit as probs of ones."""
+    x, w1, w2, probs, dy, lens = _mlp_data(TOY, skew)
+    ones = torch.ones_like(probs).requires_grad_()
+    runs = []
+    for p in (ones, None):
+        xl, w1l, w2l = _leaves(x, w1, w2)
+        y = _mlp(xl, w1l, w2l, lens, p)
+        y.backward(dy)
+        runs.append((y.detach(), xl.grad, w1l.grad, w2l.grad))
+    for name, a, b in zip(("y", "dx", "dw1", "dw2"), *runs):
+        assert torch.equal(a, b), f"{name} differs with probs=None"
+
+
+@on_gfx1250
 @pytest.mark.parametrize(
     "shape, main_grad_dtype", _cases([torch.bfloat16, torch.float32], dsv3=(torch.float32,))
 )
