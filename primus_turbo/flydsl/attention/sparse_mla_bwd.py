@@ -2630,6 +2630,52 @@ def sparse_mla_bwd_flydsl(q, kv, o, do, topk_indices, lse, attn_sink=None, kv_lo
                     use_fused=(int(topk) <= 1024 or int(num_kv) <= 40960),
                 )
 
+    if (
+        int(num_heads) == 128
+        and q.dtype == torch.bfloat16
+        and kv.dtype == torch.bfloat16
+        and num_kv * d_qk * 2 < (1 << 32) - d_qk * 2
+    ):
+        from primus_turbo.flydsl.attention import sparse_mla_bwd_h128, sparse_mla_bwd_v2
+
+        if sparse_mla_bwd_v2.supports_v2_flydsl():
+            if is_cr0 and int(total_tokens) >= 4096:
+                return sparse_mla_bwd_h128.sparse_mla_bwd_h128_swa(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                )
+            if is_cr128 and int(total_tokens) >= 6144:
+                return sparse_mla_bwd_h128.sparse_mla_bwd_h128_cr128(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                )
+            if int(topk) > 256 and int(topk) % 64 == 0:
+                return sparse_mla_bwd_h128.sparse_mla_bwd_h128_split(
+                    q,
+                    kv,
+                    o,
+                    do,
+                    topk_indices,
+                    lse,
+                    attn_sink=attn_sink,
+                    kv_lora_rank=D,
+                    scale=scale,
+                )
+
     # The CSR build is kept sequential (overlapping it on a side stream contends with the
     # compute kernels; the memory-bound sort + stream setup dominates the short flash path).
 
