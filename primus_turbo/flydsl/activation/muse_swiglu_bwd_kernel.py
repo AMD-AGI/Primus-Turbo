@@ -11,7 +11,7 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""FlyDSL backward of Muse Spark's expert SwiGLU ``silu(a) * b`` (x = [a | b], bf16) on gfx1250, as eager autograd
+"""FlyDSL backward of Muse Spark's expert SwiGLU ``silu(a) * b`` (x = [a | b], bf16) on gfx950 and gfx1250, as eager autograd
 computes it in bf16: d_a = round(round(g * b) * sigmoid(a) * (1 + a * (1 - sigmoid(a)))), d_b = round(g * round(
 silu(a))). One workgroup per row; every lane moves 16-byte vectors. Inductor fuses the same backward into one
 pointwise kernel that reaches about a third of the bandwidth on gfx1250 at the expert shapes.
@@ -28,25 +28,24 @@ from primus_turbo.flydsl.utils.buffer_ops import (
     buffer_store,
     create_buffer_resource,
 )
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 
-LANES, VEC = 32, 8
-
-
-WAVES = 4
+VEC = 8
+_THREADS = 128  # 4 waves of 32 lanes on gfx1250, 2 of 64 on gfx950
 
 
 def muse_swiglu_bwd_supported(x: torch.Tensor) -> bool:
     """Whether the kernel takes x = [a | b] (bf16 on CUDA, a half width that whole vectors of every lane cover)."""
     return (
         x.is_cuda
+        and (is_gfx950() or is_gfx1250())
         and x.dtype == torch.bfloat16
         and x.shape[-1] % 2 == 0
-        and (x.shape[-1] // 2) % (LANES * WAVES * VEC) == 0
+        and (x.shape[-1] // 2) % (_THREADS * VEC) == 0
     )
 
 
-def _make_swiglu_bwd(inter, waves):
-    threads = LANES * waves
+def _make_swiglu_bwd(inter, threads):
     nv = inter // (threads * VEC)
 
     @flyc.kernel(name="muse_swiglu_bwd", known_block_size=[threads, 1, 1])
@@ -82,14 +81,14 @@ def _make_swiglu_bwd(inter, waves):
 
 @flyc.jit
 def _launch_swiglu_bwd(
-    X, G, DX, rows: fx.Int32, inter: fx.Constexpr[int], waves: fx.Constexpr[int], stream: fx.Stream
+    X, G, DX, rows: fx.Int32, inter: fx.Constexpr[int], threads: fx.Constexpr[int], stream: fx.Stream
 ):
-    _make_swiglu_bwd(inter, waves)(X, G, DX).launch(
-        grid=(rows, 1, 1), block=(LANES * waves, 1, 1), stream=stream
+    _make_swiglu_bwd(inter, threads)(X, G, DX).launch(
+        grid=(rows, 1, 1), block=(threads, 1, 1), stream=stream
     )
 
 
-def muse_swiglu_bwd(x, g, waves=WAVES):
+def muse_swiglu_bwd(x, g, threads=_THREADS):
     """dx of ``silu(a) * b`` for x = [a | b] (rows, 2I) and its output gradient g (rows, I). The caller checks
     :func:`muse_swiglu_bwd_supported`."""
     inter = x.shape[-1] // 2
@@ -97,7 +96,7 @@ def muse_swiglu_bwd(x, g, waves=WAVES):
     dx = torch.empty_like(x2)
     if x2.shape[0]:
         run_launcher(
-            _launch_swiglu_bwd, x2, g2, dx, x2.shape[0], inter, waves, torch.cuda.current_stream(x.device)
+            _launch_swiglu_bwd, x2, g2, dx, x2.shape[0], inter, threads, torch.cuda.current_stream(x.device)
         )
     return dx.view(x.shape)
 

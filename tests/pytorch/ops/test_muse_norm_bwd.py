@@ -4,19 +4,19 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The FlyDSL backward of Muse Spark's centered norm and gated residual regions (gfx1250) against the eager formulas
+"""The FlyDSL backward of Muse Spark's centered norm and gated residual regions (gfx950, gfx1250) against the eager formulas
 of Primus's ``compiled_norms`` (fp32 math, the same roundings): the input gradients within one bf16 rounding step,
 the weight gradients added into an fp32 ``main_grad`` that already holds a value."""
 
 import pytest
 import torch
 
-from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 
 pytestmark = pytest.mark.gfx1250
 
-if not is_gfx1250():
-    pytest.skip("gfx1250 kernels", allow_module_level=True)
+if not (is_gfx950() or is_gfx1250()):
+    pytest.skip("gfx950 / gfx1250 kernels", allow_module_level=True)
 
 from primus_turbo.flydsl.normalization.muse_norm_bwd_kernel import (  # noqa: E402
     muse_centered_norm_bwd_accum,

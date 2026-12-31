@@ -11,16 +11,17 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""FlyDSL backward of Muse Spark's compiled norm regions on gfx1250, with the norm weights' and residual gates'
-gradients added into their ``main_grad`` (Primus ``muse_spark_norm_wgrad_accum``): the math and roundings of
+"""FlyDSL backward of Muse Spark's compiled norm regions on gfx950 and gfx1250, with the norm weights' and residual
+gates' gradients added into their ``main_grad`` (Primus ``muse_spark_norm_wgrad_accum``): the math and roundings of
 Primus's ``compiled_norms.centered_norm_bwd_accum_math`` / ``gated_residual_bwd_accum_math``.
 
-One workgroup (``waves`` waves of 32 lanes) owns ``rows`` consecutive rows; a lane holds 8-element vectors of a row.
-The two row reductions (the norm's statistics, then its gradient) are a wave shuffle tree plus an LDS exchange across
-the waves, double-buffered by row parity. The row loop is unrolled and every row's loads are issued one row ahead,
-under the previous row's reductions. Each workgroup writes its weight-gradient column sums as fp32 partial rows; a
-second launch (Triton) reduces them, finishes the gate's gradient and adds the gradients, rounded to the parameter's
-dtype, into ``main_grad``. The column sums run in a fixed order: deterministic, last bits differ from Inductor's.
+One workgroup (``waves`` waves; 32 lanes each on gfx1250, 64 on gfx950) owns ``rows`` consecutive rows; a lane holds
+8-element vectors of a row. The two row reductions (the norm's statistics, then its gradient) are a wave shuffle tree
+plus an LDS exchange across the waves, double-buffered by row parity. The row loop is unrolled and every row's loads
+are issued one row ahead, under the previous row's reductions. Each workgroup writes its weight-gradient column sums
+as fp32 partial rows; a second launch (Triton) reduces them, finishes the gate's gradient and adds the gradients,
+rounded to the parameter's dtype, into ``main_grad``. The column sums run in a fixed order: deterministic, last bits
+differ from Inductor's.
 """
 
 import flydsl.compiler as flyc
@@ -40,38 +41,46 @@ from primus_turbo.flydsl.utils.buffer_ops import (
     buffer_store,
     create_buffer_resource,
 )
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 
-LANES, VEC, WAVES = 32, 8, 8
+VEC = 8
+CENTERED_ROWS, GATED_ROWS = 8, 16
+# lanes per wave -> (centered, gated) waves per workgroup
+_WAVES = {32: (8, 16), 64: (4, 8)}
 
 
-CENTERED_ROWS, CENTERED_WAVES = 8, 8
-GATED_ROWS, GATED_WAVES = 16, 16
+def _lanes() -> int:
+    """Lanes of a wave on the current GPU: 32 on gfx1250, 64 on gfx950."""
+    return 32 if is_gfx1250() else 64
 
 
 def muse_norm_bwd_supported(x: torch.Tensor) -> bool:
     """Whether both backward kernels take rows of ``x``: bf16 on CUDA, a width that whole 8-element vectors of every
     lane cover, a row count both workgroup sizes divide."""
-    if not (x.is_cuda and x.dtype == torch.bfloat16 and x.dim() >= 1):
+    if not (x.is_cuda and x.dtype == torch.bfloat16 and x.dim() >= 1 and (is_gfx950() or is_gfx1250())):
         return False
+    lanes = _lanes()
     h = x.shape[-1]
     rows = x.numel() // max(h, 1)
     return (
-        h % (LANES * max(CENTERED_WAVES, GATED_WAVES) * VEC) == 0
+        h % (lanes * max(_WAVES[lanes]) * VEC) == 0
         and rows % CENTERED_ROWS == 0
         and rows % GATED_ROWS == 0
     )
 
 
-def _wave_sum(vs):
+def _wave_sum(vs, lanes):
     s = ArithValue(_vector.reduction(fx.T.f32, _vector.CombiningKind.ADD, vs[0]))
     for v in vs[1:]:
         s = s.addf(ArithValue(_vector.reduction(fx.T.f32, _vector.CombiningKind.ADD, v)))
-    for o in (1, 2, 4, 8, 16):
-        s = s.addf(ArithValue(s.shuffle_xor(o, LANES)))
+    o = 1
+    while o < lanes:
+        s = s.addf(ArithValue(s.shuffle_xor(o, lanes)))
+        o *= 2
     return s
 
 
-def _block_sum(red, slot, wave, val, waves=WAVES):
+def _block_sum(red, slot, wave, val, waves):
     """The workgroup's sum of every wave's ``val`` (each wave's lanes hold the same value): one barrier.
     ``slot`` alternates so the next row's exchange cannot overwrite values still being read."""
     p = fx.add_offset(red.ptr, fx.make_int_tuple(fx.Int32(slot * waves) + wave))
@@ -85,8 +94,8 @@ def _block_sum(red, slot, wave, val, waves=WAVES):
     return s.ir_value() if hasattr(s, "ir_value") else s
 
 
-def _make_centered_bwd(h, eps, rows, waves):
-    threads = LANES * waves
+def _make_centered_bwd(h, eps, rows, waves, lanes):
+    threads = lanes * waves
     nv = h // (threads * VEC)
 
     @flyc.kernel(name="muse_centered_norm_bwd", known_block_size=[threads, 1, 1])
@@ -100,12 +109,12 @@ def _make_centered_bwd(h, eps, rows, waves):
         bf16, f32 = fx.T.bf16, fx.T.f32
         t = fx.thread_idx.x
         bx, _, _ = fx.block_idx
-        lane, wave = t % fx.Int32(LANES), t // fx.Int32(LANES)
+        lane, wave = t % fx.Int32(lanes), t // fx.Int32(lanes)
         x_r, g_r, gain_r, dx_r, part_r = (
             create_buffer_resource(a, max_size=True) for a in (X, G, GAIN, DX, PART)
         )
         cols = [
-            ((wave * fx.Int32(nv) + fx.Int32(k)) * fx.Int32(LANES) + lane) * fx.Int32(VEC) for k in range(nv)
+            ((wave * fx.Int32(nv) + fx.Int32(k)) * fx.Int32(lanes) + lane) * fx.Int32(VEC) for k in range(nv)
         ]
         gain = [
             _vector.shuffle(
@@ -137,7 +146,7 @@ def _make_centered_bwd(h, eps, rows, waves):
             xf = [fx.arith.extf(f32v, x) for x in xs]
             gf = [fx.arith.extf(f32v, g) for g in gs]
             ss = _block_sum(
-                red, (i % 2) * 2, wave, waves=waves, val=_wave_sum([fx.arith.mulf(x, x) for x in xf])
+                red, (i % 2) * 2, wave, waves=waves, val=_wave_sum([fx.arith.mulf(x, x) for x in xf], lanes)
             )
             r_s = fmath.rsqrt(fx.arith.addf(fx.arith.mulf(ss, inv_h), eps_s))
             r = _vector.broadcast(f32v, r_s)
@@ -149,7 +158,7 @@ def _make_centered_bwd(h, eps, rows, waves):
                 (i % 2) * 2 + 1,
                 wave,
                 waves=waves,
-                val=_wave_sum([fx.arith.mulf(a, b) for a, b in zip(gn, n)]),
+                val=_wave_sum([fx.arith.mulf(a, b) for a, b in zip(gn, n)], lanes),
             )
             m = _vector.broadcast(f32v, fx.arith.mulf(s2, inv_h))
             for k, c in enumerate(cols):
@@ -179,10 +188,11 @@ def _launch_centered_bwd(
     rows: fx.Constexpr[int],
     eps: fx.Constexpr[float],
     waves: fx.Constexpr[int],
+    lanes: fx.Constexpr[int],
     stream: fx.Stream,
 ):
-    _make_centered_bwd(h, eps, rows, waves)(X, G, GAIN, DX, PART).launch(
-        grid=(n_rows // rows, 1, 1), block=(LANES * waves, 1, 1), stream=stream
+    _make_centered_bwd(h, eps, rows, waves, lanes)(X, G, GAIN, DX, PART).launch(
+        grid=(n_rows // rows, 1, 1), block=(lanes * waves, 1, 1), stream=stream
     )
 
 
@@ -223,11 +233,11 @@ def muse_centered_norm_bwd_accum(
     param_dtype,
     rows_per_wg=CENTERED_ROWS,
     finish_cfg=(64, 64, 16),
-    waves=CENTERED_WAVES,
+    waves=None,
 ):
     """``centered_norm_bwd_accum_math``: returns dx and adds round(dw) into ``main`` (``gain`` = the centered gain,
     fp32; ``param_dtype`` = the weight's dtype). The caller checks :func:`muse_norm_bwd_supported`."""
-    h = x.shape[-1]
+    h, lanes = x.shape[-1], _lanes()
     x2, g2 = x.reshape(-1, h).contiguous(), g.reshape(-1, h).contiguous()
     n_rows = x2.shape[0]
     dx = torch.empty_like(x2)
@@ -243,7 +253,8 @@ def muse_centered_norm_bwd_accum(
         n_rows,
         rows_per_wg,
         float(eps),
-        waves,
+        waves or _WAVES[lanes][0],
+        lanes,
         torch.cuda.current_stream(x.device),
     )
     _finish(part, main, param_dtype, *finish_cfg)
@@ -254,8 +265,8 @@ def _round_bf16(v, f32v, bf16v):
     return fx.arith.extf(f32v, fx.arith.trunc_f(bf16v, v))
 
 
-def _make_gated_bwd(h, eps, inv_temp, rows, has_post, waves):
-    threads = LANES * waves
+def _make_gated_bwd(h, eps, inv_temp, rows, has_post, waves, lanes):
+    threads = lanes * waves
     nv = h // (threads * VEC)
 
     @flyc.kernel(name="muse_gated_residual_bwd", known_block_size=[threads, 1, 1])
@@ -278,12 +289,12 @@ def _make_gated_bwd(h, eps, inv_temp, rows, has_post, waves):
         bf16, f32 = fx.T.bf16, fx.T.f32
         t = fx.thread_idx.x
         bx, _, _ = fx.block_idx
-        lane, wave = t % fx.Int32(LANES), t // fx.Int32(LANES)
+        lane, wave = t % fx.Int32(lanes), t // fx.Int32(lanes)
         b_r, res_r, g_r, gate_r, pg_r, db_r, dres_r, part_r = (
             create_buffer_resource(a, max_size=True) for a in (B, RES, G, GATE, PGAIN, DB, DRES, PART)
         )
         cols = [
-            ((wave * fx.Int32(nv) + fx.Int32(k)) * fx.Int32(LANES) + lane) * fx.Int32(VEC) for k in range(nv)
+            ((wave * fx.Int32(nv) + fx.Int32(k)) * fx.Int32(lanes) + lane) * fx.Int32(VEC) for k in range(nv)
         ]
         one = fx.arith.constant_vector(1.0, f32v)
         zero = fx.arith.constant_vector(0.0, f32v)
@@ -336,7 +347,7 @@ def _make_gated_bwd(h, eps, inv_temp, rows, has_post, waves):
             else:
                 u = bf
             ss = _block_sum(
-                red, (i % 2) * 2, wave, waves=waves, val=_wave_sum([fx.arith.mulf(x, x) for x in u])
+                red, (i % 2) * 2, wave, waves=waves, val=_wave_sum([fx.arith.mulf(x, x) for x in u], lanes)
             )
             r = _vector.broadcast(f32v, fmath.rsqrt(fx.arith.addf(fx.arith.mulf(ss, inv_h), eps_s)))
             n = [fx.arith.mulf(x, r) for x in u]
@@ -351,7 +362,7 @@ def _make_gated_bwd(h, eps, inv_temp, rows, has_post, waves):
                 (i % 2) * 2 + 1,
                 wave,
                 waves=waves,
-                val=_wave_sum([fx.arith.mulf(a, b) for a, b in zip(d_post, n)]),
+                val=_wave_sum([fx.arith.mulf(a, b) for a, b in zip(d_post, n)], lanes),
             )
             m = _vector.broadcast(f32v, fx.arith.mulf(s2, inv_h))
             for k, c in enumerate(cols):
@@ -393,11 +404,12 @@ def _launch_gated_bwd(
     inv_temp: fx.Constexpr[float],
     has_post: fx.Constexpr[bool],
     waves: fx.Constexpr[int],
+    lanes: fx.Constexpr[int],
     stream: fx.Stream,
 ):
-    _make_gated_bwd(h, eps, inv_temp, rows, has_post, waves)(B, RES, G, GATE, PGAIN, DB, DRES, PART).launch(
-        grid=(n_rows // rows, 1, 1), block=(LANES * waves, 1, 1), stream=stream
-    )
+    _make_gated_bwd(h, eps, inv_temp, rows, has_post, waves, lanes)(
+        B, RES, G, GATE, PGAIN, DB, DRES, PART
+    ).launch(grid=(n_rows // rows, 1, 1), block=(lanes * waves, 1, 1), stream=stream)
 
 
 @triton.jit
@@ -465,12 +477,12 @@ def muse_gated_residual_bwd_accum(
     post_dtype=None,
     rows_per_wg=GATED_ROWS,
     finish_cfg=(64, 64, 16),
-    waves=GATED_WAVES,
+    waves=None,
 ):
     """``gated_residual_bwd_accum_math``: returns (d branch, d residual) and adds the gate's and the post-norm weight's
     rounded gradients into their ``main_grad`` (``post_gain`` None: a weightless post norm). The caller checks
     :func:`muse_norm_bwd_supported`."""
-    h = branch.shape[-1]
+    h, lanes = branch.shape[-1], _lanes()
     b2, r2, g2 = (t.reshape(-1, h).contiguous() for t in (branch, residual, g))
     n_rows = b2.shape[0]
     d_branch, d_res = torch.empty_like(b2), torch.empty_like(r2)
@@ -495,7 +507,8 @@ def muse_gated_residual_bwd_accum(
         float(eps),
         1.0 / float(temperature),
         has_post,
-        waves,
+        waves or _WAVES[lanes][1],
+        lanes,
         torch.cuda.current_stream(branch.device),
     )
     bc, rb, w = finish_cfg

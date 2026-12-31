@@ -4,18 +4,18 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The FlyDSL backward of Muse Spark's expert SwiGLU (gfx1250) against eager bf16 autograd of ``silu(a) * b``."""
+"""The FlyDSL backward of Muse Spark's expert SwiGLU (gfx950, gfx1250) against eager bf16 autograd of ``silu(a) * b``."""
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 
 pytestmark = pytest.mark.gfx1250
 
-if not is_gfx1250():
-    pytest.skip("gfx1250 kernels", allow_module_level=True)
+if not (is_gfx950() or is_gfx1250()):
+    pytest.skip("gfx950 / gfx1250 kernels", allow_module_level=True)
 
 from primus_turbo.flydsl.activation.muse_swiglu_bwd_kernel import (  # noqa: E402
     muse_swiglu_bwd,
