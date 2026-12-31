@@ -35,6 +35,7 @@ from primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel import dispatch_
 from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_combine_kernel import combine_only_gfx1250
 from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import (
     DispatchHandle,
+    finish_dispatch_prologue,
     run_dispatch_prologue,
 )
 from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
@@ -183,9 +184,11 @@ def _wgrad(a, b, handle: DispatchHandle, out: Optional[torch.Tensor]) -> Optiona
     return None
 
 
-def stage1_forward(x, w1, group, topk_idx, topk_weights, save_bwd: bool = True):
+def stage1_forward(x, w1, group, topk_idx, topk_weights, save_bwd: bool = True, prologue=None):
     """dispatch + fc1 -> ``(l1 [P, 2I] bf16, dispatch_weights [P] f32, handle, x_col, None)``, the gfx950 fp8
-    stage1's contract; ``x_col`` (the pool's column copy and its scales, dW1's operand) None without ``save_bwd``."""
+    stage1's contract; ``x_col`` (the pool's column copy and its scales, dW1's operand) None without ``save_bwd``.
+    ``prologue``: the dispatch prologue of these routing weights, launched ahead
+    (:func:`launch_run_dispatch_prologue`), else it runs here."""
     check(w1)
     if x.dtype != torch.bfloat16 or x.shape[1] != w1.shape[2]:
         raise ValueError(f"x must be bf16 [T, {w1.shape[2]}], got {x.dtype} {tuple(x.shape)}")
@@ -196,7 +199,15 @@ def stage1_forward(x, w1, group, topk_idx, topk_weights, save_bwd: bool = True):
             f"{TOKEN_ALIGNMENT}) x hidden must stay below 2**31, got {recv_rows} rows x {x.shape[1]}"
         )
     check_combine_capacity(x.shape[0], topk_idx.shape[-1], x.shape[1])
-    handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_weights)
+    if prologue is None:
+        handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_weights)
+    else:
+        if prologue.num_tokens != x.shape[0] or prologue.symm.hidden != x.shape[1]:
+            raise ValueError(
+                f"the launched dispatch prologue is for {prologue.num_tokens} x {prologue.symm.hidden} tokens, "
+                f"got x of shape {tuple(x.shape)}"
+            )
+        handle, dispatch_weights = finish_dispatch_prologue(prologue)
     xr, sxr, xc, sxc = _send(x, handle, cols=save_bwd)
     W1, sW1, _, _ = _weights(w1)
     l1 = _grouped(xr, sxr, W1, sW1, handle)

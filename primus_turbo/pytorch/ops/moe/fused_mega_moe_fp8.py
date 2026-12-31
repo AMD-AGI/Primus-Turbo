@@ -201,6 +201,7 @@ class FusedMegaMoEFP8Stage1Function(torch.autograd.Function):
         w1: torch.Tensor,
         group: ProcessGroup,
         state: _Fp8StageState,
+        prologue=None,
     ):
         with torch.profiler.record_function("mega_moe_fp8_stage1_forward"):
             assert x.dim() == 2 and x.is_cuda and x.dtype == torch.bfloat16, (
@@ -219,6 +220,8 @@ class FusedMegaMoEFP8Stage1Function(torch.autograd.Function):
 
             ctx.mx1250 = mx1250 = is_gfx1250()
             stage1 = _mx1250().stage1_forward if mx1250 else fused_mega_moe_stage1_forward_fp8_impl
+            if prologue is not None and not mx1250:
+                raise NotImplementedError("a dispatch prologue launched ahead needs gfx1250")
             (
                 l1,
                 dispatch_weights,
@@ -232,6 +235,7 @@ class FusedMegaMoEFP8Stage1Function(torch.autograd.Function):
                 topk_idx,
                 topk_weights,
                 save_bwd=save_bwd,
+                **({"prologue": prologue} if prologue is not None else {}),
             )
             state.pool_x_colwise = pool_x_colwise
             state.colwise_meta = colwise_meta
@@ -275,7 +279,7 @@ class FusedMegaMoEFP8Stage1Function(torch.autograd.Function):
             state.grad_l1_rowwise_fp8 = state.grad_l1_colwise_fp8 = None
             state.pool_x_colwise = state.colwise_meta = None
             if grad_l1_rowwise_fp8 is None:  # stage2.backward never ran -> nothing to do
-                return (None,) * 6
+                return (None,) * 7
             (w1,) = ctx.saved_tensors
             if ctx.mx1250:
                 dx, grad_topk_weights, dW1 = _mx1250().stage1_backward(
@@ -289,7 +293,15 @@ class FusedMegaMoEFP8Stage1Function(torch.autograd.Function):
                     dw1_out=ctx.w1_main_grad,
                 )
                 # grads for (x, topk_idx, topk_weights, w1, group, state)
-                return dx, None, grad_topk_weights, _fused_wgrad(dW1, ctx.w1_main_grad, [w1])[0], None, None
+                return (
+                    dx,
+                    None,
+                    grad_topk_weights,
+                    _fused_wgrad(dW1, ctx.w1_main_grad, [w1])[0],
+                    None,
+                    None,
+                    None,
+                )
 
             dx, grad_topk_weights, dW1 = fused_mega_moe_stage1_backward_fp8_impl(
                 grad_l1_rowwise_fp8,
@@ -308,7 +320,7 @@ class FusedMegaMoEFP8Stage1Function(torch.autograd.Function):
             dx = _slice_cols(dx, ctx.hidden)
             dW1 = unpad_w1_grad(dW1, ctx.hidden, ctx.inter)
             # grads for (x, topk_idx, topk_weights, w1, group, state)
-            return dx, None, grad_topk_weights, dW1.to(w1.dtype), None, None
+            return dx, None, grad_topk_weights, dW1.to(w1.dtype), None, None, None
 
 
 class FusedMegaMoEFP8Stage2Function(torch.autograd.Function):
@@ -553,6 +565,7 @@ def fused_mega_moe_fp8_stage1(
     fuse_wgrad_accum_pattern: Optional[str] = None,
     *,
     activation=_NOT_GIVEN,
+    prologue=None,
 ):
     """Stage1 gate-up (MXFP8). Returns ``(l1, dispatch_weights, handle, state)`` to feed stage2.
 
@@ -567,6 +580,9 @@ def fused_mega_moe_fp8_stage1(
     before the prologue's cross-rank work; given, the activation is checked too, so an unsupported one fails before
     any rank has dispatched.
 
+    ``prologue``: ``fused_mega_moe.fused_mega_moe_dispatch_prologue`` of the same ``topk_idx`` / ``topk_weights``,
+    launched ahead (gfx1250): the host's wait for the pool row count then leaves the work queued since running.
+
     After the dispatch prologue the forward reads the real row counts back once (a D2H, like
     DeepEP's notify), so every tensor indexed by dispatched row -- ``l1``, the dW1 operand, the
     handle's row maps and the per-call intermediates of both stages, forward and backward -- is
@@ -577,7 +593,7 @@ def fused_mega_moe_fp8_stage1(
     state = _Fp8StageState()
     state.w1_wgrad_accum_pattern = fuse_wgrad_accum_pattern
     l1, dispatch_weights, *handle = FusedMegaMoEFP8Stage1Function.apply(
-        x, topk_idx, topk_weights, w1, group, state
+        x, topk_idx, topk_weights, w1, group, state, prologue
     )
     return l1, dispatch_weights, tuple(handle), state
 
