@@ -30,7 +30,14 @@ common_deps:
   - flydsl/prims         # lane reads, casts
 description: >-
   ag_gemm_cu (num_push 48, split 4, 256 x 256 tiles, tile_k 128 where it divides k, else 64) of main's FlyDSL fused collective GEMMs for gfx1250, on the TDM NT GEMM tile of the gfx1250 mega
-  kernels. Needs flydsl.
+  kernels. The all-gather is fused into the GEMM's launch: its first 48 workgroups push the rows into the
+  peers' banks over XGMI with the Tensor Data Mover, a tile's rows (256) in 4 parts, and raise a flag per part;
+  the other workgroups are GEMM tiles.
+  One launch, one output tile per workgroup: the tiles of the own rows run first and read `a` directly; the
+  tiles of the peers' rows follow in the order the pieces are expected, each spinning until the flags of its
+  piece reach the call's epoch, then reading the rows from this rank's bank. So the GEMM starts before the
+  all-gather ends, and a tile waits for one piece only.
+  Needs flydsl.
 provenance:
   kind: migrated
   upstream: Primus-Turbo
