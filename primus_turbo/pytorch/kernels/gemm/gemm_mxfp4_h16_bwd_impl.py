@@ -156,6 +156,10 @@ def mxfp4_h16_bwd_shape_error(
     m, n = grad_out.shape
     if m <= 0 or n % MXFP4_H16_N_ALIGN:
         return f"M must be positive and N a multiple of {MXFP4_H16_N_ALIGN}, got M={m} N={n}"
+    if n <= 0:
+        return (
+            f"N must be a positive multiple of {MXFP4_H16_N_ALIGN} (the dgrad GEMM's contraction), got N={n}"
+        )
     mp = _padded_rows(m)
     k = None
     if want_dgrad:
@@ -186,6 +190,8 @@ def mxfp4_h16_bwd_shape_error(
             )
         if not (x_col.is_contiguous() and x_col_s.is_contiguous()):
             return "x_col and x_col_s must be contiguous"
+    if k <= 0:
+        return f"K must be a positive multiple of {MXFP4_H16_K_ALIGN} (the packers' column tile), got K={k}"
     if k % MXFP4_H16_K_ALIGN:
         return f"K must be a multiple of {MXFP4_H16_K_ALIGN}, got K={k}"
     return None

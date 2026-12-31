@@ -165,3 +165,81 @@ def test_bwd_op_refusals():
         )
         is None
     )
+
+
+def _bwd_operands(m, n, k):
+    """``(grad_out, w_col, w_col_s, x_col, x_col_s)``: the backward's operands for the forward of ``x [m, k]`` and ``w [n, k]``."""
+    mp = -(-m // 256) * 256
+    u8 = torch.uint8
+    return (
+        _t(m, n),
+        _t(k, n // 2, dtype=u8),
+        _t(k, n // 32, dtype=u8),
+        _t(k, mp // 2, dtype=u8),
+        _t(k, mp // 32, dtype=u8),
+    )
+
+
+@pytest.mark.parametrize(
+    "m,n,k,match",
+    [
+        (256, 0, 256, r"N must be a positive multiple of 256.*N=0"),
+        (256, 256, 0, r"K must be a positive multiple of 256.*K=0"),
+        (256, 0, 0, r"N must be a positive multiple of 256.*N=0"),
+        (0, 256, 256, r"M must be positive.*M=0"),
+    ],
+    ids=["N=0", "K=0", "N=0-K=0", "M=0"],
+)
+def test_a_zero_size_is_refused_by_the_backward_before_any_pack_or_gemm(monkeypatch, m, n, k, match):
+    """A zero N or K passed the ``%`` checks of the backward (0 is a multiple of everything), so a direct call of the op reached
+    the packer and the GEMMs. Autograd cannot reach it, because the forward refuses an empty operand first, but the op can be
+    called on its own. The check refuses both, for every combination of wanted gradients; the op's fake and its body (as the real
+    op runs it, with the core that packs and multiplies guarded) raise the same error. A zero M was refused already."""
+
+    def tripwire(*args, **kwargs):
+        raise AssertionError("a pack or a GEMM was reached for a zero-sized operand")
+
+    monkeypatch.setattr(bwd_impl, "_mxfp4_h16_bwd_core", tripwire)
+    args = _bwd_operands(m, n, k)
+    for want in ((True, True), (True, False), (False, True)):
+        err = bwd_impl.mxfp4_h16_bwd_shape_error(*args, *want)
+        assert err is not None and re.search(match, err), (want, err)
+        with pytest.raises(ValueError, match=match):
+            bwd_impl._check_bwd(*args, *want)
+        with pytest.raises(ValueError, match=match):
+            bwd_impl.gemm_mxfp4_h16_bwd_impl._init_fn(*args, *want)
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            with pytest.raises(ValueError, match=match):
+                torch.ops.primus_turbo.gemm_mxfp4_h16_bwd_impl(*args, *want)
+
+
+@pytest.mark.parametrize("m,n,k", [(1, 256, 256), (256, 256, 256), (300, 512, 1280)])
+def test_the_backward_check_still_takes_positive_aligned_sizes(m, n, k):
+    args = _bwd_operands(m, n, k)
+    assert bwd_impl.mxfp4_h16_bwd_shape_error(*args) is None
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        gx, gw = torch.ops.primus_turbo.gemm_mxfp4_h16_bwd_impl(*args)
+    assert (gx.shape, gw.shape) == ((m, k), (n, k))
+
+
+@pytest.mark.parametrize(
+    "m,n,k,match",
+    [
+        (256, 0, 256, r"N and K must be positive multiples of 256.*N=0 K=256"),
+        (256, 256, 0, r"N and K must be positive multiples of 256.*N=256 K=0"),
+        (256, 0, 0, r"N and K must be positive multiples of 256.*N=0 K=0"),
+        (0, 256, 256, r"M must be positive.*M=0"),
+    ],
+    ids=["N=0", "K=0", "N=0-K=0", "M=0"],
+)
+def test_the_operand_check_of_the_route_refuses_a_zero_size(m, n, k, match):
+    """A zero N or K passed the ``%`` test of the route's operand check (0 is a multiple of everything): the route then cast the
+    activation, and only the weight's cast refused the empty weight, naming R and C of ``x``. The check refuses it first, in the
+    forward's N and K. A zero M was refused already."""
+    err = dual_impl.fp8_h16_operands_error(_t(m, k), _t(n, k))
+    assert err is not None and re.search(match, err), err
+
+
+@pytest.mark.parametrize("m,n,k", [(1, 256, 256), (256, 256, 256), (300, 512, 1280)])
+def test_the_operand_check_of_the_route_still_takes_positive_aligned_sizes(m, n, k):
+    assert dual_impl.fp8_h16_operands_error(_t(m, k), _t(n, k)) is None

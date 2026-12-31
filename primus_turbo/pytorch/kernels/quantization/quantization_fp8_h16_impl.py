@@ -93,7 +93,7 @@ def fp8_h16_dual_shape_error(
 
 def fp8_h16_operands_error(x: torch.Tensor, w: torch.Tensor) -> Optional[str]:
     """Why ``x [M, K]`` and ``w [N, K]`` do not fit the tensorwise FP8 forward with the H16 MXFP4 backward, or None: bf16
-    on one device, ``K`` equal, ``N`` and ``K`` multiples of 256 (the packers' tiles and the backward GEMMs'); ``M`` may be
+    on one device, ``K`` equal, ``N`` and ``K`` positive multiples of 256 (the packers' tiles and the backward GEMMs'); ``M`` may be
     anything positive (it is zero-padded to 256 rows)."""
     if x.ndim != 2 or w.ndim != 2:
         return f"expected 2D x [M, K] and w [N, K], got {x.ndim}D and {w.ndim}D"
@@ -107,6 +107,11 @@ def fp8_h16_operands_error(x: torch.Tensor, w: torch.Tensor) -> Optional[str]:
     n = w.shape[0]
     if m <= 0:
         return f"M must be positive, got M={m}"
+    if n <= 0 or k <= 0:
+        return (
+            f"N and K must be positive multiples of {FP8_H16_COL_ALIGN} (the packers' and the backward GEMMs' tiles), "
+            f"got N={n} K={k}"
+        )
     if n % FP8_H16_COL_ALIGN or k % FP8_H16_COL_ALIGN:
         return (
             f"N and K must be multiples of {FP8_H16_COL_ALIGN} (the packers' and the backward GEMMs' tiles), "

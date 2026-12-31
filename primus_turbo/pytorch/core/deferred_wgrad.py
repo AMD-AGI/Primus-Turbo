@@ -14,6 +14,7 @@ immediate path produces. The caller then feeds each dW to the weight's gradient 
 This module is pure Python and torch: it imports no extension, so a framework can duck-type the contract.
 """
 
+import contextlib
 import threading
 from typing import Any, Callable, Optional, Protocol, Tuple, Union, runtime_checkable
 
@@ -89,9 +90,11 @@ class WgradTask:
     def compute(self) -> Tuple[torch.Tensor, ...]:
         """The weight gradient of every parameter, one tensor each. Callable on any thread.
 
-        Raises if the task was released, or if an operand was written in place since the backward. When the
-        current stream is not the one the backward ran on, it waits for that stream first. The gradients come
-        back without autograd history (``fn`` runs with grad mode off), as the immediate path's do.
+        Raises if the task was released, or if an operand was written in place since the backward. It runs on the
+        device the backward ran on, whatever device the calling thread has current (a new thread starts on device 0).
+        When the calling thread's current stream on that device is not the one the backward ran on, it waits for
+        that stream first. The gradients come back without autograd history (``fn`` runs with grad mode off), as the
+        immediate path's do.
         """
         with self._lock:
             operands, fn = self._operands, self._fn
@@ -107,18 +110,24 @@ class WgradTask:
                     f"modified in place after the backward (version {v} -> {t._version}); its weight gradient "
                     "would no longer match the immediate path"
                 )
-        if self._stream is not None:
-            current = torch.cuda.current_stream()
-            if current != self._stream:
-                current.wait_stream(self._stream)
-                for t in operands:
-                    if t.is_cuda:
-                        t.record_stream(current)
-        # The immediate path computes dW inside backward, where grad mode is off. A task can run in the caller's grad
-        # mode, with the saved activation still requiring grad: a dW op that is a custom op without an autograd formula
-        # would then attach a node to its result, and ``p.grad = dW`` or ``main_grad.add_(dW)`` would keep it.
-        with torch.no_grad():
-            out = fn(*operands)
+        # The operands live on the device of the backward's stream. The stream query, the stream wait and the dW GEMM
+        # use the calling thread's current device, so a thread that did not run the backward has to switch to it.
+        on_device = (
+            torch.cuda.device(self._stream.device) if self._stream is not None else contextlib.nullcontext()
+        )
+        with on_device:
+            if self._stream is not None:
+                current = torch.cuda.current_stream()
+                if current != self._stream:
+                    current.wait_stream(self._stream)
+                    for t in operands:
+                        if t.is_cuda:
+                            t.record_stream(current)
+            # The immediate path computes dW inside backward, where grad mode is off. A task can run in the caller's
+            # grad mode, with the saved activation still requiring grad: a dW op that is a custom op without an autograd
+            # formula would then attach a node to its result, and ``p.grad = dW`` or ``main_grad.add_(dW)`` would keep it.
+            with torch.no_grad():
+                out = fn(*operands)
         out = (out,) if isinstance(out, torch.Tensor) else tuple(out)
         if len(out) != len(self.params):
             raise RuntimeError(
@@ -127,10 +136,11 @@ class WgradTask:
         return out
 
     def release(self) -> None:
-        """Drop the operand references so their memory can be freed. Idempotent."""
+        """Drop the operand and parameter references so their memory can be freed. Idempotent."""
         with self._lock:
             self._operands = None
             self._fn = None
+            self.params = ()
 
     def __repr__(self) -> str:
         return f"WgradTask({self.label!r}, nbytes={self.nbytes}, released={self.released})"

@@ -131,6 +131,11 @@ def a6w4_planes_shape_error(
     n = wq.shape[0]
     if m <= 0:
         return f"M must be positive, got M={m}"
+    if n <= 0 or k <= 0:
+        return (
+            f"N and K must be positive multiples of {A6W4_N_ALIGN} and {A6W4_K_ALIGN} (the A6W4 packers' and GEMM's tiles), "
+            f"got N={n} K={k}"
+        )
     if n % A6W4_N_ALIGN or k % A6W4_K_ALIGN:
         return (
             f"N must be a multiple of {A6W4_N_ALIGN} and K of {A6W4_K_ALIGN} (the A6W4 packers' and GEMM's tiles), "

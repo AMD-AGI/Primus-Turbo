@@ -256,6 +256,12 @@ def _check_bwd_packs_and_shapes(
             f"A6W4 linear backward: grad_head is {tuple(grad_head.shape)} and grad_act {tuple(grad_act.shape)}, which are not "
             f"the [M, N - F] and [M, F] of the saved output {tuple(out.shape)} with act_features={f}"
         )
+    if m <= 0:
+        raise ValueError(
+            f"A6W4 linear backward: M must be a positive multiple of {A6W4_M_ALIGN} (the packs cover whole tiles), got M={m}"
+        )
+    if k <= 0:
+        raise ValueError(f"A6W4 linear backward: K must be a positive multiple of {A6W4_K_ALIGN}, got K={k}")
     if m % A6W4_M_ALIGN or n % A6W4_N_ALIGN or f % A6W4_N_ALIGN or k % A6W4_K_ALIGN or f <= 0 or f >= n:
         raise ValueError(
             f"A6W4 linear backward: M must be a multiple of {A6W4_M_ALIGN}, N and F = act_features of {A6W4_N_ALIGN} and K of "

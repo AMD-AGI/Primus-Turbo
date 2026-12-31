@@ -921,6 +921,19 @@ def _check_act_bwd_packs(
     if any(t.dtype != torch.uint8 for t in (cat_col, cat_col_s)):
         raise ValueError("A6W4 out-projection backward: the saved pack is the forward's uint8 bytes")
     m, h = grad_out.shape
+    if m <= 0:
+        raise ValueError(
+            f"A6W4 out-projection backward: M must be a positive multiple of {A6W4_M_ALIGN} (the packs cover whole tiles), got M={m}"
+        )
+    if h <= 0:
+        raise ValueError(
+            f"A6W4 out-projection backward: H must be a positive multiple of {A6W4_N_ALIGN} (the out-projection's N), got H={h}"
+        )
+    if kp <= 0:
+        raise ValueError(
+            f"A6W4 out-projection backward: Ko + F must be a positive multiple of {A6W4_K_ALIGN} (the out-projection's K is "
+            f"Ko + F, its legs are Ko and F), got Ko + F={kp}"
+        )
     if m % A6W4_M_ALIGN or h % A6W4_N_ALIGN or kp % A6W4_K_ALIGN:
         raise ValueError(
             f"A6W4 out-projection backward: M must be a multiple of {A6W4_M_ALIGN}, H of {A6W4_N_ALIGN} and Ko + F of "
