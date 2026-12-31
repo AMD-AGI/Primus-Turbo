@@ -1,0 +1,74 @@
+operator: attention
+arch: gfx950
+backend: flydsl
+precision: bf16
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {b: [1, 128], sq: [256, 32768], sk: [256, 32768], hq: [1, 512], hk: [1, 512], dqk: 192, dv: 128}
+contract: >-
+  Causal self-attention at the MLA head dims, forward and backward, as two entries that are used together (the
+  backward consumes the forward's out and lse). fwd(q, k, v, *, softmax_scale=None) -> (out, lse): q [b, s, h, 192],
+  k [b, s, h, 192], v [b, s, h, 128] torch bfloat16 tensors on one GPU, either all contiguous (bshd bytes) or all
+  with a contiguous permute(1, 0, 2, 3) (sbhd bytes); at b == 1 the two are the same bytes. out [b, s, h, 128]
+  bfloat16 is new, in the byte order of q; lse [b, h, s] fp32 is the natural-log softmax normalizer, a view of
+  [b, s, h] storage; the mask is causal (query i sees keys j <= i), Hq == Hkv, Sq == Skv. softmax_scale None is
+  1/sqrt(192), computed in the kernel; any other finite positive number is compiled into the forward.
+  bwd(dout, q, k, v, out, lse, *, softmax_scale=None) -> (dq, dk, dv): q, k, v as fwd was called, out and lse as
+  fwd returned them, dout [b, s, h, 128] bfloat16 in any byte order (copied to the order of q when not in it);
+  dq, dk, dv are new, in the order of q, k, v; softmax_scale must be the forward's. dQ is accumulated with bf16
+  atomics over several images, so the backward is not bitwise repeatable (the forward is). s is a multiple of 256,
+  b at most 128, h at most 512, s / 256 at most 32768, b * s * h * 192 at most 2**31 - 1, and in sbhd bytes at b > 1
+  b * ceil(s / 192) * 192 * h * 384 under 2**32 (past it main's backward writes dK rows of its last kv band
+  wrapped onto others: refused here). Both enqueue on torch's
+  current stream of q's GPU and do not synchronize. The first call of a new (h, scale, order) for the forward and
+  of a new (b, s, h, scale, order) for the backward compiles with FlyDSL (seconds); the forward keeps up to 64
+  compiled modules and job tables, the backward every compiled set. Raises ValueError, launching nothing, for any
+  other dtype, rank, head dims, shapes that do not agree, other byte orders or mixed ones, tensors not on one GPU,
+  lse or out that are not the forward's layout, a softmax_scale that is not a finite positive number. No dropout,
+  bias, sink, window, varlen, GQA. Written and validated for gfx950 (MI355X).
+entry:
+  fwd: src/entry.py:fwd
+  bwd: src/entry.py:bwd
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives only; the kernels and their schedules are in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores, pointer helpers
+  - flydsl/prims        # LOG2E
+  - flydsl/launch_cache # launches through cached flyc.compile objects (the backward's dQ reduce)
+description: >-
+  The FlyDSL MLA attention of gfx950 (DeepSeek-V3 / Kimi-K2 head dims, qk 192 / v 128): the dual-wave
+  persistent forward (256-row q blocks, one wave per SIMD, 16x16 MFMAs, a host job table per shape) and the fused
+  backward (dK / dV per 192-row kv band, dQ by bf16 atomics into 1 to 4 images, reduced and unpermuted after).
+  A complete copy: the forward schedule, the dual-wave kernel builder and its helpers, the backward kernel builders
+  and the host launchers are files of this Cell. Needs flydsl. No contract for attention exists yet: no harness, no
+  records; the tests compare with an fp32 reference.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7a
+  upstream_paths:
+    - primus_turbo/pytorch/kernels/attention/attention_flydsl_gfx950_mla_impl.py
+    - primus_turbo/flydsl/attention/gfx950_mla/ops.py
+    - primus_turbo/flydsl/attention/gfx950_mla/ops_bwd.py
+    - primus_turbo/flydsl/attention/gfx950_mla/flash_attn_fwd_mla.py
+    - primus_turbo/flydsl/attention/flash_attn_fwd_stock.py
+    - primus_turbo/flydsl/attention/flash_attn_bwd_stock.py
+    - primus_turbo/flydsl/utils/attn_helper_stock.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+  changes: >-
+    src/ops_fwd.py is gfx950_mla/ops.py, src/ops_bwd.py, src/flash_attn_fwd_mla.py,
+    src/flash_attn_fwd_stock.py, src/flash_attn_bwd_stock.py and src/attn_helper_stock.py are their namesakes,
+    all unchanged except for imports (buffer_ops, prims and launch_cache from the common components, the rest
+    from this Cell); src/gemm_helper.py is xcd_remap_pid of gemm_helper_stock.py (the flux variant's is the same);
+    src/entry.py is new: the checks of the impl layer's gate (flydsl_gfx950_mla_unsupported_reason) and the choice
+    of the bshd or sbhd kernels as ValueError and code of the entries, without its torch.library custom ops; the
+    lse it returns is main's [b*s, h] buffer as a [b, h, s] view. The launches go through common/flydsl/launch_cache,
+    which, unlike main's copy, exports no AOT object to disk for a Cell.
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the Primus-Turbo team
