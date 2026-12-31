@@ -4,19 +4,22 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Print the tests under tests/pytorch to run for a PR's changed files (stdin, one path per line).
+"""Print the tests under tests/pytorch or tests/jax to run for a PR's changed files (stdin, one per line).
 
-    git diff --name-only --no-renames HEAD^1 | python3 tools/ci/select_tests.py HEAD^1
+    git diff --name-only --no-renames HEAD^1 | python3 tools/ci/select_tests.py HEAD^1 tests/pytorch
 
-The argument is the commit to compare with. A change is the top-level functions, classes and variables that
-differ between the two versions of a file, comments and docstrings aside. Their names touch the top-level
-statements that mention them, in the file and in all that import it, directly or not; those touch the names they
-define, and so on up to the tests. Only words are compared, which selects too much rather than too little.
+The arguments are the commit to compare with and the suite. A change is the top-level functions, classes and
+variables that differ between the two versions of a file, comments and docstrings aside. Their names touch the
+top-level statements that mention them, in the file and in all that import it, directly or not; those touch the
+names they define, and so on up to the tests. Only words are compared, which selects too much rather than too
+little.
 
   * Python imports are read from the source text, those in strings and child-process code included. A package
     that only re-exports (``FACADES``) stands for the modules that define what is taken from it.
   * C++ names reach the declarations of the files compiled together with theirs, and end at the operators and the
-    submodules of ``primus_turbo.pytorch._C``, which go on in the Python code that mentions them.
+    submodules of the framework's ``_C``, which go on in the Python code that mentions them. A header (.h, .hpp)
+    uses only what it includes, a fragment (.cuh) also what is included before it.
+  * CI builds one framework at a time, so the code of the other one cannot be imported.
   * A changed statement that defines nothing (``sys.path.insert(...)``) selects all tests that import its file.
   * Tests that read source files, or use a re-exporting package as a value, always run.
   * A kernel cell (``primus_turbo/kernels/<operator>/<arch>/<cell>/``) is imported by a computed name. A change in it
@@ -31,13 +34,13 @@ import ast
 import builtins
 import functools
 import gc
+import os
 import re
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
 
-FULL = "tests/pytorch"
 # What every test depends on: how the extensions are built, and how CI installs the package and runs the tests.
 EVERY_TEST = re.compile(
     r"3rdparty(/.*)?|\.gitmodules|setup\.py|pyproject\.toml|requirements\.txt|\.github/(workflows/ci\.yaml|scripts/.*)"
@@ -52,12 +55,17 @@ FACADES = """
 """.split()
 NOT_SOURCES = {"_C", "_build_info", "_version"}  # built or generated
 EVERYTHING = "everything"  # the dependency of a test that always runs
-EXTENSION = "primus_turbo.pytorch._C"  # as a file: its names are the operators and the submodules
-JAX = "primus_turbo.jax._C"
+# As files: their names are the operators and the submodules.
+PYTORCH, JAX = "primus_turbo.pytorch._C", "primus_turbo.jax._C"
+# How Python code gets at them.
+USES_EXTENSION = {
+    PYTORCH: r"\bprimus_turbo_cpp_extension\b|\bprimus_turbo\.pytorch(\._C\.| import _C\b)",
+    JAX: r"\bprimus_turbo\.jax(\._C\b| import _C\b)|\bffi_(lowering|call)\(",
+}
 CPP = re.compile(r"(csrc|primus_turbo)/.*\.(h|hpp|cuh|cu|cc|cpp)")
 CODE = re.compile(rf"{CPP.pattern}|(?!csrc/).*\.py")
 CELL = re.compile(r"primus_turbo/kernels/\w+/\w+/(\w+)/(?:src/.*|manifest\.yaml)")
-# Files of the package that no test under tests/pytorch uses.
+# Files of the package that no test of the suites uses.
 RECORD = re.compile(r"primus_turbo/(kernels/\w+/\w+/\w+/(results\.jsonl|(tests|benchmark)/.*)|(.*/)?LICENSE)")
 COMPONENT = "component.yaml"  # describes the shared code in its directory
 # The words by which a test lets cells run that are not the default.
@@ -144,7 +152,7 @@ KEYWORDS = r"\b(auto|bool|char|class|const|constexpr|double|enum|extern|float|ha
 KEYWORDS += r"|short|signed|static|struct|template|typedef|typename|union|unsigned|using|void|size_t|u?int\d+_t|__[a-z_]+__)\b"
 
 
-def cpp_units(text):
+def cpp_units(text, extension=PYTORCH):
     """The top-level declarations, which clang-format starts in the first column, and the registrations."""
     text = re.sub(rf"//[^\n]*|/\*.*?\*/|({LITERAL})", lambda m: m[1] or " ", text, flags=re.S)
     # These lines define no name. As nothing mentions "#", a change of them alone runs the whole suite, or in a cell
@@ -155,31 +163,38 @@ def cpp_units(text):
     conditions = re.findall(r"^\s*#\s*(?:if|el).*", text, re.M)
     units += [Unit(line, {WHOLE}, re.findall(WORD, line)) for line in conditions]
     opening = r'^(inline )?namespace\b[^;{]*\{|^extern "C" \{|^(TORCH_\w+|PYBIND11_MODULE)\(.*\{$'
+    opening += r"|^pybind11::dict Registrations\(\) \{$"
     text = re.sub(rf"^\s*#(?!\s*define).*|{opening}", ";", text, flags=re.M)
     text = re.sub(r"^\s*(#.*)", r"\1;", text, flags=re.M)
     submodules = dict(re.findall(r'(\w+)\s*=\s*\w+\.def_submodule\(\s*"(\w+)', text))
-    start = r"^[^\s};]|^    (?:m|\w+_module)\.|^    auto \w+_module |^    pybind11::class_"
+    start = (
+        r"^[^\s};]|^    (?:m|\w+_m|\w+_module)\.|^    auto \w+_m(?:odule)? |^    pybind11::(?:class|enum)_"
+    )
+    start += r"|^    REGISTER_FFI_HANDLER\("
     pieces = [""]
     for piece in re.split(rf"(?<=[;}})])\s*\n\s*?(?={start})", text, flags=re.M):
         inside = pieces[-1].count("{") > pieces[-1].count("}")  # "private:", or a macro in a function
         pieces[-1:] = [f"{pieces[-1]} {piece}"] if inside else [pieces[-1], piece]
     pieces = [" ".join(piece.split()) for piece in pieces if not re.match(r"[;\s}]*$|static_assert", piece)]
-    return units + [cpp_unit(piece, submodules) for piece in pieces]
+    return units + [cpp_unit(piece, submodules, extension) for piece in pieces]
 
 
-def cpp_unit(text, submodules):
+def cpp_unit(text, submodules, extension):
     code = re.sub(rf"__launch_bounds__\([^()]*\)|__attribute__\(\(.*?\)\)|{LITERAL}|{KEYWORDS}", " ", text)
     unit = Unit(text, (), re.findall(WORD, code))
     operators = set(re.findall(r'\bm\.(?:def|impl|def_submodule)\(\s*"(\w+)', text))
     operators |= {submodules[word] for word in unit.words & set(submodules)}
+    operators |= set(re.findall(r'^(?:pybind11::\w+<[^"]*>\(m, "|REGISTER_FFI_HANDLER\(\w+, )(\w+)', text))
     while re.search(r"<[^<>]*>", code):  # template parameters and arguments
         code = re.sub(r"<[^<>]*>", " ", code)
     head = re.split(r"[{;=]| : ", code)[0]
     function = re.search(r"([\w:~]+) *\(", head)
     if operators:
-        unit.sets = {(EXTENSION, op) for op in operators}
+        unit.sets = {(extension, op) for op in operators}
     elif text.startswith("#"):
         unit.sets = set(re.findall(r"^#\s*define\s+(\w+)", text)) or {WHOLE}
+    elif handler := re.match(r"XLA_FFI_\w+_HANDLER_SYMBOL\((\w+)", text):
+        unit.sets = {handler[1]}
     elif re.match(r"\w+\(", text):  # of a macro, to define something
         unit.sets, unit.is_call = {WHOLE}, True
     elif re.match(r"(typedef|enum)\b", text):
@@ -194,17 +209,20 @@ def cpp_unit(text, submodules):
 class Graph:
     """Who imports and who mentions what. A changed file is in it with both its versions."""
 
-    def __init__(self, root, old):
-        self.root, self.old = Path(root), old
+    def __init__(self, root, old, suite):
+        self.root, self.old, self.suite = Path(root), old, suite
+        self.extension, other = (PYTORCH, JAX) if suite == "tests/pytorch" else (JAX, PYTORCH)
+        self.not_built = other[: -len("._C")]
         found = {p for top in ("primus_turbo", "tests", "tools") for p in (self.root / top).rglob("*.py")}
         self.files = {p.relative_to(self.root).as_posix() for p in found}
         # pytest does not enter a directory named dist (norecursedirs): the whole suite leaves it out too.
-        in_suite = re.compile(rf"{FULL}/(?!(.*/)?dist/)(.*/)?test_[^/]*\.py")
+        in_suite = re.compile(rf"{suite}/(?!(.*/)?dist/)(.*/)?test_(?!utils\.py)[^/]*\.py")
         self.tests = set(filter(in_suite.fullmatch, self.files))
         self.files |= {f for f in old if f.endswith(".py")}
+        self.files -= {f for f in self.files if f.startswith(self.not_built.replace(".", "/") + "/")}
         # A test may put a directory of the tests on sys.path and import from it by the bare name.
-        self.bare = {Path(f).stem: f for f in self.files if f.startswith(FULL) and "__init__" not in f}
-        for method in ("texts", "units", "exports", "dependents"):
+        self.bare = {Path(f).stem: f for f in self.files if f.startswith(suite) and "__init__" not in f}
+        for method in ("texts", "units", "exports", "dependents", "namespaces", "declaring"):
             setattr(self, method, functools.cache(getattr(self, method)))
 
         self.ops = {}  # custom op -> the files that define it
@@ -218,7 +236,7 @@ class Graph:
         seen, todo = set(), [*self.tests, *facades, *conftests, *filter(CELL.fullmatch, self.files)]
         while todo:
             file = todo.pop()
-            if file not in seen and file not in (EVERYTHING, EXTENSION):
+            if file not in seen and file not in (EVERYTHING, self.extension):
                 seen.add(file)
                 self.index(file)
                 for dep in self.imports(file):
@@ -248,17 +266,25 @@ class Graph:
         for file, unit in units:
             if unit.is_call:  # it defines the functions and classes the macro expands to
                 unit.sets = code & {n for word in unit.words for n in _closure(word, macros)} or {WHOLE}
-            if file.startswith(("csrc/jax/", "primus_turbo/jax/")):
-                unit.sets = {(JAX, file)}
-        includes = {}
+            if file.startswith("primus_turbo/jax/") and file.endswith(".cc"):  # Python code compiles it
+                unit.sets = {k for f, u in self.mentions.get(Path(file).stem, ()) for k in _keys(f, u.sets)}
+            if re.match(rf"(csrc|primus_turbo)/{self.not_built.split('.')[1]}/", file):
+                unit.sets = {(f"{self.not_built}._C", file)}
+        includes, self.included = {}, {}
         for file in files:
             self.index(file)
-            names = re.findall(r'#\s*include\s*"[./]*([^"]+)"', "\n".join(self.texts(file)))
-            includes[file] = {f for f in files for name in names if f.endswith("/" + name)}
+            includes[file] = set()
+            for name in re.findall(r'#\s*include\s*"([^"]+)"', "\n".join(self.texts(file))):
+                paths = {
+                    os.path.normpath(f"{top}/{name}")
+                    for top in (os.path.dirname(file), ".", "csrc", "csrc/include")
+                }
+                # A kernel cell gives its compiler other directories.
+                includes[file] |= paths & files or {f for f in files if f.endswith("/" + name.lstrip("./"))}
         for file in files:
-            together = _closure(file, includes)
-            for seen in together:
-                self.near.setdefault(seen, set()).update(together)
+            self.included[file] = _closure(file, includes)
+            for seen in self.included[file]:
+                self.near.setdefault(seen, set()).update(self.included[file])
 
     def texts(self, file):
         """The versions of a file, the new one first."""
@@ -268,10 +294,17 @@ class Graph:
         ]
 
     def units(self, file):
-        found = [(cpp_units if CPP.fullmatch(file) else python_units)(text) for text in self.texts(file)]
+        if CPP.fullmatch(file):
+            extension = JAX if re.match("(csrc|primus_turbo)/jax/", file) else PYTORCH
+            return [cpp_units(text, extension) for text in self.texts(file)]
+        found = [python_units(text) for text in self.texts(file)]
         for unit in (u for units in found for u in units if file.endswith("conftest.py")):
             if any(getattr(n, "arg", None) == "autouse" for n in unit.nodes) or "pytest_" in str(unit.sets):
+                if "pytest_collection_finish" in unit.sets:
+                    unit.words = set()  # it sets up kernels, whose tests are found without it
                 unit.sets = {WHOLE}  # an autouse fixture or a hook: it runs for every test
+        for unit in (u for units in found for u in units if file == "primus_turbo/jax/__init__.py"):
+            unit.sets = {WHOLE}  # JAX loads it as a plugin
         return found
 
     def file(self, module):
@@ -295,6 +328,8 @@ class Graph:
 
     def resolve(self, name, as_value):
         """The files behind a dotted name, imported or used (``as_value``): its module and the packages above it."""
+        if f"{name}.".startswith(f"{self.not_built}."):
+            return set()
         parts = name.split(".")
         packages = [p for p in (".".join(parts[: i + 1]) for i in range(len(parts))) if self.file(p)]
         if not packages:
@@ -355,7 +390,7 @@ class Graph:
             return set()
         found, text = set(), "\n".join(self.texts(file))
         for units in self.units(file):
-            nodes = [n for unit in units for n in unit.nodes]
+            nodes = [n for unit in units if unit.words for n in unit.nodes]
             for name, as_value in set(self.names(nodes, module, file.endswith("__init__.py"))):
                 found |= self.resolve(name, as_value)
         if not file.startswith("tests/"):  # only what a test does with the whole package counts
@@ -363,8 +398,8 @@ class Graph:
         elif file in self.tests and re.search(READS_SOURCE, text):
             found.add(EVERYTHING)
         found.update(*(self.ops.get(op, ()) for op in re.findall(r"\bprimus_turbo(?:::|\.)(\w+)", text)))
-        if re.search(r"\bprimus_turbo_cpp_extension\b|\bprimus_turbo\.pytorch(\._C\.| import _C\b)", text):
-            found.add(EXTENSION)
+        if re.search(USES_EXTENSION[self.extension], text):
+            found.add(self.extension)
         if CELL.fullmatch(file):  # the package it is in, not code it uses
             found.discard("primus_turbo/kernels/__init__.py")
         return found - {file}
@@ -383,16 +418,33 @@ class Graph:
         if not CODE.fullmatch(file):
             if CELL.fullmatch(file):
                 return {(file, WHOLE)}
-            used = re.match(r"(csrc|primus_turbo|tests/pytorch)/", file) and not RECORD.fullmatch(file)
+            used = re.match(rf"(csrc|primus_turbo|{self.suite})/", file) and not RECORD.fullmatch(file)
             return None if used else set()
         versions = [{str(u): u for u in units} for units in self.units(file)] + [{}]
         units, found = [*versions[0].values(), *versions[1].values()], set()
         for key in set(versions[0]) ^ set(versions[1]):
-            names = (versions[0].get(key) or versions[1][key]).sets
+            unit = versions[0].get(key) or versions[1][key]
+            names = unit.sets | self.brought_in(file, unit)
             for name in {n[1:] for n in names if n[0] == "."}:
                 if not any(name in u.words and f".{name}" not in u.sets for u in units):
                     names = names | {name}  # imported only to pass it on
             found |= _keys(file, names)
+        return found
+
+    def brought_in(self, file, unit):
+        """The names a changed Python statement takes from other modules without spelling them out."""
+        found, module = set(), re.sub(r"(/__init__)?\.py$", "", file).replace("/", ".")
+        for node in (n for n in unit.nodes if isinstance(n, (ast.Import, ast.ImportFrom))):
+            is_from = isinstance(node, ast.ImportFrom)
+            source = _absolute(node, module, file.endswith("__init__.py")) if is_from else ""
+            if node.names[0].name == "*" and self.file(source):
+                units = [u for units in self.units(self.file(source)) for u in units]
+                units = [u for u in units if not isinstance(u.source, (ast.Import, ast.ImportFrom))]
+                found |= {n for u in units for n in u.sets if n[0] not in "_<"}  # not WHOLE
+            # What imports the code for PyTorch, or anything new, may fail where only JAX is.
+            other = any(f"{source or a.name}.".startswith(f"{self.not_built}.") for a in node.names)
+            if self.extension == JAX and "/jax/" not in file and (node is unit.source or other):
+                found.add(WHOLE)
         return found
 
     def users(self, file, name):
@@ -401,14 +453,35 @@ class Graph:
             return [(f, u) for f, u in self.mentions.get(name[1:], ()) if f == file]
         words = [name, *(f"{name[:i]}*" for i in range(3, len(name)))]
         found = [user for word in words for user in self.mentions.get(word, ())]
-        if file != EXTENSION:  # what sets the name again, such as @name.register_fake
+        if file != self.extension:  # what sets the name again, such as @name.register_fake
             found += [(file, u) for units in self.units(file) for u in units if name in u.sets]
         if file in self.near:
-            near = [(f, u) for f, u in found if f in self.near[file]]
-            declared = any(name in u.sets and f != file for f, u in near)  # else its header is not included
-            return near + [(f, u) for f, u in found if not declared and name in u.sets and ".h" in f]
-        scope = self.importers.get(file, ()) if file == EXTENSION else self.dependents(file)
+            near = [(f, u) for f, u in found if f in self.near[file] and self.sees(f, file)]
+            return near + [(f, u) for f, u in found if f in self.declaring(file, name) and name in u.sets]
+        scope = self.importers.get(file, ()) if file == self.extension else self.dependents(file)
         return [(f, u) for f, u in found if f in scope]
+
+    def sees(self, file, other):
+        """Whether a C++ file can use another one compiled together with it."""
+        return (
+            not file.endswith((".h", ".hpp")) or other in self.included[file] or file in self.included[other]
+        )
+
+    def declaring(self, file, name):
+        """The headers that may declare what a C++ source defines without including its declaration."""
+        own = [u for units in self.units(file) for u in units if name in u.sets and (u.is_code or u.is_call)]
+        names = {n for u in own for n in u.sets}  # of Class::method both
+        users = [(n, f, u) for n in names for f, u in self.mentions.get(n, ()) if f != file and n in u.sets]
+        if not own or file.endswith((".h", ".hpp", ".cuh")) or any(f in self.near[file] for _, f, _ in users):
+            return ()
+        shared = {
+            f: len(self.namespaces(file) & self.namespaces(f)) for n, f, _ in users if n == name and ".h" in f
+        }
+        return {f for f in shared if shared[f] == max(shared.values())}
+
+    def namespaces(self, file):
+        opened = re.findall(r"^(?:inline )?namespace ([\w:]+)", "\n".join(self.texts(file)), re.M)
+        return {part for name in opened for part in name.split("::")}
 
     def runs_cell(self, cell):
         """What names a kernel cell, and the tests that may run it without naming it."""
@@ -494,12 +567,12 @@ def _dump(value):
     return type(value).__name__ + _dump([getattr(value, name, None) for name in value._fields])
 
 
-def select(files, root, old, log=lambda line: None):
+def select(files, root, old, suite, log=lambda line: None):
     """The paths to give pytest. ``old``: file -> its text before the change, None for a new file."""
 
     def full(why):
         log(f"{why}: the whole suite")
-        return [FULL]
+        return [suite]
 
     if not files:
         return full("no changed files")
@@ -508,16 +581,16 @@ def select(files, root, old, log=lambda line: None):
             return full(f"{name}: part of the build or of how CI runs the tests")
         if old[name] is None and not (Path(root) / name).is_file():
             return full(f"{name}: in neither version")
-    graph, reached = Graph(root, old), {}
+    graph, reached = Graph(root, old, suite), {}
     for name in files:
         changes = graph.changes(name)
         if changes is None:
             return full(f"{name}: neither Python, nor a source of the extension or of a kernel cell")
         origin = graph.reach(changes)
         names = [k for k in origin if isinstance(k, tuple)]
-        operators = {n for f, n in names if f in (EXTENSION, JAX)}
+        operators = {n for f, n in names if f in (PYTORCH, JAX)}
         operators |= {cell[1] for f, _ in names if (cell := CELL.fullmatch(f))}
-        if CPP.fullmatch(name) and origin and not operators:
+        if CPP.fullmatch(name) and origin and not operators and not graph.tests & set(origin):
             return full(f"{name}: leads to no operator or cell")
         log(f"{name}: {len(graph.tests & set(origin))} test files {' '.join(sorted(operators))}")
         reached = {**origin, **reached}
@@ -528,7 +601,7 @@ def select(files, root, old, log=lambda line: None):
             key = reached[key]
         log(f"  {test} <- {' <- '.join(trail) or 'changed'}")
     selected = sorted(graph.tests & set(reached) | graph.always)
-    if len(selected) == len(graph.tests) or not re.fullmatch(r"[\w./ -]+", " ".join(selected)):
+    if len(selected) == len(graph.tests) or not re.fullmatch(r"[\w./ -]*", " ".join(selected)):
         return full("every test file, or one whose name is not safe on a command line")
     log(f"{len(selected)} of {len(graph.tests)} test files, {len(graph.always)} of them for every change")
     return selected
@@ -544,7 +617,7 @@ def main():
     for name in files:
         shown = subprocess.run([*git, "blob", f"{sys.argv[1]}:{name}"], capture_output=True)
         old[name] = shown.stdout.decode("utf-8", "replace") if shown.returncode == 0 else None
-    print(*select(files, root, old, lambda line: print(line, file=sys.stderr)))
+    print(*select(files, root, old, sys.argv[2], lambda line: print(line, file=sys.stderr)))
 
 
 if __name__ == "__main__":

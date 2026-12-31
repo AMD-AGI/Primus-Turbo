@@ -7,6 +7,7 @@
 """tools/ci/select_tests.py, which picks the test files CI runs for a PR. Host-only."""
 
 import ast
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -14,9 +15,10 @@ from pathlib import Path
 import pytest
 
 from tools.ci import select_tests
-from tools.ci.select_tests import FULL, Graph, select
+from tools.ci.select_tests import JAX, PYTORCH, Graph, select
 
 ROOT = Path(__file__).resolve().parents[3]
+FULL, FULL_JAX = "tests/pytorch", "tests/jax"
 OPS = "primus_turbo/pytorch/ops"
 KERNELS = "primus_turbo/flydsl"
 HELPER = f"{KERNELS}/utils/helper.py"
@@ -86,6 +88,7 @@ def layout_a(): pass
 """,
     f"{KERNELS}/unused.py": "def f(): pass\n",
     f"{KERNELS}/from_fixture.py": "def fly(): pass\n",
+    f"{KERNELS}/hooked.py": "def cached(): pass\n",
     f"{KERNELS}/plugins/__init__.py": "",
     f"{KERNELS}/plugins/a.py": "def load(): pass\n",
     CONFTEST: """
@@ -101,6 +104,9 @@ def kernel():
     from primus_turbo.flydsl import from_fixture
     return from_fixture
 def pytest_configure(config): pass
+def pytest_collection_finish(session):
+    from primus_turbo.flydsl.hooked import cached
+    cached.cache_results = True
 """,
     "tests/pytorch/ref/gemm_ref.py": "def reference(): pass\n",
     "tests/pytorch/test_attention.py": "import primus_turbo.pytorch as turbo\ndef test(): turbo.ops.flash_attn()\n",
@@ -191,6 +197,59 @@ def of(arch):
     "tests/pytorch/test_race.py": "def test(monkeypatch): monkeypatch.setenv('PRIMUS_TURBO_AUTO_TUNE', '1')\n",
 }
 ALWAYS = {"exports", "sources"}
+LAX = "primus_turbo/jax/lax"
+JAX_BINDINGS = "csrc/jax/bindings_jax.cpp"
+# The code of the JAX package, next to that of the PyTorch one.
+JAX_TREE = {
+    **TREE,
+    "primus_turbo/jax/__init__.py": "def initialize():\n    from primus_turbo.jax._C import registrations\n",
+    f"{LAX}/__init__.py": "from .norm import *\nfrom .grouped import *\n",
+    f"{LAX}/norm.py": "import jax\ndef norm(x): return jax.ffi.ffi_call('norm_fwd', x)\n",
+    f"{LAX}/grouped.py": "from primus_turbo.jax import _C\ndef grouped(x): return _C.workspace_size(x)\n",
+    f"{LAX}/attn.py": """
+from primus_turbo.flydsl.attn import run
+def attn():
+    build("launch.cc")
+    return run()
+""",
+    f"{LAX}/launch.cc": '#include <ffi.h>\nextern "C" int launch(int *x) { return x[0]; }\n',
+    "tests/jax/test_utils.py": "def close(a, b): return a == b\ndef unused(): pass\n",
+    "tests/jax/test_norm.py": """
+from primus_turbo.jax.lax import norm
+from tests.jax.test_utils import close
+def test(): close(norm(1), 1)
+""",
+    "tests/jax/test_grouped.py": "from primus_turbo.jax.lax import grouped\ndef test(): grouped(1)\n",
+    "tests/jax/test_attn.py": "from primus_turbo.jax.lax.attn import attn\ndef test(): attn()\n",
+    f"{INCLUDE}/norm.h": "namespace turbo::norm {\nvoid start(int *x);\n} // namespace turbo::norm\n",
+    f"{INCLUDE}/queue.h": "namespace turbo::queue {\nvoid start(int *x);\n} // namespace turbo::queue\n",
+    # Its own header, which it does not include, is the one with its namespaces.
+    "csrc/kernels/norm.cu": "namespace turbo::norm {\nvoid start(int *x) { x[0] = 0; }\n} // namespace turbo::norm\n",
+    "csrc/kernels/queue.cu": "namespace turbo::queue {\nvoid start(int *x) { x[0] = 1; }\n} // namespace turbo::queue\n",
+    "csrc/jax/extensions.h": """
+XLA_FFI_DECLARE_HANDLER_SYMBOL(NormFwdHandler);
+int WorkspaceSize(int x);
+""",
+    "csrc/jax/norm.cpp": """
+#include "jax/extensions.h"
+#include "primus_turbo/norm.h"
+ffi::Error NormFwdFFI(int *x) { norm::start(x); }
+XLA_FFI_DEFINE_HANDLER_SYMBOL(NormFwdHandler, NormFwdFFI, ffi::Ffi::Bind());
+""",
+    "csrc/jax/grouped.cpp": '#include "jax/extensions.h"\nint WorkspaceSize(int x) { return x; }\n',
+    JAX_BINDINGS: """
+#include "jax/extensions.h"
+pybind11::dict Registrations() {
+    pybind11::dict dict;
+    REGISTER_FFI_HANDLER(dict, norm_fwd, NormFwdHandler);
+    return dict;
+}
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("registrations", &Registrations);
+    m.def("workspace_size", &WorkspaceSize);
+}
+""",
+}
 
 
 def write(root, files):
@@ -201,21 +260,25 @@ def write(root, files):
 
 @pytest.fixture
 def change(tmp_path):
-    """The tests selected, besides ALWAYS, when files of TREE become these texts; None removes one."""
+    """The tests selected, besides ALWAYS, when files of the tree become these texts; None removes one."""
 
-    def run(files):
-        write(tmp_path, {**TREE, **{name: text for name, text in files.items() if text is not None}})
+    def run(files, tree=TREE, suite=FULL):
+        write(tmp_path, {**tree, **{name: text for name, text in files.items() if text is not None}})
         for name in (name for name, text in files.items() if text is None):
             (tmp_path / name).unlink()
-        selected = select(list(files), tmp_path, {name: TREE.get(name) for name in files})
-        return selected if selected == [FULL] else {Path(p).stem[len("test_") :] for p in selected} - ALWAYS
+        selected = select(list(files), tmp_path, {name: tree.get(name) for name in files}, suite)
+        return selected if selected == [suite] else {Path(p).stem[len("test_") :] for p in selected} - ALWAYS
 
     return run
 
 
-def edit(name, old, new):
-    assert TREE[name].count(old) == 1
-    return {name: TREE[name].replace(old, new)}
+def edit(name, old, new, tree=TREE):
+    assert tree[name].count(old) == 1
+    return {name: tree[name].replace(old, new)}
+
+
+def edit_jax(name, old, new):
+    return edit(name, old, new, JAX_TREE)
 
 
 @pytest.mark.parametrize(
@@ -265,6 +328,8 @@ def edit(name, old, new):
             },
             {"attention", "gemm", "layouts"},
         ),
+        # What the hook that sets up kernels uses is reached through the tests of the kernels.
+        (edit(f"{KERNELS}/hooked.py", "pass", "return 1"), set()),
         # Fixtures by name, and names of the module one returns.
         (edit(f"{KERNELS}/from_fixture.py", "pass", "return 1"), {"fixture"}),
         (edit(CONFTEST, "def ledger(): pass", "def ledger(): return 1"), {"gemm"}),
@@ -306,6 +371,40 @@ def test_runs_the_tests_that_use_the_change(change, files, tests):
     assert change(files) == tests
 
 
+@pytest.mark.parametrize(
+    "files, tests",
+    [
+        # C++ through the registered handlers and the module's functions.
+        (edit_jax("csrc/kernels/norm.cu", "= 0", "= 2"), {"norm"}),
+        (edit_jax("csrc/jax/norm.cpp", "start(x)", "start(x + 1)"), {"norm"}),
+        (edit_jax("csrc/jax/norm.cpp", "Bind()", "Bind().Arg()"), {"norm"}),
+        (edit_jax("csrc/jax/grouped.cpp", "return x", "return x + 1"), {"grouped"}),
+        (edit_jax(JAX_BINDINGS, "norm_fwd,", "norm_fwd, "), set()),
+        (edit_jax(JAX_BINDINGS, "&WorkspaceSize", "&WorkspaceSize, 1"), {"grouped"}),
+        (edit_jax("csrc/kernels/queue.cu", "= 1", "= 2"), [FULL_JAX]),  # used by nothing
+        # C++ and Python that only the PyTorch package uses.
+        (edit_jax("csrc/kernels/fp4.cu", "fp4_kernel(x); }", "fp4_kernel(x + 1); }"), set()),
+        (edit_jax(f"{KERNELS}/gemm_kernel.py", "a=1", "a=2"), set()),
+        (edit_jax(f"{OPS}/rope.py", "pass", "return 1"), set()),
+        # Python, a source compiled when first used, and names passed on by "import *".
+        (edit_jax(f"{LAX}/norm.py", "(x)", "(x, y)"), {"norm"}),
+        (edit_jax(HELPER, "TILE = 64", "TILE = 32"), {"attn"}),
+        (edit_jax(f"{LAX}/launch.cc", "x[0]", "x[1]"), {"attn"}),
+        (edit_jax(f"{LAX}/__init__.py", "from .norm import *\n", ""), {"norm"}),
+        (edit_jax("tests/jax/test_utils.py", "a == b", "a is b"), {"norm"}),
+        (edit_jax("tests/jax/test_utils.py", "pass", "return 1"), set()),
+        # What shared code imports may exist only where PyTorch is.
+        ({HELPER: "import torch\n" + TREE[HELPER]}, {"attn"}),
+        (edit_jax(HELPER, "def layout_a(): pass", "def layout_a(): import primus_turbo.pytorch"), {"attn"}),
+        # JAX itself loads the package.
+        (edit_jax("primus_turbo/jax/__init__.py", "registrations", "registrations as r"), [FULL_JAX]),
+        ({"setup.py": ""}, [FULL_JAX]),
+    ],
+)
+def test_runs_the_jax_tests_that_use_the_change(change, files, tests):
+    assert change(files, JAX_TREE, FULL_JAX) == tests
+
+
 def test_changes_add_up(change):
     assert change(
         {**edit(HELPER, "TILE = 64", "TILE = 32"), **edit(f"{OPS}/rope.py", "pass", "return 1")}
@@ -327,6 +426,7 @@ def test_changes_add_up(change):
         {"csrc/kernels/mla/k_delta.hip": ""},
         edit("csrc/kernels/fp4.cu", "namespace turbo {\n", "#include <hip.h>\nnamespace turbo {\n"),
         edit(CONFTEST, "(config): pass", "(config): return 1"),  # a hook
+        edit(CONFTEST, "cache_results = True", "cache_results = 1"),
         edit(CONFTEST, "envs.reset_cache()", "envs.reset_cache(1)"),  # an autouse fixture
         edit(ENVS, "def reset_cache(): pass", "def reset_cache(): return 1"),  # which uses this
         edit(ENVS, "variables[name]()", "variables[name]"),  # what the conftest imports, in any way
@@ -340,7 +440,7 @@ def test_runs_the_whole_suite(change, files):
 
 def test_a_file_in_neither_version_runs_the_whole_suite(tmp_path):
     write(tmp_path, TREE)
-    assert select(["primus_turbo/gone.py"], tmp_path, {"primus_turbo/gone.py": None}) == [FULL]
+    assert select(["primus_turbo/gone.py"], tmp_path, {"primus_turbo/gone.py": None}, FULL) == [FULL]
 
 
 def test_command_line(tmp_path):
@@ -353,7 +453,7 @@ def test_command_line(tmp_path):
         subprocess.run(["git", *identity, *args], cwd=tmp_path, check=True, capture_output=True)
 
     def run(base):
-        command = [sys.executable, script, base]
+        command = [sys.executable, script, base, FULL]
         return subprocess.run(command, cwd=tmp_path, input=f"{HELPER}\n", capture_output=True, text=True)
 
     git("init", "-q")
@@ -370,7 +470,7 @@ def test_command_line(tmp_path):
 
 @pytest.fixture(scope="module")
 def graph():
-    return Graph(ROOT, {})
+    return Graph(ROOT, {}, FULL)
 
 
 def test_few_tests_always_run(graph):
@@ -406,8 +506,23 @@ def test_names_of_this_repository(graph, file, name, test):
 
 def test_operators_of_this_repository():
     bindings = "csrc/pytorch/bindings_pytorch.cpp"
-    graph = Graph(ROOT, {bindings: (ROOT / bindings).read_text()})
+    graph = Graph(ROOT, {bindings: (ROOT / bindings).read_text()}, FULL)
     reached = graph.reach({("csrc/kernels/shuffle/shuffle.cu", "shuffle_weight")})
-    assert (select_tests.EXTENSION, "shuffle_weight") in reached
+    assert (PYTORCH, "shuffle_weight") in reached
     assert f"{FULL}/ops/test_quantization.py" in reached
-    assert (select_tests.EXTENSION, "hipblaslt_gemm") not in reached
+    assert (PYTORCH, "hipblaslt_gemm") not in reached
+
+
+def test_jax_operators_of_this_repository():
+    bindings = "csrc/jax/bindings_jax.cpp"
+    graph = Graph(ROOT, {bindings: (ROOT / bindings).read_text()}, FULL_JAX)
+    registered = {op for units in graph.units(bindings) for u in units for op in u.sets if op[0] == JAX}
+    assert {(JAX, op) for op in ("rmsnorm_fwd", "deep_ep", "registrations")} <= registered
+    reached = graph.reach({("csrc/kernels/normalization/normalization_fwd.cu", "rmsnorm_fwd_impl")})
+    assert graph.tests & set(reached) == {f"{FULL_JAX}/lax/test_normalization.py"}
+
+
+def test_jax_files_ci_leaves_to_gfx950():
+    """unittest-scope of ci.yaml takes these names for files that skip all their tests on gfx942."""
+    for file in (*(ROOT / FULL_JAX).rglob("test_*_gfx950.py"), *(ROOT / FULL_JAX).rglob("test_*_flydsl.py")):
+        assert re.search(r"^pytestmark = pytest\.mark\.skipif\(", file.read_text(), re.M), file
