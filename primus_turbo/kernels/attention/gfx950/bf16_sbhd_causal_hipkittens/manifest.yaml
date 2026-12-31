@@ -1,0 +1,81 @@
+operator: attention
+harness: attention
+arch: gfx950
+backend: hipkittens
+precision: bf16
+frameworks: [pytorch]
+layout: sbhd
+abi: c
+shapes:
+  - {b: [1, 64], sq: [1, 32768], sk: [1, 32768], hq: [1, 128], hk: [1, 128], dqk: 64, dv: 64}
+  - {b: [1, 64], sq: [1, 32768], sk: [1, 32768], hq: [1, 128], hk: [1, 128], dqk: 128, dv: 128}
+contract: >-
+  Two entries, hk_attn_fwd and hk_attn_bwd, C functions with the signatures of src/bind.py, bound for PyTorch by it as
+  fwd(q, k, v, *, causal=False, softmax_scale=None, window=(-1, -1), sink=None) -> (out, lse) and
+  bwd(dout, q, k, v, out, lse, *, causal=False, softmax_scale=None, window=(-1, -1), sink=None) -> (dq, dk, dv, None).
+  q [b, sq, hq, d], k and v [b, sk, hk, d], dout [b, sq, hq, d]: bfloat16 torch tensors on one gfx950 GPU, of that
+  logical shape and stored in sbhd order (t.transpose(0, 1) is contiguous; at b == 1 contiguous bshd is that too);
+  dout may be in any order (it is copied to sbhd when it is not). d is 64 or 128, the same for q, k and v; hq is a
+  multiple of hk (query head h reads key head h // (hq / hk)); sq <= sk. out = softmax(q k^T * softmax_scale) v with
+  the bottom-right causal mask (query i sees key j iff j <= i + sk - sq) and, with window=(left, 0 or -1) and left >=
+  0, the left window (also j >= i + sk - sq - left); softmax_scale defaults to d ** -0.5. out comes back as [b, sq,
+  hq, d] stored in sbhd order, lse as fp32 [b, hq, sq], the natural-log logsumexp of the scaled scores. bwd takes the
+  out and lse of fwd (lse also as [b, hq, 1, sq]) and the same options, and returns dq, dk, dv bfloat16 in the shapes
+  and the sbhd order of q, k and v; dsink is None. The backward is deterministic. Every output and workspace is
+  allocated by the entry with torch on the tensors' GPU; the sequences are zero-padded to the kernels' tiles (32 query
+  rows, 128 key rows) in copies when they are not whole tiles. The work is enqueued on torch's current stream of that
+  GPU and not synchronized. ValueError, nothing launched, for: causal other than True, a window to the right (right
+  bound other than 0 or -1), a sink, a softmax_scale that is not a finite number, another dtype or rank, tensors on
+  different devices, not on a GPU or not on a gfx950, head dims other than 64 and 128 or that differ, hq not a
+  multiple of hk, sq > sk, q, k, v or out not stored in sbhd order, an lse or dout of another shape or dtype, and a
+  shape any of whose padded buffers would reach 4 GiB (a buffer descriptor holds 32-bit sizes). Numerics: the forward
+  sums exp(score) with a fixed reference of 0 instead of the running maximum, so scaled scores must stay below about
+  88 (exp overflows fp32 above): no shape check can see that. No dropout, bias, ALiBi, varlen or returned softmax.
+  No state between calls but the library's: its tile sizes and per-shape plans, read once.
+entry:
+  fwd: libattn_hipkittens.so:hk_attn_fwd
+  bwd: libattn_hipkittens.so:hk_attn_bwd
+build: bash src/build.sh
+supports: src/supports.py:supports
+takes:
+  causal: [true]
+  window: true
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  HipKittens flash attention for gfx950 (CDNA4), forward and backward of the dense causal attention with an optional
+  left window, head dim 64 and 128, MHA / GQA / MQA, sbhd storage: the backward is the split one (prep, dQ, dK/dV with
+  the GQA head group split across workgroups and folded), and consumes the forward's natural-log LSE. In production
+  (main cacd0a7a) BackendType.HIPKITTENS of flash_attn_func, which the dispatcher takes for bf16 causal sbhd calls on
+  gfx950 when asked or tuned. Built into a library of its own with a C entry; needs the HipKittens headers of the
+  3rdparty/hipkittens submodule, so it builds from a source checkout. Validated on gfx950 (MI355X) only.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - csrc/kernels/attention/hipkittens/hk_attn_fwd_d64_gfx950.cu
+    - csrc/kernels/attention/hipkittens/hk_attn_fwd_d128_gfx950.cu
+    - csrc/kernels/attention/hipkittens/hk_attn_bwd_d64_gfx950.cu
+    - csrc/kernels/attention/hipkittens/hk_attn_bwd_d128_gfx950.cu
+    - csrc/include/primus_turbo/hipkittens/attention.h
+    - csrc/include/primus_turbo/hipkittens/tensor_gl.h
+    - csrc/pytorch/attention/hk_attn.cpp
+    - primus_turbo/pytorch/kernels/attention/attention_hipkittens_impl.py
+  changes: >-
+    device code unchanged. The host launchers take a hipStream_t and enqueue every kernel on it (upstream launched
+    on the NULL stream, which does not order against torch's non-blocking streams); the include lines name the
+    copies in src/; the fused single-pass backward's launcher and entries are left out (upstream never dispatched it;
+    its kernel templates stay, uninstantiated); attention.h no longer includes primus_turbo/common.h (nothing of it
+    was used). New: src/hk_attn.cu, the C entry (status and message instead of exceptions, a query mode that reports
+    a shape's padded lengths and dK/dV split, the 4 GiB check on every buffer), and src/bind.py, which does what
+    hk_attn.cpp and attention_hipkittens_impl.py did (checks, padding, allocation, the split bound by the workspace
+    size) and checks the storage order, the options and the device itself. Compiled with the package's flags,
+    relocatable device code and one-partition device LTO included (without them the backward ran 1-6% slower). The
+    HK_BWD_* environment knobs of the backward sources are kept as they are.
+  license: MIT
+  license_file: LICENSE
+  acknowledgement: >-
+    the kernels are adapted from HipKittens (https://github.com/HazyResearch/HipKittens), Copyright (c) 2024
+    HazyResearch, MIT, as their upstream headers say

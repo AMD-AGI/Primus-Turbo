@@ -1,0 +1,77 @@
+operator: attention
+harness: attention
+arch: gfx1250
+backend: triton
+precision: [bf16, fp16]
+frameworks: [pytorch]
+layout: [bshd, sbhd, bhsd]
+abi: python
+shapes:
+  - {b: [1, 64], sq: [1, 16384], sk: [1, 16384], hq: [1, 128], hk: [1, 128], dqk: [32, 256], dv: [32, 256]}
+contract: >-
+  Dense softmax attention, two entries used as a pair. fwd(q, k, v, *, causal=False, softmax_scale=None,
+  window=(-1, -1), sink=None) -> (out, lse); bwd(dout, q, k, v, out, lse, *, the same keywords) -> (dq, dk, dv,
+  dsink). q [b, sq, hq, dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv] are torch tensors on one GPU, all bfloat16 or all
+  float16, in any storage order (views are copied to contiguous bshd first, as main does; a stride of 0 is copied
+  too); hq a multiple of hk (GQA, MQA); dqk and dv even, in [32, 256]; q, k, v and out each fewer than 2**31
+  elements. out [b, sq, hq, dv] is new, contiguous, of q's dtype: per query head h, softmax(q k^T * scale + mask)
+  v with k and v of head h // (hq / hk), accumulated in fp32; scale is softmax_scale or dqk ** -0.5. The mask is
+  bottom-right aligned: key j is seen by query i iff j <= i + sk - sq when causal, and left < 0 or j >= i + sk - sq
+  - left, and right < 0 or j <= i + sk - sq + right for window (left, right); a query that sees no key gets an
+  output row of zeros. sink, if given, is a floating-point tensor [hq]: one logit per query head in the softmax
+  denominator with no value vector (GPT-OSS). lse is this Cell's own saved state, not the standard [b, hq, sq]: a
+  contiguous float32 [b, hq, 128 * ceil(sq / 64)] whose element (r // 64) * 128 + r % 64 is the natural-log LSE of
+  query row r (0 for the rows causal leaves without a key); bwd writes the row deltas into the other half, so it
+  is passed to bwd unchanged. bwd returns dq, dk, dv as new contiguous float32 tensors of the shapes of q, k, v,
+  and dsink of sink's dtype and shape (None without a sink); dout and out are [b, sq, hq, dv] of q's dtype, any
+  storage order. bwd takes dv != dqk only without GQA (hq == hk), and refuses a mask that leaves a query row without a key other than by
+  causal (not causal, right >= 0 and sq > sk + right): main's backward gives wrong dk and dv (GQA with
+  dv != dqk) and NaN (rows without a key) there. Both
+  enqueue on torch's current stream without synchronizing; the first call of a new (sq, sk, hq, hk, head dims,
+  scale, causal, window, sink) compiles with Triton. No dropout, bias, ALiBi or returned softmax. Raises
+  ValueError, launching nothing, for any other call: dtypes, devices, ranks, shapes that do not agree, sizes
+  outside the ranges above, a window bound below -1, a sink of another shape, a causal that is not a bool, a
+  scale that is not a positive finite number. Written for gfx1250 and NOT validated there: no gfx1250 machine was
+  reachable when the Cell was written, so its tests have not run on it; the same source and tests passed on gfx942
+  and gfx950 (attention/generic/bf16_triton).
+entry:
+  fwd: src/entry.py:fwd
+  bwd: src/entry.py:bwd
+supports: src/supports.py:supports
+takes:
+  causal: true
+  window: true
+  sink: true
+owner: turbo-core
+parent: attention/generic/bf16_triton
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The Triton flash attention (FlashAttention-2, from the AMD perf-kernels of ROCm/triton) of BackendType.TRITON
+  for bf16 / fp16: one forward kernel and the backward's preprocess, dq and dkdv kernels, with GQA, causal and
+  sliding-window masks and a per-head attention sink. In main the dispatcher takes it on gfx1250 only
+  (DenseAttnFwdTritonBackend), as the general dense backend there; this Cell is that use. Its source is the one of
+  attention/generic/bf16_triton, kept apart because it has no evidence on gfx1250 yet. Imports nothing of
+  primus_turbo; needs triton.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/triton/attention/attention_kernel.py
+    - primus_turbo/pytorch/kernels/attention/attention_triton_impl.py
+    - primus_turbo/pytorch/kernels/attention/attention_impl.py
+    - primus_turbo/pytorch/ops/attention/flash_attn_interface.py
+  changes: >-
+    a copy of attention/generic/bf16_triton (same source, its tests with the gfx1250 skip). src/attention_kernel.py is attention_kernel.py unchanged. src/launch.py is attention_triton_impl.py with the
+    kernels launched directly instead of through torch.library.custom_op and wrap_triton (the operator's), and
+    the FP8 constants it passes to the kernels computed per call from the GPU (main computes them at import
+    through primus_turbo.pytorch.core.low_precision); dense_forward, dense_backward and dense_sink_grad
+    unchanged. src/entry.py is new: the checks of DenseAttnFwdTritonBackend.can_handle and of the TRITON branch
+    of FlashAttnFunc, plus refusals of what main computes wrong (the backward of GQA with dv != dqk; rows without a key
+    outside the causal mask in the backward) or cannot address (2**31 elements).
+  license: MIT
+  acknowledgement: >-
+    upstream header: a Triton implementation of FlashAttention-2 (Tri Dao), adapted from the Triton project's AMD
+    performance kernels (https://github.com/ROCm/triton, python/perf-kernels/flash-attention.py), Copyright
+    2018-2020 Philippe Tillet, 2020-2022 OpenAI, MIT

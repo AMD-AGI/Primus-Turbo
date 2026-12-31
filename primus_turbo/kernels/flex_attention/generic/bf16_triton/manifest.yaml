@@ -1,0 +1,104 @@
+operator: flex_attention
+harness: flex_attention
+arch: generic
+archs: [gfx942, gfx950]
+backend: triton
+precision: [bf16, fp16]
+frameworks: [pytorch]
+layout: [bshd, bhsd]
+abi: python
+shapes:
+  - {b: [1, 64], sq: [1, 16384], sk: [1, 16384], hq: [1, 128], hk: [1, 128], dqk: [32, 256], dv: [32, 256]}
+contract: >-
+  Flex attention with a fixed menu of masks and score mods; three entries, the caller owning every
+  tensor. prepare(mask, *, batch, heads, seqlen_q, seqlen_k, device=None, cu_seqlens_q=None,
+  cu_seqlens_k=None, forward_block=None, backward_block=None) -> FlexMask, the explicit mask context
+  (block lists or the kernels' causal / window flags), kept by the caller for as long as it runs calls
+  with that mask and released by dropping it; mask is ("causal",) (kv_idx <= q_idx, top-left),
+  ("sliding_window", left, right) (q_idx - left <= kv_idx <= q_idx + right, 0 <= left, right <= 16384)
+  or ("document", doc_ids) (causal inside a document, doc_ids a contiguous int32 [batch, seqlen]
+  tensor, dense calls with seqlen_q == seqlen_k); forward_block / backward_block None run the kernels'
+  causal / window path where the mask has one (causal and window over equal lengths, or under varlen
+  one cu_seqlens tensor for both sides) and block lists of 128 (forward) / 64 (backward) otherwise, 64
+  or 128 run that pass on block lists of that size. forward(q, k, v, out, lse, *, scale, mask=None,
+  score_mod=None, num_splits=1, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0)
+  -> None writes every element of out and lse; backward(dout, q, k, v, out, lse, dq, dk, dv, *, scale,
+  mask=None, score_mod=None, dlse=None, score_grad=None, cu_seqlens_q=None, cu_seqlens_k=None,
+  max_seqlen_q=0, max_seqlen_k=0) -> None writes every element of dq, dk, dv (deterministic, no
+  atomics) and, given, of score_grad. score_mod is None, ("softcap", cap) (cap * tanh(score / cap), cap
+  > 0) or ("rel_bias", rel_logits) (varlen: score += rel_logits[cu_seqlens_q[b] + q_idx, h, q_idx -
+  kv_idx] for 0 <= q_idx - kv_idx < RE; rel_logits contiguous fp32 [Tq, Hq, RE], 1 <= RE <= 512; score_grad, fp32 like
+  it, receives its gradient, with a mask only). Dense: q [b, sq, hq, dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv], out /
+  dout [b, sq, hq, dv], dq / dk / dv like q / k / v, any strides with a unit stride in the last
+  dimension (inputs may be expanded, outputs have no zero stride) (transposed views of [b, h, s, d] tensors included); lse / dlse contiguous
+  fp32 [b, hq, sq]. Varlen (cu_seqlens_q / cu_seqlens_k: contiguous int32, b + 1 offsets each, sq / sk
+  their longest sequences as max_seqlen_q / max_seqlen_k): q [Tq, hq, dqk], k / v [Tk, hk, d], lse
+  [hq, Tq]. lse is the natural log; scale multiplies q.k before the score mod. q, k, v, out, dout, dq,
+  dk, dv all bfloat16 or all float16, on the current GPU; hq a multiple of hk; (dqk, dv) one of (32,
+  32), (64, 64), (96, 96), (128, 128), (192, 128), (256, 256); num_splits in [1, 16], above 1 for
+  dense calls without block lists only. Enqueued on torch's current stream; a varlen call reads
+  cu_seqlens back (main's asserts). The first call of a launch configuration compiles with Triton and,
+  with PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE on (the default, read at the first call), times the
+  configurations of the kernel's table; a block-list pass also picks its knobs once per shape. Raises
+  ValueError, writing nothing, for anything else: other dtypes or mixed ones, ranks, shapes that do not
+  agree or lie outside the ranges, tensors not on the current GPU, an output with a zero stride, a non-unit last
+  stride, a mask or score mod outside the menu, a mask context of another shape, layout or device.
+  Validated on gfx942 (MI300X) and gfx950 (MI355X).
+entry:
+  prepare: src/entry.py:prepare
+  forward: src/entry.py:forward
+  backward: src/entry.py:backward
+supports: src/supports.py:supports
+takes:
+  mask: [none, causal, sliding_window, document]
+  score_mod: [none, softcap]
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  Main's Triton flex attention (BACKEND=TRITON of turbo.ops.flex_attention / flex_attention_varlen):
+  the prefill forward (causal / sliding-window path, block-sparse path, split-KV with its combine
+  kernel), the fused deterministic backward and the block-classification kernel that builds the block
+  lists, with the masks and score mods of a fixed menu: main's built-in causal and sliding-window
+  masks, softcap and Inkling's relative-position bias (with its score-gradient hook), and a document
+  mask. User-written @triton.jit mods are not claimed. Needs triton.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/triton/flex_attention/flex_attention_fwd_kernel.py
+    - primus_turbo/triton/flex_attention/flex_attention_bwd_kernel.py
+    - primus_turbo/triton/flex_attention/flex_attention_combine_kernel.py
+    - primus_turbo/triton/flex_attention/flex_attention_block_mask_kernel.py
+    - primus_turbo/triton/flex_attention/flex_attention_utils.py
+    - primus_turbo/pytorch/kernels/flex_attention/flex_attention_block_mask_utils.py
+    - primus_turbo/pytorch/kernels/flex_attention/flex_attention_impl.py
+    - primus_turbo/pytorch/kernels/flex_attention/flex_attention_jit_utils.py
+    - primus_turbo/pytorch/ops/attention/flex_attention_masks.py
+    - primus_turbo/pytorch/ops/attention/flex_attention_mods.py
+    - tests/pytorch/ops/test_flex_attention.py
+  changes: >-
+    The five Triton kernel files, flex_attention_block_mask_utils.py and flex_attention_jit_utils.py
+    are unchanged except for relative imports and two fixes. The forward masks the keys past seqlen_k
+    again after the score mod: main seeds -inf for them before it, and softcap maps that to -cap, so
+    without a mask the keys of a partial last block entered the softmax (relative error 7e-3 at
+    777 x 777, bf16 and fp16). A backward with a score-gradient hook runs
+    only the one-stage, slice-2 configurations (autotuned kernels of their own, and one-stage knob
+    sets on block lists), because main's tables hold configurations that write NaN or wrong values
+    to dQ with the hook (gfx942: the non-causal two-stage ones and (64, 128, 128, 64, slice 1);
+    gfx950: the causal (64, 128, 128, 64, slice 1)), and the entry refuses the hook without a mask
+    (main's non-causal kernel then writes NaN to dQ on gfx950 with every configuration); calls without
+    a hook run main's tables; flex_attention_utils.py reads its three environment
+    variables itself (same names, defaults and parsing as primus_turbo.common.envs). src/mods.py holds
+    the menu: causal_mask, sliding_window_mask, make_softcap_score_mod, make_rel_bias_mods and
+    identity_score_mod_bwd from flex_attention_masks.py / flex_attention_mods.py, and the document
+    mask of test_flex_attention.py with its sequence length generated in. src/entry.py is new: the
+    checks, the mask context (what BlockMask and MaskPath of the op layer held, built explicitly; the
+    backward lists derived once in prepare instead of memoized per plan), and the launches of
+    flex_attention_impl.py. The op layer's path autotuning (timing the causal / window path against
+    block lists of 64 and 128 per mask and shape) is not here: the caller picks the block sizes.
+  license: MIT
+  acknowledgement: >-
+    upstream headers: kernels adapted from AITER (https://github.com/ROCm/aiter, MIT License),
+    aiter/ops/triton/_triton_kernels/flash_attn_triton_amd, commit fedccf0a

@@ -1,0 +1,73 @@
+operator: attention
+harness: attention_fp8
+arch: generic
+archs: [gfx942, gfx950]
+backend: triton
+precision: fp8_e4m3
+frameworks: [pytorch]
+layout: bshd
+abi: python
+shapes:
+  - {b: [1, 64], sq: [64, 16384], sk: [64, 16384], hq: [1, 128], hk: [1, 128], dqk: [32, 256], dv: [32, 256]}
+contract: >-
+  Dense softmax attention of FP8 operands with one scale per block of 64 rows, two entries used as a pair.
+  fwd(q, q_descale, k, k_descale, v, v_descale, *, causal=False, softmax_scale=None, window=(-1, -1), sink=None)
+  -> (out, lse); bwd(dout, q, q_descale, k, k_descale, v, v_descale, out, lse, *, the same keywords) -> (dq, dk,
+  dv, None). q [b, sq, hq, dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv] are contiguous torch tensors (bshd) on one
+  GPU in the FP8 e4m3 format of the GPU (float8_e4m3fn on gfx950, float8_e4m3fnuz on gfx942), each with a
+  contiguous float32 descale [b, h, s / 64]: the value of row r of head h is t[:, r, h] * descale[:, h, r // 64],
+  the format src/quantize.py defines (main's block_scaling_node, flash_attn_fp8_func with block_size 64). sq and
+  sk are multiples of 64; hq a multiple of hk; dqk and dv even, in [32, 256]; every tensor fewer than 2**31
+  elements. out [b, sq, hq, dv] is new, contiguous, bfloat16: per query head h, softmax(q k^T * scale + mask) v of
+  the dequantized operands with k and v of head h // (hq / hk), P scaled by the largest FP8 value and cast to FP8
+  for the second product; scale is softmax_scale or dqk ** -0.5. The mask is bottom-right aligned: key j is seen
+  by query i iff j <= i + sk - sq when causal, and left < 0 or j >= i + sk - sq - left, and right < 0 or j <= i +
+  sk - sq + right for window (left, right); a query that sees no key gets an output row of zeros. lse is this
+  Cell's saved state: a contiguous float32 [b, hq, 128 * ceil(sq / 64)] whose element (r // 64) * 128 + r % 64 is
+  the natural-log LSE of query row r; bwd writes the row deltas into the other half, so it is passed to bwd
+  unchanged. bwd takes dout bfloat16 [b, sq, hq, dv] (quantized to FP8 inside) and the out of fwd, and returns
+  dq, dk, dv as new contiguous float32 tensors of the shapes of q, k, v: the gradients with respect to the
+  dequantized operands; dv != dqk only without GQA (hq == hk), and no mask that leaves a query row without a key
+  other than by causal (not causal, right >= 0 and sq > sk + right), as for attention/generic/bf16_triton. Both
+  enqueue on torch's current stream without synchronizing; the first call of a new (sq, sk, hq, hk, head dims,
+  scale, causal, window) compiles with Triton. No sink, dropout, bias, ALiBi or returned softmax. Raises
+  ValueError, launching nothing, for any other call. Validated on gfx942 and gfx950.
+entry:
+  fwd: src/entry.py:fwd
+  bwd: src/entry.py:bwd
+supports: src/supports.py:supports
+takes:
+  causal: true
+  window: true
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The FP8 path of the Triton flash attention (attn_fwd and the backward kernels with USE_FP8) that main's
+  flash_attn_fp8_func runs on every architecture (TritonFlashAttnFunc), with blockwise scales of 64 rows and P and
+  dO quantized inside. The operands come quantized: src/quantize.py is main's quantization of them, for the
+  operator, the tests and the benchmark. Imports nothing of primus_turbo; needs triton.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/triton/attention/attention_kernel.py
+    - primus_turbo/pytorch/kernels/attention/attention_triton_impl.py
+    - primus_turbo/pytorch/ops/attention/attention_utils.py
+    - primus_turbo/pytorch/ops/attention/flash_attn_interface.py
+  changes: >-
+    src/attention_kernel.py is attention_kernel.py unchanged. src/launch.py is attention_triton_impl.py with the
+    kernels launched directly instead of through torch.library.custom_op and wrap_triton, the FP8 formats and
+    constants computed per call from the GPU (main computes them at import through
+    primus_turbo.pytorch.core.low_precision), and fp8_forward / fp8_backward making the calls of
+    TritonFlashAttnFunc.forward / backward with use_fp8. src/quantize.py is block_scaling_node of
+    attention_utils.py unchanged, with the FP8 format of the tensor's GPU. src/entry.py is new: the checks main
+    makes (blockwise 64, FP8 operands, bfloat16 dout) and refusals of what main computes wrong (the backward of GQA
+    with dv != dqk, rows without a key outside the causal mask in the backward) or takes and drops (main's FP8 path
+    passes dropout, bias and ALiBi to the forward kernel, but its backward has no dropout and asserts no bias).
+  license: MIT
+  acknowledgement: >-
+    upstream header: a Triton implementation of FlashAttention-2 (Tri Dao), adapted from the Triton project's AMD
+    performance kernels (https://github.com/ROCm/triton, python/perf-kernels/flash-attention.py), Copyright
+    2018-2020 Philippe Tillet, 2020-2022 OpenAI, MIT

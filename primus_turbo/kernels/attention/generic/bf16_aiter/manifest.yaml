@@ -1,0 +1,74 @@
+operator: attention
+harness: attention
+arch: generic
+archs: [gfx942, gfx950]
+backend: aiter
+precision: [bf16, fp16]
+frameworks: [pytorch]
+layout: [bshd, sbhd, bhsd]
+abi: python
+shapes:
+  - {b: [1, 64], sq: [1, 16384], sk: [1, 16384], hq: [1, 128], hk: [1, 128], dqk: [16, 256], dv: [16, 256]}
+contract: >-
+  Dense softmax attention without a sink, two entries used together. fwd(q, k, v, *, causal=False,
+  softmax_scale=None, window=(-1, -1), sink=None) -> (out, lse); bwd(dout, q, k, v, out, lse, *,
+  causal=False, softmax_scale=None, window=(-1, -1), sink=None, deterministic=False, atomic_fp32=True) ->
+  (dq, dk, dv, None), for the q, k, v, out and lse of one fwd call with the same options. q [b, sq, hq,
+  dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv] and dout [b, sq, hq, dv] are torch tensors on one GPU, all
+  bfloat16 or all float16, shaped [b, s, h, d] and stored in one of the orders bshd, sbhd or bhsd (q, k and v
+  the same one), unit stride along d; hq a multiple of hk (GQA, MQA); dqk == dv, or dqk 192 with dv 128.
+  out [b, sq, hq, dv] is stored in the order of q, lse is fp32 [b, hq, sq], natural log, -inf for a row
+  that sees no key; dq, dk and dv are stored in the orders of q, k and v. softmax_scale defaults to
+  dqk**-0.5. Query i sees key j when j - i - (sk - sq) is in [-left, right] for window (left, right), -1
+  leaving a side unbounded; causal sets right to at most 0 (bottom-right aligned). A head dim that is not
+  a multiple of 8 is padded with zeros to one (the scale stays that of the unpadded dim) and the padding
+  sliced off the results, which are then views. deterministic: AITER's deterministic backward;
+  atomic_fp32: dq accumulated with fp32 atomics, or with 16-bit ones (on gfx942 the GQA head-dim-64
+  problems then run fmha_v3_bwd directly). On gfx950 a masked problem (causal or a window) whose query and
+  key lengths differ takes AITER's CK backward: its assembly one returns wrong gradients for it (amd-aiter
+  0.1.24.post1, lengths that are not whole tiles). b, s and h beyond the declared shapes are taken but outside the claim. Enqueued on torch's current stream on the operands' GPU, not
+  synchronized; the first call of a kernel variant may make aiter compile it. Raises ValueError, launching
+  nothing, for a sink, options of another type, other dtypes or mixed ones, other ranks,
+  shapes that do not agree, hq not a multiple of hk, other head-dim pairs or head dims outside [16, 256], mixed or
+  other storage orders, operands not on one GPU, a GPU other than gfx942 or gfx950, a window side below
+  -1, and window (0, -1) or (0, 0) (AITER refuses them). No dropout, attention bias, ALiBi or returned
+  softmax. Needs amd-aiter, imported at the first call.
+entry:
+  fwd: src/entry.py:fwd
+  bwd: src/entry.py:bwd
+supports: src/supports.py:supports
+takes:
+  causal: true
+  window: true
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  AITER's flash attention for bf16 and fp16 without a sink (its assembly v3 kernels where they apply, CK tile
+  otherwise), as a Cell: the AITER backend of turbo.ops.flash_attn_func on main (the default backend there
+  for the calls FlyDSL, HipKittens and Gluon do not take). It builds nothing; it calls the aiter Python
+  package, imported at the first call. Validated with amd-aiter 0.1.29.dev (gfx942) and 0.1.24.post1
+  (gfx950).
+provenance:
+  kind: external-library-adapter
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/pytorch/kernels/attention/attention_aiter_impl.py
+    - primus_turbo/pytorch/ops/attention/flash_attn_interface.py
+    - primus_turbo/pytorch/ops/attention/attention_utils.py
+  changes: >-
+    the dense, sink-free calls of AttnFwdAiterBackend and AttnBwdAiterBackend, with the AITER branch of
+    FlashAttnFunc around them (scale from the unpadded head dim, padding to a multiple of 8, out and
+    gradients allocated in the storage order of q, k and v, how_v3_bf16_cvt 0 on gfx950) and the gfx942 GQA
+    head-dim-64 fmha_v3_bwd path, become the entries fwd and bwd; the aiter calls and their arguments are
+    unchanged but for the rng_state of the backward, a fresh buffer instead of the forward's (without dropout
+    the kernels do not read it). Not taken over: the torch custom ops (the op layer's), dropout and the
+    returned softmax (they need the forward's rng_state in the backward), bias and ALiBi (untested), the
+    opt-in MHA v4 forward (attention config v4_bf16_fwd, off by default), the aiter version warning, the
+    PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32 environment read (now the keyword atomic_fp32, same default), the varlen
+    calls. Fixed: on gfx950 the backward of a masked problem whose query and key lengths differ calls AITER's
+    CK backward (mha_bwd) instead of _flash_attn_backward, which picks the assembly fmha_v3_bwd there and got
+    dq, dk and dv wrong (main has the defect with aiter 0.1.24.post1). New: the entry refuses what it does not take (main's can_handle took any call in bshd, sbhd or
+    bhsd and let aiter fail), windows (0, -1) and (0, 0) included; launches on the operands' GPU.
+  license: MIT
