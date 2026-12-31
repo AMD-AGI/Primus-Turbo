@@ -80,7 +80,10 @@ provenance:
     - tests/pytorch/ops/test_flex_attention.py
   changes: >-
     The five Triton kernel files, flex_attention_block_mask_utils.py and flex_attention_jit_utils.py
-    are unchanged except for relative imports and one fix: a backward with a score-gradient hook runs
+    are unchanged except for relative imports and two fixes. The forward masks the keys past seqlen_k
+    again after the score mod: main seeds -inf for them before it, and softcap maps that to -cap, so
+    without a mask the keys of a partial last block entered the softmax (relative error 7e-3 at
+    777 x 777, bf16 and fp16). A backward with a score-gradient hook runs
     only the one-stage, slice-2 configurations (autotuned kernels of their own, and one-stage knob
     sets on block lists), because main's tables hold configurations that write NaN or wrong values
     to dQ with the hook (gfx942: the non-causal two-stage ones and (64, 128, 128, 64, slice 1);

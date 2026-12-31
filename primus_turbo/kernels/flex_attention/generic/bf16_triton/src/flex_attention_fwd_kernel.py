@@ -340,6 +340,10 @@ def _attn_fwd_inner(
                 AUX3,
                 NUM_AUX,
             )
+            # (Cell) The -inf seeded above for the keys past seqlen_k went through the score mod, which can map it to
+            # a finite value (softcap: -cap) and let those keys into the softmax; without a mask nothing masks them
+            # later. Bound them again. Main has no such bound: softcap without a mask is wrong on a partial last block.
+            qk_scaled = tl.where(kv_offs_n[None, :] < seqlen_k, qk_scaled, float("-inf"))
 
         # Apply causal/sliding window masking (only when APPLY_MASK=True)
         if APPLY_MASK:
