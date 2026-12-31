@@ -1,9 +1,11 @@
 operator: attention
+harness: attention
 arch: generic
 archs: [gfx942, gfx950]
 backend: aiter
 precision: [bf16, fp16]
 frameworks: [pytorch]
+layout: [bshd, sbhd, bhsd]
 abi: python
 shapes:
   - {b: [1, 64], sq: [1, 16384], sk: [1, 16384], hq: [1, 128], hk: [1, 128], dqk: [16, 256], dv: [16, 256]}
@@ -35,6 +37,9 @@ entry:
   fwd: src/entry.py:fwd
   bwd: src/entry.py:bwd
 supports: src/supports.py:supports
+takes:
+  causal: true
+  window: true
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]

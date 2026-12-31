@@ -1,8 +1,10 @@
 operator: flex_attention
+harness: flex_attention
 arch: gfx950
 backend: flydsl
 precision: [bf16, fp16]
 frameworks: [pytorch]
+layout: [bshd, bhsd]
 abi: python
 shapes:
   - {b: [1, 64], sq: [1, 16384], sk: [1, 16384], hq: [1, 128], hk: [1, 128], dqk: [64, 192], dv: [64, 128]}
@@ -44,6 +46,9 @@ entry:
   forward: src/entry.py:forward
   backward: src/entry.py:backward
 supports: src/supports.py:supports
+takes:
+  mask: [none, causal, sliding_window, document]
+  score_mod: [none, softcap]
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]

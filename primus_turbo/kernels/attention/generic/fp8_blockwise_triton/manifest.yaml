@@ -1,9 +1,11 @@
 operator: attention
+harness: attention_fp8
 arch: generic
 archs: [gfx942, gfx950]
 backend: triton
 precision: fp8_e4m3
 frameworks: [pytorch]
+layout: bshd
 abi: python
 shapes:
   - {b: [1, 64], sq: [64, 16384], sk: [64, 16384], hq: [1, 128], hk: [1, 128], dqk: [32, 256], dv: [32, 256]}
@@ -34,6 +36,9 @@ entry:
   fwd: src/entry.py:fwd
   bwd: src/entry.py:bwd
 supports: src/supports.py:supports
+takes:
+  causal: true
+  window: true
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]

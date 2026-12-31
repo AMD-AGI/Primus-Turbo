@@ -4,75 +4,34 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Benchmark of attention/generic/bf16_triton against torch's scaled_dot_product_attention, in one run.
+"""Benchmark of attention/generic/bf16_triton: the shapes and baselines that the attention harness checks and times.
 
-    python primus_turbo/kernels/attention/generic/bf16_triton/benchmark/bench.py
+    python -m primus_turbo.kernels bench attention/generic/bf16_triton [--record]
 
-No contract (dispatch/attention/contracts/) exists yet, so ``python -m primus_turbo.kernels bench`` cannot time
-this Cell and it has no records; this script is the Cell's own. Each shape is checked against the baseline first
-(relative error of out below 2e-2), then the forward and the backward of the Cell and of the baseline are timed
-interleaved (median of CUDA-event timings after a warm-up that includes Triton's compilation). Needs one GPU of the
-Cell's archs that nothing else uses.
+Timed against the AITER Cell of the same contract, production's default attention on gfx942 / gfx950. Run it on a GPU nothing else uses.
 """
 
-import statistics
-
-import torch
-import torch.nn.functional as F
-
-from primus_turbo.kernels.attention.generic.bf16_triton.src.entry import bwd, fwd
-
-SHAPES = [  # (b, sq, sk, hq, hk, dqk, dv, causal)
-    *[(16384 // s, s, s, 32, 8, 128, 128, c) for s in (1024, 2048, 4096, 8192) for c in (False, True)],  # Llama-3 8B
-    *[(16384 // s, s, s, 64, 8, 128, 128, c) for s in (1024, 4096) for c in (False, True)],  # Llama-3 70B
-    *[(16384 // s, s, s, 64, 8, 64, 64, True) for s in (1024, 4096)],  # GPT-OSS head dim
+SHAPES = [  # (b, sq, sk, hq, hk, dqk, dv)
+    (4, 4096, 4096, 32, 8, 128, 128),  # Llama 3 8B
+    (2, 8192, 8192, 32, 8, 128, 128),
+    (8, 2048, 2048, 64, 8, 128, 128),  # Llama 3 70B
+    (4, 4096, 4096, 64, 8, 64, 64),  # GPT-OSS head dim
+    (1, 4096, 4096, 128, 128, 192, 128),  # DeepSeek MLA heads
 ]
-WARMUP, REPEAT = 3, 20
+SKIP_UNSUPPORTED = True
 
 
-def _time(fn):
-    for _ in range(WARMUP):
-        fn()
-    times = []
-    for _ in range(REPEAT):
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        start.record()
-        fn()
-        end.record()
-        end.synchronize()
-        times.append(start.elapsed_time(end))
-    return statistics.median(times)
+def baselines(layout):
+    """The baselines: other Cells of the same contract, each as its entries."""
+    from primus_turbo import kernels
 
-
-def _sdpa(q, k, v, causal):
-    # SDPA's causal mask is top-left aligned; the shapes here are square, where both agree.
-    return F.scaled_dot_product_attention(
-        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=causal, enable_gqa=True
-    ).transpose(1, 2)
-
-
-def main():
-    torch.manual_seed(0)
-    print(f"{'shape':>44} {'cell fwd':>9} {'sdpa fwd':>9} {'cell bwd':>9} {'sdpa bwd':>9}  (ms)")
-    for b, sq, sk, hq, hk, dqk, dv, causal in SHAPES:
-        q = torch.randn(b, sq, hq, dqk, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        k = torch.randn(b, sk, hk, dqk, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        v = torch.randn(b, sk, hk, dv, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        out, lse = fwd(q, k, v, causal=causal)
-        ref = _sdpa(q, k, v, causal)
-        err = ((out.float() - ref.float()).norm() / ref.float().norm()).item()
-        do = torch.randn_like(out)
-        label = f"b{b} sq{sq} sk{sk} hq{hq} hk{hk} d{dqk}/{dv} {'causal' if causal else 'full'}"
-        if err > 2e-2:
-            print(f"{label:>44} FAILED the check against the baseline: {err:.3g}")
-            continue
-        t_fwd = _time(lambda: fwd(q, k, v, causal=causal))
-        t_bwd = _time(lambda: bwd(do, q, k, v, out, lse, causal=causal))
-        s_fwd = _time(lambda: _sdpa(q, k, v, causal))
-        y = _sdpa(q, k, v, causal)
-        s_bwd = _time(lambda: torch.autograd.grad(y, (q, k, v), do, retain_graph=True))
-        print(f"{label:>44} {t_fwd:9.3f} {s_fwd:9.3f} {t_bwd:9.3f} {s_bwd:9.3f}")
+    named = {
+        "aiter": "attention/generic/bf16_aiter",
+    }
+    return {name: kernels.entry(kid) for name, kid in named.items()}
 
 
 if __name__ == "__main__":
-    main()
+    from primus_turbo.kernels import _bench
+
+    _bench.main(__file__)

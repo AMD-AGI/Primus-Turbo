@@ -1,8 +1,10 @@
 operator: attention
+harness: attention
 arch: gfx950
 backend: hipkittens
 precision: bf16
 frameworks: [pytorch]
+layout: sbhd
 abi: c
 shapes:
   - {b: [1, 64], sq: [1, 32768], sk: [1, 32768], hq: [1, 128], hk: [1, 128], dqk: 64, dv: 64}
@@ -35,6 +37,9 @@ entry:
   bwd: libattn_hipkittens.so:hk_attn_bwd
 build: bash src/build.sh
 supports: src/supports.py:supports
+takes:
+  causal: [true]
+  window: true
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
