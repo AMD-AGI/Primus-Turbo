@@ -102,3 +102,22 @@ def test_compute_without_cuda_does_not_touch_it(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", lambda *_: pytest.fail("torch.cuda.device used without CUDA"))
     task = WgradTask((torch.nn.Parameter(torch.zeros(1)),), lambda x: x + 1, (torch.zeros(1),), "t")
     assert task.compute()[0].item() == 1.0
+
+
+def test_compute_refuses_while_a_graph_is_captured_on_the_backward_device(fake_cuda, monkeypatch):
+    capturing = {1}  # a capture runs on device 1, where the backward ran
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: fake_cuda.current in capturing)
+    task, seen = _task(fake_cuda, 1)
+    with pytest.raises(RuntimeError, match="CUDA graph"):
+        task.compute()  # from device 0: the stream the dW would run on is the one on device 1
+    assert seen == [] and fake_cuda.current == 0, "a refused compute ran the GEMM or left the device switched"
+    capturing.clear()
+    assert torch.equal(task.compute()[0], torch.full((2, 2), 2.0)), "the refusal used the task up"
+    assert seen == [1]
+
+
+def test_a_capture_on_another_device_does_not_stop_compute(fake_cuda, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: fake_cuda.current == 0)
+    task, seen = _task(fake_cuda, 1)  # the calling thread is on device 0, which is capturing; the task is not
+    assert torch.equal(task.compute()[0], torch.full((2, 2), 2.0))
+    assert seen == [1]
