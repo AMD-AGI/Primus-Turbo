@@ -32,11 +32,10 @@ grouped_gemm_combine/
     mxfp8_cu_flydsl/
   gfx1250/
     bf16_cu_flydsl/
-    bf16_zero_sdma_flydsl/
-    bf16_zero_sdma_hip/
+    bf16_sdma_flydsl/
+    bf16_sdma_hip/
     mxfp8_cu_flydsl/
 ```
 
 The directories are empty: there is no Cell yet. One becomes a Cell when it has a `manifest.yaml`; the `.gitkeep`
-files go then. `cu` says that compute units move the tokens, `zero_sdma` that the copy engines do, from packets the GPU
-posts itself.
+files go then. `cu` says that compute units move the tokens, `sdma` that the copy engines do.
