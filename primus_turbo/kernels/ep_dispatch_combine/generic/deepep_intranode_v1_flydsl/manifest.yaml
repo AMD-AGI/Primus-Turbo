@@ -1,0 +1,81 @@
+operator: ep_dispatch_combine
+arch: generic
+archs: [gfx942, gfx950]
+backend: flydsl
+precision: [bf16, fp8_e4m3, fp32]
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {tokens: [1, 8192], hidden: [256, 7168], experts: [2, 256], topk: [1, 8], ranks: 2}
+  - {tokens: [1, 8192], hidden: [256, 7168], experts: [4, 512], topk: [1, 8], ranks: 4}
+contract: >-
+  DeepEP's intranode expert-parallel dispatch and combine, V1 (the channel rings of the HIP kernels, two blocks
+  per channel), on FlyDSL kernels, behind three entries that work together. context(group, num_nvl_bytes, *,
+  comm_stream=None, force_current_stream=False) makes the state, collectively on every rank of a
+  torch.distributed group of 2 or 4 ranks, each on its own GPU (the current device): a symmetric uncached
+  HIP-IPC heap of num_nvl_bytes and uncached barrier signals; Context.destroy() releases it, collectively.
+  dispatch(context, x, handle=None, num_tokens_per_rank=None, is_token_in_rank=None, num_tokens_per_expert=None,
+  topk_idx=None, topk_weights=None, expert_alignment=1, num_worst_tokens=0, config=None, previous_event=None,
+  async_finish=False, allocate_on_comm_stream=False) and combine(context, x, handle, topk_weights=None, bias=None,
+  config=None, previous_event=None, async_finish=False, allocate_on_comm_stream=False) take and return what
+  Buffer.dispatch and Buffer.combine of main do on one node: x [tokens, hidden] contiguous bf16 or fp32, or
+  (fp8 e4m3 x, float32 scales [tokens, n]) for the dispatch; the layout counts of ep_dispatch_layout (int32,
+  bool); topk_idx int64 and topk_weights float32 [tokens, topk]; the dispatch returns (recv_x, recv_topk_idx,
+  recv_topk_weights, num_recv_tokens_per_expert_list, handle, event), the received rows exactly (by source rank
+  then token), expert indices made local (-1 and weight 0 for another rank's), per-expert counts rounded up to
+  expert_alignment; a handle makes a cached dispatch (no top-k); num_worst_tokens > 0 allocates that many rows
+  without a CPU sync (it must be at least what the rank receives). The combine returns (combined_x [tokens,
+  hidden], combined_topk_weights, event): for each token the fp32 sum of the rows the ranks send back, plus the
+  biases, rounded to x's dtype. Handles are those of the HIP kernels (deepep_intranode_hip). The kernels run on
+  the context's comm stream after the current stream (or previous_event), which then waits for them unless
+  async_finish (event: an EventHandle, else None); with force_current_stream on the current stream. A non-cached
+  dispatch synchronizes the CPU on the receive counts. The first call of a shape compiles its kernels (FlyDSL,
+  cached on disk in FLYDSL_RUNTIME_CACHE_DIR). Every rank calls dispatch and combine in the same order.
+  ValueError, nothing enqueued, for: other group sizes (main also runs 8), topk above 8, more than 128 experts
+  per rank, rows not a multiple of 16 bytes, int32 topk_idx, odd config.num_sms, a combine ring that can
+  deadlock (NVL recv tokens below send tokens + 14), a heap too small for the call, a destroyed context.
+  Validated on gfx942 and gfx950 with 2 and 4 GPUs.
+entry:
+  context: src/runtime.py:context
+  dispatch: src/runtime.py:dispatch
+  combine: src/runtime.py:combine
+common_deps: [flydsl/buffer_ops, flydsl/prims, flydsl/launch_cache]
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_intranode.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The FlyDSL port of DeepEP's intranode V1 kernels (notify_dispatch, cached_notify_dispatch, dispatch,
+  cached_notify_combine, combine), which main's Buffer runs as intranode_backend v1 on gfx1250; on gfx942 and
+  gfx950 main runs the HIP kernels (deepep_intranode_hip) and reaches this one only through its runtime class.
+  The kernels share the heap layout, the barrier signals and the handle, so they are one Cell; the layout
+  counts are ep_dispatch_layout's.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/deep_ep/intranode_v1_kernel.py
+    - primus_turbo/flydsl/deep_ep/notify_kernel.py
+    - primus_turbo/flydsl/deep_ep/common.py
+    - primus_turbo/flydsl/deep_ep/arch.py
+    - primus_turbo/flydsl/utils/attn_helper_stock.py
+    - primus_turbo/pytorch/deep_ep/flydsl_intranode.py
+    - primus_turbo/pytorch/deep_ep/buffer.py
+    - primus_turbo/pytorch/deep_ep/_compat.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: the kernel modules adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team (Apache-2.0, LICENSE); the runtime and symm_mem.py are Primus-Turbo's (MIT), the host flow
+    derived from DeepEP
+  changes: >-
+    The kernel modules are verbatim but for their imports (FlyDSL helpers from the components flydsl/buffer_ops,
+    flydsl/prims, flydsl/launch_cache; _wave_any copied into src/wave.py); arch.py without the choice of the
+    DeepEP version of an architecture (the dispatch's) and its logger. The runtime is FlyDSLIntranodeRuntime with
+    its V1 subclass and Buffer.dispatch / combine as entries on an explicit context; SymmetricMemory limited to
+    what it uses and released only by destroy(). PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM is the force_current_stream
+    argument. Refusals are ValueError (main raised RuntimeError); main's 8 ranks, topk above 8 and int32
+    topk_idx are refused; the heap size is checked before the notify is enqueued.

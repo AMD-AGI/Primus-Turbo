@@ -1,0 +1,96 @@
+operator: ep_dispatch_combine
+arch: generic
+archs: [gfx942, gfx950]
+backend: hip
+precision: [bf16, fp8_e4m3, fp32]
+frameworks: [pytorch]
+abi: {context: c, dispatch: python, combine: python}
+shapes:
+  - {tokens: [1, 8192], hidden: [256, 7168], experts: [2, 256], topk: [1, 8], ranks: 2}
+  - {tokens: [1, 8192], hidden: [256, 7168], experts: [4, 512], topk: [1, 8], ranks: 4}
+contract: >-
+  DeepEP's intranode expert-parallel dispatch and combine (V1: channel rings, two blocks per channel), as
+  main's Buffer.dispatch / Buffer.combine run them on one node, behind three entries that work together.
+  context(group, num_nvl_bytes, *, comm_stream=None, force_current_stream=False) (src/bind.py) makes the
+  state, collectively on every rank of a torch.distributed group of 2 or 4 ranks, each on its own GPU (the
+  current device): an uncached device buffer of num_nvl_bytes (a multiple of 128, below 2^31) shared with the
+  peers by HIP IPC, barrier signals, and host-mapped receive counters; Context.destroy() releases it,
+  collectively (a barrier with the peers first). dispatch(context, x, handle=None, num_tokens_per_rank=None,
+  is_token_in_rank=None, num_tokens_per_expert=None, topk_idx=None, topk_weights=None, expert_alignment=1,
+  num_worst_tokens=0, config=None, previous_event=None, async_finish=False, allocate_on_comm_stream=False) and
+  combine(context, x, handle, topk_weights=None, bias=None, config=None, previous_event=None,
+  async_finish=False, allocate_on_comm_stream=False) (src/runtime.py) take and return what Buffer.dispatch and
+  Buffer.combine of main do on one node: x [tokens, hidden] contiguous bf16 or fp32, or (fp8 e4m3 x, float32
+  scales [tokens, n]) for the dispatch; the layout counts of ep_dispatch_layout (int32, bool); topk_idx int64
+  and topk_weights float32 [tokens, topk]; the dispatch returns (recv_x, recv_topk_idx, recv_topk_weights,
+  num_recv_tokens_per_expert_list, handle, event), the received rows exactly (byte copies, by source rank then
+  token), expert indices made local (-1 and weight 0 for another rank's), per-expert counts rounded up to
+  expert_alignment; a handle makes a cached dispatch (no top-k); num_worst_tokens > 0 allocates that many rows
+  without a CPU sync (it must be at least what the rank receives). The combine returns (combined_x [tokens,
+  hidden], combined_topk_weights, event): for each token the fp32 sum of the rows the ranks send back, plus
+  the biases, rounded to x's dtype (bf16 or fp32). The kernels run on the context's comm stream after the
+  current stream (or previous_event), which then waits for them unless async_finish (event: an EventHandle
+  to wait on, else None); with force_current_stream on the current stream. A non-cached dispatch waits on
+  the CPU for the receive counts. Every rank calls dispatch and combine in the same order. ValueError,
+  nothing enqueued, for: other group sizes (main also runs 8), topk above 8, more than 128 experts per
+  rank, rows not a multiple of 16 bytes, int32 topk_idx, odd config.num_sms, a config whose combine ring
+  can deadlock (NVL recv tokens below send tokens + 14), a buffer too small for the call, a destroyed
+  context. RuntimeError for a HIP failure or receive counts that do not arrive in time. Validated on
+  gfx942 and gfx950 with 2 and 4 GPUs.
+entry:
+  context: libdeepep_intranode_hip.so:deepep_intranode_hip_api
+  dispatch: src/runtime.py:dispatch
+  combine: src/runtime.py:combine
+build:
+  # main's build: each unit compiled to relocatable device code with its HIP flags, then one device link
+  - >-
+    for unit in intranode runtime capi; do "$HIPCC" $ARCH_FLAGS -c -fPIC -std=c++20 -O3 -fgpu-rdc
+    -fvisibility=hidden -DHIP_ENABLE_WARP_SYNC_BUILTINS=1 -fno-offload-uniform-block -mllvm --lsr-drop-solution=1
+    -mllvm -enable-post-misched=0 -mllvm -amdgpu-early-inline-all=true -DDISABLE_ROCSHMEM
+    -I"$COMMON/hip/base" -I"$COMMON/hip/device" -I"$ROCM_HOME/include" -Isrc "src/$unit.cu" -o "$OUT/$unit.o";
+    done
+  - >-
+    "$HIPCC" $ARCH_FLAGS -shared -g -O2 -fgpu-rdc --hip-link -Xoffload-linker --allow-multiple-definition
+    -Wl,-Bsymbolic "$OUT/intranode.o" "$OUT/runtime.o" "$OUT/capi.o" -o "$OUT/libdeepep_intranode_hip.so"
+    -lamdhip64
+  - rm -f "$OUT/intranode.o" "$OUT/runtime.o" "$OUT/capi.o"
+common_deps: [hip/device, hip/dtype, hip/base]
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_intranode.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The C++ DeepEP intranode path that main's Buffer runs on gfx942 and gfx950 (intranode_backend v1):
+  notify_dispatch / cached_notify_dispatch, the dispatch kernel, cached_notify_combine and the combine
+  kernel over channel rings in an uncached HIP-IPC buffer, and the barrier of the buffer's teardown. They
+  share the buffer layout, the barrier signals and the handle, so they are one Cell; the layout counts are
+  ep_dispatch_layout's.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - csrc/kernels/deep_ep/intranode.cu
+    - csrc/kernels/deep_ep/runtime.cu
+    - csrc/kernels/deep_ep/buffer.cuh
+    - csrc/kernels/deep_ep/launch.cuh
+    - csrc/kernels/deep_ep/utils.cuh
+    - csrc/include/primus_turbo/deep_ep/api.h
+    - csrc/include/primus_turbo/deep_ep/configs.h
+    - csrc/pytorch/deep_ep/deep_ep.cpp
+    - primus_turbo/pytorch/deep_ep/buffer.py
+    - primus_turbo/pytorch/deep_ep/_compat.py
+    - primus_turbo/pytorch/deep_ep/flydsl_intranode.py
+  changes: >-
+    The kernels and their launchers (intranode.cu, runtime.cu, buffer.cuh, utils.cuh, api.h, configs.h) are
+    verbatim but for their include lines; launch.cuh has the kernel launch line as hipify writes it, which is
+    what the build of main compiles; runtime.cu is built with DISABLE_ROCSHMEM (its rocSHMEM part is the
+    internode runtime). The NVL state of the C++ Buffer and its host steps (allocation, IPC open, teardown,
+    the CPU wait on the mapped counters) moved to a C API (src/capi.cu) behind a function table instead of
+    the torch extension (built with main's HIP flags: relocatable device code and its codegen options); the
+    host flow of Buffer::intranode_dispatch / intranode_combine and of
+    Buffer.dispatch / combine is Python (src/runtime.py), as main's FlyDSL runtime has it. Not kept: the
+    RDMA / low-latency parts, the 32 MiB workspace (unused intranode), destruction on garbage collection
+    (destroy() is explicit), get_local_buffer_tensor; PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM is the
+    force_current_stream argument. Refusals are ValueError (main raised RuntimeError from its checks); main's
+    8 ranks, topk above 8, int32 topk_idx and a combine ring below send + 14 tokens are refused.

@@ -1,0 +1,66 @@
+operator: ep_dispatch_combine
+arch: gfx1250
+backend: flydsl
+precision: [bf16, fp8_e4m3, fp32]
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {tokens: [1, 8192], hidden: [256, 7168], experts: [2, 256], topk: [1, 8], ranks: 2}
+  - {tokens: [1, 8192], hidden: [256, 7168], experts: [4, 512], topk: [1, 8], ranks: 4}
+contract: >-
+  DeepEP's intranode expert-parallel dispatch and combine, V2 (direct writes into fixed slots, one block per
+  channel, the rows moved with the Tensor Data Mover), on FlyDSL kernels for gfx1250, behind three entries that
+  work together. context(group, num_nvl_bytes, *, comm_stream=None, force_current_stream=False) makes the state,
+  collectively on every rank of a torch.distributed group of 2 or 4 ranks, each on its own GPU: a symmetric
+  uncached HIP-IPC heap of num_nvl_bytes (above the V2 metadata, holding the whole batch of the rank with the
+  most tokens, v2_heap_bytes), uncached barrier signals, and the epochs and reduce queue every call advances;
+  Context.destroy() releases it, collectively. dispatch(context, x, handle=None, num_tokens_per_rank=None,
+  is_token_in_rank=None, num_tokens_per_expert=None, topk_idx=None, topk_weights=None, expert_alignment=1,
+  num_worst_tokens=0, config=None, previous_event=None, async_finish=False, allocate_on_comm_stream=False) and
+  combine(context, x, handle, topk_weights=None, bias=None, config=None, previous_event=None, async_finish=False,
+  allocate_on_comm_stream=False) take and return what Buffer.dispatch and Buffer.combine of main do on one node
+  with intranode_backend v2: the outputs of V1 (deepep_intranode_v1_flydsl), handles of their own. Not
+  capturable in a CUDA graph. Every rank calls dispatch and combine in the same order. ValueError for other
+  group sizes, topk above 8, more than 128 experts per rank, int32 topk_idx, a heap too small, another GPU
+  than gfx1250. Without main's SDMA option (v2_sdma). NOT VALIDATED: written for gfx1250 and checked by
+  `check` only; its tests have never run (no gfx1250 node was available for communication).
+entry:
+  context: src/runtime.py:context
+  dispatch: src/runtime.py:dispatch
+  combine: src/runtime.py:combine
+common_deps: [flydsl/buffer_ops, flydsl/prims, flydsl/launch_cache]
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_intranode.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  The DeepEP intranode V2 kernels (notify_dispatch, cached_notify_dispatch, the V2 dispatch, a barrier and the
+  V2 combine with its reduce queue), which main's Buffer runs by default on gfx1250. They share the heap
+  layout, the epochs and the handle, so they are one Cell; the layout counts are ep_dispatch_layout's.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/deep_ep/intranode_v2_kernel.py
+    - primus_turbo/flydsl/deep_ep/sdma.py
+    - primus_turbo/flydsl/deep_ep/notify_kernel.py
+    - primus_turbo/flydsl/deep_ep/common.py
+    - primus_turbo/flydsl/deep_ep/arch.py
+    - primus_turbo/pytorch/deep_ep/flydsl_intranode.py
+    - primus_turbo/pytorch/deep_ep/buffer.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+  changes: >-
+    The kernel modules are verbatim but for their imports (FlyDSL helpers from the components flydsl/buffer_ops,
+    flydsl/prims, flydsl/launch_cache) and, in intranode_v2_kernel.py, the TDM guard fixed to main's default
+    "off" instead of PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD; sdma.py is kept because the kernels import it, its
+    packets are never built (no SDMA). runtime.py is flydsl_intranode.py without the V1 subclass, the layout
+    and the SDMA queues, with Buffer.dispatch / combine as entries on an explicit context;
+    PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM is the force_current_stream argument; refusals are ValueError.
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: the kernel modules adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team (Apache-2.0, LICENSE); the runtime and symm_mem.py are Primus-Turbo's (MIT), the host flow
+    derived from DeepEP
