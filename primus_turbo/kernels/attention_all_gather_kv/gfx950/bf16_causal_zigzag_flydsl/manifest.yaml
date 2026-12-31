@@ -1,0 +1,80 @@
+operator: attention_all_gather_kv
+arch: gfx950
+backend: flydsl
+precision: bf16
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {b: [1, 2], s: [1024, 32768], hq: [32, 64], hk: [4, 8], d: [64, 128], ranks: [2, 4]}
+contract: >-
+  Causal context-parallel attention over a group of ranks that all-gathers K / V, with the exchange
+  inside the kernels. Every rank of the group makes every call, in the same order, on one stream:
+  create_context(group, nbytes) -> AgkvContext (collective over an initialized torch.distributed group
+  of 2 or 4 ranks of one node: symmetric buffers over HIP IPC, flags and per-direction call counters;
+  nbytes at least context_bytes(ranks, chunk, batch, heads_k, head_dim) of the largest call) and
+  AgkvContext.destroy() (collective: waits for the peers, frees the buffers) are the caller's;
+  forward(q, k, v, *, ctx, save=True) -> (out, lse, saved_k, saved_v) and backward(dout, q, saved_k,
+  saved_v, out, lse, *, ctx) -> (dq, dk, dv) allocate their outputs. The sequence of s tokens is cut
+  into 2 * ranks chunks of c tokens and rank r holds chunk r then chunk 2 * ranks - 1 - r with every
+  head: q / out / dout / dq [2c, b, hq, d], k / v / dk / dv [2c, b, hk, d], sbhd, contiguous bfloat16;
+  lse fp32 [2, b * c, hq] (natural log, first chunk then second); saved K / V [(2 * ranks - 2 - r) * c
+  + 2c, b, hk, d]. dk / dv are this rank's, every rank's contributions summed. Causal, softmax scale d
+  ** -0.5. c a multiple of 128 (of 256 with d 64), at least 256; (hq, hk, d) one of (32, 4, 128), (32, 8, 128), (64, 8,
+  64); b 1 or 2; s = 2 * ranks * c at most 32768. The context counts calls on the host (they pick its
+  double-buffered banks): no graph capture. The kernels wait on the peers' kernels: collectives of the
+  same processes must use other hardware queues (GPU_MAX_HW_QUEUES >= 8). The first call of a shape
+  compiles with FlyDSL on every rank (a flag wait allows 300 s). Raises ValueError, launching nothing,
+  for anything else: another dtype, layout, shape or group size, a released context or one too small,
+  a context of another GPU, saved tensors of another shape.
+entry:
+  create_context: src/entry.py:create_context
+  forward: src/entry.py:forward
+  backward: src/entry.py:backward
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores
+  - flydsl/prims        # atomics, loads / stores with scopes, clocks, lane reads
+  - flydsl/launch_cache # the launch of the attention bodies' compiled objects
+description: >-
+  Main's fused all-gather-KV context-parallel attention (turbo.ops.flash_attn_agkv_func, the Llama 3
+  scheme, gfx950): one persistent FlyDSL forward kernel that pushes this rank's K / V halves over XGMI
+  into the peers' symmetric buffers and attends while they arrive (the dual-wave flash-attention body),
+  and one persistent backward kernel that stores the remote-key gradients into their owners' buffers
+  and sums what it received. The exchange state is an explicit context. Needs flydsl and an RCCL
+  process group.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/attention/agkv/fwd.py
+    - primus_turbo/flydsl/attention/agkv/bwd.py
+    - primus_turbo/flydsl/attention/agkv/comm.py
+    - primus_turbo/flydsl/attention/flash_attn_fwd_stock.py
+    - primus_turbo/flydsl/attention/flash_attn_bwd_flux.py
+    - primus_turbo/flydsl/utils/attn_helper_stock.py
+    - primus_turbo/flydsl/fused_collective_gemm/common.py
+    - primus_turbo/flydsl/deep_ep/common.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+    - primus_turbo/pytorch/ops/attention/agkv/attention_agkv.py
+  changes: >-
+    The kernel and helper files are unchanged except for relative imports and the components
+    flydsl/buffer_ops, flydsl/prims and flydsl/launch_cache in place of primus_turbo/flydsl/utils;
+    fused_collective_gemm/common.py is src/collective_common.py. src/ep_helpers.py holds the four
+    device helpers the kernels take from deep_ep/common.py (_asm, ld_lds, st_lds, _uniform_i64,
+    copied unchanged; the rest of that file reads the GPU when imported) and xcd_remap_pid of
+    gemm_helper_stock.py. src/entry.py is attention_agkv.py without autograd: the exchange of
+    _Exchange becomes the explicit AgkvContext (created and destroyed by the caller instead of a
+    per-group cache that regrows), the push / save unit plans and the launches unchanged; the
+    forward's per-exchange device state (keyed by the flags' address) is dropped when the context is
+    destroyed.
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team

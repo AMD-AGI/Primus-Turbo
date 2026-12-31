@@ -1,0 +1,92 @@
+operator: flex_attention
+arch: gfx950
+backend: flydsl
+precision: [bf16, fp16]
+frameworks: [pytorch]
+abi: python
+shapes:
+  - {b: [1, 64], sq: [1, 16384], sk: [1, 16384], hq: [1, 128], hk: [1, 128], dqk: [64, 192], dv: [64, 128]}
+contract: >-
+  Flex attention with a fixed menu of masks and score mods, the entries of
+  flex_attention/generic/bf16_triton in the same words; the caller owns every tensor. prepare(mask, *,
+  batch, heads, seqlen_q, seqlen_k, device=None, cu_seqlens_q=None, cu_seqlens_k=None) -> FlexMask, the
+  explicit mask context, kept by the caller for as long as it runs calls with that mask and released by
+  dropping it; mask is ("causal",) (kv_idx <= q_idx, top-left), ("sliding_window", left, right)
+  (q_idx - left <= kv_idx <= q_idx + right, 0 <= left, right <= 16384) or ("document", doc_ids)
+  (causal inside a document, doc_ids a contiguous int32 [batch, seqlen] tensor, dense calls with
+  seqlen_q == seqlen_k). Causal and window masks over equal lengths (under varlen one cu_seqlens tensor
+  for both sides) run the kernels' causal / local path; any other mask runs per element over block
+  lists of 128 x 128 (dense) or over every block (varlen). forward(q, k, v, out, lse, *, scale,
+  mask=None, score_mod=None, num_splits=1, cu_seqlens_q=None, cu_seqlens_k=None, max_seqlen_q=0,
+  max_seqlen_k=0) -> None writes every element of out and lse; backward(dout, q, k, v, out, lse, dq,
+  dk, dv, *, scale, mask=None, score_mod=None, dlse=None, score_grad=None, cu_seqlens_q=None,
+  cu_seqlens_k=None, max_seqlen_q=0, max_seqlen_k=0) -> None writes every element of dq, dk, dv
+  (deterministic: separate dQ and dK / dV kernels, no atomics) and, given, of score_grad. score_mod is
+  None, ("softcap", cap) (cap * tanh(score / cap), cap > 0) or ("rel_bias", rel_logits) (varlen: score
+  += rel_logits[cu_seqlens_q[b] + q_idx, h, q_idx - kv_idx] for 0 <= q_idx - kv_idx < RE; rel_logits
+  contiguous fp32 [Tq, Hq, RE], 1 <= RE <= 512; score_grad, fp32 like it, receives its gradient). Dense: q [b, sq, hq,
+  dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv], out / dout [b, sq, hq, dv], dq / dk / dv like q / k / v,
+  any strides with a unit stride in the last dimension (inputs may be expanded, outputs have no zero stride); lse / dlse contiguous fp32 [b,
+  hq, sq]. Varlen (cu_seqlens_q / cu_seqlens_k: contiguous int32, b + 1 offsets each, sq / sk their
+  longest sequences as max_seqlen_q / max_seqlen_k): q [Tq, hq, dqk], k / v [Tk, hk, d], lse [hq, Tq].
+  lse is the natural log; scale multiplies q.k before the score mod. All of q, k, v, out, dout, dq, dk,
+  dv bfloat16 or all float16, on the current GPU; hq a multiple of hk; (dqk, dv) one of (64, 64), (128,
+  128), (192, 128); num_splits in [1, 16], above 1 for dense calls on the causal / local path or
+  without a mask. Enqueued on torch's current stream. The first call of a static configuration (dtype,
+  head dims, GQA ratio, flags, mods) compiles with FlyDSL; the compiled kernels are kept per
+  configuration. The block lists are built by a Triton kernel. Raises ValueError, writing nothing, for
+  anything else: other dtypes or mixed ones, ranks, shapes that do not agree or lie outside the ranges,
+  tensors not on the current GPU, an output with a zero stride, a non-unit last stride, a mask or score mod outside
+  the menu, a mask context of another shape, layout or device. Written and validated for gfx950 (MI355X); on
+  another architecture it is outside its claim.
+entry:
+  prepare: src/entry.py:prepare
+  forward: src/entry.py:forward
+  backward: src/entry.py:backward
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  - flydsl/launch_cache   # the compiled launch per configuration
+description: >-
+  Main's FlyDSL flex attention (BACKEND=FLYDSL of turbo.ops.flex_attention / flex_attention_varlen) on
+  gfx950: the forward (FA4 structure, split-KV with a torch combine), the gfx950 deterministic backward
+  (separate dQ and dK / dV kernels), with the masks and score mods of a fixed menu: main's causal and
+  sliding-window masks, softcap and Inkling's relative-position bias (with its score-gradient hook) and
+  a document mask (the FlyDSL form of main's test). User-registered dual mods are not claimed. Needs
+  flydsl and triton.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/flex_attention/common.py
+    - primus_turbo/flydsl/flex_attention/flash_fwd.py
+    - primus_turbo/flydsl/flex_attention/flash_decode.py
+    - primus_turbo/flydsl/flex_attention/flash_bwd_gfx950.py
+    - primus_turbo/flydsl/flex_attention/mods.py
+    - primus_turbo/flydsl/flex_attention/torch_utils.py
+    - primus_turbo/pytorch/kernels/flex_attention/flex_attention_flydsl_impl.py
+    - primus_turbo/pytorch/kernels/flex_attention/flex_attention_block_mask_utils.py
+    - primus_turbo/pytorch/kernels/flex_attention/flex_attention_jit_utils.py
+    - primus_turbo/triton/flex_attention/flex_attention_block_mask_kernel.py
+    - primus_turbo/triton/flex_attention/flex_attention_utils.py
+    - primus_turbo/pytorch/ops/attention/flex_attention_masks.py
+    - tests/pytorch/ops/test_flex_attention_flydsl.py
+  changes: >-
+    The FlyDSL files are unchanged except for relative imports and the launch cache taken from the
+    component flydsl/launch_cache; flash_bwd_gfx950.py is src/flash_bwd.py (a file name may not carry
+    the architecture). flash_decode.py (paged single-token decode, reached only with a page table) is
+    kept with flash_fwd.py, which imports it; the entry builds no paged or fp8 kernel. The Triton block
+    classification kernel and flex_attention_block_mask_utils.py build the block lists, as main's
+    BlockMask does for this backend; flex_attention_utils.py reads its environment variables itself.
+    src/menu.py pairs each mask's Triton predicate with its FlyDSL form (main's dual mods; the document
+    mask from test_flex_attention_flydsl.py). src/entry.py is new: the checks, the explicit mask
+    context (main's BlockMask lists at 128 and their key-major transpose, built in prepare instead of
+    memoized per plan) and flex_attention_flydsl_impl's kernel construction and launch.
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team; structured after flash-attention's flash_attn/cute (FA4)
