@@ -290,6 +290,78 @@ def test_the_consumer_planes_backward_refuses_operands_that_do_not_fit(host):
                 proj_impl.mlp_proj_fp6_a6w4_act_planes_bwd_impl(*args)
 
 
+@pytest.mark.parametrize(
+    "m,k,match",
+    [
+        (0, K, r"M must be a positive multiple of 256.*M=0"),
+        (M, 0, r"K must be a positive multiple of 1024.*K=0"),
+        (0, 0, r"M must be a positive multiple of 256.*M=0"),
+    ],
+    ids=["M=0", "K=0", "M=0-K=0"],
+)
+def test_a_zero_size_is_refused_by_the_linear_planes_backward_before_any_kernel_or_packer_runs(
+    host, m, k, match
+):
+    """The pre-quantized backward shares ``_check_bwd_packs_and_shapes`` with the plain one, and 0 is a multiple of every tile, so a
+    zero M or K passed the ``%`` test of both. The refusal lives in that shared helper; this pins it for the pre-quantized form (the
+    check, the body and the op's fake), with the stand-in kernels and packers uncalled."""
+    p = _linear_packs(k=k)
+    args = [*_linear_bwd_args(m=m, k=k), p["w_col"], p["w_col_s"], F]
+    with pytest.raises(ValueError, match=match):
+        impl._check_bwd_planes(*args)
+    with pytest.raises(ValueError, match=match):
+        impl._linear_act_fp6_a6w4_bwd_planes(*args)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        with pytest.raises(ValueError, match=match):
+            impl.linear_act_fp6_a6w4_planes_bwd_impl(*args)
+    assert host.log == []
+
+
+@pytest.mark.parametrize(
+    "m,h,kp,match",
+    [
+        (0, H, KP, r"M must be a positive multiple of 256.*M=0"),
+        (M, 0, KP, r"H must be a positive multiple of 256.*H=0"),
+        (M, H, 0, r"Ko \+ F must be a positive multiple of 1024.*Ko \+ F=0"),
+        (0, 0, 0, r"M must be a positive multiple of 256.*M=0"),
+    ],
+    ids=["M=0", "H=0", "Ko+F=0", "M=0-H=0-Ko+F=0"],
+)
+def test_a_zero_size_is_refused_by_the_consumer_planes_backward_before_a_kernel_set_is_built(
+    host, monkeypatch, m, h, kp, match
+):
+    """The pre-quantized out-projection backward shares ``_check_act_bwd_packs`` with the plain one (the helper both checks call after
+    their own operand rules), so the refusal of a zero M, H or Ko + F has to live there and not in the plain check. This pins it for the
+    pre-quantized form: the check, the body with the kernel set guarded, and the op's fake."""
+
+    def tripwire(*args, **kwargs):
+        raise AssertionError("a kernel set was built for a zero-sized operand")
+
+    monkeypatch.setattr(proj_impl, "A6W4KernelSet", tripwire)
+    p = _consumer_packs(h=h, kp=kp)
+    args = [_t(m, h), _u8(kp, m // 2), _u8(kp, m // 32), p["w_o_col"], p["w_o_col_s"]]
+    with pytest.raises(ValueError, match=match):
+        proj_impl._check_act_bwd_planes(*args)
+    with pytest.raises(ValueError, match=match):
+        proj_impl._mlp_proj_fp6_a6w4_act_bwd_planes(*args)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        with pytest.raises(ValueError, match=match):
+            proj_impl.mlp_proj_fp6_a6w4_act_planes_bwd_impl(*args)
+    assert host.log == []
+
+
+@pytest.mark.parametrize("m,k", [(M, K), (512, 2048)])
+def test_the_linear_planes_backward_check_still_takes_positive_aligned_sizes(m, k):
+    p = _linear_packs(k=k)
+    impl._check_bwd_planes(*_linear_bwd_args(m=m, k=k), p["w_col"], p["w_col_s"], F)
+
+
+@pytest.mark.parametrize("m,h,kp", [(M, H, KP), (512, 768, 4096)])
+def test_the_consumer_planes_backward_check_still_takes_positive_aligned_sizes(m, h, kp):
+    p = _consumer_packs(h=h, kp=kp)
+    proj_impl._check_act_bwd_planes(_t(m, h), _u8(kp, m // 2), _u8(kp, m // 32), p["w_o_col"], p["w_o_col_s"])
+
+
 # ── the planes bodies against the plain ones ─────────────────────────────────────────────────────────────────
 
 
