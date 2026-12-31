@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Benchmark of ep_dispatch_combine/gfx1250/bf16_zero_sdma_hip, on the shapes and the timing of main's
+"""Benchmark of ep_dispatch_combine/gfx950/bf16_zero_ep_hip, on the shapes and the timing of main's
 benchmark/ops/training/bench_zero_ep_dispatch.py (cacd0a7a): per configuration, the time per iteration (median of
 three repeats, each the max over ranks of the mean over the iterations) of
 
@@ -26,7 +26,7 @@ from datetime import timedelta
 import torch
 import torch.distributed as dist
 
-KERNEL = "ep_dispatch_combine/gfx1250/bf16_zero_sdma_hip"
+KERNEL = "ep_dispatch_combine/gfx950/bf16_zero_ep_hip"
 # (tokens per rank, hidden, experts, topk): main's defaults; ranks are the job's.
 SHAPES = [(1024, 7168, 256, 8), (2048, 7168, 256, 8), (4096, 7168, 256, 8)]
 
@@ -74,7 +74,7 @@ class _Main:
     def __init__(self, group, T, H, E, K):
         from primus_turbo.pytorch.ops.moe.zero_ep_dispatch import ZeroEPPool
 
-        self.ctx = ZeroEPPool(group, E, K, H, T)
+        self.ctx = ZeroEPPool(group, E, K, H, T, num_queues=1)
         self.release = self.ctx.release
         self.dispatch, self.wait, self.combine = self.ctx.dispatch, self.ctx.wait, self.ctx.combine
 

@@ -27,7 +27,7 @@ from .context import ZeroEPContext, combine, dispatch
 from .engine import Native, ZeroEpApi
 from .supports import refusal
 
-KERNEL = "ep_dispatch_combine/gfx1250/bf16_zero_sdma_hip"
+KERNEL = "ep_dispatch_combine/gfx950/bf16_zero_ep_hip"
 
 
 def _context(native):
@@ -37,8 +37,8 @@ def _context(native):
             raise ValueError(f"{KERNEL}: {why}")
         if capacity is not None and not (isinstance(capacity, int) and capacity >= 1):
             raise ValueError(f"{KERNEL}: capacity {capacity!r} is not a positive number of rows")
-        if num_queues is not None:
-            raise ValueError(f"{KERNEL}: num_queues {num_queues!r}: only the default (16, or the lane's) is offered")
+        if num_queues is not None and not (isinstance(num_queues, int) and num_queues == 1):
+            raise ValueError(f"{KERNEL}: num_queues {num_queues!r}: one queue per peer link is what was tested")
         return ZeroEPContext(native, group, experts, topk, hidden, max_tokens, capacity=capacity, num_queues=num_queues)
 
     return context

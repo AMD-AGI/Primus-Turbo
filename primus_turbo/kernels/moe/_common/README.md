@@ -5,7 +5,7 @@ Code that several Cells of `moe/` are built from. Code that kernels outside this
 
 | Component | Provides | Used by |
 |---|---|---|
-| `hip/zero_ep` | ZeroEP for gfx950 and gfx1250: its kernels and its host engine, over the SDMA queues of `hip/sdma` | the `bf16_zero_sdma_hip` Cells of `ep_dispatch_combine` |
+| `hip/zero_ep` | ZeroEP for gfx950 and gfx1250: its kernels and its host engine, over the SDMA queues of `hip/sdma` | the `bf16_zero_ep_hip` Cells of `ep_dispatch_combine` |
 
 ## Use a component
 

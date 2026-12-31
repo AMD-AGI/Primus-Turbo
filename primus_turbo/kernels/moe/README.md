@@ -31,7 +31,7 @@ A kernel ID is `<operator>/<arch>/<cell>`, without `moe/`:
 
 ```bash
 python -m primus_turbo.kernels list --operator ep_dispatch_combine
-cell=ep_dispatch_combine/gfx950/bf16_zero_sdma_hip
+cell=ep_dispatch_combine/gfx950/bf16_zero_ep_hip
 python -m primus_turbo.kernels build "$cell"    # native Cells only, after an edit
 python -m primus_turbo.kernels test "$cell"     # needs one visible GPU per rank
 ```

@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""Tests of ep_dispatch_combine/gfx950/bf16_zero_sdma_hip: ZeroEP dispatch and combine through the Cell's entries.
+"""Tests of ep_dispatch_combine/gfx1250/bf16_zero_ep_hip: ZeroEP dispatch and combine through the Cell's entries.
 
 The pytest entries launch this file under torchrun on 1, 2, 3 and 4 ranks (one GPU each). Checks, on every rank:
 
@@ -31,7 +31,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-KERNEL = "ep_dispatch_combine/gfx950/bf16_zero_sdma_hip"
+KERNEL = "ep_dispatch_combine/gfx1250/bf16_zero_ep_hip"
 _E = {}
 
 
@@ -735,14 +735,14 @@ def _torchrun(nproc):
 def _runs_here():
     if not torch.cuda.is_available():
         return False
-    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx950":
+    if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx1250":
         return False
     from primus_turbo.kernels import _build, _cell
 
     return _build.available(_cell.by_id(KERNEL))
 
 
-_needs = pytest.mark.skipif(not _runs_here(), reason=f"{KERNEL} needs a gfx950 GPU and a build of the Cell")
+_needs = pytest.mark.skipif(not _runs_here(), reason=f"{KERNEL} needs a gfx1250 GPU and a build of the Cell")
 
 
 @_needs
