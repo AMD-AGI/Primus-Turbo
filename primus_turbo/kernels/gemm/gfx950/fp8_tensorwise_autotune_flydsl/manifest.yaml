@@ -1,0 +1,76 @@
+operator: gemm
+harness: gemm_fp8_tensorwise
+arch: gfx950
+backend: flydsl
+precision: [fp8_e4m3, fp8_e5m2, fp8_e5m2xe4m3, fp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: [NT, NN, TN]
+shapes:
+  - {m: [1, 65536], n: [1, 65536], k: [129, 65536]}
+contract: >-
+  run(a, a_scale_inv, b, b_scale_inv, out, *, layout, write="overwrite") -> None, the entry of
+  dispatch/gemm/contracts/gemm_fp8_tensorwise.py: 2-D torch tensors on one GPU, a and b float8_e4m3fn or
+  float8_e5m2, one of each too, a_scale_inv and b_scale_inv float32 tensors with one element on the GPU of a,
+  out [m, n] preallocated, bfloat16 or float16; a, b and out contiguous. out = a_scale_inv * b_scale_inv *
+  op(a) @ op(b), op a transposition where the layout (NT, NN or TN; TT has no kernel) has a T, accumulated in
+  fp32; write="overwrite" replaces every element of out, write="add" sets out = round(out + product). out
+  overlaps neither operand. k is at least 129 (the software pipeline needs two K blocks of 128; a K tail is
+  native), and the row length of each operand is a multiple of 4 (k in NT; k and n in NN; m and n in TN):
+  the loads into LDS move 4-byte words, and other rows are read shifted (the original kernel returns wrong
+  results there). Enqueued on torch's current stream of that GPU, not synchronized. The first call for a new
+  (layout, m, n, k, formats, out dtype, write) compiles with FlyDSL, which takes seconds; with
+  PRIMUS_TURBO_AUTO_TUNE on it also races the launch configurations of that shape, each checked for reproducible
+  and finite output, else it takes the first that builds and holds. State for the life of the
+  process: the compiled launches and picks (until primus_turbo.common.flydsl.autotune.runtime.clear()), and
+  per GPU and TN shape the split-K scratch and handoff flags of the TN whole-loop kernel, which two calls of
+  one shape running at once on two streams would share. Raises ValueError, writing nothing, for another layout
+  or write, operands that are not FP8, an out of another dtype, scales that are not float32 tensors of one
+  element on the GPU of a, other ranks, shapes that do not agree, tensors that are not contiguous or not on
+  one GPU, row lengths that are not a multiple of 4, m or n outside [1, 65536] and k outside [129, 65536];
+  RuntimeError on a GPU that is not gfx950 (it needs mfma_f32_16x16x128_f8f6f4).
+entry: src/entry.py:run
+takes:
+  write: [overwrite, add]
+  out: [bf16, fp16]
+supports: src/supports.py:supports
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives and the tuning engine only; the kernels, their tiles and the candidates raced are in src/.
+  - flydsl/buffer_ops     # buffer resources, raw buffer loads and stores
+  - flydsl/prims          # LDS barrier, integer helpers, wave-level reads
+  - flydsl/launch_cache   # run_compiled, which src/gemm_helper.py re-exports
+  - flydsl/autotune       # the engine that races the candidates of a shape and caches the pick
+description: >-
+  The FlyDSL FP8 GEMM with per-tensor scales of gfx950: NT, NN and TN, each an 8-wave 256 x 256 (or
+  128 x 256) skeleton with MFMA 16x16x128 f8f6f4, raced on long K against a 4-wave whole-loop kernel; for TN the
+  whole loop splits the K of its last pass in two, handed over in fp32; a native K tail. On main (cacd0a7a) it is
+  what the FLYDSL backend of
+  gemm_fp8 runs for TENSORWISE scales on gfx950 (GEMMFP8FlyDSLBackend in
+  primus_turbo/pytorch/kernels/gemm/gemm_fp8_impl.py). Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7a
+  upstream_paths:
+    - primus_turbo/flydsl/gemm/gemm_fp8_kernel_stock.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/pytorch/kernels/gemm/gemm_fp8_impl.py
+  changes: >-
+    src/kernel.py is gemm_fp8_kernel_stock.py and src/gemm_helper.py is gemm_helper_stock.py, both unchanged
+    but for their import lines (the helpers are this Cell's copy; buffer_ops, prims, launch_cache and autotune
+    are the components). gemm_fp8_kernel.py and gemm_helper.py of main pick the stock variant or, with
+    FLUX_FP4_PASSES and FLUX_FP8_FUSE_BIAS_EPILOGUE set, the flux fork; the Cell is the stock variant, which
+    main runs by default. Two fixes in src/kernel.py, marked (Cell): the split-K of the whole-loop TN takes two
+    slices only (_TN4_SPLIT_S, main (2, 3, 4)) and hands over in fp32 for a bf16 out too (_tn4_hand_ty): main adds
+    partial sums rounded to 16 bits there, which misses the bounds of the contract (TN 2048 x 4096 x 4096 among
+    the shapes); every other kernel and choice is main's. src/entry.py is new: the contract's checks with
+    ValueError, including the 4-byte row lengths that the original does not check (it computes those shapes
+    wrong), and the call of gemm_fp8_tensorwise_flydsl_kernel with the caller's out (beta=1 for write="add"), as
+    GEMMFP8FlyDSLBackend.execute calls it without trans_c
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the Primus-Turbo team
