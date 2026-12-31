@@ -336,6 +336,94 @@ def test_the_consumer_shape_rules_name_what_does_not_fit():
         assert err is not None and re.search(match, err), (match, err)
 
 
+def _linear_bwd_operands(m, k, n=N, f=F):
+    """``(grad_head, grad_act, out, x_col, x_col_s, w)``: the producer backward's operands for the forward of ``x [m, k]`` and
+    ``w [n, k]`` with ``act_features=f`` (``m`` a multiple of 256, so the saved packs are ``[k, m/2]`` and ``[k, m/32]``)."""
+    u8 = torch.uint8
+    return (_t(m, n - f), _t(m, f), _t(m, n), _t(k, m // 2, dtype=u8), _t(k, m // 32, dtype=u8), _t(n, k))
+
+
+@pytest.mark.parametrize(
+    "m,k,match",
+    [
+        (0, K, r"M must be a positive multiple of 256.*M=0"),
+        (M, 0, r"K must be a positive multiple of 1024.*K=0"),
+        (0, 0, r"M must be a positive multiple of 256.*M=0"),
+    ],
+    ids=["M=0", "K=0", "M=0-K=0"],
+)
+def test_a_zero_size_is_refused_by_the_producer_backward_before_any_kernel_or_packer_runs(host, m, k, match):
+    """M=0 and K=0 passed the ``%`` checks of the backward (0 is a multiple of everything), so a direct call of the op reached the
+    packers and the kernels. Autograd cannot reach it, because the forward refuses a zero M or K first, but the op can be called
+    on its own. The check refuses both with the forward's wording; the op's fake runs it, and no stand-in kernel or packer was
+    called."""
+    args = _linear_bwd_operands(m, k)
+    with pytest.raises(ValueError, match=match):
+        impl._check_bwd(*args, F)
+    with pytest.raises(ValueError, match=match):
+        impl._linear_act_fp6_a6w4_bwd(*args, F)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        with pytest.raises(ValueError, match=match):
+            impl.linear_act_fp6_a6w4_bwd_impl(*args, F)
+    assert host.log == []
+
+
+@pytest.mark.parametrize("m,k", [(M, K), (512, 2048)])
+def test_the_producer_backward_check_still_takes_positive_aligned_sizes(m, k):
+    args = _linear_bwd_operands(m, k)
+    impl._check_bwd(*args, F)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        gx, gw, gb = impl.linear_act_fp6_a6w4_bwd_impl(*args, F)
+    assert (gx.shape, gw.shape, gb.shape) == ((m, k), (N, k), (N,))
+
+
+def _consumer_bwd_operands(m, h, kp):
+    """``(grad_out, cat_col, cat_col_s, w_o)``: the consumer backward's operands for ``w_o [h, kp]`` (``kp = Ko + F``)."""
+    u8 = torch.uint8
+    return (_t(m, h), _t(kp, m // 2, dtype=u8), _t(kp, m // 32, dtype=u8), _t(h, kp))
+
+
+@pytest.mark.parametrize(
+    "m,h,kp,match",
+    [
+        (0, H, KP, r"M must be a positive multiple of 256.*M=0"),
+        (M, 0, KP, r"H must be a positive multiple of 256.*H=0"),
+        (M, H, 0, r"Ko \+ F must be a positive multiple of 1024.*Ko \+ F=0"),
+        (0, 0, 0, r"M must be a positive multiple of 256.*M=0"),
+    ],
+    ids=["M=0", "H=0", "Ko+F=0", "M=0-H=0-Ko+F=0"],
+)
+def test_a_zero_size_is_refused_by_the_consumer_backward_before_a_kernel_set_is_built(
+    host, monkeypatch, m, h, kp, match
+):
+    """M=0, H=0 and Ko + F=0 passed the ``%`` checks of the consumer's backward (0 is a multiple of everything), so a direct call
+    reached the packers and the kernels. The check refuses them with the forward's wording, the body does so before a kernel set
+    is built, and the op's fake runs the check."""
+
+    def tripwire(*args, **kwargs):
+        raise AssertionError("a kernel set was built for a zero-sized operand")
+
+    monkeypatch.setattr(proj_impl, "A6W4KernelSet", tripwire)
+    args = _consumer_bwd_operands(m, h, kp)
+    with pytest.raises(ValueError, match=match):
+        proj_impl._check_act_bwd(*args)
+    with pytest.raises(ValueError, match=match):
+        proj_impl._mlp_proj_fp6_a6w4_act_bwd(*args)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        with pytest.raises(ValueError, match=match):
+            proj_impl.mlp_proj_fp6_a6w4_act_bwd_impl(*args)
+    assert host.log == []
+
+
+@pytest.mark.parametrize("m,h,kp", [(M, H, KP), (512, 768, 4096)])
+def test_the_consumer_backward_check_still_takes_positive_aligned_sizes(m, h, kp):
+    args = _consumer_bwd_operands(m, h, kp)
+    proj_impl._check_act_bwd(*args)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        gcat, gw = proj_impl.mlp_proj_fp6_a6w4_act_bwd_impl(*args)
+    assert (gcat.shape, gw.shape) == ((m, kp), (h, kp))
+
+
 # ── the one weight ───────────────────────────────────────────────────────────────────────────────────────────
 
 
