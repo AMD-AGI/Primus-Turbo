@@ -1,0 +1,70 @@
+operator: grouped_gemm
+harness: grouped_gemm_fp8_tensorwise
+arch: gfx950
+backend: flydsl
+precision: [fp8_e4m3, fp8_e5m2, fp8_e5m2xe4m3, fp8_e4m3xe5m2]
+frameworks: [pytorch]
+abi: python
+layout: NN
+shapes:
+  - {g: [1, 1024], m: [1, 4194304], n: [4, 65536], k: [132, 16384]}
+contract: >-
+  run(a, a_scale_inv, b, b_scale_inv, group_offs, out, *, cap_cu=0) -> None, the call of
+  dispatch/grouped_gemm/contracts/grouped_gemm_fp8_tensorwise.py in layout NN: a [m, k] and b [g, k, n] in FP8 E4M3 or
+  E5M2 (float8_e4m3fn, float8_e5m2), each its own; float32 scales of one element each; out [m, n] bfloat16 or float16,
+  preallocated; int64 group_offs [g + 1]. Accumulated in fp32, scaled and rounded once; every row of out that
+  group_offs covers is overwritten, no other row is written. k and n are multiples of 4 (the copies to LDS read each
+  row of a and b from a 4-byte aligned offset), k at least 132 (two K steps of 128); any m, and a and b at any byte
+  address. All tensors are contiguous and on torch's current device; out overlaps no input.
+  The offsets are read on the GPU and not checked: they start at 0, do not decrease and stay within m. Enqueued on
+  torch's current stream, not synchronized. Where the tiles of 256 rows of m / g rows per group would not fill the
+  CUs, tiles of 128 rows run (a rule on the shape). The first call for a new (n, k, g, formats, out dtype, tile rows)
+  compiles with FlyDSL, which takes seconds and grows with k (the K loop is unrolled), and, where auto-tune is on, races
+  two configurations on balanced synthetic operands of 1024 and 8192 rows per group (allocated for the race, g * 8192 *
+  k bytes and more). cap_cu > 0 runs at most that many persistent workgroups, compiled once per cap_cu, and leaves the
+  other CUs free; it needs n a multiple of 8 (its
+  store writes 16 bytes of a row of out at once). Raises ValueError, writing nothing, for anything else, and RuntimeError on a GPU that is not gfx950.
+entry: src/entry.py:run
+takes:
+  out: [bf16, fp16]
+  cap_cu: true
+supports: src/supports.py:supports
+explain: src/config.py:explain
+owner: turbo-core
+tests: [tests/test_correctness.py]
+benchmarks: [benchmark/bench.py]
+common_deps:
+  # Low-level primitives and the engine of the race only; the algorithm is in src/.
+  - flydsl/buffer_ops   # buffer resources, raw buffer loads and stores
+  - flydsl/prims        # LDS barrier, integer helpers, wave-level reads and scans
+  - flydsl/autotune     # the engine that races candidates and caches the pick; what is raced is in src/config.py
+description: >-
+  Grouped-M FP8 NN GEMM with per-tensor scales for MI355X, the gradient of a of a mixture of experts: tiles of 256 (or
+  128) x 256 whose group is resolved on the GPU from the offsets (in SGPRs up to 8 groups, in lanes above), 2 x 4
+  waves, two LDS stages per operand half filled ahead, b read transposed from LDS (ds_read_b64_tr_b8) with graded
+  drains, a read line-aligned when k % 128 == 64, MFMA 16x16x128 (E4M3 or E5M2 per operand) accumulating in AGPRs,
+  narrowed bodies for the last block of rows of a group and the last block of columns, row-merged stores; one
+  workgroup per tile, or persistent workgroups with an LDS-staged store under a limit of CUs. Production on main: the
+  TENSORWISE NN path of the FLYDSL backend of the FP8 grouped GEMM on gfx950. Needs flydsl.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_fp8_kernel.py
+    - primus_turbo/flydsl/utils/gemm_helper_stock.py
+    - primus_turbo/pytorch/kernels/grouped_gemm/grouped_gemm_fp8_impl.py
+  changes: >-
+    src/kernel.py is _compile_grouped_nn of grouped_gemm_fp8_kernel.py and what it calls there, without the fused
+    SwiGLU-gradient epilogue, the padded stride of b (n_stride) and the accumulating epilogue (beta), which no caller
+    of this contract asks for; src/config.py is the NN half of its dispatch (_np_regime, _np_candidates, _np_launch,
+    the race on synthetic operands, the small-m and the persistent capped-CU launches); src/helpers.py is what they
+    use of gemm_helper_stock.py, unchanged. The kernels compile to the same machine code as main's but for the
+    offsets of the kernel arguments (the four dSwiGLU tensors and their stride are gone). src/entry.py is the host
+    wrapper of grouped_gemm_fp8_tensorwise_flydsl_kernel with a given out, ValueError for every refusal, and the
+    launches kept per GPU. It refuses what main's backend takes and computes wrong: k or n not a multiple of 4 (rows of
+    a or b off 4-byte alignment) and operands that are not contiguous
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    upstream headers: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the Primus-Turbo team
