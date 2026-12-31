@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``dispatch/grouped_gemm/contracts/``: each contract accepts a correct kernel and fails each kind of wrong one.
+"""``pytorch/ops/grouped_gemm/contracts/``: each contract accepts a correct kernel and fails each kind of wrong one.
 Needs one GPU of any architecture; the kernels here are torch expressions, not Cells."""
 
 import functools
@@ -14,13 +14,13 @@ import pytest
 import torch
 
 from primus_turbo.common.operand_format import mx as fmt
-from primus_turbo.dispatch.grouped_gemm.contracts import _groups
-from primus_turbo.dispatch.grouped_gemm.contracts import grouped_gemm as gm
-from primus_turbo.dispatch.grouped_gemm.contracts import grouped_gemm_mxfp8 as mx
-from primus_turbo.dispatch.grouped_gemm.contracts import (
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import _groups
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import grouped_gemm as gm
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import grouped_gemm_mxfp8 as mx
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import (
     grouped_gemm_mxfp8_variable_k as mxvk,
 )
-from primus_turbo.dispatch.grouped_gemm.contracts import grouped_gemm_variable_k as vk
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import grouped_gemm_variable_k as vk
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 

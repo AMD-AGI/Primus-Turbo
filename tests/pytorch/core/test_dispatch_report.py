@@ -10,8 +10,6 @@ import os
 import pytest
 
 import primus_turbo.common.envs as envs
-from primus_turbo.dispatch import _select as backend_mod
-from primus_turbo.dispatch._select import AutoKernelDispatcher, BackendEntry, KernelBackend
 from primus_turbo.pytorch.core.backend import (
     BackendChoice,
     BackendType,
@@ -21,6 +19,8 @@ from primus_turbo.pytorch.core.backend import (
     dump_dispatch_report,
     reset_dispatch_report,
 )
+from primus_turbo.pytorch.core.dispatch import _select as backend_mod
+from primus_turbo.pytorch.core.dispatch._select import AutoKernelDispatcher, BackendEntry, KernelBackend
 
 
 class _SmallOnly(KernelBackend):

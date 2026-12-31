@@ -4,8 +4,8 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The line between ``pytorch/ops/grouped_gemm.py``, which knows the training step, and
-``dispatch/grouped_gemm/api.py``, which knows the kernels: what each asks of the other. The choices are
+"""The line between ``pytorch/ops/grouped_gemm/bf16.py``, which knows the training step, and
+``pytorch/ops/grouped_gemm/dispatch/api.py``, which knows the kernels: what each asks of the other. The choices are
 checked for every architecture on any host (the architecture is faked); the weight gradients run on the GPU."""
 
 from pathlib import Path
@@ -14,11 +14,6 @@ import pytest
 import torch
 
 from primus_turbo.common.device import arch_of
-from primus_turbo.dispatch import _cells as dispatch_cells
-from primus_turbo.dispatch.grouped_gemm import _fp8 as dispatch_fp8
-from primus_turbo.dispatch.grouped_gemm import _shared as grouped_shared
-from primus_turbo.dispatch.grouped_gemm import api as dispatch
-from primus_turbo.dispatch.grouped_gemm import policies
 from primus_turbo.kernels import _build, discover
 from primus_turbo.pytorch.core.backend import (
     BackendType,
@@ -27,8 +22,13 @@ from primus_turbo.pytorch.core.backend import (
     dispatch_report,
     reset_dispatch_report,
 )
+from primus_turbo.pytorch.core.dispatch import _cells as dispatch_cells
 from primus_turbo.pytorch.ops import grouped_gemm as public_grouped_gemm
 from primus_turbo.pytorch.ops.grouped_gemm import grouped_gemm_variable_k_accum_impl
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import _fp8 as dispatch_fp8
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import _shared as grouped_shared
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import api as dispatch
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import policies
 
 pytestmark = pytest.mark.gfx1250
 

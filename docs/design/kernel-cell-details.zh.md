@@ -1,5 +1,12 @@
 # Kernel Cell 详细设计：目录、调用与发布（讨论稿）
 
+> **更新：dispatch 归算子。** 第 1 节提议的顶层内部包 `primus_turbo/dispatch/` 后来取消了。各算子的 `dispatch/` 和
+> `contracts/` 放进算子自己的文件夹 `primus_turbo/pytorch/ops/<operator>/`，算子之间共用的选择逻辑放在
+> `primus_turbo/pytorch/core/dispatch/`。正文保留讨论时的写法：文中的 `dispatch/<operator>/contracts/` 对应
+> `pytorch/ops/<operator>/contracts/`，`dispatch/<operator>/` 下的其它文件对应 `pytorch/ops/<operator>/dispatch/`，
+> `dispatch/_*.py` 对应 `pytorch/core/dispatch/_*.py`；文末的链接已指向新位置。“Ops 的共享部分不依赖具体框架、
+> JAX 不必导入 PyTorch”这一条随之不再成立，JAX 接入时要重新决定。现行布局见 [architecture.md](../architecture.md)。
+
 [设计方针](kernel-cell.zh.md)的分界是：**Kernels 回答“我有什么、我能做什么、我做得怎么样”；Ops 回答“这次调用应该用谁”。**
 
 **PyTorch 生产调用默认选 Torch Cell。** 例如普通的 `turbo.ops.gemm(a, b)`，Ops 默认指定 `gemm/generic/torch`，
@@ -381,28 +388,28 @@ JAX 目前仍有[直接启动路径][jax]，不能用 PyTorch 的验证结果宣
 [aiter]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/gemm/dispatch_aiter.py
 [bf16-cell]: ../../primus_turbo/kernels/gemm/gfx950/bf16_persistent_triton/src/entry.py
 [torch-bench]: ../../primus_turbo/kernels/gemm/gfx950/bf16_persistent_triton/benchmark/bench.py
-[gemm-harness]: ../../primus_turbo/dispatch/gemm/contracts/gemm.py
+[gemm-harness]: ../../primus_turbo/pytorch/ops/gemm/contracts/gemm.py
 [block-cell]: ../../primus_turbo/kernels/gemm/generic/fp8_blockwise_autotune_triton/src/entry.py
 [frontend]: ../../primus_turbo/pytorch/ops/gemm/fp8.py
 [trace]: ../../tests/pytorch/ops/test_gemm_trace.py
-[entry]: ../../primus_turbo/dispatch/grouped_gemm/api.py
+[entry]: ../../primus_turbo/pytorch/ops/grouped_gemm/dispatch/api.py
 [cell]: ../../primus_turbo/kernels/grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl/manifest.yaml
 [common]: ../../primus_turbo/common/README.md
-[harness]: ../../primus_turbo/dispatch/grouped_gemm/contracts/grouped_gemm_variable_k.py
+[harness]: ../../primus_turbo/pytorch/ops/grouped_gemm/contracts/grouped_gemm_variable_k.py
 [build]: ../../primus_turbo/kernels/_build.py
-[calls]: ../../primus_turbo/dispatch/grouped_gemm/_cells.py
+[calls]: ../../primus_turbo/pytorch/ops/grouped_gemm/dispatch/_cells.py
 [bench-driver]: ../../primus_turbo/kernels/_bench.py
 [cli]: ../../primus_turbo/kernels/__main__.py
 [bench]: ../../primus_turbo/kernels/grouped_gemm/gfx1250/bf16_variable_k_tdm_flydsl/benchmark/bench.py
 [ownership]: ../../primus_turbo/pytorch/core/grad_ownership.py
-[mx]: ../../primus_turbo/dispatch/grouped_gemm/_fp8.py
+[mx]: ../../primus_turbo/pytorch/ops/grouped_gemm/dispatch/_fp8.py
 [capabilities]: ../../primus_turbo/capabilities.py
 [dense]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/gemm/defaults/__init__.py
 [dense950]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/gemm/defaults/gfx950.py
 [dense1250]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/gemm/defaults/gfx1250.py
-[grouped]: ../../primus_turbo/dispatch/grouped_gemm/policies/__init__.py
+[grouped]: ../../primus_turbo/pytorch/ops/grouped_gemm/dispatch/policies/__init__.py
 [selection]: https://github.com/AMD-AGI/Primus-Turbo/blob/637e30759643efc88c1d119e95e46ada71475d57/primus_turbo/kernels/_dispatch_cells.py
-[gfx1250]: ../../primus_turbo/dispatch/grouped_gemm/policies/gfx1250.py
+[gfx1250]: ../../primus_turbo/pytorch/ops/grouped_gemm/dispatch/policies/gfx1250.py
 [training]: ../../benchmark/README.md
 [layout]: ../../primus_turbo/kernels/_cell.py
 [jax]: ../../primus_turbo/jax/lax/grouped_gemm_flydsl.py

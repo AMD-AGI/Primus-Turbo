@@ -22,7 +22,7 @@ from primus_turbo.pytorch.core.low_precision import (
     MXFP6_PACKED_TILE_BYTES,
     MXFP6_SCALE_TILE_BYTES,
 )
-from primus_turbo.pytorch.ops.quantization_fp6 import (
+from primus_turbo.pytorch.ops.quantization.fp6 import (
     quantize_mxfp6_col,
     quantize_mxfp6_dual,
     quantize_mxfp6_row,

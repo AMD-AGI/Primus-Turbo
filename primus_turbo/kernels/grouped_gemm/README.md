@@ -25,7 +25,7 @@ grouped_gemm/generic/<cell>/      # Cells whose source fits several; the manifes
 ```
 
 The contracts the Cells implement and are judged by are the operator's:
-[`dispatch/grouped_gemm/contracts/`](../../dispatch/grouped_gemm/contracts/__init__.py).
+[`pytorch/ops/grouped_gemm/contracts/`](../../pytorch/ops/grouped_gemm/contracts/__init__.py).
 
 `python -m primus_turbo.kernels list --operator grouped_gemm` lists the Cells from their manifests.
 Adding one edits nothing in this file.
@@ -33,9 +33,9 @@ Adding one edits nothing in this file.
 ## Contract
 
 A Cell implements one contract, a module of
-[`dispatch/grouped_gemm/contracts/`](../../dispatch/grouped_gemm/contracts/__init__.py) whose docstring says what a call
-means and whose literals are its words, and names it with `harness` (by default `grouped_gemm`). The rest of the module
-is the harness that judges a Cell. What decides the module:
+[`pytorch/ops/grouped_gemm/contracts/`](../../pytorch/ops/grouped_gemm/contracts/__init__.py) whose docstring says what
+a call means and whose literals are its words, and names it with `harness` (by default `grouped_gemm`). The rest of the
+module is the harness that judges a Cell. What decides the module:
 
 - **the family**, as above;
 - **the precision.** FP8 operands come with their scales, so their calls have more operands than those of
@@ -47,33 +47,34 @@ is the harness that judges a Cell. What decides the module:
 What they have in common is in `_groups.py`: the splits of the rows that every check runs (balanced, ragged,
 skewed, empty groups, a single group), the guarded output, the verdict per group, the timing protocol.
 
-**Forms.** Every contract defines the forms of a call in `TAKES`: bf16 / fp16 grouped-M `cap_cu`; variable-K
-`write` (overwrite or add), `out` (the dtype of the operands or fp32), `trans_c`, `cap_cu`. MXFP8 grouped-M
-`operand_format` (row-major, `block16`, `b_k_blocked`, defined in `common/operand_format/mx.py`), `out`, `cap_cu`;
-variable-K `operand_format` (row-major, `block16`), `write`, `out`. How the operands are stored is a form, not
-another contract: the reference is formed from the row-major operands, which the harness then stores as the form
-says, and a Cell names the formats it reads under `operand_format` in its manifest. A Cell has one entry,
-`run`, with the arguments its contract lists for the forms it takes (`OPERANDS`, then those), and lists what
-it takes beside the default under `takes` in its manifest; `bench` checks every form it lists on `FORM_SHAPES` of
-its `bench.py`, and with `--record` the evidence of each is on its own. A condition on the shape in some form is
-the Cell's `supports`, whose request names the form. The dispatch ([`dispatch/grouped_gemm/_cells.py`](../../dispatch/grouped_gemm/_cells.py)) tries
-the wordings of a call in turn: a Cell without `trans_c` gets the operands exchanged, one that cannot store
-where it may gets the call as an addition.
+**Forms.** Every contract defines the forms of a call in `TAKES`: bf16 / fp16 grouped-M `cap_cu`; variable-K `write`
+(overwrite or add), `out` (the dtype of the operands or fp32), `trans_c`, `cap_cu`. MXFP8 grouped-M `operand_format`
+(row-major, `block16`, `b_k_blocked`, defined in `common/operand_format/mx.py`), `out`, `cap_cu`; variable-K
+`operand_format` (row-major, `block16`), `write`, `out`. How the operands are stored is a form, not another contract:
+the reference is formed from the row-major operands, which the harness then stores as the form says, and a Cell names
+the formats it reads under `operand_format` in its manifest. A Cell has one entry, `run`, with the arguments its
+contract lists for the forms it takes (`OPERANDS`, then those), and lists what it takes beside the default under `takes`
+in its manifest; `bench` checks every form it lists on `FORM_SHAPES` of its `bench.py`, and with `--record` the evidence
+of each is on its own. A condition on the shape in some form is the Cell's `supports`, whose request names the form. The
+dispatch ([`pytorch/ops/grouped_gemm/dispatch/_cells.py`](../../pytorch/ops/grouped_gemm/dispatch/_cells.py)) tries the
+wordings of a call in turn: a Cell without `trans_c` gets the operands exchanged, one that cannot store where it may
+gets the call as an addition.
 
 ## Which Cell runs a call
 
 The dispatch words a call in the terms of its contract: bf16 / fp16 in
-[`dispatch/grouped_gemm/_cells.py`](../../dispatch/grouped_gemm/_cells.py), FP8 (per tensor, per row, MXFP8) in
-[`dispatch/grouped_gemm/_fp8.py`](../../dispatch/grouped_gemm/_fp8.py), each from the request metadata of the
-call alone, which is also its key. How Cells are then chosen, timed and pinned is the same for every
-operator ([`dispatch/_cells.py`](../../dispatch/_cells.py)). A Cell is a candidate of auto-tune, and can be pinned
-(`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`, `FP8:<kernel ID>`), by its directory alone; its
-`results.jsonl` is not read. What a backend runs when nobody asks for anything else is in
-[`dispatch/grouped_gemm/policies/<arch>.py`](../../dispatch/grouped_gemm/policies/__init__.py), data only: making a
-Cell the default is a line there, in a PR of its own. Without auto-tune a call is worded and checked once per kind, as the
-dense GEMM's is (`CellDispatcher.dispatch`). The front end quantizes MXFP8 operands before the call, so it asks first how the Cells that will run read them:
-`mxfp8_operand_format`, `mxfp8_reads_k_blocked` and `adds_mx_into` of `dispatch/grouped_gemm/_fp8.py` answer from the manifest of
-the Cell that the pin or the default names.
+[`pytorch/ops/grouped_gemm/dispatch/_cells.py`](../../pytorch/ops/grouped_gemm/dispatch/_cells.py), FP8 (per tensor, per
+row, MXFP8) in [`pytorch/ops/grouped_gemm/dispatch/_fp8.py`](../../pytorch/ops/grouped_gemm/dispatch/_fp8.py), each from
+the request metadata of the call alone, which is also its key. How Cells are then chosen, timed and pinned is the same
+for every operator ([`pytorch/core/dispatch/_cells.py`](../../pytorch/core/dispatch/_cells.py)). A Cell is a candidate
+of auto-tune, and can be pinned (`PRIMUS_TURBO_GROUPED_GEMM_BACKEND=BF16:<kernel ID>`, `FP8:<kernel ID>`), by its
+directory alone; its `results.jsonl` is not read. What a backend runs when nobody asks for anything else is in
+[`pytorch/ops/grouped_gemm/dispatch/policies/<arch>.py`](../../pytorch/ops/grouped_gemm/dispatch/policies/__init__.py),
+data only: making a Cell the default is a line there, in a PR of its own. Without auto-tune a call is worded and checked
+once per kind, as the dense GEMM's is (`CellDispatcher.dispatch`). The front end quantizes MXFP8 operands before the
+call, so it asks first how the Cells that will run read them: `mxfp8_operand_format`, `mxfp8_reads_k_blocked` and
+`adds_mx_into` of `pytorch/ops/grouped_gemm/dispatch/_fp8.py` answer from the manifest of the Cell that the pin or the
+default names.
 
 ## Configurations
 

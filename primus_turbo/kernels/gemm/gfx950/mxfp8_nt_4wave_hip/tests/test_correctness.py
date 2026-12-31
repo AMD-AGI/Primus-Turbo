@@ -24,7 +24,7 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
     pytest.skip("this Cell is written and validated for gfx950", allow_module_level=True)
 
 from primus_turbo import kernels  # noqa: E402
-from primus_turbo.dispatch.gemm.contracts import gemm_mxfp8 as harness  # noqa: E402
+from primus_turbo.pytorch.ops.gemm.contracts import gemm_mxfp8 as harness  # noqa: E402
 
 KERNEL = "gemm/gfx950/mxfp8_nt_4wave_hip"
 CELL = kernels.by_id(KERNEL)
@@ -43,7 +43,7 @@ SHAPES = [
     (2048, 4096, 14336),
     (4096, 4096, 4096),
 ]
-# above the claimed range, which the TURBO backend runs too (any_shape in dispatch/gemm/policies/gfx950.py)
+# above the claimed range, which the TURBO backend runs too (any_shape in pytorch/ops/gemm/dispatch/policies/gfx950.py)
 ABOVE = [
     (32768, 256, 4096),
     (256, 32768, 4096),

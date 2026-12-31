@@ -18,9 +18,9 @@ import ctypes
 import pytest
 import torch
 
-from primus_turbo.dispatch.quantization import api as QI
 from primus_turbo.pytorch.core.low_precision import ScalingRecipe
 from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.ops.quantization.dispatch import api as QI
 from tests.pytorch.ref import mxfp8_ref as R
 from tests.pytorch.ref.mxfp8_ref import assert_bytes_equal as _eq
 from tests.pytorch.ref.mxfp8_ref import mx_input as _x

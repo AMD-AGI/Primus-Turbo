@@ -35,7 +35,7 @@ from primus_turbo.pytorch.ops import (
     set_sr_seed,
     sr_step_seed,
 )
-from primus_turbo.pytorch.ops.quantization import _splitmix64
+from primus_turbo.pytorch.ops.quantization.fp8_fp4 import _splitmix64
 
 _SR = ScalingRecipe(use_sr=True)
 _MX = dict(granularity=ScalingGranularity.MX_BLOCKWISE, block_size=MXFP4_BLOCK_SIZE)

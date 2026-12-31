@@ -24,12 +24,12 @@ if tuple(torch.cuda.get_device_capability()) != (9, 5):
 
 from primus_turbo import kernels  # noqa: E402
 from primus_turbo.common.flydsl.autotune import runtime  # noqa: E402
-from primus_turbo.dispatch.grouped_gemm.contracts import (  # noqa: E402
-    grouped_gemm_mxfp8 as harness,
-)
 from primus_turbo.kernels.grouped_gemm.gfx950.mxfp8_nt_grouped_m_flydsl.src import (  # noqa: E402
     config,
     entry,
+)
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import (  # noqa: E402
+    grouped_gemm_mxfp8 as harness,
 )
 
 run = entry.run

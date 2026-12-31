@@ -23,8 +23,8 @@ if not torch.cuda.is_available():
 
 import primus_turbo.pytorch  # noqa: E402, F401  loads the extension that holds the hipBLASLt launcher
 from primus_turbo import kernels  # noqa: E402
-from primus_turbo.dispatch.gemm.contracts import gemm as harness  # noqa: E402
 from primus_turbo.kernels.gemm.generic.bf16_hipblaslt.src.entry import run  # noqa: E402
+from primus_turbo.pytorch.ops.gemm.contracts import gemm as harness  # noqa: E402
 
 CELL = kernels.by_id("gemm/generic/bf16_hipblaslt")
 if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] not in CELL.archs:

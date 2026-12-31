@@ -9,25 +9,26 @@ built, and how it is used. The rest explains the Cell, its tests and its benchma
 ```text
 primus_turbo/
   pytorch/                          the PyTorch front end
-    ops/  modules/                  public operators and layers (turbo.ops.gemm ...), autograd
+    ops/<operator>/                 one folder per operator (Ops): gemm, grouped_gemm, quantization
+      bf16.py, fp8.py               the public operators (turbo.ops.gemm ...) and their autograd
+      contracts/<contract>.py       what a Cell of one signature implements: its words (literals) and the harness
+                                    that judges it (reference, bounds, required shapes, timing)
+      dispatch/api.py               which kernel runs a call: the entries the files above call; dispatch/_<family>.py
+                                    its dispatchers, which word a call in its contract from its metadata
+      dispatch/policies/<arch>.py   what runs a call when nobody asks: data, one file per architecture
+    ops/quantization/dispatch/      which kernel quantizes a tensor (components, no Cells, so no contracts)
+    modules/                        the layers
     core/                           the backend settings, quantization configs, gradient ownership
+    core/dispatch/                  what the operators share of the choice of a kernel; imports no operator
+      _select.py, _cells.py         how a kernel is chosen, tuned and reported, for every operator
+      _request.py                   a call as the dispatch reads it: request metadata, Call
+      _backend.py                   KernelBackend: what the dispatch chooses, times, records and runs
+      _tune_store.py                auto-tune's winners on disk
     bindings/                       C++: registers the torch operators, converts their tensors
-  jax/                              the JAX front end
+  jax/                              the JAX front end; it calls its kernels itself, not through the dispatch
     lax/  primitive/  core/         public functions and JAX primitives
     bindings/                       C++: the FFI handlers
-  dispatch/                         which kernel runs a call, for every front end (Ops); imports no front end
-    _select.py, _cells.py           how a kernel is chosen, tuned and reported, for every operator
-    _request.py                     a call as the dispatch reads it: request metadata, Call
-    _backend.py                     KernelBackend: what the dispatch chooses, times, records and runs
-    _tune_store.py                  auto-tune's winners on disk
-    gemm/api.py                     the dense GEMM's entries; gemm/_<family>.py its dispatchers, which word a call in
-                                    its contract from its metadata
-    gemm/contracts/<contract>.py    what a Cell of one signature implements: its words (literals) and the harness
-                                    that judges it (reference, bounds, required shapes, timing)
-    gemm/policies/<arch>.py         what runs a call when nobody asks: data, one file per architecture
-    grouped_gemm/                   the same for the grouped GEMM
-    quantization/api.py             which kernel quantizes a tensor (components, no Cells)
-  kernels/                          Kernel Cells and the tools that read them; imports nothing of dispatch/, and
+  kernels/                          Kernel Cells and the tools that read them; imports nothing of the dispatch, and
                                     reads a contract by its name
     <operator>/<arch>/<cell>/       one kernel: manifest.yaml, src/, tests/, benchmark/, results.jsonl
   common/<technology>/<component>/  source that several kernels are built from (hip, flydsl, triton)
@@ -46,9 +47,9 @@ Every source file has one owner, and it is changed in its owner's directory:
 | a kernel, its launcher, its template instances, its private headers | the Cell: `kernels/<operator>/<arch>/<cell>/src/` |
 | source that several production kernels are built from | a [component](../primus_turbo/common/README.md): `common/<technology>/<component>/` |
 | registering an operator with a framework and converting its tensors | the front end: `pytorch/bindings/`, `jax/bindings/` |
-| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator's dispatch: `dispatch/<operator>/`, with its defaults as data in `dispatch/<operator>/policies/<arch>.py` (the dense and the grouped GEMM) |
-| what a Cell of one signature implements, and how it is judged | the operator: `dispatch/<operator>/contracts/<contract>.py` |
-| the public API, autograd, what a gradient is written to | the front end: `pytorch/ops`, `pytorch/modules`, `jax/lax` |
+| the choice of a kernel for a call: default backend, limits, auto-tune, fallback | the operator's dispatch: `pytorch/ops/<operator>/dispatch/`, with its defaults as data in `dispatch/policies/<arch>.py` (the dense and the grouped GEMM); what every operator shares of it is `pytorch/core/dispatch/` |
+| what a Cell of one signature implements, and how it is judged | the operator: `pytorch/ops/<operator>/contracts/<contract>.py` |
+| the public API, autograd, what a gradient is written to | the front end: the other files of `pytorch/ops/<operator>/`, `pytorch/modules`, `jax/lax` |
 
 There is no separate native source tree. C++ and HIP files sit beside the Python of their owner,
 and the build finds them there.
@@ -134,10 +135,10 @@ gemm_nt(a, w, out_fp32, write="add")                  # a form the manifest list
 
 | Step | Where |
 |---|---|
-| public operator, autograd | `primus_turbo/pytorch/ops/grouped_gemm.py` |
-| the operator's entry, and its default backend | `grouped_gemm` and `_default` in `primus_turbo/dispatch/grouped_gemm/api.py` |
-| the call in the words of its contract (`dispatch/grouped_gemm/contracts/grouped_gemm.py`) | `GROUPED_M` in `primus_turbo/dispatch/grouped_gemm/_cells.py` |
-| the Cell the FlyDSL backend runs by default | `primus_turbo/dispatch/grouped_gemm/policies/gfx950.py`, data only |
+| public operator, autograd | `primus_turbo/pytorch/ops/grouped_gemm/bf16.py` |
+| the operator's entry, and its default backend | `grouped_gemm` and `_default` in `primus_turbo/pytorch/ops/grouped_gemm/dispatch/api.py` |
+| the call in the words of its contract (`pytorch/ops/grouped_gemm/contracts/grouped_gemm.py`) | `GROUPED_M` in `primus_turbo/pytorch/ops/grouped_gemm/dispatch/_cells.py` |
+| the Cell the FlyDSL backend runs by default | `primus_turbo/pytorch/ops/grouped_gemm/dispatch/policies/gfx950.py`, data only |
 | the Cell it runs | `grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl`, entry `src/entry.py:run` |
 | the kernel and the shapes it takes | the Cell's `src/kernel.py` and `src/supports.py` |
 | its tests | the Cell's `tests/test_correctness.py`: `python -m primus_turbo.kernels test grouped_gemm/gfx950/bf16_nt_grouped_m_flydsl` |
@@ -148,36 +149,38 @@ The backward goes the same way: the gradient of `a` to `bf16_nn_grouped_m_flydsl
 and `PRIMUS_TURBO_DISPATCH_REPORT` says so. The dense GEMM is followed the same way, with auto-tune and pinned
 Cells, in [`pytorch/ops/gemm/README.md`](../primus_turbo/pytorch/ops/gemm/README.md).
 
-**How Cells are chosen is written once**, in [`dispatch/_cells.py`](../primus_turbo/dispatch/_cells.py):
-which Cells compete, a pin by kernel ID, the reason for a refusal, the winners on disk. An
-operator adds a `Cells` that says how one of its calls reads in the words of its contract, and names no Cell
-there. The dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the grouped GEMM (bf16, fp16, MXFP8) are on it: a new
-Cell of theirs joins auto-tune by its directory alone. Their calls go one way, `CellDispatcher.dispatch`, which
-without auto-tune checks a call against the contracts once per kind, and hands a tensor of the caller's (`out`) to one
-kernel once: a failure after that is raised, not run again elsewhere. The other operators still name their Cells in
-`dispatch*.py`.
+**How Cells are chosen is written once**, in
+[`pytorch/core/dispatch/_cells.py`](../primus_turbo/pytorch/core/dispatch/_cells.py): which Cells compete, a pin by
+kernel ID, the reason for a refusal, the winners on disk. An operator adds a `Cells` that says how one of its calls
+reads in the words of its contract, and names no Cell there. The dense GEMM (bf16, fp16, fp32, FP8, MXFP8) and the
+grouped GEMM (bf16, fp16, MXFP8) are on it: a new Cell of theirs joins auto-tune by its directory alone. Their calls go
+one way, `CellDispatcher.dispatch`, which without auto-tune checks a call against the contracts once per kind, and hands
+a tensor of the caller's (`out`) to one kernel once: a failure after that is raised, not run again elsewhere. The other
+operators still name their Cells in `dispatch*.py`.
 
-The two sides of that call divide the work, and neither knows the other's part:
+The two sides of that call are files of one folder, `pytorch/ops/grouped_gemm/`. They divide the work, and neither
+knows the other's part:
 
-- **The front end** knows the training step: which gradients are computed and what they need saved, whether
-  the gradient of `w` is returned or added to `w.main_grad`, and whether that addition may replace what is
-  there because it is the first of the step. It passes operands, the tensor to write and `may_store`. It
-  names no architecture and no Cell.
-- **The operator** knows the kernels: the default on this device, what each takes, the pin of the user,
+- **The front end** (`bf16.py`, `fp8.py`) knows the training step: which gradients are computed and what they need
+  saved, whether the gradient of `w` is returned or added to `w.main_grad`, and whether that addition may replace what
+  is there because it is the first of the step. It passes operands, the tensor to write and `may_store`. It names no
+  architecture and no Cell.
+- **The dispatch** (`dispatch/`) knows the kernels: the default on this device, what each takes, the pin of the user,
   auto-tune, the fallback, and that a single group is a dense GEMM. It stores only under a pinned choice, which
   cannot change between two steps, and answers what it did, for example that it stored into the tensor instead of
-  adding, and the front end records that. It imports no front end
-  (`python -m primus_turbo.kernels check` refuses it).
+  adding, and the front end records that. It imports none of the front-end files: of `primus_turbo.pytorch` only
+  `core/dispatch` and the `dispatch/` and `contracts/` of operators
+  (`python -m primus_turbo.kernels check` refuses anything else).
 
-So a new variable-K Cell changes `kernels/grouped_gemm/` only, and a new rule for merging or owning
-`main_grad` changes `pytorch/ops` only. MXFP8 operands are quantized before the call, pre-quantized weights in the
-public API included, so the front end asks the operator first which format its kernels read (`mxfp8_operand_format`
-of `dispatch/gemm/api.py` and `dispatch/grouped_gemm/_fp8.py`, from the manifest of the Cell that runs the call)
-and quantizes into it; the recipes of `block16` are `mx1250_recipes` in
-`pytorch/ops/utils.py`. `mx_wgrad_accum_supported`, which frameworks ask before they let the weight gradient be added
-into `main_grad`, is answered the same way (`adds_mx_into`), on every GPU. The quantizers follow the same split:
-`dispatch/quantization/api.py` chooses among the kernels in `common/*/quantization`, which are components and
-not Cells.
+So a new variable-K Cell changes `kernels/grouped_gemm/` only, and a new rule for merging or owning `main_grad` changes
+the front-end files only. MXFP8 operands are quantized before the call, pre-quantized weights in the public API
+included, so the front end asks the operator first which format its kernels read (`mxfp8_operand_format` of
+`pytorch/ops/gemm/dispatch/api.py` and `pytorch/ops/grouped_gemm/dispatch/_fp8.py`, from the manifest of the Cell that
+runs the call) and quantizes into it; the recipes of `block16` are `mx1250_recipes` in `pytorch/ops/utils.py`.
+`mx_wgrad_accum_supported`, which frameworks ask before they let the weight gradient be added into `main_grad`, is
+answered the same way (`adds_mx_into`), on every GPU. The quantizers follow the same split:
+`pytorch/ops/quantization/dispatch/api.py` chooses among the kernels in `common/*/quantization`, which are components
+and not Cells.
 
 The JAX grouped GEMM (`jax/lax/grouped_gemm_flydsl.py`) is not migrated to this split: it launches the gfx950
 grouped GEMM Cells itself, through their `src/kernel.py` and `src/entry.py`, instead of asking the operator.
@@ -206,7 +209,7 @@ Cells of the contracts that the feature needs.
 
 A **contract** is one call signature, shared by all Cells of that signature, whoever wrote them: its words (shape
 fields, operands, layouts, precisions, forms) and its harness (reference, tolerances, timing protocol), in one module of
-the operator's, `dispatch/<operator>/contracts/<contract>.py`, which the field `harness` of a manifest names. Grouped
+the operator's, `pytorch/ops/<operator>/contracts/<contract>.py`, which the field `harness` of a manifest names. Grouped
 GEMM keeps grouped-M (forward, gradient of `a`) and variable-K (gradient of `b`) as separate contracts.
 
 What a caller may ask of one product beside the shape is a **form** of the call: add to `out` or replace it, an

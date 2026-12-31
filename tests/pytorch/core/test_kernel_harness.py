@@ -4,18 +4,18 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``dispatch/gemm/contracts/gemm.py``, the GEMM contract for Kernel Cells: it accepts a correct kernel in every
+"""``pytorch/ops/gemm/contracts/gemm.py``, the GEMM contract for Kernel Cells: it accepts a correct kernel in every
 layout and precision, and fails each kind of wrong one. Needs one GPU of any architecture; the
 kernels here are torch expressions, not Cells."""
 
 import pytest
 import torch
 
-from primus_turbo.dispatch.gemm.contracts import _quantized
-from primus_turbo.dispatch.gemm.contracts import gemm as harness
-from primus_turbo.dispatch.gemm.contracts import gemm_fp8_tensorwise as fp8
-from primus_turbo.dispatch.gemm.contracts import gemm_mxfp8 as mx
 from primus_turbo.kernels import _records as records
+from primus_turbo.pytorch.ops.gemm.contracts import _quantized
+from primus_turbo.pytorch.ops.gemm.contracts import gemm as harness
+from primus_turbo.pytorch.ops.gemm.contracts import gemm_fp8_tensorwise as fp8
+from primus_turbo.pytorch.ops.gemm.contracts import gemm_mxfp8 as mx
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 

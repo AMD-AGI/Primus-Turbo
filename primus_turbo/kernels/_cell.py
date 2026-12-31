@@ -31,14 +31,18 @@ FAMILY_README = "README.md"  # an operator directory (kernels/<operator>/) holds
 MANIFEST = "manifest.yaml"
 COMPONENT = "component.yaml"
 RESULTS = "results.jsonl"
-# Which kernel runs a call of an operator is not here: it is the dispatch's, primus_turbo/dispatch/<operator>/, with its
-# defaults as data in policies/<arch>.py. The front ends call it, so it imports none of them; nothing under kernels/
-# imports it. A library's kernels (hipBLASLt, CK, AITER) are Cells like any other.
-DISPATCH = "dispatch"
-# What a Cell implements is the operator's too: dispatch/<operator>/contracts/<contract>.py, which the field harness of
-# a manifest names. It states the words of the contract as literals (CONTRACT_CONSTANTS), which the Cells are held to
-# and the dispatch words a call in, and the harness that judges a Cell for bench: the reference, the bounds, the shapes
-# that its evidence includes (HARNESS_CONSTANTS) and the timing.
+# Which kernel runs a call of an operator is not here: it is the operator's, in its package
+# primus_turbo/pytorch/ops/<operator>/: dispatch/, with its defaults as data in dispatch/policies/<arch>.py, on what the
+# operators share of the choice, primus_turbo/pytorch/core/dispatch/. The front-end files beside it call it, so it
+# imports none of them; nothing under kernels/ imports it. A library's kernels (hipBLASLt, CK, AITER) are Cells like
+# any other.
+OPS = ("pytorch", "ops")  # primus_turbo/pytorch/ops/<operator>/
+SELECTION = ("pytorch", "core", "dispatch")  # what the operators share of the choice of a kernel
+DISPATCH = "dispatch"  # of an operator: pytorch/ops/<operator>/dispatch/
+# What a Cell implements is the operator's too: pytorch/ops/<operator>/contracts/<contract>.py, which the field harness
+# of a manifest names. It states the words of the contract as literals (CONTRACT_CONSTANTS), which the Cells are held
+# to and the dispatch words a call in, and the harness that judges a Cell for bench: the reference, the bounds, the
+# shapes that its evidence includes (HARNESS_CONSTANTS) and the timing.
 CONTRACTS = "contracts"
 FRONT_ENDS = ("pytorch", "jax")
 # What a contract may import besides the modules beside it, the standard library, components and the names
@@ -172,7 +176,7 @@ class Cell:
 
     @property
     def harness(self):
-        """The name of the contract the Cell implements (``dispatch/<operator>/contracts/<harness>.py``): the
+        """The name of the contract the Cell implements (``pytorch/ops/<operator>/contracts/<harness>.py``): the
         operator's own, or the one of the operator's variant the manifest names."""
         return self.manifest.get("harness") or self.manifest["operator"]
 
@@ -325,7 +329,7 @@ def validate(manifest, path, root=PACKAGE_ROOT):
     harness = manifest.get("harness")
     if "harness" in manifest and not (isinstance(harness, str) and harness.isidentifier()):
         errors.append(
-            f"harness {harness!r} must be the name of a contract ({DISPATCH}/<operator>/{CONTRACTS}/<harness>.py)"
+            f"harness {harness!r} must be the name of a contract ({'/'.join(OPS)}/<operator>/{CONTRACTS}/<harness>.py)"
         )
     if "takes" in manifest:
         errors += _takes_errors(manifest["takes"])
@@ -1198,12 +1202,12 @@ def _results_errors(cell):
 
 def contract_path(root, operator, contract):
     """Where the contract ``contract`` of ``operator`` is, whether or not it exists."""
-    return Path(root) / DISPATCH / operator / CONTRACTS / f"{contract}.py"
+    return Path(root).joinpath(*OPS, operator, CONTRACTS, f"{contract}.py")
 
 
 def contract_module(operator, contract=None):
     """The module name of a contract, or of the package that holds the contracts of ``operator``."""
-    return ".".join([PACKAGE, DISPATCH, operator, CONTRACTS, *([contract] if contract else [])])
+    return ".".join([PACKAGE, *OPS, operator, CONTRACTS, *([contract] if contract else [])])
 
 
 def _contract_imports(path, operator):
@@ -1216,7 +1220,8 @@ def _contract_imports(path, operator):
     except (OSError, SyntaxError, ValueError, RecursionError, MemoryError) as e:
         return set(), set(), [f"cannot be parsed ({type(e).__name__}: {' '.join(str(e).split())})"]
     modules, components, errors = set(), set(), []
-    root = path.parents[3]
+    root = path.parents[len(OPS) + 2]
+    depth = len(package.split(".")) + 1  # of the name of a contract module
 
     def imported(name, imports_from=False):
         parts = name.split(".")
@@ -1247,7 +1252,7 @@ def _contract_imports(path, operator):
             for alias in node.names:
                 imported(alias.name)
         elif isinstance(node, ast.ImportFrom):
-            base = package.split(".")[: max(0, 5 - node.level)] if node.level else []
+            base = package.split(".")[: max(0, depth - node.level)] if node.level else []
             base = ".".join(base + ([node.module] if node.module else []))
             if any(alias.name == "*" for alias in node.names):
                 errors.append(f"imports * from {base}: name what is imported")
@@ -1271,7 +1276,7 @@ def contract_import_errors(root):
     the names ``primus_turbo.kernels`` offers, and any that cannot be followed. An ``__init__.py`` is a docstring
     only."""
     errors = []
-    for path in sorted(Path(root).glob(f"{DISPATCH}/*/{CONTRACTS}/*.py")):
+    for path in sorted(Path(root).joinpath(*OPS).glob(f"*/{CONTRACTS}/*.py")):
         label = path.relative_to(root).as_posix()
         errors += [f"{label}: {e}" for e in _contract_imports(path, path.parents[1].name)[2]]
         if path.name == "__init__.py":
@@ -1284,8 +1289,14 @@ def contract_import_errors(root):
     return errors
 
 
-# What nothing under kernels/ imports: the choice of a kernel (dispatch/<operator>/api.py ...).
-_CHOICE = re.compile(rf"{PACKAGE}\.{DISPATCH}(\..+)?")
+# What nothing under kernels/ imports: the choice of a kernel, what the operators share of it (pytorch/core/dispatch)
+# and an operator's (pytorch/ops/<operator>/dispatch/api.py ...).
+_SELECTION = ".".join((PACKAGE, *SELECTION))
+_OPERATORS = re.escape(".".join((PACKAGE, *OPS)))
+_CHOICE = re.compile(rf"{re.escape(_SELECTION)}(\..+)?|{_OPERATORS}\.[^.]+\.{DISPATCH}(\..+)?")
+# What an operator's dispatch imports of a front end besides the shared selection code: the dispatch and the contracts
+# of operators.
+_OF_OPERATORS = re.compile(rf"{_OPERATORS}\.[^.]+\.({DISPATCH}|{CONTRACTS})(\..+)?")
 
 
 def _absolute(module, level, file, root):
@@ -1298,33 +1309,48 @@ def _absolute(module, level, file, root):
 
 
 def dispatch_import_errors(root):
-    """The dispatch code that imports a front end: the choice of a kernel and the contracts belong to the operator, and
-    what a training step does with the result to the front end that calls it. And the Cell tools (``kernels/*.py``)
-    that import the choice of a kernel: they read a contract by its name, whoever chooses. (A Cell imports its own
-    files, components and external libraries only; a contract is held to its own rule, which allows less.)"""
+    """The dispatch code that imports more of a front end than the choice of a kernel. What the operators share of it
+    (``pytorch/core/dispatch``) imports no operator and no other module of a front end, so that the operators depend on
+    it and not it on them. An operator's (``pytorch/ops/<operator>/dispatch``) imports that, and the dispatch and the
+    contracts of operators: what a training step does with the result is the front-end files' beside it, which call
+    it. And the Cell tools (``kernels/*.py``) that import the choice of a kernel: they read a contract by its name,
+    whoever chooses. (A Cell imports its own files, components and external libraries only; a contract is held to its
+    own rule, which allows less.)"""
     base, errors = Path(root) / KERNELS, []
-    contracts = set((Path(root) / DISPATCH).glob(f"*/{CONTRACTS}/*.py"))
-    ops = sorted(set((Path(root) / DISPATCH).rglob("*.py")) - contracts)
+    shared = sorted(Path(root).joinpath(*SELECTION).rglob("*.py"))
+    of_operators = sorted(Path(root).joinpath(*OPS).glob(f"*/{DISPATCH}/**/*.py"))
     kernels_side = sorted(base.glob("*.py"))
-    for file in [*ops, *kernels_side]:
+    for file in [*shared, *of_operators, *kernels_side]:
         label = file.relative_to(root).as_posix()
         found, error = _file_imports(file)
         if error:
             errors.append(f"{label}: {error}")
             continue
         used = [_absolute(m, level, file, root) for m, level in found]
-        for front_end in FRONT_ENDS:
-            package = f"{PACKAGE}.{front_end}"
-            hit = [m for m in used if m == package or m.startswith(package + ".")]
-            if hit and file in ops:
-                errors.append(f"{label}: imports {hit[0]}: an operator's dispatch imports no front end")
         if file in kernels_side:
             hit = [m for m in used if _CHOICE.fullmatch(m)]
             if hit:
                 errors.append(
                     f"{label}: imports {hit[0]}: nothing under kernels/ imports the choice of a kernel "
-                    "(primus_turbo.dispatch)"
+                    f"({'/'.join(SELECTION)}, {'/'.join(OPS)}/<operator>/{DISPATCH})"
                 )
+            continue
+        packages = [f"{PACKAGE}.{front_end}" for front_end in FRONT_ENDS]
+        hit = [m for m in used if any(m == package or m.startswith(package + ".") for package in packages)]
+        hit = [m for m in hit if m != _SELECTION and not m.startswith(_SELECTION + ".")]
+        if file in shared:
+            if hit:
+                errors.append(
+                    f"{label}: imports {hit[0]}: what the operators share of the dispatch imports no operator and "
+                    "no other module of a front end"
+                )
+            continue
+        hit = [m for m in hit if not _OF_OPERATORS.fullmatch(m)]
+        if hit:
+            errors.append(
+                f"{label}: imports {hit[0]}: of the front ends, an operator's dispatch imports only "
+                f"{'/'.join(SELECTION)} and the {DISPATCH} and {CONTRACTS} of operators"
+            )
     return errors
 
 
@@ -1420,10 +1446,10 @@ def contract_constants(root, operator, contract):
 
 
 def contract_errors(root):
-    """What is wrong with every contract (``dispatch/<operator>/contracts/<contract>.py``, the modules of
+    """What is wrong with every contract (``pytorch/ops/<operator>/contracts/<contract>.py``, the modules of
     ``contracts/`` whose names do not start with an underscore; see ``contract_constants``)."""
     errors = []
-    for path in sorted(Path(root).glob(f"{DISPATCH}/*/{CONTRACTS}/[!_]*.py")):
+    for path in sorted(Path(root).joinpath(*OPS).glob(f"*/{CONTRACTS}/[!_]*.py")):
         _, error = contract_constants(root, path.parents[1].name, path.stem)
         errors += [error] if error else []
     return errors
@@ -1556,8 +1582,8 @@ def check(root=PACKAGE_ROOT):
     missing or cyclic components, implementation code reaching into another Cell (Python imports and
     native includes) or into other code of the package, Cells that do not use the shape fields, layouts,
     precisions, forms and entry signature of their contract (or, without one, the shape fields of the operator's other
-    Cells), contracts with an import they must not have, dispatch code that imports a front end, unreadable or
-    incomplete records, and anything under ``common/`` depending on a Cell."""
+    Cells), contracts with an import they must not have, dispatch code that imports more of a front end than it may,
+    unreadable or incomplete records, and anything under ``common/`` depending on a Cell."""
     root = Path(root).resolve()
     errors = layout_errors(root) + naming_errors(root)
     cells, invalid = discover(root)

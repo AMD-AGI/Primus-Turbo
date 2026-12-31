@@ -13,8 +13,8 @@ The specification is in these files; read the first before starting and look thi
 - [`primus_turbo/kernels/_cell.py`](../../../primus_turbo/kernels/_cell.py): the manifest's schema
   and validator, the source of truth for every field;
 - [`primus_turbo/common/README.md`](../../../primus_turbo/common/README.md): what may be shared;
-- `primus_turbo/dispatch/<operator>/contracts/`: the contracts that judge every Cell of an operator the
-  same way (for the GEMM, [here](../../../primus_turbo/dispatch/gemm/contracts/__init__.py));
+- `primus_turbo/pytorch/ops/<operator>/contracts/`: the contracts that judge every Cell of an operator the
+  same way (for the GEMM, [here](../../../primus_turbo/pytorch/ops/gemm/contracts/__init__.py));
 - [`docs/architecture.md`](../../../docs/architecture.md): where each kind of code lives and
   the commands of every step.
 
@@ -33,8 +33,8 @@ Decide before writing code, and do one kind per PR. Where each kind of code live
 | **Existing Cell** | that Cell's directory, contract unchanged | the same on the final source, plus old against new version in one run, no claimed shape lost. If production runs the Cell, also the public operator's tests |
 | **Legacy migration** | the legacy file, the lines that call it, the Cell | same results and no slower than the old code, which is then deleted. One kernel per PR |
 | **Common component** | `primus_turbo/common/<component>/` | every dependent Cell is validated and recorded again |
-| **New operator** | `kernels/<operator>/README.md`, its contracts in `dispatch/<operator>/contracts/`, its row in `kernels/README.md`, the contracts' tests | each contract accepts a correct kernel and rejects each kind of wrong one; its Cells follow, one PR each |
-| **Contract** | `dispatch/<operator>/contracts/<contract>.py` and its tests | every Cell it judges is recorded again |
+| **New operator** | `kernels/<operator>/README.md`, its contracts in `pytorch/ops/<operator>/contracts/`, its row in `kernels/README.md`, the contracts' tests | each contract accepts a correct kernel and rejects each kind of wrong one; its Cells follow, one PR each |
+| **Contract** | `pytorch/ops/<operator>/contracts/<contract>.py` and its tests | every Cell it judges is recorded again |
 
 The path below is written for a new Cell; [what differs](#the-other-kinds) for the others follows it.
 Taking an operator's Cells into production dispatch is a separate change too. If the task turns out

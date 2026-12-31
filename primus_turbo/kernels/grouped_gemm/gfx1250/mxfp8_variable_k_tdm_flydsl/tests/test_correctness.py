@@ -22,10 +22,6 @@ if tuple(torch.cuda.get_device_capability()) != (12, 5):
     pytest.skip("this Cell is written and validated for gfx1250", allow_module_level=True)
 
 from primus_turbo import kernels  # noqa: E402
-from primus_turbo.dispatch.grouped_gemm.contracts import _groups  # noqa: E402
-from primus_turbo.dispatch.grouped_gemm.contracts import (
-    grouped_gemm_mxfp8_variable_k as harness,  # noqa: E402
-)
 from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src.config import (
     MXGemmConfig as C,  # noqa: E402
 )
@@ -35,6 +31,10 @@ from primus_turbo.kernels.grouped_gemm.gfx1250.mxfp8_variable_k_tdm_flydsl.src.e
     MAX_N,
     launch,
     run,
+)
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import _groups  # noqa: E402
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import (
+    grouped_gemm_mxfp8_variable_k as harness,  # noqa: E402
 )
 
 BF16, F32 = torch.bfloat16, torch.float32

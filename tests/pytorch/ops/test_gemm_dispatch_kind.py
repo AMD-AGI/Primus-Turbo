@@ -4,21 +4,21 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``dispatch/gemm/api.py``: without auto-tune a call is checked against the Cells' contracts once per kind (the
-dispatcher's ``make_key``). Later calls of that kind run what the first was given; a refusal of the Cell has the call
-checked again, except for a call into the caller's ``out``, which is checked first and runs at most once. Needs a GPU
-whose TRITON backend runs a Cell (``dispatch/gemm/policies``)."""
+"""``pytorch/ops/gemm/dispatch/api.py``: without auto-tune a call is checked against the Cells' contracts once per kind
+(the dispatcher's ``make_key``). Later calls of that kind run what the first was given; a refusal of the Cell has the
+call checked again, except for a call into the caller's ``out``, which is checked first and runs at most once. Needs a
+GPU whose TRITON backend runs a Cell (``pytorch/ops/gemm/dispatch/policies``)."""
 
 import pytest
 import torch
 
 from primus_turbo.common.backend import BackendType, GlobalBackendManager, PrecisionType
 from primus_turbo.common.device import arch_of
-from primus_turbo.dispatch import _cells as dispatch_cells
-from primus_turbo.dispatch.gemm import _bf16 as bf16
-from primus_turbo.dispatch.gemm import api as dispatch
-from primus_turbo.dispatch.gemm import policies
 from primus_turbo.pytorch.core.backend import dispatch_report, reset_dispatch_report
+from primus_turbo.pytorch.core.dispatch import _cells as dispatch_cells
+from primus_turbo.pytorch.ops.gemm.dispatch import _bf16 as bf16
+from primus_turbo.pytorch.ops.gemm.dispatch import api as dispatch
+from primus_turbo.pytorch.ops.gemm.dispatch import policies
 
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)

@@ -22,10 +22,10 @@ pytest.importorskip("triton")
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
 
-from primus_turbo.dispatch.gemm.contracts import _quantized  # noqa: E402
-from primus_turbo.dispatch.gemm.contracts import gemm_fp8_blockwise as harness  # noqa: E402
 from primus_turbo.kernels.gemm.generic.fp8_blockwise_autotune_triton.src.entry import run  # noqa: E402
 from primus_turbo.kernels.gemm.generic.fp8_blockwise_autotune_triton.src.gemm_kernel import arch  # noqa: E402
+from primus_turbo.pytorch.ops.gemm.contracts import _quantized  # noqa: E402
+from primus_turbo.pytorch.ops.gemm.contracts import gemm_fp8_blockwise as harness  # noqa: E402
 
 if arch(torch.cuda.current_device()) not in ("gfx942", "gfx950", "gfx1250"):
     pytest.skip("this Cell is written for gfx942, gfx950 and gfx1250", allow_module_level=True)

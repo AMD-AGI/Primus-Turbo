@@ -5,13 +5,13 @@
 ###############################################################################
 
 """Several micro-batches' expert wgrads as one (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``): the merged operands of
-``ops/wgrad_merge.py`` (on the host, and on the device where its copy kernel runs) and the holding of
+``ops/grouped_gemm/wgrad_merge.py`` (on the host, and on the device where its copy kernel runs) and the holding of
 ``core.grad_ownership.merge_writes``."""
 
 import pytest
 import torch
 
-from primus_turbo.pytorch.ops.wgrad_merge import merge_grouped_rows, merge_mx_columns
+from primus_turbo.pytorch.ops.grouped_gemm.wgrad_merge import merge_grouped_rows, merge_mx_columns
 from tests.pytorch.ref.mxfp8_ref import pack_scales, preshuffle_b16, unpreshuffle_b16
 
 pytestmark = pytest.mark.gfx1250  # on gfx1250 too: that is where the merged wgrad runs

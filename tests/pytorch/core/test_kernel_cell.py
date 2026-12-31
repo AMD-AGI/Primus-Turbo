@@ -513,12 +513,12 @@ LAYOUTS = {"NT": {"a": ("m", "k"), "b": ("n", "k")}, "NN": {"a": ("m", "k"), "b"
 PRECISIONS = ("bf16", "fp16")
 TOLERANCE = {"bf16": {"rtol": 1 / 128}}
 '''
-WHERE = "dispatch/gemm/contracts/gemm.py"
+WHERE = "pytorch/ops/gemm/contracts/gemm.py"
 
 
 def _contract(tmp_path, source=CONTRACT, operator="gemm", name="gemm"):
-    """A contract, ``dispatch/<operator>/contracts/<name>.py``."""
-    _write(tmp_path, f"dispatch/{operator}/contracts/{name}.py", source)
+    """A contract, ``pytorch/ops/<operator>/contracts/<name>.py``."""
+    _write(tmp_path, f"pytorch/ops/{operator}/contracts/{name}.py", source)
 
 
 def test_cells_follow_the_contract_of_their_operator(tmp_path):
@@ -599,13 +599,13 @@ def test_a_contract_belongs_to_its_operator(tmp_path):
     assert kernels.check(tmp_path) == []
     make_cell(tmp_path, "moe/gfx950/c", harness="fp8")
     assert kernels.check(tmp_path) == [
-        "moe/gfx950/c: shapes use the fields ['k', 'm', 'n'], but dispatch/moe/contracts/fp8.py defines "
+        "moe/gfx950/c: shapes use the fields ['k', 'm', 'n'], but pytorch/ops/moe/contracts/fp8.py defines "
         "['experts', 'tokens']"
     ]
 
 
 def test_an_operator_directory_holds_no_contracts(tmp_path):
-    """What a Cell implements is the operator's (``dispatch/<operator>/contracts/``), not beside the Cells."""
+    """What a Cell implements is the operator's (``pytorch/ops/<operator>/contracts/``), not beside the Cells."""
     make_cell(tmp_path)
     _contract(tmp_path)
     _write(tmp_path, "kernels/gemm/contracts/gemm.py", CONTRACT)
@@ -622,16 +622,23 @@ def test_an_operator_directory_holds_no_contracts(tmp_path):
             "from primus_turbo.kernels.gemm.gfx950.exact_4096.src.entry import gemm_nt",
             "imports primus_turbo.k",
         ),
-        ("from .. import api", "imports primus_turbo.dispatch.gemm.api"),
-        ("from primus_turbo.dispatch import _cells", "imports primus_turbo.dispatch._cells"),
+        ("from ..dispatch import api", "imports primus_turbo.pytorch.ops.gemm.dispatch"),
+        ("from .. import bf16", "imports primus_turbo.pytorch.ops.gemm.bf16"),
+        (
+            "from primus_turbo.pytorch.core.dispatch import _cells",
+            "imports primus_turbo.pytorch.core.dispatch",
+        ),
         ("from primus_turbo.kernels import gemm", "imports primus_turbo.kernels.gemm"),
         ("from primus_turbo.kernels import _build", "imports primus_turbo.kernels._build"),
         ("import primus_turbo.pytorch as turbo", "imports primus_turbo.pytorch"),
         ("from primus_turbo.common import envs", "imports primus_turbo.common"),
         ("import numpy as np", "imports numpy"),
-        ("from . import missing", "imports primus_turbo.dispatch.gemm.contracts.missing, which is no module"),
+        (
+            "from . import missing",
+            "imports primus_turbo.pytorch.ops.gemm.contracts.missing, which is no module",
+        ),
         ("from . import *", "imports * from"),
-        ("import primus_turbo.dispatch.gemm.contracts as h", "imports the package"),
+        ("import primus_turbo.pytorch.ops.gemm.contracts as h", "imports the package"),
         ("import importlib", "imports importlib"),
         ("from importlib import import_module as load", "imports importlib"),
         ("m = __import__('x')", "uses __import__"),
@@ -661,12 +668,12 @@ def f(model):
     return model.eval()
 """
     _contract(tmp_path, CONTRACT + text)
-    _write(tmp_path, "dispatch/gemm/contracts/_shared.py", "import math\n")
-    _write(tmp_path, "dispatch/gemm/contracts/__init__.py", '"""Only a docstring."""\n')
+    _write(tmp_path, "pytorch/ops/gemm/contracts/_shared.py", "import math\n")
+    _write(tmp_path, "pytorch/ops/gemm/contracts/__init__.py", '"""Only a docstring."""\n')
     assert kernels.check(tmp_path) == []
-    _write(tmp_path, "dispatch/gemm/contracts/__init__.py", '"""A docstring."""\nLIMIT = 1\n')
+    _write(tmp_path, "pytorch/ops/gemm/contracts/__init__.py", '"""A docstring."""\nLIMIT = 1\n')
     assert kernels.check(tmp_path) == [
-        "dispatch/gemm/contracts/__init__.py: holds a docstring only; put code in a module"
+        "pytorch/ops/gemm/contracts/__init__.py: holds a docstring only; put code in a module"
     ]
 
 
@@ -912,74 +919,141 @@ def test_kernel_source_at_an_illegal_level_is_reported(tmp_path, name, message):
     assert errors and errors[0].startswith(message), errors
 
 
+_OF_AN_OPERATOR = (
+    "of the front ends, an operator's dispatch imports only pytorch/core/dispatch and the dispatch and contracts "
+    "of operators"
+)
+_SHARED = "what the operators share of the dispatch imports no operator and no other module of a front end"
+
+
 @pytest.mark.parametrize(
     "line, imported",
     [
         ("from primus_turbo.pytorch.core.utils import is_gfx950", "primus_turbo.pytorch.core.utils"),
         ("    import primus_turbo.pytorch  # in a function too", "primus_turbo.pytorch"),
         ("from primus_turbo import jax", "primus_turbo.jax"),
-        ("from ...pytorch.ops import gemm", "primus_turbo.pytorch.ops"),
+        ("from ..fp8 import grouped_gemm_fp8", "primus_turbo.pytorch.ops.grouped_gemm.fp8"),
+        ("from ... import gemm", "primus_turbo.pytorch.ops"),
+        ("from primus_turbo.pytorch.ops.gemm import dispatch", "primus_turbo.pytorch.ops.gemm"),
     ],
 )
-def test_the_dispatch_of_an_operator_imports_no_front_end(tmp_path, line, imported):
+def test_the_dispatch_of_an_operator_imports_no_front_end_file(tmp_path, line, imported):
+    """An operator's dispatch is beside the front-end files that call it, and imports none of them: of the front ends,
+    the shared selection code and the dispatch and the contracts of operators."""
     make_cell(tmp_path)
-    source = "import torch\n\nfrom primus_turbo.common.backend import BackendType\n"
-    for name in ("dispatch/grouped_gemm/api.py", "dispatch/grouped_gemm/_fp8.py", "dispatch/_cells.py"):
-        _write(tmp_path, name, source)
+    source = (
+        "import torch\n\nfrom primus_turbo.common.backend import BackendType\n"
+        "from primus_turbo.pytorch.core.dispatch import _cells\n"
+        "from primus_turbo.pytorch.core.dispatch._select import AutoKernelDispatcher\n"
+        "from primus_turbo.pytorch.ops.gemm.dispatch import api as dense\n"
+        "from primus_turbo.pytorch.ops.grouped_gemm.contracts import grouped_gemm\n"
+        "from . import policies\n"
+    )
+    names = ("api.py", "_fp8.py", "policies/gfx950.py")
+    for name in names:
+        _write(tmp_path, f"pytorch/ops/grouped_gemm/dispatch/{name}", source)
+    _write(tmp_path, "pytorch/core/dispatch/_cells.py", "import torch\n\nfrom . import _request\n")
     assert kernels.check(tmp_path) == []
 
     body = f"def f():\n{line}\n" if line.startswith(" ") else f"{line}\n"
-    _write(tmp_path, "dispatch/grouped_gemm/_fp8.py", body)
+    _write(tmp_path, "pytorch/ops/grouped_gemm/dispatch/_fp8.py", body)
     assert kernels.check(tmp_path) == [
-        f"dispatch/grouped_gemm/_fp8.py: imports {imported}: an operator's dispatch imports no front end"
+        f"pytorch/ops/grouped_gemm/dispatch/_fp8.py: imports {imported}: {_OF_AN_OPERATOR}"
     ]
 
 
 @pytest.mark.parametrize(
     "name, line, imported",
     [
-        ("kernels/_records.py", "from ..dispatch._cells import Call", "primus_turbo.dispatch._cells"),
+        (
+            "kernels/_records.py",
+            "from ..pytorch.core.dispatch._cells import Call",
+            "primus_turbo.pytorch.core.dispatch._cells",
+        ),
         (
             "kernels/_build.py",
-            "    from primus_turbo.dispatch.gemm import policies  # in a function too",
-            "primus_turbo.dispatch.gemm",
+            "    from primus_turbo.pytorch.ops.gemm.dispatch import policies  # in a function too",
+            "primus_turbo.pytorch.ops.gemm.dispatch",
         ),
-        ("kernels/_bench.py", "import primus_turbo.dispatch", "primus_turbo.dispatch"),
+        (
+            "kernels/_bench.py",
+            "import primus_turbo.pytorch.core.dispatch",
+            "primus_turbo.pytorch.core.dispatch",
+        ),
+        (
+            "kernels/_bench.py",
+            "from primus_turbo.pytorch.ops.gemm import dispatch",
+            "primus_turbo.pytorch.ops.gemm.dispatch",
+        ),
     ],
 )
 def test_nothing_under_kernels_imports_the_dispatch(tmp_path, name, line, imported):
-    """The Cell tools hold for whoever chooses: they import nothing of ``primus_turbo.dispatch``, and read a contract
-    by its name."""
+    """The Cell tools hold for whoever chooses: they import nothing of the dispatch, the operators' or what they share,
+    and read a contract by its name. They may import the front end for the libraries and kernels it loads."""
     make_cell(tmp_path)
-    allowed = "from primus_turbo.kernels import _cell\nfrom . import computes\n"
+    allowed = (
+        "from primus_turbo.kernels import _cell\nfrom . import computes\n\n\n"
+        "def f():\n    import primus_turbo.pytorch\n"
+    )
     _write(tmp_path, name, allowed)
     assert kernels.check(tmp_path) == []
 
     body = f"def f():\n{line}\n" if line.startswith(" ") else f"{line}\n"
     _write(tmp_path, name, body)
     assert kernels.check(tmp_path) == [
-        f"{name}: imports {imported}: nothing under kernels/ imports the choice of a kernel (primus_turbo.dispatch)"
+        f"{name}: imports {imported}: nothing under kernels/ imports the choice of a kernel "
+        "(pytorch/core/dispatch, pytorch/ops/<operator>/dispatch)"
     ]
 
 
 @pytest.mark.parametrize(
     "name",
     [
-        "dispatch/_select.py",
-        "dispatch/_request.py",
-        "dispatch/_backend.py",
-        "dispatch/gemm/api.py",
-        "dispatch/gemm/policies/gfx950.py",
+        "pytorch/core/dispatch/_select.py",
+        "pytorch/core/dispatch/_request.py",
+        "pytorch/core/dispatch/_backend.py",
     ],
 )
-def test_the_ops_package_imports_no_front_end(tmp_path, name):
-    """``primus_turbo/dispatch`` chooses the kernel of a call for every front end, and imports none of them."""
+@pytest.mark.parametrize(
+    "line, imported",
+    [
+        ("from primus_turbo.pytorch.core.backend import BackendType", "primus_turbo.pytorch.core.backend"),
+        (
+            "from primus_turbo.pytorch.ops.gemm.contracts import gemm",
+            "primus_turbo.pytorch.ops.gemm.contracts",
+        ),
+        ("from primus_turbo.pytorch.ops.gemm.dispatch import api", "primus_turbo.pytorch.ops.gemm.dispatch"),
+        ("from .. import quantized_tensor", "primus_turbo.pytorch.core"),
+        ("import primus_turbo.jax", "primus_turbo.jax"),
+    ],
+)
+def test_what_the_operators_share_of_the_dispatch_imports_no_operator(tmp_path, name, line, imported):
+    """``pytorch/core/dispatch`` chooses the kernel of a call for every operator: it imports none of them, and of the
+    front end nothing but itself."""
     make_cell(tmp_path)
-    _write(tmp_path, name, "from primus_turbo.dispatch.gemm.contracts import gemm\n")
+    _write(
+        tmp_path,
+        name,
+        "from primus_turbo.common.backend import BackendType\n"
+        "from primus_turbo.pytorch.core.dispatch._request import Call\nfrom . import _tune_store\n",
+    )
+    assert kernels.check(tmp_path) == []
+    _write(tmp_path, name, f"{line}\n")
+    assert kernels.check(tmp_path) == [f"{name}: imports {imported}: {_SHARED}"]
+
+
+@pytest.mark.parametrize(
+    "name", ["pytorch/ops/gemm/dispatch/api.py", "pytorch/ops/gemm/dispatch/policies/gfx950.py"]
+)
+def test_the_dispatch_of_an_operator_takes_the_backends_from_common(tmp_path, name):
+    """``primus_turbo.pytorch.core.backend`` is the public path of the backend settings, a front-end module like any
+    other to an operator's dispatch."""
+    make_cell(tmp_path)
+    _write(tmp_path, name, "from primus_turbo.pytorch.ops.gemm.contracts import gemm\n")
     assert kernels.check(tmp_path) == []
     _write(tmp_path, name, "from primus_turbo.pytorch.core.backend import BackendType\n")
     assert kernels.check(tmp_path) == [
-        f"{name}: imports primus_turbo.pytorch.core.backend: an operator's dispatch imports no front end"
+        f"{name}: imports primus_turbo.pytorch.core.backend: {_OF_AN_OPERATOR}"
     ]
 
 
@@ -1001,10 +1075,12 @@ def test_a_cell_names_the_libraries_it_calls(tmp_path, requires, error):
 
 
 def test_an_operator_directory_holds_no_dispatch(tmp_path):
-    """Which kernel runs a call is ``primus_turbo/dispatch``'s: an operator directory holds its README and its Cells,
-    and no dispatch or defaults of its own."""
+    """Which kernel runs a call is the operator's package's (``pytorch/ops/<operator>/dispatch``): an operator
+    directory of the Cells holds its README and its Cells, and no dispatch or defaults of its own."""
     make_cell(tmp_path)
-    _write(tmp_path, "kernels/gemm/dispatch.py", "from primus_turbo.dispatch._request import Call\n")
+    _write(
+        tmp_path, "kernels/gemm/dispatch.py", "from primus_turbo.pytorch.core.dispatch._request import Call\n"
+    )
     _write(tmp_path, "kernels/gemm/defaults/gfx950.py", "DEFAULTS = {}\n")
     errors = kernels.check(tmp_path)
     assert any(e.startswith("kernels/gemm/dispatch.py: not inside a Cell") for e in errors), errors
@@ -1500,11 +1576,13 @@ def test_importing_the_foundation_needs_no_yaml(tmp_path):
 # ---- the operator harnesses and the records ----
 
 
-def test_importing_a_contract_needs_no_gpu_and_no_framework():
-    """The contracts import, and the checker reads the real one, where torch cannot be imported."""
-    body = (
-        "from primus_turbo.kernels import _records\n"
-        "from primus_turbo.dispatch.gemm.contracts import gemm\n"
+def test_the_checker_reads_a_contract_as_its_import_gives_it():
+    """The checker reads the real contracts from their source, where torch cannot be imported
+    (``test_the_foundation_needs_no_gpu_and_no_kernel_backend``); what it reads is what the module holds. A contract is
+    a module of its operator's package, so importing one imports the PyTorch front end: this runs where that can be."""
+    pytest.importorskip("torch")
+    code = (
+        "from primus_turbo.pytorch.ops.gemm.contracts import gemm\n"
         "assert gemm.FIELDS == ('m', 'n', 'k') and gemm.flops({'m': 2, 'n': 3, 'k': 5}) == 60\n"
         "from primus_turbo.kernels import _cell\n"
         "constants, error = _cell.contract_constants(_cell.PACKAGE_ROOT, 'gemm', 'gemm')\n"
@@ -1514,9 +1592,15 @@ def test_importing_a_contract_needs_no_gpu_and_no_framework():
         "assert constants['TAKES'] == {f: list(v) for f, v in gemm.TAKES.items()}\n"
         "assert constants['REQUIRED'] == [dict(zip(gemm.FIELDS, s)) for s in gemm.REQUIRED]\n"
         "assert set(gemm.TOLERANCE) == set(gemm.PRECISIONS)\n"
+        "print('ok')\n"
     )
-    result = _run_child(body)
-    assert result.returncode == 0 and result.stdout.endswith("ok\n"), result.stderr
+    env = dict(
+        os.environ, PYTHONPATH=os.pathsep.join([str(_PKG_DIR.parent), os.environ.get("PYTHONPATH", "")])
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode == 0 and result.stdout.endswith("ok\n"), result.stderr[-2000:]
 
 
 def test_records_are_appended_with_the_commit_they_were_made_at(tmp_path):
@@ -1732,7 +1816,7 @@ def test_a_process_keeps_the_library_it_loaded_and_loads_the_next_build(tmp_path
 
 
 def test_importing_the_tools_imports_no_framework():
-    code = "import sys, primus_turbo.kernels, primus_turbo.dispatch.gemm.contracts.gemm; print('torch' in sys.modules, 'triton' in sys.modules)"
+    code = "import sys, primus_turbo.kernels; print('torch' in sys.modules, 'triton' in sys.modules)"
     out = subprocess.run(
         [sys.executable, "-c", code],
         capture_output=True,
@@ -2078,7 +2162,7 @@ def test_a_cell_names_the_contract_of_its_variant(tmp_path):
     missing = make_cell(tmp_path, "gemm/gfx950/missing", harness="gemm_none")
     errors, _ = _cell.harness_errors(tmp_path, [kernels.load(missing, tmp_path)])
     assert errors == [
-        "gemm/gfx950/missing: harness 'gemm_none' names no dispatch/gemm/contracts/gemm_none.py"
+        "gemm/gfx950/missing: harness 'gemm_none' names no pytorch/ops/gemm/contracts/gemm_none.py"
     ]
     bad = make_cell(tmp_path, "gemm/gfx950/bad", harness="_harness/gemm")
     with pytest.raises(kernels.CellError, match="harness"):
