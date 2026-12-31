@@ -30,6 +30,7 @@ from .grouped_gemm import *
 from .grouped_gemm_fp4 import *
 from .grouped_gemm_fp8 import *
 from .grouped_mlp_fp4 import grouped_mlp_fp4
+from .linear_fp8 import *
 from .mlp_fp4 import mlp_fp4
 from .mlp_fp6 import mlp_fp6
 from .moe import *
