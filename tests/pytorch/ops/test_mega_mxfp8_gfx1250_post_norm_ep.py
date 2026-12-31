@@ -38,6 +38,15 @@ if not is_gfx1250():
     pytest.skip("gfx1250 kernels", allow_module_level=True)
 
 import primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_fp8_impl as mega_fp8_impl  # noqa: E402
+from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_combine_kernel import (  # noqa: E402
+    combine_only_gfx1250,
+)
+from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import (  # noqa: E402
+    run_dispatch_prologue,
+)
+from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (  # noqa: E402
+    get_symm_buffer_for_mega_moe,
+)
 from primus_turbo.pytorch.core import grad_ownership  # noqa: E402
 from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import (  # noqa: E402
     advance_weight_generation,
@@ -52,6 +61,7 @@ from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8 import (  # noqa: E402
 from tests.pytorch.ops.mega_gfx1250_ep_utils import (  # noqa: E402
     assert_snr_all_ranks,
     gather_rows,
+    late_rank,
     poison_mega_heap,
 )
 
@@ -373,6 +383,71 @@ class MegaMoEMXFP8PostNormGfx1250EPTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_repeated_calls(self):
         self._run(256, 2048, 1024, 8, 8, calls=3)
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("routing", ["uniform", "skewed", "ragged"])
+    def test_combine_only_any_grid(self, routing):
+        """``combine_only_gfx1250`` (the post-norm forward's and the dx backward's combine) with fewer workgroups
+        than CUs, and launches back to back with no barrier between them (an a2a-overlap schedule's communication
+        stream), one rank held back: every output bit for bit the one-workgroup-per-CU launch's alone. A peer that
+        pushed into a rank's combine buffer while that rank still reduced the previous launch broke both."""
+        torch.cuda.set_device(self.device)
+        group, rank = dist.group.WORLD, self.rank
+        experts_per_rank, num_topk, hidden = 8, 8, 4096
+        num_tokens = 333 + 7 * rank if routing == "ragged" else 1024
+        gen = torch.Generator(device=self.device).manual_seed(4242 + rank)
+        logits = torch.randn(
+            num_tokens, experts_per_rank * self.world_size, device=self.device, generator=gen
+        )
+        if routing == "skewed":
+            logits[:, :experts_per_rank] += 3.0
+        topk_w, topk_idx = logits.sigmoid().topk(num_topk, dim=-1)
+        x = torch.randn(num_tokens, hidden, device=self.device, generator=gen).to(torch.bfloat16)
+        w1 = torch.empty(
+            experts_per_rank, 512, hidden, device=self.device, dtype=torch.bfloat16
+        )  # shape only
+        handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_w)
+        pool_rows = handle.pool_row_to_route.numel()
+        norm_weight = (torch.randn(hidden, device=self.device, generator=gen) * 0.1).to(torch.bfloat16)
+        l2s = [
+            torch.randn(pool_rows, hidden, device=self.device, generator=gen).to(torch.bfloat16)
+            for _ in range(4)
+        ]
+        grad_gate = torch.randn(pool_rows, device=self.device, generator=gen)
+        # padding pool rows have no rstd
+        routed = handle.pool_row_to_recv_token[:pool_rows] < int(
+            get_symm_buffer_for_mega_moe().num_max_recv_tokens
+        )
+
+        def call(i, num_tail_combine):
+            if i % 2:
+                return combine_only_gfx1250(
+                    l2s[i], handle, topk_idx, grad_gate=grad_gate, num_tail_combine=num_tail_combine
+                )
+            y, _, rstd = combine_only_gfx1250(
+                l2s[i],
+                handle,
+                topk_idx,
+                post_norm=(norm_weight, dispatch_weights, EPS),
+                num_tail_combine=num_tail_combine,
+            )
+            return y, rstd[routed]
+
+        alone = []
+        for i in range(len(l2s)):
+            poison_mega_heap()
+            alone.append([t.clone() for t in call(i, 0)])
+        bad = torch.zeros(1, device=self.device)
+        for num_tail_combine in (0, 128, 17, 1):
+            for delay_rank in (None, 0, -1):
+                poison_mega_heap()
+                late_rank(delay_rank)
+                got = [call(i, num_tail_combine) for i in range(len(l2s))]
+                for outs, wants in zip(got, alone):
+                    for out, want in zip(outs, wants):
+                        bad += int(not torch.equal(out.view(torch.uint8), want.view(torch.uint8)))
+        dist.all_reduce(bad, group=group)
+        self.assertEqual(int(bad.item()), 0, "a combine-only launch differs from the default grid's alone")
 
 
 if __name__ == "__main__":

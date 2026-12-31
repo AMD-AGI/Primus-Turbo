@@ -204,9 +204,14 @@ class Workspace:
     def get_combine_gate_ptr(self):
         return self.get_weight_recv_buf_ptr() + align(self.num_max_pool_tokens * 4, BLOCK_M)
 
+    def get_combine_done_ptr(self):
+        # i64 [2 banks][num_ranks]: per bank, the last reduce epoch whose reads of its combine buffer each peer
+        # has finished; written by the peers
+        return self.get_combine_gate_ptr() + align(self.num_max_tokens_per_rank * self.num_topk * 4, BLOCK_M)
+
     def get_end_ptr(self):
         # past the last region; on a base-0 Workspace this offset is the total heap size
-        return self.get_combine_gate_ptr() + align(self.num_max_tokens_per_rank * self.num_topk * 4, BLOCK_M)
+        return self.get_combine_done_ptr() + align(2 * self.num_ranks * 8, BLOCK_M)
 
     # Barrier: [0..15] 4 grid sync counters, [16..19] XGMI counter, [20..27] 2 signals
 
