@@ -491,6 +491,81 @@ def tensor_at_mapping_end(shape, dtype):
         hip.hipMemAddressFree(va, ctypes.c_size_t(size + page))
 
 
+def _o_norm_gate_ref(x, gate, npg, s_grp, eps):
+    """Primus's Triton o_norm gate (``_o_norm_gate_fwd_kernel`` in Primus's ``muse_spark/norm_fwd_kernels.py``: one
+    [heads, 64] block per token, its layout and so its reduction order) on x [M, K] and the gate view: the values the
+    fused o_norm gate (``P_ONORM``) reproduces bit for bit."""
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kern(X, G, Y, eps, s_tok, s_grp, NPG: tl.constexpr, NH: tl.constexpr):
+        tok = tl.program_id(0)
+        h = tl.arange(0, NH)
+        off = (tok * NH + h)[:, None] * 64 + tl.arange(0, 64)[None, :]
+        x = tl.load(X + off).to(tl.float32)
+        r = tl.rsqrt(tl.sum(x * x, axis=1) / 64 + eps)
+        y = (x * r[:, None]).to(tl.bfloat16).to(tl.float32)
+        goff = tok * s_tok + (h // NPG) * s_grp + (h % NPG) * 64
+        s = tl.sigmoid(tl.load(G + goff[:, None] + tl.arange(0, 64)[None, :]).to(tl.float32))
+        tl.store(Y + off, (y * s).to(tl.bfloat16))
+
+    M, K = x.shape
+    y = torch.empty_like(x)
+    kern[(M,)](x, gate, y, eps, gate.stride(0), s_grp, NPG=npg, NH=K // 64, num_warps=8 if K >= 8192 else 4)
+    return y
+
+
+@gpu
+@pytest.mark.parametrize("M,groups,npg,lay", [(512, 16, 8, OPND), (336, 4, 8, OPND), (100, 2, 2, ROWS)])
+def test_o_norm_gate(M, groups, npg, lay):
+    """The fused o_norm gate's y (taken out by ``out``) is the Triton o_norm gate's bit for bit (zero rows, gates
+    whose sigmoid is denormal or 1, tiny and large values), and its copies are ``quant_mxfp8`` of it: the codes,
+    scales and allocations (M off 128: the column copy's zero padding; off 16 with row-major codes, as a row copy in
+    16x16 blocks leaves its last block's rows past M unwritten). The gate is read in place from a packed QKV row (the
+    q / gate / k / v blocks of each group)."""
+    g = torch.Generator(device="cuda").manual_seed(M)
+    w = npg * 64
+    x = (torch.randn(M, groups * w, device="cuda", generator=g) * 3).bfloat16()
+    qkv = (torch.randn(M, groups, 2 * w + 128, device="cuda", generator=g) * 4).bfloat16()
+    qkv[:, :, w : w + 7] = -95.0
+    qkv[:, :, w + 64 : w + 70] = 95.0
+    qkv[3, :, w : 2 * w] = -100.0
+    x[:2] = 0
+    x[5, 100:200] *= 1e-20
+    x[7, 30:40] = 3e4
+    gate = qkv[:, :, w : 2 * w]
+    want = _o_norm_gate_ref(x, gate, npg, gate.stride(1), 1e-5)
+    y = torch.empty_like(x)
+    got = Q.o_norm_gate_quant_mxfp8(x, gate, npg, gate.stride(1), 1e-5, layout=lay, out=y)
+    _eq(y, want, "y")
+    for a, b, name in zip(got, Q.quant_mxfp8(want, layout=lay), NAMES):
+        assert (a.shape, a.stride(), a.untyped_storage().nbytes()) == (
+            b.shape,
+            b.stride(),
+            b.untyped_storage().nbytes(),
+        )
+        _eq(a, b, name)
+    for a, b, name in zip(
+        Q.o_norm_gate_quant_mxfp8(x, gate, npg, gate.stride(1), 1e-5, layout=lay), got, NAMES
+    ):
+        _eq(a, b, f"without out: {name}")
+
+
+@gpu
+def test_o_norm_gate_rejects():
+    x = torch.zeros(64, 256, device="cuda", dtype=torch.bfloat16)
+    gate = torch.zeros(64, 256, device="cuda", dtype=torch.bfloat16)
+    for args in (
+        (x[:, :192], gate[:, :192], 2, 128),
+        (x, gate, 1, 64),
+        (x.float(), gate, 2, 128),
+        (x, gate[:32], 2, 128),
+    ):
+        with pytest.raises(ValueError, match="o_norm gate"):
+            Q.o_norm_gate_quant_mxfp8(*args, 1e-5)
+
+
 @gpu
 def test_tail_at_mapping_end():
     """Inputs whose last byte ends their GPU mapping (a read past them faults), with K % 128 != 0: the tile load
