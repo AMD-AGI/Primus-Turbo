@@ -23,7 +23,8 @@ The three roles of the gfx950 ``grouped_gemm_combine_bf16_kernel``, in one launc
   rank's combine buffer (``combine_bf16_tile``).
 * **reduce** -- run by the combine workgroups once no chunk is left: takes token groups from a
   second counter, waits for each token's primary-route rows to land and sums them into ``out``
-  (``topk_reduce_bf16_tile``); it also tops up the flags of the pool blocks this call left empty.
+  (``topk_reduce_bf16_tile``); it also tops up the flags of the pool blocks this call left empty. The last
+  workgroup through it tells every peer, whose next launch's combine waits for that before it pushes.
 
 ``COMBINE_ONLY`` (``combine_only_gfx1250``) is the combine and the reduce over an L2 output computed
 elsewhere: the GEMM role is compiled out and every workgroup combines.
@@ -190,6 +191,7 @@ def _launch_gemm_combine_nt(
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
     NUM_COMBINE = NUM_LEAD_COMBINE + NUM_TAIL_COMBINE
     num_experts_per_rank = NUM_EXPERTS // NUM_RANKS
+    assert NUM_RANKS <= block - WAVE, "a lane past the first wave per peer waits for its reduce-done flag"
 
     @flyc.kernel(name="mega_gfx1250_combine_epoch_bump", known_block_size=[64, 1, 1])
     def epoch_bump(
@@ -201,8 +203,8 @@ def _launch_gemm_combine_nt(
     ):
         """Flip the parity; the new bank expects N_BLOCKS_N more per pool block and one more per route.
 
-        Also rearms the combine and reduce work counters for this launch, and copies the epoch into every
-        workgroup's slot."""
+        Also rearms the combine, reduce and reduce-done counters for this launch, and copies the epoch, with the
+        previous launch's reduce epoch (the other bank's), into every workgroup's slot."""
         tid = fx.Int32(fx.thread_idx.x)
         parity_addr = _addr(arg_parity)
         combine_addr, reduce_addr = _addr(arg_combine_expected), _addr(arg_reduce_expected)
@@ -210,10 +212,12 @@ def _launch_gemm_combine_nt(
         bank = cast(new_parity, fx.T.i32)
         new_combine = ld(combine_addr, bank, dtype=fx.T.i64) + fx.Int64(N_BLOCKS_N)
         new_reduce = ld(reduce_addr, bank, dtype=fx.T.i64) + fx.Int64(1)
+        prev_reduce = ld(reduce_addr, fx.Int32(1) - bank, dtype=fx.T.i64)
         fx.gpu.barrier()  # every lane read the old epoch before lane 0 replaces it
         if tid == fx.Int32(0):
             st(_addr(arg_chunk_counter), fx.Int32(0), fx.Int32(0))
             st(_addr(arg_chunk_counter), fx.Int32(1), fx.Int32(0))
+            st(_addr(arg_chunk_counter), fx.Int32(2), fx.Int32(0))
             st(parity_addr, fx.Int32(0), new_parity)
             st(combine_addr, bank, new_combine)
             st(reduce_addr, bank, new_reduce)
@@ -222,6 +226,7 @@ def _launch_gemm_combine_nt(
             st(_addr(arg_epoch), slot * fx.Int32(EPOCH_SLOT_WORDS), new_parity)
             st(_addr(arg_epoch), slot * fx.Int32(EPOCH_SLOT_WORDS) + fx.Int32(1), new_combine)
             st(_addr(arg_epoch), slot * fx.Int32(EPOCH_SLOT_WORDS) + fx.Int32(2), new_reduce)
+            st(_addr(arg_epoch), slot * fx.Int32(EPOCH_SLOT_WORDS) + fx.Int32(3), prev_reduce)
             slot = slot + fx.Int32(64)
 
     @flyc.kernel(name="gemm_combine_nt", known_block_size=[block, 1, 1])
@@ -285,6 +290,7 @@ def _launch_gemm_combine_nt(
         num_max_routes = int(workspace.num_max_routes)
         combine_flag_base = workspace.get_combine_flag_ptr()
         reduce_flag_base = workspace.get_reduce_flag_ptr()
+        combine_done_base = workspace.get_combine_done_ptr()
         combine_token_res = create_buffer_resource_from_addr(
             workspace.get_combine_token_buffer_ptr(), num_records_bytes=num_max_routes * N * EB
         )
@@ -302,6 +308,7 @@ def _launch_gemm_combine_nt(
         reduce_bank = parity * fx.Int32(num_max_routes)
         expected_combine = ld(epoch_slot, fx.Int32(1), dtype=fx.T.i64)
         expected_reduce = ld(epoch_slot, fx.Int32(2), dtype=fx.T.i64)
+        prev_reduce = ld(epoch_slot, fx.Int32(3), dtype=fx.T.i64)
         l2_base = _addr(fx.recast_iter(fx.Int8, arg_l2))
 
         num_tiles_m = rocdl.readfirstlane(T.i32, _i32_table(arg_num_tile_blocks)[fx.Int32(0)])
@@ -419,6 +426,19 @@ def _launch_gemm_combine_nt(
                 st(lds, fx.Int32(2 + NUM_EXPERTS), running, scope="workgroup", space=3)
                 taken = atomic_add(_addr(arg_chunk_counter), fx.Int32(0), fx.Int32(1))
                 st(lds, fx.Int32(0), taken, scope="workgroup", space=3)
+            # The combine buffers are single: a peer may still be reducing the previous launch out of the rows
+            # this one overwrites (nothing orders two combine launches across ranks), so no push before every peer
+            # has finished that reduce. One lane per peer, beside thread 0's counter round trip.
+            peer = fx.Int32(tid) - fx.Int32(block - NUM_RANKS)
+            if peer >= fx.Int32(0):
+                spin_until_flag_reaches(
+                    combine_done_base,
+                    (fx.Int32(1) - parity) * fx.Int32(NUM_RANKS) + peer,
+                    prev_reduce,
+                    "sys",
+                    RANK,
+                    "combine_done",
+                )
             fx.gpu.barrier()
             total_chunks = rocdl.readfirstlane(
                 T.i32, ld(lds, fx.Int32(2 + NUM_EXPERTS), scope="workgroup", space=3)
@@ -571,6 +591,21 @@ def _launch_gemm_combine_nt(
                 take = rocdl.readfirstlane(T.i32, ld(lds, fx.Int32(1), scope="workgroup", space=3))
                 fx.gpu.barrier()  # every wave has the take before thread 0 takes the next one
 
+            # past the loop's barrier every wave has stored what its combine buffer reads returned; the last
+            # workgroup tells every peer, one lane each, that this rank's reduce of the launch is done
+            if fx.Int32(tid) == fx.Int32(0):
+                num_done = atomic_add(_addr(arg_chunk_counter), fx.Int32(2), fx.Int32(1))
+                st(lds, fx.Int32(0), num_done, scope="workgroup", space=3)
+            fx.gpu.barrier()
+            is_last = ld(lds, fx.Int32(0), scope="workgroup", space=3) == fx.Int32(NUM_COMBINE - 1)
+            if is_last & (fx.Int32(tid) < fx.Int32(NUM_RANKS)):
+                st(
+                    sym_buffer.map(combine_done_base, fx.Int32(tid)),
+                    parity * fx.Int32(NUM_RANKS) + fx.Int32(RANK),
+                    expected_reduce,
+                    scope="sys",
+                )
+
     epoch_bump(arg_parity, arg_combine_expected, arg_reduce_expected, arg_epoch, arg_chunk_counter).launch(
         grid=(1, 1, 1), block=(64, 1, 1), stream=stream
     )
@@ -621,8 +656,8 @@ _COMPILED: dict = {}
 
 @functools.lru_cache(maxsize=None)
 def _chunk_counter(device: torch.device) -> torch.Tensor:
-    """The combine chunk and reduce token counters; the launch's epoch bump rearms them."""
-    return torch.zeros(2, dtype=torch.int32, device=device)
+    """The combine chunk, reduce token and reduce-done counters; the launch's epoch bump rearms them."""
+    return torch.zeros(3, dtype=torch.int32, device=device)
 
 
 _CONSTEXPR0 = 38
@@ -841,10 +876,25 @@ def gemm_combine_nt_gfx1250(
 
 
 def combine_only_gfx1250(
-    l2: torch.Tensor, handle: DispatchHandle, topk_idx: torch.Tensor, *, grad_gate=None, post_norm=None
+    l2: torch.Tensor,
+    handle: DispatchHandle,
+    topk_idx: torch.Tensor,
+    *,
+    grad_gate=None,
+    post_norm=None,
+    num_tail_combine: int = 0,
 ):
     """The combine and reduce of ``gemm_combine_nt_gfx1250`` over an L2 output computed elsewhere: ``l2`` [pool rows,
     hidden] bf16 in pool order (padding rows unread) -> ``out [tokens, hidden]``, and with ``grad_gate`` (f32 per
     pool row) also ``grad_topk_weights [tokens, topk]``, and with ``post_norm`` ``(out, l2, rstd)``, as that call
-    returns them."""
-    return gemm_combine_nt_gfx1250(l2, None, handle, topk_idx, grad_gate=grad_gate, post_norm=post_norm)
+    returns them. ``num_tail_combine`` workgroups run it (0: one per CU), e.g. fewer to leave CUs to a kernel on
+    another stream."""
+    return gemm_combine_nt_gfx1250(
+        l2,
+        None,
+        handle,
+        topk_idx,
+        grad_gate=grad_gate,
+        post_norm=post_norm,
+        num_tail_combine=num_tail_combine,
+    )
