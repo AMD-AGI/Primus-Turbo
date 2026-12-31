@@ -35,6 +35,10 @@ from primus_turbo.flydsl.attention.sparse_mla_fwd_h64 import (
     is_h64_supported,
     sparse_mla_fwd_h64,
 )
+from primus_turbo.flydsl.attention.sparse_mla_fwd_h128 import (
+    is_h128_supported,
+    sparse_mla_fwd_h128,
+)
 from primus_turbo.flydsl.utils import buffer_ops
 from primus_turbo.flydsl.utils.gemm_helper import make_bf16_rebased_rsrc
 
@@ -970,6 +974,15 @@ def sparse_mla_fwd_flydsl(q, kv, topk_indices, attn_sink=None, kv_lora_rank=512,
         and is_h64_supported()
     ):
         return sparse_mla_fwd_h64(q, kv, topk_indices, attn_sink=attn_sink, kv_lora_rank=D, scale=scale)
+
+    if (
+        num_heads == 128
+        and q.dtype == torch.bfloat16
+        and kv.dtype == torch.bfloat16
+        and num_kv * d_qk * 2 < (1 << 32) - d_qk * 2
+        and is_h128_supported()
+    ):
+        return sparse_mla_fwd_h128(q, kv, topk_indices, attn_sink=attn_sink, kv_lora_rank=D, scale=scale)
 
     if has_sink:
         sink = attn_sink.contiguous()
