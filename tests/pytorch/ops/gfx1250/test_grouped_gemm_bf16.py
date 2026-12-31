@@ -22,7 +22,6 @@ import torch
 import torch.nn.functional as F
 
 import primus_turbo.pytorch as pt
-from primus_turbo.dispatch.grouped_gemm import api as dispatch
 from primus_turbo.pytorch.core.backend import (
     BackendType,
     GlobalBackendManager,
@@ -32,6 +31,7 @@ from primus_turbo.pytorch.core.backend import (
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.ops.grouped_gemm import grouped_gemm_variable_k_accum_impl
+from primus_turbo.pytorch.ops.grouped_gemm.dispatch import api as dispatch
 
 pytest.importorskip("flydsl", reason="the FlyDSL gfx1250 grouped GEMM lives behind flydsl")
 

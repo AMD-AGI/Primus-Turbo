@@ -41,10 +41,10 @@ else:
 
 from primus_turbo import kernels
 from primus_turbo.common.backend import BackendType, GlobalBackendManager, PrecisionType
-from primus_turbo.dispatch._select import dispatch_report, reset_dispatch_report
-from primus_turbo.dispatch.gemm.contracts import gemm as harness
-from primus_turbo.dispatch.gemm import api as dispatch
-from primus_turbo.dispatch.gemm._bf16 import GEMMKernelDispatcher as D
+from primus_turbo.pytorch.core.dispatch._select import dispatch_report, reset_dispatch_report
+from primus_turbo.pytorch.ops.gemm.contracts import gemm as harness
+from primus_turbo.pytorch.ops.gemm.dispatch import api as dispatch
+from primus_turbo.pytorch.ops.gemm.dispatch._bf16 import GEMMKernelDispatcher as D
 
 class OnGPU(torch.Tensor):
     # An operand in host memory that says it is on GPU 0.

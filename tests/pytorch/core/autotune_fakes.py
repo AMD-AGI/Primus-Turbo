@@ -17,9 +17,14 @@ import time
 
 import torch
 
-from primus_turbo.dispatch import _tune_store as tune_store
-from primus_turbo.dispatch._select import AutoKernelDispatcher, BackendEntry, KernelBackend, TuneCache
 from primus_turbo.pytorch.core.backend import BackendType
+from primus_turbo.pytorch.core.dispatch import _tune_store as tune_store
+from primus_turbo.pytorch.core.dispatch._select import (
+    AutoKernelDispatcher,
+    BackendEntry,
+    KernelBackend,
+    TuneCache,
+)
 
 TIMES = {}  # kernel ID -> ms the timer reports
 PROFILED = []  # the kernel IDs timed by this process, once per timing

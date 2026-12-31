@@ -22,8 +22,6 @@ if tuple(torch.cuda.get_device_capability()) != (12, 5):
     pytest.skip("this Cell is written and validated for gfx1250", allow_module_level=True)
 
 from primus_turbo import kernels  # noqa: E402
-from primus_turbo.dispatch.grouped_gemm.contracts import _groups  # noqa: E402
-from primus_turbo.dispatch.grouped_gemm.contracts import grouped_gemm as harness  # noqa: E402
 from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nt_grouped_m_tdm_flydsl.src import (  # noqa: E402
     config,
     tables,
@@ -33,6 +31,8 @@ from primus_turbo.kernels.grouped_gemm.gfx1250.bf16_nt_grouped_m_tdm_flydsl.src.
     MAX_G,
     run,
 )
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import _groups  # noqa: E402
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import grouped_gemm as harness  # noqa: E402
 
 LAYOUT = "NT"
 SHAPES = [  # (g, m, n, k)

@@ -1,6 +1,8 @@
 ---
-name: develop-feature
-description: Change a public Primus-Turbo operator - its Python API and autograd (pytorch/ops), its choice of a kernel (dispatch/<operator>/: api.py, policies), a framework binding (pytorch/bindings, jax/bindings), or a module - and wire a Kernel Cell into production. Kernels themselves are Kernel Cells and follow kernel-develop. Use when the task is the operator around a kernel, not the kernel.
+name: develop-feature description: Change a public Primus-Turbo operator - its Python API and autograd
+(pytorch/ops/<operator>/), its choice of a kernel (pytorch/ops/<operator>/dispatch/: api.py, policies), a framework
+binding (pytorch/bindings, jax/bindings), or a module - and wire a Kernel Cell into production. Kernels themselves are
+Kernel Cells and follow kernel-develop. Use when the task is the operator around a kernel, not the kernel.
 ---
 
 # Changing an Operator in Primus-Turbo
@@ -13,8 +15,8 @@ what surrounds it.
 
 ```
 1. The math or speed of a kernel            → its Cell (kernel-develop), nothing here.
-2. Which kernel runs a call, or when         → dispatch/<operator>/: api.py, policies/<arch>.py
-3. Arguments, autograd, quantization flow    → pytorch/ops/<operator>.py, the dense GEMM pytorch/ops/gemm/
+2. Which kernel runs a call, or when         → pytorch/ops/<operator>/dispatch/: api.py, policies/<arch>.py
+3. Arguments, autograd, quantization flow    → pytorch/ops/<operator>/: bf16.py, fp8.py ... (not dispatch/, contracts/)
 4. A native binding or a library launcher    → pytorch/bindings, jax/bindings, common/hip  (rebuild)
 5. A layer for model code                    → pytorch/modules
 ```
@@ -23,7 +25,7 @@ what surrounds it.
 
 A `torch.autograd.Function` wrapped by a thin function exported from `pytorch/ops/__init__.py`.
 Copy the closest operator: `ops/gemm/bf16.py` (two operands), `ops/gemm/fp8.py` (quantized variants,
-several backends), `ops/grouped_gemm.py` (groups, variable-K backward, fused accumulation).
+several backends), `ops/grouped_gemm/bf16.py` (groups, variable-K backward, fused accumulation).
 
 Conventions those files follow: validate dimensions early; infer `out_dtype` when `None`; carry
 intermediates with `ctx.save_for_backward`; return one gradient per forward argument (`None` for a
@@ -41,14 +43,16 @@ torch.compile traces it as one node and the kernel is chosen when the node runs.
 ## The dispatch: which kernel runs a call
 
 The dense GEMM shows the pattern ([`pytorch/ops/gemm/README.md`](../../../../primus_turbo/pytorch/ops/gemm/README.md)
-follows a call through it). `primus_turbo/dispatch/gemm/api.py` has the entries that the operators call, which hand
-the request to `CellDispatcher.dispatch` (`dispatch/_cells.py`), the one way to a kernel of every operator with Cells;
-`dispatch/gemm/policies/<arch>.py` the defaults, as data. A module per precision
-(`_bf16.py`, `_fp8.py`, ...) words a call in its contract from the request metadata and has a `Cells` and the
+follows a call through it). `primus_turbo/pytorch/ops/gemm/dispatch/api.py` has the entries that the operators call,
+which hand the request to `CellDispatcher.dispatch` (`pytorch/core/dispatch/_cells.py`), the one way to a kernel of
+every operator with Cells; `pytorch/ops/gemm/dispatch/policies/<arch>.py` the defaults, as data. A module per precision
+(`dispatch/_bf16.py`, `_fp8.py`, ...) words a call in its contract from the request metadata and has a `Cells` and the
 dispatcher with its `_backends` and `make_key`; a library's kernels are Cells like any other. The contracts are
-`dispatch/gemm/contracts/`, one module per signature, which imports nothing else of the dispatch. The grouped GEMM's dispatch is
-`dispatch/grouped_gemm/` the same way. A dispatch imports no front end. A Cell of a contract that a
-`Cells` words needs no change here.
+`pytorch/ops/gemm/contracts/`, one module per signature, which imports nothing of the dispatch. The grouped GEMM's
+dispatch is `pytorch/ops/grouped_gemm/dispatch/` the same way. What every operator shares of the choice is
+`pytorch/core/dispatch/`, which imports no operator. An operator's dispatch imports none of the front-end files beside
+it: of `primus_turbo.pytorch`, only `core/dispatch` and the `dispatch/` and `contracts/` of operators
+(`python -m primus_turbo.kernels check`). A Cell of a contract that a `Cells` words needs no change here.
 
 - `can_handle` returns `False`, never raises, for what the backend does not take. For a backend
   that runs a Cell it asks the Cell (`supports`, through the harness), so the two cannot disagree.

@@ -21,7 +21,7 @@ if not torch.cuda.is_available():
 
 import primus_turbo.pytorch  # noqa: E402, F401  loads the extension that holds the launcher
 from primus_turbo import kernels  # noqa: E402
-from primus_turbo.dispatch.grouped_gemm.contracts import (
+from primus_turbo.pytorch.ops.grouped_gemm.contracts import (
     grouped_gemm_fp8_rowwise_variable_k as harness,  # noqa: E402
 )
 

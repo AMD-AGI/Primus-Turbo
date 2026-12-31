@@ -22,7 +22,7 @@ Rules those tests follow: seed with `torch.manual_seed(42)`; clone a `_ref` inpu
 
 ## Reference implementations (`tests/pytorch/ref/`)
 
-Put ground-truth math here, computed in `float()`/fp32, then compare the lower-precision Turbo output against it. Existing references to reuse or mirror: `gemm_ref.py` (incl. `grouped_gemm_ref`), `mxfp8_ref.py`, `quantization_ref.py`. A kernel is judged by the reference of its contract (`primus_turbo/dispatch/<operator>/contracts/`), not by these.
+Put ground-truth math here, computed in `float()`/fp32, then compare the lower-precision Turbo output against it. Existing references to reuse or mirror: `gemm_ref.py` (incl. `grouped_gemm_ref`), `mxfp8_ref.py`, `quantization_ref.py`. A kernel is judged by the reference of its contract (`primus_turbo/pytorch/ops/<operator>/contracts/`), not by these.
 
 ## Tolerances and metrics
 

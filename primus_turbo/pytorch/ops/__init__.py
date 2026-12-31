@@ -6,6 +6,5 @@
 
 from .gemm import *
 from .grouped_gemm import *
-from .grouped_gemm_fp8 import *
 from .quantization import *
 from .utils import mx_wgrad_accum_supported
