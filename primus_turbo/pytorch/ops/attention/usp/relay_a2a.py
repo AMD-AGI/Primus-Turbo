@@ -19,7 +19,7 @@ of it per call (an eighth on 8 GPUs). Pieces are multiples of 64 elements (unali
 collectives down); D2 takes the rest. The result is bitwise equal to the pair's all-to-all.
 
 Every rank of ``relay_group`` must make the same relayed calls in the same order with the same shapes,
-otherwise the group's collectives hang.
+otherwise a call can hang, or return wrong data without an error.
 """
 
 from functools import lru_cache
@@ -28,12 +28,16 @@ from typing import List, Optional, Tuple
 import torch
 import torch.distributed as dist
 
+from primus_turbo.common.logger import logger
+
 __all__ = ["MIN_RELAY_BYTES", "RELAY_CHUNK_BYTES", "relay_plan", "relay_applies", "relayed_all_to_all"]
 
 _ALIGN = 64
 
-# Smaller inputs take the pair's exchange: below this, issuing the relay (two collectives and three copies)
-# costs more host time than its bandwidth saves, most of all in the functional form.
+# Smaller inputs take the pair's exchange: issuing the relay (two collectives and three copies) takes a roughly
+# fixed host time, more in the functional form, which its bandwidth has to win back. Set from a sweep of
+# benchmark/ops/training/bench_ulysses_relay_a2a.py on one node of 8 gfx950 GPUs: the in-place form breaks even at
+# about half this size and the functional form at about three quarters of it; at this size both are faster.
 MIN_RELAY_BYTES = 32 << 20
 
 # (buffer, offset, numel): buffer "x" is the input, "r1" / "r2" the receive buffers of the two calls.
@@ -87,21 +91,35 @@ def relay_plan(
     return sizes1, send1, sizes2, send2, out
 
 
+@torch.compiler.assume_constant_result  # runs while torch.compile traces, which cannot trace a logger call
+def _log_unused(why: str) -> bool:
+    logger.warning(f"ulysses_relay_group is not used, the Ulysses group exchanges directly: {why}", once=True)
+    return True
+
+
 def relay_applies(x: torch.Tensor, ulysses_group: dist.ProcessGroup, relay_group: dist.ProcessGroup) -> bool:
     """Whether the equal-split all-to-all of ``x`` on ``ulysses_group`` goes through ``relay_group``: the
     pair is ranks 2i and 2i + 1 of ``relay_group`` in the same order, the relay group has an even number of
     ranks, at least 4, and ``x`` is contiguous with an even number of elements and at least
-    ``MIN_RELAY_BYTES``. Ranks with the same shapes decide the same."""
+    ``MIN_RELAY_BYTES``. Ranks with the same shapes decide the same. Groups the relay cannot use are logged
+    once; an ``x`` it does not take is not."""
     if ulysses_group.size() != 2:
+        _log_unused(f"it has {ulysses_group.size()} ranks, the relay needs 2")
         return False
     n = relay_group.size()
-    if n < 4 or n % 2 or not x.is_contiguous() or x.numel() % 2:
+    if n < 4 or n % 2:
+        _log_unused(f"the relay group has {n} ranks, the relay needs an even number, at least 4")
+        return False
+    if not x.is_contiguous() or x.numel() % 2:
         return False
     if x.numel() == 0 or x.numel() * x.element_size() < MIN_RELAY_BYTES:
         return False
     ranks = dist.get_process_group_ranks(relay_group)
     first = dist.get_rank(relay_group) // 2 * 2
-    return dist.get_process_group_ranks(ulysses_group) == ranks[first : first + 2]
+    if dist.get_process_group_ranks(ulysses_group) != ranks[first : first + 2]:
+        _log_unused("its two ranks are not ranks 2i and 2i + 1 of the relay group, in that order")
+        return False
+    return True
 
 
 def _exchange(
@@ -135,7 +153,10 @@ def _exchange(
 #   one call: 3 when Q, K and V go concatenated (the forward exchange of flash_attn_usp_func and its dQKV
 #   backward), 1 for the output and its gradient. The output of each call (S bytes) is needed anyway; the
 #   chunk sets what the relay adds on top:
-#       compiled or functional path: about 1 x chunk of temporaries while a call runs, freed afterwards;
+#       compiled or functional path: about 1 x chunk of temporaries while a call runs, freed afterwards. Not
+#       freed under a policy that saves the functional all-to-all: it keeps both receive buffers of every chunk
+#       until the backward, (n - 1) / n of S with n ranks in the relay group. The chunk size does not change
+#       that, so the steps below do not bound it;
 #       eager in-place path (the backward, and the forward outside a selective activation checkpoint): a
 #       workspace of about 2 x chunk, held between calls.
 #   Number of chunks per call = ceil(S / chunk); each chunk costs two collectives and the copies around them.
@@ -163,6 +184,7 @@ def _workspace(like: torch.Tensor, numel: int) -> torch.Tensor:
     buf = _WORKSPACE.get(key)
     if buf is None or buf.numel() < numel:
         _WORKSPACE.pop(key, None)
+        buf = None  # free the smaller buffer before the larger one is allocated
         buf = like.new_empty(numel)
         _WORKSPACE[key] = buf
     return buf[:numel]

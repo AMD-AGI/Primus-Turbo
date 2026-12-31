@@ -247,6 +247,17 @@ class UlyssesRelayA2ATestCase(MultiProcessTestCase):
         assert relay_a2a._WORKSPACE[(x.device, x.dtype)].data_ptr() == ptr
         relayed_all_to_all(x.float(), relay_group, False, chunk_bytes=chunk_bytes)
         assert set(relay_a2a._WORKSPACE) == {(x.device, torch.bfloat16), (x.device, torch.float32)}
+        # a call that needs a larger one frees the smaller one first: the growth holds only one of them
+        del ws
+        relay_a2a._WORKSPACE.clear()
+        small = relay_a2a._workspace(x, 16 << 20)
+        small_bytes = small.numel() * small.element_size()
+        del small
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        large = relay_a2a._workspace(x, 24 << 20)
+        assert torch.cuda.max_memory_allocated() - base <= large.numel() * large.element_size() - small_bytes
+        del large
         # functional / compiled calls do not use it
         relay_a2a._WORKSPACE.clear()
         relayed_all_to_all(x, relay_group, True, chunk_bytes=chunk_bytes)
@@ -466,14 +477,39 @@ class UlyssesRelayA2ATestCase(MultiProcessTestCase):
         assert not relay_applies(at_threshold[:, :-1].contiguous(), pair, relay_group), "below the threshold"
         relay_a2a.MIN_RELAY_BYTES = 0
 
-        # pairs (i, i + n / 2): not consecutive in the relay group
-        far = init_device_mesh("cuda", (2, n // 2), mesh_dim_names=("ulysses", "dp"))["ulysses"].get_group()
-        assert not relay_applies(x, far, relay_group)
-
-        # relay group with an odd number of ranks (only members ask)
+        # a relay group the call can never use is logged (once per process and reason), eagerly and while
+        # torch.compile traces the call
+        far_mesh = init_device_mesh("cuda", (2, 1, n // 2), mesh_dim_names=("ulysses", "ring", "dp"))
+        far, far_ring = far_mesh["ulysses"].get_group(), far_mesh["ring"].get_group()
         odd = dist.new_group(ranks=list(range(n - 1)))
-        if self.rank < n - 1:
-            assert not relay_applies(x, pair, odd)
+        with mock.patch.object(relay_a2a.logger, "warning") as warning:
+            assert not relay_applies(x[:, :0], far, relay_group)
+            assert relay_applies(x, pair, relay_group)
+            warning.assert_not_called()
+
+            def assert_logged(reason):  # the attention kernels log through the same logger
+                ours = [call for call in warning.call_args_list if "ulysses_relay_group" in call.args[0]]
+                assert ours, f"{reason}: no relay warning among {warning.call_args_list}"
+                for call in ours:
+                    assert reason in call.args[0] and call.kwargs == {"once": True}, f"{reason}: {call}"
+                warning.reset_mock()
+
+            # pairs (i, i + n / 2): not consecutive in the relay group
+            assert not relay_applies(x, far, relay_group)
+            assert_logged("not ranks 2i and 2i + 1")
+            # relay group with an odd number of ranks (only members ask)
+            if self.rank < n - 1:
+                assert not relay_applies(x, pair, odd)
+                assert_logged(f"the relay group has {n - 1} ranks")
+            assert not relay_applies(x, relay_group, relay_group)
+            assert_logged(f"it has {n} ranks")
+
+            inputs, _ = self._inputs("bshd")
+            compiled = torch.compile(
+                lambda q, k, v: self._attn(False, q, k, v, False, far, far_ring, relay_group), fullgraph=True
+            )
+            compiled(*inputs)
+            assert_logged("not ranks 2i and 2i + 1")
 
         # CP 4: the call ignores the relay group (no collective on it) and equals the plain call
         cp4, ring4, _ = self._groups(ulysses_degree=4)

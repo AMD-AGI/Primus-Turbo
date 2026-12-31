@@ -849,8 +849,9 @@ def flash_attn_usp_func(
     ``ulysses_relay_chunk_bytes``: the relay moves each exchange in chunks of at most this many bytes, which
     bounds its temporary memory (``None``: ``usp.relay_a2a.RELAY_CHUNK_BYTES``; 0 or negative: one chunk). How to
     choose it is described next to ``RELAY_CHUNK_BYTES``.
-    Every rank of the relay group must make the same calls in the same order with the same shapes, or the
-    collectives hang.
+    Every rank of the relay group must make the same calls in the same order with the same shapes, or a call
+    can hang or return wrong data without an error: with data-parallel replicas on the node, all their batches
+    need the same shape.
     """
     if qkv_format is None:
         qkv_format = _infer_qkv_format(q, k, v)

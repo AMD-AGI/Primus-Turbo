@@ -122,6 +122,24 @@ Under selective activation checkpointing, a policy that saves `torch.ops._c10d_f
 keeps the results of the forward's all-to-alls, so the recompute does not exchange again. It costs the memory of the
 exchanged q / k / v and output of every attention layer until the backward.
 
+With a Ulysses group of two GPUs, `ulysses_relay_group` moves the large all-to-alls over all the links of the node
+instead of the pair's one. Pass a group of all ranks of the node in which every Ulysses pair is two consecutive ranks:
+```python
+node_group = torch.distributed.new_group(ranks=list(range(8)))  # all ranks of the node
+o = turbo.ops.flash_attn_usp_func(q,
+        k,
+        v,
+        softmax_scale=softmax_scale,
+        ulysses_group=device_mesh["ulysses"].get_group(),
+        ring_group=device_mesh["ring"].get_group(),
+        ulysses_relay_group=node_group)
+```
+A relayed exchange is a collective of the whole node, not of the pair. Every rank of the relay group, data-parallel
+replicas included, must make the same attention calls in the same order with the same shapes. If replicas get batches of
+different shapes in the same step (resolution or frame-count buckets), a relayed call can hang, or return wrong data
+without an error. Pass the group only when the batches of all replicas have the same shape. When a relayed call hangs,
+`TORCH_DISTRIBUTED_DEBUG=DETAIL` names the ranks that did not join it; it does not detect different sizes.
+
 + Flex Attention
 
 Same interface as `torch.nn.attention.flex_attention`, with `score_mod` / `mask_mod`
