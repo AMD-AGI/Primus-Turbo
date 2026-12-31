@@ -12,6 +12,7 @@
 ###############################################################################
 
 import math as host_math
+from types import MappingProxyType
 from typing import Optional, Tuple, Union
 
 import flydsl.expr as fx
@@ -86,14 +87,16 @@ def cast(val: Union[int, ArithValue], dtype) -> ArithValue:
     return fx.arith.ArithValue(op.result, signed=signed)
 
 
-_ADDR_SPACES = {"global": 1, "gmem": 1, "lds": 3, "shared": 3, "smem": 3}
-_ATOMIC_ORDERINGS = {
-    "relaxed": llvm.AtomicOrdering.monotonic,
-    "acquire": llvm.AtomicOrdering.acquire,
-    "release": llvm.AtomicOrdering.release,
-    "acq_rel": llvm.AtomicOrdering.acq_rel,
-    "seq_cst": llvm.AtomicOrdering.seq_cst,
-}
+_ADDR_SPACES = MappingProxyType({"global": 1, "gmem": 1, "lds": 3, "shared": 3, "smem": 3})
+_ATOMIC_ORDERINGS = MappingProxyType(
+    {
+        "relaxed": llvm.AtomicOrdering.monotonic,
+        "acquire": llvm.AtomicOrdering.acquire,
+        "release": llvm.AtomicOrdering.release,
+        "acq_rel": llvm.AtomicOrdering.acq_rel,
+        "seq_cst": llvm.AtomicOrdering.seq_cst,
+    }
+)
 
 
 def _unwrap_scope(scope: Optional[str]) -> Optional[str]:
@@ -132,6 +135,12 @@ def _as_value(v: Union[int, ArithValue]) -> ir.Value:
 def memory_fence(order: Optional[str] = None, scope: Optional[str] = None) -> None:
     order_enum = _unwrap_order(order)
     llvm.fence(order_enum, syncscope=_unwrap_scope("agent" if scope is None else scope))
+
+
+def l2_invalidate() -> None:
+    # `buffer_inv sc1`: drop this CU's vector L1 lines (and NC lines of the XCD's L2), so loads after it
+    # see memory another CU or GPU wrote. The acquire after a flag poll; the same op as mega/fp8/prims.py.
+    llvm.inline_asm(fx.T.i32, [], "buffer_inv sc1", "=r,~{memory}", has_side_effects=True)
 
 
 def addr_buffer_resource(addr_i64: ArithValue, num_records_bytes: int) -> ArithValue:

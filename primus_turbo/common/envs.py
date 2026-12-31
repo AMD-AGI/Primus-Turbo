@@ -52,10 +52,13 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_SPARSE_MLA_BWD_SCRATCH_MB: int = 16384
     PRIMUS_TURBO_MOE_DISPATCH_COMBINE_BACKEND: str | None = None
     PRIMUS_TURBO_AUTO_TUNE: bool = False
+    PRIMUS_TURBO_FUSED_GEMM_CONFIG: str | None = None
     PRIMUS_TURBO_DISPATCH_REPORT: str | None = None
     PRIMUS_TURBO_STRICT_DISPATCH: bool = False
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
+    PRIMUS_TURBO_WGRAD_ACCUM_MERGE: int = 0
+    PRIMUS_TURBO_ATTN_BWD_IMPL: str = "stock"
     PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM: bool = False
     PRIMUS_TURBO_JAX_DEEPEP_MODE: str | None = None
     PT_MEGA_FP8_COMBINE_AUTOTUNE: bool = True
@@ -64,9 +67,17 @@ if TYPE_CHECKING:
     PT_MEGA_FP8_COMBINE_TUNE_REPS: int = 3
     PT_MEGA_FP8_L1_COMBINE_CU: int | None = None
     PT_MEGA_FP8_L2_COMBINE_CU: int | None = None
+    PRIMUS_TURBO_MEGA_DISPATCH_TDM: bool = True
+    PRIMUS_TURBO_MEGA_COMBINE_TDM: bool = True
     PRIMUS_TURBO_DEEPEP_CPU_TIMEOUT: int = 300
     PRIMUS_TURBO_DEEPEP_DISABLE_CHEAP_FENCE: bool = False
     PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD: str = "off"
+    PRIMUS_TURBO_ZERO_SDMA_LANES: str | None = None
+    PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES: int = 16
+    PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE: int = 4
+    PRIMUS_TURBO_ZERO_SDMA_WATCHDOG: int = 0
+    PRIMUS_TURBO_ZERO_BANK_MB: int | None = None
+    PRIMUS_TURBO_ZERO_SEQ_RESTART: int = 0
     PRIMUS_TURBO_ODC_GDA_BLOCK: int = 256
     PRIMUS_TURBO_ODC_GDA_PIPE: int = 1
     PRIMUS_TURBO_ODC_GDA_NUM_QP: int = 1
@@ -79,6 +90,11 @@ if TYPE_CHECKING:
     PRIMUS_FLYDSL_ZERO_PAD: bool = True
     PRIMUS_FLYDSL_ALLOW_NOZERO: bool = False
     PRIMUS_FLYDSL_WG_MAX_G: int = 64
+    PRIMUS_FLYDSL_ATTN_ITEMS: bool = True
+    PRIMUS_FLYDSL_ATTN_FWD_ITEMS: bool = True
+    PRIMUS_FLYDSL_ATTN_WSQ_BUDGET_GB: float = 16.0
+    PRIMUS_FLYDSL_ATTN_DQ_F32: bool = False
+    PRIMUS_FLYDSL_ATTN_DKV_F32: bool = True
     PRIMUS_FLYDSL_NN: str = ""
     PRIMUS_FLYDSL_NT: str = ""
     PRIMUS_FLYDSL_WG: str = ""
@@ -222,8 +238,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_LOG_LEVEL": lambda: os.getenv("PRIMUS_TURBO_LOG_LEVEL", "WARNING").upper(),
     # ================== Backend selection ==================
     # GEMM backend, e.g. HIPBLASLT, AITER. Either one backend for every precision or a
-    # per-precision list: "FP4:HIPBLASLT,FP8:AITER", with "other:<backend>" for the rest. Any slot
+    # per-precision list: "FP4:HIPBLASLT,FP6:FLYDSL_HYBRID,FP8:AITER", with "other:<backend>" for the rest. Any slot
     # also accepts "autotune" to auto-tune that precision only, e.g. "FP8:autotune,other:HIPBLASLT".
+    # A single backend (no precision) and "other:<backend>" apply to every precision they cover, MXFP6 (FP6)
+    # included: PRIMUS_TURBO_GEMM_BACKEND=hipblaslt or "...,other:hipblaslt" pins MXFP6 to a backend its dispatchers
+    # do not register, so every MXFP6 GEMM then raises; name the precisions you pin
+    # ("FP8:hipblaslt,FP6:FLYDSL") or leave FP6 unset.
     # Unset (or blank) leaves the choice to the dispatcher. Read at the first dispatch that has no
     # code-level setting (``GlobalBackendManager.set_gemm_backend``); the five backend variables
     # and PRIMUS_TURBO_AUTO_TUNE are read again after ``GlobalBackendManager.reset()``.
@@ -247,7 +267,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Most dS scratch, in MiB, the FlyDSL gfx1250 MLA backward holds at once (5120 when unset). The backward stores dS
     # between its dK / dV and dQ kernels, about batch * heads * seqlen_q * seqlen_kv bytes in all (4.33 GB at b2 s4096
     # h128): all heads on one scratch when that is within this, else the heads in chunks, two in flight, that are
-    # (gfx1250_mla.bwd.ds_chunkings; a few percent slower); below two heads' scratch (0 included) it runs one head at
+    # (gfx1250.mla.bwd.ds_chunkings; a few percent slower); below two heads' scratch (0 included) it runs one head at
     # a time, on that one head's scratch even when it is over this (about batch * seqlen_q * seqlen_kv bytes: 16 GiB
     # at seqlen 131072; a device without that much free memory raises torch.OutOfMemoryError). Read at every MLA
     # backward (through the cache); a value that is not a non-negative integer raises ValueError.
@@ -268,8 +288,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Auto-tune ==================
     # "1" turns auto-tuning across registered kernel backends on for every op, and the FlyDSL
     # kernel-level tuners with it. An explicit per-op backend still wins over it, and so does
-    # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch.
+    # ``GlobalBackendManager.set_auto_tune``. Read at the first dispatch or FlyDSL launch. The MXFP6 GEMM's
+    # opt-in FLYDSL_HYBRID backend is not tuned by this switch alone: name it for FP6 (a pin,
+    # ``Float6QuantConfig.default_backend``, or "fp6:autotune").
     "PRIMUS_TURBO_AUTO_TUNE": lambda: os.getenv("PRIMUS_TURBO_AUTO_TUNE", "0") == "1",
+    # ================== Fused collective GEMMs ==================
+    # Path of a JSON file of launch-knob rules for the fused collective GEMMs (GemmA2A, A2AGemm,
+    # AgGemm, GemmRS) behind the Ulysses ops; format in
+    # ``primus_turbo/flydsl/fused_collective_gemm/launch_config.py``. Unset: the kernels' shape
+    # heuristics. Every rank of a group must read the same file: the ranks launch one kernel
+    # together, and ranks with different rules can hang. Read at the first fused launch.
+    "PRIMUS_TURBO_FUSED_GEMM_CONFIG": lambda: os.getenv("PRIMUS_TURBO_FUSED_GEMM_CONFIG") or None,
     # ================== Dispatch diagnostics ==================
     # A file path: record which backend every dispatcher picked for every input shape, and why
     # (user, autotune, default or fallback), log each new choice at INFO, and write the report
@@ -286,10 +315,38 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ``is_v3_atomic_fp32`` explicitly.
     "PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32": lambda: os.getenv("PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32", "1") != "0",
     # "1" lets the FP4 variable-K grouped GEMM (wgrad) overwrite ``out`` with beta=0 instead of
-    # accumulating into it, when the caller allows it and no CUDA graph is being captured.
+    # accumulating into it, when the caller allows it and no CUDA graph is being captured. The
+    # dense MXFP6 wgrad (``gemm_fp6`` with a fused ``main_grad``) follows the same switch for a
+    # bf16 ``main_grad``. Both replace ``out`` on every write: one write per optimizer step only.
+    # On gfx1250 the fused wgrads into an fp32 or bf16 ``main_grad`` follow it too (into bf16 the
+    # store rounds the fp32 sums once, the bits of an add into a cleared ``main_grad``), for the
+    # first write of a step alone (``core.grad_ownership.first_write_due``), so several
+    # micro-batches per step still add up: the MXFP8 expert wgrad (``grouped_mlp_fp8``), the dense
+    # MXFP8 wgrad (``gemm_fp8``), the BF16 ``grouped_gemm`` wgrad with its backend pinned
+    # (``PRIMUS_TURBO_GROUPED_GEMM_BACKEND``), the BF16 Mega MoE's dW1 / dW2 into an fp32
+    # ``main_grad`` and the MXFP8 Mega MoE's dW1 / dW2 into a bf16 one.
     "PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT": lambda: (
         os.getenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "0") == "1"
     ),
+    # The most micro-batches whose fused expert wgrads run as one GEMM over all their rows, so
+    # that ``main_grad`` is read and written once for them instead of once per micro-batch (0 and
+    # 1: off). On gfx1250 the BF16 ``grouped_gemm`` follows it where it derives the group offsets
+    # itself (``group_offs=None``), and so do the fused MXFP8 ``grouped_mlp_fp8`` and the BF16 Mega MoE's dW1 /
+    # dW2 into an fp32 ``main_grad``. It needs a
+    # consumer that gives ``core.grad_ownership.begin_step`` the step's micro-batch count and calls
+    # ``flush_held`` before it reads a gradient buffer (Primus's gradient-buffer ownership patch);
+    # without one nothing is merged. Every micro-batch that is held keeps its wgrad operands alive
+    # until the merged GEMM, and an operand that arrives in the storage of one still held raises.
+    # A value that is not a non-negative integer raises ValueError.
+    "PRIMUS_TURBO_WGRAD_ACCUM_MERGE": env_non_negative_int(
+        "PRIMUS_TURBO_WGRAD_ACCUM_MERGE", 0, "expected a non-negative integer (micro-batches)"
+    ),
+    # Implementation behind primus_turbo.flydsl.attention.flash_attn_bwd: "stock" (unset or empty;
+    # the FLUX fork when FLUX_ATTN_FLYDSL=1) or "mlperf", the fork carrying the MLPerf
+    # Llama2-70B LoRA backward (bf16, D 128, dense causal SBHD, a16 dQ);
+    # other shapes still run the stock module. Read once, at import of that module; another
+    # value, or "mlperf" together with FLUX_ATTN_FLYDSL=1, raises ValueError.
+    "PRIMUS_TURBO_ATTN_BWD_IMPL": env_choice("PRIMUS_TURBO_ATTN_BWD_IMPL", "stock", ("stock", "mlperf")),
     # ================== Expert parallel ==================
     # A non-zero integer runs the EP dispatch/combine kernels on the caller's current stream
     # instead of the Buffer's comm stream. Parsed as C++ does (``is_ep_force_current_stream`` in
@@ -338,6 +395,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PT_MEGA_FP8_L2_COMBINE_CU": env_positive_int(
         "PT_MEGA_FP8_L2_COMBINE_CU", None, "the combine CU split must be a positive block count"
     ),
+    # ================== Mega MoE (FlyDSL BF16, gfx1250) ==================
+    # The dispatch moves its token rows to the peer GPUs with TDM (a CU copy to a peer GPU is much
+    # slower on gfx1250). "0" keeps the per-warp copy, for comparison. Read once, at import of
+    # ``primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel``.
+    "PRIMUS_TURBO_MEGA_DISPATCH_TDM": lambda: os.getenv("PRIMUS_TURBO_MEGA_DISPATCH_TDM", "1") == "1",
+    # The combine moves its rows to the peer GPUs with TDM. "0" keeps the per-lane stores, for
+    # comparison. Read once, at import of ``primus_turbo.flydsl.mega.gfx1250.bf16.gemm_combine_kernel``.
+    "PRIMUS_TURBO_MEGA_COMBINE_TDM": lambda: os.getenv("PRIMUS_TURBO_MEGA_COMBINE_TDM", "1") == "1",
     # ================== JAX grouped GEMM (hipBLASLt / FlyDSL) ==================
     # Directory for the FlyDSL FFI trampoline library (libflydsl_launch.so), built with hipcc on
     # first use. Read when the trampoline is first built.
@@ -371,6 +436,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one 64-lane wave, so 64 is the correct value; larger values are for sensitivity tests only.
     # Read once, at import of grouped_gemm_flydsl.
     "PRIMUS_FLYDSL_WG_MAX_G": lambda: int(os.getenv("PRIMUS_FLYDSL_WG_MAX_G", "64")),
+    # JAX FlyDSL varlen attention backward: run the fused dK/dV body over a device-built list of live
+    # (segment, kv tile, q split) items ("1", default) or over the dense per-slot grid ("0").
+    "PRIMUS_FLYDSL_ATTN_ITEMS": lambda: os.getenv("PRIMUS_FLYDSL_ATTN_ITEMS", "1") != "0",
+    # The same for the forward: one CTA per live (head group, q block, segment) job ("1") or the dense grid.
+    "PRIMUS_FLYDSL_ATTN_FWD_ITEMS": lambda: os.getenv("PRIMUS_FLYDSL_ATTN_FWD_ITEMS", "1") != "0",
+    # JAX FlyDSL varlen attention backward: budget (GB) of the dQ split-K partial workspace; past it the band
+    # axis is walked in groups (flash_attn_bwd._band_span_for; the PyTorch path uses 16).
+    "PRIMUS_FLYDSL_ATTN_WSQ_BUDGET_GB": lambda: float(os.getenv("PRIMUS_FLYDSL_ATTN_WSQ_BUDGET_GB", "16")),
+    # JAX FlyDSL varlen attention backward: keep the per-kv-band dQ split-K partials in fp32 ("1") instead of
+    # bf16 ("0", default), so dQ is rounded once instead of once per band. Twice the partial traffic: about
+    # 1.5x the backward time for ~10 % lower dQ error, so off by default.
+    "PRIMUS_FLYDSL_ATTN_DQ_F32": lambda: os.getenv("PRIMUS_FLYDSL_ATTN_DQ_F32", "0") == "1",
+    # JAX FlyDSL varlen attention backward: keep the per-q-split dK/dV slots in fp32 ("1") instead of bf16 ("0"),
+    # so dK/dV are rounded once after the slot sum (twice the slot bytes).
+    "PRIMUS_FLYDSL_ATTN_DKV_F32": lambda: os.getenv("PRIMUS_FLYDSL_ATTN_DKV_F32", "1") != "0",
     # FlyDSL grouped GEMM tile overrides for the forward (NN), input-gradient (NT) and
     # weight-gradient (WG) kernels, e.g. "BM=128,GROUP_M=2"; they apply to every shape.
     "PRIMUS_FLYDSL_NN": lambda: os.getenv("PRIMUS_FLYDSL_NN", ""),
@@ -403,6 +483,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD": env_choice(
         "PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD", "off", ("off", "redo", "all")
     ),
+    # The gfx1250 SDMA queue registry of Zero (csrc/kernels/zero/common/sdma/registry.cuh), which
+    # reads these once per process and GPU, at the first Zero queue of the GPU. A value that is not
+    # a non-negative integer is an error (ValueError here, a RuntimeError from C++).
+    #
+    # Lanes of the registry, "name:queues,...": ZeroEP leases its queues on "ep", the collectives on
+    # "collective" if those exist, else on "main". Posts on one lane run in post order across
+    # streams (every rank must post in the same order), and one launch's queues fit its lane.
+    # Unset: "main:<PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES>".
+    "PRIMUS_TURBO_ZERO_SDMA_LANES": lambda: os.getenv("PRIMUS_TURBO_ZERO_SDMA_LANES") or None,
+    # The lanes' queues together at most, at most 16 (a 17th active queue of a process waits up to
+    # ~2.57 ms for an engine slot).
+    "PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES": lambda: min(
+        env_non_negative_int("PRIMUS_TURBO_ZERO_SDMA_ACTIVE_QUEUES", 16)(), 16
+    ),
+    # Queues leased on one SDMA engine at most, at most 6 (what KFD gives a process).
+    "PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE": lambda: min(
+        env_non_negative_int("PRIMUS_TURBO_ZERO_SDMA_QUEUES_PER_ENGINE", 4)(), 6
+    ),
+    # Seconds: report on stderr every leased queue whose engine has not moved that long, with the
+    # packet it stopped at. 0 (unset): off.
+    "PRIMUS_TURBO_ZERO_SDMA_WATCHDOG": env_non_negative_int("PRIMUS_TURBO_ZERO_SDMA_WATCHDOG", 0),
+    # The Zero standalone collectives (primus_turbo.pytorch.ops.zero_collective): MiB of the bank one
+    # segment of a call may use. Unset: 1 GiB.
+    "PRIMUS_TURBO_ZERO_BANK_MB": env_positive_int("PRIMUS_TURBO_ZERO_BANK_MB", None),
+    # With CP join (GPU_STREAMOPS_CP_WAIT=1, gfx1250), the post number at which a collective poster's
+    # numbering starts again, read by each poster when it is created (for tests). 0 (unset): 2^30.
+    "PRIMUS_TURBO_ZERO_SEQ_RESTART": env_non_negative_int("PRIMUS_TURBO_ZERO_SEQ_RESTART", 0),
     # ODC (on-demand-comm) rocSHMEM GDA device-kernel knobs, consumed by
     # csrc/kernels/odc_rocshmem/odc_rocshmem_gda.cu for the multi-node reduce-scatter /
     # all-gather device kernels.

@@ -211,7 +211,8 @@ ffi::Error MoEPermuteFFI(hipStream_t stream, ffi::AnyBuffer tokens, ffi::Buffer<
         reinterpret_cast<const uint16_t *>(tokens.untyped_data()),
         reinterpret_cast<uint16_t *>(permuted->untyped_data()), /*scaling_factor=*/nullptr,
         /*permuted_scaling_factor=*/nullptr, with_probs ? probs.typed_data() : nullptr, pp, map,
-        meta + kMetaNumRows, /*pad_multiple=*/0, static_cast<int>(L), static_cast<int>(H),
+        meta + kMetaNumRows, /*num_dispatched_tokens_default=*/0, /*pad_multiple=*/0,
+        static_cast<int>(L), static_cast<int>(H),
         /*scales_per_token=*/0, static_cast<int>(R), static_cast<int>(K), stream);
     return ffi::Error::Success();
 }
@@ -269,17 +270,17 @@ ffi::Error MoEUnpermuteFFI(hipStream_t stream, ffi::AnyBuffer permuted,
     float       *probs_out    = with_probs ? probs->typed_data() : nullptr;
     const float *pp_in        = with_probs ? permuted_probs.typed_data() : nullptr;
     if (permuted.element_type() == ffi::DataType::BF16) {
-        unpermute_impl<bfloat16, float>(reinterpret_cast<const bfloat16 *>(permuted.untyped_data()),
-                                        reinterpret_cast<bfloat16 *>(tokens->untyped_data()), pp_in,
-                                        probs_out, map, meta + kMetaNumRows, static_cast<int>(L),
-                                        static_cast<int>(H), static_cast<int>(R), probs_stride,
-                                        stream);
+        unpermute_impl<bfloat16, float>(
+            reinterpret_cast<const bfloat16 *>(permuted.untyped_data()),
+            reinterpret_cast<bfloat16 *>(tokens->untyped_data()), pp_in, probs_out, map,
+            meta + kMetaNumRows, /*num_dispatched_tokens_default=*/0, static_cast<int>(L),
+            static_cast<int>(H), static_cast<int>(R), probs_stride, stream);
     } else {
-        unpermute_impl<float16, float>(reinterpret_cast<const float16 *>(permuted.untyped_data()),
-                                       reinterpret_cast<float16 *>(tokens->untyped_data()), pp_in,
-                                       probs_out, map, meta + kMetaNumRows, static_cast<int>(L),
-                                       static_cast<int>(H), static_cast<int>(R), probs_stride,
-                                       stream);
+        unpermute_impl<float16, float>(
+            reinterpret_cast<const float16 *>(permuted.untyped_data()),
+            reinterpret_cast<float16 *>(tokens->untyped_data()), pp_in, probs_out, map,
+            meta + kMetaNumRows, /*num_dispatched_tokens_default=*/0, static_cast<int>(L),
+            static_cast<int>(H), static_cast<int>(R), probs_stride, stream);
     }
     return ffi::Error::Success();
 }

@@ -371,5 +371,29 @@ class FusedAllGatherMatmulTestBase(MultiProcessTestCase):
                 torch.testing.assert_close(mm_output_0, mm_output_1, **get_tolerances(out_dtype))
 
 
+def test_fp8_all_gather_scale_mode():
+    """The scale layout read from the shapes (PyTorch 2.10's rules), on any torch: shard [4, 8, 16]
+    gathered along dim 0 by 2 ranks."""
+    import pytest
+
+    from primus_turbo.pytorch.kernels.async_tp.ag_gemm_impl import (
+        _fp8_all_gather_scale_mode,
+        _ScaleMode,
+    )
+
+    shard = torch.empty(4, 8, 16)
+
+    def mode(scale):
+        return _fp8_all_gather_scale_mode(shard, scale, gather_dim=0, group_size=2)
+
+    assert mode(None) == _ScaleMode.UNSCALED
+    assert mode(torch.empty(())) == _ScaleMode.TENSOR_WISE
+    assert mode(torch.empty(1)) == _ScaleMode.TENSOR_WISE
+    assert mode(torch.empty(4, 8, 1)) == _ScaleMode.ROW_WISE_SHARDED
+    assert mode(torch.empty(8, 8, 1)) == _ScaleMode.ROW_WISE_REPLICATED
+    with pytest.raises(ValueError, match="Invalid scale shape"):
+        mode(torch.empty(4, 8, 2))
+
+
 if __name__ == "__main__":
     run_tests()

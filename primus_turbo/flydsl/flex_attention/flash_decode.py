@@ -51,6 +51,7 @@ from flydsl.expr.typing import Vector as Vec
 from primus_turbo.flydsl.flex_attention.common import LN2, LOG2E, NEG_BIG, AttentionMask, SeqlenInfo
 from primus_turbo.flydsl.flex_attention.flash_fwd import MAX_AUX_TENSORS, _apply_score_mod, _arch_has_ocp_fp8
 from primus_turbo.flydsl.flex_attention.torch_utils import broadcast_heads
+from primus_turbo.flydsl.utils.launch_cache import run_launcher_cached
 
 PARTITION = 256  # default tokens per CTA
 NWAVES = 4
@@ -168,6 +169,7 @@ class FlashAttentionDecode:
             raise ValueError(f"partition_size must be None (auto), 64, 128 or 256, got {partition_size}")
         self.partition = partition_size
         self._launchers = {}
+        self._compiled = {}
         if head_dim % 32:
             raise ValueError("head_dim must be a multiple of 32")
         if not 1 <= qhead_per_kvhead <= MAX_GROUP:
@@ -978,7 +980,9 @@ class FlashAttentionDecode:
         v_scale = plse if v_scale is None else v_scale
         if not sparse:
             sparse, sparse_heads = (seqused_k, page_table, seqused_k, page_table), 1
-        decode_launcher(
+        run_launcher_cached(
+            self._compiled,
+            decode_launcher,
             q,
             k_cache,
             v_cache,
@@ -999,9 +1003,11 @@ class FlashAttentionDecode:
             B,
             num_parts,
             Hk,
-            stream=stream,
+            stream,
         )
-        reduce_launcher(
+        run_launcher_cached(
+            self._compiled,
+            reduce_launcher,
             pout,
             plse,
             seqused_k,
@@ -1011,6 +1017,6 @@ class FlashAttentionDecode:
             int(window_left),
             B,
             Hq,
-            stream=stream,
+            stream,
         )
         return out, lse

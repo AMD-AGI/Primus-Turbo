@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 
 import torch
 
@@ -22,7 +22,7 @@ from primus_turbo.pytorch.kernels.activation.swiglu_impl import (
     swiglu_fwd_with_probs,
 )
 
-__all__ = ["swiglu_with_probs", "geglu_with_probs", "linear_gelu"]
+__all__ = ["swiglu_with_probs", "geglu_with_probs", "linear_gelu", "gelu_tanh_backward_bias"]
 
 
 class GLUWithProbs(torch.autograd.Function):
@@ -155,3 +155,29 @@ def linear_gelu(
     if why is not None:
         raise ValueError(f"linear_gelu: unsupported input ({why})")
     return _LinearGeluFunction.apply(x, weight, bias, prefix)
+
+
+def gelu_tanh_backward_bias(grad: torch.Tensor, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Backward of the tanh GELU and the gradient of a bias added before it, in one pass.
+
+    Returns ``(grad_h, grad_bias)``: ``grad_h = gelu_backward(grad, h, "tanh")`` and ``grad_bias`` its column
+    sums, accumulated in FP32 in a fixed order (deterministic) and returned in ``h``'s dtype (BF16). This is the backward of ``gelu(h)`` with
+    ``h = x @ W.T + b``, where ``grad_bias`` is ``b``'s gradient, without a separate reduction over ``grad_h``.
+    It is ``linear_gelu``'s backward kernel, for callers that keep their own linear (a DiT FFN whose
+    up-projection is not fused with the GELU). Not differentiable.
+
+    Args:
+        grad: ``[m, n]`` BF16 gradient of the activation on the GPU; may be a column slice of a wider buffer.
+        h: ``[m, n]`` BF16 pre-activation (the forward's input) on the GPU; any strides.
+    """
+    if grad.dim() != 2 or grad.shape != h.shape:
+        raise ValueError(
+            f"gelu_tanh_backward_bias: grad and h must be 2-D of one shape, got {tuple(grad.shape)} and {tuple(h.shape)}"
+        )
+    if grad.dtype != torch.bfloat16 or h.dtype != torch.bfloat16:
+        raise ValueError(f"gelu_tanh_backward_bias: grad and h must be BF16, got {grad.dtype} and {h.dtype}")
+    if not grad.is_cuda or grad.device != h.device:
+        raise ValueError(
+            f"gelu_tanh_backward_bias: grad and h must be CUDA tensors on one device, got {grad.device} and {h.device}"
+        )
+    return linear_gelu_bwd_impl(grad, h)

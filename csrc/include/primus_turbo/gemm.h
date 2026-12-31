@@ -6,11 +6,9 @@
 
 #pragma once
 
-// Derive its guard macro from the arch macro so the
-// turbo sources are force-skipped when compiling for gfx1250.
-#if !defined(PRIMUS_TURBO_GFX1250)
+// Turbo device kernels carry per-device architecture guards, so keep the host
+// backend enabled when gfx1250 is one target in a multi-architecture fat binary.
 #define BUILD_TURBO_BACKEND
-#endif
 
 #ifdef BUILD_CK_BACKEND
 #include "ck_tile/ops/gemm_quant/pipeline/tile_gemm_quant_traits.hpp"

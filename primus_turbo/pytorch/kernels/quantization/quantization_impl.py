@@ -9,6 +9,7 @@ from typing import Optional, Tuple, Union
 import torch
 import triton
 
+from primus_turbo.common.logger import logger
 from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import (
     grouped_quant_mxfp8_raw,
     quant_mxfp8_raw,
@@ -22,6 +23,7 @@ from primus_turbo.pytorch.core.low_precision import (
     ScalingRecipe,
     check_mxfp4_support,
     check_mxfp8_support,
+    float4_e2m1fn_x2,
 )
 from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.triton.quantization.quant_blockwise import (
@@ -46,8 +48,9 @@ def _gfx1250_mxfp8(
 
     On gfx1250 the shuffle flags of a recipe (``row``: the row copy's, ``col``: the column copy's) name the operand
     layout of its MX GEMM, not HIP's CDNA4 ones. ``shuffle_scale``, which every operand has: packed scales
-    ``[.., ceil(R/32), C/128, 32, 4]``; ``shuffle_out``, the B operands: codes in 16x16 blocks
-    ``[R/16][C/16][16][16]`` (same shape); C is padded to a multiple of 128. Only the FlyDSL quantizer writes it,
+    ``[.., ceil(R/32), C/128, 32, 4]``; ``shuffle_out``, which every operand has too: codes in 16x16 blocks
+    ``[R/16][C/16][16][16]`` (same shape; a 2-D row copy's storage holds its last 16-row block); C is padded to a
+    multiple of 128. Only the FlyDSL quantizer writes it,
     from bf16 to E4M3 without SR / RHT and with block shapes it supports (``blocks_ok``): anything else raises."""
     if not is_gfx1250() or not (row.shuffle_scale or row.shuffle_out or col.shuffle_scale or col.shuffle_out):
         return None
@@ -60,10 +63,10 @@ def _gfx1250_mxfp8(
         and not (row.use_sr or row.use_rht or col.use_sr or col.use_rht)
     ):
         raise NotImplementedError(
-            f"gfx1250 MXFP8: the MX GEMM layout (shuffle_scale on every copy, shuffle_out for B operands) is "
+            f"gfx1250 MXFP8: the MX GEMM layout (shuffle_scale and shuffle_out on every copy) is "
             f"written from bf16 to E4M3 without SR / RHT, got {x.dtype} -> {out_dtype}, {row}, {col}"
         )
-    from primus_turbo.flydsl.quantization import mxfp8_quant_gfx1250 as Q
+    from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 
     return Q, Q.SHUF_ROW * row.shuffle_out | Q.SHUF_COL * col.shuffle_out
 
@@ -75,8 +78,11 @@ def _gfx1250_unshuffle_mxfp8(x: torch.Tensor, scale_inv: torch.Tensor, recipe: O
         return x, scale_inv
     *lead, R, C = x.shape
     if recipe.shuffle_out:
-        u = x.contiguous().view(torch.uint8).view(*lead, R // 16, C // 16, 16, 16).transpose(-3, -2)
-        x = u.reshape(*lead, R, C).view(x.dtype)
+        Rb = -(-R // 16) * 16  # (a 2-D row copy's storage holds its last 16-row block)
+        if Rb != R:
+            x = torch.as_strided(x, (Rb, C), (C, 1), x.storage_offset())
+        u = x.contiguous().view(torch.uint8).view(*lead, Rb // 16, C // 16, 16, 16).transpose(-3, -2)
+        x = u.reshape(*lead, Rb, C)[..., :R, :].view(x.dtype)
     g, t = scale_inv.shape[-4:-2]
     u = scale_inv.contiguous().view(torch.uint8).transpose(-3, -2).reshape(*lead, g * 32, t * 4)
     return x, u[..., :R, :].contiguous().view(scale_inv.dtype)
@@ -566,6 +572,76 @@ def quant_fp8_blockwise_segment_m_row_col_impl_meta(
     )
 
 
+# The fp8 formats the FlyDSL MXFP8 dual writes: it encodes anything other than e5m2 as OCP e4m3, so a fnuz dtype
+# would be written in the wrong format.
+_MXFP8_DUAL_FLYDSL_OUT_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
+def _check_mxfp8_dual_flydsl_operands(x, out_dtype):
+    """Raises ``ValueError`` for operands ``quantize_mxfp8_dual_flydsl_impl`` does not take (in the op and its fake)."""
+    if torch.cuda.is_available() and is_gfx1250():  # the fake also runs on hosts without a GPU
+        raise ValueError(
+            "quantize_mxfp8_dual_flydsl_impl: the FlyDSL dual quantize runs on CDNA4, not gfx1250"
+        )
+    if x.dtype not in (torch.bfloat16, torch.float16) or x.dim() not in (2, 3):
+        raise ValueError(
+            "quantize_mxfp8_dual_flydsl_impl: x must be a 2D [M, K] or 3D [B, M, K] bf16 / fp16 tensor, "
+            f"got a {x.dim()}D {x.dtype} tensor"
+        )
+    if out_dtype not in _MXFP8_DUAL_FLYDSL_OUT_DTYPES:
+        raise ValueError(
+            f"quantize_mxfp8_dual_flydsl_impl: out_dtype must be float8_e4m3fn or float8_e5m2, got {out_dtype}"
+        )
+    if x.device.type not in ("cuda", "meta"):  # meta: the fake called on meta tensors
+        raise ValueError(f"quantize_mxfp8_dual_flydsl_impl: x must be on a GPU, got device {x.device}")
+    if not x.is_contiguous():  # the caller makes the copy, so a traced graph shows it
+        raise ValueError("quantize_mxfp8_dual_flydsl_impl: x must be contiguous")
+
+
+@torch.library.custom_op(
+    "primus_turbo::quantize_mxfp8_dual_flydsl_impl", mutates_args=(), device_types="cuda"
+)
+def quantize_mxfp8_dual_flydsl_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_use_2d_block: bool,
+    col_use_2d_block: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The FlyDSL dual-cast MXFP8 quantize of a 2D [M, K] or 3D [B, M, K] bf16 / fp16 input, as a registered op, so
+    torch.compile traces through the FlyDSL launch. ``quantize_mxfp8_impl`` calls it under compile only; eager calls
+    launch the kernel directly, without the op dispatch.
+
+    Returns (row fp8 [.., M, Kp], row E8M0 scale [.., M, Kp // 32], col fp8 [.., K, Mp], col E8M0 scale
+    [.., K, Mp // 32]) with Kp = ceil(K / 128) * 128 and Mp = ceil(M / 128) * 128, the layout of the HIP
+    ``quantize_mxfp8_dual``. Only the recipes ``quantize_mxfp8_impl`` sends to FlyDSL reach it (no shuffled
+    scales or outputs), so ``use_2d_block`` of the row and column recipes is the only recipe field it takes, as
+    bools: Inductor does not lower an opaque ``ScalingRecipe`` argument of a custom op.
+    """
+    _check_mxfp8_dual_flydsl_operands(x, out_dtype)
+    return _quantize_mxfp8_dual_flydsl_eager(x, out_dtype, row_use_2d_block, col_use_2d_block)
+
+
+@quantize_mxfp8_dual_flydsl_impl.register_fake
+def _quantize_mxfp8_dual_flydsl_fake(x, out_dtype, row_use_2d_block, col_use_2d_block):
+    _check_mxfp8_dual_flydsl_operands(x, out_dtype)
+    *lead, m, k = x.shape
+    mp, kp = (m + 127) // 128 * 128, (k + 127) // 128 * 128
+    e8m0 = torch.float8_e8m0fnu
+    return (
+        x.new_empty((*lead, m, kp), dtype=out_dtype),
+        x.new_empty((*lead, m, kp // MXFP8_BLOCK_SIZE), dtype=e8m0),
+        x.new_empty((*lead, k, mp), dtype=out_dtype),
+        x.new_empty((*lead, k, mp // MXFP8_BLOCK_SIZE), dtype=e8m0),
+    )
+
+
+def _quantize_mxfp8_dual_flydsl_eager(x, out_dtype, row_2d, col_2d):
+    x = x.contiguous()
+    if x.ndim == 3:
+        return quant_mxfp8_raw_batched(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
+    return quant_mxfp8_raw(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
+
+
 def quantize_mxfp8_impl(
     x: torch.Tensor,
     out_dtype: torch.dtype,
@@ -621,12 +697,11 @@ def quantize_mxfp8_impl(
             and not scaling_recipe_for_trans.shuffle_out
         )
         if fly_ok:
-            x = x.contiguous()
-            row_2d = scaling_recipe.use_2d_block
-            col_2d = scaling_recipe_for_trans.use_2d_block
-            if x.ndim == 3:
-                return quant_mxfp8_raw_batched(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
-            return quant_mxfp8_raw(x, out_dtype, row_2d=row_2d, col_2d=col_2d)
+            row_2d, col_2d = scaling_recipe.use_2d_block, scaling_recipe_for_trans.use_2d_block
+            if torch.compiler.is_compiling():
+                # the registered op, so torch.compile traces through the FlyDSL launch
+                return quantize_mxfp8_dual_flydsl_impl(x.contiguous(), out_dtype, row_2d, col_2d)
+            return _quantize_mxfp8_dual_flydsl_eager(x, out_dtype, row_2d, col_2d)
         return torch.ops.primus_turbo_cpp_extension.quantize_mxfp8_dual(
             x,
             out_dtype,
@@ -1063,6 +1138,100 @@ def grouped_dequantize_mxfp8_impl(
     )
 
 
+def _mxfp4_dual_extents(R, C):
+    """(CP, RP, DP) of the FlyDSL MXFP4 dual quantize of an [R, C] input: CP / RP the 128-padded C / R the scales and
+    the column output cover, DP the row output's pitch (C padded to the 256-column tile)."""
+    return (C + 127) // 128 * 128, (R + 127) // 128 * 128, (C + 255) // 256 * 256
+
+
+def _check_mxfp4_dual_flydsl_operands(x, out_dtype):
+    """Raises ``ValueError`` for operands ``quantize_mxfp4_dual_flydsl_impl`` does not take (in the op and its fake)."""
+    if torch.cuda.is_available() and is_gfx1250():  # the fake also runs on hosts without a GPU
+        raise ValueError(
+            "quantize_mxfp4_dual_flydsl_impl: the FlyDSL dual quantize runs on CDNA4, not gfx1250"
+        )
+    if x.dtype != torch.bfloat16 or x.dim() != 2:
+        raise ValueError(
+            f"quantize_mxfp4_dual_flydsl_impl: x must be a 2D bf16 tensor, got a {x.dim()}D {x.dtype} tensor"
+        )
+    if out_dtype != torch.float4_e2m1fn_x2:
+        raise ValueError(
+            f"quantize_mxfp4_dual_flydsl_impl: out_dtype must be float4_e2m1fn_x2, got {out_dtype}"
+        )
+    if x.device.type not in ("cuda", "meta"):  # meta: the fake called on meta tensors
+        raise ValueError(f"quantize_mxfp4_dual_flydsl_impl: x must be on a GPU, got device {x.device}")
+    if not x.is_contiguous():  # the caller makes the copy, so a traced graph shows it
+        raise ValueError("quantize_mxfp4_dual_flydsl_impl: x must be contiguous")
+
+
+@torch.library.custom_op(
+    "primus_turbo::quantize_mxfp4_dual_flydsl_impl", mutates_args=(), device_types="cuda"
+)
+def quantize_mxfp4_dual_flydsl_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_use_rht: bool,
+    col_use_rht: bool,
+    row_use_2d_block: bool,
+    col_use_2d_block: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The FlyDSL dual-cast MXFP4 quantize of a 2D [R, C] bf16 input, as a registered op, so torch.compile traces
+    through the FlyDSL launch. ``quantize_mxfp4_impl`` calls it under compile only; eager calls launch the kernel
+    directly.
+
+    Returns (row fp4 [R, DP / 2], row E8M0 scale [R, CP / 32], col fp4 [C, RP / 2], col E8M0 scale [C, RP / 32]) with
+    the extents of ``_mxfp4_dual_extents``. The row output is the whole row-pitched buffer: the caller takes its first
+    CP / 2 columns, the view the eager path returns. The recipe fields the FlyDSL dual reads come as plain arguments
+    (Inductor does not lower an opaque ``ScalingRecipe`` argument of a custom op); stochastic rounding is not taken
+    (its seed is host state drawn per call) and shuffled recipes keep the HIP path.
+    """
+    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel import flydsl_dual_quant
+
+    _check_mxfp4_dual_flydsl_operands(x, out_dtype)
+    R, C = x.shape
+    CP, RP, DP = _mxfp4_dual_extents(R, C)
+    row, row_scale, col, col_scale = flydsl_dual_quant(
+        x,
+        out_dtype,
+        row_use_rht,
+        col_use_rht,
+        row_2d=row_use_2d_block,
+        col_2d=col_use_2d_block,
+        scale_rounding_mode=scale_rounding_mode,
+    )
+    # The fake describes these extents; a kernel variant with another layout must fail here, not trace wrong.
+    if (
+        row.shape != (R, CP // 2)
+        or row.stride() != (DP // 2, 1)
+        or row.storage_offset() != 0
+        or row_scale.shape != (R, CP // 32)
+        or col.shape != (C, RP // 2)
+        or col_scale.shape != (C, RP // 32)
+    ):
+        raise RuntimeError(
+            "quantize_mxfp4_dual_flydsl_impl: the FlyDSL dual returned an unexpected layout "
+            f"{[tuple(t.shape) for t in (row, row_scale, col, col_scale)]}, row stride {row.stride()}"
+        )
+    return row.as_strided((R, DP // 2), (DP // 2, 1)), row_scale, col, col_scale
+
+
+@quantize_mxfp4_dual_flydsl_impl.register_fake
+def _quantize_mxfp4_dual_flydsl_fake(
+    x, out_dtype, row_use_rht, col_use_rht, row_use_2d_block, col_use_2d_block, scale_rounding_mode
+):
+    _check_mxfp4_dual_flydsl_operands(x, out_dtype)
+    R, C = x.shape
+    CP, RP, DP = _mxfp4_dual_extents(R, C)
+    e8m0 = torch.float8_e8m0fnu
+    return (
+        x.new_empty((R, DP // 2), dtype=out_dtype),
+        x.new_empty((R, CP // 32), dtype=e8m0),
+        x.new_empty((C, RP // 2), dtype=out_dtype),
+        x.new_empty((C, RP // 32), dtype=e8m0),
+    )
+
+
 def quantize_mxfp4_impl(
     x: torch.Tensor,
     out_dtype: torch.dtype,
@@ -1128,6 +1297,22 @@ def quantize_mxfp4_impl(
             if x.ndim == 2 and dual_eligible(
                 x.shape[0], x.shape[1], scaling_recipe, scaling_recipe_for_trans
             ):
+                if torch.compiler.is_compiling() and not (
+                    scaling_recipe.use_sr or scaling_recipe_for_trans.use_sr
+                ):
+                    # the registered op, so torch.compile traces through the FlyDSL launch; it returns the row
+                    # output's whole pitched buffer, sliced here to the view the eager call returns
+                    row_full, row_scale, col, col_scale = quantize_mxfp4_dual_flydsl_impl(
+                        x.contiguous(),
+                        out_dtype,
+                        scaling_recipe.use_rht,
+                        scaling_recipe_for_trans.use_rht,
+                        scaling_recipe.use_2d_block,
+                        scaling_recipe_for_trans.use_2d_block,
+                        scale_rounding_mode,
+                    )
+                    CP = _mxfp4_dual_extents(x.shape[0], x.shape[1])[0]
+                    return row_full[:, : CP // 2], row_scale, col, col_scale
                 return flydsl_dual_quant(
                     x,
                     out_dtype,
@@ -1168,6 +1353,222 @@ def quantize_mxfp4_impl(
             scaling_recipe.shuffle_out,
             scale_rounding_mode,
         )
+
+
+_MXFP8_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
+def _check_mxfp8_mxfp4_dual_args(x: torch.Tensor, out_dtype: torch.dtype, scale_rounding_mode: int) -> None:
+    """Argument checks of ``quantize_mxfp8_mxfp4_dual_impl``; they do not look at the device, so they
+    also run on CPU / fake tensors."""
+    if x.ndim != 2:
+        raise ValueError(f"The input tensor must be 2D but got {x.ndim}D.")
+    if x.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"The input tensor must be bfloat16 or float16 but got {x.dtype}.")
+    if out_dtype not in _MXFP8_FP8_DTYPES:
+        raise ValueError(f"out_dtype must be float8_e4m3fn or float8_e5m2 but got {out_dtype}.")
+    if scale_rounding_mode not in (0, 1, 2):
+        raise ValueError(f"scale_rounding_mode must be 0, 1, or 2 but got {scale_rounding_mode}.")
+    rows, cols = x.shape
+    if rows == 0 or cols == 0:
+        raise ValueError(f"The input tensor must not be empty, got shape {tuple(x.shape)}.")
+    if cols % MXFP8_BLOCK_SIZE != 0:
+        raise ValueError(
+            f"The last dimension of the input must be divisible by {MXFP8_BLOCK_SIZE}, got {cols}."
+        )
+    if not x.is_contiguous():
+        raise ValueError("The input tensor must be contiguous.")
+
+
+def _mxfp8_mxfp4_dual_shapes(
+    rows: int, cols: int, row_shuffle_scale: bool, col_shuffle_scale: bool
+) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], Tuple[int, int]]:
+    """Output shapes ``(x_fp8, s_row, x_fp4_col, s_col)``; shuffled scales are padded to [256, 8] tiles as HIP does."""
+    cols_pad = ceil_div(cols, MXFP8_PADDING_ALIGN_SIZE) * MXFP8_PADDING_ALIGN_SIZE
+    rows_pad = ceil_div(rows, MXFP4_PADDING_ALIGN_SIZE) * MXFP4_PADDING_ALIGN_SIZE
+    s_row = (
+        (ceil_div(rows, 256) * 256, ceil_div(cols_pad // MXFP8_BLOCK_SIZE, 8) * 8)
+        if row_shuffle_scale
+        else (rows, cols_pad // MXFP8_BLOCK_SIZE)
+    )
+    s_col = (
+        (ceil_div(cols, 256) * 256, ceil_div(rows_pad // MXFP4_BLOCK_SIZE, 8) * 8)
+        if col_shuffle_scale
+        else (cols, rows_pad // MXFP4_BLOCK_SIZE)
+    )
+    return (rows, cols_pad), s_row, (cols, rows_pad // 2), s_col
+
+
+def _mxfp8_mxfp4_dual_unfused_reason(
+    x: torch.Tensor,
+    row_shuffle_scale: bool,
+    row_shuffle_out: bool,
+    col_shuffle_scale: bool,
+    col_shuffle_out: bool,
+) -> Optional[str]:
+    """None when the one-read FlyDSL kernel can produce all four tensors: bf16 on gfx950, both dims multiples
+    of 64 (the stock dual's tiling) and no shuffled (AITER-layout) output on either side. Otherwise why not."""
+    if x.dtype != torch.bfloat16:
+        return f"{x.dtype} input (the one-read kernel takes bfloat16)"
+    if is_gfx1250():
+        return "gfx1250 (the one-read kernel is gfx950 only)"
+    if row_shuffle_scale or row_shuffle_out or col_shuffle_scale or col_shuffle_out:
+        return "a shuffled (preshuffle) recipe"
+    # The stock module itself, not the ``mxfp4_quant_kernel`` selector: ``FLUX_*`` settings must not swap the kernel.
+    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel_stock import dual_eligible
+
+    if not dual_eligible(x.shape[0], x.shape[1], ScalingRecipe(), ScalingRecipe()):
+        return "dimensions that are not both multiples of 64"
+    return None
+
+
+def _mxfp8_mxfp4_dual_fused(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_2d: bool,
+    col_2d: bool,
+    col_rht: bool,
+    col_sr: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    from primus_turbo.flydsl.quantization.mxfp4_quant_kernel_stock import flydsl_mxfp8_mxfp4_dual_quant
+
+    return flydsl_mxfp8_mxfp4_dual_quant(
+        x,
+        out_dtype,
+        row_2d=row_2d,
+        col_rht=col_rht,
+        col_2d=col_2d,
+        col_sr=col_sr,
+        scale_rounding_mode=scale_rounding_mode,
+    )
+
+
+def quantize_mxfp8_mxfp4_dual_eager(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_2d: bool,
+    row_shuffle_scale: bool,
+    row_shuffle_out: bool,
+    col_2d: bool,
+    col_rht: bool,
+    col_sr: bool,
+    col_shuffle_scale: bool,
+    col_shuffle_out: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """MXFP8 row-wise + MXFP4 col-wise quantization of ``x[R, C]`` from one read.
+
+    Returns ``(x_fp8 [R, C_pad], s_row, x_fp4_col [C, R_pad/2], s_col)``: byte-identical to
+    ``quantize_mxfp8_impl(x, out_dtype, 1, ...)`` and elements 2, 3 of ``quantize_mxfp4_impl(x, ..., True, ...)``
+    (the FP4 column copy; SR columns equal the FlyDSL dual's for the same seed). The fused FlyDSL kernel
+    runs when eligible, otherwise those two calls do; both give the same bytes.
+    """
+    _check_mxfp8_mxfp4_dual_args(x, out_dtype, scale_rounding_mode)
+    if not x.is_cuda:  # the eager entry skips the custom op's device_types="cuda" guard
+        raise ValueError(f"The input tensor must be a CUDA tensor but got device {x.device}.")
+    mxfp8_support, reason = check_mxfp8_support()
+    assert mxfp8_support, reason
+    mxfp4_support, reason = check_mxfp4_support()
+    assert mxfp4_support, reason
+
+    unfused = _mxfp8_mxfp4_dual_unfused_reason(
+        x, row_shuffle_scale, row_shuffle_out, col_shuffle_scale, col_shuffle_out
+    )
+    if unfused is None:
+        return _mxfp8_mxfp4_dual_fused(x, out_dtype, row_2d, col_2d, col_rht, col_sr, scale_rounding_mode)
+    # Once per shape and reason, so a caller can see that this input reads x twice (two quantizer calls).
+    logger.info(
+        f"quantize_fp8_with_fp4_trans: x {tuple(x.shape)} runs two quantizer calls, not the one-read kernel: "
+        f"{unfused}",
+        once=True,
+    )
+
+    col_recipe = ScalingRecipe(
+        use_2d_block=col_2d,
+        use_sr=col_sr,
+        use_rht=col_rht,
+        shuffle_scale=col_shuffle_scale,
+        shuffle_out=col_shuffle_out,
+    )
+    row_recipe = ScalingRecipe(
+        use_2d_block=row_2d, shuffle_scale=row_shuffle_scale, shuffle_out=row_shuffle_out
+    )
+    x_fp8, s_row = quantize_mxfp8_impl(x, out_dtype, 1, MXFP8_BLOCK_SIZE, False, row_recipe)
+    if col_sr:
+        # The dual call, whose column random draws are the ones quantize_fp4_with_trans makes
+        _, _, x_fp4_col, s_col = quantize_mxfp4_impl(
+            x,
+            float4_e2m1fn_x2,
+            None,
+            MXFP4_BLOCK_SIZE,
+            True,
+            ScalingRecipe(),
+            col_recipe,
+            scale_rounding_mode,
+        )
+    else:
+        # The column copy alone ([C, R_pad / 2], as the dual writes it), without the FP4 row copy the dual would
+        # also make and this op would drop
+        x_fp4_col, s_col = quantize_mxfp4_impl(
+            x, float4_e2m1fn_x2, 0, MXFP4_BLOCK_SIZE, False, col_recipe, None, scale_rounding_mode
+        )
+    return x_fp8, s_row, x_fp4_col, s_col
+
+
+@torch.library.custom_op("primus_turbo::quantize_mxfp8_mxfp4_dual_impl", mutates_args=(), device_types="cuda")
+def quantize_mxfp8_mxfp4_dual_impl(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_2d: bool,
+    row_shuffle_scale: bool,
+    row_shuffle_out: bool,
+    col_2d: bool,
+    col_rht: bool,
+    col_sr: bool,
+    col_shuffle_scale: bool,
+    col_shuffle_out: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The custom-op form of :func:`quantize_mxfp8_mxfp4_dual_eager` (for ``torch.compile`` and fake tracing)."""
+    return quantize_mxfp8_mxfp4_dual_eager(
+        x,
+        out_dtype,
+        row_2d,
+        row_shuffle_scale,
+        row_shuffle_out,
+        col_2d,
+        col_rht,
+        col_sr,
+        col_shuffle_scale,
+        col_shuffle_out,
+        scale_rounding_mode,
+    )
+
+
+@quantize_mxfp8_mxfp4_dual_impl.register_fake
+def _quantize_mxfp8_mxfp4_dual_impl_fake(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    row_2d: bool,
+    row_shuffle_scale: bool,
+    row_shuffle_out: bool,
+    col_2d: bool,
+    col_rht: bool,
+    col_sr: bool,
+    col_shuffle_scale: bool,
+    col_shuffle_out: bool,
+    scale_rounding_mode: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _check_mxfp8_mxfp4_dual_args(x, out_dtype, scale_rounding_mode)
+    rows, cols = x.shape
+    q8, s8, q4, s4 = _mxfp8_mxfp4_dual_shapes(rows, cols, row_shuffle_scale, col_shuffle_scale)
+    return (
+        x.new_empty(q8, dtype=out_dtype),
+        x.new_empty(s8, dtype=torch.float8_e8m0fnu),
+        x.new_empty(q4, dtype=torch.float4_e2m1fn_x2),
+        x.new_empty(s4, dtype=torch.float8_e8m0fnu),
+    )
 
 
 def dequantize_mxfp4_impl(

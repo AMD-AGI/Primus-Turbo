@@ -38,6 +38,35 @@ def skip_if_lt_x_gpu(min_gpus):
     return decorator
 
 
+@functools.cache
+def hipblaslt_grouped_gemm_skip_reason(fn, dtype, trans_b=None):
+    """Why the hipBLASLt grouped GEMM `fn` cannot run with `dtype` inputs on this GPU, or None.
+
+    hipBLASLt ships grouped GEMM kernels per GPU architecture and data type; where none takes arbitrary
+    group sizes, the FFI handler raises. One small forward and backward pass finds that out; any other
+    error propagates.
+    """
+    groups, M, N, K = 2, 256, 2048, 1024
+    kwargs = {} if trans_b is None else {"transB": trans_b}
+    a = jnp.ones((groups * M, K), dtype)
+    b = jnp.ones((groups, N, K) if trans_b else (groups, K, N), dtype)
+    group_lens = jnp.full((groups,), M, jnp.int32)
+
+    def loss(a, b):
+        return jnp.sum(fn(a, b, group_lens, **kwargs).astype(jnp.float32))
+
+    try:
+        jax.block_until_ready(jax.grad(loss, argnums=(0, 1))(a, b))
+    except jax.errors.JaxRuntimeError as e:
+        if "no algorithm supports arbitrary group sizes" not in str(e):
+            raise
+        return (
+            f"hipBLASLt has no grouped GEMM kernel for arbitrary group sizes that {fn.__name__} needs "
+            f"with {jnp.dtype(dtype).name} inputs on {jax.devices()[0].device_kind}"
+        )
+    return None
+
+
 def get_tolerances(dtype):
     """Get relative and absolute tolerances for different dtypes."""
     if dtype == jnp.float32:

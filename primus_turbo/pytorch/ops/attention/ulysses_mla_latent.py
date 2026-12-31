@@ -32,6 +32,7 @@ from primus_turbo.flydsl.fused_collective_gemm.gemm_rs_kernel import (
     gemm_rs,
     gemm_rs_bank_bytes,
 )
+from primus_turbo.flydsl.fused_collective_gemm.launch_config import launch_overrides
 from primus_turbo.flydsl.fused_collective_gemm.workspace import (
     get_collective_gemm_workspace,
 )
@@ -151,6 +152,7 @@ def _dgrad_fused(
         dv=dv,
         flag_region=REGION_GEMM_RS,
         **wgrads,
+        **launch_overrides("gemm_rs", num_ranks=n, T=T, Cq=cq, Ckv=ckv, heads=heads, wgrad=bool(wgrads)),
     )
     return d_q_latent, d_kv_latent
 
@@ -194,6 +196,7 @@ def _forward_fused(q_latent, kv_latent, w_q_b, w_kv_b, group, heads, dn, dr, dv,
         dr=dr,
         dv=dv,
         flag_region=REGION_AG_GEMM,
+        **launch_overrides("ag_gemm", num_ranks=n, T=xq.shape[0], Cq=cq, Ckv=ckv, heads=heads),
     )
     return q, k, v, lq, lc
 

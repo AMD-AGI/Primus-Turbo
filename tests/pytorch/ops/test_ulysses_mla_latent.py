@@ -213,7 +213,9 @@ def test_ulysses_mla_latent(world_size):
         pytest.skip(f"needs {world_size} GPUs")
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     cmd = [sys.executable, "-m", "torch.distributed.run", f"--nproc_per_node={world_size}", __file__]
-    result = subprocess.run(cmd, cwd=repo_root, env={**os.environ, "PYTHONPATH": repo_root}, timeout=1800)
+    from tests.pytorch.test_utils import child_process_env
+
+    result = subprocess.run(cmd, cwd=repo_root, env=child_process_env(), timeout=1800)
     assert result.returncode == 0
 
 

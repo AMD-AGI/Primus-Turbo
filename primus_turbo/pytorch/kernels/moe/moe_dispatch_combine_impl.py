@@ -56,12 +56,17 @@ class EPBufferConfig:
             Ranks may dispatch different numbers of tokens, but a growth
             waits for every rank to grow; for counts that change per step,
             set this to their maximum.
+        v2_sdma: DeepEP ``v2`` peer copies on the SDMA engines (gfx1250,
+            experimental): a ``primus_turbo.pytorch.deep_ep.V2SdmaConfig``,
+            passed to the in-tree backend's ``Buffer``; ``None`` (default)
+            keeps them on the CUs.
     """
 
     num_sms: int = 32
     dispatch_config: Any = None
     combine_config: Any = None
     num_max_tokens_per_rank: int = 0
+    v2_sdma: Any = None
 
 
 _DEFAULT_BUFFER_CONFIG = EPBufferConfig(
@@ -77,6 +82,7 @@ def set_buffer_global_config(
     num_use_cu: int = 32,
     autotune_config: Optional[tuple] = None,
     num_max_tokens_per_rank: int = 0,
+    v2_sdma: Any = None,
 ) -> None:
     """Store the SM count and optional per-operation configs.
 
@@ -95,6 +101,7 @@ def set_buffer_global_config(
             tuple obtained from offline benchmarking.  ``None`` means use the
             backend's built-in defaults for the current EP group size.
         num_max_tokens_per_rank: See ``EPBufferConfig``.
+        v2_sdma: See ``EPBufferConfig``.
     """
     global _buffer_config
     dispatch_cfg, combine_cfg = autotune_config if autotune_config is not None else (None, None)
@@ -103,6 +110,7 @@ def set_buffer_global_config(
         dispatch_config=dispatch_cfg,
         combine_config=combine_cfg,
         num_max_tokens_per_rank=num_max_tokens_per_rank,
+        v2_sdma=v2_sdma,
     )
     if new_config != _buffer_config:
         for name, backend in _backend_instances.items():
@@ -225,7 +233,7 @@ class _DeepEPLikeBackend:
         """
         raise NotImplementedError
 
-    def _make_buffer_kwargs(self, group: dist.ProcessGroup) -> dict:
+    def _make_buffer_kwargs(self, group: dist.ProcessGroup, config: EPBufferConfig) -> dict:
         """Extra keyword arguments forwarded to ``BufferClass(group, nvl, rdma, **kwargs)``."""
         return {}
 
@@ -243,6 +251,18 @@ class _DeepEPLikeBackend:
     ) -> None:
         """``num_tokens`` / ``num_topk`` describe the dispatch about to run (0 when unknown, e.g. for
         combine); backends whose buffer holds whole batches are sized from the largest seen."""
+        # Every dispatch and combine calls this: arguments it already sized the current buffer for, with
+        # the same config object and SM count, need no second look.
+        key = (group, hidden_bytes, num_tokens, num_topk)
+        checked = self.__dict__.get("_checked_init")
+        if (
+            checked is not None
+            and checked[0] is self._buffer
+            and checked[1] is config
+            and checked[2].num_sms == config.num_sms
+            and key in checked[3]
+        ):
+            return
         mod = self._get_module()
         BufferClass = mod.Buffer
 
@@ -275,7 +295,7 @@ class _DeepEPLikeBackend:
             )
             num_nvl_bytes = max(num_nvl_bytes, num_token_bytes)
 
-        buf_kwargs = self._make_buffer_kwargs(group)
+        buf_kwargs = self._make_buffer_kwargs(group, config)
 
         if (
             self._buffer is None
@@ -309,6 +329,10 @@ class _DeepEPLikeBackend:
                 )
                 num_nvl_bytes = max(num_nvl_bytes, num_token_bytes)
             self._buffer = BufferClass(group, num_nvl_bytes, num_rdma_bytes, **buf_kwargs)
+        checked = self.__dict__.get("_checked_init")
+        if checked is None or checked[0] is not self._buffer or checked[1] is not config:
+            checked = self._checked_init = (self._buffer, config, BufferClass, set())
+        checked[3].add(key)
 
     # ----- helpers ------------------------------------------------------
 
@@ -324,6 +348,12 @@ class _DeepEPLikeBackend:
         Recorded on the current stream (DeepEP / Turbo: the no-argument ``EventHandle()``).
         """
         return EventOverlapClass(EventHandleClass())
+
+    def _launches_on_current_stream(self) -> bool:
+        """Whether the buffer's kernels run on the caller's current stream (the FlyDSL runtime under
+        ``PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM``): then its events and stream records order nothing, and
+        an ``async_finish`` call only adds their host time."""
+        return getattr(getattr(self._buffer, "intranode_runtime", None), "force_current_stream", False)
 
     # ----- dispatch / combine -------------------------------------------
 
@@ -341,10 +371,33 @@ class _DeepEPLikeBackend:
         EventOverlapClass, EventHandleClass = self._get_event_classes()
         buffer = self._buffer
         assert buffer is not None, "init_buffer() must be called before dispatch()"
+        if async_finish and self._launches_on_current_stream():
+            async_finish = allocate_on_comm_stream = False
 
         previous_event = self._new_event(EventOverlapClass, EventHandleClass) if async_finish else None
 
-        if handle is None:
+        if handle is None and getattr(buffer, "fuses_dispatch_layout", False):
+            assert topk_idx is not None
+            assert token_weights is not None
+            # the layout comes out of the dispatch's notify kernel: no get_dispatch_layout launch
+            (
+                recv_x,
+                recv_token_indices,
+                recv_token_probs,
+                tokens_per_expert,
+                handle,
+                after_event,
+            ) = buffer.dispatch(
+                x,
+                topk_idx=topk_idx,
+                topk_weights=token_weights,
+                num_experts=num_experts,
+                previous_event=previous_event,
+                async_finish=async_finish,
+                allocate_on_comm_stream=allocate_on_comm_stream,
+                num_worst_tokens=num_worst_tokens,
+            )
+        elif handle is None:
             assert topk_idx is not None
             assert token_weights is not None
             (
@@ -408,6 +461,8 @@ class _DeepEPLikeBackend:
         EventOverlapClass, EventHandleClass = self._get_event_classes()
         buffer = self._buffer
         assert buffer is not None, "init_buffer() must be called before combine()"
+        if async_finish and self._launches_on_current_stream():
+            async_finish = allocate_on_comm_stream = False
 
         previous_event = self._new_event(EventOverlapClass, EventHandleClass) if async_finish else None
 
@@ -444,6 +499,9 @@ class TurboEPBackend(_DeepEPLikeBackend):
 
         return turbo_ep
 
+    def _make_buffer_kwargs(self, group: dist.ProcessGroup, config: EPBufferConfig) -> dict:
+        return {} if config.v2_sdma is None else {"v2_sdma": config.v2_sdma}
+
 
 class DeepEPBackend(_DeepEPLikeBackend):
     """External ``deep_ep`` package backend (optional)."""
@@ -463,7 +521,11 @@ class DeepEPBackend(_DeepEPLikeBackend):
 
         return deep_ep
 
-    def _make_buffer_kwargs(self, group: dist.ProcessGroup) -> dict:
+    def _make_buffer_kwargs(self, group: dist.ProcessGroup, config: EPBufferConfig) -> dict:
+        if config.v2_sdma is not None:
+            raise ValueError(
+                "set_buffer_global_config(v2_sdma=...) takes the in-tree TURBO backend, not deep_ep"
+            )
         BufferClass = self._get_module().Buffer
         try:
             param = inspect.signature(BufferClass).parameters.get("is_intranode")

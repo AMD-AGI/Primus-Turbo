@@ -18,6 +18,8 @@ The L1 dgrad combine and dW1 MUST stay on the default stream back-to-back; dual-
 unsupported.
 """
 
+import sys
+
 import torch
 
 from primus_turbo.flydsl.mega.fp8 import (
@@ -213,6 +215,11 @@ def advance_weight_generation() -> None:
     unless Megatron's own ``config.fp8``/``fp4``/``kitchen`` recipe is on, and MegaMoE selects mxfp8
     through ``turbo_mega_moe_precision`` while Megatron's recipe stays off.
     """
+    # The balance heap module loads on the first balanced forward (gfx1250 only); before that no layer
+    # can hold ungathered gradient slots, so probing sys.modules keeps this import-free on other GPUs.
+    balance_heap = sys.modules.get("primus_turbo.flydsl.mega.gfx1250.balance_heap")
+    if balance_heap is not None:
+        balance_heap.check_grads_gathered()
     _WEIGHT_GENERATION[0] += 1
 
 
@@ -221,7 +228,7 @@ def weight_generation() -> int:
     return _WEIGHT_GENERATION[0]
 
 
-def _version_keyed_weight_prep(w: torch.Tensor, attr: str, prep):
+def _version_keyed_weight_prep(w: torch.Tensor, attr: str, prep, in_place: bool = False):
     """Run ``prep(w)`` once per optimizer step, into buffers that live for the whole run.
 
     The prepared weight has a fixed shape, so it gets one allocation per weight and is rewritten in
@@ -229,6 +236,8 @@ def _version_keyed_weight_prep(w: torch.Tensor, attr: str, prep):
     nothing else references it, and a live autograd graph does, so the copies piled up a step at a
     time (+41 GB by iteration 17, then HIP OOM). ``prep`` still allocates a temporary, freed as soon
     as it is copied in, so the peak is one persistent set plus one transient rather than one per step.
+    With ``in_place`` the refresh is ``prep(w, buf)``, which writes the prepared weight into the
+    buffers it is handed: no temporary and no copy.
 
     Rewriting in place is safe because the generation advances after a step completes while the
     refresh happens on the next forward, and nothing reads these buffers in between: step N's
@@ -259,13 +268,19 @@ def _version_keyed_weight_prep(w: torch.Tensor, attr: str, prep):
             flush=True,
         )
     with torch.no_grad():
-        out = prep(w)
-    if buf is None:
-        _PREP_BUFFERS[key] = buf = out
-    else:
-        for dst, src in zip(buf, out):
-            dst.copy_(src)
-        del out  # release the temporary before returning, so steady-state stays one set
+        if buf is not None and in_place:
+            out = prep(w, buf)
+            if len(out) != len(buf) or any(a is not b for a, b in zip(out, buf)):
+                raise RuntimeError(f"{attr}: an in-place weight prep must return the buffers it was handed")
+            del out
+        else:
+            out = prep(w)
+            if buf is None:
+                _PREP_BUFFERS[key] = buf = out
+            else:
+                for dst, src in zip(buf, out):
+                    dst.copy_(src)
+                del out  # release the temporary before returning, so steady-state stays one set
     _PREP_FRESH[key] = gen
     return buf
 

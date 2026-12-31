@@ -20,7 +20,7 @@ from tests.jax.ref.gemm_ref import (
     generate_grouped_gemm_group_lens,
     grouped_gemm_ref_fwd_bwd,
 )
-from tests.jax.test_utils import compute_snr
+from tests.jax.test_utils import compute_snr, hipblaslt_grouped_gemm_skip_reason
 
 
 def _is_gfx950():
@@ -44,6 +44,8 @@ def _backend(name):
         return grouped_gemm_fp8_flydsl
     from primus_turbo.jax.lax.grouped_gemm_hipblaslt_fp8 import grouped_gemm_fp8_hipblaslt
 
+    if reason := hipblaslt_grouped_gemm_skip_reason(grouped_gemm_fp8_hipblaslt, jnp.bfloat16):
+        pytest.skip(reason)
     return grouped_gemm_fp8_hipblaslt
 
 
@@ -83,7 +85,9 @@ def test_grouped_gemm_fp8_empty_groups_and_padding(backend):
     valid, M = sum(lens), 4096  # 96 padding rows
     group_lens = jnp.array(lens, dtype=jnp.int32)
     key_a, key_b = jax.random.split(jax.random.PRNGKey(1))
-    a = jax.random.normal(key_a, (M, K), dtype=jnp.bfloat16)
+    # Sampled in f32: bf16 sampling yields 128 distinct, asymmetric values whose e4m3 rounding errors add up
+    # in dW (column sums of a) instead of cancelling, ~22 dB even for an exact per-tensor FP8 GEMM.
+    a = jax.random.normal(key_a, (M, K)).astype(jnp.bfloat16)
     b = (jax.random.normal(key_b, (len(lens), K, N)) / K**0.5).astype(jnp.bfloat16)
     out, grad_a, grad_b = _fwd_bwd(fn, a, b, group_lens)
     ref = grouped_gemm_ref_fwd_bwd(a[:valid], b, group_lens, trans_b=False)

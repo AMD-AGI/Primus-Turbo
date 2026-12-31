@@ -16,7 +16,9 @@ Usage:
     pytest tests/pytorch/ --dist-only # distributed tests (skipped by -n)
 """
 
+import importlib.util
 import os
+import re
 
 import pytest
 
@@ -37,101 +39,62 @@ if _worker_id is not None:
 os.environ.setdefault("PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE", "0")
 
 
-# Suites that run on gfx1250 (MI455X). Everything else is skipped there -- see
-# pytest_collection_modifyitems. Paths are matched as suffixes of the test file path; an
-# optional "::<prefix>" narrows an entry to the test ids starting with that prefix.
-_GFX1250_ENABLED_TESTS = (
-    # FlyDSL intranode DeepEP (primus_turbo/flydsl/deep_ep); the C++ DeepEP is not loaded here.
-    "tests/pytorch/deep_ep/test_intranode.py",
-    # Source-only: the imports between the FlyDSL DeepEP modules, the same on every GPU.
-    "tests/pytorch/deep_ep/test_module_layering.py",
-    # bf16 grouped GEMM through the backend registry: Triton, plus the FlyDSL
-    # WMMA/TDM kernels in grouped_gemm_bf16_kernel_gfx1250.py.
-    "tests/pytorch/ops/test_grouped_gemm.py",
-    # Shape rules and ragged-K coverage for the same FlyDSL bf16 grouped GEMM. Separate
-    # from the suite above because most of it is host-only: it checks that the published
-    # shape gates and the entry points cannot disagree, which needs no GPU.
-    "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_shapes.py",
-    # The one-launch m-tile and expert tables of the same kernel, word for word against the PyTorch builders.
-    "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_tile_tables.py",
-    # The shape key table of the same kernel: which shapes get the tuned persistent-cluster
-    # stack, what the cluster and head_pipe gates refuse, and what a caller who switches the
-    # stack off is left with. Mostly host-only as well; its numeric cases are the DeepSeek-V3
-    # delivery shapes, which are the only shapes in this suite that take the keyed path.
-    "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_keys.py",
-    # The kwargs-mode shape keys of the same kernel (the MiniMax-M3 shapes): which calls get a key's
-    # whole argument set, and that the keyed result is bit-identical to the untuned one.
-    "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_kwargs_keys.py",
-    # The Kimi K3.1 kwargs keys: three row counts per shape, the nearest-key rule, 224 / 112 experts.
-    "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_kimi_keys.py",
-    # beta = 1 on the same kernel's variable-K wgrad, into an fp32 main_grad (Muse Spark expert shapes).
-    "tests/pytorch/ops/test_grouped_gemm_flydsl_gfx1250_variable_k_accum.py",
-    # FlyDSL attention at the DeepSeek-V3 MLA head dims (primus_turbo/flydsl/attention/gfx1250_mla).
-    "tests/pytorch/ops/test_attention_flydsl_gfx1250_mla.py",
-    # Its backward's launch plan: head chunks within the dS scratch budget, grids, bitwise equality across chunkings.
-    "tests/pytorch/ops/test_attention_flydsl_gfx1250_mla_bwd.py",
-    # The code its generators emit, pinned to what was validated on hardware (host-only: it runs on every GPU).
-    "tests/pytorch/ops/test_attention_flydsl_gfx1250_mla_codegen.py",
-    # HipKittens kernels of its backward (csrc/kernels/attention/hipkittens/gfx1250_mla).
-    "tests/pytorch/ops/test_attention_hipkittens_gfx1250_mla.py",
-    # Dense FlyDSL attention (primus_turbo/flydsl/attention/gfx1250), bf16 head_dim 64 / 128, with the
-    # causal sliding window.
-    "tests/pytorch/ops/test_attention_flydsl_gfx1250.py",
-    # fused_qkv_rmsnorm_rope on its Triton backend (primus_turbo/triton/rope/qk_rmsnorm_rope_kernel.py).
-    "tests/pytorch/ops/test_qk_rmsnorm_rope.py",
-    # MXFP8 quantization (primus_turbo/flydsl/quantization/mxfp8_quant_gfx1250.py), bitwise vs the reference.
-    "tests/pytorch/ops/test_quant_mxfp8_gfx1250.py",
-    # The MXFP8 GEMM kernel (primus_turbo/flydsl/gemm/gemm_mxfp8_kernel_gfx1250.py).
-    "tests/pytorch/ops/test_gemm_mxfp8_gfx1250.py",
-    # MXFP8 through the op layer on those kernels: gemm_fp8, grouped_gemm_fp8, grouped_mlp_fp8.
-    "tests/pytorch/ops/test_mxfp8_ops_gfx1250.py",
-    # The MoE gather handoffs' host-side contract (primus_turbo/pytorch/ops/moe_gather.py).
-    "tests/pytorch/ops/test_moe_gather_handoff.py",
-    # The MXFP8 quantization ops with their raw recipes, which HIP's quantizer runs on gfx1250 as on main: a
-    # regression guard for the edited quantize_mxfp8_impl / dequantize_mxfp8_impl. Not
-    # test_quantize_mxfp8_shuffle: on gfx1250 the shuffle flags mean the gfx1250 GEMM layouts, not HIP's.
-    "tests/pytorch/ops/test_quantization.py::test_quantize_mxfp8[",
-    "tests/pytorch/ops/test_quantization.py::test_quantize_mxfp8_with_trans",
-    # Sparse MLA (primus_turbo/flydsl/attention/gfx1250_sparse_mla); every backend it can pick
-    # runs here.
-    "tests/pytorch/ops/test_attention.py::test_sparse_mla_op",
-    "tests/pytorch/ops/test_attention_flydsl_gfx1250_sparse_mla.py",
-    # Buffer OOB, copy_warp and cross-XCD flag handoff of the BF16 Mega MoE EP path.
-    "tests/pytorch/ops/test_mega_bf16_gfx1250_prims.py",
-    # The BF16 Mega NT GEMM tile (gathered A, LDS-staged buffer-store epilogue).
-    "tests/pytorch/ops/test_mega_bf16_gfx1250_gemm.py",
-    # beta = 1 on the BF16 Mega variable-K wgrad (dW1 / dW2 straight into main_grad).
-    "tests/pytorch/ops/test_mega_bf16_gfx1250_variable_k_accum.py",
-    # The fused Mega dispatch + L1 GEMM, single GPU (EP1).
-    "tests/pytorch/ops/test_mega_bf16_gfx1250_dispatch_gemm.py",
-    # The fused Mega L2 GEMM + combine, single GPU (EP1).
-    "tests/pytorch/ops/test_mega_bf16_gfx1250_gemm_combine.py",
-    # The fused_mega_moe op (forward and backward) on the gfx1250 kernels, single GPU (EP1).
-    "tests/pytorch/ops/test_mega_bf16_gfx1250_fused_moe.py",
-    # The same op across every visible GPU (EP2+).
-    "tests/pytorch/ops/test_mega_bf16_gfx1250_fused_moe_ep.py",
-    # MegaMoE in MXFP8 (fused_mega_moe_gfx1250_fp8_impl), single GPU (EP1).
-    "tests/pytorch/ops/test_mega_mxfp8_gfx1250.py",
-    # The same across every visible GPU (EP2+).
-    "tests/pytorch/ops/test_mega_mxfp8_gfx1250_ep.py",
-    # ZeroEP: MoE dispatch over user-mode SDMA queues (csrc/kernels/moe/zero_ep), across every visible GPU.
-    "tests/pytorch/ops/test_zero_ep_dispatch.py",
-    # The token dispatcher module over the same dispatch, forward and backward through two layers.
-    "tests/pytorch/modules/test_zero_ep_token_dispatcher.py",
-    # Host-only: a subprocess imports every primus_turbo.flydsl module and holds each launch
-    # declared at module level to the no-mutable-global rule. The rest of that file stays skipped here.
-    "tests/pytorch/ops/test_flydsl_autotune.py::test_no_module_level_launch_reads_a_mutable_global",
-)
+_TESTS_DIR = os.path.dirname(os.path.realpath(__file__))
+_CHECKOUT = os.path.dirname(_TESTS_DIR)
+
+
+def _is_built(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except ImportError:  # its package imports the missing extension, or its framework is absent
+        return False
+
+
+def _check_the_tests_run_this_checkout():
+    """The tests (and their child processes, ``tests.pytorch.test_utils.child_process_env``) run the
+    ``primus_turbo`` of the checkout they belong to. A checkout without its source package (the release
+    workflow removes it after installing the checkout's build) runs that installed build. Otherwise the
+    package imported must be the checkout's, and built: another install may be another commit, and
+    an unbuilt checkout has no compiled ``_C``."""
+    import primus_turbo
+
+    source = os.path.join(_CHECKOUT, "primus_turbo")
+    if not os.path.isdir(source):
+        return
+    imported = os.path.dirname(os.path.realpath(primus_turbo.__file__))
+    if imported != os.path.realpath(source):
+        pytest.exit(
+            f"the tests imported primus_turbo from {imported}, not from this checkout ({source}), which may "
+            "be another commit: install the checkout (pip install --no-build-isolation -e .)",
+            returncode=pytest.ExitCode.USAGE_ERROR,
+        )
+    if not (_is_built("primus_turbo.pytorch._C") or _is_built("primus_turbo.jax._C")):
+        pytest.exit(
+            f"this checkout's primus_turbo ({source}) is not built (no compiled _C): "
+            "build it in place (pip install --no-build-isolation -e .)",
+            returncode=pytest.ExitCode.USAGE_ERROR,
+        )
 
 
 def _gfx1250_enabled(item) -> bool:
-    path = str(getattr(item, "path", item.fspath)).replace(os.sep, "/")
-    test_id = item.nodeid.split("::", 1)[-1]
-    for enabled in _GFX1250_ENABLED_TESTS:
-        suffix, _, prefix = enabled.partition("::")
-        if path.endswith(suffix) and test_id.startswith(prefix):
-            return True
-    return False
+    """Whether a test runs on gfx1250 (MI455X). Everything else is skipped there -- see
+    pytest_collection_modifyitems. A test opts in by its name or by what it says:
+
+    - its file (or a directory above it) carries the architecture tag as a name segment, the way
+      the kernels do: ``test_mega_bf16_gfx1250_gemm.py``, ``.../gfx1250/test_x.py``. These are the
+      suites of the gfx1250-only kernels;
+    - it carries ``pytest.mark.gfx1250`` (a suite, or one test, in a file every architecture
+      shares: ``pytestmark = pytest.mark.gfx1250`` or ``@pytest.mark.gfx1250``).
+
+    So a new gfx1250 test needs no edit here.
+    """
+    # Relative to this file's directory: not to the checkout (one under some .../gfx1250/ must enable
+    # nothing) and not to pytest's rootdir (--rootdir or -c elsewhere must not disable the suites).
+    # A test that is not below this directory (after resolving links) has no path to judge.
+    path = os.path.relpath(os.path.realpath(str(getattr(item, "path", item.fspath))), _TESTS_DIR)
+    parts = [] if path.startswith(os.pardir) else path.split(os.sep)
+    tagged = any("gfx1250" in re.split(r"[_.]", part) for part in parts)
+    return tagged or item.get_closest_marker("gfx1250") is not None
 
 
 @pytest.fixture(autouse=True)
@@ -141,6 +104,26 @@ def _fresh_envs_cache():
     envs.reset_cache()
     yield
     envs.reset_cache()
+
+
+@pytest.fixture
+def grad_ownership_log(monkeypatch):
+    """``core.grad_ownership`` with a fresh log that no consumer has begun a step on."""
+    from primus_turbo.pytorch.core import grad_ownership
+
+    fresh = dict(_written=set(), _skipped=set(), _first_write=set(), _held={}, _writes_per_step=1)
+    fresh.update(_previous=frozenset(), _previous_first_write=frozenset())
+    fresh.update(_step_begun=False, _ever_recorded=False)
+    for name, value in fresh.items():
+        monkeypatch.setattr(grad_ownership, name, value)
+    return grad_ownership
+
+
+@pytest.fixture
+def first_write(grad_ownership_log, monkeypatch):
+    """A fresh ownership log with ``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1``."""
+    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", "1")
+    return grad_ownership_log
 
 
 def pytest_addoption(parser):
@@ -156,11 +139,27 @@ def pytest_addoption(parser):
         default=False,
         help="Only run deterministic tests (marked with @pytest.mark.deterministic)",
     )
+    parser.addoption(
+        "--print-digests",
+        action="store_true",
+        default=False,
+        help="Print the generated-asm digests of test_mxfp6_asm_digest.py (to refresh its table)",
+    )
+    parser.addoption(
+        "--store-triton-picks",
+        action="store_true",
+        default=False,
+        help="Store the autotune picks of the blockwise FP8 Triton GEMMs in Triton's cache and reuse stored ones",
+    )
 
 
 def pytest_configure(config):
+    _check_the_tests_run_this_checkout()
     config.addinivalue_line("markers", "multigpu: mark test as requiring multiple GPUs")
     config.addinivalue_line("markers", "deterministic: mark test as deterministic-only suite")
+    config.addinivalue_line(
+        "markers", "gfx1250: runs on gfx1250 (MI455X) too, where unmarked tests without the tag are skipped"
+    )
 
 
 def pytest_collection_modifyitems(config, items):
@@ -178,11 +177,9 @@ def pytest_collection_modifyitems(config, items):
 
     if is_gfx1250:
         # The default on gfx1250 is still "skip": most ops have no port yet, and a
-        # blanket skip is honest about that. _GFX1250_ENABLED_TESTS is the opt-in list
-        # of suites that have been brought up and measured on the part, so a
-        # regression in one of those shows up as a failure instead of disappearing
-        # behind the skip. Match on a path suffix, not the bare file name -- there is
-        # a second test_grouped_gemm.py under tests/jax/.
+        # blanket skip is honest about that. The suites that have been brought up and
+        # measured on the part opt in (see _gfx1250_enabled), so a regression in one of
+        # those shows up as a failure instead of disappearing behind the skip.
         skip_gfx1250 = pytest.mark.skip(reason="Not yet supported on gfx1250")
         for item in items:
             if not _gfx1250_enabled(item):
@@ -209,6 +206,19 @@ def pytest_collection_modifyitems(config, items):
             )
         elif is_deterministic and not deterministic_only:
             item.add_marker(pytest.mark.skip(reason="Deterministic test, run with --deterministic-only"))
+
+
+def pytest_collection_finish(session):
+    """``--store-triton-picks``. A race of these kernels times each of up to 144 configs for about 0.1 s, per shape and
+    process. Triton keys a stored pick by the kernel's source, the configs, the shape and its own build. Its switch for
+    every kernel, ``TRITON_CACHE_AUTOTUNING``, fails on the Gluon attention: configs holding tuples cannot be read back.
+    """
+    if session.config.getoption("--store-triton-picks"):
+        import primus_turbo.pytorch  # noqa: F401 -- a cycle keeps the kernel module from being imported first
+        from primus_turbo.triton.gemm import gemm_fp8_kernel as kernels
+
+        for name in ("_blockwise_fp8_nt_kernel", "_blockwise_fp8_nn_kernel", "_blockwise_fp8_tn_kernel"):
+            getattr(kernels, name).cache_results = True
 
 
 def _is_distributed_test(item):

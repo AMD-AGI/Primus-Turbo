@@ -210,6 +210,7 @@ class FP4MLPMXFunc(torch.autograd.Function):
             granularity=config.granularity.value,
             default_backend=BackendType.HIPBLASLT.value,
             preshuffled=False,
+            allow_narrow_n_tile=not config.use_contention_aware_launch,
         )
 
         ctx.save_for_backward(
@@ -276,6 +277,7 @@ class FP4MLPMXFunc(torch.autograd.Function):
             preshuffled=preshuffle,
             inplace_add_to_out=ctx.fuse_w2_accum,
             out=ctx.w2_main_grad,
+            allow_narrow_n_tile=not ctx.config.use_contention_aware_launch,
         )
         if ctx.fuse_w2_accum:
             grad_w2 = _get_dummy_wgrad(ctx.w2_grad_shape, ctx.w2_grad_dtype)
@@ -306,6 +308,7 @@ class FP4MLPMXFunc(torch.autograd.Function):
             granularity=ctx.config.granularity.value,
             default_backend=default_backend,
             preshuffled=preshuffle,
+            allow_narrow_n_tile=not ctx.config.use_contention_aware_launch,
         )
         grad_w1 = _bgrad_gemm_fp4_impl_wrapper(
             gl_col,
@@ -321,6 +324,7 @@ class FP4MLPMXFunc(torch.autograd.Function):
             preshuffled=preshuffle,
             inplace_add_to_out=ctx.fuse_w1_accum,
             out=ctx.w1_main_grad,
+            allow_narrow_n_tile=not ctx.config.use_contention_aware_launch,
         )
         if ctx.fuse_w1_accum:
             grad_w1 = _get_dummy_wgrad(ctx.w1_grad_shape, ctx.w1_grad_dtype)
@@ -374,6 +378,12 @@ def mlp_fp4(
     """
     if config is None:
         config = Float4QuantConfig()
+    if config.default_backend is not None:
+        raise ValueError(
+            "Float4QuantConfig.default_backend is read by gemm_fp4 only; "
+            "mlp_fp4 picks its backends per stage. Use a config without it, or "
+            "set_gemm_backend() / PRIMUS_TURBO_GEMM_BACKEND."
+        )
     if activation is None:
         activation = "silu"
 

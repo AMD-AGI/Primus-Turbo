@@ -30,6 +30,7 @@ from flydsl._mlir.dialects import vector as _vector
 from flydsl.expr.primitive import get_dyn_shared
 from flydsl.expr.primitive import ptrtoint as _fly_ptrtoint
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_autotuned
 from primus_turbo.flydsl.mega.tune_utils import (
     Config,
     autotune,
@@ -42,6 +43,7 @@ from primus_turbo.flydsl.utils.buffer_ops import (
 from primus_turbo.flydsl.utils.glu_activation import (
     GLUActivation,
     activation_constexpr,
+    clamp_only,
 )
 from primus_turbo.flydsl.utils.prims import ld, st
 
@@ -98,7 +100,7 @@ def _load_gate_up(acc_rsrc, bias_rsrc, t2e_rsrc, m, row_base, col, I: int, BM: i
 def _make_swiglu(
     I: int, with_scale: bool, BM: int, grid_x: int, block_threads: int, act: tuple, with_bias: bool = False
 ):
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp = clamp_only(act, "swiglu kernel")
     two_I = 2 * I
     cols_per_block = _VEC * block_threads
     assert I % _VEC == 0, f"I={I} not divisible by vec width {_VEC}"
@@ -167,7 +169,7 @@ def _make_swiglu_bwd(
     act: tuple,
     with_bias: bool = False,
 ):
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp = clamp_only(act, "swiglu backward kernel")
     two_I = 2 * I
     # Gate reduction folds all I columns per row; block spans multiple warps.
     if with_gate:
@@ -431,7 +433,8 @@ def swiglu_backward_flydsl_kernel(
     ntb_d = num_tile_blocks
     grad_gate = torch.empty((M,), dtype=torch.float32, device=x.device) if return_gate else x
     act_w = torch.empty((M, I), dtype=torch.bfloat16, device=x.device) if return_act_w else x
-    _compiled_swiglu_bwd(
+    run_autotuned(
+        _compiled_swiglu_bwd,
         DACT=dact,
         ACC1=x,
         DACC1=dx,
@@ -479,7 +482,8 @@ def swiglu_flydsl_kernel(
     with_scale = scale is not None
     scale_d = scale if with_scale else x
     ntb_d = num_tile_blocks
-    _compiled_swiglu(
+    run_autotuned(
+        _compiled_swiglu,
         ACC1=x,
         ACT=act,
         SCALE=scale_d,

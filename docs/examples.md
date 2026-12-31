@@ -199,6 +199,21 @@ print(c)
 print(c.shape) # [128, 256]
 ```
 
+The weights can also come as a list of up to 4 tensors (segments) whose groups follow one another, e.g. an MoE
+layer's own experts and the replicas it holds of other experts. They run in one launch per pass without being
+copied together; with `fuse_bgrad_accum_pattern="megatron"` each segment needs its own `main_grad`, all in one
+dtype. Segments run on the TRITON backend only.
+
+```python
+experts = torch.randn(3, K, N, device=device, dtype=dtype, requires_grad=True)  # groups 0..2
+replicas = torch.randn(1, K, N, device=device, dtype=dtype, requires_grad=True)  # group 3
+c = turbo.ops.grouped_gemm(a, [experts, replicas], group_lens, trans_b=False)
+c.sum().backward()
+
+print(c.shape) # [128, 256]
+print(experts.grad.shape, replicas.grad.shape) # [3, 512, 256] [1, 512, 256]
+```
+
 ### 1.4 MegaMoE
 
 `fused_mega_moe` is an EP intra-node MoE op that fuses communication with the grouped GEMM
@@ -321,9 +336,13 @@ FP8 (including **MXFP8**) quantization is configured through `Float8QuantConfig`
   - This parameter must be explicitly specified in BLOCKWISE and MX_BLOCKWISE mode; otherwise, an error will be raised.
   - For `MX_BLOCKWISE`, only `block_size=32` is supported.
 - **default_backend** (optional, default `None`)
-  - The backend `gemm_fp8` tries first for its forward and backward GEMMs, e.g. `BackendType.FLYDSL` from `primus_turbo.pytorch.core.backend`. `None` keeps each GEMM's own default.
+  - The backend `gemm_fp8` tries first for its forward and backward GEMMs (with an MXFP4 backward, the forward GEMM only: see `fp4_backward`), e.g. `BackendType.FLYDSL` from `primus_turbo.pytorch.core.backend`. `None` keeps each GEMM's own default.
   - A backend set with `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND`, or chosen by auto-tune, still takes precedence, and a shape the backend cannot run falls back to another backend.
   - Dense GEMMs only: `grouped_gemm_fp8` and `grouped_mlp_fp8` reject a config that sets it.
+- **dgrad_format**, **wgrad_format** (optional, default `None`)
+  - `None` keeps the backward in the forward's format. `Format.E2M1_X2` runs the backward GEMMs of `gemm_fp8` in MXFP4 with the forward unchanged; both fields must be equal, it needs gfx950, and `format=HYBRID` is refused. The MXFP4 recipe follows the forward granularity: `MX_BLOCKWISE` (an MXFP8 forward) uses `gemm_fp4`'s backward, and other granularities have none yet. Only the dense `gemm_fp8` reads them: `grouped_gemm_fp8` and `grouped_mlp_fp8` reject a config that sets them. Inputs are bfloat16 / float16; any M of at least 1 (padded inside the op), and N a multiple of 32 when a gradient is needed.
+- **fp4_backward** (optional, default `None`)
+  - The `Float4QuantConfig` of the MXFP4 backward (gradient SR, scale rounding, preshuffle, `default_backend`, which is the backend of the backward GEMMs); `None` means `Float4QuantConfig()`. Only with an `E2M1_X2` backward format. See [MXFP4 training](./features/mxfp4.md#mxfp8-forward-with-an-mxfp4-backward).
 
 FP4 (i.e. **MXFP4**) quantization is configured through `Float4QuantConfig`:
 
@@ -335,6 +354,9 @@ FP4 (i.e. **MXFP4**) quantization is configured through `Float4QuantConfig`:
   - `ScaleDtype.E8M0` (default)
 - **block_size**
   - Specifies the size of each block when using `MX_BLOCKWISE` granularity. Only `block_size=32` is supported.
+- **default_backend** (optional, default `None`)
+  - The backend `gemm_fp4` tries first for its forward and backward GEMMs: `BackendType.AITER`, `HIPBLASLT` or `FLYDSL`. `None` keeps the built-in default (AITER with `use_preshuffle=True`, otherwise HIPBLASLT); `HIPBLASLT` and `FLYDSL` cannot be combined with `use_preshuffle=True` (AITER's layout). Only `gemm_fp4` reads it: `grouped_gemm_fp4`, `mlp_fp4` and `grouped_mlp_fp4` raise `ValueError` when it is set.
+  - A backend set with `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND`, or chosen by auto-tune, still takes precedence, and a shape the backend cannot run falls back to another backend.
 
 ### 3.2 FP8 GEMM
 
@@ -373,7 +395,9 @@ print(c)
 print(c.shape) # [128, 256]
 ```
 
-Under `torch.compile`, a `TENSORWISE` `gemm_fp8` on plain tensors is traced into the graph, forward and backward. The other granularities, pre-quantized `QuantizedTensor` inputs and `fuse_bgrad_accum_pattern` run outside it, as a graph break.
+Under `torch.compile`, a `TENSORWISE` `gemm_fp8` on plain tensors is traced into the graph, forward and backward, and so is an `MX_BLOCKWISE` one on gfx950 with a BF16 / FP16 output. The other granularities, pre-quantized `QuantizedTensor` inputs and `fuse_bgrad_accum_pattern` run outside it, as a graph break.
+
+For selective activation checkpointing of a compiled model, `turbo.ops.GEMM_FP8_KEPT_OPS` and `turbo.ops.GEMM_FP4_KEPT_OPS` name the custom ops whose outputs a keep policy saves instead of recomputing (the GEMM outputs of `gemm_fp8` and `gemm_fp4`).
 
 The same `gemm_fp8` entry point also supports `BLOCKWISE` granularity. Just swap the
 `Float8QuantConfig` and keep the rest of the call site unchanged:

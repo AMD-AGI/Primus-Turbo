@@ -14,14 +14,17 @@
 """Device primitives of the gfx1250 Mega MoE kernels: wave32, the gfx12 split wait counters and
 cache-policy encoding. The gfx9 kernels use ``primus_turbo.flydsl.utils.prims``."""
 
+from types import MappingProxyType
 from typing import Optional, Tuple, Union
 
 import flydsl.expr as fx
+import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith as std_arith
-from flydsl._mlir.dialects import llvm
+from flydsl._mlir.dialects import llvm, vector
 from flydsl.expr import arith, range_constexpr, rocdl
 from flydsl.expr.arith import _to_raw as _raw
+from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.utils.arith import ArithValue
 
 from primus_turbo.flydsl.utils.buffer_ops import (
@@ -116,14 +119,16 @@ def cast(val: Union[int, ArithValue], dtype) -> ArithValue:
     return fx.arith.ArithValue(op.result, signed=signed)
 
 
-_ADDR_SPACES = {"global": 1, "gmem": 1, "lds": 3, "shared": 3, "smem": 3}
-_ATOMIC_ORDERINGS = {
-    "relaxed": llvm.AtomicOrdering.monotonic,
-    "acquire": llvm.AtomicOrdering.acquire,
-    "release": llvm.AtomicOrdering.release,
-    "acq_rel": llvm.AtomicOrdering.acq_rel,
-    "seq_cst": llvm.AtomicOrdering.seq_cst,
-}
+_ADDR_SPACES = MappingProxyType({"global": 1, "gmem": 1, "lds": 3, "shared": 3, "smem": 3})
+_ATOMIC_ORDERINGS = MappingProxyType(
+    {
+        "relaxed": llvm.AtomicOrdering.monotonic,
+        "acquire": llvm.AtomicOrdering.acquire,
+        "release": llvm.AtomicOrdering.release,
+        "acq_rel": llvm.AtomicOrdering.acq_rel,
+        "seq_cst": llvm.AtomicOrdering.seq_cst,
+    }
+)
 
 
 def _unwrap_scope(scope: Optional[str]) -> Optional[str]:
@@ -301,6 +306,44 @@ def copy_warp(
         buffer_store(v, dst, dst_off + o, cache_modifier=store_cache_modifier)
 
 
+def tdm_move_bytes(store: bool, lds_addr, global_addr, num_bytes: int, cache_policy: int = 0) -> None:
+    """One Tensor Data Mover op of the calling wave: ``num_bytes`` (a multiple of 8) between LDS byte address
+    ``lds_addr`` (i32) and global ``global_addr`` (i64), both wave-uniform, as a 1 x n tile of 8-byte
+    elements; ``store`` moves LDS -> global. Completion is ``tdm_ops.tensor_wait``. The op is followed by an
+    ``s_wait_xcnt 0`` until it has read its descriptor: the compiler emits none and may rewrite the
+    descriptor's SGPRs right after the op."""
+    elems = num_bytes // 8
+    assert num_bytes % 8 == 0 and 0 < elems < (1 << 15)
+    i32 = fx.T.i32
+    addr = fx.arith.ArithValue(fx.as_ir_value(global_addr), signed=False)
+    lo = fx.arith.trunci(i32, fx.as_ir_value(addr))
+    hi = fx.arith.ArithValue(fx.arith.trunci(i32, fx.as_ir_value(addr >> fx.Int64(32))), signed=False)
+    hi = hi | fx.Int32(-(1 << 31))  # descriptor type 2 in [31:30]
+    group0 = vector.from_elements(
+        fx.T.vec(4, i32), [fx.as_ir_value(v) for v in (fx.Int32(1), lds_addr, lo, hi)]
+    )
+    words = (
+        3 << 16,  # 8-byte elements
+        elems << 16,  # tensor dim0 [15:0]
+        1 << 16,  # tensor dim0 [31:16] = 0, tensor dim1 = 1
+        elems << 16,  # tile dim0
+        1,  # tile dim1
+        elems,  # dim0 stride
+        0,
+        0,
+    )
+    group1 = vector.from_elements(fx.T.vec(8, i32), [fx.as_ir_value(fx.Int32(w)) for w in words])
+    desc = tdm_ops.TDMDescriptor2D(dgroup0=group0, dgroup1=group1)
+    (tdm_ops.tensor_store_2d if store else tdm_ops.tensor_load_2d)(desc, cache_policy=cache_policy)
+    llvm.inline_asm(
+        res=None,
+        operands_=[fx.as_ir_value(desc.dgroup0), fx.as_ir_value(desc.dgroup1)],
+        asm_string="s_wait_xcnt 0x0",
+        constraints="s,s,~{memory}",
+        has_side_effects=True,
+    )
+
+
 def wave_match_rank(key: ArithValue):
     """``(rank, is_last)`` of this lane's i32 ``key`` within its hardware wave: how many lower lanes hold the same
     key, and whether no higher lane does. A negative key is no key (``is_last`` false). It goes by lane number, so
@@ -328,3 +371,50 @@ def _readfirstlane_i32(v):
     waterfall. Pinning the value collapses the SRD to scalar regs and drops the waterfall."""
     op = rocdl.readfirstlane(res=_raw(v).type, src=_raw(v))
     return ArithValue(op.result if hasattr(op, "result") else op)
+
+
+# The NT / NN weight, and the variable-K output, may come in up to this many segments (the launchers'
+# segment arguments): each segment is a [G_s, ...] tensor holding groups [sum(G_0..G_{s-1}),
+# sum(G_0..G_s)), e.g. an MoE layer's own experts and its replica slots (or their main_grads). Group g
+# is addressed from one segment's pointer plus a 64-bit offset written into the TDM descriptor or the
+# store address, so the segments may sit anywhere.
+MAX_SEGMENTS = 4
+
+
+def _segments(x, who: str, what: str, unit: int = 1):
+    """``(ref, G, seg_args, n_segs)`` for a 3D tensor or a sequence of segments that agree in every dim
+    but the first, in dtype, device and (if they hold groups) strides. ``ref`` is the first segment that
+    holds groups, whose address and strides the kernel takes: it reaches group g at ``ref.data_ptr() +
+    (g * group size + seg_delta(g)) * unit`` bytes. ``G`` is the total group count and ``seg_args`` the
+    launchers' ``seg_first1..3, seg_delta1..3``, the offsets in ``unit`` bytes (0: the element size)."""
+    if isinstance(x, torch.Tensor):
+        return x, x.shape[0], (0, 0, 0, 0, 0, 0), 1
+    segs = list(x)
+    if not 1 <= len(segs) <= MAX_SEGMENTS:
+        raise ValueError(f"{who}: 1 to {MAX_SEGMENTS} {what} segments, got {len(segs)}")
+    # An empty segment is never read, and its strides are whatever the allocator left.
+    ref = next((s for s in segs if s.dim() == 3 and s.shape[0] > 0), segs[0])
+    for s in segs:
+        if s.dim() != 3 or s.shape[1:] != ref.shape[1:] or (s.shape[0] and s.stride() != ref.stride()):
+            raise ValueError(
+                f"{who}: {what} segments must be 3D and agree in shape and strides but for the "
+                f"group count; got {tuple(s.shape)} / {tuple(s.stride())} against "
+                f"{tuple(ref.shape)} / {tuple(ref.stride())}"
+            )
+        if s.dtype != ref.dtype or s.device != ref.device:
+            raise ValueError(f"{who}: {what} segments differ in dtype or device")
+        if s.shape[0] and s.data_ptr() % 16:
+            raise ValueError(f"{who}: every {what} segment must be 16-byte aligned")
+    grp_bytes = ref.stride(0) * ref.element_size()
+    unit = unit or ref.element_size()
+    # The segments before `ref` are empty, so `ref` starts at group 0 and its own offset is 0.
+    base = ref.data_ptr()
+    firsts, deltas, G = [], [], segs[0].shape[0]
+    for s in segs[1:]:
+        firsts.append(G)
+        # Exact: every address and the group size are multiples of 16 bytes and unit divides 16.
+        deltas.append((s.data_ptr() - base - G * grp_bytes) // unit)
+        G += s.shape[0]
+    # Unused slots are never read (`n_segs` gates them at compile time).
+    pad = MAX_SEGMENTS - len(segs)
+    return ref, G, tuple(firsts + [0] * pad + deltas + [0] * pad), len(segs)

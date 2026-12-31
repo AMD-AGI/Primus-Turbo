@@ -12,9 +12,10 @@
 ###############################################################################
 
 """Keyed-kwargs tuning data for the gfx1250 bf16 grouped GEMM: the Muse Spark / MiniMax-M3 /
-Kimi K3.1 key sets and the ``_KWARGS_KEYS`` whole-argument table, plus ``_KWARGS_PASSTHROUGH``,
-``_VK_ACCUM_WALK`` and ``_AVG_M_REACH``. Pure host data, read only by the nearest-matching group in
-the kernel module and never by a ``@flyc.jit``, so it is in no kernel's FlyDSL cache key."""
+Kimi K3.1 key sets, DeepSeek-V3's accumulating-wgrad sets and the ``_KWARGS_KEYS`` whole-argument
+table, plus ``_KWARGS_PASSTHROUGH``, ``_VK_ACCUM_WALK``, ``_VK_ACCUM_WALK_ONLY`` and
+``_AVG_M_REACH``. Pure host data, read only by the nearest-matching group in the kernel module and
+never by a ``@flyc.jit``, so it is in no kernel's FlyDSL cache key."""
 
 # Shapes tuned as a whole set of entry-point arguments rather than through `_STACK_KEYS`: per (N, K, avg_m),
 # keyed like `_STACK_KEYS` (avg_m = TOTAL_M // G; NN by its output N and reduction K, variable-K by
@@ -216,27 +217,65 @@ _KIMI_VK_ACCUM = {
 }
 _KIMI_VK_ACCUM_FC1 = dict(_KIMI_VK_ACCUM, mc_m=4, mc_n=2, persist=256, vk_ovl=7, xcd_band=256)
 _KIMI_VK_ACCUM_FC2 = dict(_KIMI_VK_ACCUM, mc_m=2, mc_n=4, persist=256, vk_ovl=7, xcd_band=128)
+# DeepSeek-V3's wgrad with accumulate=1 into its bf16 main_grad (G 32 at EP4; 1024 / 2048 / 4096 rows at MBS 1 / 2 / 4).
+# Accumulating sets persist=0, a member of the `_STACK_KEYS` group, so the overwrite keys of these shapes never reach
+# it: these are those keys' sets, tile included, without the chunked epilogue the accumulate path does not build.
+_DSV3_VK_ACCUM = {
+    "BLOCK_K": 64,
+    "lds_cosched": 2,
+    "mc_early": 0,
+    "mc_m": 4,
+    "mc_n": 4,
+    "mc_tile_sync": 1,
+    "num_buffers": 4,
+    "num_xcd": 8,
+    "persist": 256,
+    "split_bar": 1,
+    "tdm_deal": 3,
+    "vk_ovl": 7,
+    "wmma_b2b": 1,
+}
+_DSV3_VK_ACCUM_FC1 = dict(_DSV3_VK_ACCUM, head_pipe=16, xcd_band=32)
+_DSV3_VK_ACCUM_FC2 = dict(_DSV3_VK_ACCUM, head_pipe=8, xcd_band=64, xcd_band_skew=32)
 # The persistent walk's members of a `vk_accum` set: dropped where the walk cannot run (`_keyed_kwargs`).
 _VK_ACCUM_WALK = frozenset({"persist", "vk_ovl", "vk_seam", "vk_stagger"})
+# (OUT_M, OUT_N) whose `vk_accum` keys apply only where their walk runs, as the `_STACK_KEYS` group they come from
+# does (`_vk_stack_cluster_ok`); elsewhere the call keeps the untuned accumulate.
+_VK_ACCUM_WALK_ONLY = frozenset({(4096, 7168), (7168, 2048)})
+# DeepSeek-V3 dgrad fc1 / fc2: on top of their `_STACK_KEYS` set, the knobs outside the group that the MiniMax-M3
+# dgrad sets run (k-tile deal, persistent tile seam, C staging in the k-tile 1 job regions, issue_first and the TDM
+# assignment), and the half-height wave grid. These rows share the group's keys but hold none of its members, so
+# the group still resolves its own. On this set the half-height grid writes correct output only with `nt_c1`.
+_DSV3_NN = {
+    "issue_first": 1,
+    "lds_cosched": 3,
+    "nt_c1": 3,
+    "nt_deal": 1,
+    "nt_half": 1,
+    "nt_seam": 13,
+    "tdm_assign": 1,
+    "tdm_nn": 1,
+}
 
 _KWARGS_KEYS = {
     "nt": {
-        # Muse Spark (EP4 / EP8, MBS 1 / 2) fwd fc1 at 512 / 1024 / 2048 rows and fwd fc2 at 512 / 1024: the
-        # non-persistent path with the LDS co-scheduled fragment reads and the next stage issued first (fc1 +2.5%
-        # to +5.4% on the op, at both G = 64 and G = 32; the persistent sets lose at MBS 1 and trail it at MBS 2).
-        (8192, 4096, 512): _MUSE_COSCHED,
-        (8192, 4096, 1024): _MUSE_COSCHED,
+        # Muse Spark EP4 (G = 64) fwd fc1 / fc2 at 512 and 1024 rows (MBS 1 / 2): the persistent multicast set,
+        # 11-12% faster than the co-scheduled one below at 512 and 8-12% at 1024 (forced balance, paired).
+        (8192, 4096, 512): _MUSE_NT,
+        (8192, 4096, 1024): _MUSE_NT,
+        (4096, 4096, 512): _MUSE_NT,
+        (4096, 4096, 1024): _MUSE_NT,
+        # fwd fc1 at 2048 / 4096 rows (EP8 MBS 2, EP16): the non-persistent path with the LDS co-scheduled fragment
+        # reads and the next stage issued first.
         (8192, 4096, 2048): _MUSE_COSCHED,
         (8192, 4096, 4096): _MUSE_COSCHED,
-        (4096, 4096, 512): _MUSE_COSCHED,
-        (4096, 4096, 1024): _MUSE_COSCHED,
         # EP16 / EP32 (G = 16 / 8): fwd fc2 at 4096 / 8192 rows (+5.8% to +6.2%), fwd fc1 at 8192 the persistent set
         # (+5.1%; at 4096 the co-scheduled one above wins at both G).
         (4096, 4096, 4096): _MUSE_COSCHED,
         (4096, 4096, 8192): _MUSE_COSCHED,
         (8192, 4096, 8192): _MUSE_NT,
-        # fwd fc2 at 2048: the MiniMax-M3 fc1 set with the table decode (tt_dec) in place of vec_dec, which the
-        # launcher drops above 32 experts.
+        # fwd fc2 at 2048: the MiniMax-M3 fc1 set without the half-height grid and with the table decode (tt_dec) in
+        # place of vec_dec, which the launcher drops above 32 experts.
         (4096, 4096, 2048): _MUSE_NT,
         # MiniMax-M3 fwd fc2, avg_m = 512
         (6144, 3072, 512): {
@@ -249,6 +288,7 @@ _KWARGS_KEYS = {
             "mc_n": 4,
             "nt_c1": 4,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -269,6 +309,7 @@ _KWARGS_KEYS = {
             "mc_n": 4,
             "nt_c1": 4,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -278,7 +319,8 @@ _KWARGS_KEYS = {
             "vec_dec": 1,
             "xcd_band": 32,
         },
-        # MiniMax-M3.1 fwd fc2, avg_m = 2048: the 512 set with mc_m 4 and GROUP_M 8
+        # MiniMax-M3.1 fwd fc2, avg_m = 2048: the 512 set with mc_m 4 and GROUP_M 8, on the full-height grid (the
+        # half-height one is slower here under heavily skewed routing)
         (6144, 3072, 2048): {
             "GROUP_M": 8,
             "epi_chunk": 1,
@@ -310,6 +352,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 4,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -332,6 +375,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 4,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -354,6 +398,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 4,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -374,15 +419,21 @@ _KWARGS_KEYS = {
         (3584, 3072, 1170): _KIMI_NT_FC2,
     },
     "nn": {
-        # Muse Spark: the MiniMax-M3 dgrad fc1 set. dgrad fc1 and fc2 at 1024 / 2048 rows per expert (at 512 it
-        # is within +-1% on fc1 and loses on a skewed fc2).
+        # DeepSeek-V3 dgrad fc1 (output 7168, reduction 4096) and fc2 (2048, 7168) at the group's three tiers.
+        (7168, 4096, 1024): _DSV3_NN,
+        (7168, 4096, 2048): _DSV3_NN,
+        (7168, 4096, 4096): _DSV3_NN,
+        (2048, 7168, 1024): _DSV3_NN,
+        (2048, 7168, 2048): _DSV3_NN,
+        (2048, 7168, 4096): _DSV3_NN,
+        # Muse Spark: the MiniMax-M3 dgrad fc1 set. dgrad fc1 and fc2 at 1024 / 2048 rows per expert.
         (4096, 8192, 1024): _MUSE_NN,
         (4096, 8192, 2048): _MUSE_NN,
         (4096, 4096, 1024): _MUSE_NN,
         (4096, 4096, 2048): _MUSE_NN,
-        # Muse dgrad fc1 / fc2 at 512 rows: as fwd fc2 at 512 (+4.0% to +5.5% on fc1, +0.8% to +4.7% on fc2).
-        (4096, 8192, 512): _MUSE_COSCHED,
-        (4096, 4096, 512): _MUSE_COSCHED,
+        # Muse dgrad fc1 / fc2 at 512 rows (EP4 MBS 1): the same set, 10-13% faster than the co-scheduled one.
+        (4096, 8192, 512): _MUSE_NN,
+        (4096, 4096, 512): _MUSE_NN,
         # EP16 / EP32 (G = 16 / 8) at 4096 / 8192 rows: dgrad fc1 the dgrad set with a 4 x 4 cluster (+6.5% to
         # +12.7%), dgrad fc2 the co-scheduled set (+3.7% to +6.3%; the MiniMax-M3 fc2 set loses 10% at G = 8).
         (4096, 8192, 4096): _MUSE_NN_MC44,
@@ -400,6 +451,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 2,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -421,6 +473,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 2,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -441,6 +494,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 2,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -462,6 +516,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 3,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -483,6 +538,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 3,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -503,6 +559,7 @@ _KWARGS_KEYS = {
             "mc_tile_sync": 1,
             "nt_c1": 3,
             "nt_deal": 1,
+            "nt_half": 1,
             "nt_ovl": 1,
             "nt_seam": 13,
             "ntp_flags": 3,
@@ -542,6 +599,7 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 128,
+            "xcd_band_skew": 32,
         },
         # MiniMax-M3.1 wgrad fc2, avg_m = 1024 and 2048: the 512 set
         (6144, 3072, 1024): {
@@ -563,6 +621,7 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 128,
+            "xcd_band_skew": 32,
         },
         (6144, 3072, 2048): {
             "BLOCK_K": 64,
@@ -583,6 +642,8 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 128,
+            "xcd_band_skew": 32,
+            "skew_lpt": 1,
         },
         # MiniMax-M3 wgrad fc1, avg_m = 512
         (6144, 6144, 512): {
@@ -604,6 +665,7 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 256,
+            "xcd_band_skew": 32,
         },
         # MiniMax-M3.1 wgrad fc1, avg_m = 1024 and 2048: the 512 set
         (6144, 6144, 1024): {
@@ -625,6 +687,7 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 256,
+            "xcd_band_skew": 32,
         },
         (6144, 6144, 2048): {
             "BLOCK_K": 64,
@@ -645,6 +708,7 @@ _KWARGS_KEYS = {
             "vk_stagger": 127,
             "wmma_b2b": 1,
             "xcd_band": 256,
+            "xcd_band_skew": 32,
         },
         # Kimi K3.1 wgrad fc1 (OUT 6144 x 3584) and fc2 (OUT 3584 x 3072) at 293 / 585 / 1170 rows per expert
         (6144, 3584, 293): dict(_KIMI_VK_FC1, **_KIMI_VK_293),
@@ -677,6 +741,13 @@ _KWARGS_KEYS = {
         (3584, 3072, 293): _KIMI_VK_ACCUM_FC2,
         (3584, 3072, 585): _KIMI_VK_ACCUM_FC2,
         (3584, 3072, 1170): dict(_KIMI_VK_ACCUM_FC2, vk_seam=14),
+        # DeepSeek-V3 wgrad fc1 (OUT 4096 x 7168) and fc2 (OUT 7168 x 2048), into its bf16 main_grad
+        (4096, 7168, 1024): _DSV3_VK_ACCUM_FC1,
+        (4096, 7168, 2048): _DSV3_VK_ACCUM_FC1,
+        (4096, 7168, 4096): _DSV3_VK_ACCUM_FC1,
+        (7168, 2048, 1024): _DSV3_VK_ACCUM_FC2,
+        (7168, 2048, 2048): _DSV3_VK_ACCUM_FC2,
+        (7168, 2048, 4096): _DSV3_VK_ACCUM_FC2,
     },
 }
 _KWARGS_PASSTHROUGH = {
@@ -714,7 +785,11 @@ __all__ = [
     "_KIMI_VK_ACCUM",
     "_KIMI_VK_ACCUM_FC1",
     "_KIMI_VK_ACCUM_FC2",
+    "_DSV3_VK_ACCUM",
+    "_DSV3_VK_ACCUM_FC1",
+    "_DSV3_VK_ACCUM_FC2",
     "_VK_ACCUM_WALK",
+    "_VK_ACCUM_WALK_ONLY",
     "_KWARGS_KEYS",
     "_KWARGS_PASSTHROUGH",
     "_AVG_M_REACH",

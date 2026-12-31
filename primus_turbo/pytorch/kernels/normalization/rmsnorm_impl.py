@@ -64,7 +64,7 @@ def _num_cus(device_index: int = 0) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def _pick_bwd_config(H: int, B: int) -> Tuple[str, int, int, int, int]:
+def _pick_bwd_config(H: int, B: int, residual: bool = False) -> Tuple[str, int, int, int, int]:
     """Return (mode, BLOCK_H, GRID_OR_ROWS, num_warps, num_stages) for bwd."""
     BLOCK_H = _next_pow2(H)
     if BLOCK_H <= 256:
@@ -80,6 +80,12 @@ def _pick_bwd_config(H: int, B: int) -> Tuple[str, int, int, int, int]:
     wide_row = H >= 16384 or (BLOCK_H == 8192 and H <= 8192)
     half_wave = rows_per_program <= 13 and wide_row
     grid = min(B, _num_cus() // 2 if half_wave else _num_cus())
+    if residual and not half_wave and 2048 < BLOCK_H <= 4096 and rows_per_program >= 16:
+        # One program per CU leaves the residual bwd latency bound (one row in
+        # flight per CU); two per CU keep HBM busy. This changes how rows split
+        # into dgamma partials (so dgamma's fp32 summation order), not dx; the
+        # partials stay within the Triton finalize cap.
+        grid = min(B, 2 * _num_cus(), _FINALIZE_TRITON_MAX_PARTS)
     return "grid", BLOCK_H, grid, 0, 0
 
 
@@ -340,7 +346,7 @@ def rmsnorm_bwd_residual_impl(
     else:
         dxpr2 = _reshape_batch_hidden(dxpr, H)
     dx = torch.empty_like(x_plus_r)
-    mode, BLOCK_H, GR, num_warps, num_stages = _pick_bwd_config(H, B)
+    mode, BLOCK_H, GR, num_warps, num_stages = _pick_bwd_config(H, B, residual=True)
     if mode == "multi":
         ROWS = GR
         num_programs = (B + ROWS - 1) // ROWS

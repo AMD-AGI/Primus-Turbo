@@ -34,6 +34,7 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 
 from primus_turbo.flydsl.utils import buffer_ops
 from primus_turbo.flydsl.utils.gemm_helper import mxfp4_packed_scale_byte, xcd_remap_pid
+from primus_turbo.flydsl.utils.prims import _DPP_QUAD_SWAP1, _DPP_QUAD_SWAP2, _res_of
 
 _OOB = 0x7FFFFFFF  # word offset past any SRD -> buffer_load returns 0 / buffer_store dropped
 
@@ -204,8 +205,8 @@ def _cvt_microblock_to_fp4(vf, scale_native_f32, seed=None):
 
 
 def _store_words_vec4(rsrc, off, words):
-    """One b128 (vec4) buffer_store of 4 contiguous i32 fp4-packed words, instead
-    of 4 scalar b32 stores (4x fewer store instructions, same bytes/values)."""
+    """One b128 (vec4) buffer_store of 4 contiguous i32 words (fp4-packed, or fp8 words of the
+    ``row_fp8`` plane), instead of 4 scalar b32 stores (4x fewer store instructions, same bytes/values)."""
     buffer_ops.buffer_store(Vec.from_elements(list(words), fx.Int32), rsrc, off)
 
 
@@ -311,6 +312,46 @@ def _finish_microblock(vbits, use_rht, scale_rounding_bias, seed=None, scales=No
     native_bits, biased = _compute_scale_native(amax, scale_rounding_bias, exp_up=vf_exp_up(use_rht))
     words = _cvt_microblock_to_fp4(vf, arith.bitcast(T.f32, native_bits), seed)
     return words, biased
+
+
+# ---- MXFP8 row cast (the ``row_fp8`` hook of ``_emit_dual_body``) ----------------------
+# The scalar constants and the round-even-adaptive exponent mirror ``mxfp8_quant_flydsl`` (which mirrors
+# the HIP ``compute_tile_scale`` / ``cvt_f32x4_to_fp8x4``): E8M0 = clamp(((amax_bits + va) >> 23 & 0x1FF) - sub,
+# -127, 128) + 127, values scaled by 2^-e (exact) and saturated to the fp8 max before the packed cvt.
+def _fp8_row_params(row_fp8):
+    """``(val_to_add, ep_sub, sat bound, packed f32->fp8 cvt)`` of ``row_fp8`` ('e4m3' or 'e5m2')."""
+    if row_fp8 not in ("e4m3", "e5m2"):
+        raise ValueError(f"row_fp8 must be 'e4m3' or 'e5m2', got {row_fp8!r}")
+    from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import fp8_params
+
+    return fp8_params(row_fp8)
+
+
+def _mxfp8_exponent(amax_bits, row_fp8):
+    """The MXFP8 block exponent e (unbiased, in [-127, 128]) of an amax given as f32 bits."""
+    va, sub, _, _ = _fp8_row_params(row_fp8)
+    e = (((amax_bits + va) >> 23) & 0x1FF) - sub
+    e = _imax(e, -127)
+    return arith.select(e < 128, e, 128)
+
+
+def _cvt_microblock_to_fp8(vf, e, row_fp8):
+    """32 f32 Values -> 8 i32 words (4 fp8 each) scaled by 2^-e. 2^-e is built from its bits: e is in
+    [-127, 121] for every finite or NaN amax, so (127 - e) << 23 is always a normal float. A block with
+    e == -127 (E8M0 byte 0, amax below about 2^-118) casts to signed zeros, as the HIP quantizer does
+    (its byte-0 scale is an exact +0.0, so every value clamps to zero); ``mxfp8_quant_flydsl``'s dual casts such a block to real codes."""
+    from primus_turbo.flydsl.quantization.mxfp8_quant_flydsl import _sat
+
+    _, _, bound, cvt = _fp8_row_params(row_fp8)
+    inv = arith.bitcast(T.f32, arith.select(e > -127, (127 - e) << 23, fx.Int32(0)))
+    iri = fx.Int32.ir_type
+    z = fx.Int32(0)
+    words = []
+    for wi in range_constexpr(8):
+        q = [_sat(vf[4 * wi + j] * inv, bound) for j in range_constexpr(4)]
+        w = fx.Int32(cvt(iri, q[0], q[1], z, 0))
+        words.append(fx.Int32(cvt(iri, q[2], q[3], w, 1)))
+    return words
 
 
 # ---- fused-dual tile geometry (shared by the 2D and batched-3D kernels) ----
@@ -440,6 +481,7 @@ def _emit_dual_body(
     GAMMA=None,
     pack_row=None,
     pack_col=None,
+    row_fp8=None,
 ):
     """Emit one fused-dual tile (rowwise + colwise-transpose mxfp4 cast) for block
     ``bid``. ``row_2d``/``col_2d`` pick the C++ ``USE_2D_BLOCK`` amax geometry; the
@@ -450,7 +492,10 @@ def _emit_dual_body(
     zero over every pad column, matching HIP); loads past real C mask to 0 and writes past
     those extents go to _OOB so the store drops them.
     ``rowpad`` (R != RP): row tiles cover R_pad, so the trailing ones are partly or wholly
-    past the real R -- the SRD bound drops their row-side work and the col side writes zero."""
+    past the real R -- the SRD bound drops their row-side work and the col side writes zero.
+    ``row_fp8`` ('e4m3' / 'e5m2', a Python constant; ``None`` leaves the IR exactly as before) swaps the ROW
+    phase's FP4 cast for an MXFP8 one (E8M0 per 32 along C, or per 32x32 tile with ``row_2d``, no RHT / SR):
+    ROW_OUT is then a plain ``[R, CP]`` fp8 plane (8 words per micro-block) instead of the fp4 tile grid."""
     if ncblk is None:
         ncblk = C // _TC
     cpad = CP if padded else C  # row-out column extent (K_pad)
@@ -461,6 +506,9 @@ def _emit_dual_body(
     # the allocated width as ``row_bytes``, so the alignment is the quantiser's to give. The
     # scale keeps the K_pad width and therefore still carries the true contraction.
     dpad = cpad if (batched or not padded) else ncblk * _TC
+    if row_fp8 is not None:
+        assert not (batched or row_rht or row_sr or pack_row is not None or rmsnorm_scale)
+        dpad = cpad  # a plain contiguous fp8 plane: 4 elements per word
     # Block order = which output's partial stores L2 can combine. col_locality: row-tile-fastest
     # so blocks writing the same col-out rows run back-to-back and L2 merges the scattered
     # transpose stores; else col-tile-fastest keeps the tile load and row-out on the same rows.
@@ -515,7 +563,11 @@ def _emit_dual_body(
         # past R read 0 and stores past R are dropped, with no per-access predicate.
         trow = _imin(R - r0, fx.Int32(_TR))
         rsrc = _srd(X, r0i * arith.index_cast(T.index, C >> 1), 4, trow * (C >> 1) * 4)
-        orsrc = _srd(ROW_OUT, r0i * arith.index_cast(T.index, dpad >> 3), 4, trow * (dpad >> 3) * 4)
+        if row_fp8 is None:
+            orsrc = _srd(ROW_OUT, r0i * arith.index_cast(T.index, dpad >> 3), 4, trow * (dpad >> 3) * 4)
+        else:
+            orow_words = dpad >> 2  # fp8 words per row
+            orsrc = _srd(ROW_OUT, r0i * arith.index_cast(T.index, orow_words), 4, trow * orow_words * 4)
         if pack_row is None:
             rscrsrc = _srd(ROW_SC, r0i * arith.index_cast(T.index, cpad >> 5), 1, trow * (cpad >> 5))
         else:
@@ -623,6 +675,39 @@ def _emit_dual_body(
         ob = arith.select(gcmb < (dpad >> 5), ob, fx.Int32(_OOB))
         return ob, arith.select(gcmb < (cpad >> 5), sc, fx.Int32(_OOB))
 
+    def _store_row_microblock(r_row, gcmb, rwords, rbiased):
+        """Store one row micro-block (FP4: 16 B, or row FP8: 32 B as two 16 B stores) and its E8M0 scale byte,
+        for tile row ``r_row`` and global micro-block column ``gcmb``."""
+        grow = _row0 + r_row
+        ob = grow * (dpad >> 3) + gcmb * 4 + gro if row_fp8 is None else grow * (dpad >> 2) + gcmb * 8 + gro
+        sc = (
+            grow * (cpad >> 5) + gcmb + grsc
+            if pack_row is None
+            # The canonical store is tile-relative (its SRD is re-based per tile); the
+            # packed slab is addressed whole, so this one needs the global row.
+            else mxfp4_packed_scale_byte(
+                r0 + r_row,
+                gcmb,
+                k128=pack_row["k128"],
+                kk=C >> 8,  # (C // 128) // 2, traced
+                b_ilv=pack_row["b_ilv"],
+                is_b=pack_row["is_b"],
+            )
+        )
+        if row_fp8 is not None:
+            ob_hi = ob + 4  # second 16 B of the micro-block's 32 fp8 bytes
+        if padded:
+            rwords, rbiased = _zero_pad_cmb(gcmb, rwords, rbiased)
+            ob, sc = _row_store_offs(gcmb, ob, sc)
+            if row_fp8 is not None:
+                ob_hi = arith.select(gcmb < (dpad >> 5), ob_hi, fx.Int32(_OOB))
+        if row_fp8 is None:
+            _store_words_vec4(orsrc, ob, rwords)
+        else:
+            _store_words_vec4(orsrc, ob, rwords[0:4])
+            _store_words_vec4(orsrc, ob_hi, rwords[4:8])
+        buffer_ops.buffer_store(arith.trunci(T.i8, rbiased & 0xFF), rscrsrc, sc)
+
     # ---- ROW phase: 32-elem microblocks along C, contiguous LDS (vec4 reads) ----
     if row_2d:
         # 2D-block amax: the scale spans a whole 32x32 tile = the 32 rows that
@@ -660,32 +745,16 @@ def _emit_dual_body(
                 v4 = _lds_load_vec4(lds.scr.ptr, cmb * _SCP + row_base + q * 4)
                 for j in range_constexpr(4):
                     tile_amax = _imax(tile_amax, v4[j])
-            native_bits, rbiased = _compute_scale_native(
-                tile_amax, scale_rounding_bias, exp_up=vf_exp_up(row_rht)
-            )
-            rwords = _cvt_microblock_to_fp4(vf, arith.bitcast(T.f32, native_bits), _row_seed(k))
-            grow = _row0 + r_row
-            gcmb = cblk * _RMBC + cmb
-            ob = grow * (dpad >> 3) + gcmb * 4 + gro
-            sc = (
-                grow * (cpad >> 5) + gcmb + grsc
-                if pack_row is None
-                # The canonical store is tile-relative (its SRD is re-based per tile); the
-                # packed slab is addressed whole, so this one needs the global row.
-                else mxfp4_packed_scale_byte(
-                    r0 + r_row,
-                    gcmb,
-                    k128=pack_row["k128"],
-                    kk=C >> 8,  # (C // 128) // 2, traced
-                    b_ilv=pack_row["b_ilv"],
-                    is_b=pack_row["is_b"],
+            if row_fp8 is None:
+                native_bits, rbiased = _compute_scale_native(
+                    tile_amax, scale_rounding_bias, exp_up=vf_exp_up(row_rht)
                 )
-            )
-            if padded:
-                rwords, rbiased = _zero_pad_cmb(gcmb, rwords, rbiased)
-                ob, sc = _row_store_offs(gcmb, ob, sc)
-            _store_words_vec4(orsrc, ob, rwords)
-            buffer_ops.buffer_store(arith.trunci(T.i8, rbiased & 0xFF), rscrsrc, sc)
+                rwords = _cvt_microblock_to_fp4(vf, arith.bitcast(T.f32, native_bits), _row_seed(k))
+            else:
+                rexp = _mxfp8_exponent(tile_amax, row_fp8)
+                rbiased = rexp + 127
+                rwords = _cvt_microblock_to_fp8(vf, rexp, row_fp8)
+            _store_row_microblock(r_row, cblk * _RMBC + cmb, rwords, rbiased)
     else:
         for k in range_constexpr(_RROWTASK):
             task = k * BLK + tid
@@ -699,35 +768,20 @@ def _emit_dual_body(
                     word = v4[j]
                     rbits.append(word << 16)
                     rbits.append(word & 0xFFFF0000)
-            rwords, rbiased = _finish_microblock(
-                rbits,
-                row_rht,
-                scale_rounding_bias,
-                seed=_row_seed(k),
-                scales=_rmsnorm_scales_row(r_row, cmb) if rmsnorm_scale else None,
-            )
-            grow = _row0 + r_row
-            gcmb = cblk * (_TC // 32) + cmb
-            ob = grow * (dpad >> 3) + gcmb * 4 + gro
-            sc = (
-                grow * (cpad >> 5) + gcmb + grsc
-                if pack_row is None
-                # The canonical store is tile-relative (its SRD is re-based per tile); the
-                # packed slab is addressed whole, so this one needs the global row.
-                else mxfp4_packed_scale_byte(
-                    r0 + r_row,
-                    gcmb,
-                    k128=pack_row["k128"],
-                    kk=C >> 8,  # (C // 128) // 2, traced
-                    b_ilv=pack_row["b_ilv"],
-                    is_b=pack_row["is_b"],
+            if row_fp8 is None:
+                rwords, rbiased = _finish_microblock(
+                    rbits,
+                    row_rht,
+                    scale_rounding_bias,
+                    seed=_row_seed(k),
+                    scales=_rmsnorm_scales_row(r_row, cmb) if rmsnorm_scale else None,
                 )
-            )
-            if padded:
-                rwords, rbiased = _zero_pad_cmb(gcmb, rwords, rbiased)
-                ob, sc = _row_store_offs(gcmb, ob, sc)
-            _store_words_vec4(orsrc, ob, rwords)
-            buffer_ops.buffer_store(arith.trunci(T.i8, rbiased & 0xFF), rscrsrc, sc)
+            else:
+                vf = _microblock_vf(rbits, False)
+                rexp = _mxfp8_exponent(_microblock_amax_f(vf), row_fp8)
+                rbiased = rexp + 127
+                rwords = _cvt_microblock_to_fp8(vf, rexp, row_fp8)
+            _store_row_microblock(r_row, cblk * (_TC // 32) + cmb, rwords, rbiased)
 
     # ---- COL phase: thread = column, 32-row microblocks (strided LDS reads) ----
     c_col = tid
@@ -910,19 +964,23 @@ def _build_dual_kernel(
     pack_col=None,
     padded=False,
     rowpad=False,
+    row_fp8=None,
 ):
     """Single-recipe fused LDS dual (one coalesced 32x256 tile load feeds both the
     rowwise and colwise-transpose casts). Thin wrapper over ``_emit_dual_body``.
     ``col_locality`` flips the block order to combine partial-line transpose
     stores; see ``_emit_dual_body``. ``row_sr``/``col_sr`` enable
     stochastic rounding on that direction (uses the per-launch ``SR_SEED``).
-    ``padded`` sizes the outputs on CP/RP and masks the ragged tail, as in the 3D path."""
+    ``padded`` sizes the outputs on CP/RP and masks the ragged tail, as in the 3D path.
+    ``row_fp8`` ('e4m3' / 'e5m2') makes the row-wise half MXFP8 (see ``_emit_dual_body``)."""
     _DualSS = _make_dual_struct(bool(row_2d or col_2d))
 
-    @flyc.kernel(name="mxfp4_quant_dual", known_block_size=[BLK, 1, 1])
+    @flyc.kernel(
+        name="mxfp4_quant_dual" if row_fp8 is None else "mxfp8_mxfp4_quant_dual", known_block_size=[BLK, 1, 1]
+    )
     def _dual_kernel(
         X: fx.Tensor,  # int32 view [R, C/2]
-        ROW_OUT: fx.Tensor,  # int32 view [R, CP/8]
+        ROW_OUT: fx.Tensor,  # int32 view [R, CP/8] (fp4 rows); [R, CP/4] with row_fp8
         ROW_SC: fx.Tensor,  # uint8 [R, CP/32]
         COL_OUT: fx.Tensor,  # int32 view [C, RP/8]
         COL_SC: fx.Tensor,  # uint8 [C, RP/32]
@@ -963,6 +1021,7 @@ def _build_dual_kernel(
             pack_row=pack_row,
             pack_col=pack_col,
             sr_gbid=fx.block_idx.x,
+            row_fp8=row_fp8,
         )
 
     return _dual_kernel
@@ -980,6 +1039,7 @@ def _build_dual_launch(
     pack_col=None,
     padded=False,
     rowpad=False,
+    row_fp8=None,
 ):
     kern = _build_dual_kernel(
         row_rht,
@@ -993,6 +1053,7 @@ def _build_dual_launch(
         pack_col,
         padded,
         rowpad,
+        row_fp8,
     )
 
     @flyc.jit
@@ -1061,6 +1122,36 @@ def flydsl_dual_quant(
     R, C = x_bf16.shape
     dev = x_bf16.device
     x_i32 = x_bf16.view(torch.int32)  # [R, C/2]
+    if (
+        pack_row is None
+        and pack_col is None
+        and wq2d_eligible(R, C, row_2d, col_2d, row_rht, col_rht, row_sr, col_sr)
+    ):
+        # 2D-block weight: one rowwise cast + nibble transpose (same bytes, pads included).
+        DP = ((int(C) + 255) // 256) * 256
+        fn, grid_x, CP, RP = get_wq2d_cast(R, C, 1, _mxfp4_scale_rounding_bias(scale_rounding_mode), DP // 8)
+        ro = torch.empty((R, DP // 8), dtype=torch.int32, device=dev)
+        co = torch.empty((C, RP // 8), dtype=torch.int32, device=dev)
+        rs = torch.empty((R, CP // 32), dtype=torch.uint8, device=dev)
+        cs = torch.empty((C, RP // 32), dtype=torch.uint8, device=dev)
+        fn(
+            x_i32.view(1, R, C // 2),
+            ro.view(1, R, DP // 8),
+            rs.view(1, R, CP // 32),
+            co.view(1, C, RP // 8),
+            cs.view(1, C, RP // 32),
+            R,
+            C,
+            1,
+            CP,
+            RP,
+            DP // 8,
+            grid_x,
+            torch.cuda.current_stream(),
+        )
+        row_data = ro.view(torch.uint8)[:, : CP // 2].view(fp4_dtype)
+        col_data = co.view(torch.uint8).view(fp4_dtype)
+        return row_data, rs.view(torch.float8_e8m0fnu), col_data, cs.view(torch.float8_e8m0fnu)
     fn, grid_x, CP, RP, padded, DP = get_dual_cast(
         R, C, row_rht, col_rht, row_2d, col_2d, row_sr, col_sr, pack_row, pack_col
     )
@@ -1107,6 +1198,60 @@ def flydsl_dual_quant(
     return row_data, row_scale, col_data, col_scale
 
 
+def flydsl_mxfp8_mxfp4_dual_quant(
+    x_bf16,
+    fp8_dtype,
+    row_2d=False,
+    col_rht=False,
+    col_2d=False,
+    col_sr=False,
+    scale_rounding_mode=0,
+):
+    """One bf16 read -> MXFP8 row-wise + MXFP4 col-wise-transpose casts. Returns
+    ``(row_fp8 [R, CP], row_scale [R, CP/32], col_fp4 [C, RP/2], col_scale [C, RP/32])`` with the shapes, pad bytes
+    and E8M0 scales of ``quantize_mxfp8 (axis=1)`` and the col-wise half of ``quantize_mxfp4_dual`` (CP, RP: C, R
+    padded to 128). ``row_2d``: one row scale per 32x32 tile. The column half is ``_emit_dual_body``'s, so it is
+    that of ``flydsl_dual_quant``; ``col_sr`` is unbiased stochastic rounding, as there. Requires
+    ``dual_eligible(R, C, ...)`` (R, C multiples of 64) and no shuffled layouts."""
+    import torch
+
+    names = {torch.float8_e4m3fn: "e4m3", torch.float8_e5m2: "e5m2"}
+    if fp8_dtype not in names:
+        raise ValueError(f"fp8_dtype must be float8_e4m3fn or float8_e5m2, got {fp8_dtype}")
+    R, C = x_bf16.shape
+    dev = x_bf16.device
+    x_i32 = x_bf16.view(torch.int32)  # [R, C/2]
+    fn, grid_x, CP, RP, padded, DP = get_dual_cast(
+        R, C, False, col_rht, row_2d, col_2d, False, col_sr, row_fp8=names[fp8_dtype]
+    )
+    ro = torch.empty((R, CP // 4), dtype=torch.int32, device=dev)  # [R, CP] fp8, written whole (pad included)
+    co = torch.empty((C, RP // 8), dtype=torch.int32, device=dev)
+    rs = torch.empty((R, CP // 32), dtype=torch.uint8, device=dev)
+    cs = torch.empty((C, RP // 32), dtype=torch.uint8, device=dev)
+    sr_seed = _next_sr_seed() if col_sr else 0
+    fn(
+        x_i32,
+        ro,
+        rs,
+        co,
+        cs,
+        R,
+        C,
+        CP,
+        RP,
+        sr_seed,
+        _mxfp4_scale_rounding_bias(scale_rounding_mode),
+        grid_x,
+        torch.cuda.current_stream(),
+    )
+    return (
+        ro.view(torch.uint8).view(fp8_dtype),
+        rs.view(torch.float8_e8m0fnu),
+        co.view(torch.uint8).view(torch.float4_e2m1fn_x2),
+        cs.view(torch.float8_e8m0fnu),
+    )
+
+
 def get_dual_cast(
     R,
     C,
@@ -1118,13 +1263,15 @@ def get_dual_cast(
     col_sr=False,
     pack_row=None,
     pack_col=None,
+    row_fp8=None,
 ):
     """Return (compiled_fn, grid_x, CP, RP, padded, DP) for the fused dual at
     (R, C, row_rht, col_rht, row_2d, col_2d, row_sr, col_sr). CP=ceil(C/128)*128 (row scale),
     RP=ceil(R/128)*128 (col-out), DP=ceil(C/_TC)*_TC (row-out data, so its fp4 row pitch is a
     whole number of 128 B lines); ``padded`` when C is not a _TC-tile multiple or R is not a
     128-multiple. Requires R % 64 == 0 and C % 64 == 0. The row tile is picked per shape by
-    ``_pick_tile_geom`` (COL_OUT's write granule is _TR/2 bytes), as in the batched path."""
+    ``_pick_tile_geom`` (COL_OUT's write granule is _TR/2 bytes), as in the batched path.
+    ``row_fp8`` ('e4m3' / 'e5m2'): the row-out is a plain ``[R, CP]`` fp8 plane (``DP == CP``)."""
     CP = ((int(C) + 127) // 128) * 128
     RP = ((int(R) + 127) // 128) * 128
     rowpad = RP != int(R)  # row tiles cover R_pad; the trailing ones run past the real R
@@ -1132,7 +1279,7 @@ def get_dual_cast(
     pk = None if pack_row is None else tuple(sorted(pack_row.items()))
     pc = None if pack_col is None else tuple(sorted(pack_col.items()))
     tr, tc = _pick_tile_geom(RP, int(C))  # R_pad is always a 128-multiple -> the 128-row tile
-    DP = ((int(C) + tc - 1) // tc) * tc
+    DP = ((int(C) + tc - 1) // tc) * tc if row_fp8 is None else CP
     col_locality = int(C) > int(R) and not _co_wide(tr, tc)
     global _LOAD_AUX
     saved, saved_aux = (_TR, _TC), _LOAD_AUX
@@ -1155,6 +1302,7 @@ def get_dual_cast(
             tr,
             tc,
             _LOAD_AUX,
+            row_fp8,
         )
         raw = _DUAL_LAUNCH.get(lk)
         if raw is None:
@@ -1170,6 +1318,7 @@ def get_dual_cast(
                 pack_col,
                 padded,
                 rowpad,
+                row_fp8,
             )
             _DUAL_LAUNCH[lk] = raw
         key = (int(R), int(C), *lk)
@@ -1178,7 +1327,7 @@ def get_dual_cast(
             import torch
 
             x = torch.zeros((R, C // 2), dtype=torch.int32, device="cuda")
-            ro = torch.zeros((R, DP // 8), dtype=torch.int32, device="cuda")
+            ro = torch.zeros((R, DP // (8 if row_fp8 is None else 4)), dtype=torch.int32, device="cuda")
             rs = (
                 torch.zeros((R, CP // 32), dtype=torch.uint8, device="cuda")
                 if pack_row is None
@@ -1649,6 +1798,20 @@ def flydsl_dual_quant_batched(
     dev = x3d.device
     x_i32 = x3d.contiguous().view(torch.int32)  # [G, N, K/2]
     scale_rounding_bias = _mxfp4_scale_rounding_bias(scale_rounding_mode)
+    if wq2d_eligible(N, K, row_2d, col_2d, row_rht, col_rht, row_sr, col_sr):
+        # One rowwise cast + nibble transpose; writes every pad itself (no memset).
+        fn, grid_x, Kp, Np = get_wq2d_cast(N, K, G, scale_rounding_bias)
+        ro = torch.empty((G, N, Kp // 8), dtype=torch.int32, device=dev)
+        co = torch.empty((G, K, Np // 8), dtype=torch.int32, device=dev)
+        rs = torch.empty((G, N, Kp // 32), dtype=torch.uint8, device=dev)
+        cs = torch.empty((G, K, Np // 32), dtype=torch.uint8, device=dev)
+        fn(x_i32, ro, rs, co, cs, N, K, G, Kp, Np, Kp // 8, grid_x, torch.cuda.current_stream())
+        return (
+            ro.view(torch.uint8).view(fp4_dtype),
+            rs.view(torch.float8_e8m0fnu),
+            co.view(torch.uint8).view(fp4_dtype),
+            cs.view(torch.float8_e8m0fnu),
+        )
     fn, grid_x, Kp, Np, padded = get_dual3_cast(
         N,
         K,
@@ -1699,3 +1862,290 @@ def flydsl_dual_quant_batched(
         co.view(torch.uint8).view(fp4_dtype),
         cs.view(torch.float8_e8m0fnu),
     )
+
+
+# ---- 2D-block weight dual (row_2d = col_2d, no RHT, no SR) --------------------------------
+# With one E8M0 scale per 32x32 block shared by both directions and round-to-nearest-even
+# casts, the colwise fp4 of element (c, r) is the very nibble the rowwise cast produced for
+# (r, c), and the colwise scale of (c, r/32) is the rowwise scale of (r, c/32). So the tile is
+# cast ONCE (rowwise, from registers) and the colwise operand is a nibble transpose of it
+# through LDS -- bit-identical to the two independent casts of ``_emit_dual_body``.
+# Tile = 256 x 256, so a row-out run (128 B per row) and a col-out run (128 B per column) are
+# both whole lines; the bf16 tile never goes through LDS (only its 32 KB fp4 image does).
+# Every pad (K..K_pad row-out columns and their scales, N..N_pad col-out columns and theirs)
+# is written here as literal zero, so the caller needs no memset.
+_WQ_T = 256  # tile rows
+_WQ_TC = 256  # tile cols: a row-out run and a col-out run are both 128 B lines
+_WQ_NTH = 512  # 8 waves: wave w owns the tile's 32-row block w
+# Cache policy (bit1 nt): the source is read once and the fp4 operands are only read by a
+# later GEMM, so both stream past L2; the scale bytes are partial lines and stay cached.
+_WQ_LOAD_AUX = 2
+_WQ_STORE_AUX = 2
+_WQ_XCD = 8  # MI355X XCDs: consecutive tiles of a row block go to one XCD
+
+
+def _wq_quad_max_i32(v):
+    """Max an i32 across each DPP quad (gemm_epilogue_helper's _quad_max_i32 is not
+    importable here: that module imports this one)."""
+    raw0 = _raw(fx.Int32(0))
+    for ctrl in (_DPP_QUAD_SWAP1, _DPP_QUAD_SWAP2):
+        r = _raw(v)
+        o = fx.Int32(_res_of(rocdl.update_dpp(r.type, raw0, r, ctrl, 0xF, 0xF, True)))
+        v = _imax(v, o)
+    return v
+
+
+def _wq_tr8(a):
+    """8x8 nibble transpose: out[k] nibble i == a[i] nibble k."""
+    a = list(a)
+    for i in range_constexpr(4):
+        x, y = a[i], a[i + 4]
+        a[i] = fx.Int32(rocdl.perm_b32(y, x, fx.Int32(0x05040100)))
+        a[i + 4] = fx.Int32(rocdl.perm_b32(y, x, fx.Int32(0x07060302)))
+    for base in range_constexpr(0, 8, 4):
+        for i in range_constexpr(2):
+            x, y = a[base + i], a[base + i + 2]
+            a[base + i] = fx.Int32(rocdl.perm_b32(y, x, fx.Int32(0x06020400)))
+            a[base + i + 2] = fx.Int32(rocdl.perm_b32(y, x, fx.Int32(0x07030501)))
+    m = fx.Int32(0x0F0F0F0F)
+    mh = fx.Int32(-252645136)  # 0xF0F0F0F0
+    for i in range_constexpr(0, 8, 2):
+        x, y = a[i], a[i + 1]
+        a[i] = (x & m) | ((y & m) << 4)
+        a[i + 1] = ((x >> 4) & m) | (y & mh)
+    return a
+
+
+def _build_wq2d_kernel(scale_rounding_bias):
+    TR = _WQ_T  # 256 tile rows: wave w owns 32-row block w
+    TC = _WQ_TC
+    NTH = _WQ_NTH
+    LPR = TC // 8  # lanes per tile row (16 B = 8 bf16 each)
+    RPI = 64 // LPR  # rows per wave instruction
+    JN = 32 // RPI  # loads per lane
+    WPR = TC // 8  # fp4 words per tile row
+    RPB = 32 // WPR  # tile rows per 32-word LDS line
+    CB = TC // 32  # 32-col blocks per tile
+    NCT = (WPR * 32) // NTH  # col tasks per thread
+    IMG = TR * WPR
+
+    @fx.struct
+    class _WqSS:
+        fp4: fx.Array[fx.Int32, IMG, 16]  # fp4 image, XOR-swizzled
+        sc: fx.Array[fx.Int32, 8 * CB, 16]  # [32-row block][32-col block] biased e8m0
+
+    def _lds_word(row, c8):
+        return (row // RPB) * 32 + ((((row % RPB) * WPR) + c8) ^ ((row >> 3) & 31))
+
+    @flyc.kernel(known_block_size=[NTH, 1, 1])
+    def _wq2d_kernel(
+        X: fx.Tensor,  # int32 view [G, N, K/2]
+        ROW_OUT: fx.Tensor,  # int32 [G, N, Kp/8]
+        ROW_SC: fx.Tensor,  # uint8 [G, N, Kp/32]
+        COL_OUT: fx.Tensor,  # int32 [G, K, Np/8]
+        COL_SC: fx.Tensor,  # uint8 [G, K, Np/32]
+        N: fx.Int32,
+        K: fx.Int32,
+        G: fx.Int32,
+        Kp: fx.Int32,
+        Np: fx.Int32,
+        RW: fx.Int32,  # row-out i32 words per row (Kp/8 batched; the 256-col tile grid for 2D)
+    ):
+        lds = fx.SharedAllocator().allocate(_WqSS).peek()
+        tid = fx.thread_idx.x
+        I32 = fx.Int32
+        nrb = (N + (TR - 1)) // TR
+        ncb = (K + (TC - 1)) // TC
+        tpg = nrb * ncb
+        ntiles = tpg * G
+        wg = xcd_remap_pid(fx.block_idx.x, ntiles, _WQ_XCD)
+
+        def _srd(t, elem_off, elem_bytes, nrec_bytes):
+            base = arith.index_cast(T.i64, buffer_ops.extract_base_index(t))
+            boff = arith.index_cast(T.i64, arith.index_cast(T.index, elem_off) * arith.index(elem_bytes))
+            raw = arith._to_raw(base + boff)
+            base_v = _res_of(rocdl.readfirstlane(res=raw.type, src=raw))
+            nr = arith.minui(arith.index_cast(T.index, nrec_bytes), arith.index(0x7FFFFFFF))
+            return buffer_ops.create_buffer_resource_from_addr(base_v, num_records_bytes=nr)
+
+        w = tid >> 6
+        lane = tid & 63
+        rq = lane // LPR
+        p = lane % LPR  # 16 B column unit: tile cols 8p..8p+7
+        rl0 = w * 32 + rq  # tile-local row of load j is rl0 + RPI*j
+
+        def _coords():
+            t = _imin(wg, ntiles - 1)
+            g = t // tpg
+            lb = t - g * tpg
+            rblk = lb // ncb
+            cblk = lb - rblk * ncb
+            gi = arith.index_cast(T.index, g)
+            return dict(gi=gi, r0=rblk * TR, c0=cblk * TC)
+
+        def _issue_loads(cd):
+            xs = _srd(X, cd["gi"] * arith.index_cast(T.index, N * (K >> 1)), 4, N * (K >> 1) * 4)
+            col = cd["c0"] + p * 8
+            row0 = cd["r0"] + rl0
+            ld0 = row0 * (K >> 1) + (col >> 1)
+            ldstep = (K >> 1) * RPI
+            col_ok = col < K
+            vecs = []
+            for j in range_constexpr(JN):
+                off = arith.select(col_ok & ((row0 + RPI * j) < N), ld0 + ldstep * j, I32(_OOB))
+                vecs.append(
+                    Vec(
+                        buffer_ops.buffer_load(xs, off, vec_width=4, dtype=T.i32, cache_modifier=_WQ_LOAD_AUX)
+                    )
+                )
+            return vecs
+
+        def _process(cd, vecs):
+            r0, c0, gi = cd["r0"], cd["c0"], cd["gi"]
+            ros = _srd(ROW_OUT, gi * arith.index_cast(T.index, N * RW), 4, N * RW * 4)
+            rss = _srd(ROW_SC, gi * arith.index_cast(T.index, N * (Kp >> 5)), 1, N * (Kp >> 5))
+            cos = _srd(COL_OUT, gi * arith.index_cast(T.index, K * (Np >> 3)), 4, K * (Np >> 3) * 4)
+            css = _srd(COL_SC, gi * arith.index_cast(T.index, K * (Np >> 5)), 1, K * (Np >> 5))
+            col = c0 + p * 8
+            col_ok = col < K
+            row0 = r0 + rl0
+
+            def _vf(j, e):
+                word = fx.Int32(vecs[j][e >> 1])
+                bits = (word << 16) if (e & 1) == 0 else (word & fx.Int32(-65536))
+                return Vec.from_elements([bits], fx.Int32).bitcast(fx.Float32)[0]
+
+            # ---- 32x32 block amax (as the stock: f32 |x| max per lane, int max across) ----
+            cur = math.absf(_vf(0, 0))
+            for j in range_constexpr(JN):
+                for e in range_constexpr(8):
+                    if j or e:
+                        cur = cur.maximumf(math.absf(_vf(j, e)))
+            amax = Vec.from_elements([cur], fx.Float32).bitcast(fx.Int32)[0]
+            amax = _wq_quad_max_i32(amax)
+            msk = LPR
+            while msk < 64:
+                idx = (lane ^ msk) << 2
+                amax = _imax(amax, fx.Int32(rocdl.ds_bpermute(T.i32, _raw(idx), _raw(amax))))
+                msk *= 2
+            native_bits, biased = _compute_scale_native(amax, I32(scale_rounding_bias), exp_up=0)
+            scale_f = arith.bitcast(T.f32, native_bits)
+            _lds_store1(lds.sc.ptr, w * CB + (p >> 2), biased)
+            # ---- rowwise cast + store; fp4 image to LDS ----
+            st0 = row0 * RW + (col >> 3)
+            ststep = RW * RPI
+            st_col_ok = (col >> 3) < RW
+            for j in range_constexpr(JN):
+                rl = rl0 + RPI * j
+                rok = (row0 + RPI * j) < N
+                acc = fx.Int32(0)
+                for pr in range_constexpr(4):
+                    acc = rocdl.cvt_scalef32_pk_fp4_f32(
+                        T.i32, acc, _vf(j, 2 * pr), _vf(j, 2 * pr + 1), scale_f, pr
+                    )
+                word = arith.select(col_ok & rok, fx.Int32(acc), I32(0))
+                ob = arith.select(st_col_ok & rok, st0 + ststep * j, I32(_OOB))
+                buffer_ops.buffer_store(word, ros, ob, cache_modifier=_WQ_STORE_AUX)
+                _lds_store1(lds.fp4.ptr, _lds_word(rl, p), word)
+            fx.barrier()
+            # ---- row scales: CB bytes per row; one dword (4 col blocks) per task ----
+            DPR = CB // 4
+            for k in range_constexpr((TR * DPR + NTH - 1) // NTH):
+                task = tid + NTH * k
+                rr_ = task // DPR
+                hf = task % DPR
+                sbase = (rr_ >> 5) * CB + hf * 4
+                sw = _lds_load1(lds.sc.ptr, sbase) & 0xFF
+                for bb in range_constexpr(1, 4):
+                    sw = sw | ((_lds_load1(lds.sc.ptr, sbase + bb) & 0xFF) << (8 * bb))
+                r = r0 + rr_
+                scol = (c0 >> 5) + hf * 4
+                ok = (r < N) & (scol < (Kp >> 5))
+                if (TR * DPR) % NTH:
+                    ok = ok & (task < TR * DPR)
+                so = arith.select(ok, (r * (Kp >> 5) + scol) >> 2, I32(_OOB))
+                buffer_ops.buffer_store(sw, rss, so)
+            # ---- col scales: per column 8 row blocks = 2 dwords ----
+            for k in range_constexpr((TC * 2 + NTH - 1) // NTH):
+                task = tid + NTH * k
+                cc = task >> 1
+                hf = task & 1
+                cw_ = _lds_load1(lds.sc.ptr, (hf * 4) * CB + (cc >> 5)) & 0xFF
+                for bb in range_constexpr(1, 4):
+                    cw_ = cw_ | ((_lds_load1(lds.sc.ptr, (hf * 4 + bb) * CB + (cc >> 5)) & 0xFF) << (8 * bb))
+                gc = c0 + cc
+                srow = (r0 >> 5) + hf * 4
+                ok = (gc < K) & (srow < (Np >> 5))
+                if (TC * 2) % NTH:
+                    ok = ok & (task < TC * 2)
+                cso = arith.select(ok, (gc * (Np >> 5) + srow) >> 2, I32(_OOB))
+                buffer_ops.buffer_store(cw_, css, cso)
+            # ---- colwise: 8x8 nibble transposes out of the LDS fp4 image ----
+            for k in range_constexpr(NCT):
+                task = tid + NTH * k
+                c8 = task >> 5  # cols 8c8..8c8+7
+                rr = task & 31  # rows 8rr..8rr+7
+                a = []
+                for i in range_constexpr(8):
+                    a.append(_lds_load1(lds.fp4.ptr, _lds_word(rr * 8 + i, c8)))
+                bt = _wq_tr8(a)
+                grow = r0 + rr * 8
+                gcc0 = c0 + c8 * 8
+                co0 = gcc0 * (Np >> 3) + (grow >> 3)
+                rok = grow < Np
+                for kk in range_constexpr(8):
+                    co = arith.select(((gcc0 + kk) < K) & rok, co0 + (Np >> 3) * kk, I32(_OOB))
+                    buffer_ops.buffer_store(bt[kk], cos, co, cache_modifier=_WQ_STORE_AUX)
+
+        cd = _coords()
+        _process(cd, _issue_loads(cd))
+
+    return _wq2d_kernel
+
+
+_WQ_LAUNCH = {}
+_WQ_COMPILED = {}
+
+
+def _build_wq2d_launch(scale_rounding_bias):
+    kern = _build_wq2d_kernel(scale_rounding_bias)
+
+    @flyc.jit
+    def _wq2d_launch(X, ROW_OUT, ROW_SC, COL_OUT, COL_SC, N, K, G, Kp, Np, RW, grid_x, stream):
+        kern(X, ROW_OUT, ROW_SC, COL_OUT, COL_SC, N, K, G, Kp, Np, RW).launch(
+            grid=(grid_x, 1, 1), block=(_WQ_NTH, 1, 1), stream=stream
+        )
+
+    return _wq2d_launch
+
+
+def wq2d_eligible(N, K, row_2d, col_2d, row_rht, col_rht, row_sr, col_sr):
+    """The shared-scale shortcut needs both directions 2D-block, RNE and RHT-free; the
+    32-aligned dims keep every 32x32 block either all-real or all-pad."""
+    return row_2d and col_2d and not (row_rht or col_rht or row_sr or col_sr) and N % 32 == 0 and K % 64 == 0
+
+
+def get_wq2d_cast(N, K, G, scale_rounding_bias, rw=None):
+    Kp = ((K + 127) // 128) * 128
+    Np = ((N + 127) // 128) * 128
+    rw = Kp // 8 if rw is None else int(rw)
+    srb = int(scale_rounding_bias)
+    raw = _WQ_LAUNCH.get(srb)
+    if raw is None:
+        raw = _build_wq2d_launch(srb)
+        _WQ_LAUNCH[srb] = raw
+    key = (int(N), int(K), int(G), rw, srb)
+    ent = _WQ_COMPILED.get(key)
+    if ent is None:
+        import torch
+
+        x = torch.empty((G, N, K // 2), dtype=torch.int32, device="cuda")
+        ro = torch.empty((G, N, rw), dtype=torch.int32, device="cuda")
+        rs = torch.empty((G, N, Kp // 32), dtype=torch.uint8, device="cuda")
+        co = torch.empty((G, K, Np // 8), dtype=torch.int32, device="cuda")
+        cs = torch.empty((G, K, Np // 32), dtype=torch.uint8, device="cuda")
+        grid_x = G * ((N + _WQ_T - 1) // _WQ_T) * ((K + _WQ_TC - 1) // _WQ_TC)  # one tile per workgroup
+        fn = flyc.compile(raw, x, ro, rs, co, cs, N, K, G, Kp, Np, rw, grid_x, torch.cuda.current_stream())
+        ent = (fn, grid_x, Kp, Np)
+        _WQ_COMPILED[key] = ent
+    return ent

@@ -738,7 +738,16 @@ class TurboBuildExt(BaseBuildExtension):
         return filename
 
     def build_extension(self, ext):
-        super().build_extension(ext)
+        # Built earlier (PRIMUS_TURBO_PREBUILT_DIR, docs/env.md), at the paths get_ext_filename gives.
+        prebuilt_dir = os.environ.get("PRIMUS_TURBO_PREBUILT_DIR")
+        prebuilt = Path(prebuilt_dir, self.get_ext_filename(ext.name)) if prebuilt_dir else None
+        if prebuilt is not None and prebuilt.is_file():
+            target = Path(self.get_ext_fullpath(ext.name))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(prebuilt, target)
+            print(f"[TurboBuildExt] Using prebuilt {prebuilt}")
+        else:
+            super().build_extension(ext)
 
         if ext.name == self.KERNEL_EXT_NAME:
             built_path = Path(self.get_ext_fullpath(ext.name))

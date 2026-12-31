@@ -22,6 +22,12 @@ stream is either its own tensor (``txt_qkv``) or, with ``txt_seq_len`` (``"sbhd"
 ``txt_seq_len`` positions of ``qkv``, which then holds both streams: ``[S_txt + S, B, ..]``, one GEMM output.
 The backward then returns one d(qkv) for that buffer.
 
+Optional forward output (``return_rstd``, the op ``primus_turbo::dit_qk_norm_rope_rstd``): the per-row inverse RMS of
+q and of k, ``[tokens * H]`` fp32 each, the value the rows were normalised with. Flat index ``row * H + head``, with
+``row`` the token's index in its stream's source (``s * B + b`` for ``"sbhd"``, ``b * S + s`` for ``"bshd"``) and the
+streams one after the other, text first: what a consumer of the QKV GEMM output as ``[tokens, H * 3 * D]`` rows (an
+MXFP6 packer prologue) indexes. ``primus_turbo::dit_qk_norm_rope`` keeps its three outputs.
+
 Bias (``bias``, ``txt_bias``): the QKV GEMM runs without it and the kernels add it to every q / k / v value they
 read (``[3*H*D]`` in the source's column order, which needs each head's q | k | v columns adjacent); with
 ``bias_grad`` the backward also returns its gradient, the column sums of d(qkv).
@@ -217,10 +223,15 @@ def _cs_row_stride(cos):
 
 
 # --------------------------------------------------------------------------------------------------- forward
+def _rstd_shape(metas, return_rstd):
+    return (sum(m["n_tok"] for m in metas) * metas[0]["H"],) if return_rstd else (0,)
+
+
 def dit_qk_norm_rope_fwd_impl(
     qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, bias, txt_bias, eps, layout, rope, round_normed, v_copy,
-    txt_seq_len=0,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:  # fmt: skip
+    txt_seq_len=0, return_rstd=False,
+):  # fmt: skip
+    """(q, k, v), or (q, k, v, rstd_q, rstd_k) with ``return_rstd`` (see the module docstring)."""
     txt_qkv, qkv = split_streams(qkv, txt_qkv, txt_seq_len, layout)
     metas, D, S_out, cs_per_batch = check_operands(
         qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, layout, rope, bias, txt_bias
@@ -231,8 +242,11 @@ def dit_qk_norm_rope_fwd_impl(
     q = torch.empty(shape, device=qkv.device, dtype=qkv.dtype)
     k = torch.empty(shape, device=qkv.device, dtype=qkv.dtype)
     v = torch.empty(shape if v_copy else (0,), device=qkv.device, dtype=qkv.dtype)
+    rstd_q = torch.empty(_rstd_shape(metas, return_rstd), device=qkv.device, dtype=torch.float32)
+    rstd_k = torch.empty_like(rstd_q)
+    outs = (q, k, v, rstd_q, rstd_k) if return_rstd else (q, k, v)
     if q.numel() == 0:
-        return q, k, v
+        return outs
     srcs = [qkv] if txt_qkv is None else [txt_qkv, qkv]
     ws = [(w_q, w_k)] if txt_qkv is None else [(w_txt_q, w_txt_k), (w_q, w_k)]
     bs = [bias] if txt_qkv is None else [txt_bias, bias]
@@ -244,14 +258,14 @@ def dit_qk_norm_rope_fwd_impl(
     cm = ".cs" if qkv.is_cuda and is_gfx950() else ""
     dit_qk_norm_rope_fwd_kernel[(p0 + (p1 if nseg == 2 else 0), triton.cdiv(H, _BLOCK_H))](
         srcs[0], srcs[-1], q, k, v, ws[0][0], ws[0][1], ws[-1][0], ws[-1][1], cos, sin,
-        bs[0] if add_bias else qkv, bs[-1] if add_bias else qkv,
+        bs[0] if add_bias else qkv, bs[-1] if add_bias else qkv, rstd_q, rstd_k,
         m0["n_tok"], m0["S"], m1["n_tok"], m1["S"], p0, S_out, eps,
         m0["TS"], m0["HS"], m0["QO"], m0["KO"], m0["VO"], B, _cs_row_stride(cos),
         H=H, D=D, BLOCK_H=_BLOCK_H, TOKENS=_FWD_TOKENS, SB=m0["SB"], NSEG=nseg,
         INTERLEAVED=rope == "interleaved", ROUND=bool(round_normed), V_COPY=bool(v_copy),
-        CS_PER_BATCH=bool(cs_per_batch), ADD_BIAS=add_bias, CM=cm, num_warps=4,
+        CS_PER_BATCH=bool(cs_per_batch), ADD_BIAS=add_bias, CM=cm, RSTD=bool(return_rstd), num_warps=4,
     )  # fmt: skip
-    return q, k, v
+    return outs
 
 
 # --------------------------------------------------------------------------------------------------- backward
@@ -423,6 +437,51 @@ def _(qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, bias, txt_bias, eps, l
     )
     shape = _out_shape(layout, S_out, metas[0]["NB"], metas[0]["H"], D)
     return qkv.new_empty(shape), qkv.new_empty(shape), qkv.new_empty(shape if v_copy else (0,))
+
+
+@torch.library.custom_op("primus_turbo::dit_qk_norm_rope_rstd", mutates_args=(), device_types="cuda")
+def dit_qk_norm_rope_rstd_op(
+    qkv: torch.Tensor,
+    w_q: torch.Tensor,
+    w_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    txt_qkv: Optional[torch.Tensor],
+    w_txt_q: Optional[torch.Tensor],
+    w_txt_k: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    txt_bias: Optional[torch.Tensor],
+    eps: float,
+    layout: str,
+    rope: str,
+    round_normed: bool,
+    v_copy: bool,
+    txt_seq_len: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``dit_qk_norm_rope`` with the norm's per-row inverse RMS: q, k, v, rstd_q, rstd_k. q, k and v are bitwise what
+    ``primus_turbo::dit_qk_norm_rope`` returns (the same kernel; the store is a constexpr branch)."""
+    return dit_qk_norm_rope_fwd_impl(
+        qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, bias, txt_bias, eps, layout, rope, round_normed,
+        v_copy, txt_seq_len, True,
+    )  # fmt: skip
+
+
+@dit_qk_norm_rope_rstd_op.register_fake
+def _(qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, bias, txt_bias, eps, layout, rope, round_normed, v_copy,
+      txt_seq_len):  # fmt: skip
+    txt_qkv, qkv = split_streams(qkv, txt_qkv, txt_seq_len, layout)
+    metas, D, S_out, _ = check_operands(
+        qkv, w_q, w_k, cos, sin, txt_qkv, w_txt_q, w_txt_k, layout, rope, bias, txt_bias
+    )
+    shape = _out_shape(layout, S_out, metas[0]["NB"], metas[0]["H"], D)
+    rstd = _rstd_shape(metas, True)
+    return (
+        qkv.new_empty(shape),
+        qkv.new_empty(shape),
+        qkv.new_empty(shape if v_copy else (0,)),
+        qkv.new_empty(rstd, dtype=torch.float32),
+        qkv.new_empty(rstd, dtype=torch.float32),
+    )
 
 
 @torch.library.custom_op("primus_turbo::dit_qk_norm_rope_backward", mutates_args=(), device_types="cuda")

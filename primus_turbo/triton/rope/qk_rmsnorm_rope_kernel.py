@@ -106,7 +106,7 @@ def _norm_rope_rows_bwd(gsrc, xsrc, dst, rows, valid, j, g_lo, g_hi, cos_lo, cos
 
 @triton.jit
 def qk_rmsnorm_rope_fwd_kernel(
-    QKV, QG, KG, COS, SIN, QO, KO, B, eps,
+    QKV, QG, KG, COS, SIN, QO, KO, VO, B, eps,
     NG: tl.constexpr, NPG: tl.constexpr, NPG_P2: tl.constexpr, D: tl.constexpr, HALF: tl.constexpr,
     GATED: tl.constexpr, HAS_W: tl.constexpr, ROT: tl.constexpr, GP: tl.constexpr,
 ):  # fmt: skip
@@ -131,6 +131,8 @@ def qk_rmsnorm_rope_fwd_kernel(
                         cos_lo, cos_hi, sin_lo, sin_hi, eps, D, HALF, HAS_W, ROT)  # fmt: skip
         _norm_rope_rows(base + KOFF, KO + (sb * NG + g) * D, one, ov, j, kg_lo, kg_hi,
                         cos_lo, cos_hi, sin_lo, sin_hi, eps, D, HALF, HAS_W, ROT)  # fmt: skip
+        d = tl.arange(0, D)
+        tl.store(VO + (sb * NG + g) * D + d, tl.load(base + KOFF + D + d))
 
 
 @triton.jit

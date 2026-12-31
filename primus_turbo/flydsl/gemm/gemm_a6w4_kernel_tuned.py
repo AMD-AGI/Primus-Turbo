@@ -31,6 +31,8 @@ FLUX copy of FlyDSL v0.2.4's kernels/gemm/mxfp4_preshuffle.py, used for the A6W4
 (FLUX_FP4_FPROP_CAST=a6w4) through `gemm_a6w4`. Installed as
 primus_turbo/flydsl/gemm/gemm_a6w4_kernel.py."""
 
+from types import MappingProxyType
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -64,10 +66,10 @@ from primus_turbo.flydsl.utils.gemm_epilogue_helper_main import (
 )
 from primus_turbo.flydsl.utils.gemm_helper import block_mn, run_compiled, xcd_remap_pid
 
-_A_ELEM = {"fp4": Float4E2M1FN, "fp6": Float6E2M3FN, "fp8": Float8E4M3FN}
+_A_ELEM = MappingProxyType({"fp4": Float4E2M1FN, "fp6": Float6E2M3FN, "fp8": Float8E4M3FN})
 MX_BLOCK = 32
 # f8f6f4 operand format codes (the MFMA's cbsz / blgp fields).
-_F8F6F4_FMT = {"fp4": 4, "fp6": 2, "fp8": 0}
+_F8F6F4_FMT = MappingProxyType({"fp4": 4, "fp6": 2, "fp8": 0})
 
 
 def _mfma_scale_agpr(src0, src1, acc, sc0, sc1, os0, os1, fmt0, fmt1, agpr=True):

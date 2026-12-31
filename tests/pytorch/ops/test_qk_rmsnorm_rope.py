@@ -10,6 +10,9 @@ import torch
 from primus_turbo.pytorch.core.backend import BackendType
 from primus_turbo.pytorch.ops.rope import fused_qkv_rmsnorm_rope
 
+# fused_qkv_rmsnorm_rope runs on gfx1250 on its Triton backend (primus_turbo/triton/rope/qk_rmsnorm_rope_kernel.py).
+pytestmark = pytest.mark.gfx1250
+
 _D = 64
 _FLYDSL_ARCHS = ("gfx942", "gfx950")
 
@@ -170,7 +173,7 @@ def test_fused_qkv_rmsnorm_rope_views_and_partial_grads():
     qkv.requires_grad_()
     q, k, v, gate = fused_qkv_rmsnorm_rope(qkv, None, None, freqs, split, eps)
     assert gate.shape == (S, B, NG, NPG * _D) and gate.data_ptr() == qkv.data_ptr() + NPG * _D * 2
-    assert v.data_ptr() == qkv.data_ptr() + (2 * NPG + 1) * _D * 2
+    assert v.is_contiguous() and torch.equal(v, qkv[..., (2 * NPG + 1) * _D :])
     # only q and the gate reach the loss: the k and v columns of d(qkv) are zero
     w = torch.randn(B, S, NG * NPG, _D, device="cuda").bfloat16().transpose(0, 1)  # non-contiguous dq
     ((q.float() * w.float()).sum() + gate.float().sum()).backward()

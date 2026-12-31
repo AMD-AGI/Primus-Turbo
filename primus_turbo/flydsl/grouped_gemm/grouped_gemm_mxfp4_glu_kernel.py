@@ -32,6 +32,7 @@ from primus_turbo.flydsl.grouped_gemm.grouped_gemm_fp8_glu_kernel import GradPro
 from primus_turbo.flydsl.grouped_gemm.grouped_gemm_mxfp4_kernel import (
     _BLOCK,
     _GMXFP4_COMPILE,
+    _GMXFP4_ELGK,
     _PRESHUF_BLK,
     _PRESHUF_FO,
     _compile_grouped_mxfp4_nt_glu,
@@ -53,7 +54,7 @@ from primus_turbo.flydsl.utils.prims import ceildiv
 _GROUPED_GEMM_MXFP4_EPI_GLU_QUANT = Op("grouped_gemm_mxfp4_epi_glu_quant", compile=_GMXFP4_COMPILE)
 _GROUPED_GEMM_MXFP4_EPI_DGLU_QUANT = Op("grouped_gemm_mxfp4_epi_dglu_quant", compile=_GMXFP4_COMPILE)
 
-_WLV, _ELGK = 10, 9  # whole-loop / early-load-gap knobs, as the plain NT entry sets them
+_WLV = 10  # whole-loop knob, as the plain NT entry sets it; the phase barrier drains with _GMXFP4_ELGK
 
 # The dgrad keeps the plain N tiling, so its grad_probs fold has one slice per
 # 256-column block -- see StoreCdSwiGLUQuadCShuffle.
@@ -136,7 +137,7 @@ def _glu_entry(cfg, key, glu, tuned=True):
         xcd,
         gn,
         _WLV,
-        _ELGK,
+        _GMXFP4_ELGK,
         out_fp16,
         k_real=k_real,
         span=span,

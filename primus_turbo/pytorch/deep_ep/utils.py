@@ -18,6 +18,28 @@ import torch.distributed as dist
 from ._compat import EventHandle
 
 
+class DeferredRecvCounts(list):
+    """A worst-case dispatch's (``num_worst_tokens > 0``) received token count per local expert, copied to
+    pinned host memory right behind the notify kernel, with no wait in the dispatch.
+
+    An empty list to code that expects the worst-case dispatch to return no counts (``numel()`` is 0);
+    ``wait()`` blocks only until the notify has run, not the dispatch queued after it.
+    """
+
+    def __init__(self, host_counts: torch.Tensor, ready: torch.cuda.Event) -> None:
+        super().__init__()
+        self._host_counts = host_counts
+        self._ready = ready
+
+    def numel(self) -> int:
+        return 0
+
+    def wait(self) -> list:
+        """The received token count of every local expert (aligned as the dispatch's ``expert_alignment``)."""
+        self._ready.synchronize()
+        return self._host_counts.tolist()
+
+
 class EventOverlap:
     """
     A wrapper class to manage CUDA events, also for better overlapping convenience.

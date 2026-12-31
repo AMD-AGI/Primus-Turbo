@@ -19,8 +19,9 @@ from primus_turbo.pytorch.kernels.attention.attention_flydsl_impl import (
     flash_attn_varlen_flydsl_forward_impl,
 )
 from primus_turbo.pytorch.ops import flash_attn_varlen_func
+from tests.pytorch.ops.attention_helper import pinned_backend_takes
 from tests.pytorch.ref.attention_ref import attention_varlen_forward_pytorch_ref_impl
-from tests.pytorch.test_utils import compute_snr, pinned_backend_takes
+from tests.pytorch.test_utils import compute_snr
 
 
 def _build_cu_seqlens(seqlens: List[int], device: str) -> Tuple[torch.Tensor, int, int]:

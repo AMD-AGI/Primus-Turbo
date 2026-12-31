@@ -213,8 +213,18 @@ private:
                 c_ptr += c_size_t;
             }
 
-            if (len == 0)
+            if (len == 0) {
+                // Forward / dgrad (!transA): b is the per-group weight [group_num, ., .], with a
+                // slice for every group, empty or not. Step past the empty group's slice, or
+                // every later group would run with the previous group's weights. (a and c hold
+                // only the groups' rows, so an empty group has nothing to step past there; for
+                // transA, b is [M, N] rows and c was advanced above.)
+                if (!params.transA) {
+                    b_ptr += get_dim(params.b_shape, -1) * get_dim(params.b_shape, -2) *
+                             hipblaslt_dtype_bytes(params.b_type);
+                }
                 continue;
+            }
 
             // pointers
             gemm_ptrs_[write_idx].a_ptr = a_ptr;

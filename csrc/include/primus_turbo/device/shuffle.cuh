@@ -59,7 +59,7 @@ PRIMUS_TURBO_DEVICE int compute_shuffle_scale_index(int row, int col, int scale_
  *   - Data is stored in (BN=16, BK=32) tiles
  */
 template <typename DType>
-PRIMUS_TURBO_DEVICE int compute_shuffled_index(int row, int col, int K_packed) {
+PRIMUS_TURBO_DEVICE int64_t compute_shuffled_index(int row, int col, int K_packed) {
     static_assert(std::is_same_v<DType, dtype::float4x2_e2m1> ||
                       std::is_same_v<DType, dtype::float8_e4m3> ||
                       std::is_same_v<DType, dtype::float8_e5m2>,
@@ -75,7 +75,7 @@ PRIMUS_TURBO_DEVICE int compute_shuffled_index(int row, int col, int K_packed) {
     int sub_block    = col_in_block >> 4; // Which half: [0:15] or [16:31]
     int k_elem       = col_in_block & 15; // Position within sub-block
 
-    return N_block * (K_packed << 4) + K_block * 512 + sub_block * 256 +
+    return (int64_t) N_block * ((int64_t) K_packed << 4) + K_block * 512 + sub_block * 256 +
            row_in_block * k_elem_stride + k_elem;
 }
 

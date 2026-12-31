@@ -17,7 +17,7 @@ stay the reference. These tests hold the two to the same int32 words:
   on the forward, the per-tile records on dgrad, the expert table on wgrad -- run none of the PyTorch builders and
   return the same bits as with the tables prebuilt by them.
 
-Listed in ``tests/conftest.py``'s ``_GFX1250_ENABLED_TESTS``, without which it never runs on gfx1250.
+It runs on gfx1250 because its name carries the ``gfx1250`` tag (``tests/conftest.py``); without it, it would be skipped there.
 """
 
 import itertools

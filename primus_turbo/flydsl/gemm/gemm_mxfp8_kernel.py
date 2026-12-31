@@ -56,6 +56,7 @@ from primus_turbo.flydsl.utils.gemm_helper import (
 )
 from primus_turbo.flydsl.utils.prims import _lds_barrier, ceildiv
 from primus_turbo.flydsl.utils import buffer_ops
+from primus_turbo.flydsl.utils.launch_cache import run_launcher
 from primus_turbo.flydsl.autotune import Compile, NoWorkingConfig, Op, Race, Refine
 from primus_turbo.flydsl.autotune.engine import Entry
 from primus_turbo.flydsl.autotune.policies import Point, Synthetic
@@ -69,6 +70,26 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 # isort: on
+
+# RegAllocGreedy's ForceGlobal heuristic (Size / InstrDist > 2 * numAllocatableRegs) fires on the
+# MFMA accumulators of the MXFP8 K-loops when SlotIndex spans are inflated by the dead indexes the
+# two-address and register-coalescer passes leave behind: FlyDSL 0.5.5's LLVM (e2ce52c8) predates
+# the AMDGPU SlotIndexes compaction (llvm/llvm-project#224031, #235806). The accumulators then stop
+# reusing their registers in place, hit the 256-VGPR cap and spill inside the K-loop (19-44 VGPRs).
+# Reversing the local assignment order avoids that path (0 spills, bitwise-identical results).
+# Remove once the bundled LLVM has #235806 and the kernels compile without spills without it.
+MX_REGALLOC_LLVM_OPTIONS = {"greedy-reverse-local-assignment": True}
+
+
+def with_mx_regalloc_options(launch):
+    """``launch`` (a ``@flyc.jit`` launcher) with ``MX_REGALLOC_LLVM_OPTIONS`` merged into its
+    ``compile_hints["llvm_options"]``, keeping any options already set there."""
+    launch.compile_hints["llvm_options"] = {
+        **launch.compile_hints.get("llvm_options", {}),
+        **MX_REGALLOC_LLVM_OPTIONS,
+    }
+    return launch
+
 
 # E8M0 scales per preshuffled dword: unpacked, a dword carries one K-iteration's byte.
 _MX_SCALE_PACK = 4
@@ -614,10 +635,6 @@ _PRESHUF_BLK = 256  # preshuffle kernel block size (matches build_preshuffle_ab_
 
 # (K, bm, gm, xcd, gn, cbsz, blgp, out_fp16, beta1) -> launch_mxfp8_fused (preshuffle+gemm jit)
 _MXFP8_FUSED_CACHE: dict = {}
-# (M, N, K128, device, stream) -> (a_sp, b_sp, a_blocks, a_ngrp, b_ngrp). The preshuffle writes
-# a_sp/b_sp and the gemm reads them in stream order, so same-stream reuse is safe.
-_MXFP8_WS_CACHE: dict = {}
-_MXFP8_SPLIT_WS_CACHE: dict = {}  # (tail, k_split, device, stream, dtype) -> bf16 partial workspace
 
 # NT tile candidates (BLOCK_M, GROUP_M, num_xcd); BLOCK_N fixed 256. BLOCK_M stays 256: the
 # A-scale preshuffle layout is bm-dependent and built once per launch, so autotune only sweeps
@@ -760,7 +777,7 @@ def _compile_mxfp8_fused(
                 grid=(tail * (bm // _FOLD_ROWS), 1, 1), block=(_FOLD_BLK, 1, 1), stream=stream
             )
 
-    return launch_mxfp8_fused
+    return with_mx_regalloc_options(launch_mxfp8_fused)
 
 
 def _get_mxfp8_fused_launch(
@@ -800,34 +817,26 @@ def _get_mxfp8_fused_launch(
     return launch
 
 
-def _get_mx_workspace(M, N, K128, device, stream):
-    """Caller-owned flat int32 scale workspace (a_sp/b_sp) + the preshuffle launch dims, cached
-    by (M, N, K128, device, stream). A has cdiv(M,64) groups, B cdiv(N,256)*4; a partial last A
-    group covers general M (the preshuffle zeroes its OOB rows and StoreC drops them)."""
-    key = (M, N, K128, device, stream)
-    e = _MXFP8_WS_CACHE.get(key)
-    if e is None:
-        a_ngrp = ceildiv(M, 64)
-        b_ngrp = ((N + 255) // 256) * 4
-        a_blocks = a_ngrp * ceildiv(K128, _PRESHUF_KT)
-        k128p = ceildiv(K128, _MX_SCALE_PACK)  # one dword per PACK K-groups
-        a_sp = torch.empty(a_ngrp * k128p * 256, dtype=torch.int32, device=device)
-        b_sp = torch.empty(b_ngrp * k128p * 256, dtype=torch.int32, device=device)
-        e = (a_sp, b_sp, a_blocks, a_ngrp, b_ngrp)
-        _MXFP8_WS_CACHE[key] = e
-    return e
+# The workspaces below are allocated per call from the caching allocator, not cached at module level: their
+# contents are rewritten every call, and a module-level cache would keep tensors alive that CUDA graph trees
+# (torch.compile mode="reduce-overhead") allocate in a graph's private pool, which torch refuses.
+def _get_mx_workspace(M, N, K128, device):
+    """Flat int32 scale workspace (a_sp/b_sp) + the preshuffle launch dims. A has cdiv(M,64) groups, B
+    cdiv(N,256)*4; a partial last A group covers general M (the preshuffle zeroes its OOB rows and StoreC drops
+    them). The preshuffle writes a_sp/b_sp and the gemm reads them in stream order."""
+    a_ngrp = ceildiv(M, 64)
+    b_ngrp = ((N + 255) // 256) * 4
+    a_blocks = a_ngrp * ceildiv(K128, _PRESHUF_KT)
+    k128p = ceildiv(K128, _MX_SCALE_PACK)  # one dword per PACK K-groups
+    a_sp = torch.empty(a_ngrp * k128p * 256, dtype=torch.int32, device=device)
+    b_sp = torch.empty(b_ngrp * k128p * 256, dtype=torch.int32, device=device)
+    return a_sp, b_sp, a_blocks, a_ngrp, b_ngrp
 
 
-def _get_mx_split_ws(tail, k_split, device, stream, out_dtype):
-    """Caller-owned split-K partial workspace: [k_split, tail, BLOCK_M, BLOCK_N] out_dtype
-    (k_split*tail == NCU, so one round's worth of tile blocks). Written by the tail arm and
-    read by the fold in stream order, same reuse rule as the scale workspace."""
-    key = (tail, k_split, device, stream, out_dtype)
-    ws = _MXFP8_SPLIT_WS_CACHE.get(key)
-    if ws is None:
-        ws = torch.empty(k_split * tail * _BLOCK_M * _BLOCK_N, dtype=out_dtype, device=device)
-        _MXFP8_SPLIT_WS_CACHE[key] = ws
-    return ws
+def _get_mx_split_ws(tail, k_split, device, out_dtype):
+    """Split-K partial workspace: [k_split, tail, BLOCK_M, BLOCK_N] out_dtype (k_split*tail == NCU, so one
+    round's worth of tile blocks). Written by the split-K tail launch and read by the fold in stream order."""
+    return torch.empty(k_split * tail * _BLOCK_M * _BLOCK_N, dtype=out_dtype, device=device)
 
 
 # Every step holds its candidates to reproducible output: several configs the race can reach
@@ -946,7 +955,7 @@ def _pick_mxfp8(key, out, args_for, M, N, K, out_dtype, cbsz, blgp):
     def build(cfg):
         e = _mxfp8_entry(M, N, K, cfg, out_dtype, cbsz, blgp, False)
         args = args_for(e, scratch["out"])
-        return lambda: e.raw(*args)
+        return lambda: run_launcher(e.raw, *args)
 
     def pick(k, space):
         return _GEMM_MXFP8.pick(k, space, probe=Synthetic(probe), build=build)
@@ -1011,11 +1020,11 @@ def gemm_mxfp8_flydsl_kernel(
     a8 = a.contiguous().view(torch.int8)
     b8 = b.contiguous().view(torch.int8)
     stream = torch.cuda.current_stream()
-    a_sp, b_sp, a_blocks, a_ngrp, b_ngrp = _get_mx_workspace(M, N, K128, a.device, stream)
+    a_sp, b_sp, a_blocks, a_ngrp, b_ngrp = _get_mx_workspace(M, N, K128, a.device)
 
     def args_for(entry, c):
         ks, head, tail = entry.extra
-        ws = _get_mx_split_ws(tail, ks, c.device, stream, out_dtype) if ks > 1 else c
+        ws = _get_mx_split_ws(tail, ks, c.device, out_dtype) if ks > 1 else c
         return (a8, b8, c, a_raw, b_raw, a_sp, b_sp, ws, M, N, a_blocks, a_ngrp, b_ngrp, head, tail, stream)
 
     # The arm knobs are in the key: a config is only timed on the arm it runs.

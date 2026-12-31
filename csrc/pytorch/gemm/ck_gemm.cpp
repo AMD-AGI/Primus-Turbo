@@ -63,10 +63,14 @@ at::Tensor ck_gemm_fp8(at::Tensor &a, at::Tensor &b, at::Tensor &a_scales, at::T
                            "For BLOCKWISE granularity, k must be a multiple of 128, got k=", k);
         PRIMUS_TURBO_CHECK(n % 128 == 0,
                            "For BLOCKWISE granularity, n must be a multiple of 128, got n=", n);
-        PRIMUS_TURBO_CHECK(k >= 128, "For BLOCKWISE granularity, k must be at least 128");
     }
 
     if (granularity == "BLOCKWISE") {
+        // The ABQuant CompV3 pipeline, built with its default HasHotLoop / TailNum variant,
+        // computes at least two K tiles of 128: with a single K tile the second one is out of
+        // range and the result is wrong.
+        PRIMUS_TURBO_CHECK(k > 128,
+                           "For BLOCKWISE granularity, k must be greater than 128, got k=", k);
         a_scales = transA ? a_scales.transpose(-1, -2) : a_scales;
         b_scales = !transB ? b_scales.transpose(-1, -2) : b_scales;
     }

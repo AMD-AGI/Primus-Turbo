@@ -50,13 +50,15 @@ from tests.pytorch.ops.test_mega_mxfp8_gfx1250 import (  # noqa: E402
 )
 
 SWIGLU = GLUActivation.swiglu()
+SWIGLUOAI = GLUActivation.swigluoai()  # MiniMax-M3's activation
 
 
 class FusedMegaMoEMXFP8Gfx1250EPTest(MultiProcContinuousTest):
     timeout = timedelta(seconds=900)
 
+    # newer torch's MultiProcContinuousTest passes the device type, older torch passes nothing
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device_type: str | None = None) -> str:
         return "nccl"
 
     @property
@@ -146,6 +148,25 @@ class FusedMegaMoEMXFP8Gfx1250EPTest(MultiProcContinuousTest):
         # DeepSeek-V3's expert shape with its EP8 expert count per rank; the wgrads into main_grad too
         self._check(1024, 7168, 2048, 32, 8, calls=3)
         self._check(1024, 7168, 2048, 32, 8, fuse=True, calls=1)
+
+    @skip_if_lt_x_gpu(2)
+    def test_minimax_m3_swigluoai(self):
+        # MiniMax-M3's expert shape and activation with its EP4 expert count per rank: the ops against the fp32
+        # reference, the wgrads into main_grad too, and the per-row stages bit for bit on every rank
+        self._check(1024, 6144, 3072, 32, 4, activation=SWIGLUOAI, calls=2)
+        self._check(1024, 6144, 3072, 32, 4, activation=SWIGLUOAI, fuse=True, calls=1)
+        poison_mega_heap()
+        check_stages(
+            dist.group.WORLD,
+            1024,
+            6144,
+            3072,
+            32 * self.world_size,
+            4,
+            seed=20,
+            skew=True,
+            activation=SWIGLUOAI,
+        )
 
     @skip_if_lt_x_gpu(2)
     def test_ragged_skewed_late_rank(self):

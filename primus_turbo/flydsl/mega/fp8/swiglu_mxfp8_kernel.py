@@ -59,6 +59,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.rocdl import cvt_pk_bf8_f32, cvt_pk_fp8_f32
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.flydsl.deep_ep.launch_cache import run_jit
 from primus_turbo.flydsl.mega.fp8.gemm_helper import make_row_band_resource, run_compiled
 from primus_turbo.flydsl.mega.fp8.quant import (
     MXFP8_BLOCK,
@@ -77,6 +78,7 @@ from primus_turbo.flydsl.utils.buffer_ops import (
 from primus_turbo.flydsl.utils.glu_activation import (
     GLUActivation,
     activation_constexpr,
+    clamp_only,
 )
 from primus_turbo.flydsl.utils.prims import ceildiv
 
@@ -134,7 +136,7 @@ def _compile_swiglu_mxfp8(
     ``with_bias`` adds the experts' fc1 bias ``BIAS [E_local, 2I]`` to the fc1 output before the
     clamp; row r takes expert ``TILE_TO_EXPERT[r // 256]``'s."""
     assert I % MXFP8_VEC == 0 and I % MXFP8_BLOCK == 0
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp = clamp_only(act, "the MXFP8 swiglu kernel")
     two_I = 2 * I
     n_blk = I // MXFP8_BLOCK
     K128 = I // 128
@@ -367,7 +369,7 @@ def _compile_swiglu_bwd_rowcol_dual(
     """``with_bias``: the forward added ``BIAS [E_local, 2I]`` (expert ``BLK2GRP[pmb]`` for a 32-row
     block) to ``L1``, so it is added here again, and each block's column sums of the gradient it
     produces, which the bias gradient is the per-expert sum of, go to ``BIAS_PART [n_pblk, 2I]``."""
-    alpha, glu_offset, gate_lo, gate_hi, up_clamp = act
+    alpha, glu_offset, gate_lo, gate_hi, up_clamp = clamp_only(act, "the MXFP8 swiglu backward kernel")
     F = 2 * I
     assert I % BT == 0 and BT % MXFP8_BLOCK == 0
     assert BT % _WARP == 0
@@ -847,7 +849,8 @@ def swiglu_bwd_rowcol_dual_quant_mxfp8_flydsl(
     g_part = torch.zeros((n_part, P), dtype=torch.float32, device=l1.device)
     grad_gate = torch.empty((P,), dtype=torch.float32, device=l1.device)
 
-    launch(
+    run_jit(
+        launch,
         l1,
         dact,
         scale,
@@ -870,5 +873,7 @@ def swiglu_bwd_rowcol_dual_quant_mxfp8_flydsl(
         stream=fx.Stream(None),  # default stream, unchanged
     )
     # default stream, unchanged
-    _compile_gate_partial_reduce(n_part)(grad_gate, g_part, P, ceildiv(P, 256), stream=fx.Stream(None))
+    run_jit(
+        _compile_gate_partial_reduce(n_part), grad_gate, g_part, P, ceildiv(P, 256), stream=fx.Stream(None)
+    )
     return q_row, a_sp, q_col, s_col, grad_gate, act_w

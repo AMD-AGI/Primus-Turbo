@@ -37,11 +37,39 @@ def _lb_group_lens(group_lens: torch.Tensor, total: int) -> torch.Tensor:
     return out
 
 
+# Offsets made here carry an empty memo of the FlyDSL kernels' tile tables under this attribute
+# (flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py: _m_tile_tables): nothing writes them after.
+M_TILES_MEMO = "_flydsl_m_tiles"
+_SHARED_OFFS = "_turbo_shared_group_offs"
+
+
+@contextlib.contextmanager
+def shared_group_offs(group_lens: torch.Tensor):
+    """Inside the block, :func:`group_offs_from_lens` of ``group_lens`` runs once and the grouped GEMMs over it
+    share the offsets and their tile tables (an expert MLP's fc1 and fc2, forward and dgrad). ``group_lens`` must
+    not be written inside the block other than by torch ops (which bump its version)."""
+    if not isinstance(group_lens, torch.Tensor) or hasattr(group_lens, _SHARED_OFFS):
+        yield
+        return
+    setattr(group_lens, _SHARED_OFFS, [])
+    try:
+        yield
+    finally:
+        delattr(group_lens, _SHARED_OFFS)
+
+
 def group_offs_from_lens(group_lens: torch.Tensor) -> torch.Tensor:
     """Compute prefix-sum offsets from group lengths."""
     assert group_lens.is_cuda, "group_lens must be on CUDA"
 
+    shared = getattr(group_lens, _SHARED_OFFS, None)
+    if shared and shared[0][0] == group_lens._version:
+        return shared[0][1]
     group_offs = torch.ops.primus_turbo_cpp_extension.grouped_gemm_compute_offs(group_lens)
+    if not torch.compiler.is_compiling():
+        setattr(group_offs, M_TILES_MEMO, {})
+        if shared is not None:
+            shared[:] = [(group_lens._version, group_offs)]
 
     return group_offs
 

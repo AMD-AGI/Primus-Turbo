@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Dict, Hashable, List, Optional, Tuple, Type
+from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple, Type, Union
 
 import torch
 
@@ -46,12 +46,14 @@ __all__ = [
 
 class PrecisionType(Enum):
     FP4 = auto()
+    FP6 = auto()
     FP8 = auto()
     BF16_FP16_FP32 = auto()
 
 
 _PRECISION_TYPE_MAPPING = {
     "FP4": PrecisionType.FP4,
+    "FP6": PrecisionType.FP6,
     "FP8": PrecisionType.FP8,
     "BF16": PrecisionType.BF16_FP16_FP32,
     "FP16": PrecisionType.BF16_FP16_FP32,
@@ -76,6 +78,13 @@ class BackendType(Enum):
     # launch (see is_gfx950()/hipkittens_attn_supported_impl).
     HIPKITTENS = auto()
     GLUON = auto()
+    # Appended, not inserted: ``BackendType.value`` travels as an int through the custom ops' ``default_backend``
+    # arguments, so the values of the members above must not change.
+    # FlyDSL kernels whose hot loop is one generated inline-asm block (see flydsl/utils/asm_block.py), gfx950. Opt-in:
+    # an op that registers one keeps its native FLYDSL kernel as the default, so the pair can be raced, pinned or
+    # fallen back to per op (where the two are bit-identical; an op whose FLYDSL entry only matches within tolerance
+    # never races them). Accepted wherever a backend name is: "flydsl_hybrid".
+    FLYDSL_HYBRID = auto()
 
 
 @dataclass
@@ -128,6 +137,9 @@ class GlobalBackendManager:
 
         Precision types are defined in the _PRECISION_TYPE_MAPPING. Any backend
         slot also accepts "autotune" to auto-tune that precision alone.
+
+        Format 1 and "other" cover every precision of the mapping, FP6 included: a backend the FP6 dispatchers do
+        not register (e.g. HIPBLASLT) pins MXFP6 to it, and the MXFP6 ops then raise. Name the precisions to pin.
         """
         if env_value in cls._env_cache:
             return cls._env_cache[env_value]
@@ -136,7 +148,7 @@ class GlobalBackendManager:
 
         # Parse format 2 & 3
         env_lower = env_value.lower()
-        if any(key_word in env_lower for key_word in ("fp4", "fp8", "bf16", "fp16", "fp32", "other")):
+        if any(key_word in env_lower for key_word in ("fp4", "fp6", "fp8", "bf16", "fp16", "fp32", "other")):
             precision_backend_pairs = env_value.split(",")
             other_precision_backend = None
             for pair in precision_backend_pairs:
@@ -539,8 +551,13 @@ _dispatch_atexit_registered = False
 
 
 def _record_dispatch(
-    dispatcher: Type["AutoKernelDispatcher"], backend: BackendType, source: DispatchSource, kwargs: dict
+    dispatcher: Type["AutoKernelDispatcher"],
+    backend: BackendType,
+    source: DispatchSource,
+    kwargs: Union[dict, Callable[[], dict]],
 ) -> None:
+    # ``kwargs`` may be a zero-argument callable: it is only called when the by-shape report is on, so a caller's own
+    # fast path does not build a dict per call for a report nobody asked for.
     # Same reason as _on_fallback: nothing host-side should be traced into the graph.
     if torch.compiler.is_compiling():
         return
@@ -552,7 +569,7 @@ def _record_dispatch(
         return
     _register_dispatch_atexit()
     try:
-        shape = dispatcher.make_key(**kwargs)
+        shape = dispatcher.make_key(**(kwargs() if callable(kwargs) else kwargs))
     except Exception:  # noqa: BLE001 -- a diagnostic must never fail the op it describes
         shape = None
     shape_key = (dispatcher, shape, backend_name, source_name)
@@ -691,6 +708,16 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         return start.elapsed_time(end) / cls._profile_iters
 
     @classmethod
+    def _tune_candidates(cls, **kwargs) -> List[Type[KernelBackend]]:
+        """The backends ``tune`` times for these arguments: the registered ones with ``autotune`` on that can handle
+        them. A dispatcher overrides this where a backend joins the race only for some calls."""
+        return [
+            entry.impl
+            for entry in cls._backends.values()
+            if entry.autotune and entry.impl.can_handle(**kwargs)
+        ]
+
+    @classmethod
     def tune(cls, **kwargs) -> Optional[Type[KernelBackend]]:
         """Profile all compatible backends and cache the fastest one."""
         key = cls.make_key(**kwargs)
@@ -715,11 +742,7 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
             finally:
                 torch.cuda.synchronize()
 
-        cands = [
-            entry.impl
-            for entry in cls._backends.values()
-            if entry.autotune and entry.impl.can_handle(**kwargs)
-        ]
+        cands = cls._tune_candidates(**kwargs)
         if not cands:
             return None
 
@@ -805,6 +828,16 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         )
 
     @classmethod
+    def record_pick(
+        cls, backend: BackendType, source: DispatchSource, kwargs: Union[dict, Callable[[], dict]]
+    ) -> None:
+        """Record a pick that a caller made without going through ``dispatch`` (an op's own fast path for the
+        default backend), as ``dispatch`` would: the same counters and by-shape report. ``kwargs`` is what ``dispatch``
+        would have received (or a zero-argument callable returning it: only called when the by-shape report is on).
+        The caller must only do this for a pick ``dispatch`` itself would make."""
+        _record_dispatch(cls, backend, source, kwargs)
+
+    @classmethod
     def _enum_for_impl(cls, impl: Type[KernelBackend]) -> Optional[BackendType]:
         """Reverse-lookup the BackendType enum for a registered backend impl class."""
         for backend_enum, entry in cls._backends.items():
@@ -814,7 +847,13 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
 
     @classmethod
     def resolve(
-        cls, default_backend_enum: BackendType, user_backend_enum: Optional[BackendType] = None, **kwargs
+        cls,
+        default_backend_enum: BackendType,
+        user_backend_enum: Optional[BackendType] = None,
+        *,
+        auto_tune: bool = False,
+        record: bool = True,
+        **kwargs,
     ) -> BackendType:
         """Select (but do not execute) the backend enum for the given inputs.
 
@@ -823,6 +862,12 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
         passes (e.g. an autograd forward/backward pair) can pin the *same*
         backend for every pass by resolving once and threading the enum through.
         The choice is recorded in ``dispatch_report()`` as if it had been dispatched.
+
+        ``auto_tune``: a per-op autotune request (``BackendChoice.auto_tune`` of the op's setting), on top of the
+        process-wide switch, as in ``dispatch``. ``record=False`` leaves the choice out of ``dispatch_report()``: for
+        a caller that only plans (it picks an operand layout from the answer, before the operands exist) and whose
+        calls to ``dispatch`` are then the ones the report should count. The warned fallback and
+        ``PRIMUS_TURBO_STRICT_DISPATCH`` apply either way.
         """
         # 1. User specified backend (env or code) - highest priority
         if user_backend_enum is not None:
@@ -836,29 +881,33 @@ class AutoKernelDispatcher(ABC):  # noqa: B024
                     f"User specified backend {user_backend_enum.name} cannot handle the given inputs: {_format_kwargs(kwargs)}. "
                     f"Please check input constraints or choose a different backend."
                 )
-            _record_dispatch(cls, user_backend_enum, DispatchSource.USER, kwargs)
+            if record:
+                _record_dispatch(cls, user_backend_enum, DispatchSource.USER, kwargs)
             return user_backend_enum
 
         # 2. Auto tune
         # NOTE: Skip autotune during cuda graph capture.
-        if GlobalBackendManager.auto_tune_enabled() and not cls._is_graph_capturing():
+        if (auto_tune or GlobalBackendManager.auto_tune_enabled()) and not cls._is_graph_capturing():
             backend_cls = cls.tune(**kwargs)
             tuned_enum = cls._enum_for_impl(backend_cls) if backend_cls is not None else None
             if tuned_enum is not None:
-                _record_dispatch(cls, tuned_enum, DispatchSource.AUTOTUNE, kwargs)
+                if record:
+                    _record_dispatch(cls, tuned_enum, DispatchSource.AUTOTUNE, kwargs)
                 return tuned_enum
 
         # 3. Default backend
         default_entry = cls._backends.get(default_backend_enum)
         if default_entry is not None and default_entry.impl.can_handle(**kwargs):
-            _record_dispatch(cls, default_backend_enum, DispatchSource.DEFAULT, kwargs)
+            if record:
+                _record_dispatch(cls, default_backend_enum, DispatchSource.DEFAULT, kwargs)
             return default_backend_enum
 
         # 4. Fallback: try all backends
         for fallback_backend_enum, fallback_backend_entry in cls._backends.items():
             if fallback_backend_entry.impl.can_handle(**kwargs):
                 _on_fallback(cls.__name__, default_backend_enum, fallback_backend_enum, kwargs)
-                _record_dispatch(cls, fallback_backend_enum, DispatchSource.FALLBACK, kwargs)
+                if record:
+                    _record_dispatch(cls, fallback_backend_enum, DispatchSource.FALLBACK, kwargs)
                 return fallback_backend_enum
 
         raise ValueError(

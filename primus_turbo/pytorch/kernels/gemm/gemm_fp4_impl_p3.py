@@ -10,7 +10,6 @@ import torch
 
 _torch_custom_op_wrapper = torch.library.custom_op
 
-from primus_turbo.common.aiter_utils import get_aiter
 from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel import gemm_mxfp4_flydsl_kernel
 from primus_turbo.pytorch.core.backend import (
     AutoKernelDispatcher,
@@ -24,6 +23,10 @@ from primus_turbo.pytorch.core.backend import (
 )
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity, float4_e2m1fn_x2
 from primus_turbo.pytorch.core.utils import is_gfx942, is_gfx950
+from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl_stock import (
+    aiter_gemm_a4w4,
+    fp4_gemm_out_fits,
+)
 
 
 def ceil_div(a, b):
@@ -99,6 +102,8 @@ class GEMMFP4HipBLASLtBackend(KernelBackend):
         # reject rather than silently drop the bias, so dispatch falls through instead.
         supported &= kwargs.get("bias") is None
         supported &= not is_gfx942()
+        written_dtype = out.dtype if inplace_add_to_out and out is not None else out_dtype
+        supported &= fp4_gemm_out_fits(a, b, written_dtype)  # see FP4_GEMM_MAX_OUT_BYTES
         # check ScalingGranularity
         supported &= granularity in GEMMFP4HipBLASLtBackend.SUPPORTED_GRANULARITIES
         # check dtype
@@ -193,6 +198,7 @@ class GEMMFP4AITERBackend(KernelBackend):
         supported &= kwargs.get("bias") is None
         # TODO(ruibin): add gfx1250 support for aiter backend.
         supported &= is_gfx950()
+        supported &= fp4_gemm_out_fits(a, b, out_dtype)  # see FP4_GEMM_MAX_OUT_BYTES
         # check ScalingGranularity
         supported &= granularity in GEMMFP4AITERBackend.SUPPORTED_GRANULARITIES
         # check dtype
@@ -220,21 +226,24 @@ class GEMMFP4AITERBackend(KernelBackend):
         trans_c: bool,
         granularity: ScalingGranularity,
         preshuffled: bool = False,
+        **kwargs,
     ):
+        # gemm_fp4_impl builds the dispatcher kwargs (bias=None always; packed scales only when both are
+        # present) and passes all of them to every backend; this backend uses neither, as the stock one.
+        # can_handle rejects a non-None bias, so dropping it here is safe.
+        assert kwargs.get("bias") is None
         if preshuffled:
             # Fast path: caller guarantees a_scale_inv, b_scale_inv, and b
             # were already produced in the AITER 16x16-tile layout (e.g. via
             # quantize_mxfp4{,_dual}(shuffle_scale=True, shuffle_out=True)).
             # Skip the 3 standalone shuffle kernel launches.
-            return get_aiter().gemm_a4w4(a, b, a_scale_inv, b_scale_inv, dtype=out_dtype, bpreshuffle=True)
+            return aiter_gemm_a4w4(a, b, a_scale_inv, b_scale_inv, out_dtype)
 
         # NOTE: AITER FP4 GEMM requires shuffled scale and B
         a_scale_inv_shuffled = torch.ops.primus_turbo_cpp_extension.shuffle_scale(a_scale_inv, [16, 16])
         b_scale_inv_shuffled = torch.ops.primus_turbo_cpp_extension.shuffle_scale(b_scale_inv, [16, 16])
         b_shuffled = torch.ops.primus_turbo_cpp_extension.shuffle_weight(b, [16, 16])
-        return get_aiter().gemm_a4w4(
-            a, b_shuffled, a_scale_inv_shuffled, b_scale_inv_shuffled, dtype=out_dtype, bpreshuffle=True
-        )
+        return aiter_gemm_a4w4(a, b_shuffled, a_scale_inv_shuffled, b_scale_inv_shuffled, out_dtype)
 
 
 class GEMMFP4FlyDSLBackend(KernelBackend):
@@ -424,7 +433,9 @@ def gemm_fp4_impl(
     bias: Optional[torch.Tensor] = None,
     a_scale_packed: Optional[torch.Tensor] = None,
     b_scale_packed: Optional[torch.Tensor] = None,
+    allow_narrow_n_tile: bool = True,
 ) -> torch.Tensor:
+    del allow_narrow_n_tile  # the P3 kernel has no narrow-tile choice
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
     user_backend_choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
     granularity_enum = ScalingGranularity(granularity)
@@ -463,7 +474,9 @@ def gemm_fp4_impl_meta(
     bias: Optional[torch.Tensor] = None,
     a_scale_packed: Optional[torch.Tensor] = None,
     b_scale_packed: Optional[torch.Tensor] = None,
+    allow_narrow_n_tile: bool = True,
 ) -> torch.Tensor:
+    del allow_narrow_n_tile  # the P3 kernel has no narrow-tile choice
     m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
     if trans_c:
         m, n = n, m
@@ -484,12 +497,14 @@ def gemm_fp4_accum_impl(
     out: torch.Tensor,
     default_backend: int,
     preshuffled: bool = False,
+    allow_narrow_n_tile: bool = True,
 ) -> None:
     """Dense FP4 GEMM that accumulates into ``out`` instead of returning.
 
     Computes ``out += op(A) @ op(B)``, folding the accumulation into the GEMM
     epilogue (beta=1)
     """
+    del allow_narrow_n_tile  # the P3 kernel has no narrow-tile choice
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
     user_backend_choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
     granularity_enum = ScalingGranularity(granularity)
@@ -534,7 +549,9 @@ def gemm_fp4_accum_impl_meta(
     out: torch.Tensor,
     default_backend: int,
     preshuffled: bool = False,
+    allow_narrow_n_tile: bool = True,
 ) -> None:
+    del allow_narrow_n_tile  # the P3 kernel has no narrow-tile choice
     m, n, _ = get_gemm_logical_shape(a, b, trans_a, trans_b)
     if trans_c:
         m, n = n, m
@@ -557,15 +574,17 @@ def _gemm_fp4_impl_eager(
     bias: Optional[torch.Tensor] = None,
     a_scale_packed: Optional[torch.Tensor] = None,
     b_scale_packed: Optional[torch.Tensor] = None,
+    allow_narrow_n_tile: bool = True,
 ) -> torch.Tensor:
     """Host-dispatch body: same kwargs as gemm_fp4_impl, no torch.library wrapper.
 
-    Turbo 0.2.0 dispatcher takes BackendType, not BackendChoice. Optional
-    preshuffled is accepted and ignored (dest Linear does not preshuffle).
+    ``preshuffled`` is forwarded to the dispatcher exactly like the custom-op path. Only the AITER backend
+    shuffles raw inputs itself and so would shuffle preshuffled ones twice; hipBLASLt and FlyDSL would read
+    shuffled data as raw, so their ``can_handle`` rejects ``preshuffled=True``.
     """
-    del preshuffled
-    default_backend_enum = BackendType(default_backend)
-    user_backend_enum = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
+    del allow_narrow_n_tile  # the P3 kernel has no narrow-tile choice
+    default_backend_choice = BackendChoice(backend=BackendType(default_backend))
+    user_backend_choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP4)
     granularity_enum = ScalingGranularity(granularity)
     kwargs = dict(
         a=a,
@@ -577,10 +596,11 @@ def _gemm_fp4_impl_eager(
         trans_b=trans_b,
         trans_c=trans_c,
         granularity=granularity_enum,
+        preshuffled=preshuffled,
         bias=bias,
     )
     _add_packed_scales(kwargs, a_scale_packed, b_scale_packed)
-    return GEMMFP4KernelDispatcher.dispatch(default_backend_enum, user_backend_enum, **kwargs)
+    return GEMMFP4KernelDispatcher.dispatch(default_backend_choice, user_backend_choice, **kwargs)
 
 
 import os as _os_fp4_dispatch
@@ -608,10 +628,10 @@ if (
         bias: Optional[torch.Tensor] = None,
         a_scale_packed: Optional[torch.Tensor] = None,
         b_scale_packed: Optional[torch.Tensor] = None,
+        allow_narrow_n_tile: bool = True,
     ) -> torch.Tensor:
+        del allow_narrow_n_tile  # the P3 kernel has no narrow-tile choice
         if torch.compiler.is_compiling():
-            # NOTE: preshuffled is intentionally not forwarded here either (pre-existing
-            # behaviour, unrelated to bias) -- only bias is newly threaded through.
             return _gemm_fp4_impl_custom_op(
                 a,
                 a_scale_inv,
@@ -623,6 +643,7 @@ if (
                 trans_c,
                 granularity,
                 default_backend,
+                preshuffled=preshuffled,
                 bias=bias,
                 a_scale_packed=a_scale_packed,
                 b_scale_packed=b_scale_packed,

@@ -7,11 +7,14 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import ctypes
+import functools
 import os
 import unittest
 from typing import Optional
 from unittest import mock
 
+import pytest
 import torch
 import torch.distributed as dist
 from torch.testing._internal.common_distributed import (
@@ -26,12 +29,19 @@ from torch.testing._internal.common_utils import (
 )
 
 import primus_turbo.flydsl.deep_ep.arch as flydsl_arch
+import primus_turbo.flydsl.deep_ep.sdma as sdma_device
 import primus_turbo.pytorch as pt
 import primus_turbo.pytorch.deep_ep._compat as deep_ep_compat
 import primus_turbo.pytorch.deep_ep.buffer as deep_ep_buffer
 import primus_turbo.pytorch.deep_ep.flydsl_intranode as flydsl_intranode
+import primus_turbo.pytorch.deep_ep.v2_sdma as v2_sdma
 from primus_turbo.flydsl.deep_ep.common import IS_GFX1250
-from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import combine_v2_layout, dispatch_v2_layout
+from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
+    MAX_EPOCH,
+    combine_v2_layout,
+    dispatch_v2_layout,
+)
+from primus_turbo.pytorch.deep_ep.utils import DeferredRecvCounts
 from primus_turbo.pytorch.kernels.moe.moe_dispatch_combine_impl import (
     _get_backend_instance,
     _resolve_backend_name,
@@ -43,10 +53,35 @@ from tests.pytorch.ref.deep_ep_ref import (
     tune_and_verify_intranode,
 )
 
+# FlyDSL intranode DeepEP (primus_turbo/flydsl/deep_ep) runs on gfx1250; the C++ DeepEP is not loaded there.
+pytestmark = pytest.mark.gfx1250
+
+# every launch of the tests checks that the runtime's launch key stands for one compile
+flydsl_intranode.FlyDSLIntranodeRuntime.verify_launch_keys = True
+
 # gfx1250 runs v2 and, for the tests, the FlyDSL port of v1 (the C++ DeepEP is not loaded there);
 # every other GPU runs the C++ v1
 GFX1250_VERSIONS = ["v1", "v2"]
 VERSIONS = GFX1250_VERSIONS if IS_GFX1250 else ["v1"]
+
+
+@functools.lru_cache(maxsize=None)
+def _hip():
+    """The HIP runtime torch has loaded."""
+    with open("/proc/self/maps") as maps:
+        path = next(line.split()[-1] for line in maps if "libamdhip64" in line)
+    return ctypes.CDLL(path)
+
+
+def _sdma_cursors(pool):
+    """The bytes each queue of an SDMA ``pool`` has taken so far: the cursor of its ``DeviceQueue``,
+    which the kernels keep in device memory."""
+    torch.cuda.synchronize()
+    words = (ctypes.c_uint64 * (sdma_device.QUEUE_WORDS * pool.num_queues))()
+    source = ctypes.c_void_p(pool.device_queues)
+    err = _hip().hipMemcpy(words, source, ctypes.c_size_t(ctypes.sizeof(words)), 2)  # device to host
+    assert err == 0, f"hipMemcpy (device to host) of the SDMA queues returned {err}"
+    return [words[q * sdma_device.QUEUE_WORDS + sdma_device._CURSOR] for q in range(pool.num_queues)]
 
 
 @instantiate_parametrized_tests
@@ -159,6 +194,86 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
             assert torch.equal(num_tokens_per_expert, ref_per_expert), case
             assert torch.equal(is_token_in_rank, ref_in_rank), case
 
+    @unittest.skipUnless(IS_GFX1250, "the FlyDSL runtime (gfx1250) fuses the layout into its notify")
+    @skip_if_lt_x_gpu(2)
+    @parametrize("backend", GFX1250_VERSIONS)
+    def test_dispatch_computes_the_layout(self, backend: str):
+        """``dispatch(num_experts=...)`` (the layout in the notify kernel) returns what
+        ``get_dispatch_layout`` + ``dispatch`` return, bit for bit."""
+        buffer = self._init_process(backend)
+        assert buffer.fuses_dispatch_layout
+        num_ranks = dist.group.WORLD.size()
+        hidden = 1024
+        torch.manual_seed(42 + self.rank)
+        cases = [
+            (4099, 8, 128, "random"),
+            (4099, 8, 128, "masked"),
+            (1, 8, 128, "random"),
+            (0, 8, 128, "random"),
+            (777, 1, 64, "random"),
+            (777, 9, 256, "masked"),
+            (777, 20, 256, "random"),
+        ]
+        for num_tokens, num_topk, num_experts, routing in cases:
+            scores = torch.randn((num_tokens, num_experts), device="cuda").abs() + 1
+            topk_idx = torch.topk(scores, num_topk, dim=-1, sorted=False)[1]
+            if routing == "masked":
+                topk_idx.masked_fill_(torch.rand(topk_idx.shape, device="cuda") < 0.2, -1)
+            x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+            topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
+            for num_worst_tokens in (0, num_tokens * num_ranks):
+                outputs = []
+                for fused in (False, True):
+                    if fused:
+                        layout = {"num_experts": num_experts}
+                    else:
+                        per_rank, _, per_expert, in_rank, _ = buffer.get_dispatch_layout(
+                            topk_idx, num_experts
+                        )
+                        layout = {
+                            "num_tokens_per_rank": per_rank,
+                            "is_token_in_rank": in_rank,
+                            "num_tokens_per_expert": per_expert,
+                        }
+                    recv_x, recv_topk_idx, recv_topk_weights, counts, handle, _ = buffer.dispatch(
+                        x,
+                        topk_idx=topk_idx,
+                        topk_weights=topk_weights,
+                        num_worst_tokens=num_worst_tokens,
+                        **layout,
+                    )
+                    counts = counts.wait() if isinstance(counts, DeferredRecvCounts) else list(counts)
+                    rank_prefix_matrix, channel_prefix_matrix, recv_channel_prefix_matrix, src_idx, *rest = (
+                        handle
+                    )
+                    # only this rank's column is valid in v1; a worst-case dispatch writes its received rows only
+                    num_recv = int(rank_prefix_matrix[-1, self.rank])
+                    if backend == "v1":
+                        rank_prefix_matrix = rank_prefix_matrix[:, self.rank]
+                    rows = slice(0, num_recv)
+                    outputs.append(
+                        (
+                            counts,
+                            recv_x[rows],
+                            recv_topk_idx[rows],
+                            recv_topk_weights[rows],
+                            src_idx[rows],
+                            rank_prefix_matrix,
+                            channel_prefix_matrix,
+                            recv_channel_prefix_matrix,
+                            *rest,
+                        )
+                    )
+                    buffer.combine(recv_x, handle, topk_weights=recv_topk_weights)
+                torch.cuda.synchronize()
+                case = (num_tokens, num_topk, num_experts, routing, num_worst_tokens)
+                reference, fused_outputs = outputs
+                assert reference[0] == fused_outputs[0], case
+                for i, (a, b) in enumerate(zip(reference[1:], fused_outputs[1:])):
+                    bits = (a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+                    assert a.shape == b.shape and torch.equal(*bits), (case, i)
+        dist.barrier()
+
     @skip_if_lt_x_gpu(2)
     @parametrize("backend", VERSIONS)
     def test_rank_receives_nothing(self, backend: str):
@@ -231,6 +346,42 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
             assert torch.allclose(combined_topk_weights, topk_weights)
         dist.barrier()
 
+    @unittest.skipUnless(IS_GFX1250, "the FlyDSL runtime (gfx1250) defers the worst-case counts")
+    @skip_if_lt_x_gpu(2)
+    @parametrize("backend", GFX1250_VERSIONS)
+    def test_worst_case_dispatch_defers_the_counts(self, backend: str):
+        """A ``num_worst_tokens`` dispatch returns the per-expert counts as ``DeferredRecvCounts``: empty
+        to code that expects no counts, and after ``wait()`` the counts of the same dispatch without it."""
+        buffer = self._init_process(backend)
+        num_ranks = dist.group.WORLD.size()
+        num_tokens, hidden, num_topk, num_experts = 1024, 1024, 8, 128
+        torch.manual_seed(7 + self.rank)
+        for _ in range(4):
+            x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+            topk_idx = torch.topk(torch.rand((num_tokens, num_experts), device="cuda"), num_topk, dim=-1)[1]
+            topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
+            num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank, _ = buffer.get_dispatch_layout(
+                topk_idx, num_experts
+            )
+            counts = []
+            for num_worst_tokens in (0, num_tokens * num_ranks):
+                recv_x, _, recv_topk_weights, recv_counts, handle, _ = buffer.dispatch(
+                    x,
+                    num_tokens_per_rank=num_tokens_per_rank,
+                    is_token_in_rank=is_token_in_rank,
+                    num_tokens_per_expert=num_tokens_per_expert,
+                    topk_idx=topk_idx,
+                    topk_weights=topk_weights,
+                    num_worst_tokens=num_worst_tokens,
+                )
+                counts.append(recv_counts)
+                buffer.combine(recv_x, handle, topk_weights=recv_topk_weights)
+            counts, deferred = counts
+            assert isinstance(deferred, DeferredRecvCounts), type(deferred)
+            assert len(deferred) == 0 and deferred.numel() == 0
+            assert deferred.wait() == list(counts), (deferred.wait(), counts)
+        dist.barrier()
+
     @unittest.skipUnless(IS_GFX1250, "both versions run on gfx1250 only")
     @skip_if_lt_x_gpu(2)
     @parametrize("backend", GFX1250_VERSIONS)
@@ -246,6 +397,71 @@ class DeepEPIntranodeTestCase(MultiProcessTestCase):
             )
         self._check_round_trip(buffer)
         buffer.destroy()
+
+    @unittest.skipUnless(IS_GFX1250, "v2 runs on gfx1250 only")
+    @skip_if_lt_x_gpu(2)
+    def test_v2_sdma_matches_tdm(self):
+        """``v2_sdma``, dispatch and combine in 8-row chunks, moves the bytes the TDM path moves, call
+        after call: past the wrap of the dispatch epoch and of every queue's ring."""
+        if not v2_sdma.v2_sdma_available():
+            self.skipTest("built without the DeepEP V2 SDMA queues")
+        tdm = self._init_process("v2", explicitly_destroy=True)
+        sdma = pt.deep_ep.Buffer(
+            dist.group.WORLD,
+            int(1e9),
+            intranode_backend="v2",
+            explicitly_destroy=True,
+            v2_sdma=pt.deep_ep.V2SdmaConfig(combine_chunk_rows=8, dispatch_chunk_rows=8),
+        )
+        (pool,) = v2_sdma._POOLS.values()
+        torch.manual_seed(42 + self.rank)
+        num_tokens, hidden, num_topk, num_experts = 512, 4096, 4, 64
+        min_calls = MAX_EPOCH + 3  # the dispatch epoch goes back to 1 at call MAX_EPOCH + 1
+        calls, wrapped = 0, False
+        while calls < min_calls or not wrapped:
+            if calls >= 8 * MAX_EPOCH:
+                self.fail(f"the rings did not wrap: cursors {_sdma_cursors(pool)}, ring {pool.ring_bytes}")
+            x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+            topk_idx = torch.topk(torch.rand((num_tokens, num_experts), device="cuda"), num_topk, dim=-1)[1]
+            topk_weights = torch.rand((num_tokens, num_topk), dtype=torch.float32, device="cuda")
+            outputs = []
+            for buffer in (tdm, sdma):
+                layout = buffer.get_dispatch_layout(topk_idx, num_experts)
+                num_tokens_per_rank, _, num_tokens_per_expert, is_token_in_rank, _ = layout
+                recv_x, _, recv_topk_weights, _, handle, _ = buffer.dispatch(
+                    x,
+                    num_tokens_per_rank=num_tokens_per_rank,
+                    is_token_in_rank=is_token_in_rank,
+                    num_tokens_per_expert=num_tokens_per_expert,
+                    topk_idx=topk_idx,
+                    topk_weights=topk_weights,
+                )
+                combined_x, combined_topk_weights, _ = buffer.combine(
+                    recv_x, handle, topk_weights=recv_topk_weights
+                )
+                outputs.append((recv_x, recv_topk_weights, combined_x, combined_topk_weights))
+            names = ("recv_x", "recv_topk_weights", "combined_x", "combined_topk_weights")
+            for name, a, b in zip(names, *outputs):
+                self.assertTrue(torch.equal(a, b), f"call {calls}: SDMA {name} differs from TDM")
+            calls += 1
+            if calls >= min_calls:
+                # the calls are collective: every rank stops after the same one
+                wrapped = torch.tensor(int(min(_sdma_cursors(pool)) > pool.ring_bytes), device="cuda")
+                dist.all_reduce(wrapped, op=dist.ReduceOp.MIN)
+                wrapped = bool(wrapped.item())
+        for buffer in (tdm, sdma):
+            buffer.destroy()
+
+    @skip_if_lt_x_gpu(2)
+    def test_v2_sdma_needs_v2(self):
+        """``v2_sdma`` on a buffer that does not run v2 raises instead of being ignored."""
+        buffer = self._init_process(None)
+        with self.assertRaisesRegex(ValueError, "v2_sdma takes the intranode backend 'v2'"):
+            pt.deep_ep.Buffer(
+                dist.group.WORLD, int(1e9), intranode_backend="v1", v2_sdma=pt.deep_ep.V2SdmaConfig()
+            )
+        self._check_round_trip(buffer)
+        dist.barrier()
 
     @skip_if_lt_x_gpu(2)
     def test_default_backend(self):
@@ -430,6 +646,16 @@ class ArchDependentHostTestCase(TestCase):
             with self._arch(arch):
                 config = pt.deep_ep.Buffer.get_combine_config(num_ranks, backend)
             assert config.num_max_nvl_chunked_send_tokens == send_tokens, (arch, backend, num_ranks)
+
+    def test_configs_are_made_once_per_arch(self):
+        for arch in ("gfx1250", "gfx950"):
+            with self._arch(arch):
+                for get in (pt.deep_ep.Buffer.get_dispatch_config, pt.deep_ep.Buffer.get_combine_config):
+                    assert get(4) is get(4), (arch, get.__name__)
+        with self._arch("gfx1250"):
+            v1_on_gfx1250 = pt.deep_ep.Buffer.get_combine_config(4, "v1")
+        with self._arch("gfx950"):
+            assert pt.deep_ep.Buffer.get_combine_config(4, "v1") is not v1_on_gfx1250
 
     def test_device_arch_must_match_get_rocm_arch(self):
         props = mock.Mock(gcnArchName="gfx942:sramecc+:xnack-")

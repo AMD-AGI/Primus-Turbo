@@ -131,8 +131,9 @@ def _launch_dispatch_layout(
     )
 
 
-def get_dispatch_layout_flydsl(topk_idx: torch.Tensor, num_ranks: int, num_experts: int):
-    """Return ``(num_tokens_per_rank, num_tokens_per_expert, is_token_in_rank)`` like DeepEP's layout kernel."""
+def get_dispatch_layout_flydsl(topk_idx: torch.Tensor, num_ranks: int, num_experts: int, stream=None):
+    """Return ``(num_tokens_per_rank, num_tokens_per_expert, is_token_in_rank)`` like DeepEP's layout kernel,
+    launched on ``stream`` (default: the current stream, which allocates the outputs either way)."""
     assert topk_idx.dim() == 2 and topk_idx.is_contiguous()
     assert topk_idx.dtype in (torch.int32, torch.int64), topk_idx.dtype
     num_tokens, num_topk = topk_idx.shape
@@ -150,7 +151,7 @@ def get_dispatch_layout_flydsl(topk_idx: torch.Tensor, num_ranks: int, num_exper
             num_topk,
             num_ranks,
             num_experts,
-            torch.cuda.current_stream(),
+            torch.cuda.current_stream() if stream is None else stream,
         )
     elif num_tokens > 0:
         is_token_in_rank.zero_()

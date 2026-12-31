@@ -389,11 +389,17 @@ def dit_qk_norm_rope_bwd_launch(
     sources (``TS``, ``HS``, ``QO``, ``KO``, ``VO``, ``SB``, ``NB``) and per segment ``(n_tok, s_src)``; ``biases``
     is None or the bias of every segment (bf16, ``[3*H*D]`` in the source's column order), added where x is
     recomputed; ``part`` is fp32 ``[GRID_X, partial_row_width(H, len(srcs), bias_grad)]``."""
+    # FlyDSL 0.5 retraces a launcher that is called directly, however warm the kernel cache is, and the trace costs
+    # far more host time than the kernel runs: launch through one compiled object per specialization. Imported here
+    # because this module needs no FlyDSL until a launch.
+    from primus_turbo.flydsl.utils.launch_cache import run_launcher
+
     nseg = len(srcs)
     (wq0, wk0), (wq1, wk1) = ws[0], ws[-1]
     (n_tok0, s_src0), (n_tok1, s_src1) = layout["segs"][0], layout["segs"][-1]
     b0, b1 = (biases[0], biases[-1]) if biases is not None else (wq0, wq0)  # unread without the bias
-    _build()(
+    run_launcher(
+        _build(),
         srcs[0],
         srcs[-1],
         dsrcs[0],
@@ -410,25 +416,25 @@ def dit_qk_norm_rope_bwd_launch(
         b0,
         b1,
         part,
-        H=H,
-        NSEG=nseg,
-        n_tok0=n_tok0,
-        s_src0=s_src0,
-        n_tok1=n_tok1 if nseg == 2 else 0,
-        s_src1=s_src1 if nseg == 2 else 0,
-        s_out=s_out,
-        eps=float(eps),
-        add_bias=int(biases is not None),
-        bias_grad=int(bias_grad),
-        TS=layout["TS"],
-        HS=layout["HS"],
-        QO=layout["QO"],
-        KO=layout["KO"],
-        VO=layout["VO"],
-        NB=layout["NB"],
-        SB=layout["SB"],
-        CSS=cs_row_stride,
-        CSB=int(cs_per_batch),
-        ROUND=int(round_normed),
-        stream=stream,
+        H,
+        nseg,
+        n_tok0,
+        s_src0,
+        n_tok1 if nseg == 2 else 0,
+        s_src1 if nseg == 2 else 0,
+        s_out,
+        float(eps),
+        int(biases is not None),
+        int(bias_grad),
+        layout["TS"],
+        layout["HS"],
+        layout["QO"],
+        layout["KO"],
+        layout["VO"],
+        layout["NB"],
+        layout["SB"],
+        cs_row_stride,
+        int(cs_per_batch),
+        int(round_normed),
+        stream,
     )

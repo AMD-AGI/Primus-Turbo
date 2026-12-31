@@ -141,8 +141,9 @@ def test_attention_agkv(world_size):
         __file__,
         "--quick",
     ]
-    env = {**os.environ, "PYTHONPATH": repo_root}
-    result = subprocess.run(cmd, cwd=repo_root, env=env, timeout=1800)
+    from tests.pytorch.test_utils import child_process_env
+
+    result = subprocess.run(cmd, cwd=repo_root, env=child_process_env(), timeout=1800)
     assert result.returncode == 0
 
 

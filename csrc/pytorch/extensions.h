@@ -129,6 +129,64 @@ std::vector<at::Tensor> quantize_mxfp4_dual_meta(
     const bool shuffle_colwise_scale = false, const bool shuffle_colwise = false,
     const int64_t scale_rounding_mode = 0);
 
+#ifdef BUILD_MXFP6_BACKEND
+// MXFP6 (E2M3) quantize + pack into AITER's A6W6 operand layout. Returns (packed, scale) 1-D
+// uint8 blobs for one direction (axis 1/-1 contracts columns, 0/-2 rows), or all four for the
+// dual form (row packed, row scale, col packed, col scale). The logical shape is not
+// recoverable from a blob and stays the caller's to carry.
+std::vector<at::Tensor> quantize_mxfp6(const at::Tensor input, const int64_t axis,
+                                       const int64_t layout);
+std::vector<at::Tensor> quantize_mxfp6_meta(const at::Tensor input, const int64_t axis,
+                                            const int64_t layout);
+std::vector<at::Tensor> quantize_mxfp6_dual(const at::Tensor input, const int64_t row_layout,
+                                            const int64_t col_layout);
+std::vector<at::Tensor> quantize_mxfp6_dual_meta(const at::Tensor input, const int64_t row_layout,
+                                                 const int64_t col_layout);
+// Dual pack of prologue(input), prologue 0 identity, 1 bias + GELU, 2 bias + GELU backward (the
+// only one reading aux, the incoming gradient). Returns the four blobs, each direction in its
+// layout as for quantize_mxfp6_dual, and the column-sum partials ([mxfp6_col_sum_rows(M), N]
+// fp32, empty unless want_col_sum).
+std::vector<at::Tensor> quantize_mxfp6_fused_dual(const at::Tensor                input,
+                                                  const c10::optional<at::Tensor> aux,
+                                                  const c10::optional<at::Tensor> bias,
+                                                  const int64_t prologue, const bool want_col_sum,
+                                                  const int64_t row_layout,
+                                                  const int64_t col_layout);
+std::vector<at::Tensor>
+quantize_mxfp6_fused_dual_meta(const at::Tensor input, const c10::optional<at::Tensor> aux,
+                               const c10::optional<at::Tensor> bias, const int64_t prologue,
+                               const bool want_col_sum, const int64_t row_layout,
+                               const int64_t col_layout);
+// Dual pack of d(mixed_qkv) for an [M, N] QKV projection output `input` (N = heads * 3 * D),
+// computed while staging from dq / dk / dv [M, heads * D], cos / sin [M, D], wq / wk [D] (D =
+// head_dim, 128 or 64) and rstd_q / rstd_k [M * heads] fp32 (the QK-norm + RoPE backward; the
+// RoPE interleaved, or half-split when !rotary_interleaved). Returns the four blobs (layouts as
+// for quantize_mxfp6_dual), the column-sum partials (empty unless want_col_sum) and the norm
+// weights' gradient partials [mxfp6_col_sum_rows(M), heads, D] x 2.
+std::vector<at::Tensor> quantize_mxfp6_qk_norm_rope_bwd(
+    const at::Tensor input, const at::Tensor dq, const at::Tensor dk, const at::Tensor dv,
+    const at::Tensor cos, const at::Tensor sin, const at::Tensor wq, const at::Tensor wk,
+    const at::Tensor rstd_q, const at::Tensor rstd_k, const bool want_col_sum,
+    const int64_t row_layout, const int64_t col_layout, const bool rotary_interleaved);
+// Dual pack of input * gate[g(m)] for an [M, N] `input` and a [B, N] gate, the product formed
+// while staging: g(m) = m % B for sbhd rows (m = s * B + b), m / (M / B) for bshd rows
+// (m = b * S + s); M a multiple of B. Returns the four blobs
+// (layouts as for quantize_mxfp6_dual) and the column-sum partials of the product (empty unless
+// want_col_sum).
+std::vector<at::Tensor> quantize_mxfp6_gate_mul(const at::Tensor input, const at::Tensor gate,
+                                                const bool want_col_sum, const int64_t row_layout,
+                                                const int64_t col_layout, const bool bshd);
+std::vector<at::Tensor> quantize_mxfp6_gate_mul_meta(const at::Tensor input, const at::Tensor gate,
+                                                     const bool    want_col_sum,
+                                                     const int64_t row_layout,
+                                                     const int64_t col_layout, const bool bshd);
+std::vector<at::Tensor> quantize_mxfp6_qk_norm_rope_bwd_meta(
+    const at::Tensor input, const at::Tensor dq, const at::Tensor dk, const at::Tensor dv,
+    const at::Tensor cos, const at::Tensor sin, const at::Tensor wq, const at::Tensor wk,
+    const at::Tensor rstd_q, const at::Tensor rstd_k, const bool want_col_sum,
+    const int64_t row_layout, const int64_t col_layout, const bool rotary_interleaved);
+#endif // BUILD_MXFP6_BACKEND
+
 std::vector<at::Tensor> quantize_mxfp4(const at::Tensor input, const at::ScalarType dest_dtype,
                                        const int64_t axis, const int64_t padding_align_size,
                                        const bool use_2d_block, const bool use_sr,
@@ -406,36 +464,41 @@ permute_preprocessing_meta(at::Tensor expert_map, int64_t num_local_experts, int
 void permute(at::Tensor tokens, at::Tensor output_tokens, c10::optional<at::Tensor> scaling_factor,
              c10::optional<at::Tensor> output_scaling_factor, c10::optional<at::Tensor> probs,
              c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
-             at::Tensor num_dispatched_token_tensor, int64_t pad_multiple,
+             c10::optional<at::Tensor> num_dispatched_token_tensor, int64_t pad_multiple,
              int64_t num_local_experts, int64_t hidden_size, int64_t scales_per_token, bool use_fp8,
-             bool with_probs, int64_t num_permuted_token, int64_t probs_stride);
+             bool with_probs, int64_t num_permuted_token, int64_t probs_stride,
+             int64_t num_dispatched_tokens_default);
 
 void permute_meta(at::Tensor tokens, at::Tensor output_tokens,
                   c10::optional<at::Tensor> scaling_factor,
                   c10::optional<at::Tensor> output_scaling_factor, c10::optional<at::Tensor> probs,
                   c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
-                  at::Tensor num_dispatched_token_tensor, int64_t pad_multiple,
+                  c10::optional<at::Tensor> num_dispatched_token_tensor, int64_t pad_multiple,
                   int64_t num_local_experts, int64_t hidden_size, int64_t scales_per_token,
-                  bool use_fp8, bool with_probs, int64_t num_permuted_token, int64_t probs_stride);
+                  bool use_fp8, bool with_probs, int64_t num_permuted_token, int64_t probs_stride,
+                  int64_t num_dispatched_tokens_default);
 
 void unpermute(at::Tensor permuted_tokens, at::Tensor output_tokens,
                c10::optional<at::Tensor> permuted_probs, c10::optional<at::Tensor> output_probs,
-               at::Tensor row_id_map, at::Tensor num_dispatched_tokens_tensor,
+               at::Tensor row_id_map, c10::optional<at::Tensor> num_dispatched_tokens_tensor,
                int64_t num_local_experts, int64_t hidden_size, bool with_probs,
-               int64_t probs_stride);
+               int64_t probs_stride, int64_t num_dispatched_tokens_default);
 
 at::Tensor permute_routed_amax(at::Tensor tokens, at::Tensor row_id_map,
-                               at::Tensor num_dispatched_token_tensor, int64_t num_local_experts);
+                               c10::optional<at::Tensor> num_dispatched_token_tensor,
+                               int64_t num_local_experts, int64_t num_dispatched_tokens_default);
 
 at::Tensor permute_routed_amax_meta(at::Tensor tokens, at::Tensor row_id_map,
-                                    at::Tensor num_dispatched_token_tensor,
-                                    int64_t    num_local_experts);
+                                    c10::optional<at::Tensor> num_dispatched_token_tensor,
+                                    int64_t                   num_local_experts,
+                                    int64_t                   num_dispatched_tokens_default);
 
 void unpermute_meta(at::Tensor permuted_tokens, at::Tensor output_tokens,
                     c10::optional<at::Tensor> permuted_probs,
                     c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
-                    at::Tensor num_dispatched_tokens_tensor, int64_t num_local_experts,
-                    int64_t hidden_size, bool with_probs, int64_t probs_stride);
+                    c10::optional<at::Tensor> num_dispatched_tokens_tensor,
+                    int64_t num_local_experts, int64_t hidden_size, bool with_probs,
+                    int64_t probs_stride, int64_t num_dispatched_tokens_default);
 
 //==================================================================
 //  Runtime

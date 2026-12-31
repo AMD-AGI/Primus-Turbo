@@ -8,6 +8,8 @@ from typing import Tuple
 
 import torch
 
+from primus_turbo.pytorch.core import grad_ownership
+
 _torch_custom_op_wrapper = torch.library.custom_op
 
 from primus_turbo.flydsl.gemm.gemm_fp8_kernel import gemm_fp8_tensorwise_flydsl_kernel
@@ -206,9 +208,17 @@ class GEMMFP8CKBackend(KernelBackend):
         # multiple of 32.
         if not trans_lhs:
             supported &= k % 32 == 0
-            # BLOCKWISE additionally requires k, n multiples of 128 and k >= 128.
+            # BLOCKWISE additionally requires k, n multiples of 128.
             if granularity == ScalingGranularity.BLOCKWISE:
-                supported &= (k % 128 == 0) and (n % 128 == 0) and (k >= 128)
+                supported &= (k % 128 == 0) and (n % 128 == 0)
+
+        # BLOCKWISE runs CK's ABQuant CompV3 pipeline built with its default
+        # HasHotLoop = true, TailNum = Full variant, which computes at least two
+        # K tiles (K_Tile = 128 in every BLOCKWISE tile config). With a single
+        # K tile (k <= 128) it adds a second, out-of-range tile: wrong results
+        # in the NT layout. Leave those shapes to another backend.
+        if granularity == ScalingGranularity.BLOCKWISE:
+            supported &= k > 128
 
         return supported
 
@@ -397,12 +407,13 @@ class GEMMFP8TurboBackend(KernelBackend):
 
 
 def mx1250_operands_ok(a, a_scale_inv, b, b_scale_inv, batch: tuple = ()) -> bool:
-    """Operands in gfx1250's MX GEMM layout, the one its FlyDSL MX GEMMs are given: E4M3 ``a [M, K]`` in
-    K-contiguous rows and ``b [*batch, N, K]`` in dense 16x16 blocks (K % 128 == 0 as the quantizers pad it,
-    N % 16 == 0), both 16-byte aligned, with packed E8M0 scales ``[.., ceil(rows / 32), K / 128, 32, 4]``."""
+    """Operands in gfx1250's MX GEMM layout, the one its FlyDSL MX GEMMs are given: E4M3 ``a [M, K]`` and
+    ``b [*batch, N, K]`` in dense 16x16 blocks (K % 128 == 0 as the quantizers pad it, N % 16 == 0; ``a``'s storage
+    holding its last 16-row block, as the quantizers allocate it), both 16-byte aligned, with packed E8M0 scales
+    ``[.., ceil(rows / 32), K / 128, 32, 4]``."""
     k = a.shape[-1]
     ok = b.shape[-1] == k and k % 128 == 0 and b.shape[-2] % 16 == 0 and b.is_contiguous()
-    ok = ok and a.stride(-1) == 1 and a.stride(-2) % 16 == 0
+    ok = ok and a.is_contiguous()
     for t, scale, lead in ((a, a_scale_inv, ()), (b, b_scale_inv, batch)):
         ok = ok and t.dtype == torch.float8_e4m3fn and t.data_ptr() % 16 == 0 and scale.is_contiguous()
         ok = ok and scale.shape == (*lead, -(-t.shape[-2] // 32), k // 128, 32, 4)
@@ -500,7 +511,7 @@ class GEMMFP8FlyDSLBackend(KernelBackend):
         **kwargs,
     ):
         if granularity == ScalingGranularity.MX_BLOCKWISE and is_gfx1250():
-            from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import (
+            from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
                 gemm_mxfp8_gfx1250,
             )
 
@@ -560,13 +571,15 @@ class GEMMFP8KernelDispatcher(AutoKernelDispatcher):
         return (m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity)
 
 
-def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None):
+def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, allow_overwrite=False):
     """gfx1250's MX GEMM (NT) called directly, as ``gemm_fp8_impl`` or, with ``out``, ``gemm_fp8_accum_impl`` (beta=1
     into ``out``) run it through their default backend (FlyDSL), without torch.library's per-call dispatch or the
     dispatcher's. Returns None where the custom op has to run: off gfx1250, under torch.compile, for tensor
     subclasses (e.g. fake tensors), with an FP8 GEMM backend pinned or auto-tune on, or for a call the FlyDSL
     backend does not take. A torch dispatch mode over real tensors (an op counter, make_fx) and a profiler's op
-    rows see the custom op only, not this call."""
+    rows see the custom op only, not this call. ``allow_overwrite``: ``out`` is a weight's main_grad with this
+    wgrad as its only writer, so the first write of a step may replace it
+    (``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT``)."""
     if not is_gfx1250() or torch.compiler.is_compiling():
         return None
     if any(t is not None and type(t) is not torch.Tensor for t in (a, a_scale_inv, b, b_scale_inv, out)):
@@ -579,15 +592,21 @@ def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None):
     accumulate = out is not None
     if not _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, accumulate, out):
         return None
-    from primus_turbo.flydsl.gemm.gemm_mxfp8_kernel_gfx1250 import gemm_mxfp8_gfx1250
+    from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import gemm_mxfp8_gfx1250
 
     mx = ScalingGranularity.MX_BLOCKWISE
     key = dict(a=a, b=b, trans_a=False, trans_b=True, trans_c=False, out_dtype=out_dtype, granularity=mx)
     _record_dispatch(GEMMFP8KernelDispatcher, BackendType.FLYDSL, DispatchSource.DEFAULT, key)
-    acc = dict(out_dtype=out.dtype, out=out, accumulate=True) if accumulate else {}
+    # The store runs the accumulating kernel's config without the read of ``out``: the first write of a step
+    # leaves the bits of an add into a cleared ``out``.
+    overwrite = accumulate and grad_ownership.first_write_stores(out, allow_overwrite)
+    acc = dict(out_dtype=out.dtype, out=out, accumulate=not overwrite) if accumulate else {}
     res = gemm_mxfp8_gfx1250(a, a_scale_inv, b, b_scale_inv, **acc)
     if accumulate:
         torch.autograd.graph.increment_version(out)  # as the custom op's mutation of ``out`` does
+    if overwrite:
+        # Recorded after the launch: the consumer skips clearing only the slices that were really replaced.
+        grad_ownership.record_overwrite(out, first_write=True)
     return res
 
 

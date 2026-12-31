@@ -115,6 +115,16 @@ def m_tile_upper_bound(total_m: int, block_m: int, groups: int) -> int:
     return (total_m + block_m - 1) // block_m + groups
 
 
+def m_tile_bucket(m_upper: int) -> int:
+    """``m_upper`` rounded up to a multiple of 1/8 to 1/16 of its leading power of two (at most 12.5% more).
+
+    The M tile count is a compile-time constant of the NT / NN launches, and routed row counts change on
+    every call, so the exact bound compiles a new kernel almost every step. The extra tiles decode as dead
+    (m_rows = 0), the same as the up to ``groups`` dead tiles the bound already carries."""
+    step = 1 << max(0, m_upper.bit_length() - 4)
+    return -(-m_upper // step) * step
+
+
 _PROV = "_flydsl_prov"
 
 
@@ -258,6 +268,10 @@ _TBL_COMPILED: dict = {}
 _ETAB_COMPILED: dict = {}
 
 
+# the same name as primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_utils.M_TILES_MEMO
+M_TILES_MEMO = "_flydsl_m_tiles"
+
+
 def _tbl_ok(t: torch.Tensor, G: int) -> bool:
     return 1 <= G <= _TBL_MAX_G and t.dtype in (torch.int32, torch.int64) and t.is_contiguous() and t.is_cuda
 
@@ -269,7 +283,22 @@ def _tbl_ptr(t: torch.Tensor):
 
 def _m_tile_tables(group_offs, block_m: int, upper: int) -> torch.Tensor:
     """``build_m_tile_map(group_offs, block_m)`` for ``upper == 0``, else ``build_m_tile_tt`` of it for ``upper``
-    m-tiles: the same int32 words, from one launch on the current stream."""
+    m-tiles: the same int32 words, from one launch on the current stream. Offsets that carry a table memo
+    (``M_TILES_MEMO``: set by their creator, which nothing writes after) get each table built once per in-place
+    version, ``block_m`` and ``upper``: an expert MLP's forward and dgrad GEMMs share their offsets."""
+    memo = getattr(group_offs, M_TILES_MEMO, None)
+    if memo is None:
+        return _build_m_tile_tables(group_offs, block_m, upper)
+    key = (group_offs._version, block_m, upper)
+    out = memo.get(key)
+    if out is None:
+        if any(k[0] != key[0] for k in memo):
+            memo.clear()
+        out = memo[key] = _build_m_tile_tables(group_offs, block_m, upper)
+    return out
+
+
+def _build_m_tile_tables(group_offs, block_m: int, upper: int) -> torch.Tensor:
     G = group_offs.numel() - 1
     if not _tbl_ok(group_offs, G):
         m_map = build_m_tile_map(group_offs, block_m)
@@ -480,6 +509,7 @@ _STACK_OFF = {
     "vk_ovl": 0,
     "num_xcd": 1,
     "xcd_band": 32,
+    "xcd_band_skew": 0,
 }
 
 _STACK_NT = (
@@ -512,6 +542,7 @@ _STACK_VK = (
     "vk_ovl",
     "num_xcd",
     "xcd_band",
+    "xcd_band_skew",
 )
 
 # `cfg` is the tile the stack was measured on, and the lookup only fires on it: every precondition
@@ -590,6 +621,7 @@ _STACK_KEYS = {
             "vk_ovl": 7,
             "num_xcd": 8,
             "xcd_band": 64,
+            "xcd_band_skew": 32,
         },
     },
 }
@@ -778,11 +810,18 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
     # Epilogue / tile-decode seam; see the launcher's `vk_seam`. Not a `_STACK_KEYS` member: 0 = off.
     vk_seam: int = 0,
     vk_stagger: int = 0,
+    # XCD band when one expert holds more than 1.25x the mean rows; see the launcher's `xcd_band_skew`. A member
+    # of the `_STACK_KEYS` group: -1 = auto, 0 = off.
+    xcd_band_skew: int = -1,
+    # Under skewed routing, deal the walk's expert slots longest first; see the launcher's `skew_lpt`. 0 = off.
+    skew_lpt: int = 0,
     # 1 = accumulate: ``out[g] += a[rows_g].T @ b[rows_g]`` into ``out`` (e.g. a weight's main_grad), fp32 or the
     # operands' dtype. The old ``out`` is added to the fp32 accumulators: an fp32 ``out`` with no rounding to the
     # operand dtype, a 16-bit one rounded once. Whole output tiles only
     # (``grouped_gemm_bf16_variable_k_accum_supported``); runs the plain epilogue, a 16-bit out also under
     # ``persist`` (with vk_ovl, vk_seam bits 1 to 3 and vk_stagger).
+    # 2 = the first write of a step into an fp32 ``out`` that nobody cleared: ``out[g] =`` the fp32 sums, the
+    # old ``out`` not read. Same tiles, k-loop and store as 1, so it leaves what 1 leaves in a zeroed ``out``.
     accumulate: int = 0,
     # How the old ``out`` reaches the accumulators: "tdm" through LDS (TDM loads and stores), "reg" straight
     # from global memory into registers, "auto" = "tdm" where the launcher's LDS staging of it fits.
@@ -825,8 +864,13 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         )
     accum = accum_c16 = 0
     if accumulate:
-        if accumulate != 1:
-            raise ValueError(f"accumulate must be 0 or 1, got {accumulate}")
+        if accumulate not in (1, 2):
+            raise ValueError(f"accumulate must be 0, 1 or 2, got {accumulate}")
+        if accumulate == 2 and (out is None or out.dtype != torch.float32):
+            raise ValueError(
+                f"accumulate=2 stores an fp32 out=, got {None if out is None else out.dtype}; the first write of "
+                f"an out of the operands' dtype is the plain overwrite"
+            )
         if out is None or out.dtype not in (torch.float32, a.dtype):
             raise ValueError(
                 f"accumulate adds into out=, an fp32 or {a.dtype} tensor (e.g. a weight's main_grad), "
@@ -858,7 +902,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
     elif out is not None and out.dtype != a.dtype:
         # The overwrite epilogue stores the operand dtype; anything else would be reinterpreted bits.
         raise ValueError(
-            f"out must have the operands' dtype {a.dtype} (got {out.dtype}); fp32 needs accumulate=1"
+            f"out must have the operands' dtype {a.dtype} (got {out.dtype}); fp32 needs accumulate=1 or 2"
         )
 
     # Nearest tuned tier for DeepSeek-V3 (config/knob selection only; the reduction length stays M_total).
@@ -880,6 +924,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         vk_ovl,
         num_xcd,
         xcd_band,
+        xcd_band_skew,
     )
     # `lds_cosched` level 2 and the fourth ring slot are members of that group too, but the tile
     # and both gates below are computed from them, so they cannot wait for `_pick_stack`. Every
@@ -938,7 +983,8 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
                 f"accum_impl='tdm' needs the {out.dtype} old C staged within one ring buffer, which the tile "
                 f"({tile_m}, {tile_n}, {tile_k}) does not give; use 'reg' or 'auto'"
             )
-        accum = _VK_ACCUM_IMPLS[accum_impl]
+        # + 4: the launcher's store without the old C.
+        accum = _VK_ACCUM_IMPLS[accum_impl] | (4 if accumulate == 2 else 0)
     if wave_grid == -1:
         wave_grid = _vk_wave_grid(m_warp, n_warp)
     if wave_grid not in (0, 1):
@@ -995,6 +1041,7 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         vk_ovl,
         num_xcd,
         xcd_band,
+        xcd_band_skew,
     ) = ((_stack or _stack_off(_STACK_VK, _passed))[n] for n in _STACK_VK)
     # Off (or without its head_pipe placement) where the shape does not meet its preconditions.
     if tdm_deal and ((m_warp * n_warp) % 2 or tile_k % ((m_warp * n_warp) // 2) or tile_m != tile_n):
@@ -1030,6 +1077,9 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
     else:
         etab = _expert_table(group_k_offsets, masked_k)
 
+    # Each trailing group goes in only when it or a later one is set, so a call without the later knobs keeps the
+    # argument tuple (the compile key) it had without them.
+    _later = accum or xcd_band_skew or skew_lpt
     # Positional, in `_launch_grouped_bf16_variable_k` order; a trailing comment names the
     # parameter wherever the expression does not.
     _vk_launch(
@@ -1071,20 +1121,22 @@ def _grouped_gemm_bf16_variable_k_flydsl_kernel_entry(
         )
         + (
             (mc_m, mc_n, mc_early, mc_sync, mc_tile_sync, mc_epi_sync)
-            if (mc_m * mc_n > 1 or head_pipe or tdm_deal or vk_ovl or vk_seam or vk_stagger or accum)
+            if (mc_m * mc_n > 1 or head_pipe or tdm_deal or vk_ovl or vk_seam or vk_stagger or _later)
             else ()
         )
         + (
             (head_pipe, hp_burst, hp_opaque)
-            if (head_pipe or tdm_deal or vk_ovl or vk_seam or vk_stagger or accum)
+            if (head_pipe or tdm_deal or vk_ovl or vk_seam or vk_stagger or _later)
             else ()
         )
-        + ((tdm_deal,) if (tdm_deal or vk_ovl or vk_seam or vk_stagger or accum) else ())
-        + ((vk_ovl,) if (vk_ovl or vk_seam or vk_stagger or accum) else ())
-        + ((vk_seam,) if (vk_seam or vk_stagger or accum) else ())
-        + ((vk_stagger,) if (vk_stagger or accum) else ())
-        + ((accum,) if accum else ())
-        + ((accum_c16,) if accum_c16 else ())
+        + ((tdm_deal,) if (tdm_deal or vk_ovl or vk_seam or vk_stagger or _later) else ())
+        + ((vk_ovl,) if (vk_ovl or vk_seam or vk_stagger or _later) else ())
+        + ((vk_seam,) if (vk_seam or vk_stagger or _later) else ())
+        + ((vk_stagger,) if (vk_stagger or _later) else ())
+        + ((accum,) if _later else ())
+        + ((accum_c16,) if (accum_c16 or xcd_band_skew or skew_lpt) else ())
+        + ((xcd_band_skew,) if (xcd_band_skew or skew_lpt) else ())
+        + ((skew_lpt,) if skew_lpt else ())
     )
     return out[:, :, :OUT_N] if out_ldc else out
 
@@ -1744,7 +1796,7 @@ def _grouped_gemm_bf16_nt_flydsl_kernel_entry(
     )
     if out is None:
         out = torch.empty(TOTAL_M, N, device=a.device, dtype=out_dtype)
-    m_upper = m_tile_upper_bound(TOTAL_M, tile_m, G)
+    m_upper = m_tile_bucket(m_tile_upper_bound(TOTAL_M, tile_m, G))
     # A cluster spans whole M tiles; the padding tiles decode as dead (m_rows = 0).
     m_upper += -m_upper % mc_m
     if wave_grid < 0:
@@ -1987,7 +2039,7 @@ def _nn_native_launch(
         head_pipe = hp_opaque = hp_epi = 0
     if G > 32 or inkernel_scan:
         vec_dec = 0
-    m_upper = m_tile_upper_bound(TOTAL_M, tile_m, G)
+    m_upper = m_tile_bucket(m_tile_upper_bound(TOTAL_M, tile_m, G))
     m_upper += -m_upper % mc_m
     if inkernel_scan:
         tt_dec = 0
@@ -2477,13 +2529,15 @@ def _keyed_kwargs(kind: str, key: tuple, G: int, n_pos: int, kw: dict) -> dict:
                 # The accumulate's persistent walk takes a 16-bit out, through LDS (accum_impl "auto" / "tdm",
                 # not the register path), and a grid that cuts the call's tiles into whole rounds of two or more
                 # (another G at the same avg_m, e.g. EP8's fc2, does not); elsewhere its k-loop knobs run without
-                # the walk members (persist, vk_ovl, vk_seam, vk_stagger).
+                # the walk members (persist, vk_ovl, vk_seam, vk_stagger), or nothing does (`_VK_ACCUM_WALK_ONLY`).
                 tm, tn = keyed.get("BLOCK_M") or 256, keyed.get("BLOCK_N") or 256
                 tiles = G * (-(-key[0] // tm)) * (-(-key[1] // tn))
                 walk_ok = not (tiles % keyed["persist"] or tiles // keyed["persist"] < 2)
                 out = kw.get("out")
                 tdm = kw.get("accum_impl", "auto") in ("auto", "tdm")
                 if not (walk_ok and tdm and out is not None and out.dtype in _F16):
+                    if row[:2] in _VK_ACCUM_WALK_ONLY:
+                        return {}
                     return {k: v for k, v in keyed.items() if k not in _VK_ACCUM_WALK}
             return dict(keyed)
     return {}

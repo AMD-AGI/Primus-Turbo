@@ -30,6 +30,9 @@ fixed order, so the result does not depend on arrival order.
 |---|:-:|:-:|:-:|
 | GemmA2A, A2AGemm, AgGemm, GemmRS | — | ✅ | — |
 
+On gfx1250 (and on gfx950 with the communication on the SDMA engines) the same fusions are the
+[Zero collective GEMMs](./zero.md#zero-collective-gemms).
+
 | | Supported |
 |---|---|
 | Precision | BF16 |
