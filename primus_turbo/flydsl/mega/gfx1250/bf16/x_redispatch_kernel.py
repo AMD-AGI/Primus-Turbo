@@ -155,3 +155,73 @@ def get_x_redispatch(symm) -> XRedispatch:
         state = XRedispatch(symm)
         _x_redispatch[symm.key] = state
     return state
+
+
+class DispatchPush:
+    """The dispatch as peer copies: this rank's whole input lands in rows ``rank * T_max`` of every rank's
+    SymmBuffer dispatch token buffer, the same receive slots the dispatch kernel writes, on a side stream
+    (copy engines, no CU), then the flags above. Each rank sends a token to most ranks anyway (top-k over a
+    few ranks), so the rows nobody reads cost little next to a dispatch kernel's per-route sends.
+
+    Ordering is the dispatch kernel's: the rows' last readers on the peers finished before the comm that
+    precedes every dispatch on this stream (the previous combine or the dispatch prologue)."""
+
+    def __init__(self, symm):
+        self.symm = symm  # owns this (``SymmBuffer.companions``)
+        self.rank, self.num_ranks = symm.rank, symm.num_ranks
+        self.rows_per_rank = symm.num_max_tokens_per_rank
+        self.rows, self.hidden = symm.dispatch_token_buffer.shape
+        offset = symm.dispatch_token_buffer.data_ptr() - symm.buffer.data_ptr()
+        region = slice(offset, offset + self.rows * self.hidden * 2)
+        self.peer_bytes = [
+            symm.symm_mem.get_buffer(r, (symm.num_bytes,), torch.uint8)[region] for r in range(self.num_ranks)
+        ]
+        self.mem = SymmetricMemory(symm.group, _FLAGS_ALIGN, signal_pad_size=0)
+        self.local_flags = self.mem.get_buffer(self.rank, (self.num_ranks + 1,), torch.int64)
+        self.peer_flag_table = torch.tensor(self.mem.buffer_ptrs, dtype=torch.int64, device="cuda")
+        self.stream = torch.cuda.Stream()
+
+    def _push(self, planes) -> None:
+        """``planes``: ``(rows [n, w], plane byte offset, row bytes)``, copied to rows ``rank * T_max ..``."""
+        self.stream.wait_stream(torch.cuda.current_stream())
+        start = self.rank * self.rows_per_rank
+        with torch.cuda.stream(self.stream):
+            for i in range(self.num_ranks):
+                dst = self.peer_bytes[(self.rank + i) % self.num_ranks]
+                for t, base, row_bytes in planes:
+                    lo = base + start * row_bytes
+                    dst[lo : lo + t.shape[0] * row_bytes].view(t.shape[0], row_bytes).copy_(
+                        t.view(torch.uint8)
+                    )
+            x_copy_signal(self.peer_flag_table, self.local_flags, self.num_ranks, self.rank)
+        for t, _, _ in planes:
+            t.record_stream(self.stream)
+
+    def _wait(self) -> None:
+        torch.cuda.current_stream().wait_stream(self.stream)
+        x_copy_wait(self.local_flags, self.num_ranks, self.rank)
+
+    def bf16(self, x: torch.Tensor) -> torch.Tensor:
+        """``dispatch_only_gfx1250(x, handle)``: the dispatch token buffer once every rank's x landed."""
+        self._push([(x.contiguous(), 0, self.hidden * 2)])
+        self._wait()
+        return self.symm.dispatch_token_buffer
+
+    def mxfp8(self, q: torch.Tensor, scale: torch.Tensor) -> tuple:
+        """``dispatch_only_gfx1250(q, handle, x_scale=scale)``: ``SymmBuffer.dispatch_fp8_views()``."""
+        h = self.hidden
+        self._push([(q.contiguous(), 0, h), (scale.contiguous(), self.rows * h, h // 32)])
+        self._wait()
+        return self.symm.dispatch_fp8_views()
+
+    def destroy(self, barrier: bool = False) -> None:
+        self.peer_bytes = []
+        self.mem.destroy(barrier)
+
+
+def get_dispatch_push(symm) -> DispatchPush:
+    """The heap's DispatchPush, made on first use (collective: every rank's first dispatch) and destroyed with it."""
+    state = symm.companions.get("dispatch_push")
+    if state is None:
+        state = symm.companions["dispatch_push"] = DispatchPush(symm)
+    return state

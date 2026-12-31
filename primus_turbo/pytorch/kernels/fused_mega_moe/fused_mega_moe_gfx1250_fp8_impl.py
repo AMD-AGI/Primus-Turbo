@@ -31,8 +31,8 @@ from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import (
     grouped_gemm_mxfp8_gfx1250,
     grouped_gemm_mxfp8_variable_k_gfx1250,
 )
-from primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel import dispatch_only_gfx1250
 from primus_turbo.flydsl.mega.gfx1250.bf16.gemm_combine_kernel import combine_only_gfx1250
+from primus_turbo.flydsl.mega.gfx1250.bf16.x_redispatch_kernel import get_dispatch_push
 from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import (
     DispatchHandle,
     run_dispatch_prologue,
@@ -41,6 +41,7 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
     TOKEN_ALIGNMENT,
     align,
     check_combine_capacity,
+    get_symm_buffer_for_mega_moe,
 )
 from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
@@ -127,7 +128,7 @@ def _send(t: torch.Tensor, handle: DispatchHandle, cols: bool = True) -> tuple:
     """Quantize ``t [T, H]`` by rows, dispatch them to the experts' ranks and gather the rows that landed here
     into pool order: ``(rows, scales, columns, scales)`` (the columns None without ``cols``)."""
     q, s = Q.quant_mxfp8_rows(t.contiguous())
-    rq, rs = dispatch_only_gfx1250(q, handle, x_scale=s)
+    rq, rs = get_dispatch_push(get_symm_buffer_for_mega_moe()).mxfp8(q, s)
     out = Q.grouped_gather_fp8_quant_mxfp8(
         rq,
         rs,
@@ -296,7 +297,9 @@ def stage2_post_norm_backward(
     handle = DispatchHandle(*handle)
     counts, prefix = handle.num_tokens_per_expert, handle.num_tokens_per_expert_prefix
     dw2 = act_col is not None
-    token_buffer = dispatch_only_gfx1250(grad_y.contiguous().to(torch.bfloat16), handle)
+    token_buffer = get_dispatch_push(get_symm_buffer_for_mega_moe()).bf16(
+        grad_y.contiguous().to(torch.bfloat16)
+    )
     dl2, grad_gate, d_norm_weight = _post_norm_backward_rows(
         token_buffer, l2, rstd, dispatch_weights, norm_weight, handle, need_norm_weight_grad
     )

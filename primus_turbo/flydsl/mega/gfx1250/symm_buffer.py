@@ -403,6 +403,9 @@ class SymmBuffer:
         self._dispatch_epoch = torch.zeros(EPOCH_SLOTS * EPOCH_SLOT_WORDS, dtype=torch.int64, device="cuda")
         self._combine_epoch = torch.zeros(EPOCH_SLOTS * EPOCH_SLOT_WORDS, dtype=torch.int64, device="cuda")
         self._sym_buffer = None  # cached so its peer-delta table stays alive with this heap
+        # per-heap companions with symmetric memory of their own (name -> object with ``destroy(barrier)``),
+        # destroyed with the heap, collectively
+        self.companions = {}
 
     def dispatch_fp8_views(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """The dispatch token buffer as MXFP8 tokens (``ep_intranode.dispatch_bf16_tile`` with scales):
@@ -436,6 +439,9 @@ class SymmBuffer:
             peers = self.num_ranks > 1 and self.group in dist.distributed_c10d._world.pg_map
             if peers:
                 self.group.barrier()
+            for companion in self.companions.values():
+                companion.destroy(barrier=peers)
+            self.companions = {}
             self.symm_mem.destroy()
             if peers:
                 self.group.barrier()

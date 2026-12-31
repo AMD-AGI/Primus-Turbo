@@ -42,7 +42,6 @@ from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_dispatch import (
 )
 from primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel import (
     dispatch_gemm_nt_gfx1250,
-    dispatch_only_gfx1250,
     dispatch_post_norm_dgrad_fits,
     dispatch_post_norm_dgrad_gfx1250,
 )
@@ -56,7 +55,10 @@ from primus_turbo.flydsl.mega.gfx1250.bf16.variable_k import (
 from primus_turbo.flydsl.mega.gfx1250.bf16.variable_k import (
     grouped_gemm_bf16_variable_k_flydsl_kernel as _variable_k,
 )
-from primus_turbo.flydsl.mega.gfx1250.bf16.x_redispatch_kernel import get_x_redispatch
+from primus_turbo.flydsl.mega.gfx1250.bf16.x_redispatch_kernel import (
+    get_dispatch_push,
+    get_x_redispatch,
+)
 from primus_turbo.flydsl.mega.gfx1250.dispatch_prologue_kernel import (
     DispatchHandle,
     finish_dispatch_prologue,
@@ -443,7 +445,7 @@ def stage2_post_norm_backward(
         )
     else:
         dl2, grad_gate, d_norm_weight = _post_norm_backward_rows(
-            dispatch_only_gfx1250(dy, handle),
+            get_dispatch_push(get_symm_buffer_for_mega_moe()).bf16(dy),
             l2,
             rstd,
             dispatch_weights,
