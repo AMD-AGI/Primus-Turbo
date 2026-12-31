@@ -13,7 +13,7 @@ Zero is a family of modules over one shared SDMA layer:
 | Module | What it provides | gfx1250 (MI455X) | gfx950 (MI355X) | Status |
 | --- | --- | --- | --- | --- |
 | common | user-mode SDMA queues and packets, the gfx1250 queue registry, system-scope sync | yes | yes | available |
-| [ZeroEP](#zeroep) | MoE expert-parallel dispatch, replay and combine through a shared staging pool (`ZeroEPPool`) | yes | yes | available |
+| [ZeroEP](#zeroep) | MoE expert-parallel dispatch, replay and combine through a shared staging pool (`ZeroEPPool`); dispatch + grouped GEMM and grouped GEMM + combine | yes | dispatch / combine only | available |
 | [Zero collectives](#zero-collectives) | standalone all-gather, reduce-scatter, all-reduce, all-to-all; the SDMA pusher and workspace the fused ops share | yes | pusher only | available |
 | [Zero GEMM](#zero-gemm) | the Zero GEMM tile (HipKittens-based, HIP) and its split-K weight gradient | GEMM | GEMM, weight gradient | available |
 | [Zero collective GEMMs](#zero-collective-gemms) | fused AG+GEMM, GEMM+RS, A2A+GEMM, GEMM+A2A and their group variants | yes | yes, with in-op weight gradients | available |
@@ -69,12 +69,16 @@ Backward replays the routing of a dispatch for the output gradient and combines 
 back, with the permuted-prob gradients.
 
 ```
-csrc/kernels/zero/ep/                                       zero_ep.cu, common/dispatch/combine/wait.cuh,
-                                                            <arch>/{tuning,queues,post,expand}.cuh
+csrc/kernels/zero/ep/                                       zero_ep.cu, common/dispatch/combine/wait/placed.cuh,
+                                                            <arch>/{tuning,queues,post,expand}.cuh,
+                                                            gfx1250/post_placed.cuh
 csrc/include/primus_turbo/zero_ep.h                         the C++ API (Engine)
 csrc/pytorch/zero_ep/                                       primus_turbo.pytorch._C.zero_ep.Engine
 primus_turbo/pytorch/kernels/moe/zero_ep_impl.py            ZeroEPPool: buffers, queues, launches
+primus_turbo/pytorch/kernels/moe/zero_ep_grouped_gemm_impl.py   the grouped GEMMs over placed transfers
+primus_turbo/flydsl/zero_ep/gfx1250/grouped_gemm_kernel.py  their FlyDSL grouped GEMM (chunk wait, m-block counters)
 primus_turbo/pytorch/ops/moe/zero_ep_dispatch.py            autograd ops
+primus_turbo/pytorch/ops/moe/zero_ep_grouped_gemm.py        autograd ops: dispatch + grouped GEMM, grouped GEMM + combine
 primus_turbo/pytorch/modules/moe/token_dispatcher.py        ZeroEPTokenDispatcher
 ```
 
@@ -111,6 +115,54 @@ iteration (one all-reduce), skips the optimizer step if it is set and calls `zer
 
 Environment: `HSA_ENABLE_SDMA=0`; the gfx1250 queue registry's `PRIMUS_TURBO_ZERO_SDMA_*` (lanes,
 active queues, queues per engine, watchdog) in [env.md](../env.md).
+
+### ZeroEP grouped GEMMs (gfx1250)
+
+`zero_ep_dispatch_grouped_gemm` runs an expert MLP's first grouped GEMM on the tokens' rows while the
+engines land them, and `zero_ep_grouped_gemm_combine` runs the second and sends each 256-row m-block of
+its output back to the tokens' ranks as soon as it is stored:
+
+```python
+from primus_turbo.pytorch.ops.moe.zero_ep_grouped_gemm import (
+    zero_ep_dispatch_grouped_gemm, zero_ep_grouped_gemm_combine)
+
+# w1 [El, 2F, H], w2 [El, H, F] (trans_b=True), or [El, H, 2F] / [El, F, H], as turbo.ops.grouped_gemm
+h, permuted_probs, group_lens, group_offs, handle = zero_ep_dispatch_grouped_gemm(
+    pool, x, topk_idx, probs, w1)
+a = act(h) * permuted_probs[:, None]                 # the experts apply the probs (Megatron)
+out = zero_ep_grouped_gemm_combine(a, w2, handle)    # weighted=True: the combine applies them instead
+```
+
+- The dispatch is *placed*: every (token, expert) row goes by its own SDMA copy straight to its row of
+  the expert-contiguous layout in the receiver's staging buffer, which is the GEMM's A as it stands (no
+  copy-out). The local experts are split into `chunks` (default 8) of about equal rows; each queue
+  signals a chunk as it lands, and each GEMM m-block waits only for its chunk. `h` has the layout of
+  `zero_ep_dispatch`'s `recv_x`.
+- The combine: the GEMM bumps a counter per m-block as its tiles are stored; the engines, held by a
+  `POLL_REGMEM` on it, copy the m-block's rows to their (token, k) slots at the source, and the final
+  sums the K slots of each token in fp32 in the order of k.
+- Backward: the combine's replays the output gradient as a placed transfer under the dgrad
+  `grad_a = dY @ w2` (NN, no transposed weights), then runs the wgrad on the replayed rows; the
+  dispatch's replays `x` (the forward keeps no `[rows, hidden]` activation), runs `grad_X = dh @ w1`
+  with the gradient combine moving each m-block as it is stored, and the wgrad of w1 on the replayed
+  rows while the combine moves. `_post` / `_wait` and `_post` / `_final` halves as for ZeroEP.
+- Placed transfers send a row per (token, expert) rather than per (token, rank), about 2.2x the bytes
+  at EP4 under uniform routing, and need `hidden * 2` to be a multiple of 256 bytes. The combine's K
+  slots per token are allocated at the first fused combine: `2 * max_tokens * num_topk` rows per rank
+  (940 MB at 4096 tokens, hidden 7168).
+
+One layer (fc1, SwiGLU x probs, fc2) on 4x MI455X, EP4, E = 256, top-8, hidden 7168, FFN 2048, uniform
+routing (`bench_zero_ep_grouped_gemm.py`, µs, rank max, median of 5 interleaved repeats):
+
+| Tokens per rank | Fused forward | ZeroEP + Turbo grouped GEMM | Fused fwd + bwd | ZeroEP + Turbo grouped GEMM |
+| --- | ---: | ---: | ---: | ---: |
+| 2048 | 1643 | 2136 (fused 0.77x) | 6682 | 7435 (fused 0.90x) |
+| 4096 | 2499 | 3502 (0.71x) | 9809 | 11169 (0.88x) |
+| 8192 | 4467 | 6204 (0.72x) | 16584 | 19793 (0.84x) |
+
+Against the same FlyDSL GEMM tile after a ZeroEP dispatch / before a ZeroEP combine, the fused forward
+ops are 2-13% faster (the dispatch side) and 8-13% (the combine side); the measurements, including the
+placed transfers alone, are in `docs/design/zero_ep_grouped_gemm.md` §1.5.
 
 ### Performance against DeepEP
 
@@ -252,8 +304,9 @@ with ZeroEP, 134.2 GB with DeepEP at 128 CUs and 141.1 GB with all-to-all.
 
 ```bash
 HSA_ENABLE_SDMA=0 pytest tests/pytorch/ops/test_zero_ep_dispatch.py \
-    tests/pytorch/modules/test_zero_ep_token_dispatcher.py
+    tests/pytorch/modules/test_zero_ep_token_dispatcher.py tests/pytorch/ops/test_zero_ep_grouped_gemm.py
 HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 4 benchmark/ops/training/bench_zero_ep_dispatch.py
+HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 4 benchmark/ops/training/bench_zero_ep_grouped_gemm.py
 # gfx950: queues are per peer link
 HSA_ENABLE_SDMA=0 torchrun --nproc-per-node 8 benchmark/ops/training/bench_zero_ep_dispatch.py --queues 1
 ```

@@ -425,19 +425,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("reset_staging_buffers", &zero_ep::Engine::reset_staging_buffers)
         .def("num_routing_buffers", &zero_ep::Engine::num_routing_buffers)
         .def("num_staging_buffers", &zero_ep::Engine::num_staging_buffers)
-        .def("dispatch", &zero_ep::Engine::dispatch)
-        .def("replay", &zero_ep::Engine::replay)
+        .def("dispatch", &zero_ep::Engine::dispatch, pybind11::arg("x"), pybind11::arg("topk_idx"),
+             pybind11::arg("probs"), pybind11::arg("epoch"), pybind11::arg("rbuf"),
+             pybind11::arg("rgen"), pybind11::arg("sbuf"), pybind11::arg("sgen"),
+             pybind11::arg("chunks") = 0)
+        .def("replay", &zero_ep::Engine::replay, pybind11::arg("x"), pybind11::arg("epoch"),
+             pybind11::arg("route_epoch"), pybind11::arg("rbuf"), pybind11::arg("rgen"),
+             pybind11::arg("sbuf"), pybind11::arg("sgen"), pybind11::arg("chunks") = 0,
+             pybind11::arg("cu_local") = true)
         .def("wait", &zero_ep::Engine::wait)
         .def("received_rows", &zero_ep::Engine::received_rows)
         .def("permuted_probs", &zero_ep::Engine::permuted_probs)
         .def("combine_post", &zero_ep::Engine::combine_post)
         .def("combine_final", &zero_ep::Engine::combine_final)
+        .def("placed_layout", &zero_ep::Engine::placed_layout)
+        .def("placed_join", &zero_ep::Engine::placed_join)
+        .def("set_slot_buffers", &zero_ep::Engine::set_slot_buffers)
+        .def("placed_combine_post", &zero_ep::Engine::placed_combine_post)
+        .def("placed_combine_final", &zero_ep::Engine::placed_combine_final)
         .def("release", &zero_ep::Engine::release)
         .def("overflow_flag", &zero_ep::Engine::overflow_flag)
         .def("destroy", &zero_ep::Engine::destroy)
         .def_static("routing_buffer_bytes", &zero_ep::Engine::routing_buffer_bytes)
         .def_static("staging_signal_bytes", &zero_ep::Engine::staging_signal_bytes)
         .def_static("combine_ctrl_bytes", &zero_ep::Engine::combine_ctrl_bytes)
+        .def_static("staging_chunk_offset", &zero_ep::Engine::staging_chunk_offset)
+        .def_static("max_chunks", &zero_ep::Engine::max_chunks)
+        .def_static("max_queues", &zero_ep::Engine::max_queues)
         .def_static("kfd_node", &zero_ep::Engine::kfd_node)
         .def_static("arch", &zero_ep::Engine::arch)
         .def_static("rows_uncached", &zero_ep::Engine::rows_uncached)

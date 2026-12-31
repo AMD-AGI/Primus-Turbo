@@ -43,6 +43,10 @@ KERNELS = {
     "deep_ep.intranode": "primus_turbo.flydsl.deep_ep.intranode_v2_kernel",
     # The FlyDSL backend of the Zero AG / RS GEMMs: FlyDSL GEMM tiles over the Zero workspace and SDMA pushes
     "fused_collective_gemm.zero": "primus_turbo.flydsl.fused_collective_gemm.gfx1250",
+    # The grouped GEMM of the ZeroEP grouped GEMM ops: the Mega tile over a placed transfer's rows, each
+    # m-block waiting for its chunk, or bumping its counter for the combine
+    # (primus_turbo.pytorch.ops.moe.zero_ep_grouped_gemm)
+    "zero_ep.grouped_gemm": "primus_turbo.flydsl.zero_ep.gfx1250",
 }
 
 # Implementation-layer modules (primus_turbo/pytorch/kernels): what the ops call on gfx1250.

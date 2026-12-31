@@ -94,7 +94,7 @@ NUM_BUFFERS = 2
 GFX1250_LDS_BYTES = 320 * 1024
 
 
-def tile_geometry(tile_m: int, tile_n: int, tile_k: int, b_nn: bool = False):
+def tile_geometry(tile_m: int, tile_n: int, tile_k: int, b_nn: bool = False, num_buffers: int = NUM_BUFFERS):
     """(LDS row bytes, A stage bytes, buffer pitch, arena bytes) of one tile configuration.
 
     The B stage is ``tile_n`` rows of ``tile_k`` (NT) or ``tile_k`` rows of ``tile_n`` (``b_nn``)."""
@@ -103,7 +103,7 @@ def tile_geometry(tile_m: int, tile_n: int, tile_k: int, b_nn: bool = False):
     b_rows, b_row = (tile_k, tile_n * EB + _nn_b_pad(tile_n, EB)) if b_nn else (tile_n, lds_row)
     stage_b = ((b_rows * b_row + 15) // 16) * 16
     pitch = ((stage + stage_b + 1023) // 1024) * 1024
-    arena = max(NUM_BUFFERS * pitch, tile_m * tile_n * EB)
+    arena = max(num_buffers * pitch, tile_m * tile_n * EB)
     return lds_row, stage, pitch, arena
 
 
@@ -265,6 +265,8 @@ def nt_gemm_tile(
     c_add_cache_modifier: int = 0,
     c_add_wait=None,
     c_add_batch: int = 8,
+    num_buffers: int = NUM_BUFFERS,
+    head_pipe: int = 0,
 ):
     """One ``tile_m x tile_n`` block; must be called by all ``m_warp * n_warp`` waves.
 
@@ -276,12 +278,17 @@ def nt_gemm_tile(
     block reads its columns ``blk_n ..``, and ``i32_n`` (N, at least ``tile_n``) bounds that
     read. C is written at byte address ``c_addr`` with row stride
     ``ldc``, ``m_rows`` rows and ``n_valid`` columns kept. ``live`` (wave-uniform i1) turns the
-    tile into a no-op. ``c_cache_modifier`` is the C stores' cache policy (``CPOL_DEVICE_STREAM``
-    when another workgroup consumes C in the same launch). ``issue_first`` issues the next
-    k-tile's loads at the top of the k-tile body, ahead of its fragment reads; the buffer they fill
-    was drained by the previous k-tile's fence. ``lds_cosched`` (needs ``issue_first``) issues each
-    sub-step's fragment reads one per matrix op of the previous sub-step, one scheduling region per
-    sub-step, holding the running sub-step's fragments live to its end.
+    tile into a no-op. ``num_buffers`` (dense A only; K at least that many k-tiles) is the depth of the
+    k-tile ring: ``num_buffers - 1`` k-tiles in flight ahead of the one computed, for tiles whose
+    matrix work per k-tile is too short to cover one load. ``c_cache_modifier`` is the C stores'
+    cache policy (``CPOL_DEVICE_STREAM`` when another workgroup consumes C in the same launch).
+    ``issue_first`` issues the next k-tile's loads at the top of the k-tile body, ahead of its
+    fragment reads; the buffer they fill was drained by the previous k-tile's fence. ``lds_cosched``
+    (needs ``issue_first``) issues each sub-step's fragment reads one per matrix op of the previous
+    sub-step, one scheduling region per sub-step, holding the running sub-step's fragments live to
+    its end. ``head_pipe`` (needs ``lds_cosched`` and ``num_buffers=2``) runs that many of the matrix ops
+    deferred into a k-tile's barrier window ahead of the barrier wait; behind it the next k-tile's first
+    sub-step is read, one fragment per remaining matrix op, and carried into that k-tile.
     ``edge_a_cache_modifier`` (gather only) is the cache policy of the first and the last k-tile's A
     loads, where a gathered row can share a cache line with its neighbour (see ``GATHER_LINE_BYTES``).
     ``a_byte_off`` (dense only, i64) replaces ``a_row0 * lda`` as the tile's byte offset from
@@ -303,12 +310,19 @@ def nt_gemm_tile(
     num_waves = m_warp * n_warp
     block = num_waves * WAVE
     LDS_ROW, STAGE_A, PITCH, _arena = tile_geometry(tile_m, tile_n, tile_k, b_nn)
+    NB = num_buffers
+    assert NB >= NUM_BUFFERS and not (gather and NB > NUM_BUFFERS), "a deeper ring needs dense A"
     LDS_B_ROW = tile_n * EB + _nn_b_pad(tile_n, EB)
     B_DELTA = STAGE_A
     R = 2  # fragment ring depth
     # Not an assert: without issue_first the co-scheduled loop never issues the next k-tile's
     # loads, so `python -O` would turn a bad combination into stale LDS reads.
     resolve_lds_cosched(int(lds_cosched), issue_first, tile_m, tile_n, m_warp, n_warp)
+    if head_pipe and not (lds_cosched and NB == 2 and head_pipe + 2 * (wmma_m_rep + wmma_n_rep) <= n_acc):
+        raise ValueError(
+            f"head_pipe={head_pipe} needs lds_cosched, num_buffers=2 and head_pipe plus the "
+            f"{2 * (wmma_m_rep + wmma_n_rep)} reads of a sub-step within its {n_acc} matrix ops"
+        )
     assert ldc % 2 == 0, "the epilogue stores whole i32 words"
 
     tid = fx.Int32(fx.thread_idx.x)
@@ -321,7 +335,7 @@ def nt_gemm_tile(
 
     K_TILES = i32_k // tile_k
     # a dead tile runs no k-tile at all; every extent below is 0 as well
-    n_steady = live.select(K_TILES - fx.Int32(NUM_BUFFERS - 1), fx.Int32(0))
+    n_steady = live.select(K_TILES - fx.Int32(NB - 1), fx.Int32(0))
     zero32 = fx.Int32(0)
     m_ext = live.select(m_rows, zero32)
     n_ext = live.select(n_valid, zero32)
@@ -618,13 +632,28 @@ def nt_gemm_tile(
         wt = [_rmem(8, load_b(buf, wn, ks)) for wn in range_constexpr(wmma_n_rep)]
         return act, wt
 
-    def _mma_ks(state):
+    def _mma_ks(state, lo=0, hi=n_acc):
+        # matrix ops lo .. hi - 1 of the sub-step, in issue order
         act, wt = state
         for wm in range_constexpr(wmma_m_rep):
             for wn_raw in range_constexpr(wmma_n_rep):
                 wn = (wmma_n_rep - 1 - wn_raw) if (wm % 2 == 1) else wn_raw
                 idx = wm * wmma_n_rep + wn
-                fx.gemm(wmma_atom, c_frags[idx], wt[wn], act[wm], c_frags[idx])
+                if const_expr(lo <= wm * wmma_n_rep + wn_raw < hi):
+                    fx.gemm(wmma_atom, c_frags[idx], wt[wn], act[wm], c_frags[idx])
+
+    head = None
+    if const_expr(head_pipe):
+        head = (
+            [fx.make_rmem_tensor(8, fx.Int32) for _ in range_constexpr(wmma_m_rep)],
+            [fx.make_rmem_tensor(8, fx.Int32) for _ in range_constexpr(wmma_n_rep)],
+        )
+
+    def _load_head(buf):
+        for wm in range_constexpr(wmma_m_rep):
+            head[0][wm].store(load_a(buf, wm, 0))
+        for wn in range_constexpr(wmma_n_rep):
+            head[1][wn].store(load_b(buf, wn, 0))
 
     def _hold_live(state):
         # `llvm.fake.use` emits nothing; it keeps the running sub-step's fragments allocated until its
@@ -633,16 +662,21 @@ def nt_gemm_tile(
         for t in act + wt:
             _llvm.call_intrinsic(None, "llvm.fake.use", [_raw(t.load())], [], [])
 
-    def compute_ktile(buf, prefetch_kt):
-        """K_WS sub-steps; the last one is returned to run inside the barrier window."""
+    def compute_ktile(buf, prefetch_kt, carried=None):
+        """K_WS sub-steps; the last one is returned to run inside the barrier window. ``carried``: the
+        first sub-step's fragments, read by the previous k-tile's window."""
         ring = [None] * R
         if const_expr(issue_first and prefetch_kt is not None):
             rocdl.sched_barrier(0)
-            issue(prefetch_kt % NUM_BUFFERS, prefetch_kt)
+            issue(prefetch_kt % NB, prefetch_kt)
             rocdl.sched_barrier(0)
-        ring[0] = _load_ks(buf, 0)
+        if const_expr(carried is None):
+            ring[0] = _load_ks(buf, 0)
+        else:
+            ring[0] = carried
         if const_expr(lds_cosched):
-            rocdl.sched_dsrd(KS_DS)
+            if const_expr(carried is None):
+                rocdl.sched_dsrd(KS_DS)
             rocdl.sched_barrier(0)
             for ks in range_constexpr(K_WS):
                 # only this sub-step's reads are in flight here (R = 2)
@@ -665,7 +699,7 @@ def nt_gemm_tile(
             rocdl.s_wait_dscnt(min(K_WS - 1 - ks, R - 1) * KS_DS)
             if const_expr(ks == 0 and prefetch_kt is not None and not issue_first):
                 rocdl.sched_barrier(0)
-                issue(prefetch_kt % NUM_BUFFERS, prefetch_kt)
+                issue(prefetch_kt % NB, prefetch_kt)
                 rocdl.sched_barrier(0)
             if const_expr(ks < K_WS - 1):
                 _mma_ks(ring[ks % R])
@@ -677,26 +711,53 @@ def nt_gemm_tile(
         rocdl.sched_barrier(0)
         return ring[(K_WS - 1) % R]
 
-    def split_fence(tail):
-        tdm_ops.tensor_wait(0)
+    def split_fence(tail, outstanding=0, next_buf=None):
+        # the next k-tile has landed once at most `outstanding` later ones are in flight
+        tdm_ops.tensor_wait(outstanding)
         if const_expr(gather and not tdm_gather):
             _rocdl.s_wait_asynccnt(0)
         rocdl.sched_barrier(0)
         rocdl.s_barrier_signal(_WG_BARRIER)
         rocdl.sched_barrier(0)
-        _mma_ks(tail)
-        rocdl.sched_barrier(0)
-        rocdl.s_barrier_wait(_WG_BARRIER)
+        if const_expr(next_buf is None):
+            _mma_ks(tail)
+            rocdl.sched_barrier(0)
+            rocdl.s_barrier_wait(_WG_BARRIER)
+        else:
+            # past the wait every wave's share of the next k-tile is in LDS
+            _mma_ks(tail, 0, head_pipe)
+            rocdl.sched_barrier(0)
+            rocdl.s_barrier_wait(_WG_BARRIER)
+            rocdl.sched_barrier(0)
+            _load_head(next_buf)
+            _mma_ks(tail, head_pipe)
+            for _j in range_constexpr(KS_DS):
+                rocdl.sched_dsrd(1)
+                rocdl.sched_mfma(1)
+            rocdl.sched_mfma(n_acc - head_pipe - KS_DS)
+            _hold_live(tail)
+            rocdl.sched_barrier(0)
 
     issue(0, 0, prologue=True)
+    for j in range_constexpr(1, NB - 1):
+        issue(j, j)
     if const_expr(gather and not tdm_gather):
         _rocdl.s_wait_asynccnt(0)
-    _pipeline_fence(outstanding=0)
+    _pipeline_fence(outstanding=NB - 2)
+    if const_expr(head_pipe):
+        _load_head(_bidx(_buf_ptr(0)))
     for kt in range(n_steady):
-        buf = _bidx(_buf_ptr(kt % NUM_BUFFERS))
-        split_fence(compute_ktile(buf, kt + 1))
-    buf = _bidx(_buf_ptr(n_steady % NUM_BUFFERS))
-    _mma_ks(compute_ktile(buf, None))
+        buf = _bidx(_buf_ptr(kt % NB))
+        if const_expr(head_pipe):
+            split_fence(compute_ktile(buf, kt + (NB - 1), head), NB - 2, _bidx(_buf_ptr((kt + 1) % NB)))
+        else:
+            split_fence(compute_ktile(buf, kt + (NB - 1)), NB - 2)
+    for j in range_constexpr(NB - 1):
+        buf = _bidx(_buf_ptr((n_steady + j) % NB))
+        if const_expr(j < NB - 2):
+            split_fence(compute_ktile(buf, None), NB - 3 - j)
+        else:
+            _mma_ks(compute_ktile(buf, None, head))
 
     # ---- epilogue: accumulators -> LDS (row-major tile) -> 16 B buffer stores ----
     accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]

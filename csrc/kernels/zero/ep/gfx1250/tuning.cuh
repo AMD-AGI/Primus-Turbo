@@ -53,6 +53,10 @@ constexpr int kCopyUnroll   = 16; // uint4 loads in flight per lane in the local
 constexpr int kReduceChunks = 4;  // 16-byte chunks per lane and row in a combine reduce step
 constexpr int kReduceRows   = 2;  // rows loaded together in a combine reduce step
 constexpr int kRedTok       = 2;  // tokens per combine reduce block
+// kReduceChunks and kReduceRows for the placed combine final, a wave per token: twice the rows
+// per round trip (8 rows: occupancy 3 and slower at 8192 tokens).
+constexpr int kPlacedReduceChunks = 4;
+constexpr int kPlacedReduceRows   = 4;
 // Tokens per combine post step. A step is a few round trips (its tags, the ring stores, the write
 // pointer in host memory, the doorbell); the 16 queues take a 16th of all sources' tokens each.
 constexpr int kPostWin  = 64;
