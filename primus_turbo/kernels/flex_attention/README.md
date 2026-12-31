@@ -1,27 +1,13 @@
 # Flex attention kernels
 
-Attention with a mask and a score modification chosen from a fixed menu (causal, sliding window, document masks;
-soft-capping, relative bias...), forward and backward, over dense or variable-length sequences. A user's arbitrary
-Python mod is not a kernel's input: a Cell lists the masks and mods it runs and refuses every other one.
+Attention with a mask and a score modification chosen from a fixed menu (causal, sliding window and document masks;
+soft-capping), forward and backward. A user's arbitrary Python mod is not a kernel's input: a Cell lists the masks
+and mods it runs and refuses every other one.
 
 Not here: plain softmax attention ([`attention/`](../attention/README.md)).
 
-This directory is for people who write kernels; which Cell runs a call is the operator's dispatch, which
-`flex_attention` does not have yet.
-
-## Calls
-
-A Cell has three entries used together: `prepare` builds the explicit mask context (block lists or the kernels'
-causal / window flags) that the caller keeps while it runs calls with that mask, `forward` and `backward` take it.
-The menu of masks and mods, and what `backward` reads of `forward`, are in each Cell's `contract`.
-
-## No contract yet
-
-There is no `dispatch/flex_attention/contracts/` yet, so the Cells name no `harness`: `bench` cannot time them and
-they have no records; each Cell's own tests are its evidence, and its manifest's `contract` says what a call means.
-`check` holds every Cell of the operator to the same shape fields (b, sq, sk, hq, hk, dqk, dv). A contract would
-define the three entries, the menu of masks and score mods as forms, the mask context, and the shapes every Cell's
-evidence includes.
+This directory is for people who write kernels. Which Cell runs a call would be the operator's dispatch, which flex
+attention does not have yet: the front ends call their own kernels.
 
 ## Layout
 
@@ -33,6 +19,21 @@ flex_attention/generic/<cell>/    # source that fits several; the manifest lists
 `python -m primus_turbo.kernels list --operator flex_attention` lists the Cells from their manifests. Adding one
 edits nothing in this file.
 
+## Contract
+
+The Cells implement [`dispatch/flex_attention/contracts/flex_attention.py`](../../dispatch/flex_attention/contracts/flex_attention.py):
+dense calls, bf16 / fp16, operands stored `bshd` or `bhsd`. A call has three entries used together (the contract's
+`ENTRIES`): `prepare` makes the explicit mask context of a mask spec, which the caller keeps while it runs calls with
+it and releases by dropping it; `forward` writes `out` and `lse`, `backward` writes `dq`, `dk` and `dv`, all of them
+preallocated by the caller. More keywords of a Cell's own, with defaults, are allowed (the variable-length arguments,
+for instance).
+
+**Forms.** The `mask` (`none`, `causal`, `sliding_window`, `document`) and the `score_mod` (`none`, `softcap`) are forms
+(`TAKES`): a Cell lists under `takes` what it runs, refuses the rest with `ValueError`, and is checked against an fp32
+reference and recorded form by form. The masks are aligned to the top left.
+
+Variable-length calls (`cu_seqlens`) and the relative-bias score mod are not in the contract yet.
+
 ## Developing and validating
 
 Start with the [kernel-develop](../../../agent/skills/kernel-develop/SKILL.md) skill and the
@@ -40,6 +41,7 @@ Start with the [kernel-develop](../../../agent/skills/kernel-develop/SKILL.md) s
 
 ```bash
 python -m primus_turbo.kernels check
-python -m primus_turbo.kernels build flex_attention/<arch>/<cell>   # native Cells only, after an edit
 python -m primus_turbo.kernels test  flex_attention/<arch>/<cell>
+python -m primus_turbo.kernels bench flex_attention/<arch>/<cell> --record    # nothing else on the GPU
+python -m primus_turbo.kernels evidence flex_attention/<arch>/<cell>
 ```

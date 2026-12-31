@@ -1077,6 +1077,72 @@ def test_a_contract_that_states_its_operands_names_the_one_entry(tmp_path):
     assert errors == {}
 
 
+PAIR_CONTRACT = '''"""A contract of two entries used together."""
+FIELDS = ("m", "n")
+LAYOUTS = ("rows", "cols")
+ENTRIES = ("fwd", "bwd")
+OPERANDS = {"fwd": ("x",), "bwd": ("dy", "x", "y")}
+KEYWORDS = {"fwd": ("scale",), "bwd": ("scale",)}
+'''
+
+
+def test_a_contract_of_several_entries_holds_each_to_its_operands_and_keywords(tmp_path):
+    """``ENTRIES``: a Cell has exactly those entries, each taking its ``OPERANDS`` by position and at least its
+    ``KEYWORDS``; the layouts say how the operands are stored, so a Cell of several layouts keeps the entries."""
+    _contract(tmp_path, PAIR_CONTRACT, operator="pair", name="pair")
+    pair = {"fwd": "src/entry.py:fwd", "bwd": "src/entry.py:bwd"}
+    good = "def fwd(x, *, scale): pass\ndef bwd(dy, x, y, *, scale, extra=0): pass\n"
+
+    def cell(name, source, **changes):
+        changes = {"entry": pair, "layout": ["rows", "cols"], "shapes": [{"m": 1, "n": 1}], **changes}
+        return make_cell(tmp_path, f"pair/gfx950/{name}", files={"src/entry.py": source}, **changes)
+
+    cell("good", good)
+    cell("one_layout", good, layout="rows")
+    assert kernels.check(tmp_path) == []
+    cell("renamed", good.replace("def fwd(x,", "def fwd(z,"))
+    cell("no_scale", good.replace("def bwd(dy, x, y, *, scale, extra=0)", "def bwd(dy, x, y)"))
+    cell("one_entry", good, entry="src/entry.py:fwd")
+    errors = {e.split(":")[0].split("/")[-1]: e for e in kernels.check(tmp_path)}
+    says = "as dispatch/pair/contracts/pair.py says (more keywords of its own may follow)"
+    assert errors.pop("renamed").endswith(f"entry fwd is fwd(x, *, scale) {says}, not fwd(z, *, scale)")
+    assert errors.pop("no_scale").endswith(f"entry bwd is bwd(dy, x, y, *, scale) {says}, not bwd(dy, x, y)")
+    assert "the entries are ['fwd', 'bwd']" in errors.pop("one_entry")
+    assert errors == {}
+
+
+@pytest.mark.parametrize(
+    "change, error",
+    [
+        ('OPERANDS = {"fwd": ("x",)}', "OPERANDS maps each entry of ENTRIES to a tuple of argument names"),
+        (
+            'KEYWORDS = {"side": ("scale",)}',
+            "KEYWORDS maps each entry of ENTRIES to a tuple of argument names",
+        ),
+        ("ENTRIES = None", "KEYWORDS belongs to a contract of several ENTRIES"),
+    ],
+)
+def test_the_words_of_a_contract_of_several_entries_are_per_entry(tmp_path, change, error):
+    name = change.split(" =")[0]
+    source = "\n".join(
+        change if line.startswith(f"{name} =") else line for line in PAIR_CONTRACT.splitlines()
+    )
+    _contract(tmp_path, source.replace("ENTRIES = None\n", "") + "\n", operator="pair", name="pair")
+    assert _cell.contract_constants(tmp_path, "pair", "pair") == (
+        None,
+        f"dispatch/pair/contracts/pair.py: {error}",
+    )
+
+
+def test_accepts_takes_the_calls_of_a_cell_without_layouts(tmp_path):
+    """A Cell whose operator has no layouts is asked with ``layout`` None (``request``), and takes such a call."""
+    path = make_cell(tmp_path, "solo/gfx950/a", layout=None, shapes=[{"m": [1, 8]}])
+    cell = kernels.load(path, tmp_path)
+    assert kernels.accepts(cell, kernels.request(cell, {"m": 4}))
+    assert not kernels.accepts(cell, {**kernels.request(cell, {"m": 4}), "layout": "NT"})
+    assert not kernels.accepts(cell, kernels.request(cell, {"m": 9}))
+
+
 @pytest.mark.parametrize(
     "name, message",
     [
