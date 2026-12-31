@@ -31,7 +31,41 @@ CONV = "primus_turbo/kernels/conv"
 DEFAULT, OTHER = f"{CONV}/gfx950/persistent", f"{CONV}/gfx950/narrow"
 SHARED = "primus_turbo/common/device"
 
+SETUP, WORKFLOW = "setup.py", ".github/workflows/ci.yaml"
+
 TREE = {
+    SETUP: """
+def has_fp4():
+    return bool(os.environ.get("FP4"))
+def get_common_flags():
+    flags = ["-O3"]
+    if has_fp4():
+        flags.append("-DWITH_FP4")
+    return flags
+def build_kernels_extension():
+    return Extension("kernels", get_common_flags(), CELL_METADATA.units())
+def build_torch_extension():
+    return Extension("torch", get_common_flags())
+def build_jax_extension():
+    return Extension("jax", get_common_flags())
+if __name__ == "__main__":
+    print("building")
+    install_requires = []
+    install_requires.append("flydsl>=0.3")
+    setup(install_requires)
+""",
+    WORKFLOW: """
+env:
+  VERSION: 1
+jobs:
+  code-lint:
+    run: lint
+  unittest-pytorch-gfx942:
+    # The suite.
+    run: pytest tests/pytorch
+  unittest-jax-gfx942:
+    run: pytest tests/jax
+""",
     "primus_turbo/__init__.py": "",
     "primus_turbo/pytorch/__init__.py": "import primus_turbo.pytorch.ops\nfloat8 = 1\n",
     f"{OPS}/__init__.py": "from .attention import *\nfrom .gemm import *\nfrom .rope import rope\n",
@@ -60,6 +94,7 @@ def reset_cache(): pass
 """,
     f"{KERNELS}/__init__.py": "",
     f"{KERNELS}/attn.py": """
+import flydsl
 import primus_turbo.common.envs as envs
 from .utils.helper import TILE, swizzle
 def run():
@@ -141,6 +176,8 @@ inline int unused_pack() { return 0; }
     "csrc/kernels/fp4.cu": """
 #include "primus_turbo/fp4.h"
 #include "primus_turbo/pack.cuh"
+#ifdef WITH_FP4
+#endif
 namespace turbo {
 __global__ void fp4_kernel(int *x) {
 #if PACK_BITS == 4
@@ -167,7 +204,11 @@ TORCH_LIBRARY(primus_turbo_cpp_extension, m) {
     m.impl("quant_fp8", quant_fp8_impl);
 }
 """,
-    "primus_turbo/kernels/_cell.py": "def by_id(name): pass\ndef harness_constants(name): pass\n",
+    "primus_turbo/kernels/_cell.py": """
+def by_id(name): pass
+def harness_constants(name): pass
+def units(): pass
+""",
     f"{CONV}/dispatch.py": """
 from primus_turbo.kernels import _cell
 from primus_turbo.kernels.conv import defaults
@@ -223,9 +264,12 @@ def test(): close(norm(1), 1)
     "tests/jax/test_attn.py": "from primus_turbo.jax.lax.attn import attn\ndef test(): attn()\n",
     f"{INCLUDE}/norm.h": "namespace turbo::norm {\nvoid start(int *x);\n} // namespace turbo::norm\n",
     f"{INCLUDE}/queue.h": "namespace turbo::queue {\nvoid start(int *x);\n} // namespace turbo::queue\n",
+    # A header that the code of another "start" includes does not mean that one.
+    f"{INCLUDE}/macros.h": "inline void check() { timer.start(); }\n",
     # Its own header, which it does not include, is the one with its namespaces.
     "csrc/kernels/norm.cu": "namespace turbo::norm {\nvoid start(int *x) { x[0] = 0; }\n} // namespace turbo::norm\n",
-    "csrc/kernels/queue.cu": "namespace turbo::queue {\nvoid start(int *x) { x[0] = 1; }\n} // namespace turbo::queue\n",
+    "csrc/kernels/queue.cu": '#include "primus_turbo/macros.h"\n'
+    "namespace turbo::queue {\nvoid start(int *x) { x[0] = 1; }\n} // namespace turbo::queue\n",
     "csrc/jax/extensions.h": """
 XLA_FFI_DECLARE_HANDLER_SYMBOL(NormFwdHandler);
 int WorkspaceSize(int x);
@@ -236,7 +280,11 @@ int WorkspaceSize(int x);
 ffi::Error NormFwdFFI(int *x) { norm::start(x); }
 XLA_FFI_DEFINE_HANDLER_SYMBOL(NormFwdHandler, NormFwdFFI, ffi::Ffi::Bind());
 """,
-    "csrc/jax/grouped.cpp": '#include "jax/extensions.h"\nint WorkspaceSize(int x) { return x; }\n',
+    "csrc/jax/grouped.cpp": """
+#include "jax/extensions.h"
+#include "primus_turbo/macros.h"
+int WorkspaceSize(int x) { check(); return x; }
+""",
     JAX_BINDINGS: """
 #include "jax/extensions.h"
 pybind11::dict Registrations() {
@@ -355,6 +403,16 @@ def edit_jax(name, old, new):
         (edit(f"{CONV}/defaults/gfx950.py", "persistent", "narrow"), {"conv"}),
         (edit(f"{CONV}/_harness/conv.py", "{}", "{1: 2}"), {"conv"}),
         (edit(f"{CONV}/_harness/conv.py", "pass", "return 1"), set()),
+        (edit("primus_turbo/kernels/_cell.py", "by_id(name): pass", "by_id(name): return 1"), {"pin"}),
+        # Of the build, what a macro or a package concerns; of CI, the jobs of the suite.
+        (edit(SETUP, "return bool", "return not"), {"fp4"}),
+        (edit(SETUP, "-DWITH_FP4", "-DWITH_FP4=2"), {"fp4"}),
+        (edit(SETUP, "flydsl>=0.3", "flydsl>=0.4"), {"attention"}),
+        (edit(SETUP, '"jax", ', '"jax", 1, '), set()),
+        (edit(SETUP, "building", "building it"), set()),
+        (edit(WORKFLOW, "run: lint", "run: lint --all"), set()),
+        (edit(WORKFLOW, "tests/jax", "tests/jax -v"), set()),
+        (edit(WORKFLOW, "The suite.", "All of it."), set()),
         # Code that cells share.
         (edit(f"{SHARED}/prims.py", "pass", "return 1"), {"conv", "race"}),
         (edit(f"{SHARED}/prims.py", "def", "print()\ndef"), {"conv", "race"}),
@@ -398,7 +456,15 @@ def test_runs_the_tests_that_use_the_change(change, files, tests):
         (edit_jax(HELPER, "def layout_a(): pass", "def layout_a(): import primus_turbo.pytorch"), {"attn"}),
         # JAX itself loads the package.
         (edit_jax("primus_turbo/jax/__init__.py", "registrations", "registrations as r"), [FULL_JAX]),
-        ({"setup.py": ""}, [FULL_JAX]),
+        # A fixture that imports the other framework is for that one's tests.
+        (edit_jax(CONFTEST, "def ledger(): pass", "def ledger(): import primus_turbo.pytorch"), set()),
+        # The build and CI.
+        (edit_jax(SETUP, "-DWITH_FP4", "-DWITH_FP4=2"), set()),
+        (edit_jax(SETUP, "flydsl>=0.3", "flydsl>=0.4"), {"attn"}),
+        (edit_jax(SETUP, '"torch", ', '"torch", 1, '), set()),
+        (edit_jax(SETUP, '"jax", ', '"jax", 1, '), [FULL_JAX]),
+        (edit_jax(WORKFLOW, "tests/jax", "tests/jax -v"), [FULL_JAX]),
+        (edit_jax(WORKFLOW, "tests/pytorch", "tests/pytorch -v"), set()),
     ],
 )
 def test_runs_the_jax_tests_that_use_the_change(change, files, tests):
@@ -417,12 +483,21 @@ def test_changes_add_up(change):
 @pytest.mark.parametrize(
     "files",
     [
-        {"setup.py": "", **edit(f"{OPS}/rope.py", "pass", "return 1")},
+        {**edit(SETUP, "-O3", "-O2"), **edit(f"{OPS}/rope.py", "pass", "return 1")},
+        edit(SETUP, '"torch", ', '"torch", 1, '),
+        edit(SETUP, "setup(", "setup(1, "),
+        edit(SETUP, "flydsl>=0.3", "unknown"),
+        edit(
+            SETUP,
+            '    print("building")\n    install_requires = []\n',
+            '    install_requires = []\n    print("building")\n',
+        ),
         {"3rdparty/hipkittens": ""},
-        {".github/workflows/ci.yaml": ""},
+        edit(WORKFLOW, "tests/pytorch", "tests/pytorch -v"),
+        edit(WORKFLOW, "VERSION: 1", "VERSION: 2"),
         {"tools/ci/run_pytest.py": ""},
         {"primus_turbo/kernels/gemm/manifest.yaml": ""},
-        edit("primus_turbo/kernels/_cell.py", "pass\ndef", "return 1\ndef"),
+        edit("primus_turbo/kernels/_cell.py", "units(): pass", "units(): return 1"),  # setup.py uses it
         {"csrc/kernels/mla/k_delta.hip": ""},
         edit("csrc/kernels/fp4.cu", "namespace turbo {\n", "#include <hip.h>\nnamespace turbo {\n"),
         edit(CONFTEST, "(config): pass", "(config): return 1"),  # a hook

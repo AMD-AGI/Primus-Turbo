@@ -25,9 +25,11 @@ little.
   * A kernel cell (``primus_turbo/kernels/<operator>/<arch>/<cell>/``) is imported by a computed name. A change in it
     touches what names the cell, such as its operator's defaults, and the tests that let other cells run too.
   * Not followed: calls through a registry (``for t in tuners: t.clear()``) and what loading ``FACADES`` sets off.
-  * The whole suite runs for a change of the build, of how CI runs the tests, of a hook or an autouse fixture, of
-    C++ that leads to no operator or cell, of a file of the package it cannot place, and after any error. The
-    reasons go to stderr.
+  * In setup.py a changed macro touches the C++ that mentions it, a changed requirement what imports the package,
+    and a function for one framework's extension that framework. In ci.yaml the job that changed counts.
+  * The whole suite runs for any other change of the build or of how CI runs the tests, of a hook or an autouse
+    fixture, of C++ that leads to no operator or cell, of a file of the package it cannot place, and after any
+    error. The reasons go to stderr.
 """
 
 import ast
@@ -43,10 +45,12 @@ from pathlib import Path
 
 # What every test depends on: how the extensions are built, and how CI installs the package and runs the tests.
 EVERY_TEST = re.compile(
-    r"3rdparty(/.*)?|\.gitmodules|setup\.py|pyproject\.toml|requirements\.txt|\.github/(workflows/ci\.yaml|scripts/.*)"
+    r"3rdparty(/.*)?|\.gitmodules|pyproject\.toml|requirements\.txt|\.github/scripts/.*"
     r"|tools/((__init__|build_ext|build_utils|patch)|ci/(run_pytest|coverage_subprocess))\.py"
-    r"|primus_turbo/kernels/_(cell|build)\.py"
 )
+# These two only for what changed in them.
+SETUP, WORKFLOW = "setup.py", ".github/workflows/ci.yaml"
+NOT_TEST_JOBS = re.compile(r"code-lint|build-multiarch-\w+|coverage-report")
 # Packages whose __init__.py only re-exports what is below them.
 FACADES = """
     primus_turbo primus_turbo.pytorch primus_turbo.pytorch.core primus_turbo.pytorch.modules
@@ -67,6 +71,7 @@ CODE = re.compile(rf"{CPP.pattern}|(?!csrc/).*\.py")
 CELL = re.compile(r"primus_turbo/kernels/\w+/\w+/(\w+)/(?:src/.*|manifest\.yaml)")
 # Files of the package that no test of the suites uses.
 RECORD = re.compile(r"primus_turbo/(kernels/\w+/\w+/\w+/(results\.jsonl|(tests|benchmark)/.*)|(.*/)?LICENSE)")
+CELL_CODE = re.compile(r"primus_turbo/kernels/_(cell|build)\.py")  # setup.py uses it too
 COMPONENT = "component.yaml"  # describes the shared code in its directory
 # The words by which a test lets cells run that are not the default.
 CELL_SWITCHES = """
@@ -247,8 +252,10 @@ class Graph:
         for file in conftests:  # the tests below use its fixtures
             self.importers[file] = {f for f in seen if f.startswith(file[: -len("conftest.py")])}
         self.always = self.dependents(EVERYTHING) & self.tests
+        setup = "\n".join(self.texts(SETUP))
+        self.build_uses = set(re.findall(r"\b(?:CELL_METADATA|_cell|_build)\.(\w+)", setup))
         self.near = {}  # C++ file -> the files compiled together with it
-        if any(CPP.fullmatch(f) or f.endswith(COMPONENT) for f in old):
+        if any(CPP.fullmatch(f) or f.endswith(COMPONENT) or f == SETUP for f in old):
             self.add_cpp()
 
     def index(self, file):
@@ -411,7 +418,9 @@ class Graph:
         return _closure(start, through).union(*(self.importers[f] for f in direct))
 
     def changes(self, file):
-        """The names that differ between the versions of a file; None for a file whose use is not known."""
+        """The names that differ between the versions of a file; None when that may concern every test."""
+        if file in (SETUP, WORKFLOW):
+            return self.changes_of_setup() if file == SETUP else self.changes_of_workflow()
         if file.endswith(f"/{COMPONENT}"):  # all names of the component
             files = [f for f in {*self.files, *self.near} if f.startswith(file[: -len(COMPONENT)])]
             return {k for f in files for units in self.units(f) for u in units for k in _keys(f, u.sets)}
@@ -431,6 +440,52 @@ class Graph:
             found |= _keys(file, names)
         return found
 
+    def changes_of_workflow(self):
+        """None when a job that runs the suite changed, or what the jobs share."""
+        versions = [re.sub(r"^\s*#.*\n", "", text, flags=re.M) for text in self.texts(WORKFLOW)] + [""]
+        jobs = [dict(re.findall(r"^  ([\w-]+):\n((?:(?:    .*)?\n)+)", text, re.M)) for text in versions[:2]]
+        rest = [re.sub(r"^  [\w-]+:\n(?:(?:    .*)?\n)+", "", text, flags=re.M) for text in versions[:2]]
+        changed = {job for job in jobs[0].keys() | jobs[1].keys() if jobs[0].get(job) != jobs[1].get(job)}
+        other = f"unittest-{self.not_built.split('.')[1]}-"
+        apart = all(NOT_TEST_JOBS.fullmatch(job) or job.startswith(other) for job in changed)
+        return set() if apart and rest[0] == rest[1] else None
+
+    def changes_of_setup(self):
+        """The code that the changed statements of setup.py concern: the users of a macro or of a required package,
+        or nothing for a message and for the extension of the other framework."""
+        versions = [list(_statements(ast.parse(text).body)) for text in self.texts(SETUP)] + [[]]
+        new, old = ([(owner, _dump(head)) for owner, head, _ in version] for version in versions[:2])
+        every, changed, found, seen = versions[0] + versions[1], set(new) ^ set(old), set(), set()
+        if new != old and not changed:  # only their order did
+            return None
+        todo = [s for s in every if (s[0], _dump(s[1])) in changed]
+        other = f"build_{'jax' if self.extension == PYTORCH else 'torch'}_extension"
+        while todo:
+            owner, head, inner = todo.pop()
+            if id(head) in seen or owner == other:
+                continue
+            seen.add(id(head))
+            text = ast.unparse(head)
+            if inner:  # the condition of these statements
+                todo += [s for s in every if any(s[1] is node for node in inner)]
+            elif macro := re.fullmatch(r"""[^()]*\.append\(['"]-D(\w+)(=.*)?['"]\)""", text):
+                found |= {k for f, u in self.mentions.get(macro[1], ()) for k in _keys(f, u.sets)}
+            elif package := re.fullmatch(r"""install_requires\.append\(['"]([\w-]+).*""", text):
+                using = re.compile(rf"^\s*(import|from) {package[1]}\b", re.M)
+                files = {
+                    f for f in self.files & set(self.importers) if using.search("\n".join(self.texts(f)))
+                }
+                if not files:
+                    return None
+                found |= {(f, WHOLE) for f in files}
+            elif re.match(r"(print|warnings\.warn)\(", text):
+                continue
+            elif not owner or owner == "main" or owner.startswith("build_"):
+                return None
+            else:  # what calls the function
+                todo += [s for s in every if s[0] != owner and re.search(rf"\b{owner}\(", ast.unparse(s[1]))]
+        return found
+
     def brought_in(self, file, unit):
         """The names a changed Python statement takes from other modules without spelling them out."""
         found, module = set(), re.sub(r"(/__init__)?\.py$", "", file).replace("/", ".")
@@ -443,7 +498,8 @@ class Graph:
                 found |= {n for u in units for n in u.sets if n[0] not in "_<"}  # not WHOLE
             # What imports the code for PyTorch, or anything new, may fail where only JAX is.
             other = any(f"{source or a.name}.".startswith(f"{self.not_built}.") for a in node.names)
-            if self.extension == JAX and "/jax/" not in file and (node is unit.source or other):
+            shared = self.extension == JAX and not re.match("primus_turbo/jax/|tests/", file)
+            if shared and (node is unit.source or other):
                 found.add(WHOLE)
         return found
 
@@ -456,16 +512,18 @@ class Graph:
         if file != self.extension:  # what sets the name again, such as @name.register_fake
             found += [(file, u) for units in self.units(file) for u in units if name in u.sets]
         if file in self.near:
-            near = [(f, u) for f, u in found if f in self.near[file] and self.sees(f, file)]
+            near = [(f, u) for f, u in found if f in self.near[file] and self.sees(f, u, file, name)]
             return near + [(f, u) for f, u in found if f in self.declaring(file, name) and name in u.sets]
         scope = self.importers.get(file, ()) if file == self.extension else self.dependents(file)
         return [(f, u) for f, u in found if f in scope]
 
-    def sees(self, file, other):
-        """Whether a C++ file can use another one compiled together with it."""
-        return (
-            not file.endswith((".h", ".hpp")) or other in self.included[file] or file in self.included[other]
-        )
+    def sees(self, file, unit, other, name):
+        """Whether a unit of a C++ file can mean a name of another one compiled together with it. A header that the
+        other one includes can only declare the name, or be compiled with a macro."""
+        if not file.endswith((".h", ".hpp")) or other in self.included[file]:
+            return True
+        macro = any(name in u.sets and u.source.startswith("#") for units in self.units(other) for u in units)
+        return file in self.included[other] and (macro or name in unit.sets)
 
     def declaring(self, file, name):
         """The headers that may declare what a C++ source defines without including its declaration."""
@@ -512,6 +570,21 @@ class Graph:
                 if isinstance(reached, tuple):
                     todo.append(reached)
         return origin
+
+
+def _statements(body, owner=""):
+    """(the top-level function, the statement or its condition, the statements under the condition) of setup.py."""
+    for node in (n for n in body if not _is_docstring(n)):
+        if isinstance(node, ast.FunctionDef):
+            yield owner or node.name, ast.Lambda(node.args, ast.Tuple(node.decorator_list, ast.Load())), ()
+            yield from _statements(node.body, owner or node.name)
+        elif isinstance(node, ast.If):
+            is_main = ast.unparse(node.test).startswith("__name__")
+            inner = [head for _, head, _ in _statements([*node.body, *node.orelse])]
+            yield owner, node.test, inner
+            yield from _statements([*node.body, *node.orelse], "main" if is_main else owner)
+        else:
+            yield owner, node, ()
 
 
 def _keys(file, names):
@@ -585,9 +658,12 @@ def select(files, root, old, suite, log=lambda line: None):
     for name in files:
         changes = graph.changes(name)
         if changes is None:
-            return full(f"{name}: neither Python, nor a source of the extension or of a kernel cell")
+            return full(f"{name}: it may concern every test")
         origin = graph.reach(changes)
         names = [k for k in origin if isinstance(k, tuple)]
+        cell_code = {n for f, n in names if CELL_CODE.fullmatch(f)}
+        if CELL_CODE.fullmatch(name) and cell_code & graph.build_uses:
+            return full(f"{name}: the build uses it")
         operators = {n for f, n in names if f in (PYTORCH, JAX)}
         operators |= {cell[1] for f, _ in names if (cell := CELL.fullmatch(f))}
         if CPP.fullmatch(name) and origin and not operators and not graph.tests & set(origin):
