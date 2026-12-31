@@ -18,7 +18,8 @@ transfer does not overlap the GEMM at EP > 1.
 
 Forward: send x, gather + column copy (dW1's, saved), fc1, GLU with the routing weight + quant (fc2's rows, dW2's
 columns), fc2, combine. Backward: send dy, gather + column copy (dW2's), fc2 dgrad, GLU backward + quant + the
-routing-weight gradient, dW2, fc1 dgrad + combine, dW1; a wgrad adds into the given ``main_grad`` (beta = 1).
+routing-weight gradient, dW2, fc1 dgrad + combine, dW1; a wgrad adds into the given ``main_grad`` (beta = 1),
+several micro-batches at a time with ``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``.
 """
 
 import math
@@ -45,6 +46,7 @@ from primus_turbo.flydsl.quantization.gfx1250 import mxfp8_quant_kernel as Q
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
 from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import _version_keyed_weight_prep
+from primus_turbo.pytorch.ops.wgrad_merge import merge_group, merge_mx_columns
 
 # The quantizer's ``layout``: both copies in 16x16 blocks, the MX GEMM's operand layout (MX_A / MX_B).
 _LAYOUT = Q.SHUF_ROW | Q.SHUF_COL
@@ -146,21 +148,38 @@ def _grouped(a, sa, w, sw, handle: DispatchHandle) -> torch.Tensor:
     return grouped_gemm_mxfp8_gfx1250(a, sa, w, sw, offs, offs, handle.pool_row_to_route.numel())
 
 
-def _wgrad(a, b, handle: DispatchHandle, out: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
-    """``dW[e] = a[:, T_e] @ b[:, T_e]^T`` over the column copies (expert e's pool tokens; padding columns are 0),
-    added into ``out`` when given (and None returned). ``out`` is the experts' ``main_grad``, which only this wgrad
-    writes: under the gradient-buffer ownership contract the step's first write stores instead (an expert without
-    tokens: zero)."""
-    offs = handle.num_tokens_per_expert_prefix
-    if out is None:
-        return grouped_gemm_mxfp8_variable_k_gfx1250(a[0], a[1], b[0], b[1], offs)
+def _pool_wgrad(out: torch.Tensor, held: list) -> None:
+    """The wgrad of the held micro-batches ``(a, a_scales, b, b_scales, offs)`` as one GEMM over all their columns
+    (each expert's 256-aligned runs next to each other), into ``out``. ``out`` is the experts' ``main_grad``, which
+    only this wgrad writes: under the gradient-buffer ownership contract the step's first write stores instead (an
+    expert without tokens: zero)."""
+    if len(held) == 1:
+        a, sa, b, sb, offs = held[0]
+    else:
+        a, sa, b, sb, _, offs = merge_mx_columns(held)
     store = grad_ownership.first_write_stores(out, True)
     grouped_gemm_mxfp8_variable_k_gfx1250(
-        a[0], a[1], b[0], b[1], offs, out_dtype=out.dtype, out=out, accumulate=not store
+        a, sa, b, sb, offs, out_dtype=out.dtype, out=out, accumulate=not store
     )
     if store:
         # Recorded after the launch: the consumer skips clearing only the slices that were really replaced.
         grad_ownership.record_overwrite(out, first_write=True)
+
+
+def _wgrad(a, b, handle: DispatchHandle, out: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    """``dW[e] = a[:, T_e] @ b[:, T_e]^T`` over the column copies (expert e's pool tokens; padding columns are 0),
+    added into ``out`` when given (and None returned): several micro-batches' writes run as one GEMM
+    (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``), which reads and writes ``out`` once for all of them."""
+    offs = handle.num_tokens_per_expert_prefix
+    if out is None:
+        return grouped_gemm_mxfp8_variable_k_gfx1250(a[0], a[1], b[0], b[1], offs)
+    held = [(a[0], a[1], b[0], b[1], offs)]
+    merge = merge_group()
+    if merge > 1:
+        held = grad_ownership.merge_writes(out, tuple(t.detach() for t in held[0]), _pool_wgrad, merge)
+        if held is None:
+            return None
+    _pool_wgrad(out, held)
     return None
 
 

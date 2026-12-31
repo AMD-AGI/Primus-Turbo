@@ -25,9 +25,11 @@ from torch.testing._internal.common_distributed import (
 )
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
+    parametrize,
     run_tests,
 )
 
+import primus_turbo.common.envs as envs
 import primus_turbo.pytorch  # noqa: F401
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
 from primus_turbo.pytorch.core.utils import is_gfx1250
@@ -35,6 +37,11 @@ from primus_turbo.pytorch.core.utils import is_gfx1250
 if not is_gfx1250():
     pytest.skip("gfx1250 kernels", allow_module_level=True)
 
+import primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_fp8_impl as mega_fp8_impl  # noqa: E402
+from primus_turbo.pytorch.core import grad_ownership  # noqa: E402
+from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import (  # noqa: E402
+    advance_weight_generation,
+)
 from primus_turbo.pytorch.ops.moe.fused_mega_moe_fp8 import (  # noqa: E402
     fused_mega_moe_fp8_stage1,
     fused_mega_moe_fp8_stage2,
@@ -70,6 +77,8 @@ def _snr(got, want):
     return -20 * torch.log10((got.float() - want).norm() / want.norm()).item()
 
 
+# Every run starts with advance_weight_generation(), as an optimizer step would: the MXFP8 weight cache is keyed by
+# address, and a run's new weights may land on an earlier run's.
 @instantiate_parametrized_tests
 class MegaMoEMXFP8PostNormGfx1250EPTest(MultiProcContinuousTest):
     timeout = timedelta(seconds=600)
@@ -95,6 +104,7 @@ class MegaMoEMXFP8PostNormGfx1250EPTest(MultiProcContinuousTest):
         fp32_accum=False,
         skew=False,
     ):
+        advance_weight_generation()
         torch.cuda.set_device(self.device)
         group, rank = dist.group.WORLD, self.rank
         num_experts = experts_per_rank * self.world_size
@@ -172,6 +182,111 @@ class MegaMoEMXFP8PostNormGfx1250EPTest(MultiProcContinuousTest):
                 ("d norm_weight", dnw, refs[4].grad),
             ]
             assert_snr_all_ranks(self, results, SNR_DB, _snr)
+
+    def _two_micro_batches(self, merge, store):
+        """dW1 / dW2 of two micro-batches (the same inputs on every call) into fp32 main_grads that start at 0.5,
+        under the gradient-buffer ownership with a step of two writes and ``merge`` micro-batches per wgrad; with
+        ``store`` the step's first write replaces main_grad. Returns the main_grads after each micro-batch and the
+        fp32 reference's dW1 / dW2 of both."""
+        advance_weight_generation()
+        torch.cuda.set_device(self.device)
+        group, rank = dist.group.WORLD, self.rank
+        num_tokens, hidden, inter, experts_per_rank, num_topk = 512, 4096, 4096, 16, 8
+        num_experts = experts_per_rank * self.world_size
+        activation = GLUActivation.swiglu()
+        gen = torch.Generator(device=self.device).manual_seed(4321 + rank)
+
+        def randn(*shape, scale=1.0):
+            return (torch.randn(*shape, device=self.device, generator=gen) * scale).to(torch.bfloat16)
+
+        w1 = randn(experts_per_rank, 2 * inter, hidden, scale=2 / hidden**0.5)
+        w2 = randn(experts_per_rank, hidden, inter, scale=2 / inter**0.5)
+        norm_weight = (
+            torch.randn(hidden, device=self.device, generator=torch.Generator(self.device).manual_seed(7))
+            * 0.1
+        ).to(torch.bfloat16)
+        full_w1, full_w2 = (gather_rows(w)[0].float() for w in (w1, w2))
+        experts = slice(rank * experts_per_rank, (rank + 1) * experts_per_rank)
+        lw1, lw2 = (w.clone().requires_grad_() for w in (w1, w2))
+        for w in (lw1, lw2):
+            w.main_grad = torch.full(w.shape, 0.5, device=self.device, dtype=torch.float32)
+            w.grad_added_to_main_grad = False
+        accum = {"fuse_wgrad_accum_pattern": "megatron"}
+        seen, ref_dw = [], [0.0, 0.0]
+        # the env switches are read once and cached: set for this test only
+        saved_merge, saved_store = (
+            mega_fp8_impl.merge_group,
+            envs._cache.get("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT"),
+        )
+        mega_fp8_impl.merge_group = lambda: merge
+        envs._cache["PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT"] = store
+        grad_ownership.begin_step(writes_per_step=2)
+        try:
+            for _ in range(2):
+                poison_mega_heap()
+                x = randn(num_tokens, hidden)
+                logits = torch.randn(num_tokens, num_experts, device=self.device, generator=gen)
+                topk_w, topk_idx = logits.sigmoid().topk(num_topk, dim=-1)
+                dy = randn(num_tokens, hidden)
+                lx, ltw, lnw = (t.clone().requires_grad_() for t in (x, topk_w, norm_weight))
+                l1, dispatch_weights, handle, state = fused_mega_moe_fp8_stage1(
+                    lx, topk_idx, ltw, lw1, group, activation=activation, **accum
+                )
+                y = fused_mega_moe_fp8_stage2(
+                    l1,
+                    dispatch_weights,
+                    handle,
+                    state,
+                    topk_idx,
+                    ltw,
+                    lw2,
+                    group,
+                    activation,
+                    post_norm_weight=lnw,
+                    post_norm_eps=EPS,
+                    **accum,
+                )
+                y.backward(dy)
+                seen.append([lw1.main_grad.clone(), lw2.main_grad.clone()])
+                refs = [
+                    t.detach().float().requires_grad_()
+                    for t in (gather_rows(x)[0], gather_rows(topk_w)[0], full_w1, full_w2, norm_weight)
+                ]
+                yr = _reference(refs[0], gather_rows(topk_idx)[0], *refs[1:], EPS)
+                yr.backward(gather_rows(dy)[0].float())
+                ref_dw = [ref_dw[0] + refs[2].grad[experts], ref_dw[1] + refs[3].grad[experts]]
+        finally:
+            mega_fp8_impl.merge_group = saved_merge
+            if saved_store is None:
+                envs._cache.pop("PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT", None)
+            else:
+                envs._cache["PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT"] = saved_store
+            grad_ownership.begin_step()
+            grad_ownership._step_begun = False
+        return seen, ref_dw
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("store", [False, True])
+    def test_fp32_wgrad_merged(self, store):
+        # two micro-batches' dW1 / dW2 as one merged write per weight (PRIMUS_TURBO_WGRAD_ACCUM_MERGE = 2): main_grad
+        # untouched after the first, both after the second (added, or with ``store`` replacing it), as the
+        # micro-batches written one by one give them
+        merged, ref_dw = self._two_micro_batches(2, store)
+        separate, _ = self._two_micro_batches(1, store)
+        for name, got in zip(("dW1", "dW2"), merged[0]):
+            assert torch.equal(got, torch.full_like(got, 0.5)), f"rank {self.rank}: {name} not held"
+        prior = 0.0 if store else 0.5
+        results = [
+            ("dW1 merged", merged[1][0] - prior, ref_dw[0]),
+            ("dW2 merged", merged[1][1] - prior, ref_dw[1]),
+        ]
+        assert_snr_all_ranks(self, results, SNR_DB, _snr)
+        results = [
+            ("dW1 merged vs separate", merged[1][0] - prior, (separate[1][0] - prior).float()),
+            ("dW2 merged vs separate", merged[1][1] - prior, (separate[1][1] - prior).float()),
+        ]
+        # the same products, summed over the columns in one GEMM instead of two
+        assert_snr_all_ranks(self, results, 80, _snr)
 
     @skip_if_lt_x_gpu(2)
     def test_muse_spark_shape(self):
