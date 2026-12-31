@@ -330,9 +330,17 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         ``QuantizedTensor`` (see ``moe_permute``); the experts must accept it."""
         # Empty when num_worst_tokens > 0; DeepEP skips the host count then. The FlyDSL runtime still
         # copies the counts to the host behind its notify: waiting for them leaves the dispatch queued.
+        # The waited counts stay a Python list: the GPU idles until the permute below is launched, and CPU tensor
+        # ops on them would add their host time to that gap.
+        host_counts = None
         if isinstance(self.tokens_per_expert, DeferredRecvCounts) and self.permute_max_token_num <= 0:
-            self.tokens_per_expert = torch.tensor(self.tokens_per_expert.wait(), dtype=torch.int64)
-        if self.tokens_per_expert.numel() > 0:
+            host_counts = self.tokens_per_expert.wait()
+            if self.pad_multiple > 0:
+                # moe_permute rounds each expert's count up to pad_multiple.
+                m = self.pad_multiple
+                host_counts = [(c + m - 1) // m * m for c in host_counts]
+            num_permuted_tokens = sum(host_counts)
+        elif self.tokens_per_expert.numel() > 0:
             if self.pad_multiple > 0:
                 # moe_permute rounds each expert's count up to pad_multiple.
                 self.tokens_per_expert = (
@@ -371,7 +379,9 @@ class DeepEPTokenDispatcher(TokenDispatcher):
         )
 
         if not self.deepep_use_cuda_num_tokens_per_expert:
-            if self.tokens_per_expert.numel() > 0:
+            if host_counts is not None:
+                tokens_per_expert = torch.tensor(host_counts, dtype=torch.int64)
+            elif self.tokens_per_expert.numel() > 0:
                 tokens_per_expert = self.tokens_per_expert
             else:
                 tokens_per_expert = tokens_per_expert.cpu()

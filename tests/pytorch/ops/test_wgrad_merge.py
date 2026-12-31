@@ -125,18 +125,20 @@ def test_merge_mx_columns(device):
         packed = [preshuffle_b16(c.view(FP8)) for c in codes]
         sets.append((packed[0], pack_scales(scales[0]), packed[1], pack_scales(scales[1]), offs))
         starts.append(offs[:-1].tolist())
-    a, a_scale, b, b_scale, merged_lens, merged_offs = merge_mx_columns(sets)
-    assert merged_offs.tolist() == [0, 384, 512, 768] and merged_lens.tolist() == [384, 128, 256]
-    used = int(merged_offs[-1])
-    for codes, scale, which, r in ((a, a_scale, 0, rows[0]), (b, b_scale, 2, rows[1])):
-        assert codes.dtype == FP8 and codes.shape == (r, used + sum(spare)) and codes.is_contiguous()
-        assert codes.untyped_storage().nbytes() - codes.numel() >= 2048
-        assert torch.equal(
-            unpreshuffle_b16(codes).view(torch.uint8)[:, :used], _expert_major(plain, which, starts, pads)
-        )
-        raw = scale.permute(0, 2, 1, 3).reshape(r, -1)  # pack_scales' inverse
-        blocks = [[x // 32 for x in row] for row in starts], [[x // 32 for x in row] for row in pads]
-        assert torch.equal(raw[:, : used // 32], _expert_major(plain, which + 1, *blocks))
+    # twice: the first call of a kernel specialization runs through Triton, the next ones launch it directly
+    for _ in range(2):
+        a, a_scale, b, b_scale, merged_lens, merged_offs = merge_mx_columns(sets)
+        assert merged_offs.tolist() == [0, 384, 512, 768] and merged_lens.tolist() == [384, 128, 256]
+        used = int(merged_offs[-1])
+        for codes, scale, which, r in ((a, a_scale, 0, rows[0]), (b, b_scale, 2, rows[1])):
+            assert codes.dtype == FP8 and codes.shape == (r, used + sum(spare)) and codes.is_contiguous()
+            assert codes.untyped_storage().nbytes() - codes.numel() >= 2048
+            assert torch.equal(
+                unpreshuffle_b16(codes).view(torch.uint8)[:, :used], _expert_major(plain, which, starts, pads)
+            )
+            raw = scale.permute(0, 2, 1, 3).reshape(r, -1)  # pack_scales' inverse
+            blocks = [[x // 32 for x in row] for row in starts], [[x // 32 for x in row] for row in pads]
+            assert torch.equal(raw[:, : used // 32], _expert_major(plain, which + 1, *blocks))
 
 
 def test_merge_writes_holds_until_the_last_write_or_a_full_group(grad_ownership_log):

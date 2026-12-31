@@ -42,9 +42,13 @@ def mx1250_main_grad_ok(grouped: bool, main_grad) -> bool:
     (``mx1250_out_ok``: bf16 / fp32, contiguous, 16-byte aligned), with FlyDSL the backend that runs (no other
     pinned) and no per-op auto-tune request, whose tuner would time the accumulating GEMM on ``main_grad`` itself.
     """
+    return _main_grad_ok(_mx1250_choice(grouped), main_grad)
+
+
+def _main_grad_ok(choice, main_grad) -> bool:
+    """``mx1250_main_grad_ok`` under the backend ``choice`` of the op's kind."""
     from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import mx1250_out_ok
 
-    choice = _mx1250_choice(grouped)
     ok = choice is None or (choice.backend in (None, BackendType.FLYDSL) and not choice.auto_tune)
     return (
         ok and isinstance(main_grad, torch.Tensor) and mx1250_out_ok(main_grad.shape, None, True, main_grad)
@@ -64,20 +68,20 @@ def mx1250_recipes(who: str, config, out_dtype, a, a_t, *weights, fuse=None, glu
 
     grouped = weights[0].dim() == 3
     align, choice = 32 if grouped else 16, _mx1250_choice(grouped)
-    pinned = getattr(choice, "backend", None) not in (None, BackendType.FLYDSL)
+    pinned = choice is not None and choice.backend not in (None, BackendType.FLYDSL)
     ok = config.format == Format.E4M3 and out_dtype == torch.bfloat16 and not pinned
     ok = ok and (glu_width is None or glu_width % 128 == 0)
-    for t, recipe in ((a, MX_A), (a_t, MX_B), *((w, MX_W) for w in weights)):
-        if t is None:
-            continue
-        if isinstance(t, QuantizedTensor):
-            ok = ok and t.scaling_recipe == recipe
-        else:
-            ok = ok and t.dtype == torch.bfloat16
-        if recipe is MX_W:
-            ok = ok and t.shape[-2] % align == 0 and t.shape[-1] % align == 0
-    main_grads = [] if fuse is None else [getattr(w, "main_grad", None) for w in weights[::2]]
-    adds = all(g is None or mx1250_main_grad_ok(grouped, g) for g in main_grads)
+    for t, recipe in ((a, MX_A), (a_t, MX_B)):
+        if ok and t is not None:
+            ok = t.scaling_recipe == recipe if isinstance(t, QuantizedTensor) else t.dtype == torch.bfloat16
+    for w in weights:
+        if ok and w is not None:
+            ok = w.scaling_recipe == MX_W if isinstance(w, QuantizedTensor) else w.dtype == torch.bfloat16
+            ok = ok and w.shape[-2] % align == 0 and w.shape[-1] % align == 0
+    main_grads = () if fuse is None else [getattr(w, "main_grad", None) for w in weights[::2]]
+    adds = True
+    for g in main_grads:
+        adds = adds and (g is None or _main_grad_ok(choice, g))
     if not (ok and adds) and not strict:
         return None
     if not ok:

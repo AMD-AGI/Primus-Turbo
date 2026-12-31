@@ -119,12 +119,13 @@ def first_write_stores(main_grad: torch.Tensor, allow_overwrite: bool) -> bool:
     the fp32 sums once, as the add into a cleared one does (``round(0 + x) == round(x)``): the
     same bits, a ``-0.0`` sum aside, which the add turns into ``+0.0``.
     """
+    # The capture query (a runtime call) last: after a slice's first write of the step it is not reached.
     return bool(
         allow_overwrite
         and main_grad.dtype in (torch.float32, torch.bfloat16)
         and envs.PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT
-        and not AutoKernelDispatcher._is_graph_capturing()
         and first_write_due(main_grad)
+        and not AutoKernelDispatcher._is_graph_capturing()
     )
 
 

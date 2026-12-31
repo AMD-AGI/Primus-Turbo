@@ -11,6 +11,8 @@ import torch
 import triton
 import triton.language as tl
 
+from primus_turbo.triton.utils.direct_launch import direct_launch
+
 __all__ = ["merge_units", "build_rows_plan", "ROWS_PLAN_MAX_K"]
 
 ROWS_PLAN_MAX_K = 8
@@ -21,6 +23,7 @@ _UNITS = 64
 _WORDS = 32
 
 
+@direct_launch
 @triton.jit
 def _merge_units_kernel(
     dst,  # [A, Bd, W] int64 words
