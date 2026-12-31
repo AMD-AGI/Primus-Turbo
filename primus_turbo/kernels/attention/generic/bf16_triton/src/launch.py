@@ -18,7 +18,6 @@ from typing import Optional, Tuple
 
 import torch
 import triton
-import triton.language as tl
 
 from .attention_kernel import (
     FIXED_BLOCK_M,

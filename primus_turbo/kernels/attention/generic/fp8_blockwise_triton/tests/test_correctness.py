@@ -99,7 +99,12 @@ def check(shape, causal=False, window=(-1, -1), scale=None, backward=True):
         assert (lse_rows(lse, sq) - lse_ref)[:, :, has_key].abs().max().item() < 2e-2
     if not backward:
         return
-    do = torch.randn(out.shape, device="cuda", dtype=torch.bfloat16, generator=torch.Generator(device="cuda").manual_seed(7))
+    do = torch.randn(
+        out.shape,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=torch.Generator(device="cuda").manual_seed(7),
+    )
     dq, dk, dv_, none = bwd(do, *ops, out, lse, causal=causal, softmax_scale=scale, window=window)
     assert none is None
     o_ref.backward(do.float())
@@ -196,7 +201,14 @@ def test_refuses_what_is_outside_the_contract():
         "the other FP8 format": (q8.view(other), qd, k8.view(other), kd, v8.view(other), vd),
         "a descale of another shape": (q8, qd[:, :, :1], k8, kd, v8, vd),
         "a float16 descale": (q8, qd.half(), k8, kd, v8, vd),
-        "a sequence not a multiple of 64": (q8[:, :96].contiguous(), qd[:, :, :2].contiguous(), k8, kd, v8, vd),
+        "a sequence not a multiple of 64": (
+            q8[:, :96].contiguous(),
+            qd[:, :, :2].contiguous(),
+            k8,
+            kd,
+            v8,
+            vd,
+        ),
         "non-contiguous q": (q8.transpose(1, 2).contiguous().transpose(1, 2), qd, k8, kd, v8, vd),
         "hq not a multiple of hk": (q8[:, :, :3].contiguous(), qd[:, :3].contiguous(), k8, kd, v8, vd),
         "on the CPU": (q8.cpu(), qd.cpu(), k8.cpu(), kd.cpu(), v8.cpu(), vd.cpu()),

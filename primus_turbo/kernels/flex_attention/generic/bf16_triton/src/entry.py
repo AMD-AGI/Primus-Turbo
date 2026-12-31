@@ -128,7 +128,9 @@ def _cu_seqlens(cu_q, cu_k, device):
         if t.device != device:
             _fail(f"{name} must be on {device}")
     if cu_q.numel() != cu_k.numel() or not 2 <= cu_q.numel() <= MAX_BATCH + 1:
-        _fail(f"cu_seqlens_q and cu_seqlens_k must hold 2 to {MAX_BATCH + 1} offsets, one more than the sequences")
+        _fail(
+            f"cu_seqlens_q and cu_seqlens_k must hold 2 to {MAX_BATCH + 1} offsets, one more than the sequences"
+        )
 
 
 def prepare(
@@ -255,7 +257,12 @@ _OUTPUTS = ("out", "dq", "dk", "dv")
 def _check_tensor(name, t, dims, dtype, device):
     """An input may be expanded (zero strides: main's kernels read them right); an output may not."""
     # the common case in a few cheap reads: this runs for every tensor of every call
-    if isinstance(t, torch.Tensor) and t.dtype is dtype and t.dim() == dims and t.get_device() == device.index:
+    if (
+        isinstance(t, torch.Tensor)
+        and t.dtype is dtype
+        and t.dim() == dims
+        and t.get_device() == device.index
+    ):
         strides = t.stride()
         if strides[-1] == 1 and (0 not in strides or name not in _OUTPUTS) and t.numel():
             return
@@ -346,7 +353,11 @@ def _score_mod(score_mod, varlen, hq, tq, cu_seqlens_q, device, *, backward):
     if not isinstance(score_mod, tuple) or not score_mod or score_mod[0] not in SCORE_MODS:
         _fail(f"score_mod must be None or one of {SCORE_MODS} as a tuple, got {score_mod!r}")
     if score_mod[0] == "softcap":
-        if len(score_mod) != 2 or not isinstance(score_mod[1], (int, float)) or isinstance(score_mod[1], bool):
+        if (
+            len(score_mod) != 2
+            or not isinstance(score_mod[1], (int, float))
+            or isinstance(score_mod[1], bool)
+        ):
             _fail("('softcap', cap) takes one number")
         cap = float(score_mod[1])
         if not (math.isfinite(cap) and cap > 0):
@@ -367,7 +378,12 @@ def _score_mod(score_mod, varlen, hq, tq, cu_seqlens_q, device, *, backward):
 
 
 def _scale(scale):
-    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0:
+    if (
+        isinstance(scale, bool)
+        or not isinstance(scale, (int, float))
+        or not math.isfinite(scale)
+        or scale <= 0
+    ):
         _fail(f"scale must be a positive finite number, got {scale!r}")
     return float(scale)
 

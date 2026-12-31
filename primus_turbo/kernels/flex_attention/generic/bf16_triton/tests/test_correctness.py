@@ -75,7 +75,11 @@ def reference(q, k, v, scale, keep_fn=None, score_fn=None, cu_q=None, cu_k=None)
     outs, lses = [], []
     bounds = zip(cu_q.tolist(), cu_q[1:].tolist(), cu_k.tolist(), cu_k[1:].tolist())
     for seq, (q0, q1, k0, k1) in enumerate(bounds):
-        keep = None if keep_fn is None else functools.partial(lambda b, *a, f, s: f(torch.full_like(b, s), *a), f=keep_fn, s=seq)
+        keep = (
+            None
+            if keep_fn is None
+            else functools.partial(lambda b, *a, f, s: f(torch.full_like(b, s), *a), f=keep_fn, s=seq)
+        )
         score = None
         if score_fn is not None:
             score = functools.partial(
@@ -233,7 +237,13 @@ def test_dense_masks(name, shape, fwd_block, bwd_block):
     mask = None
     if spec is not None:
         mask = prepare(
-            spec, batch=B, heads=Hq, seqlen_q=Sq, seqlen_k=Sk, forward_block=fwd_block, backward_block=bwd_block
+            spec,
+            batch=B,
+            heads=Hq,
+            seqlen_q=Sq,
+            seqlen_k=Sk,
+            forward_block=fwd_block,
+            backward_block=bwd_block,
         )
         if fwd_block is None and Sq == Sk:
             assert mask.forward_plan is None  # the kernels' causal / window path
@@ -294,7 +304,15 @@ def test_head_dims(dqk, dv, path):
     mask, keep = None, None
     if path != "none":
         blocks = (64, 64) if path == "causal_blocks" else (None, None)
-        mask = prepare(("causal",), batch=B, heads=Hq, seqlen_q=S, seqlen_k=S, forward_block=blocks[0], backward_block=blocks[1])
+        mask = prepare(
+            ("causal",),
+            batch=B,
+            heads=Hq,
+            seqlen_q=S,
+            seqlen_k=S,
+            forward_block=blocks[0],
+            backward_block=blocks[1],
+        )
         keep = keep_causal
     run_case(q, k, v, scale=dqk**-0.5, mask=mask, keep_fn=keep)
 
@@ -319,7 +337,15 @@ def test_lse_gradient():
     B, Hq, Hk, S, D = 2, 4, 2, 256, 64
     q, k, v = _dense(B, Hq, Hk, S, S, D, seed=5)
     for blocks in ((None, None), (128, 64)):
-        mask = prepare(("causal",), batch=B, heads=Hq, seqlen_q=S, seqlen_k=S, forward_block=blocks[0], backward_block=blocks[1])
+        mask = prepare(
+            ("causal",),
+            batch=B,
+            heads=Hq,
+            seqlen_q=S,
+            seqlen_k=S,
+            forward_block=blocks[0],
+            backward_block=blocks[1],
+        )
         run_case(q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep_causal, dlse=True)
 
 
@@ -376,7 +402,13 @@ def test_varlen_causal_other_key_lengths():
     q = _randn(cu_q[-1].item(), Hq, D, dtype=torch.bfloat16, seed=1)
     k, v = (_randn(cu_k[-1].item(), Hq, D, dtype=torch.bfloat16, seed=s) for s in (2, 3))
     mask = prepare(
-        ("causal",), batch=3, heads=Hq, seqlen_q=max(seq_q), seqlen_k=max(seq_k), cu_seqlens_q=cu_q, cu_seqlens_k=cu_k
+        ("causal",),
+        batch=3,
+        heads=Hq,
+        seqlen_q=max(seq_q),
+        seqlen_k=max(seq_k),
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
     )
     assert mask.forward_plan is not None
     run_case(
@@ -390,7 +422,9 @@ def test_varlen_softcap():
     cu = _cu(seqlens)
     T, Hq, Hk, D = cu[-1].item(), 4, 2, 64
     q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 1), (Hk, 2), (Hk, 3)))
-    mask = prepare(("causal",), batch=2, heads=Hq, seqlen_q=300, seqlen_k=300, cu_seqlens_q=cu, cu_seqlens_k=cu)
+    mask = prepare(
+        ("causal",), batch=2, heads=Hq, seqlen_q=300, seqlen_k=300, cu_seqlens_q=cu, cu_seqlens_k=cu
+    )
     run_case(
         q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep_causal, score_mod=("softcap", 20.0),
         score_fn=lambda s, *_: 20.0 * torch.tanh(s / 20.0), cu_q=cu, cu_k=cu, max_q=300, max_k=300,
@@ -420,7 +454,9 @@ def test_rel_bias(heads, seqlens, rel_extent, window_left):
     rel = _randn(T, Hq, rel_extent, dtype=torch.float32, seed=7) * 0.5
     spec = ("causal",) if window_left is None else ("sliding_window", window_left, 0)
     keep = keep_causal if window_left is None else keep_window(window_left, 0)
-    mask = prepare(spec, batch=len(seqlens), heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu)
+    mask = prepare(
+        spec, batch=len(seqlens), heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu
+    )
     starts = cu[:-1].long()
 
     def score_fn(rel_leaf):
@@ -443,13 +479,29 @@ def test_rel_bias_without_its_gradient():
     T, Hq, Hk, D, RE = 352, 8, 2, 128, 48
     q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 4), (Hk, 5), (Hk, 6)))
     rel = _randn(T, Hq, RE, dtype=torch.float32, seed=7) * 0.5
-    mask = prepare(("causal",), batch=2, heads=Hq, seqlen_q=256, seqlen_k=256, cu_seqlens_q=cu, cu_seqlens_k=cu)
+    mask = prepare(
+        ("causal",), batch=2, heads=Hq, seqlen_q=256, seqlen_k=256, cu_seqlens_q=cu, cu_seqlens_k=cu
+    )
     out = torch.empty(T, Hq, D, dtype=q.dtype, device="cuda")
     lse = torch.empty(Hq, T, device="cuda")
     kw = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=256, max_seqlen_k=256)
     forward(q, k, v, out, lse, scale=1 / 128, mask=mask, score_mod=("rel_bias", rel), **kw)
     dq, dk, dv = (torch.empty_like(t) for t in (q, k, v))
-    backward(torch.ones_like(out), q, k, v, out, lse, dq, dk, dv, scale=1 / 128, mask=mask, score_mod=("rel_bias", rel), **kw)
+    backward(
+        torch.ones_like(out),
+        q,
+        k,
+        v,
+        out,
+        lse,
+        dq,
+        dk,
+        dv,
+        scale=1 / 128,
+        mask=mask,
+        score_mod=("rel_bias", rel),
+        **kw,
+    )
     assert all(torch.isfinite(t).all() for t in (out, dq, dk, dv))
 
 
@@ -461,7 +513,15 @@ def test_varlen_range_bounds():
         cu = _cu(seqlens)
         T, m = cu[-1].item(), max(seqlens)
         q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 1), (Hk, 2), (Hk, 3)))
-        mask = prepare(("causal",), batch=len(seqlens), heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu)
+        mask = prepare(
+            ("causal",),
+            batch=len(seqlens),
+            heads=Hq,
+            seqlen_q=m,
+            seqlen_k=m,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+        )
         run_case(q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep_causal, cu_q=cu, cu_k=cu, max_q=m, max_k=m)
 
 
@@ -494,7 +554,6 @@ def test_window_and_extent_bounds():
         )  # fmt: skip
 
 
-
 @pytest.mark.parametrize("mod", ["rel_bias_hook", "softcap"])
 @pytest.mark.parametrize("mask_name", ["causal", "window", "none", "blocks"])
 def test_every_backward_config(mask_name, mod):
@@ -512,7 +571,11 @@ def test_every_backward_config(mask_name, mod):
     rel = _randn(T, Hq, RE, dtype=torch.float32, seed=44) * 0.5
     mask, keep = None, None
     if mask_name != "none":
-        spec, keep = (("sliding_window", 100, 0), keep_window(100, 0)) if mask_name == "window" else (("causal",), keep_causal)
+        spec, keep = (
+            (("sliding_window", 100, 0), keep_window(100, 0))
+            if mask_name == "window"
+            else (("causal",), keep_causal)
+        )
         mask = prepare(spec, batch=3, heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu_k)
     starts = cu[:-1].long()
     hook = mod == "rel_bias_hook"
@@ -523,7 +586,18 @@ def test_every_backward_config(mask_name, mod):
         forward(q, k, v, out, lse, score_mod=("rel_bias", rel), **vkw)
         grads = [torch.full_like(t, 7.0) for t in (q, k, v)]
         with pytest.raises(ValueError):
-            backward(out, q, k, v, out, lse, *grads, score_mod=("rel_bias", rel), score_grad=torch.zeros_like(rel), **vkw)
+            backward(
+                out,
+                q,
+                k,
+                v,
+                out,
+                lse,
+                *grads,
+                score_mod=("rel_bias", rel),
+                score_grad=torch.zeros_like(rel),
+                **vkw,
+            )
         assert all((g == 7.0).all() for g in grads)
         return
 
@@ -571,6 +645,7 @@ def test_every_backward_config(mask_name, mod):
         tuner.configs = configs
         tuner.cache.clear()
 
+
 # ---------------------------------------------------------------- layouts and range bounds
 
 
@@ -592,7 +667,15 @@ def test_transposed_views(name):
     for blocks in ((None, None), (64, 128)):
         mask = None
         if spec is not None:
-            mask = prepare(spec, batch=B, heads=Hq, seqlen_q=S, seqlen_k=S, forward_block=blocks[0], backward_block=blocks[1])
+            mask = prepare(
+                spec,
+                batch=B,
+                heads=Hq,
+                seqlen_q=S,
+                seqlen_k=S,
+                forward_block=blocks[0],
+                backward_block=blocks[1],
+            )
         run_case(q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep, views=_strided)
 
 
@@ -623,7 +706,15 @@ def test_range_bounds(shape, name):
 def test_range_bounds_block_lists():
     B, Hq, Hk, S, D = 1, 1, 1, 16384, 64
     q, k, v = _dense(B, Hq, Hk, S, S, D, seed=14)
-    mask = prepare(("sliding_window", 300, 0), batch=B, heads=Hq, seqlen_q=S, seqlen_k=S, forward_block=128, backward_block=64)
+    mask = prepare(
+        ("sliding_window", 300, 0),
+        batch=B,
+        heads=Hq,
+        seqlen_q=S,
+        seqlen_k=S,
+        forward_block=128,
+        backward_block=64,
+    )
     run_case(q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep_window(300, 0))
 
 
@@ -631,7 +722,15 @@ def test_backward_is_deterministic():
     B, Hq, Hk, S, D = 1, 8, 2, 512, 128
     q, k, v = _dense(B, Hq, Hk, S, S, D, seed=15)
     for blocks in ((None, None), (128, 64)):
-        mask = prepare(("causal",), batch=B, heads=Hq, seqlen_q=S, seqlen_k=S, forward_block=blocks[0], backward_block=blocks[1])
+        mask = prepare(
+            ("causal",),
+            batch=B,
+            heads=Hq,
+            seqlen_q=S,
+            seqlen_k=S,
+            forward_block=blocks[0],
+            backward_block=blocks[1],
+        )
         out = torch.empty(B, S, Hq, D, dtype=q.dtype, device="cuda")
         lse = torch.empty(B, Hq, S, device="cuda")
         forward(q, k, v, out, lse, scale=D**-0.5, mask=mask)
@@ -642,7 +741,6 @@ def test_backward_is_deterministic():
             backward(dout, q, k, v, out, lse, *g, scale=D**-0.5, mask=mask)
             grads.append(g)
         assert all(torch.equal(a, b) for a, b in zip(*grads))
-
 
 
 @pytest.mark.parametrize("what", ["k_batch", "q_batch", "kv_heads"])
@@ -660,6 +758,7 @@ def test_expanded_inputs(what):
     assert 0 in q.stride() + k.stride()
     mask = prepare(("causal",), batch=B, heads=Hq, seqlen_q=S, seqlen_k=S)
     run_case(q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep_causal)
+
 
 # ---------------------------------------------------------------- what the Cell refuses
 
@@ -686,7 +785,11 @@ def test_refuses_what_is_outside_the_claim():
         ),
         "dv above dqk": ((q[..., :32].contiguous(), k[..., :32].contiguous(), v), dict()),
         "a sequence above 16384": (
-            (q, torch.zeros(B, 16385, Hk, D, dtype=q.dtype, device="cuda"), torch.zeros(B, 16385, Hk, D, dtype=q.dtype, device="cuda")),
+            (
+                q,
+                torch.zeros(B, 16385, Hk, D, dtype=q.dtype, device="cuda"),
+                torch.zeros(B, 16385, Hk, D, dtype=q.dtype, device="cuda"),
+            ),
             dict(),
         ),
         "a mask of another shape": ((q, k, v), dict(mask=other)),
@@ -696,7 +799,10 @@ def test_refuses_what_is_outside_the_claim():
         "num_splits of 0": ((q, k, v), dict(num_splits=0)),
         "an unknown score mod": ((q, k, v), dict(score_mod=("alibi", 1.0))),
         "a softcap of 0": ((q, k, v), dict(score_mod=("softcap", 0.0))),
-        "rel_bias on a dense call": ((q, k, v), dict(score_mod=("rel_bias", torch.zeros(S, Hq, 8, device="cuda")))),
+        "rel_bias on a dense call": (
+            (q, k, v),
+            dict(score_mod=("rel_bias", torch.zeros(S, Hq, 8, device="cuda"))),
+        ),
         "a scale of 0": ((q, k, v), dict(scale=0.0)),
         "varlen arguments on a dense call": ((q, k, v), dict(max_seqlen_q=S)),
     }
@@ -743,14 +849,25 @@ def test_refuses_what_is_outside_the_claim():
         prepare(("causal",), batch=65, heads=Hq, seqlen_q=S, seqlen_k=S)
     cu = _cu((64, 64))
     with pytest.raises(ValueError):
-        prepare(("document", torch.zeros(2, 64, dtype=torch.int32, device="cuda")), batch=2, heads=Hq, seqlen_q=64, seqlen_k=64, cu_seqlens_q=cu, cu_seqlens_k=cu)
+        prepare(
+            ("document", torch.zeros(2, 64, dtype=torch.int32, device="cuda")),
+            batch=2,
+            heads=Hq,
+            seqlen_q=64,
+            seqlen_k=64,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+        )
     with pytest.raises(ValueError):
         prepare(("causal",), batch=3, heads=Hq, seqlen_q=64, seqlen_k=64, cu_seqlens_q=cu, cu_seqlens_k=cu)
     ctx = prepare(("causal",), batch=2, heads=Hq, seqlen_q=64, seqlen_k=64, cu_seqlens_q=cu, cu_seqlens_k=cu)
     qv, kv, vv = (_randn(128, h, D, dtype=torch.bfloat16, seed=1) for h in (Hq, Hk, Hk))
     ov, lv = torch.empty(128, Hq, D, dtype=qv.dtype, device="cuda"), torch.empty(Hq, 128, device="cuda")
     kw = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=64, max_seqlen_k=64, scale=0.125, mask=ctx)
-    for rel in (torch.zeros(128, Hq, 513, device="cuda"), torch.zeros(128, Hq, 8, device="cuda", dtype=torch.bfloat16)):
+    for rel in (
+        torch.zeros(128, Hq, 513, device="cuda"),
+        torch.zeros(128, Hq, 8, device="cuda", dtype=torch.bfloat16),
+    ):
         with pytest.raises(ValueError):
             forward(qv, kv, vv, ov, lv, score_mod=("rel_bias", rel), **kw)
     other_cu = cu.clone()
@@ -780,4 +897,11 @@ def test_supports_agrees_with_the_kernel():
         forward(q, k, v, torch.empty_like(q), torch.empty(1, 3, 128, device="cuda"), scale=0.125)
     q, k, v = _dense(1, 4, 2, 128, 128, 64, 128)
     with pytest.raises(ValueError):
-        forward(q, k, v, torch.empty(1, 128, 4, 128, dtype=q.dtype, device="cuda"), torch.empty(1, 4, 128, device="cuda"), scale=0.125)
+        forward(
+            q,
+            k,
+            v,
+            torch.empty(1, 128, 4, 128, dtype=q.dtype, device="cuda"),
+            torch.empty(1, 4, 128, device="cuda"),
+            scale=0.125,
+        )

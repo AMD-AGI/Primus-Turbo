@@ -18,22 +18,23 @@ import json
 import logging
 import os
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Literal
 
 import torch
 import triton
 import triton.language as tl
 
-from types import SimpleNamespace
-
 # primus_turbo.common.envs of the upstream revision, reduced to the variables read here: the
 # same names, defaults and parsing.
+# Read here, not through primus_turbo.common.envs: a Cell imports no package code but its components.
+_AUTOTUNE = os.getenv("PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE", "1")  # envs: allow
+_FWD_CONFIG_JSON = os.getenv("PRIMUS_TURBO_FLEX_ATTENTION_FWD_CONFIG_JSON")  # envs: allow
+_DEBUG = os.getenv("PRIMUS_TURBO_FLEX_ATTENTION_DEBUG", "0")  # envs: allow
 envs = SimpleNamespace(
-    PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE=(
-        os.getenv("PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE", "1").lower() in ("1", "true", "yes", "on")
-    ),
-    PRIMUS_TURBO_FLEX_ATTENTION_FWD_CONFIG_JSON=os.getenv("PRIMUS_TURBO_FLEX_ATTENTION_FWD_CONFIG_JSON"),
-    PRIMUS_TURBO_FLEX_ATTENTION_DEBUG=int(os.getenv("PRIMUS_TURBO_FLEX_ATTENTION_DEBUG", "0")),
+    PRIMUS_TURBO_FLEX_ATTENTION_AUTOTUNE=_AUTOTUNE.lower() in ("1", "true", "yes", "on"),
+    PRIMUS_TURBO_FLEX_ATTENTION_FWD_CONFIG_JSON=_FWD_CONFIG_JSON,
+    PRIMUS_TURBO_FLEX_ATTENTION_DEBUG=int(_DEBUG),
 )
 
 logger = logging.getLogger(__name__)

@@ -76,7 +76,11 @@ def reference(q, k, v, scale, keep_fn=None, score_fn=None, cu_q=None, cu_k=None)
     outs, lses = [], []
     bounds = zip(cu_q.tolist(), cu_q[1:].tolist(), cu_k.tolist(), cu_k[1:].tolist())
     for seq, (q0, q1, k0, k1) in enumerate(bounds):
-        keep = None if keep_fn is None else functools.partial(lambda b, *a, f, s: f(torch.full_like(b, s), *a), f=keep_fn, s=seq)
+        keep = (
+            None
+            if keep_fn is None
+            else functools.partial(lambda b, *a, f, s: f(torch.full_like(b, s), *a), f=keep_fn, s=seq)
+        )
         score = None
         if score_fn is not None:
             score = functools.partial(
@@ -344,7 +348,9 @@ def test_varlen(name, seqlens):
         spec = ("causal",) if name == "causal" else ("sliding_window", 100, 0)
         keep = keep_causal if name == "causal" else keep_window(100, 0)
         m = max(seqlens)
-        mask = prepare(spec, batch=len(seqlens), heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu)
+        mask = prepare(
+            spec, batch=len(seqlens), heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu
+        )
     m = max(seqlens)
     run_case(q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep, cu_q=cu, cu_k=cu, max_q=m, max_k=m)
 
@@ -359,7 +365,15 @@ def test_varlen_other_key_lengths(name):
     k, v = (_randn(cu_k[-1].item(), Hq, D, dtype=torch.bfloat16, seed=s) for s in (2, 3))
     spec = ("causal",) if name == "causal" else ("sliding_window", 100, 0)
     keep = keep_causal if name == "causal" else keep_window(100, 0)
-    mask = prepare(spec, batch=3, heads=Hq, seqlen_q=max(seq_q), seqlen_k=max(seq_k), cu_seqlens_q=cu_q, cu_seqlens_k=cu_k)
+    mask = prepare(
+        spec,
+        batch=3,
+        heads=Hq,
+        seqlen_q=max(seq_q),
+        seqlen_k=max(seq_k),
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+    )
     assert mask.mask_fly is not None and mask.lists is None
     run_case(
         q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep,
@@ -372,7 +386,9 @@ def test_varlen_softcap():
     cu = _cu(seqlens)
     T, Hq, Hk, D = cu[-1].item(), 4, 2, 64
     q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 1), (Hk, 2), (Hk, 3)))
-    mask = prepare(("causal",), batch=2, heads=Hq, seqlen_q=300, seqlen_k=300, cu_seqlens_q=cu, cu_seqlens_k=cu)
+    mask = prepare(
+        ("causal",), batch=2, heads=Hq, seqlen_q=300, seqlen_k=300, cu_seqlens_q=cu, cu_seqlens_k=cu
+    )
     run_case(
         q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep_causal, score_mod=("softcap", 20.0),
         score_fn=lambda s, *_: 20.0 * torch.tanh(s / 20.0), cu_q=cu, cu_k=cu, max_q=300, max_k=300,
@@ -400,7 +416,9 @@ def test_rel_bias(heads, seqlens, rel_extent, window_left):
     rel = _randn(T, Hq, rel_extent, dtype=torch.float32, seed=7) * 0.5
     spec = ("causal",) if window_left is None else ("sliding_window", window_left, 0)
     keep = keep_causal if window_left is None else keep_window(window_left, 0)
-    mask = prepare(spec, batch=len(seqlens), heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu)
+    mask = prepare(
+        spec, batch=len(seqlens), heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu
+    )
     starts = cu[:-1].long()
 
     def score_fn(rel_leaf):
@@ -440,19 +458,36 @@ def test_rel_bias_without_a_mask():
         cu_q=cu, cu_k=cu, max_q=m, max_k=m, rel=rel,
     )  # fmt: skip
 
+
 def test_rel_bias_without_its_gradient():
     seqlens = (256, 96)
     cu = _cu(seqlens)
     T, Hq, Hk, D, RE = 352, 8, 2, 128, 48
     q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 4), (Hk, 5), (Hk, 6)))
     rel = _randn(T, Hq, RE, dtype=torch.float32, seed=7) * 0.5
-    mask = prepare(("causal",), batch=2, heads=Hq, seqlen_q=256, seqlen_k=256, cu_seqlens_q=cu, cu_seqlens_k=cu)
+    mask = prepare(
+        ("causal",), batch=2, heads=Hq, seqlen_q=256, seqlen_k=256, cu_seqlens_q=cu, cu_seqlens_k=cu
+    )
     out = torch.empty(T, Hq, D, dtype=q.dtype, device="cuda")
     lse = torch.empty(Hq, T, device="cuda")
     kw = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=256, max_seqlen_k=256)
     forward(q, k, v, out, lse, scale=1 / 128, mask=mask, score_mod=("rel_bias", rel), **kw)
     dq, dk, dv = (torch.empty_like(t) for t in (q, k, v))
-    backward(torch.ones_like(out), q, k, v, out, lse, dq, dk, dv, scale=1 / 128, mask=mask, score_mod=("rel_bias", rel), **kw)
+    backward(
+        torch.ones_like(out),
+        q,
+        k,
+        v,
+        out,
+        lse,
+        dq,
+        dk,
+        dv,
+        scale=1 / 128,
+        mask=mask,
+        score_mod=("rel_bias", rel),
+        **kw,
+    )
     assert all(torch.isfinite(t).all() for t in (out, dq, dk, dv))
 
 
@@ -464,7 +499,15 @@ def test_varlen_range_bounds():
         cu = _cu(seqlens)
         T, m = cu[-1].item(), max(seqlens)
         q, k, v = (_randn(T, h, D, dtype=torch.bfloat16, seed=s) for h, s in ((Hq, 1), (Hk, 2), (Hk, 3)))
-        mask = prepare(("causal",), batch=len(seqlens), heads=Hq, seqlen_q=m, seqlen_k=m, cu_seqlens_q=cu, cu_seqlens_k=cu)
+        mask = prepare(
+            ("causal",),
+            batch=len(seqlens),
+            heads=Hq,
+            seqlen_q=m,
+            seqlen_k=m,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+        )
         run_case(q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep_causal, cu_q=cu, cu_k=cu, max_q=m, max_k=m)
 
 
@@ -561,7 +604,6 @@ def test_backward_is_deterministic():
         assert all(torch.equal(a, b) for a, b in zip(*grads))
 
 
-
 @pytest.mark.parametrize("what", ["k_batch", "q_batch", "kv_heads"])
 def test_expanded_inputs(what):
     """Inputs with zero strides (expanded views), as main's kernels take them: read right, same results
@@ -577,6 +619,7 @@ def test_expanded_inputs(what):
     assert 0 in q.stride() + k.stride()
     mask = prepare(("causal",), batch=B, heads=Hq, seqlen_q=S, seqlen_k=S)
     run_case(q, k, v, scale=D**-0.5, mask=mask, keep_fn=keep_causal)
+
 
 # ---------------------------------------------------------------- what the Cell refuses
 
@@ -604,7 +647,11 @@ def test_refuses_what_is_outside_the_claim():
         ),
         "dv above dqk": ((q[..., :32].contiguous(), k[..., :32].contiguous(), v), dict()),
         "a sequence above 16384": (
-            (q, torch.zeros(B, 16385, Hk, D, dtype=q.dtype, device="cuda"), torch.zeros(B, 16385, Hk, D, dtype=q.dtype, device="cuda")),
+            (
+                q,
+                torch.zeros(B, 16385, Hk, D, dtype=q.dtype, device="cuda"),
+                torch.zeros(B, 16385, Hk, D, dtype=q.dtype, device="cuda"),
+            ),
             dict(),
         ),
         "a mask of another shape": ((q, k, v), dict(mask=other)),
@@ -614,7 +661,10 @@ def test_refuses_what_is_outside_the_claim():
         "num_splits of 0": ((q, k, v), dict(num_splits=0)),
         "an unknown score mod": ((q, k, v), dict(score_mod=("alibi", 1.0))),
         "a softcap of 0": ((q, k, v), dict(score_mod=("softcap", 0.0))),
-        "rel_bias on a dense call": ((q, k, v), dict(score_mod=("rel_bias", torch.zeros(S, Hq, 8, device="cuda")))),
+        "rel_bias on a dense call": (
+            (q, k, v),
+            dict(score_mod=("rel_bias", torch.zeros(S, Hq, 8, device="cuda"))),
+        ),
         "a scale of 0": ((q, k, v), dict(scale=0.0)),
         "varlen arguments on a dense call": ((q, k, v), dict(max_seqlen_q=S)),
     }
@@ -658,14 +708,25 @@ def test_refuses_what_is_outside_the_claim():
         prepare(("causal",), batch=65, heads=Hq, seqlen_q=S, seqlen_k=S)
     cu = _cu((64, 64))
     with pytest.raises(ValueError):
-        prepare(("document", torch.zeros(2, 64, dtype=torch.int32, device="cuda")), batch=2, heads=Hq, seqlen_q=64, seqlen_k=64, cu_seqlens_q=cu, cu_seqlens_k=cu)
+        prepare(
+            ("document", torch.zeros(2, 64, dtype=torch.int32, device="cuda")),
+            batch=2,
+            heads=Hq,
+            seqlen_q=64,
+            seqlen_k=64,
+            cu_seqlens_q=cu,
+            cu_seqlens_k=cu,
+        )
     with pytest.raises(ValueError):
         prepare(("causal",), batch=3, heads=Hq, seqlen_q=64, seqlen_k=64, cu_seqlens_q=cu, cu_seqlens_k=cu)
     ctx = prepare(("causal",), batch=2, heads=Hq, seqlen_q=64, seqlen_k=64, cu_seqlens_q=cu, cu_seqlens_k=cu)
     qv, kv, vv = (_randn(128, h, D, dtype=torch.bfloat16, seed=1) for h in (Hq, Hk, Hk))
     ov, lv = torch.empty(128, Hq, D, dtype=qv.dtype, device="cuda"), torch.empty(Hq, 128, device="cuda")
     kw = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=64, max_seqlen_k=64, scale=0.125, mask=ctx)
-    for rel in (torch.zeros(128, Hq, 513, device="cuda"), torch.zeros(128, Hq, 8, device="cuda", dtype=torch.bfloat16)):
+    for rel in (
+        torch.zeros(128, Hq, 513, device="cuda"),
+        torch.zeros(128, Hq, 8, device="cuda", dtype=torch.bfloat16),
+    ):
         with pytest.raises(ValueError):
             forward(qv, kv, vv, ov, lv, score_mod=("rel_bias", rel), **kw)
     other_cu = cu.clone()
@@ -694,4 +755,11 @@ def test_supports_agrees_with_the_kernel():
         forward(q, k, v, torch.empty_like(q), torch.empty(1, 3, 128, device="cuda"), scale=0.125)
     q, k, v = _dense(1, 4, 2, 128, 128, 64, 128)
     with pytest.raises(ValueError):
-        forward(q, k, v, torch.empty(1, 128, 4, 128, dtype=q.dtype, device="cuda"), torch.empty(1, 4, 128, device="cuda"), scale=0.125)
+        forward(
+            q,
+            k,
+            v,
+            torch.empty(1, 128, 4, 128, dtype=q.dtype, device="cuda"),
+            torch.empty(1, 4, 128, device="cuda"),
+            scale=0.125,
+        )

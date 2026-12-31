@@ -48,10 +48,11 @@ from flydsl.expr import range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.common.flydsl.launch_cache.launch_cache import run_launcher_cached
+
 from .common import LN2, LOG2E, NEG_BIG, AttentionMask, SeqlenInfo
 from .flash_fwd import MAX_AUX_TENSORS, _apply_score_mod, _arch_has_ocp_fp8
 from .torch_utils import broadcast_heads
-from primus_turbo.common.flydsl.launch_cache.launch_cache import run_launcher_cached
 
 PARTITION = 256  # default tokens per CTA
 NWAVES = 4

@@ -44,6 +44,8 @@ from flydsl._mlir.extras import types as T
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.common.flydsl.launch_cache.launch_cache import run_launcher_cached
+
 from .common import LOG2E, AttentionMask, BlockInfo, SeqlenInfo, Softmax
 from .torch_utils import (
     broadcast_heads,
@@ -52,7 +54,6 @@ from .torch_utils import (
     subtile_factors,
     to_native_fp8,
 )
-from primus_turbo.common.flydsl.launch_cache.launch_cache import run_launcher_cached
 
 MFMA_M = 32
 MAX_AUX_TENSORS = 4

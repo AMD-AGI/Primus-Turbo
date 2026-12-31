@@ -48,7 +48,9 @@ def _check(q, k, v, causal, softmax_scale, window, sink):
     if q.device.type != "cuda" or k.device != q.device or v.device != q.device:
         raise ValueError(f"q, k and v must be on one GPU, not on {q.device}, {k.device} and {v.device}")
     if q.dtype not in DTYPES or k.dtype != q.dtype or v.dtype != q.dtype:
-        raise ValueError(f"q, k and v must all be bfloat16 or all float16, not {q.dtype}, {k.dtype}, {v.dtype}")
+        raise ValueError(
+            f"q, k and v must all be bfloat16 or all float16, not {q.dtype}, {k.dtype}, {v.dtype}"
+        )
     b, sq, hq, dqk = q.shape
     bk, sk, hk, dk = k.shape
     if bk != b or dk != dqk or v.shape[:3] != k.shape[:3]:
@@ -65,7 +67,9 @@ def _check(q, k, v, causal, softmax_scale, window, sink):
         if not (MIN_HEAD_DIM <= d <= MAX_HEAD_DIM) or d % 2:
             raise ValueError(f"{name} must be even and in [{MIN_HEAD_DIM}, {MAX_HEAD_DIM}], not {d}")
     if max(q.numel(), k.numel(), v.numel(), b * sq * hq * dv) > MAX_ELEMENTS:
-        raise ValueError(f"q, k, v and out must each have fewer than 2**31 elements; got {tuple(q.shape)} ...")
+        raise ValueError(
+            f"q, k, v and out must each have fewer than 2**31 elements; got {tuple(q.shape)} ..."
+        )
     if not isinstance(causal, bool):
         raise ValueError(f"causal must be a bool, not {causal!r}")
     scale = _scale(softmax_scale, dqk)
@@ -106,7 +110,12 @@ def bwd(dout, q, k, v, out, lse, *, causal=False, softmax_scale=None, window=(-1
         )
     want = (b, sq, hq, v.shape[3])
     for name, t in (("dout", dout), ("out", out)):
-        if not isinstance(t, torch.Tensor) or tuple(t.shape) != want or t.dtype != q.dtype or t.device != q.device:
+        if (
+            not isinstance(t, torch.Tensor)
+            or tuple(t.shape) != want
+            or t.dtype != q.dtype
+            or t.device != q.device
+        ):
             raise ValueError(f"{name} must be a {q.dtype} tensor {list(want)} on the GPU of q")
     if (
         not isinstance(lse, torch.Tensor)
@@ -115,5 +124,9 @@ def bwd(dout, q, k, v, out, lse, *, causal=False, softmax_scale=None, window=(-1
         or lse.device != q.device
         or not lse.is_contiguous()
     ):
-        raise ValueError(f"lse must be the contiguous float32 [{b}, {hq}, {_lse_delta_len(sq)}] that fwd returned")
-    return dense_backward(dout, q, k, v, out, lse, softmax_scale=scale, causal=causal, sink=sink, window_size=window)
+        raise ValueError(
+            f"lse must be the contiguous float32 [{b}, {hq}, {_lse_delta_len(sq)}] that fwd returned"
+        )
+    return dense_backward(
+        dout, q, k, v, out, lse, softmax_scale=scale, causal=causal, sink=sink, window_size=window
+    )

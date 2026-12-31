@@ -18,7 +18,6 @@ from typing import Optional, Tuple
 
 import torch
 import triton
-import triton.language as tl
 
 from .attention_kernel import (
     FIXED_BLOCK_M,
@@ -636,7 +635,9 @@ def fp8_forward(q, q_descale, k, k_descale, v, v_descale, softmax_scale, causal,
     return out, lse
 
 
-def fp8_backward(do, q, q_descale, k, k_descale, v, v_descale, o, softmax_lse, softmax_scale, causal, window_size):
+def fp8_backward(
+    do, q, q_descale, k, k_descale, v, v_descale, o, softmax_lse, softmax_scale, causal, window_size
+):
     """(dq, dk, dv) float32."""
     return attention_triton_backward_impl(
         do,

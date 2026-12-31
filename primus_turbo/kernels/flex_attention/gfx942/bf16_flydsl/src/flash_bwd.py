@@ -33,9 +33,10 @@ import flydsl.expr as fx
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import Vector as Vec
 
+from primus_turbo.common.flydsl.launch_cache.launch_cache import run_launcher_cached
+
 from .common import LOG2E, AttentionMask, BlockInfo, SeqlenInfo
 from .torch_utils import broadcast_heads, subtile_factors
-from primus_turbo.common.flydsl.launch_cache.launch_cache import run_launcher_cached
 
 MFMA_M = 32
 K_STEP = 8

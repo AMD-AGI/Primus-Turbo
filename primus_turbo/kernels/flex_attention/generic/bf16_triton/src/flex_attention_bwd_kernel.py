@@ -2032,9 +2032,9 @@ def bwd_kernel_fused_noncausal(
 bwd_kernel_fused_causal_hook = triton.autotune(configs=causal_hook_configs, key=CAUSAL_AUTOTUNE_KEYS)(
     bwd_kernel_fused_causal.fn
 )
-bwd_kernel_fused_noncausal_hook = triton.autotune(configs=noncausal_hook_configs, key=NONCAUSAL_AUTOTUNE_KEYS)(
-    bwd_kernel_fused_noncausal.fn
-)
+bwd_kernel_fused_noncausal_hook = triton.autotune(
+    configs=noncausal_hook_configs, key=NONCAUSAL_AUTOTUNE_KEYS
+)(bwd_kernel_fused_noncausal.fn)
 
 
 def is_contiguous(x, name):
@@ -2589,7 +2589,8 @@ def attention_backward_triton_impl(
             if score_grad_hook is not None:
                 knob_sets = hook_safe_sparse_candidates(knob_sets) or knob_sets[:1]
             candidates = [
-                dict(BLOCK_M1=bs_q, BLOCK_N1=bs_kv, BLOCK_M2=bs_q, BLOCK_N2=bs_kv, **knobs) for knobs in knob_sets
+                dict(BLOCK_M1=bs_q, BLOCK_N1=bs_kv, BLOCK_M2=bs_q, BLOCK_N2=bs_kv, **knobs)
+                for knobs in knob_sets
             ]
             bwd_block_overrides = pick_knobs(_SPARSE_BWD_CHOICE, tune_key, candidates, _launch_noncausal)
 

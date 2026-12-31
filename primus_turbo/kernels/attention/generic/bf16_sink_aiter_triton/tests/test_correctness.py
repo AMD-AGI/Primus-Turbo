@@ -87,11 +87,27 @@ def assert_close(x, ref, rtol, what):
     x, ref = x.float(), ref.float()
     assert torch.isfinite(x).all(), f"{what}: not finite"
     err, size = (x - ref).norm().item(), ref.norm().item()
-    assert err <= rtol * size + 1e-3 * ref.numel() ** 0.5, f"{what}: |x - ref| = {err:.4g}, |ref| = {size:.4g}"
+    assert err <= rtol * size + 1e-3 * ref.numel() ** 0.5, (
+        f"{what}: |x - ref| = {err:.4g}, |ref| = {size:.4g}"
+    )
 
 
-def run_case(b, sq, sk, hq, hk, d, *, causal=False, window=(-1, -1), dtype=BF16, storage="bshd", scale=None,
-             sink_dtype=torch.float32, seed=0):
+def run_case(
+    b,
+    sq,
+    sk,
+    hq,
+    hk,
+    d,
+    *,
+    causal=False,
+    window=(-1, -1),
+    dtype=BF16,
+    storage="bshd",
+    scale=None,
+    sink_dtype=torch.float32,
+    seed=0,
+):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     q = make((b, sq, hq, d), dtype, storage, gen)
     k = make((b, sk, hk, d), dtype, storage, gen)
@@ -99,21 +115,33 @@ def run_case(b, sq, sk, hq, hk, d, *, causal=False, window=(-1, -1), dtype=BF16,
     dout = make((b, sq, hq, d), dtype, storage, gen)
     sink = (torch.randn((hq,), generator=gen, device="cuda") * 2).to(sink_dtype)
     out, lse = fwd(q, k, v, causal=causal, softmax_scale=scale, window=window, sink=sink)
-    dq, dk, dv, dsink = bwd(dout, q, k, v, out, lse, causal=causal, softmax_scale=scale, window=window, sink=sink)
+    dq, dk, dv, dsink = bwd(
+        dout, q, k, v, out, lse, causal=causal, softmax_scale=scale, window=window, sink=sink
+    )
     torch.cuda.synchronize()
     assert out.shape == (b, sq, hq, d) and out.dtype == dtype and lse.shape == (b, hq, sq)
     assert out.is_contiguous(), "out is stored bshd"
     assert (dq.shape, dk.shape, dv.shape, dsink.shape) == (q.shape, k.shape, v.shape, sink.shape)
     assert dsink.dtype == torch.float32
-    if b > 1 and sq > 1 and sk > 1:  # at b == 1 or s == 1 the storage orders are not told apart by the strides
-        assert {storage_of(t) for t in (dq, dk, dv)} == {storage}, "gradients keep the storage order of q, k, v"
+    if (
+        b > 1 and sq > 1 and sk > 1
+    ):  # at b == 1 or s == 1 the storage orders are not told apart by the strides
+        assert {storage_of(t) for t in (dq, dk, dv)} == {storage}, (
+            "gradients keep the storage order of q, k, v"
+        )
     qf, kf, vf, sf = (t.detach().float().requires_grad_() for t in (q, k, v, sink))
-    ref_out, ref_lse = reference(qf, kf, vf, sf, causal=causal, scale=d**-0.5 if scale is None else scale,
-                                 window=window)
+    ref_out, ref_lse = reference(
+        qf, kf, vf, sf, causal=causal, scale=d**-0.5 if scale is None else scale, window=window
+    )
     ref_out.backward(dout.float())
     assert_close(out, ref_out, 1e-2, "out")
     assert (lse - ref_lse).abs().max().item() <= 1e-2, "lse"
-    for name, x, ref in (("dq", dq, qf.grad), ("dk", dk, kf.grad), ("dv", dv, vf.grad), ("dsink", dsink, sf.grad)):
+    for name, x, ref in (
+        ("dq", dq, qf.grad),
+        ("dk", dk, kf.grad),
+        ("dv", dv, vf.grad),
+        ("dsink", dsink, sf.grad),
+    ):
         assert_close(x, ref, 2e-2, name)
 
 

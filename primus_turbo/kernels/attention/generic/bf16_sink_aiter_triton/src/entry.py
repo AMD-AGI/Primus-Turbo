@@ -98,9 +98,13 @@ def _window(window, causal):
     if any(isinstance(w, bool) for w in window) or left < -1 or right < -1:
         raise ValueError(f"window sizes are -1 (unbounded) or >= 0, not {window!r}")
     if right >= 0 and not (causal and right == 0):
-        raise ValueError(f"window {window!r}: the only right bound is that of causal (right 0 with causal=True)")
+        raise ValueError(
+            f"window {window!r}: the only right bound is that of causal (right 0 with causal=True)"
+        )
     if left == 0:
-        raise ValueError(f"window {window!r}: a left bound is at least 1 (AITER's Triton kernels read 0 as none)")
+        raise ValueError(
+            f"window {window!r}: a left bound is at least 1 (AITER's Triton kernels read 0 as none)"
+        )
     return left, -1
 
 
@@ -119,12 +123,16 @@ def _check(q, k, v, causal, window, sink):
             f"attention/generic/bf16_sink_aiter_triton is validated on {list(_ARCHS)}, not {_arch(q.device)}"
         )
     if q.dtype not in _DTYPES or k.dtype != q.dtype or v.dtype != q.dtype:
-        raise ValueError(f"q, k and v must all be bfloat16 or all float16, not {q.dtype}, {k.dtype}, {v.dtype}")
+        raise ValueError(
+            f"q, k and v must all be bfloat16 or all float16, not {q.dtype}, {k.dtype}, {v.dtype}"
+        )
     b, sq, hq, dqk = q.shape
     _, sk, hk, dv = v.shape
     if k.shape != (b, sk, hk, dqk) or v.shape[0] != b:
-        raise ValueError(f"q [b, sq, hq, dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv] do not agree: "
-                         f"{tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}")
+        raise ValueError(
+            f"q [b, sq, hq, dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv] do not agree: "
+            f"{tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}"
+        )
     if min(b, sq, sk, hq, hk) < 1:
         raise ValueError("every dimension of q, k and v must be at least 1")
     if hq % hk:
@@ -140,7 +148,9 @@ def _check(q, k, v, causal, window, sink):
         or not sink.is_floating_point()
         or sink.device != q.device
     ):
-        raise ValueError(f"sink must be a floating-point tensor [hq] = [{hq}] on {q.device} (this Cell needs one)")
+        raise ValueError(
+            f"sink must be a floating-point tensor [hq] = [{hq}] on {q.device} (this Cell needs one)"
+        )
     return storage, (left, right)
 
 
@@ -151,11 +161,27 @@ def fwd(q, k, v, *, causal=False, softmax_scale=None, window=(-1, -1), sink=None
     scale = _scale(softmax_scale, q.shape[-1])
     with torch.cuda.device(q.device):
         out, lse, _, _, _, *extra = _kernels()["forward"](
-            q, k, v, 0.0, scale, causal, left, right, None, None, True, False, q.shape[1], k.shape[1], sink=sink
+            q,
+            k,
+            v,
+            0.0,
+            scale,
+            causal,
+            left,
+            right,
+            None,
+            None,
+            True,
+            False,
+            q.shape[1],
+            k.shape[1],
+            sink=sink,
         )
     # aiter >= v0.1.30 appends an rng_state, None for this implementation: anything else is an unreviewed change.
     if extra not in ([], [None]):
-        raise RuntimeError("unexpected return of aiter's Triton flash-attention forward for the installed aiter")
+        raise RuntimeError(
+            "unexpected return of aiter's Triton flash-attention forward for the installed aiter"
+        )
     sq, sk = q.shape[1], k.shape[1]
     if causal and sq > sk:
         # The first sq - sk query rows see no key, only the sink: their LSE is the sink logit, where the kernel
@@ -171,7 +197,12 @@ def bwd(dout, q, k, v, out, lse, *, causal=False, softmax_scale=None, window=(-1
     b, sq, hq, dqk = q.shape
     _, sk, hk, dv = v.shape
     for name, t, shape in (("dout", dout, (b, sq, hq, dv)), ("out", out, (b, sq, hq, dv))):
-        if not isinstance(t, torch.Tensor) or tuple(t.shape) != shape or t.dtype != q.dtype or t.device != q.device:
+        if (
+            not isinstance(t, torch.Tensor)
+            or tuple(t.shape) != shape
+            or t.dtype != q.dtype
+            or t.device != q.device
+        ):
             raise ValueError(f"{name} must be a {q.dtype} tensor of shape {shape} on {q.device}")
         if t.stride(-1) != 1:
             raise ValueError(f"{name} must have unit stride along d")
@@ -195,7 +226,29 @@ def bwd(dout, q, k, v, out, lse, *, causal=False, softmax_scale=None, window=(-1
             # same and the backward takes the path that is right.
             sliding_window = sk
         _kernels()["backward"](
-            dout, q, k, v, out, lse, dq, dk, dv_, None, scale, None, causal, None, None, sq, sk, 0.0, 0, 0,
-            USE_INT64_STRIDES=True, sink=sink, dsink=dsink, sliding_window=sliding_window,
+            dout,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            dq,
+            dk,
+            dv_,
+            None,
+            scale,
+            None,
+            causal,
+            None,
+            None,
+            sq,
+            sk,
+            0.0,
+            0,
+            0,
+            USE_INT64_STRIDES=True,
+            sink=sink,
+            dsink=dsink,
+            sliding_window=sliding_window,
         )
     return dq, dk, dv_, dsink

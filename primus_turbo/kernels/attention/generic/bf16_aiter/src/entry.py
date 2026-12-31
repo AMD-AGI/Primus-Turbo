@@ -108,7 +108,9 @@ def _window(window):
 def _check(q, k, v, causal, window, sink):
     """The shapes, dtypes and storage of a call, or ValueError."""
     if sink is not None:
-        raise ValueError("attention/generic/bf16_aiter takes no sink (attention/generic/bf16_sink_aiter_triton does)")
+        raise ValueError(
+            "attention/generic/bf16_aiter takes no sink (attention/generic/bf16_sink_aiter_triton does)"
+        )
     if not isinstance(causal, bool):
         raise ValueError(f"causal must be a bool, not {causal!r}")
     left, right = _window(window)
@@ -118,21 +120,29 @@ def _check(q, k, v, causal, window, sink):
     if not q.is_cuda or k.device != q.device or v.device != q.device:
         raise ValueError("q, k and v must be on one GPU")
     if _arch(q.device) not in _ARCHS:
-        raise ValueError(f"attention/generic/bf16_aiter is validated on {list(_ARCHS)}, not {_arch(q.device)}")
+        raise ValueError(
+            f"attention/generic/bf16_aiter is validated on {list(_ARCHS)}, not {_arch(q.device)}"
+        )
     if q.dtype not in _DTYPES or k.dtype != q.dtype or v.dtype != q.dtype:
-        raise ValueError(f"q, k and v must all be bfloat16 or all float16, not {q.dtype}, {k.dtype}, {v.dtype}")
+        raise ValueError(
+            f"q, k and v must all be bfloat16 or all float16, not {q.dtype}, {k.dtype}, {v.dtype}"
+        )
     b, sq, hq, dqk = q.shape
     _, sk, hk, dv = v.shape
     if k.shape != (b, sk, hk, dqk) or v.shape[0] != b:
-        raise ValueError(f"q [b, sq, hq, dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv] do not agree: "
-                         f"{tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}")
+        raise ValueError(
+            f"q [b, sq, hq, dqk], k [b, sk, hk, dqk], v [b, sk, hk, dv] do not agree: "
+            f"{tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}"
+        )
     if min(b, sq, sk, hq, hk, dqk, dv) < 1:
         raise ValueError("every dimension of q, k and v must be at least 1")
     if hq % hk:
         raise ValueError(f"hq ({hq}) must be a multiple of hk ({hk})")
     if not (dqk == dv or (dqk, dv) == (192, 128)) or not _MIN_HEAD_DIM <= dqk <= _MAX_HEAD_DIM:
-        raise ValueError(f"head dims (dqk, dv) must be equal and in [{_MIN_HEAD_DIM}, {_MAX_HEAD_DIM}], or (192, 128);"
-                         f" not ({dqk}, {dv})")
+        raise ValueError(
+            f"head dims (dqk, dv) must be equal and in [{_MIN_HEAD_DIM}, {_MAX_HEAD_DIM}], or (192, 128);"
+            f" not ({dqk}, {dv})"
+        )
     storage = _storage(q)
     if storage is None or _storage(k) != storage or _storage(v) != storage:
         raise ValueError("q, k and v must all be stored bshd, sbhd or bhsd, with unit stride along d")
@@ -154,7 +164,23 @@ def fwd(q, k, v, *, causal=False, softmax_scale=None, window=(-1, -1), sink=None
         b, sq, hq, _ = q.shape
         out = _empty((b, sq, hq, v_p.shape[-1]), storage, q)
         _, lse, _, _ = _kernels()["forward"](
-            q_p, k_p, v_p, 0.0, scale, causal, left, right, 0, None, None, None, None, None, True, False, out=out
+            q_p,
+            k_p,
+            v_p,
+            0.0,
+            scale,
+            causal,
+            left,
+            right,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+            False,
+            out=out,
         )
     return out[..., :dv], lse
 
@@ -182,15 +208,24 @@ def _gfx950_masked_rectangular(q, k, causal, left, right):
     dq, dk and dv when the lengths are not whole tiles (seen with amd-aiter 0.1.24.post1: causal 200 / 300, 300 / 301,
     1000 / 1023, bf16 and fp16; main's AITER backend gives the same wrong gradients). The Cell sends them to AITER's
     CK backward instead, which is right for them."""
-    return (
-        _arch(q.device) == "gfx950"
-        and q.size(1) != k.size(1)
-        and (causal or left >= 0 or right >= 0)
-    )
+    return _arch(q.device) == "gfx950" and q.size(1) != k.size(1) and (causal or left >= 0 or right >= 0)
 
 
-def bwd(dout, q, k, v, out, lse, *, causal=False, softmax_scale=None, window=(-1, -1), sink=None,
-        deterministic=False, atomic_fp32=True):
+def bwd(
+    dout,
+    q,
+    k,
+    v,
+    out,
+    lse,
+    *,
+    causal=False,
+    softmax_scale=None,
+    window=(-1, -1),
+    sink=None,
+    deterministic=False,
+    atomic_fp32=True,
+):
     """``(dq, dk, dv, None)`` in the storage order of q, k and v, for the q, k, v, out and lse of one ``fwd`` call.
 
     ``deterministic``: AITER's deterministic backward. ``atomic_fp32``: dq accumulated with fp32 atomics (the
@@ -201,7 +236,12 @@ def bwd(dout, q, k, v, out, lse, *, causal=False, softmax_scale=None, window=(-1
     b, sq, hq, dqk = q.shape
     _, sk, hk, dv = v.shape
     for name, t, shape in (("dout", dout, (b, sq, hq, dv)), ("out", out, (b, sq, hq, dv))):
-        if not isinstance(t, torch.Tensor) or tuple(t.shape) != shape or t.dtype != q.dtype or t.device != q.device:
+        if (
+            not isinstance(t, torch.Tensor)
+            or tuple(t.shape) != shape
+            or t.dtype != q.dtype
+            or t.device != q.device
+        ):
             raise ValueError(f"{name} must be a {q.dtype} tensor of shape {shape} on {q.device}")
         if t.stride(-1) != 1:
             raise ValueError(f"{name} must have unit stride along d")
@@ -224,8 +264,26 @@ def bwd(dout, q, k, v, out, lse, *, causal=False, softmax_scale=None, window=(-1
             dk_c = dk if dk.is_contiguous() else torch.empty_like(kc)
             dv_c = dv_p if dv_p.is_contiguous() else torch.empty_like(vc)
             _kernels()["v3_bwd"](
-                doc, qc, kc, vc, oc, lse, 0.0, scale, causal, -1, 0 if causal else -1, False, False, cvt,
-                dq_c, dk_c, dv_c, None, rng_state, None,
+                doc,
+                qc,
+                kc,
+                vc,
+                oc,
+                lse,
+                0.0,
+                scale,
+                causal,
+                -1,
+                0 if causal else -1,
+                False,
+                False,
+                cvt,
+                dq_c,
+                dk_c,
+                dv_c,
+                None,
+                rng_state,
+                None,
             )
             dq.copy_(dq_c)
             if dk_c is not dk:
@@ -234,12 +292,51 @@ def bwd(dout, q, k, v, out, lse, *, causal=False, softmax_scale=None, window=(-1
                 dv_p.copy_(dv_c)
         elif _gfx950_masked_rectangular(q_p, k_p, causal, left, right):
             _kernels()["ck_bwd"](
-                dout_p, q_p, k_p, v_p, out_p, lse, 0.0, scale, causal, left, right, deterministic, dq, dk, dv_p,
-                None, None, None, rng_state, None, None, None,
+                dout_p,
+                q_p,
+                k_p,
+                v_p,
+                out_p,
+                lse,
+                0.0,
+                scale,
+                causal,
+                left,
+                right,
+                deterministic,
+                dq,
+                dk,
+                dv_p,
+                None,
+                None,
+                None,
+                rng_state,
+                None,
+                None,
+                None,
             )
         else:
             _kernels()["backward"](
-                dout_p, q_p, k_p, v_p, out_p, lse, dq, dk, dv_p, None, 0.0, scale, causal, left, right,
-                None, None, deterministic, rng_state, atomic_fp32, cvt,
+                dout_p,
+                q_p,
+                k_p,
+                v_p,
+                out_p,
+                lse,
+                dq,
+                dk,
+                dv_p,
+                None,
+                0.0,
+                scale,
+                causal,
+                left,
+                right,
+                None,
+                None,
+                deterministic,
+                rng_state,
+                atomic_fp32,
+                cvt,
             )
     return dq[..., :dqk], dk[..., :dqk], dv_p[..., :dv], None

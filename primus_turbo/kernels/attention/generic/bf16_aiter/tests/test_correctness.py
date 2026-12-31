@@ -86,26 +86,51 @@ def assert_close(x, ref, rtol, what):
     x, ref = x.float(), ref.float()
     assert torch.isfinite(x).all(), f"{what}: not finite"
     err, size = (x - ref).norm().item(), ref.norm().item()
-    assert err <= rtol * size + 1e-3 * ref.numel() ** 0.5, f"{what}: |x - ref| = {err:.4g}, |ref| = {size:.4g}"
+    assert err <= rtol * size + 1e-3 * ref.numel() ** 0.5, (
+        f"{what}: |x - ref| = {err:.4g}, |ref| = {size:.4g}"
+    )
 
 
-def run_case(b, sq, sk, hq, hk, dqk, dv, *, causal=False, window=(-1, -1), dtype=BF16, storage="bshd", scale=None,
-             seed=0, **bwd_options):
+def run_case(
+    b,
+    sq,
+    sk,
+    hq,
+    hk,
+    dqk,
+    dv,
+    *,
+    causal=False,
+    window=(-1, -1),
+    dtype=BF16,
+    storage="bshd",
+    scale=None,
+    seed=0,
+    **bwd_options,
+):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     q = make((b, sq, hq, dqk), dtype, storage, gen)
     k = make((b, sk, hk, dqk), dtype, storage, gen)
     v = make((b, sk, hk, dv), dtype, storage, gen)
     dout = make((b, sq, hq, dv), dtype, storage, gen)
     out, lse = fwd(q, k, v, causal=causal, softmax_scale=scale, window=window)
-    dq, dk, dv_, dsink = bwd(dout, q, k, v, out, lse, causal=causal, softmax_scale=scale, window=window, **bwd_options)
+    dq, dk, dv_, dsink = bwd(
+        dout, q, k, v, out, lse, causal=causal, softmax_scale=scale, window=window, **bwd_options
+    )
     torch.cuda.synchronize()
     assert dsink is None
     assert out.shape == (b, sq, hq, dv) and out.dtype == dtype and lse.shape == (b, hq, sq)
     assert (dq.shape, dk.shape, dv_.shape) == (q.shape, k.shape, v.shape)
-    if b > 1 and sq > 1 and sk > 1:  # at b == 1 or s == 1 the storage orders are not told apart by the strides
-        assert {storage_of(t) for t in (out, dq, dk, dv_)} == {storage}, "outputs keep the storage order of q, k, v"
+    if (
+        b > 1 and sq > 1 and sk > 1
+    ):  # at b == 1 or s == 1 the storage orders are not told apart by the strides
+        assert {storage_of(t) for t in (out, dq, dk, dv_)} == {storage}, (
+            "outputs keep the storage order of q, k, v"
+        )
     qf, kf, vf = (t.detach().float().requires_grad_() for t in (q, k, v))
-    ref_out, ref_lse = reference(qf, kf, vf, causal=causal, scale=dqk**-0.5 if scale is None else scale, window=window)
+    ref_out, ref_lse = reference(
+        qf, kf, vf, causal=causal, scale=dqk**-0.5 if scale is None else scale, window=window
+    )
     ref_out.backward(dout.float())
     assert_close(out, ref_out, 1e-2, "out")
     seen = torch.isfinite(ref_lse)
@@ -139,7 +164,9 @@ CASES = {
     "causal-sq<sk-whole-tiles": dict(b=2, sq=512, sk=1024, hq=8, hk=2, dqk=128, dv=128, causal=True),
     # windows: causal with a left bound, two-sided, right only
     "window-causal": dict(b=2, sq=1024, sk=1024, hq=8, hk=2, dqk=128, dv=128, causal=True, window=(128, 0)),
-    "window-causal-1": dict(b=2, sq=1024, sk=1024, hq=8, hk=2, dqk=128, dv=128, causal=True, window=(128, -1)),
+    "window-causal-1": dict(
+        b=2, sq=1024, sk=1024, hq=8, hk=2, dqk=128, dv=128, causal=True, window=(128, -1)
+    ),
     "window-both": dict(b=2, sq=700, sk=900, hq=8, hk=2, dqk=128, dv=128, window=(64, 32)),
     "window-right": dict(b=2, sq=512, sk=512, hq=8, hk=2, dqk=128, dv=128, window=(-1, 32)),
     "window-d64": dict(b=2, sq=512, sk=512, hq=8, hk=2, dqk=64, dv=64, causal=True, window=(100, 0)),
@@ -161,7 +188,9 @@ CASES = {
     "deterministic": dict(b=2, sq=512, sk=512, hq=8, hk=2, dqk=128, dv=128, causal=True, deterministic=True),
     "atomic16": dict(b=2, sq=512, sk=512, hq=8, hk=2, dqk=128, dv=128, causal=True, atomic_fp32=False),
     # gfx942: the GQA head-dim-64 backward on fmha_v3_bwd with bf16 atomics
-    "atomic16-gqa-d64": dict(b=2, sq=1024, sk=1024, hq=8, hk=2, dqk=64, dv=64, causal=True, atomic_fp32=False),
+    "atomic16-gqa-d64": dict(
+        b=2, sq=1024, sk=1024, hq=8, hk=2, dqk=64, dv=64, causal=True, atomic_fp32=False
+    ),
     "atomic16-gqa-d64-nc": dict(b=2, sq=512, sk=512, hq=8, hk=2, dqk=64, dv=64, atomic_fp32=False),
     # the corners of the claimed ranges
     "b64": dict(b=64, sq=16, sk=16, hq=2, hk=1, dqk=128, dv=128, causal=True),
@@ -218,7 +247,10 @@ def test_refuses_what_is_outside_the_contract():
         "a head dim above 256": (_ops(dqk=264, dv=264), {}),
         "a head dim below 16": (_ops(dqk=8, dv=8), {}),
         "a strided head dim": ((wide[..., ::2], k, v), {}),
-        "mixed storage orders": ((_ops(b=2)[0].transpose(1, 2).contiguous().transpose(1, 2), *_ops(b=2)[1:]), {}),
+        "mixed storage orders": (
+            (_ops(b=2)[0].transpose(1, 2).contiguous().transpose(1, 2), *_ops(b=2)[1:]),
+            {},
+        ),
         "3-D operands": ((q[0], k[0], v[0]), {}),
         "operands on the CPU": (_ops(device="cpu"), {}),
         "batch sizes that differ": ((q, *_ops(b=2)[1:]), {}),

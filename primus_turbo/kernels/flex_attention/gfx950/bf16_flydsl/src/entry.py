@@ -118,7 +118,9 @@ def _cu_seqlens(cu_q, cu_k, device):
         if t.device != device:
             _fail(f"{name} must be on {device}")
     if cu_q.numel() != cu_k.numel() or not 2 <= cu_q.numel() <= MAX_BATCH + 1:
-        _fail(f"cu_seqlens_q and cu_seqlens_k must hold 2 to {MAX_BATCH + 1} offsets, one more than the sequences")
+        _fail(
+            f"cu_seqlens_q and cu_seqlens_k must hold 2 to {MAX_BATCH + 1} offsets, one more than the sequences"
+        )
 
 
 def prepare(mask, *, batch, heads, seqlen_q, seqlen_k, device=None, cu_seqlens_q=None, cu_seqlens_k=None):
@@ -147,7 +149,10 @@ def prepare(mask, *, batch, heads, seqlen_q, seqlen_k, device=None, cu_seqlens_q
     elif kind == "sliding_window":
         if len(params) != 2:
             _fail("('sliding_window', left, right) takes two ints")
-        params = (_int(params[0], "window left", 0, MAX_SEQLEN), _int(params[1], "window right", 0, MAX_SEQLEN))
+        params = (
+            _int(params[0], "window left", 0, MAX_SEQLEN),
+            _int(params[1], "window right", 0, MAX_SEQLEN),
+        )
     else:
         if varlen:
             _fail("the document mask is for dense calls (varlen already keeps sequences apart)")
@@ -183,7 +188,11 @@ def prepare(mask, *, batch, heads, seqlen_q, seqlen_k, device=None, cu_seqlens_q
             )  # fmt: skip
             plan = block_utils.BlockPlan.from_categories(categories, (size, size))
             lists = torch_utils.BlockSparseTensors(
-                plan.mask_block_cnt, plan.mask_block_idx, plan.full_block_cnt, plan.full_block_idx, (size, size)
+                plan.mask_block_cnt,
+                plan.mask_block_idx,
+                plan.full_block_cnt,
+                plan.full_block_idx,
+                (size, size),
             )
             lists_kv = torch_utils.transpose(lists, plan.num_kv_blocks)
     return FlexMask(
@@ -213,7 +222,12 @@ _OUTPUTS = ("out", "dq", "dk", "dv")
 def _check_tensor(name, t, dims, dtype, device):
     """An input may be expanded (zero strides: main's kernels read them right); an output may not."""
     # the common case in a few cheap reads: this runs for every tensor of every call
-    if isinstance(t, torch.Tensor) and t.dtype is dtype and t.dim() == dims and t.get_device() == device.index:
+    if (
+        isinstance(t, torch.Tensor)
+        and t.dtype is dtype
+        and t.dim() == dims
+        and t.get_device() == device.index
+    ):
         strides = t.stride()
         if strides[-1] == 1 and (0 not in strides or name not in _OUTPUTS) and t.numel():
             return
@@ -303,7 +317,11 @@ def _score_mod(score_mod, varlen, hq, tq, cu_seqlens_q, device):
     if not isinstance(score_mod, tuple) or not score_mod or score_mod[0] not in SCORE_MODS:
         _fail(f"score_mod must be None or one of {SCORE_MODS} as a tuple, got {score_mod!r}")
     if score_mod[0] == "softcap":
-        if len(score_mod) != 2 or not isinstance(score_mod[1], (int, float)) or isinstance(score_mod[1], bool):
+        if (
+            len(score_mod) != 2
+            or not isinstance(score_mod[1], (int, float))
+            or isinstance(score_mod[1], bool)
+        ):
             _fail("('softcap', cap) takes one number")
         cap = float(score_mod[1])
         if not (math.isfinite(cap) and cap > 0):
@@ -325,7 +343,12 @@ def _score_mod(score_mod, varlen, hq, tq, cu_seqlens_q, device):
 
 
 def _scale(scale):
-    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0:
+    if (
+        isinstance(scale, bool)
+        or not isinstance(scale, (int, float))
+        or not math.isfinite(scale)
+        or scale <= 0
+    ):
         _fail(f"scale must be a positive finite number, got {scale!r}")
     return float(scale)
 
@@ -348,7 +371,9 @@ def _with_aux_slice_bwd(mod, lo, hi):
 def _with_aux_slice_hook(hook, lo, hi):
     if hook is None:
         return None
-    return lambda g, ok, b, h, q_idx, kv_idx, seqlen, aux: hook(g, ok, b, h, q_idx, kv_idx, seqlen, aux[lo:hi])
+    return lambda g, ok, b, h, q_idx, kv_idx, seqlen, aux: hook(
+        g, ok, b, h, q_idx, kv_idx, seqlen, aux[lo:hi]
+    )
 
 
 def _static(q, k, v, varlen, hq, hk, mask, n_aux):
@@ -482,7 +507,9 @@ def backward(
         if t.shape != like.shape:
             _fail(f"{name_} must have the shape of {'out' if name_ == 'dout' else name_[1:]}")
     _check_mask(mask, varlen, batch, sq, sk, cu_seqlens_q, cu_seqlens_k, q.device)
-    name, sm, sm_bwd, hook, score_aux, rel = _score_mod(score_mod, varlen, hq, q.shape[0], cu_seqlens_q, q.device)
+    name, sm, sm_bwd, hook, score_aux, rel = _score_mod(
+        score_mod, varlen, hq, q.shape[0], cu_seqlens_q, q.device
+    )
     if score_grad is not None:
         if rel is None:
             _fail("score_grad is the gradient of rel_logits: it needs score_mod ('rel_bias', rel_logits)")
@@ -534,7 +561,10 @@ def backward(
     kwargs = {}
     if varlen:
         kwargs = dict(
-            cu_seqlens_q=cu_seqlens_q, cu_seqlens_k=cu_seqlens_k, max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
         )
     if lists is not None:
         kwargs["block_sparse_tensors"] = _expand(lists, batch, hq)

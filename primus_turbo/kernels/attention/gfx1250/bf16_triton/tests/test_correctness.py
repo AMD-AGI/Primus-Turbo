@@ -57,7 +57,9 @@ def reference(q, k, v, causal, scale, window, sink):
     if right >= 0:
         allowed &= j <= i + off + right
     s = s.masked_fill(~allowed, float("-inf"))
-    logits = s if sink is None else torch.cat([s, sink.float().view(1, hq, 1, 1).expand(b, hq, sq, 1)], dim=-1)
+    logits = (
+        s if sink is None else torch.cat([s, sink.float().view(1, hq, 1, 1).expand(b, hq, sq, 1)], dim=-1)
+    )
     lse = torch.logsumexp(logits, dim=-1)
     safe = torch.where(torch.isfinite(lse), lse, torch.zeros_like(lse))
     p = torch.exp(s - safe[..., None])
@@ -95,7 +97,9 @@ def check(shape, causal=False, window=(-1, -1), sink=False, scale=None, dtype=to
         assert (lse_rows - lse_ref[:, :, has_key]).abs().max().item() < 1e-3
     if not backward:
         return
-    do = torch.randn(out.shape, device="cuda", dtype=dtype, generator=torch.Generator(device="cuda").manual_seed(7))
+    do = torch.randn(
+        out.shape, device="cuda", dtype=dtype, generator=torch.Generator(device="cuda").manual_seed(7)
+    )
     dq, dk, dv_, dsink = bwd(do, q, k, v, out, lse, causal=causal, softmax_scale=scale, window=window, sink=s)
     o_ref.backward(do.float())
     for name, a, r in (("dq", dq, qr.grad), ("dk", dk, kr.grad), ("dv", dv_, vr.grad)):
@@ -248,9 +252,13 @@ def test_refuses_what_is_outside_the_contract():
         "head dim below 32": dict(q=q[..., :30], k=k[..., :30], v=v),
         "head dim above 256": dict(q=big.expand(1, 64, 4, 258), k=big.expand(1, 64, 2, 258), v=v),
         "batch mismatch": dict(q=q, k=k.expand(2, -1, -1, -1), v=v.expand(2, -1, -1, -1)),
-        "b above 64": dict(q=big.expand(65, 4, 4, 64), k=big.expand(65, 4, 2, 64), v=big.expand(65, 4, 2, 64)),
+        "b above 64": dict(
+            q=big.expand(65, 4, 4, 64), k=big.expand(65, 4, 2, 64), v=big.expand(65, 4, 2, 64)
+        ),
         "sq above 16384": dict(q=big.expand(1, 16385, 4, 64), k=k, v=v),
-        "2**31 elements": dict(q=big.expand(4, 16384, 128, 256), k=big.expand(4, 64, 128, 256), v=big.expand(4, 64, 128, 256)),
+        "2**31 elements": dict(
+            q=big.expand(4, 16384, 128, 256), k=big.expand(4, 64, 128, 256), v=big.expand(4, 64, 128, 256)
+        ),
     }
     for what, args in refused_fwd.items():
         with pytest.raises(ValueError):

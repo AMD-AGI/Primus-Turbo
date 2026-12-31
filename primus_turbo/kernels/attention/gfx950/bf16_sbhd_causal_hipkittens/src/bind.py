@@ -45,7 +45,9 @@ _P = ctypes.c_void_p
 _I = ctypes.c_int64
 _FWD_ARGS = [ctypes.POINTER(ctypes.c_int64)] + [_P] * 5 + [_I] * 7 + [ctypes.c_double, ctypes.c_int32, _P]
 _FWD_ARGS += [ctypes.c_char_p, _I]
-_BWD_ARGS = [ctypes.POINTER(ctypes.c_int64)] + [_P] * 13 + [_I] * 7 + [ctypes.c_double, _I, ctypes.c_int32, _P]
+_BWD_ARGS = (
+    [ctypes.POINTER(ctypes.c_int64)] + [_P] * 13 + [_I] * 7 + [ctypes.c_double, _I, ctypes.c_int32, _P]
+)
 _BWD_ARGS += [ctypes.c_char_p, _I]
 
 
@@ -73,7 +75,11 @@ def _options(label, causal, softmax_scale, window, sink, head_dim):
         raise ValueError(f"{label}: has no window to the right of the causal diagonal, window={window!r}")
     if softmax_scale is None:
         scale = head_dim**-0.5
-    elif isinstance(softmax_scale, Real) and not isinstance(softmax_scale, bool) and math.isfinite(softmax_scale):
+    elif (
+        isinstance(softmax_scale, Real)
+        and not isinstance(softmax_scale, bool)
+        and math.isfinite(softmax_scale)
+    ):
         scale = float(softmax_scale)
     else:
         raise ValueError(f"{label}: softmax_scale is None or a finite number, not {softmax_scale!r}")
@@ -94,7 +100,12 @@ def _check_sbhd(label, name, t):
 def _in_sbhd(t):
     b, s, h, d = t.shape
     sb, ss, sh, sd = t.stride()
-    return (d == 1 or sd == 1) and (h == 1 or sh == d) and (b == 1 or sb == h * d) and (s == 1 or ss == b * h * d)
+    return (
+        (d == 1 or sd == 1)
+        and (h == 1 or sh == d)
+        and (b == 1 or sb == h * d)
+        and (s == 1 or ss == b * h * d)
+    )
 
 
 def _shapes(label, q, k, v):
@@ -188,7 +199,9 @@ def bind(function, name):
         # mask zeroes P: the tails are zero rows (the true lengths go to the kernels, so the mask still excludes them).
         q_k, k_k, v_k = _padded(q, sq_pad), _padded(k, sk_pad), _padded(v, sk_pad)
         out = torch.empty((sq_pad, b, hq, d), device=q.device, dtype=torch.bfloat16)
-        lse = torch.empty((b, hq, sq_pad), device=q.device, dtype=torch.float32)  # the kernels' [b, hq, 1, sq_pad]
+        lse = torch.empty(
+            (b, hq, sq_pad), device=q.device, dtype=torch.float32
+        )  # the kernels' [b, hq, 1, sq_pad]
         pointers = (q_k.data_ptr(), k_k.data_ptr(), v_k.data_ptr(), out.data_ptr(), lse.data_ptr())
         call(q.device, None, *pointers, sq, sk, b, hq, hk, d, left, scale, 0)
         return _unpadded(out, sq), (lse if sq == sq_pad else lse[..., :sq])
@@ -215,7 +228,9 @@ def bind(function, name):
         sq_pad, sk_pad, n_split = plan(sq, sk, b, hq, hk, d, left)
         q_k, k_k, v_k = _padded(q, sq_pad), _padded(k, sk_pad), _padded(v, sk_pad)
         o_k, do_k = _padded(out, sq_pad), _padded(dout, sq_pad)
-        lse_k = torch.zeros((b, hq, sq_pad), device=q.device, dtype=torch.float32)  # the kernels' [b, hq, 1, sq_pad]
+        lse_k = torch.zeros(
+            (b, hq, sq_pad), device=q.device, dtype=torch.float32
+        )  # the kernels' [b, hq, 1, sq_pad]
         lse_k[..., :sq] = lse.reshape(b, hq, sq)
         dq = torch.empty((sq_pad, b, hq, d), device=q.device, dtype=torch.bfloat16)
         dk = torch.empty((sk_pad, b, hk, d), device=q.device, dtype=torch.bfloat16)

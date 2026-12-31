@@ -113,7 +113,9 @@ def _reference(q, k, v, dout, scale, left, batches, dtype):
     rows = max(1, min(sq, 2**25 // (hq * sk)))
     results = {name: [] for name in ("out", "lse", "dq", "dk", "dv")}
     for i in batches:
-        qb, kb, vb = (t[i].float().requires_grad_() for t in (q, k, v))  # fp32 leaves: fp32 sums of the gradients
+        qb, kb, vb = (
+            t[i].float().requires_grad_() for t in (q, k, v)
+        )  # fp32 leaves: fp32 sums of the gradients
         outs, lses = [], []
         for r0 in range(0, sq, rows):
             r1 = min(sq, r0 + rows)
@@ -270,7 +272,9 @@ def test_the_plan_pads_to_the_multiples_supports_assumes():
         status, (sq_pad, sk_pad, _) = _plan("hk_attn_bwd", 1, 1, 1, 1, 1, d)
         assert status == 0 and (sq_pad, sk_pad) == (supports_module.Q_ALIGN, supports_module.KV_ALIGN)
         status, (sq_pad, sk_pad, _) = _plan("hk_attn_fwd", 1, 1, 1, 1, 1, d)
-        assert status == 0 and supports_module.Q_ALIGN % sq_pad == 0 and supports_module.KV_ALIGN % sk_pad == 0
+        assert (
+            status == 0 and supports_module.Q_ALIGN % sq_pad == 0 and supports_module.KV_ALIGN % sk_pad == 0
+        )
     # shapes of test_matches_the_reference whose backward splits the dK/dV head group (the workspace path)
     split = [s for s in SHAPES if _plan("hk_attn_bwd", s[1], s[2], s[0], s[3], s[4], s[5], s[6])[1][2] > 1]
     assert split, "no shape above runs the split dK/dV path"
@@ -281,7 +285,10 @@ REQUESTS = [  # (shape, whether the entries take it); the large ones are asked o
     ({"b": 2, "sq": 100, "sk": 200, "hq": 8, "hk": 2, "dqk": 128, "dv": 128}, True),
     ({"b": 2, "sq": 100, "sk": 200, "hq": 8, "hk": 2, "dqk": 64, "dv": 64}, True),
     ({"b": 2, "sq": 200, "sk": 100, "hq": 8, "hk": 2, "dqk": 128, "dv": 128}, False),  # sq > sk
-    ({"b": 2, "sq": 100, "sk": 200, "hq": 6, "hk": 4, "dqk": 128, "dv": 128}, False),  # hq not a multiple of hk
+    (
+        {"b": 2, "sq": 100, "sk": 200, "hq": 6, "hk": 4, "dqk": 128, "dv": 128},
+        False,
+    ),  # hq not a multiple of hk
     ({"b": 2, "sq": 100, "sk": 200, "hq": 8, "hk": 2, "dqk": 96, "dv": 96}, False),  # head dim
     ({"b": 63, "sq": 2048, "sk": 2048, "hq": 128, "hk": 128, "dqk": 128, "dv": 128}, True),  # below 4 GiB
     ({"b": 64, "sq": 2048, "sk": 2048, "hq": 128, "hk": 128, "dqk": 128, "dv": 128}, False),  # q of 4 GiB
