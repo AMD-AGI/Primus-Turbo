@@ -383,6 +383,7 @@ jobs:
       jax-gfx942: ${{ steps.scope.outputs.jax-gfx942 }}
       jax-gfx950: ${{ steps.scope.outputs.jax-gfx950 }}
       pytorch-tests: ${{ steps.scope.outputs.pytorch-tests }}
+      jax-tests: ${{ steps.scope.outputs.jax-tests }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -413,9 +414,18 @@ jobs:
           scope pytorch-gfx950 '_gfx942\.(cu|hip)$|^(csrc|primus_turbo|tests)/jax/'
           scope jax-gfx942 "${gfx950}|^(csrc|primus_turbo|tests)/pytorch/"
           scope jax-gfx950 '_gfx942\.(cu|hip)$|^(csrc|primus_turbo|tests)/pytorch/'
-          # The PyTorch jobs run the test files that use what changed; no changed files, or an error, is all.
-          tests=$(grep -vP "${skip}|^(csrc|primus_turbo|tests)/jax/" <<< "${files}" | python3 tools/ci/select_tests.py HEAD^1) || tests=
-          echo "pytorch-tests=${tests:-tests/pytorch}" >> "$GITHUB_OUTPUT"
+          # The jobs run the test files that use what changed; no changed files, or an error, is all.
+          select_tests() { # <framework> <the other one>
+            grep -vP "${skip}|^(csrc|primus_turbo|tests)/$2/" <<< "${files}" |
+              python3 tools/ci/select_tests.py HEAD^1 "tests/$1" || echo "tests/$1"
+          }
+          echo "pytorch-tests=$(select_tests pytorch jax)" >> "$GITHUB_OUTPUT"
+          jax=$(select_tests jax pytorch)
+          echo "jax-tests=${jax}" >> "$GITHUB_OUTPUT"
+          [[ -n ${jax} ]] || printf 'jax-gfx942=0\njax-gfx950=0\n' | tee -a "$GITHUB_OUTPUT"
+          # The files of gfx950 kernels skip all their tests on gfx942, whose job still builds a fork PR.
+          [[ ${gfx950} == '(?!)' ]] || grep -qvP '_(gfx950|flydsl)\.py$' <<< "${jax// /$'\n'}" ||
+            echo "jax-gfx942=0" | tee -a "$GITHUB_OUTPUT"
 
   unittest-pytorch-gfx950:
     needs: [code-lint, unittest-scope]
@@ -644,7 +654,7 @@ jobs:
         with:
           timeout_minutes: 60
           max_attempts: 2
-          command: python3 tools/ci/run_pytest.py -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
+          command: python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.jax-tests }} -n 8 --dist worksteal --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       # Keep in-process multi-GPU tests and distributed/per-process tests in
@@ -653,14 +663,16 @@ jobs:
       # own worker processes; collecting/running both together can pollute that
       # state and make later parameterized cases hang.
       - name: Run in-process multi-GPU tests
+        if: needs.unittest-scope.outputs.jax-tests != 'tests/jax/lax/test_mp_dispatch_combine.py'
         uses: nick-fields/retry@v3
         with:
           timeout_minutes: 30
           max_attempts: 2
-          command: python3 tools/ci/run_pytest.py -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
+          command: python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.jax-tests }} --dist-only --deselect=tests/jax/lax/test_mp_dispatch_combine.py --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
       - name: Run distributed tests
+        if: contains(needs.unittest-scope.outputs.jax-tests, 'test_mp_dispatch_combine') || needs.unittest-scope.outputs.jax-tests == 'tests/jax'
         uses: nick-fields/retry@v3
         with:
           timeout_minutes: 30
@@ -778,12 +790,13 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 55m python3 tools/ci/run_pytest.py -v tests/jax -n 8 --dist worksteal --timeout=600 --timeout-method=signal
+            'timeout -k 60s 55m python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.jax-tests }} -n 8 --dist worksteal --timeout=600 --timeout-method=signal
             -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true --log-cli-level=INFO
             --cov=primus_turbo --cov-branch --cov-append'
       # In-process multi-GPU tests and the per-process MP tests stay in separate pytest invocations;
       # see unittest-jax-gfx942, also for the per-test timeouts.
       - name: Run in-process multi-GPU tests
+        if: needs.unittest-scope.outputs.jax-tests != 'tests/jax/lax/test_mp_dispatch_combine.py'
         uses: nick-fields/retry@v3
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
@@ -792,10 +805,11 @@ jobs:
           max_attempts: 2
           command: >
             bash .github/scripts/safe_job.sh run
-            'timeout -k 60s 25m python3 tools/ci/run_pytest.py -v tests/jax --dist-only --ignore=tests/jax/lax/test_mp_dispatch_combine.py
+            'timeout -k 60s 25m python3 tools/ci/run_pytest.py -v ${{ needs.unittest-scope.outputs.jax-tests }} --dist-only --deselect=tests/jax/lax/test_mp_dispatch_combine.py
             --timeout=600 --timeout-method=signal -o faulthandler_timeout=900 -o faulthandler_exit_on_timeout=true
             --log-cli-level=INFO --cov=primus_turbo --cov-branch --cov-append'
       - name: Run distributed tests
+        if: contains(needs.unittest-scope.outputs.jax-tests, 'test_mp_dispatch_combine') || needs.unittest-scope.outputs.jax-tests == 'tests/jax'
         uses: nick-fields/retry@v3
         env:
           SAFE_API_KEY: ${{ secrets.SAFE_API_KEY }}
