@@ -32,6 +32,7 @@ from primus_turbo.kernels._cell import (
     forms,
     load,
     not_default,
+    root_of,
 )
 
 # kind: one of KINDS            time: UTC, ISO 8601             kernel: the kernel ID
@@ -154,7 +155,7 @@ def append(cell_dir, kind, kernel, shape, result, environment, command=None, **e
     from primus_turbo.kernels import _build
 
     cell_dir = Path(cell_dir).resolve()
-    cell = load(cell_dir, cell_dir.parents[3])
+    cell = load(cell_dir, root_of(cell_dir))
     record = {
         "kind": kind,
         "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

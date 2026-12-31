@@ -3,8 +3,7 @@
 The collective on its own, over the ranks of a `torch.distributed` group, one GPU each: `out [m, n]` is this rank's
 rows of the sum over the ranks of `x [ranks * m, n]`.
 
-Not here: collectives fused with a GEMM (`all_gather_gemm/`, `gemm_reduce_scatter/`, `all_to_all_gemm/`,
-`gemm_all_to_all/`).
+Not here: collectives fused with a GEMM ([`fused_collective_gemm/`](../fused_collective_gemm/README.md)).
 
 This directory is for people who write kernels; which Cell runs a call is the operator's dispatch, which
 `reduce_scatter` does not have yet.

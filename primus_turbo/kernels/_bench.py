@@ -206,7 +206,7 @@ def _check_required(cell, module, harness, entry, layout, precision, validated, 
 def main(file, argv=None):
     """The command line of a Cell's ``benchmark/bench.py``, given its ``__file__``."""
     cell_dir = Path(file).resolve().parents[1]
-    cell = _cell.load(cell_dir, cell_dir.parents[3])
+    cell = _cell.load(cell_dir, _cell.root_of(cell_dir))
     parser = argparse.ArgumentParser(description=f"Benchmark of {cell.kernel_id} with its harness.")
     add_arguments(parser)
     args = parser.parse_args(argv)
