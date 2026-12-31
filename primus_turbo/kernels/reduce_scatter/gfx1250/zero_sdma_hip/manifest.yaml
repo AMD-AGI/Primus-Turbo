@@ -1,0 +1,64 @@
+operator: reduce_scatter
+arch: gfx1250
+backend: hip
+precision: [bf16, fp32]
+frameworks: [pytorch]
+abi: c
+shapes:
+  - {m: [1, 4096], n: [1, 4096], ranks: 2}
+  - {m: [1, 4096], n: [1, 4096], ranks: 4}
+contract: >-
+  out [m, n] = rows [rank * m, (rank + 1) * m) of the sum over the ranks of x [ranks * m, n] (reduce_scatter_tensor), accumulated in fp32 in rank order 0 .. ranks - 1 (bitwise reproducible) over a torch.distributed process group, one GPU per rank, tensors on the current GPU,
+  contiguous, bf16 or fp32. The SDMA copy engines move the data (the GPU writes their packets into
+  user-mode queues; no CU and no host copies; the sum runs on a few CUs and reads this GPU's memory only). State is an explicit context (src/entry.py):
+  ctx = context(group, num_queues=None, bank_cap=None) holds the group's symmetric heap (flag
+  regions and two banks, over HIP IPC), its SDMA posters with the call epochs and the symmetric
+  buffers of ctx.symmetric_empty(shape, dtype) (an out in one, at the same offset on every rank,
+  takes the one-hop path); the first call makes the heap and the queues and calls that need more
+  grow the heap, collectively; ctx.release() frees all of them (collective). run is collective:
+  every rank calls it with the same shapes, in the same order on its current stream, where the post
+  kernel, the reduce kernel and a join kernel are enqueued; out is complete and x may be reused once the stream
+  moves past the call. Capturable in a CUDA graph after one eager call of each shape (the call epochs
+  live on the device from the first captured call on). Every call this Cell cannot compute raises
+  ValueError before anything is enqueued; a GPU that is not gfx1250 raises RuntimeError. Run with
+  HSA_ENABLE_SDMA=0.
+entry:
+  context: libzero_collective.so:zero_symbol
+  run: libzero_collective.so:zero_symbol
+build: bash src/build.sh
+supports: src/supports.py:supports
+common_deps: [hip/base]
+owner: turbo-core
+tests: [tests/test_reduce_scatter.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  Zero* standalone reduce-scatter (gfx1250): production's SDMA layer, post kernels, the reduce kernel and host code
+  copied into this Cell and built into a library of its own with a C entry; it needs the KFD thunk
+  (libhsakmt.a) of the ROCm SDK. NOT validated: gfx1250 was unreachable when it was migrated (and
+  communication is not tested there in this round); the shapes and dtypes are those of production's
+  tests, it compiles for gfx1250, it has not run.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - csrc/kernels/zero/collective/zero_collective.cu
+    - csrc/kernels/zero/collective/gfx1250/zero_reduce.cu
+    - csrc/kernels/zero/common
+    - csrc/include/primus_turbo/zero_collective.h
+    - csrc/pytorch/zero_collective
+    - primus_turbo/pytorch/kernels/zero/plan.py
+    - primus_turbo/pytorch/kernels/zero/pusher.py
+    - primus_turbo/pytorch/kernels/zero/runtime.py
+    - primus_turbo/pytorch/kernels/zero/workspace.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+    - primus_turbo/pytorch/ops/zero_collective.py
+  changes: >-
+    native code unchanged under src/zero/ (include paths only; gfx950's directories and the GEMM
+    left out); the pybind layer replaced by a C layer (src/c_api.cu) with the same checks and
+    deferred / paired posts, bound with ctypes (src/native.py); the host code copied with its
+    module-level caches (workspace, pusher, checked plans, symmetric buffers per group) and the
+    PRIMUS_TURBO_ZERO_BANK_MB bank cap moved into the explicit context (src/context.py,
+    src/context_coll.py); the op is production's zero_reduce_scatter with its asserts raised as ValueError and
+    the checks of a call made before anything is enqueued.

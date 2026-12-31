@@ -1,0 +1,81 @@
+operator: gemm_reduce_scatter
+arch: gfx1250
+backend: flydsl
+precision: bf16
+frameworks: [pytorch]
+abi: c
+shapes:
+  - {m: [512, 8192], n: [512, 4096], k: [576, 4096], ranks: [2, 4]}
+contract: >-
+  out [m, n] = rows [rank * m, (rank + 1) * m) of the sum over the ranks of a @ b.T: a [ranks * m, k], b [n, k], out preallocated, bf16 tensors on the current GPU, over a torch.distributed process group,
+  one gfx1250 GPU per rank, out contiguous and overlapping neither operand, every element of out
+  overwritten, fp32 accumulation; within the shapes, those that src/supports.py refusal allows
+  (production's gemm_rs_sdma launch limits) and m a multiple of chunks * 256. The GEMM is FlyDSL's
+  gemm_rs_sdma launch; its copies go on the SDMA engines, posted by the GPU into user-mode queues
+  (the Zero* pusher of the HIP backend). State is an explicit context (src/entry.py): ctx =
+  context(group, num_queues=None) holds the group's symmetric heap, SDMA posters and call epochs;
+  the first call makes them, larger ones grow the heap (collectively); ctx.release() frees them
+  (collective). run(ctx, a, b, out, chunks=None) is collective: every rank, same shapes, same order
+  on its current stream (the post kernel, the FlyDSL launch, a join kernel); out is complete and a
+  may be reused once the stream moves past the call. The first call of a shape compiles the
+  launch. Every call this Cell cannot compute raises ValueError before anything is enqueued; a GPU
+  that is not gfx1250 raises RuntimeError. Run with HSA_ENABLE_SDMA=0.
+entry:
+  context: libzero_sdma.so:zero_symbol
+  run: libzero_sdma.so:zero_symbol
+build: bash src/build.sh
+supports: src/supports.py:supports
+common_deps: [flydsl/buffer_ops, flydsl/prims, hip/base]
+owner: turbo-core
+tests: [tests/test_gemm_reduce_scatter.py]
+benchmarks: [benchmark/bench.py]
+description: >-
+  Production's FlyDSL backend of the Zero* collective GEMMs on gfx1250: the FlyDSL gemm_rs_sdma GEMM
+  launch with the collective's copies posted by the GPU on the SDMA engines through the Zero* pusher
+  (main runs it over the HIP backend's workspace, so the two may be mixed on a group; here each Cell
+  has its own context). NOT validated: gfx1250 was unreachable when it was migrated (and
+  communication is not tested there in this round); the shapes are those of
+  gemm_reduce_scatter/gfx1250/bf16_nt_sdma_flydsl, whose kernel files it copies; its library compiles for gfx1250,
+  the FlyDSL launch compiles at its first call, neither has run.
+provenance:
+  kind: migrated
+  upstream: Primus-Turbo
+  upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
+  upstream_paths:
+    - primus_turbo/flydsl/fused_collective_gemm/gfx1250/zero_collective_gemm.py
+    - primus_turbo/flydsl/fused_collective_gemm/gfx1250/ag_gemm_kernel.py
+    - primus_turbo/flydsl/fused_collective_gemm/gfx1250/gemm_rs_kernel.py
+    - primus_turbo/flydsl/fused_collective_gemm/gfx1250/sdma.py
+    - primus_turbo/flydsl/fused_collective_gemm/workspace.py
+    - primus_turbo/flydsl/fused_collective_gemm/common.py
+    - primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_consts.py
+    - primus_turbo/flydsl/grouped_gemm/gfx1250/_device_helpers.py
+    - primus_turbo/flydsl/mega/gfx1250/bf16/gemm_nt_tile.py
+    - primus_turbo/flydsl/mega/gfx1250/ep_intranode.py
+    - primus_turbo/flydsl/mega/gfx1250/prims.py
+    - primus_turbo/flydsl/mega/gfx1250/symm_buffer.py
+    - primus_turbo/flydsl/deep_ep/common.py
+    - primus_turbo/pytorch/core/symm_mem.py
+    - primus_turbo/pytorch/core/pyhip_runtime_wrapper.py
+    - csrc/kernels/zero/collective/zero_collective.cu
+    - csrc/kernels/zero/common
+    - csrc/include/primus_turbo/zero_collective.h
+    - csrc/pytorch/zero_collective
+    - primus_turbo/pytorch/kernels/zero/pusher.py
+    - primus_turbo/pytorch/kernels/zero/runtime.py
+    - primus_turbo/pytorch/kernels/zero/workspace.py
+  changes: >-
+    src/op.py is production's zero_gemm_rs without its benchmark split (parts), on the context, asserts
+    raised as ValueError. The FlyDSL kernel files are those of gemm_reduce_scatter/gfx1250/bf16_nt_sdma_flydsl
+    (themselves production's, see its provenance) with their imports sorted. The Zero* parts are
+    those of the HIP Cells (gemm_reduce_scatter/gfx1250/bf16_zero_sdma_hip): native code under src/zero/ unchanged
+    (include paths only, the poster without the collective GEMMs), the C layer src/c_api.cu, and the
+    host code renamed zero_*.py beside the FlyDSL files of the same names, with the group's workspace
+    and pusher held by the explicit context.
+  license: Apache-2.0
+  license_file: LICENSE
+  acknowledgement: >-
+    the FlyDSL kernel files: adapted from FlyDSL (https://github.com/ROCm/FlyDSL), modified by the
+    Primus-Turbo team, Apache-2.0; src/zero/, src/c_api.cu and src/zero_*.py are Primus-Turbo's own
+    code (MIT, the repository's LICENSE).

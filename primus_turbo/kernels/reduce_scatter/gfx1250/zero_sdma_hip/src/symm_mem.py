@@ -1,0 +1,304 @@
+###############################################################################
+# Copyright (c) 2025, Advanced Micro Devices, Inc. All rights reserved.
+#
+# See LICENSE for license information.
+###############################################################################
+
+"""Symmetric device memory of a process group over HIP IPC: production's ``SymmetricMemory``
+(primus_turbo/pytorch/core/symm_mem.py at cacd0a7a), the parts the Zero* workspace uses. Left out: the Triton
+IPC barrier (``barrier``, which needs a signal pad; the Zero* workspace asks for none), the group workspace cache
+``get_symm_mem_workspace`` and the self-test."""
+
+import operator
+import warnings
+from functools import reduce
+from typing import Optional, Sequence
+
+import torch
+import torch.distributed as dist
+from torch._tensor import _dtype_to_typestr
+
+from .hip_runtime import get_hip_runtime_lib
+
+# Zero-copy GPU tensor from raw device ptr via __cuda_array_interface__; override bfloat16 typestr to "<u2" since C++ import rejects void "V".
+
+_PROXY_TYPESTR: dict[torch.dtype, str] = {
+    torch.bfloat16: "<u2",
+    torch.float8_e4m3fn: "|u1",
+    torch.float8_e5m2: "|u1",
+    torch.float8_e4m3fnuz: "|u1",
+    torch.float8_e5m2fnuz: "|u1",
+}
+
+
+class _DeviceArrayView:
+    """Wrapper exposing __cuda_array_interface__ for a raw GPU ptr so torch.as_tensor can consume it zero-copy."""
+
+    __slots__ = ("__cuda_array_interface__",)
+
+    def __init__(self, ptr: int, shape: tuple[int, ...], typestr: str):
+        self.__cuda_array_interface__ = {
+            "version": 3,
+            "shape": shape,
+            "typestr": typestr,
+            "data": (ptr, False),
+            "strides": None,
+        }
+
+
+def _tensor_from_device_ptr(
+    ptr_int: int,
+    shape: Sequence[int],
+    dtype: torch.dtype,
+    device_id: int,
+) -> torch.Tensor:
+    """Create a non-owning tensor backed by an existing device ptr via __cuda_array_interface__."""
+    typestr = _PROXY_TYPESTR.get(dtype) or _dtype_to_typestr(dtype)
+    view = _DeviceArrayView(ptr_int, tuple(shape), typestr)
+    tensor = torch.as_tensor(view, device=torch.device("cuda", device_id))
+    if tensor.dtype != dtype:
+        tensor = tensor.view(dtype)
+    return tensor
+
+
+_DEFAULT_SIGNAL_PAD_SIZE = 1024
+
+
+class SymmetricMemory:
+    """GPU symmetric memory backed by HIP IPC; caller must set the correct CUDA device (local rank) first."""
+
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        alloc_size: int,
+        signal_pad_size: int = _DEFAULT_SIGNAL_PAD_SIZE,
+        uncached_signal_pad: bool = False,
+        uncached_buffer: bool = False,
+    ):
+        if alloc_size <= 0:
+            raise ValueError(f"requested alloc size must be greater than 0, got {alloc_size}")
+        if signal_pad_size < 0:
+            raise ValueError(f"requested signal_pad_size must be non-negative, got {signal_pad_size}")
+        if not torch.cuda.is_available():
+            raise RuntimeError("SymmetricMemory requires CUDA/HIP device support.")
+
+        self.lib = get_hip_runtime_lib()
+        self.group = group
+        self.rank = group.rank()
+        self.world_size = group.size()
+        self.buffer_size = alloc_size
+        self.signal_pad_size = signal_pad_size
+        self.device = torch.cuda.current_device()
+
+        self.buffer_ptrs: list[int] = []
+        self.signal_pad_ptrs: list[int] = []
+        self.buffer_ptrs_dev: torch.Tensor = None
+        self.signal_pad_ptrs_dev: torch.Tensor = None
+        self.is_destroyed = False
+
+        buffer_ptr = None
+        signal_pad_ptr = None
+        try:
+            # ``uncached_buffer``: same trade-off as ``uncached_signal_pad`` below, for a caller whose
+            # cross-rank protocol relies on every access to the heap bypassing L2 (DeepEP's channel
+            # ring buffers, which drop the release/acquire fences around their head/tail updates).
+            alloc_buffer = self.lib.hipMallocUncached if uncached_buffer else self.lib.hipMalloc
+            buffer_ptr = alloc_buffer(alloc_size)
+            self.lib.hipMemset(buffer_ptr, 0, alloc_size)
+            self.buffer_ptrs = self._rendezvous(buffer_ptr)
+            # signal_pad allocated only when requested (bf16 mega passes 0 and skips it).
+            #
+            # ``uncached_signal_pad`` is for a caller that puts DATA in the pad, not just flags. The
+            # fp8 mega combine does: its two-heap layout keeps the combine buffer here, a peer PUSHes
+            # the payload + E8M0 and the local reduce reads it, and a cached pad leaves that write in
+            # a stale L2 line -- the reduce then reads a garbage E8M0 exponent (=+inf) and the output
+            # goes non-finite. Uncached bypasses L2, so the cross-rank read sees what landed.
+            #
+            # It is off by default because it is not free: uncached traffic skips L2 for local access
+            # too, and a pad holding only spin-wait flags (async_tp's few bytes per split, or the
+            # 1 KB default this class hands out) does not need it.
+            if self.signal_pad_size > 0:
+                alloc_pad = self.lib.hipMallocUncached if uncached_signal_pad else self.lib.hipMalloc
+                signal_pad_ptr = alloc_pad(self.signal_pad_size)
+                self.lib.hipMemset(signal_pad_ptr, 0, self.signal_pad_size)
+                self.signal_pad_ptrs = self._rendezvous(signal_pad_ptr)
+        except Exception:
+            if not self.buffer_ptrs and buffer_ptr is not None:
+                self._try_free(buffer_ptr)
+            if not self.signal_pad_ptrs and signal_pad_ptr is not None:
+                self._try_free(signal_pad_ptr)
+            self._cleanup_ptrs()
+            self.is_destroyed = True
+            raise
+
+        self.buffer_ptrs_dev = torch.tensor(
+            self.buffer_ptrs,
+            dtype=torch.int64,
+            device="cuda",
+        )
+        self.signal_pad_ptrs_dev = torch.tensor(
+            self.signal_pad_ptrs,
+            dtype=torch.int64,
+            device="cuda",
+        )
+
+        self.group.barrier()
+
+    @staticmethod
+    def _c_void_p_to_int(ptr) -> int:
+        """Convert a ctypes.c_void_p to a plain int, treating NULL (value is None) as an error."""
+        val = ptr.value
+        if val is None or val == 0:
+            raise ValueError(f"NULL device pointer: {ptr!r}")
+        return val
+
+    def _rendezvous(self, ptr) -> list[int]:
+        """Exchange IPC handles across ranks and open remote memory; returns list[int] of device ptrs (one per rank)."""
+        mem_handle = self.lib.hipIpcGetMemHandle(ptr)
+        mem_handle_bytes = self.lib.mem_handle_to_bytes(mem_handle)
+        mem_handle_list = [None] * self.world_size
+        dist.all_gather_object(mem_handle_list, mem_handle_bytes, group=self.group)
+
+        ptr_list: list[int] = [0] * self.world_size
+        opened_ranks: list[int] = []
+        try:
+            for rank in range(self.world_size):
+                if rank == self.rank:
+                    ptr_list[rank] = self._c_void_p_to_int(ptr)
+                else:
+                    ipc_ptr = self.lib.hipIpcOpenMemHandle(mem_handle_list[rank])
+                    ptr_list[rank] = self._c_void_p_to_int(ipc_ptr)
+                    opened_ranks.append(rank)
+        except Exception:
+            for r in opened_ranks:
+                try:
+                    self.lib.hipIpcCloseMemHandle(ptr_list[r])
+                except Exception:
+                    pass
+            raise
+        return ptr_list
+
+    def _try_free(self, ptr):
+        try:
+            self.lib.hipFree(ptr)
+        except Exception as e:
+            warnings.warn(f"hipFree failed during cleanup: {e}")
+
+    def _cleanup_ptrs(self, barrier: bool = False):
+        """Release all allocated memory and IPC handles, tolerating individual failures.
+
+        Peer mappings are closed before the local allocation is freed; with ``barrier`` the group
+        also waits in between, so no rank frees memory another rank still maps.
+        """
+        for own in (False, True):
+            if own and barrier:
+                self.group.barrier()
+            for ptrs in (self.buffer_ptrs, self.signal_pad_ptrs):
+                for rank in range(min(self.world_size, len(ptrs))):
+                    if ptrs[rank] == 0 or (rank == self.rank) != own:
+                        continue
+                    try:
+                        if own:
+                            self.lib.hipFree(ptrs[rank])
+                        else:
+                            self.lib.hipIpcCloseMemHandle(ptrs[rank])
+                    except Exception as e:
+                        warnings.warn(f"SymmetricMemory cleanup error for rank {rank}: {e}")
+        self.buffer_ptrs = []
+        self.signal_pad_ptrs = []
+
+    # get_buffer / get_signal_pad: mirror of the C++ SymmetricMemory API
+
+    def get_buffer(
+        self,
+        rank: int,
+        sizes: Sequence[int],
+        dtype: torch.dtype,
+        storage_offset: int = 0,
+    ) -> torch.Tensor:
+        """Return a zero-copy tensor view into rank's buffer (storage_offset in elements)."""
+        if not (0 <= rank < self.world_size):
+            raise ValueError(f"Invalid peer rank: {rank}")
+
+        element_size = dtype.itemsize
+        offset_bytes = storage_offset * element_size
+        numel = 1
+        for s in sizes:
+            numel *= s
+        req_bytes = offset_bytes + numel * element_size
+        if req_bytes > self.buffer_size:
+            raise ValueError(
+                f"SymmetricMemory.get_buffer: the requested size "
+                f"({req_bytes} bytes) exceeds the allocated size "
+                f"({self.buffer_size} bytes)"
+            )
+
+        return _tensor_from_device_ptr(
+            self.buffer_ptrs[rank] + offset_bytes,
+            tuple(sizes),
+            dtype,
+            self.device,
+        )
+
+    def get_signal_pad(
+        self,
+        rank: int,
+        sizes: Optional[Sequence[int]] = None,
+        dtype: Optional[torch.dtype] = None,
+        storage_offset: int = 0,
+    ) -> torch.Tensor:
+        """Return a zero-copy tensor view into rank's signal pad (None sizes = flat 1-D, dtype defaults to uint32)."""
+        if not (0 <= rank < self.world_size):
+            raise ValueError(f"Invalid peer rank: {rank}")
+
+        if dtype is None:
+            dtype = torch.uint32
+        element_size = dtype.itemsize
+
+        if sizes is None:
+            shape: tuple[int, ...] = (self.signal_pad_size // element_size,)
+        else:
+            shape = tuple(sizes)
+
+        numel = reduce(operator.mul, shape, 1)
+        offset_bytes = storage_offset * element_size
+        req_bytes = offset_bytes + numel * element_size
+        if req_bytes > self.signal_pad_size:
+            raise ValueError(
+                f"SymmetricMemory.get_signal_pad: the requested size "
+                f"({req_bytes} bytes) exceeds the allocated size "
+                f"({self.signal_pad_size} bytes)"
+            )
+
+        return _tensor_from_device_ptr(
+            self.signal_pad_ptrs[rank] + offset_bytes,
+            shape,
+            dtype,
+            self.device,
+        )
+
+    def destroy(self, barrier: bool = False):
+        """Release all memory and IPC handles; sync GPU ops and ranks before calling.
+
+        ``barrier=True`` (collective: every rank must call it) frees the local allocation only after
+        every rank closed its mapping of it; needed before the group allocates symmetric memory again.
+        """
+        if self.is_destroyed:
+            return
+        self.is_destroyed = True
+        self._cleanup_ptrs(barrier)
+        self.buffer_ptrs_dev = None
+        self.signal_pad_ptrs_dev = None
+
+    def __del__(self):
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.destroy()
+        return False
