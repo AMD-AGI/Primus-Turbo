@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from tools.ci import select_tests
-from tools.ci.select_tests import JAX, PYTORCH, Graph, select
+from tools.ci.select_tests import HK_MLA, JAX, PYTORCH, Graph, select
 
 ROOT = Path(__file__).resolve().parents[3]
 FULL, FULL_JAX = "tests/pytorch", "tests/jax"
@@ -29,6 +29,7 @@ BINDINGS = "csrc/pytorch/bindings_pytorch.cpp"
 # An operator with two kernel cells, its default and another, and the code they share.
 CONV = "primus_turbo/kernels/conv"
 DEFAULT, OTHER = f"{CONV}/gfx950/persistent", f"{CONV}/gfx950/narrow"
+GROUPED = "primus_turbo/kernels/group/gather_conv/gfx1250/sdma"
 SHARED = "primus_turbo/common/device"
 
 SETUP, WORKFLOW = "setup.py", ".github/workflows/ci.yaml"
@@ -230,11 +231,15 @@ def of(arch):
     f"{OTHER}/src/conv.cu": '#include "memory.cuh"\nextern "C" int run(int *x) { return load(x); }\n',
     f"{OTHER}/src/tile.cuh": '#include "vendor/tile.cuh"\n',
     f"{OTHER}/tests/test_correctness.py": "def test(): pass\n",
+    f"{GROUPED}/manifest.yaml": "entry: src/entry.py:run\n",
+    f"{GROUPED}/src/entry.py": "def run(): pass\n",
     f"{SHARED}/component.yaml": "owner: core\n",
     f"{SHARED}/prims.py": "def fence(): pass\n",
     f"{SHARED}/memory.cuh": "inline int load(int *x) { return x[0]; }\n",
     "tests/pytorch/test_conv.py": "from primus_turbo.kernels.conv import dispatch\ndef test(): dispatch.conv('')\n",
     "tests/pytorch/test_pin.py": "from primus_turbo.kernels import _cell\n_cell.by_id('conv/gfx950/narrow')\n",
+    "tests/pytorch/test_grouped.py": "from primus_turbo.kernels import _cell\n_cell.by_id('gather_conv/gfx1250/sdma')\n",
+    "tests/pytorch/test_hk_mla.py": 'load(KERNEL_DIR / "hsaco.py")\n',
     "tests/pytorch/test_race.py": "def test(monkeypatch): monkeypatch.setenv('PRIMUS_TURBO_AUTO_TUNE', '1')\n",
 }
 ALWAYS = {"exports", "sources"}
@@ -399,11 +404,20 @@ def edit_jax(name, old, new):
             {f"{OTHER}/{name}": "" for name in ("results.jsonl", "LICENSE", "tests/test_correctness.py")},
             set(),
         ),
+        # A cell of an operator in a group.
+        (edit(f"{GROUPED}/manifest.yaml", "run", "launch"), {"grouped", "race"}),
+        (edit(f"{GROUPED}/src/entry.py", "pass", "return 1"), {"grouped", "race"}),
+        ({f"{GROUPED}/results.jsonl": "", f"{GROUPED}/benchmark/bench.py": ""}, set()),
+        # Kernels that are built for gfx1250 only.
+        *(({f"{HK_MLA}{name}": ""}, {"hk_mla"}) for name in ("hsaco.py", "include/k.h")),
         # What the dispatch imports by a computed name, or reads as text.
         (edit(f"{CONV}/defaults/gfx950.py", "persistent", "narrow"), {"conv"}),
         (edit(f"{CONV}/_harness/conv.py", "{}", "{1: 2}"), {"conv"}),
         (edit(f"{CONV}/_harness/conv.py", "pass", "return 1"), set()),
-        (edit("primus_turbo/kernels/_cell.py", "by_id(name): pass", "by_id(name): return 1"), {"pin"}),
+        (
+            edit("primus_turbo/kernels/_cell.py", "by_id(name): pass", "by_id(name): return 1"),
+            {"grouped", "pin"},
+        ),
         # Of the build, what a macro or a package concerns; of CI, the jobs of the suite.
         (edit(SETUP, "return bool", "return not"), {"fp4"}),
         (edit(SETUP, "-DWITH_FP4", "-DWITH_FP4=2"), {"fp4"}),
@@ -458,6 +472,7 @@ def test_runs_the_tests_that_use_the_change(change, files, tests):
         (edit_jax("primus_turbo/jax/__init__.py", "registrations", "registrations as r"), [FULL_JAX]),
         # A fixture that imports the other framework is for that one's tests.
         (edit_jax(CONFTEST, "def ledger(): pass", "def ledger(): import primus_turbo.pytorch"), set()),
+        ({f"{HK_MLA}hsaco.py": ""}, set()),
         # The build and CI.
         (edit_jax(SETUP, "-DWITH_FP4", "-DWITH_FP4=2"), set()),
         (edit_jax(SETUP, "flydsl>=0.3", "flydsl>=0.4"), {"attn"}),

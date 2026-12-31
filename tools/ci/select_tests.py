@@ -22,8 +22,8 @@ little.
   * CI builds one framework at a time, so the code of the other one cannot be imported.
   * A changed statement that defines nothing (``sys.path.insert(...)``) selects all tests that import its file.
   * Tests that read source files, or use a re-exporting package as a value, always run.
-  * A kernel cell (``primus_turbo/kernels/<operator>/<arch>/<cell>/``) is imported by a computed name. A change in it
-    touches what names the cell, such as its operator's defaults, and the tests that let other cells run too.
+  * A kernel cell (``primus_turbo/kernels/[<group>/]<operator>/<arch>/<cell>/``) is imported by a computed name. A
+    change in it touches what names the cell, such as its operator's defaults, and the tests that let other cells run too.
   * Not followed: calls through a registry (``for t in tuners: t.clear()``) and what loading ``FACADES`` sets off.
   * In setup.py a changed macro touches the C++ that mentions it, a changed requirement what imports the package,
     and a function for one framework's extension that framework. In ci.yaml the job that changed counts.
@@ -68,9 +68,12 @@ USES_EXTENSION = {
 }
 CPP = re.compile(r"(csrc|primus_turbo)/.*\.(h|hpp|cuh|cu|cc|cpp)")
 CODE = re.compile(rf"{CPP.pattern}|(?!csrc/).*\.py")
-CELL = re.compile(r"primus_turbo/kernels/\w+/\w+/(\w+)/(?:src/.*|manifest\.yaml)")
+CELL_DIR = r"primus_turbo/kernels/(?:\w+/)?\w+/(?:gfx\w+|generic)/(\w+)"
+CELL = re.compile(rf"{CELL_DIR}/(?:src/.*|manifest\.yaml)")
 # Files of the package that no test of the suites uses.
-RECORD = re.compile(r"primus_turbo/(kernels/\w+/\w+/\w+/(results\.jsonl|(tests|benchmark)/.*)|(.*/)?LICENSE)")
+RECORD = re.compile(rf"{CELL_DIR}/(results\.jsonl|(tests|benchmark)/.*)|primus_turbo/(.*/)?LICENSE")
+# Built by its hsaco.py, for gfx1250 only, which CI has not: just the tests that load hsaco.py use it.
+HK_MLA = "csrc/kernels/attention/hipkittens/gfx1250/mla/"
 CELL_CODE = re.compile(r"primus_turbo/kernels/_(cell|build)\.py")  # setup.py uses it too
 COMPONENT = "component.yaml"  # describes the shared code in its directory
 # The words by which a test lets cells run that are not the default.
@@ -421,6 +424,8 @@ class Graph:
         """The names that differ between the versions of a file; None when that may concern every test."""
         if file in (SETUP, WORKFLOW):
             return self.changes_of_setup() if file == SETUP else self.changes_of_workflow()
+        if file.startswith(HK_MLA):
+            return {(f, WHOLE) for f in self.tests if "hsaco.py" in "".join(self.texts(f))}
         if file.endswith(f"/{COMPONENT}"):  # all names of the component
             files = [f for f in {*self.files, *self.near} if f.startswith(file[: -len(COMPONENT)])]
             return {k for f in files for units in self.units(f) for u in units for k in _keys(f, u.sets)}
