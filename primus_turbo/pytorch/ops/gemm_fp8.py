@@ -938,6 +938,11 @@ class FP8GemmMXFunction(torch.autograd.Function):
         # gfx1250's MX GEMM reads one operand layout: its recipes, or NotImplementedError before b is marked
         who, fuse = "gemm_fp8 (MX_BLOCKWISE)", fuse_bgrad_accum_pattern
         mx1250 = is_gfx1250() and mx1250_recipes(who, config, out_dtype, a, a_t, b, b_t, fuse=fuse)
+        if defer is not None and mx1250:
+            raise ValueError(
+                "gemm_fp8 (MX_BLOCKWISE): wgrad_sink is not supported on the gfx1250 operand layout "
+                "(not validated for a deferred weight gradient)"
+            )
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
         # Scale preshuffle is NOT done here: the quant emits raw E8M0 [dim, K//32]
@@ -1146,8 +1151,9 @@ def gemm_fp8(
             ``release()``, because the quantization along the other axis happens inside the task (the other
             granularities hold already-quantized copies, a smaller footprint). ``b`` must be a leaf ``Parameter``
             (``ValueError`` otherwise, also for a ``QuantizedTensor`` / ``QuantizedTensorPair`` weight and with
-            ``fuse_bgrad_accum_pattern``). The call runs outside ``torch.compile`` (a graph break). Defaults
-            to None: the ordinary autograd path, unchanged.
+            ``fuse_bgrad_accum_pattern``). The call runs outside ``torch.compile`` (a graph break). On gfx1250
+            an MX_BLOCKWISE call is refused (``ValueError``: its operand layout is not validated for a deferred
+            weight gradient). Defaults to None: the ordinary autograd path, unchanged.
 
     Returns:
         torch.Tensor: Output matrix with shape (M, N)

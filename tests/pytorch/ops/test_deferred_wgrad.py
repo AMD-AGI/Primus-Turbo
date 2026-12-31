@@ -708,3 +708,26 @@ def test_bf16_default_path_stays_in_one_graph():
     explanation = torch._dynamo.explain(lambda a, w: CASES["bf16"].call_plain(a, w))(a, w)
     assert explanation.graph_count == 1, explanation.break_reasons
     assert explanation.graph_break_count == 0, explanation.break_reasons
+
+
+@pytest.mark.parametrize("case_name", ["mxfp8", "mxfp4"])
+def test_gfx1250_dense_mx_ops_refuse_a_sink(case_name, monkeypatch):
+    """On gfx1250 the MX GEMMs read their own operand layout (``gemm_fp4`` has not been run there with a deferred dW
+    either): a sink is refused in the forward, before anything is quantized, as the grouped ops do. Run here on
+    gfx950 with the arch query (and for MXFP8 the recipe lookup) replaced."""
+    import importlib
+
+    case = CASES[case_name]
+    case.skip_unless_supported()
+    mod = importlib.import_module(
+        "primus_turbo.pytorch.ops." + ("gemm_fp8" if case_name == "mxfp8" else "gemm_fp4")
+    )
+    monkeypatch.setattr(mod, "is_gfx1250", lambda: True)
+    if case_name == "mxfp8":
+        monkeypatch.setattr(mod, "mx1250_recipes", lambda *a, **kw: ("a", "a_t", "w"))
+    a0, w0, _ = make_inputs(256, 512, 384, torch.bfloat16, seed=17)
+    w = torch.nn.Parameter(w0.clone())
+    sink = ListSink()
+    with pytest.raises(ValueError, match="gfx1250"):
+        case.call(a0.clone().requires_grad_(True), w, sink)
+    assert sink.tasks == [] and w.grad is None
