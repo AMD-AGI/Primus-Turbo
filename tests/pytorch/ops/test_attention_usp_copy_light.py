@@ -7,10 +7,14 @@
 """``flash_attn_usp_func(..., ulysses_copy_light=True)`` against the default Ulysses exchange."""
 
 import itertools
+from unittest import mock
 
 import pytest
 import torch
 import torch.distributed as dist
+from torch._dynamo.backends.common import aot_autograd
+from torch._functorch.aot_autograd import make_boxed_func
+from torch._functorch.partitioners import min_cut_rematerialization_partition
 from torch.distributed.device_mesh import init_device_mesh
 from torch.testing._internal import common_distributed
 from torch.testing._internal.common_distributed import (
@@ -24,9 +28,17 @@ from torch.utils.checkpoint import (
 )
 
 import primus_turbo.pytorch as pt
+from primus_turbo.pytorch.core.attention_config import AttentionConfig, attention_config_override
 from primus_turbo.pytorch.core.low_precision import Float8QuantConfig
 from primus_turbo.pytorch.modules import TurboAttention
+from primus_turbo.pytorch.ops.attention import flash_attn_usp_interface as usp_interface
 from primus_turbo.pytorch.ops.attention.usp import relay_a2a
+from tests.pytorch.ops.test_ulysses_relay_a2a import (
+    _FUNCTIONAL_ALL_TO_ALL,
+    _AllToAllCounter,
+    _graph_all_to_alls,
+)
+from tests.pytorch.test_utils import compute_snr
 
 common_distributed.TIMEOUT_DEFAULT = 600
 
@@ -80,7 +92,17 @@ class UlyssesCopyLightTestCase(MultiProcessTestCase):
             tensors.append(torch.randn(shape, device=self.device, dtype=torch.bfloat16).permute(perm))
         return tensors[:3], tensors[3]
 
-    def _call(self, inputs, grad, groups, copy_light, causal=False, relay_group=None, chunk_bytes=None):
+    def _call(
+        self,
+        inputs,
+        grad,
+        groups,
+        copy_light,
+        causal=False,
+        relay_group=None,
+        chunk_bytes=None,
+        deterministic=True,
+    ):
         """Forward and backward of one call: (out, lse, dq, dk, dv)."""
         leaves = [t.detach().clone().requires_grad_() for t in inputs]
         o, lse = pt.ops.flash_attn_usp_func(
@@ -91,7 +113,7 @@ class UlyssesCopyLightTestCase(MultiProcessTestCase):
             window_size=(-1, -1),
             bias=None,
             alibi_slopes=None,
-            deterministic=True,
+            deterministic=deterministic,
             return_lse=True,
             return_attn_probs=False,
             ulysses_group=groups[0],
@@ -102,6 +124,15 @@ class UlyssesCopyLightTestCase(MultiProcessTestCase):
         )
         o.backward(grad)
         return [o.detach(), lse] + [t.grad for t in leaves]
+
+    @staticmethod
+    def _assert_fallback_logged(warning, reason):
+        """Among the warnings (the attention kernels log through the same logger), those of the copy-light
+        fallback are logged once and name ``reason``."""
+        ours = [call for call in warning.call_args_list if "ulysses_copy_light" in call.args[0]]
+        assert ours, f"{reason}: no fallback warning among {warning.call_args_list}"
+        for call in ours:
+            assert reason in call.args[0] and call.kwargs == {"once": True}, f"{reason}: {call}"
 
     @staticmethod
     def _assert_equal(case, ref, got):
@@ -122,36 +153,72 @@ class UlyssesCopyLightTestCase(MultiProcessTestCase):
                 case = (ulysses_degree, qkv_format, causal, h_kv)
                 inputs, grad = self._inputs(qkv_format, h_kv=h_kv)
                 ref = self._call(inputs, grad, groups, False, causal)
-                before = groups[0]._get_sequence_number_for_group()
-                got = self._call(inputs, grad, groups, True, causal)
-                torch.cuda.synchronize()
-                ran = groups[0]._get_sequence_number_for_group() - before
-                assert ran == 8, f"{case}: {ran} all-to-alls"
+                with _AllToAllCounter() as counter:
+                    got = self._call(inputs, grad, groups, True, causal)
+                assert counter.on(groups[0], "in_place") == 8, f"{case}: {counter.calls}"
+                assert sum(counter.calls.values()) == 8, f"{case}: {counter.calls}"
                 self._assert_equal(case, ref, got)
+        dist.destroy_process_group()
+
+    @skip_if_lt_x_gpu(2)
+    def test_copy_light_with_the_non_deterministic_backward(self):
+        """``deterministic=False``, whose backward is not bitwise reproducible: the output and LSE equal the
+        default exchange's bitwise, and the gradients agree with its deterministic ones as closely as
+        test_attention_with_cp.py asks of context parallelism."""
+        self._init_process()
+        groups = self._groups(2)
+        for qkv_format, h_kv in itertools.product(QKV_FORMATS, (16, 8)):
+            case = (qkv_format, h_kv)
+            inputs, grad = self._inputs(qkv_format, h_kv=h_kv)
+            ref = self._call(inputs, grad, groups, False)
+            got = self._call(inputs, grad, groups, True, deterministic=False)
+            self._assert_equal(case, ref[:2], got[:2])
+            for name, r, g in zip(("dq", "dk", "dv"), ref[2:], got[2:]):
+                assert r.stride() == g.stride(), f"{case} {name}: layout {g.stride()} != {r.stride()}"
+                snr = compute_snr(r, g)
+                assert snr > 15, f"{case} {name}: snr {snr}"
         dist.destroy_process_group()
 
     @skip_if_lt_x_gpu(4)
     def test_copy_light_falls_back_to_the_default_exchange(self):
-        """Calls the copy-light exchange does not handle (a ring group, different q / k and v head sizes)
-        take the default exchange: two all-to-alls per direction and the same results."""
+        """Calls the copy-light exchange does not handle (a ring group, different q / k and v head sizes, a
+        call the v4 forward may take) run the default exchange: two all-to-alls per direction, the same
+        results, and one warning that names the reason."""
         self._init_process()
+        plain, v4 = AttentionConfig(), AttentionConfig(v4_bf16_fwd=True)
+        everyone = self._groups(self.world_size)
+        mha = {"h_kv": 16}
         cases = {
-            "ring": (self._groups(self.world_size // 2, ring_degree=2), {}),
-            "d_qk != d_v": (self._groups(self.world_size), {"d_qk": 192, "d_v": 128}),
+            "ring": (self._groups(self.world_size // 2, ring_degree=2), {}, plain, "the ring group"),
+            "d_qk != d_v": (everyone, {"d_qk": 192, "d_v": 128}, plain, "head sizes differ"),
+            "v4": (everyone, mha, v4, "the v4 forward is on"),
         }
-        for name, (groups, shape) in cases.items():
+        for name, (groups, shape, config, reason) in cases.items():
             inputs, grad = self._inputs("bshd", **shape)
-            # The ring path merges its steps' outputs with a TorchScript function, which is fused after its
-            # first calls and then rounds differently in the last bit: warm it up before comparing.
-            for _ in range(3):
-                self._call(inputs, grad, groups, False)
-            ref = self._call(inputs, grad, groups, False)
-            before = groups[0]._get_sequence_number_for_group()
-            got = self._call(inputs, grad, groups, True)
-            torch.cuda.synchronize()
-            ran = groups[0]._get_sequence_number_for_group() - before
-            assert ran == 4, f"{name}: {ran} all-to-alls"
+            with attention_config_override(config):
+                # The ring path merges its steps' outputs with a TorchScript function, which is fused after its
+                # first calls and then rounds differently in the last bit: warm it up before comparing.
+                for _ in range(3):
+                    self._call(inputs, grad, groups, False)
+                ref = self._call(inputs, grad, groups, False)
+                with (
+                    mock.patch.object(usp_interface.logger, "warning") as warning,
+                    _AllToAllCounter() as counter,
+                ):
+                    got = self._call(inputs, grad, groups, True)
+            assert counter.on(groups[0], "in_place") == 4, f"{name}: {counter.calls}"
+            self._assert_fallback_logged(warning, reason)
             self._assert_equal(name, ref, got)
+
+        # with the v4 forward on, a call it never takes (causal, or not BSHD) still runs copy-light
+        with attention_config_override(v4):
+            for qkv_format, causal in (("bshd", True), ("sbhd", False), ("bhsd", False)):
+                inputs, grad = self._inputs(qkv_format, **mha)
+                ref = self._call(inputs, grad, everyone, False, causal)
+                with _AllToAllCounter() as counter:
+                    got = self._call(inputs, grad, everyone, True, causal)
+                assert counter.on(everyone[0], "in_place") == 8, f"{qkv_format} {causal}: {counter.calls}"
+                self._assert_equal(("v4 on", qkv_format, causal), ref, got)
         dist.destroy_process_group()
 
     @skip_if_lt_x_gpu(4)
@@ -165,23 +232,19 @@ class UlyssesCopyLightTestCase(MultiProcessTestCase):
             case = (qkv_format, chunk_bytes)
             inputs, grad = self._inputs(qkv_format)
             ref = self._call(inputs, grad, groups, True)
-            relay_before = relay_group._get_sequence_number_for_group()
-            pair_before = groups[0]._get_sequence_number_for_group()
-            got = self._call(inputs, grad, groups, True, relay_group=relay_group, chunk_bytes=chunk_bytes)
-            torch.cuda.synchronize()
-            relayed = relay_group._get_sequence_number_for_group() - relay_before
-            if chunk_bytes is None:
-                assert relayed == 16, f"{case}: {relayed} relay calls"
-            else:
-                assert relayed > 16, f"{case}: {relayed} relay calls"
-            assert groups[0]._get_sequence_number_for_group() == pair_before, case
+            with _AllToAllCounter() as counter:
+                got = self._call(inputs, grad, groups, True, relay_group=relay_group, chunk_bytes=chunk_bytes)
+            relayed = counter.on(relay_group, "in_place")
+            assert relayed == sum(counter.calls.values()), f"{case}: {counter.calls}"
+            assert relayed == 16 if chunk_bytes is None else relayed > 16, f"{case}: {counter.calls}"
             self._assert_equal(case, ref, got)
         dist.destroy_process_group()
 
     @skip_if_lt_x_gpu(2)
     def test_selective_checkpoint_keeps_the_copy_light_exchanges(self):
         """Under a policy that saves the functional all-to-all, the recompute reuses the four forward
-        exchanges: four all-to-alls in the forward, four in the backward, bitwise equal results."""
+        exchanges: four functional all-to-alls in the forward, only the backward's four in-place ones after
+        it, bitwise equal results."""
         self._init_process()
         groups = self._groups(self.world_size)
         saved = {torch.ops._c10d_functional.all_to_all_single.default}
@@ -206,20 +269,20 @@ class UlyssesCopyLightTestCase(MultiProcessTestCase):
         o_plain.backward(grad)
 
         leaves = [t.detach().clone().requires_grad_() for t in inputs]
-        before = groups[0]._get_sequence_number_for_group()
-        o = checkpoint(
-            attn,
-            *leaves,
-            use_reentrant=False,
-            context_fn=lambda: create_selective_checkpoint_contexts(policy),
+        with _AllToAllCounter() as counter:
+            o = checkpoint(
+                attn,
+                *leaves,
+                use_reentrant=False,
+                context_fn=lambda: create_selective_checkpoint_contexts(policy),
+            )
+            forward = dict(counter.calls)
+            o.backward(grad)
+        name = groups[0].group_name
+        assert forward == {(name, "functional"): 4}, f"forward ran {forward}"
+        assert counter.calls == {(name, "functional"): 4, (name, "in_place"): 4}, (
+            f"forward and backward ran {counter.calls}"
         )
-        after_forward = groups[0]._get_sequence_number_for_group()
-        o.backward(grad)
-        torch.cuda.synchronize()
-        after_backward = groups[0]._get_sequence_number_for_group()
-
-        assert after_forward - before == 4, f"forward ran {after_forward - before}"
-        assert after_backward - after_forward == 4, f"backward ran {after_backward - after_forward}"
         assert torch.equal(o_plain, o), "checkpointed output differs"
         for name, ref, got in zip("qkv", plain, leaves):
             assert torch.equal(ref.grad, got.grad), f"checkpointed d{name} differs"
@@ -228,34 +291,73 @@ class UlyssesCopyLightTestCase(MultiProcessTestCase):
     @skip_if_lt_x_gpu(4)
     def test_compiled_turbo_attention_copy_light(self):
         """TurboAttention passes ``ulysses_copy_light`` through, and the copy-light call compiles as one
-        graph, with and without the relay: bitwise equal to the eager call."""
+        graph, with and without the relay: bitwise equal to the eager call. Traced with Inductor's
+        partitioner, the forward and the backward graph each run the four exchanges as functional
+        all-to-alls (two per exchange with the relay), the op a selective checkpoint policy can save. A call
+        that falls back to the default exchange compiles too."""
         self._init_process()
         groups = self._groups(2)
         relay_group = dist.new_group(ranks=list(range(self.world_size)))
         inputs, grad = self._inputs("bshd")
-        for relay in (None, relay_group):
 
-            def make(relay=relay):
-                return TurboAttention(
-                    softmax_scale=inputs[0].shape[-1] ** (-0.5),
-                    deterministic=True,
-                    ulysses_group=groups[0],
-                    ring_group=groups[1],
-                    ulysses_relay_group=relay,
-                    ulysses_copy_light=True,
+        def make(relay):
+            return TurboAttention(
+                softmax_scale=inputs[0].shape[-1] ** (-0.5),
+                deterministic=True,
+                ulysses_group=groups[0],
+                ring_group=groups[1],
+                ulysses_relay_group=relay,
+                ulysses_copy_light=True,
+            )
+
+        def run(module):
+            leaves = [t.detach().clone().requires_grad_() for t in inputs]
+            o = module(*leaves)
+            o.backward(grad)
+            return [o.detach()] + [t.grad for t in leaves]
+
+        def traced(module):
+            graphs = []
+
+            def record(gm, _):
+                graphs.append(
+                    [
+                        (node.target, node.args[3] if node.target is _FUNCTIONAL_ALL_TO_ALL else None)
+                        for node in gm.graph.nodes
+                        if node.op == "call_function"
+                    ]
+                )
+                return make_boxed_func(gm.forward)
+
+            torch._dynamo.reset()
+            backend = aot_autograd(
+                fw_compiler=record, bw_compiler=record, partition_fn=min_cut_rematerialization_partition
+            )
+            return run(torch.compile(module, backend=backend, fullgraph=True)), graphs
+
+        for relay in (None, relay_group):
+            case = f"relay={relay is not None}"
+            eager = run(make(relay))
+            compiled = run(torch.compile(make(relay), fullgraph=True))
+            got, graphs = traced(make(relay))
+            for name, e, c, t in zip(("out", "dq", "dk", "dv"), eager, compiled, got):
+                assert torch.equal(e, c), f"{case} {name}: compiled differs from eager"
+                assert torch.equal(e, t), f"{case} {name}: traced differs from eager"
+            assert len(graphs) == 2, f"{case}: {len(graphs)} graphs, expected a forward and a backward"
+            for label, ops in zip(("forward", "backward"), graphs):
+                counts = (_graph_all_to_alls(ops, groups[0]), _graph_all_to_alls(ops, relay_group))
+                assert counts == ((4, 0) if relay is None else (0, 8)), (
+                    f"{case} {label}: (pair, relay) {counts}"
                 )
 
-            counted = relay_group if relay is not None else groups[0]
-            results = []
-            for module in (make(), torch.compile(make(), fullgraph=True)):
-                leaves = [t.detach().clone().requires_grad_() for t in inputs]
-                before = counted._get_sequence_number_for_group()
-                o = module(*leaves)
-                o.backward(grad)
-                torch.cuda.synchronize()
-                ran = counted._get_sequence_number_for_group() - before
-                assert ran == (8 if relay is None else 16), f"relay={relay is not None}: {ran} calls"
-                results.append([o.detach()] + [t.grad for t in leaves])
-            for name, e, c in zip(("out", "dq", "dk", "dv"), *results):
-                assert torch.equal(e, c), f"relay={relay is not None} {name}: compiled differs from eager"
+        with (
+            attention_config_override(AttentionConfig(v4_bf16_fwd=True)),
+            mock.patch.object(usp_interface.logger, "warning") as warning,
+        ):
+            _, graphs = traced(make(None))
+        self._assert_fallback_logged(warning, "the v4 forward is on")
+        assert [_graph_all_to_alls(ops, groups[0]) for ops in graphs] == [2, 2], (
+            "expected the default exchange"
+        )
+        torch._dynamo.reset()
         dist.destroy_process_group()

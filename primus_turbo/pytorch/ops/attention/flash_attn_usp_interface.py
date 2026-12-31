@@ -9,6 +9,8 @@ from typing import Optional
 import torch
 import torch.distributed as dist
 
+from primus_turbo.common.logger import logger
+from primus_turbo.pytorch.core.attention_config import get_attention_config
 from primus_turbo.pytorch.core.low_precision import (
     Float8QuantConfig,
     ScalingGranularity,
@@ -428,20 +430,38 @@ def _unpack_head_blocks(buf: torch.Tensor, qkv_format: str) -> torch.Tensor:
     return buf.permute(2, 1, 0, 3, 4).contiguous().view(b, s_local, n * h_local, d)
 
 
-def _copy_light_applies(q, v, dropout_p, bias, alibi_slopes, return_attn_probs, ulysses_group, ring_group):
+@torch.compiler.assume_constant_result  # a trace keeps the attention config it is traced with (attention_config)
+def _v4_forward_enabled() -> bool:
+    return get_attention_config().v4_bf16_fwd
+
+
+@torch.compiler.assume_constant_result  # runs while torch.compile traces, which cannot trace a logger call
+def _log_copy_light_unused(why: str) -> bool:
+    logger.warning(f"ulysses_copy_light is not used, the call takes the default exchange: {why}", once=True)
+    return True
+
+
+def _copy_light_applies(
+    q, v, causal, dropout_p, bias, alibi_slopes, return_attn_probs, ring_group, qkv_format
+) -> bool:
     """Whether ``AttentionCKFunctionCPA2ACopyLight`` handles the call: Ulysses only (a ring group of one
-    rank), no dropout, bias or ALiBi, no attention probabilities returned, and equal q / k and v head sizes
-    that need no padding. Every other call takes ``AttentionCKFunctionCPA2A``."""
+    rank), no dropout, bias or ALiBi, no attention probabilities returned, equal q / k and v head sizes
+    that need no padding, and not a call the default exchange may run on the v4 forward: that kernel reads
+    BSHD only, and copy-light hands the kernels SBHD. Every other call takes ``AttentionCKFunctionCPA2A``,
+    logged once per reason."""
     d_qk, d_v = q.shape[-1], v.shape[-1]
-    return (
-        dist.get_world_size(ring_group) == 1
-        and dropout_p == 0.0
-        and bias is None
-        and alibi_slopes is None
-        and not return_attn_probs
-        and d_qk == d_v
-        and d_qk % 8 == 0
-    )
+    if dist.get_world_size(ring_group) != 1:
+        why = "the ring group has more than one rank"
+    elif dropout_p != 0.0 or bias is not None or alibi_slopes is not None or return_attn_probs:
+        why = "dropout, bias, ALiBi or returned attention probabilities"
+    elif d_qk != d_v or d_qk % 8 != 0:
+        why = "the q / k and v head sizes differ or are not a multiple of 8"
+    elif qkv_format == "bshd" and not causal and _v4_forward_enabled():
+        why = "the v4 forward is on (AttentionConfig.v4_bf16_fwd) and reads BSHD only"
+    else:
+        return True
+    _log_copy_light_unused(why)
+    return False
 
 
 class AttentionCKFunctionCPA2ACopyLight(torch.autograd.Function):
@@ -459,7 +479,8 @@ class AttentionCKFunctionCPA2ACopyLight(torch.autograd.Function):
       - backward: dout is packed like q; the kernel writes dq, dk and dv in SBHD straight into their send
         buffers; one copy each puts the received head blocks into the inputs' layout.
     That is four exchanges per direction instead of two, each of one tensor, with one copy per tensor.
-    The kernels and their arguments are those of ``AttentionCKFunctionCPA2A`` with a ring group of one rank.
+    The attention kernels are those of ``AttentionCKFunctionCPA2A`` with a ring group of one rank, always
+    called with ``qkv_format="sbhd"``, where that function passes the inputs' format.
     """
 
     @staticmethod
@@ -1050,15 +1071,20 @@ def flash_attn_usp_func(
     need the same shape.
     ``ulysses_copy_light``: exchange q, k, v and the output one tensor at a time, in layouts the attention
     kernels read and write in place (``AttentionCKFunctionCPA2ACopyLight``): fewer layout copies around the
-    exchanges, for twice as many all-to-all calls. It applies to Ulysses-only calls (a ring group of one rank)
-    without dropout, bias or ALiBi and with equal q / k and v head sizes that are multiples of 8; other calls
-    take the default exchange. The relay applies to each of its exchanges.
+    exchanges, for twice as many all-to-all calls. In our training runs it paid off with two-rank Ulysses
+    groups, most together with the relay, and not with eight-rank groups at long sequences. It applies to
+    Ulysses-only calls (a ring group of one rank) without dropout, bias or ALiBi and with equal q / k and v
+    head sizes that are multiples of 8. With the v4 forward on (``AttentionConfig(v4_bf16_fwd=True)``),
+    non-causal BSHD calls are excluded too, since that kernel does not read the SBHD that copy-light gives
+    it. Other calls take the default exchange, which is logged once. The relay applies to each exchange of at
+    least ``MIN_RELAY_BYTES``: with grouped-query attention, those of k and v can be below it while those of
+    q and the output are relayed.
     """
     if qkv_format is None:
         qkv_format = _infer_qkv_format(q, k, v)
 
     if ulysses_copy_light and _copy_light_applies(
-        q, v, dropout_p, bias, alibi_slopes, return_attn_probs, ulysses_group, ring_group
+        q, v, causal, dropout_p, bias, alibi_slopes, return_attn_probs, ring_group, qkv_format
     ):
         return AttentionCKFunctionCPA2ACopyLight.apply(
             q,
