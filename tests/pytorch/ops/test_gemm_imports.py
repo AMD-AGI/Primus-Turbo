@@ -161,11 +161,13 @@ def test_no_import_reads_a_module_through_a_package_that_is_also_a_function():
     """``ops.gemm`` and ``ops.grouped_gemm`` are the public functions as attributes of ``ops``, and an operator's
     dispatch and contracts are modules of those packages. ``import ...ops.grouped_gemm.dispatch.api as x`` reads
     ``dispatch`` from the function and fails, on the first import of the file; ``from ...ops.grouped_gemm.dispatch
-    import api as x`` reads it by its name. No file of the package, the tests or the benchmarks has the first form."""
+    import api as x`` reads it by its name. No file of the package, the tests or the benchmarks has the first form.
+    A package that ``ops`` does not import (an operator that has contracts only, like attention) is no attribute of
+    it, so no function hides its modules."""
     out = _run(
         f"{_GFX950}\nimport pkgutil\nimport primus_turbo.pytorch.ops as ops\n"
         "print(*(m.name for m in pkgutil.iter_modules(ops.__path__)"
-        " if m.ispkg and not isinstance(getattr(ops, m.name), types.ModuleType)))"
+        " if m.ispkg and callable(getattr(ops, m.name, None))))"
     )
     functions = tuple(f"primus_turbo.pytorch.ops.{name}." for name in out.split())
     assert sorted(functions) == [f"primus_turbo.pytorch.ops.{name}." for name in ("gemm", "grouped_gemm")]
