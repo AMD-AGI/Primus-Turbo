@@ -5,7 +5,8 @@
 ###############################################################################
 
 """Kernel Cells: ``primus_turbo/kernels/<operator>/<arch>/<cell>/`` with a ``manifest.yaml``, and the
-shared components under ``primus_turbo/common/<path>/`` (a ``component.yaml``) a Cell may depend on.
+shared components a Cell may depend on (a ``component.yaml``): under ``primus_turbo/common/<path>/``, or for the
+Cells of one operator under ``primus_turbo/kernels/<operator>/_common/<path>/``.
 
 Metadata only: a Cell is read by parsing its manifest, and its code is read as text to check the
 dependency boundaries. Nothing here imports a Cell, a component, torch, JAX or a kernel backend,
@@ -27,7 +28,11 @@ PACKAGE = "primus_turbo"
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent  # the directory holding kernels/ and common/
 KERNELS = "kernels"
 COMMON = "common"
-FAMILY_README = "README.md"  # an operator directory (kernels/<operator>/) holds it and its Cells
+# kernels/<operator>/_common/<path>/: a component that implements that operator, for its Cells only. ``common_deps``
+# names it by its path under kernels/, <operator>/_common/<path>. The underscore keeps the directory apart from an
+# architecture and a Cell.
+OPERATOR_COMMON = "_common"
+FAMILY_README = "README.md"  # what an operator directory holds beside its Cells and its components
 MANIFEST = "manifest.yaml"
 COMPONENT = "component.yaml"
 RESULTS = "results.jsonl"
@@ -136,11 +141,11 @@ _PRODUCT = re.compile(r"mi[0-9]{3}[a-z]?", re.I)
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]*\Z")  # backend, precision, owner: attributes, never paths
 _LAYOUT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 _PARENT_DIR = re.compile(r"(^|[\s'\"=:/])\.\.([/\s'\"]|$)")
-_BUILD_COMMON = re.compile(r"\$\{?COMMON\}?/([A-Za-z0-9_/]*)")
+_BUILD_COMMON = re.compile(r"\$\{?(OPERATOR_)?COMMON\}?/([A-Za-z0-9_/]*)")
 _INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*([\"<])([^\">\n]+)[\">]", re.M)
 _CELL_IN_PATH = re.compile(rf"/{KERNELS}/([a-z][a-z0-9_]*)/(gfx[0-9][0-9a-z]*|{GENERIC})/([a-z][a-z0-9_]*)/")
 _MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
-_COMMON_IN_PATH = re.compile(rf"/{COMMON}/(.+)$")
+_COMMON_IN_PATH = re.compile(rf"/({COMMON}|{KERNELS}/[a-z][a-z0-9_]*/{OPERATOR_COMMON})/(.+)$")
 
 
 class CellError(ValueError):
@@ -649,9 +654,13 @@ def _build_errors(manifest):
         errors.append("build commands use files of the Cell and $COMMON/<declared component> (no '..')")
     deps = manifest.get("common_deps")
     deps = deps if _strings(deps) else []
-    for used in sorted({m.group(1).strip("/") for s in steps for m in _BUILD_COMMON.finditer(s)}):
-        if not any(used == d or used.startswith(d + "/") for d in deps):
-            errors.append(f"build uses $COMMON/{used} without declaring the component in common_deps")
+    # $COMMON/<path> is the component <path>; $OPERATOR_COMMON/<path> is <operator>/_common/<path> of the Cell's
+    found = {(m.group(1) or "", m.group(2).strip("/")) for s in steps for m in _BUILD_COMMON.finditer(s)}
+    for prefix, used in sorted(found):
+        own = manifest.get("operator") if prefix else None
+        names = ["/".join(parts) for operator, parts in map(component_parts, deps) if operator == own]
+        if not any(used == d or used.startswith(d + "/") for d in names):
+            errors.append(f"build uses ${prefix}COMMON/{used} without declaring the component in common_deps")
     return errors
 
 
@@ -691,9 +700,10 @@ def _sources_errors(manifest, path):
 
 def native_units(root=PACKAGE_ROOT):
     """``[(file, owner, option)]``: every compile unit that the components under ``root`` declare
-    (``sources``), in a fixed order. ``owner`` is ``common/<component>``; ``option`` the build option of
-    the component, or None. The build of the package compiles exactly these into its kernels library,
-    so a new component joins it by its manifest."""
+    (``sources``), in a fixed order. ``owner`` is the directory of the component in the package
+    (``common/<path>``, ``kernels/<operator>/_common/<path>``); ``option`` the build option of the component, or
+    None. The build of the package compiles exactly these into its kernels library, so a new component joins it
+    by its manifest."""
     root, units = Path(root), []
 
     def _yaml_or_empty(path):  # a manifest that cannot be read is reported where it is validated
@@ -704,9 +714,10 @@ def native_units(root=PACKAGE_ROOT):
         return manifest if isinstance(manifest, dict) else {}
 
     for component in component_paths(root):
-        manifest = _yaml_or_empty(root / COMMON / component / COMPONENT)
-        for file in unit_files(root / COMMON / component, _patterns(manifest)):
-            units.append((file, f"{COMMON}/{component}", manifest.get("option")))
+        directory = component_dir(component, root)
+        manifest = _yaml_or_empty(directory / COMPONENT)
+        for file in unit_files(directory, _patterns(manifest)):
+            units.append((file, component_label(component), manifest.get("option")))
     return units
 
 
@@ -715,25 +726,32 @@ def native_include_dirs(root=PACKAGE_ROOT):
     native files."""
     root = Path(root)
     return [
-        root / COMMON / component
+        component_dir(component, root)
         for component in component_paths(root)
-        if any(p.suffix in NATIVE_SUFFIXES for p in (root / COMMON / component).rglob("*") if p.is_file())
+        if any(p.suffix in NATIVE_SUFFIXES for p in component_dir(component, root).rglob("*") if p.is_file())
     ]
 
 
 def package_files(root=PACKAGE_ROOT):
     """What a package of ``root`` must carry besides its Python packages, relative to ``root``: the
-    files of the Cells (their directories are not packages), the READMEs of the operators, and what a component holds
-    besides modules. File by file, because a build writes beside the sources: what hipify generates (``x_hip.h``,
-    ``x.hip``), a Cell's own build (``_built``) and caches are not listed."""
+    files of the Cells and of the operators' components (their directories are not packages), the READMEs of the
+    operators, and what a component under ``common/`` holds besides modules. File by file, because a build writes
+    beside the sources: what hipify generates (``x_hip.h``, ``x.hip``), a Cell's own build (``_built``) and caches
+    are not listed."""
     root = Path(root)
     files = [root / KERNELS / "README.md", root / COMMON / "README.md"]
     files += sorted((root / KERNELS).glob("*/README.md"))
     for manifest in sorted((root / KERNELS).glob(f"*/*/*/{MANIFEST}")):
-        files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
+        if manifest.parent.parent.name != OPERATOR_COMMON:
+            files += sorted(p for p in manifest.parent.rglob("*") if p.is_file())
+    files += sorted((root / KERNELS).glob(f"*/{OPERATOR_COMMON}/{FAMILY_README}"))
     for component in component_paths(root):
+        # an operator is no package, as a Cell is none: the modules of its components are listed too
+        modules = component_parts(component)[0] is not None
         files += sorted(
-            p for p in (root / COMMON / component).rglob("*") if p.is_file() and p.suffix != ".py"
+            p
+            for p in component_dir(component, root).rglob("*")
+            if p.is_file() and (modules or p.suffix != ".py")
         )
     return [
         f.relative_to(root).as_posix()
@@ -805,6 +823,7 @@ def _deps_errors(manifest):
         return []
     return [
         f"common_deps must be a list of distinct component paths relative to {COMMON}/ (like flydsl/buffer_ops)"
+        f", or <operator>/{OPERATOR_COMMON}/<path> for one of the Cell's operator"
     ]
 
 
@@ -817,8 +836,30 @@ def is_kernel_id(text):
     )
 
 
+def component_parts(path):
+    """``(operator, parts)`` of a component path: ``(None, [hip, base])`` for hip/base of ``common/``, ``(gemm,
+    [ck])`` for gemm/_common/ck, the component ck of the operator gemm."""
+    parts = path.split("/")
+    if parts[1:2] == [OPERATOR_COMMON]:
+        return parts[0], parts[2:]
+    return None, parts
+
+
 def is_component_path(path):
-    return isinstance(path, str) and all(_IDENT.fullmatch(p) for p in path.split("/"))
+    if not isinstance(path, str):
+        return False
+    operator, parts = component_parts(path)
+    names = parts if operator is None else [operator, *parts]
+    return bool(parts) and all(_IDENT.fullmatch(p) for p in names)
+
+
+def component_label(path):
+    """The directory of a component under ``primus_turbo/``, as errors and hashes name it."""
+    return f"{COMMON if component_parts(path)[0] is None else KERNELS}/{path}"
+
+
+def component_dir(path, root=PACKAGE_ROOT):
+    return Path(root) / component_label(path)
 
 
 # -- Cells ----------------------------------------------------------------------------------------
@@ -848,6 +889,8 @@ def discover(root=PACKAGE_ROOT, operator=None, arch=None):
             raise CellError(f"invalid operator or arch {part!r}")
     cells, errors = [], []
     for manifest in sorted(Path(root).glob(f"{KERNELS}/{operator or '*'}/*/*/{MANIFEST}")):
+        if manifest.parent.parent.name == OPERATOR_COMMON:
+            continue  # the components of the operator, no Cells: `check` reports a manifest there
         if arch is not None and manifest.parent.parent.name not in (arch, GENERIC):
             continue
         try:
@@ -890,12 +933,35 @@ def _has_files(directory):
     return False
 
 
+def _operator_common_errors(root, directory):
+    """What is in an operator's ``_common/`` without being in a component: a file with no component.yaml beside or
+    above it (but the README of the directory), and the manifest of a Cell inside a component."""
+    errors = []
+    for dirpath, dirnames, filenames in os.walk(directory):
+        at = Path(dirpath)
+        if (at / COMPONENT).is_file():
+            dirnames[:] = []
+            errors += [
+                f"{m.relative_to(root).as_posix()}: a manifest inside a component (a Cell is "
+                f"{KERNELS}/<operator>/<arch>/<cell>/)"
+                for m in sorted(at.rglob(MANIFEST))
+            ]
+            continue
+        dirnames[:] = sorted(d for d in dirnames if not _ignored(d))
+        errors += [
+            f"{(at / f).relative_to(root).as_posix()}: in no component (no {COMPONENT} beside or above it)"
+            for f in sorted(filenames)
+            if not _ignored(f) and at / f != directory / FAMILY_README
+        ]
+    return errors
+
+
 def layout_errors(root=PACKAGE_ROOT):
     """What is under ``kernels/`` without being in a Cell: a file at the operator or architecture
     level (an operator has only its README.md there), a directory there that is not named like one, a Cell directory
-    without a manifest, and a manifest inside a Cell. Found by walking the tree, so code cannot avoid the checks by not
-    having a manifest. The package's own files directly in ``kernels/`` are not kernels; directories that hold nothing
-    but caches are skipped."""
+    without a manifest, a manifest inside a Cell, and under an operator's ``_common/`` what is in no component. Found
+    by walking the tree, so code cannot avoid the checks by not having a manifest. The package's own files directly
+    in ``kernels/`` are not kernels; directories that hold nothing but caches are skipped."""
     base, errors = Path(root) / KERNELS, []
     if not base.is_dir():
         return errors
@@ -917,10 +983,13 @@ def layout_errors(root=PACKAGE_ROOT):
             arch_dir = op_dir / arch
             if not _has_files(arch_dir):
                 continue
+            if arch == OPERATOR_COMMON:
+                errors += _operator_common_errors(root, arch_dir)
+                continue
             if not _ARCH.fullmatch(arch) and arch != GENERIC:
                 errors.append(
                     f"{KERNELS}/{operator}/{arch}/: the level below an operator is a gfx ID or "
-                    f"'{GENERIC}' ({where})"
+                    f"'{GENERIC}', or '{OPERATOR_COMMON}' for its components ({where})"
                 )
             cell_dirs, files = _children(arch_dir)
             errors += stray(arch_dir, files)
@@ -981,27 +1050,30 @@ def validate_component(manifest):
 
 
 def component_paths(root=PACKAGE_ROOT):
-    """Every component under ``common/`` (a directory with a component.yaml), as paths relative to it."""
-    base = Path(root) / COMMON
-    if not base.is_dir():
-        return []
-    return sorted(p.parent.relative_to(base).as_posix() for p in base.rglob(COMPONENT))
+    """Every component (a directory with a component.yaml) as ``common_deps`` names it: those under ``common/`` by
+    their path relative to it, then those of the operators, ``<operator>/_common/<path>``."""
+    base, kernels = Path(root) / COMMON, Path(root) / KERNELS
+    shared = (
+        sorted(p.parent.relative_to(base).as_posix() for p in base.rglob(COMPONENT)) if base.is_dir() else []
+    )
+    of_operators = kernels.glob(f"*/{OPERATOR_COMMON}/**/{COMPONENT}")
+    return shared + sorted(p.parent.relative_to(kernels).as_posix() for p in of_operators)
 
 
 def load_component(path, root=PACKAGE_ROOT):
-    """The manifest of the component ``common/<path>``. Raises CellError when it is missing or invalid."""
-    label = f"{COMMON}/{path}"
+    """The manifest of a component, by its path in ``common_deps``. Raises CellError when it is missing or
+    invalid."""
     if not is_component_path(path):
         raise CellError(f"invalid component path {path!r}: lowercase identifiers separated by '/'")
-    parts = path.split("/")
-    for i in range(1, len(parts)):
-        if (Path(root).joinpath(COMMON, *parts[:i]) / COMPONENT).exists():
-            outer = f"{COMMON}/{'/'.join(parts[:i])}"
+    label, directory = component_label(path), component_dir(path, root)
+    for outer in list(directory.parents)[: len(component_parts(path)[1]) - 1][::-1]:
+        if (outer / COMPONENT).exists():
+            outer = outer.relative_to(root).as_posix()
             raise CellError(f"{label} is inside the component {outer}; components do not nest")
-    if not (Path(root) / COMMON / path / COMPONENT).is_file():
+    if not (directory / COMPONENT).is_file():
         raise CellError(f"{label} is not a component (no {label}/{COMPONENT})")
     try:
-        manifest = _yaml(Path(root) / COMMON / path / COMPONENT)
+        manifest = _yaml(directory / COMPONENT)
     except CellError as e:
         raise CellError(f"{label}: {e}") from None
     errors = validate_component(manifest)
@@ -1059,12 +1131,34 @@ def _file_imports(file):
         return [], f"cannot be parsed ({type(e).__name__}: {' '.join(str(e).split())})"
 
 
-def _component_of(root, parts):
-    """The component a path under ``common/`` (given as its parts) is in, or None."""
+def _component_of(root, parts, base=COMMON):
+    """The component a path (given as its parts) under ``base``, ``common/`` or the ``_common/`` of an operator, is
+    in, as ``common_deps`` names it, or None."""
     for i in range(len(parts), 0, -1):
-        if (Path(root).joinpath(COMMON, *parts[:i]) / COMPONENT).is_file():
-            return "/".join(parts[:i])
+        if (Path(root).joinpath(base, *parts[:i]) / COMPONENT).is_file():
+            return "/".join((*base.split("/")[1:], *parts[:i]))
     return None
+
+
+def _component_of_module(root, module):
+    """The component a module of ``primus_turbo`` is in, or None."""
+    parts = module.split(".")[1:]
+    if parts[:1] == [COMMON]:
+        return _component_of(root, parts[1:])
+    if parts[:1] == [KERNELS] and parts[2:3] == [OPERATOR_COMMON]:
+        return _component_of(root, parts[3:], "/".join(parts[:3]))
+    return None
+
+
+def _operator_errors(user, operator, deps):
+    """The components of another operator among the ``common_deps`` of ``user``, which is of ``operator`` (None for
+    what is under ``common/``, which depends on no operator)."""
+    owners = {dep: component_parts(dep)[0] for dep in deps if is_component_path(dep)}
+    return [
+        f"{user}: common_deps: {component_label(dep)} is for the Cells of {KERNELS}/{owner}/ only"
+        for dep, owner in owners.items()
+        if owner not in (None, operator)
+    ]
 
 
 def role_of(rel, manifest=None):
@@ -1086,7 +1180,7 @@ def import_errors(root, base, own, allowed, what, manifest=None):
     Cell, of the Cell tools or of any other ``primus_turbo`` code.
     A Cell's tests may import other implementations to compare with, and its benchmarks other Cells
     as baselines. Imports built from strings at run time are not seen."""
-    errors, kernels, common = [], f"{PACKAGE}.{KERNELS}", f"{PACKAGE}.{COMMON}"
+    errors, kernels = [], f"{PACKAGE}.{KERNELS}"
     for file in sorted(Path(base).rglob("*.py")):
         rel = file.relative_to(base)
         label = f"{Path(base).relative_to(root).as_posix()}/{rel.as_posix()}"
@@ -1100,16 +1194,18 @@ def import_errors(root, base, own, allowed, what, manifest=None):
                     errors.append(f"{label}: a relative import that leaves the {what}")
             elif module == own or module.startswith(own + "."):
                 continue
+            elif module.startswith(PACKAGE + ".") and _component_of_module(root, module):
+                component = _component_of_module(root, module)
+                if component not in allowed:
+                    errors.append(
+                        f"{label}: uses {component_label(component)} without declaring it in common_deps"
+                    )
             elif module == kernels or module.startswith(kernels + "."):
                 if isolated:
                     errors.append(
                         f"{label}: imports {module} ({what} implementation code never imports a "
                         "Kernel Cell other than its own, nor the Cell tools)"
                     )
-            elif module.startswith(common + ".") and _component_of(root, module.split(".")[2:]):
-                component = _component_of(root, module.split(".")[2:])
-                if component not in allowed:
-                    errors.append(f"{label}: uses {COMMON}/{component} without declaring it in common_deps")
             elif what == "Cell" and isolated and module.startswith(PACKAGE + "."):
                 errors.append(
                     f"{label}: imports {module} (a Cell's src/ uses its own files, the components in "
@@ -1154,9 +1250,11 @@ def include_errors(root, base, own_id, allowed, what, manifest=None):
                 if "/".join(cell.groups()) != own_id and isolated:
                     errors.append(f"{label}: {shown} reaches into the Cell {'/'.join(cell.groups())}")
             elif shared:
-                component = _component_of(root, shared.group(1).split("/")[:-1])
+                component = _component_of(root, shared.group(2).split("/")[:-1], shared.group(1))
                 if component is not None and component not in allowed:
-                    errors.append(f"{label}: uses {COMMON}/{component} without declaring it in common_deps")
+                    errors.append(
+                        f"{label}: uses {component_label(component)} without declaring it in common_deps"
+                    )
     return list(dict.fromkeys(errors))
 
 
@@ -1168,6 +1266,7 @@ def boundary_errors(cell):
             load_component(dep, cell.root)
         except CellError as e:
             errors.append(f"{cell.kernel_id}: common_deps: {e}")
+    errors += _operator_errors(cell.kernel_id, cell.operator, cell.common_deps)
     allowed = set(cell.common_deps)
     errors += import_errors(cell.root, cell.path, cell.module, allowed, "Cell", cell.manifest)
     return errors + include_errors(cell.root, cell.path, cell.kernel_id, allowed, "Cell", cell.manifest)
@@ -1579,7 +1678,8 @@ def check(root=PACKAGE_ROOT):
     """Every violation of the Cell and component contracts under ``root``, as error strings: files
     under ``kernels/`` that are in no Cell, Cells without a manifest, invalid manifests, functions a
     manifest names that its source does not define, architectures misspelled in names, undeclared,
-    missing or cyclic components, implementation code reaching into another Cell (Python imports and
+    missing or cyclic components, a component of one operator used by another operator or from ``common/``,
+    implementation code reaching into another Cell (Python imports and
     native includes) or into other code of the package, Cells that do not use the shape fields, layouts,
     precisions, forms and entry signature of their contract (or, without one, the shape fields of the operator's other
     Cells), contracts with an import they must not have, dispatch code that imports more of a front end than it may,
@@ -1598,23 +1698,26 @@ def check(root=PACKAGE_ROOT):
         try:
             component = load_component(path, root)
             graph[path] = list(component.get("common_deps") or [])
-            errors += [f"{COMMON}/{path}: {e}" for e in _sources_errors(component, root / COMMON / path)]
+            directory = component_dir(path, root)
+            errors += [f"{component_label(path)}: {e}" for e in _sources_errors(component, directory)]
         except CellError as e:
             errors.append(str(e))
     for path, deps in graph.items():
+        label, directory = component_label(path), component_dir(path, root)
         for dep in deps:
             if dep not in components:
-                errors.append(f"{COMMON}/{path}: common_deps: {COMMON}/{dep} is not a component")
-        own = ".".join((PACKAGE, COMMON, *path.split("/")))
-        errors += import_errors(root, root / COMMON / path, own, {path, *deps}, "component")
-        errors += include_errors(root, root / COMMON / path, None, {path, *deps}, "component")
+                errors.append(f"{label}: common_deps: {component_label(dep)} is not a component")
+        errors += _operator_errors(label, component_parts(path)[0], deps)
+        own = ".".join((PACKAGE, *label.split("/")))
+        errors += import_errors(root, directory, own, {path, *deps}, "component")
+        errors += include_errors(root, directory, None, {path, *deps}, "component")
     errors += cycle_errors(graph)
     try:
         errors += native_errors(root)
     except CellError as e:
         errors.append(str(e))
     # the rest of common/ (the existing utilities) depends on no Cell either
-    inside = tuple(f"{p}/" for p in components)
+    inside = tuple(f"{p}/" for p in components if component_parts(p)[0] is None)
     common = root / COMMON
     for file in sorted(common.rglob("*.py")) if common.is_dir() else []:
         rel = file.relative_to(common).as_posix()

@@ -22,6 +22,7 @@ They are separate contracts and separate Cells: a kernel of one can be replaced 
 ```text
 grouped_gemm/<gfx ID>/<cell>/     # Cells written for one architecture
 grouped_gemm/generic/<cell>/      # Cells whose source fits several; the manifest names them
+grouped_gemm/_common/<path>/      # components that implement the grouped GEMM: ck, the launcher of CK's
 ```
 
 The contracts the Cells implement and are judged by are the operator's:

@@ -9,7 +9,8 @@ include .gitmodules
 recursive-include tools *.py
 recursive-include primus_turbo *.py
 # Native sources live with their owner: a Cell (kernels/<operator>/<arch>/<cell>/src), a component
-# (common/<technology>/<component>) or a framework binding (pytorch/bindings, jax/bindings).
+# (common/<technology>/<component>, kernels/<operator>/_common/<path>) or a framework binding
+# (pytorch/bindings, jax/bindings).
 recursive-include primus_turbo *.h *.hpp *.cuh *.cu *.cpp *.cc
 # Kernel Cells: manifests, sources, licenses and records (kernel_cell_package_data in setup.py).
 recursive-include primus_turbo/kernels *

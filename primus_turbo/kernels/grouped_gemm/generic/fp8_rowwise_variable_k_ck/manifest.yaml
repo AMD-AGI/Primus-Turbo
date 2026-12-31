@@ -30,7 +30,7 @@ requires: [ck]
 owner: turbo-core
 tests: [tests/test_correctness.py]
 benchmarks: [benchmark/bench.py]
-common_deps: [hip/ck_grouped_gemm]
+common_deps: [grouped_gemm/_common/ck]
 description: >-
   Composable Kernel's variable-K (the weight gradient) GEMM of FP8 operands with one scale per output row and per
   output column, as a Cell: the CK backend of the grouped GEMM runs it (dispatch/grouped_gemm/policies). It builds

@@ -64,9 +64,11 @@ def make_cell(root, kernel_id="gemm/gfx950/exact_4096", files=None, **changes):
 
 
 def make_component(root, path="flydsl/buffer_ops", files=None, **changes):
+    """Write a fixture component and return its directory: ``common/<path>``, or ``kernels/<path>`` for one of an
+    operator (``<operator>/_common/<path>``)."""
     manifest = {"owner": "turbo-core", "description": "buffer loads and stores", **changes}
     manifest = {k: v for k, v in manifest.items() if v is not None}
-    base = root / "common" / path
+    base = root / ("kernels" if path.split("/")[1:2] == ["_common"] else "common") / path
     for name, text in {"buffer_ops.py": "", **(files or {})}.items():
         (base / name).parent.mkdir(parents=True, exist_ok=True)
         (base / name).write_text(text)
@@ -470,6 +472,208 @@ def test_component_metadata_and_dependencies(tmp_path):
     assert kernels.check(tmp_path) == [
         "common/flydsl/layout/inner is inside the component common/flydsl/layout; components do not nest"
     ]
+
+
+# ---- the components of one operator ----
+
+_LAUNCHER = "gemm/_common/launcher"  # as common_deps names it: the directory is kernels/gemm/_common/launcher
+
+
+def test_an_operator_has_components_of_its_own(tmp_path):
+    """What implements one operator and several of its Cells are built from is that operator's,
+    ``kernels/<operator>/_common/<path>/``; ``common_deps`` names it by its path under ``kernels/``."""
+    make_component(tmp_path, _LAUNCHER, files={"tiles.py": "TILES = ()\n"})
+    source = "from primus_turbo.kernels.gemm._common.launcher import tiles\n"
+    make_cell(tmp_path, files={"src/entry.py": source})
+    assert kernels.check(tmp_path) == [
+        f"kernels/gemm/gfx950/exact_4096/src/entry.py: uses kernels/{_LAUNCHER} without declaring it in common_deps"
+    ]
+    path = make_cell(tmp_path, files={"src/entry.py": source}, common_deps=[_LAUNCHER])
+    assert kernels.check(tmp_path) == []
+    assert kernels.load(path, tmp_path).common_deps == [_LAUNCHER]
+    assert _cell.component_paths(tmp_path) == [_LAUNCHER]
+    assert _cell.load_component(_LAUNCHER, tmp_path)["owner"] == "turbo-core"
+    assert kernels.discover(tmp_path)[0] == [kernels.load(path, tmp_path)]  # the component is no Cell
+    make_cell(tmp_path, common_deps=["gemm/_common/missing"])
+    assert kernels.check(tmp_path) == [
+        "gemm/gfx950/exact_4096: common_deps: kernels/gemm/_common/missing is not a component "
+        "(no kernels/gemm/_common/missing/component.yaml)"
+    ]
+    for invalid in ("_common/launcher", "gemm/_common", "gemm/_common/Launcher", "Gemm/_common/launcher"):
+        path = make_cell(tmp_path, common_deps=[invalid])
+        with pytest.raises(CellError, match="common_deps must be a list of distinct component paths"):
+            kernels.load(path, tmp_path)
+
+
+def test_a_component_of_an_operator_is_a_path_under_its_common_directory(tmp_path):
+    """As under ``common/``: ``<technology>/<component>`` or one name, and no component inside another."""
+    make_component(tmp_path, "gemm/_common/hip/tile", files={"tile.h": ""})
+    include = '#include "primus_turbo/kernels/gemm/_common/hip/tile/tile.h"\n'
+    make_cell(tmp_path, files={"src/k.cu": include})
+    assert kernels.check(tmp_path) == [
+        "kernels/gemm/gfx950/exact_4096/src/k.cu: uses kernels/gemm/_common/hip/tile without declaring it in "
+        "common_deps"
+    ]
+    make_cell(tmp_path, common_deps=["gemm/_common/hip/tile"])
+    assert kernels.check(tmp_path) == []
+    assert _cell.component_paths(tmp_path) == ["gemm/_common/hip/tile"]
+    make_component(tmp_path, "gemm/_common/hip/tile/inner")
+    assert kernels.check(tmp_path) == [
+        "kernels/gemm/_common/hip/tile/inner is inside the component kernels/gemm/_common/hip/tile; components do "
+        "not nest"
+    ]
+
+
+def test_only_its_operator_uses_a_component_of_an_operator(tmp_path):
+    make_component(tmp_path, _LAUNCHER, files={"launch.h": ""})
+    use = "from primus_turbo.kernels.gemm._common.launcher import buffer_ops\n"
+    include = '#include "primus_turbo/kernels/gemm/_common/launcher/launch.h"\n'
+    undeclared = f"uses kernels/{_LAUNCHER} without declaring it in common_deps"
+    only = f"common_deps: kernels/{_LAUNCHER} is for the Cells of kernels/gemm/ only"
+    # a Cell of another operator does not, by an import or by an include
+    make_cell(tmp_path, "grouped_gemm/gfx950/other", files={"src/entry.py": use, "src/k.cu": include})
+    where = "kernels/grouped_gemm/gfx950/other/src"
+    assert kernels.check(tmp_path) == [f"{where}/entry.py: {undeclared}", f"{where}/k.cu: {undeclared}"]
+    # and cannot declare it
+    make_cell(tmp_path, "grouped_gemm/gfx950/other", common_deps=[_LAUNCHER])
+    assert kernels.check(tmp_path) == [f"grouped_gemm/gfx950/other: {only}"]
+    # nothing under common/ does: a component there depends on no operator
+    make_cell(tmp_path, "grouped_gemm/gfx950/other", files={"src/k.cu": ""})
+    make_component(tmp_path, "hip/base", files={"buffer_ops.py": use})
+    assert kernels.check(tmp_path) == [f"common/hip/base/buffer_ops.py: {undeclared}"]
+    make_component(tmp_path, "hip/base", files={"buffer_ops.py": use}, common_deps=[_LAUNCHER])
+    assert kernels.check(tmp_path) == [f"common/hip/base: {only}"]
+    # nor a component of another operator
+    make_component(tmp_path, "hip/base")
+    make_component(tmp_path, "grouped_gemm/_common/rows", common_deps=[_LAUNCHER])
+    assert kernels.check(tmp_path) == [f"kernels/grouped_gemm/_common/rows: {only}"]
+
+
+def test_a_component_of_an_operator_declares_what_it_uses(tmp_path):
+    """The components under ``common/`` and the others of its operator, like a Cell; without a cycle."""
+    make_component(tmp_path, "hip/base", files={"arch.h": ""})
+    make_component(tmp_path, "gemm/_common/tiles", files={"tiles.py": ""})
+    source = (
+        "from primus_turbo.common.hip.base import buffer_ops\n"
+        "from primus_turbo.kernels.gemm._common.tiles import tiles\n"
+    )
+    files = {"launch.py": source, "launch.h": '#include "../../../../common/hip/base/arch.h"\n'}
+    make_component(tmp_path, _LAUNCHER, files=files)
+    assert kernels.check(tmp_path) == [
+        f"kernels/{_LAUNCHER}/launch.py: uses common/hip/base without declaring it in common_deps",
+        f"kernels/{_LAUNCHER}/launch.py: uses kernels/gemm/_common/tiles without declaring it in common_deps",
+        f"kernels/{_LAUNCHER}/launch.h: uses common/hip/base without declaring it in common_deps",
+    ]
+    make_component(tmp_path, _LAUNCHER, files=files, common_deps=["hip/base", "gemm/_common/tiles"])
+    assert kernels.check(tmp_path) == []
+    make_component(tmp_path, "gemm/_common/tiles", common_deps=[_LAUNCHER])
+    assert kernels.check(tmp_path) == [f"common_deps cycle: {_LAUNCHER} -> gemm/_common/tiles -> {_LAUNCHER}"]
+    make_component(tmp_path, "gemm/_common/tiles", common_deps=["gemm/_common/gone"])
+    assert kernels.check(tmp_path) == [
+        "kernels/gemm/_common/tiles: common_deps: kernels/gemm/_common/gone is not a component"
+    ]
+
+
+def test_a_build_names_a_component_of_its_operator_by_operator_common(tmp_path):
+    make_component(tmp_path, _LAUNCHER, files={"launch.h": ""})
+    make_component(tmp_path, "grouped_gemm/_common/launcher", files={"rows.h": ""})
+    native = {
+        "frameworks": ["independent"],
+        "abi": "c",
+        "entry": "libcell.so:gemm_nt",
+        "build": "hipcc -shared --offload-arch=gfx950 -I$OPERATOR_COMMON/launcher "
+        "-I${OPERATOR_COMMON}/launcher/detail src/k.cu -o $OUT/libcell.so",
+    }
+    # the one of another operator is not it, and $COMMON names those under common/ only
+    for deps in ([], ["grouped_gemm/_common/launcher"], ["launcher"]):
+        path = make_cell(tmp_path, files={"src/k.cu": ""}, common_deps=deps, **native)
+        with pytest.raises(CellError) as error:
+            kernels.load(path, tmp_path)
+        for used in ("launcher", "launcher/detail"):
+            undeclared = f"build uses $OPERATOR_COMMON/{used} without declaring the component in common_deps"
+            assert undeclared in str(error.value), deps
+    path = make_cell(tmp_path, files={"src/k.cu": ""}, common_deps=[_LAUNCHER], **native)
+    assert kernels.check(tmp_path) == []
+    variables = _build.environment(kernels.load(path, tmp_path), tmp_path / "out")
+    assert Path(variables["OPERATOR_COMMON"]) == tmp_path.resolve() / "kernels/gemm/_common"
+    assert Path(variables["COMMON"]) == tmp_path.resolve() / "common"
+    build = "hipcc -shared -I$COMMON/launcher src/k.cu -o $OUT/libcell.so"
+    path = make_cell(tmp_path, files={"src/k.cu": ""}, common_deps=[_LAUNCHER], **{**native, "build": build})
+    with pytest.raises(CellError, match=r"build uses \$COMMON/launcher without declaring the component"):
+        kernels.load(path, tmp_path)
+
+
+def test_what_the_common_directory_of_an_operator_holds(tmp_path):
+    """Components and a README: no file outside a component, no Cell."""
+    make_cell(tmp_path)
+    _write(tmp_path, "kernels/gemm/_common/README.md")
+    _write(tmp_path, "kernels/gemm/_common/notes.py")
+    _write(tmp_path, "kernels/gemm/_common/hip/loose/launch.h")
+    none = "in no component (no component.yaml beside or above it)"
+    assert kernels.check(tmp_path) == [
+        f"kernels/gemm/_common/notes.py: {none}",
+        f"kernels/gemm/_common/hip/loose/launch.h: {none}",
+    ]
+    (tmp_path / "kernels/gemm/_common/notes.py").unlink()
+    make_component(tmp_path, "gemm/_common/hip/loose")
+    assert kernels.check(tmp_path) == []
+    assert "kernels/gemm/_common/README.md" in _cell.package_files(tmp_path)
+    _write(tmp_path, "kernels/gemm/_common/hip/loose/manifest.yaml", yaml.safe_dump(MANIFEST))
+    _write(tmp_path, "kernels/gemm/_common/cell/manifest.yaml", yaml.safe_dump(MANIFEST))
+    assert kernels.check(tmp_path) == [
+        "kernels/gemm/_common/cell/manifest.yaml: in no component (no component.yaml beside or above it)",
+        "kernels/gemm/_common/hip/loose/manifest.yaml: a manifest inside a component (a Cell is "
+        "kernels/<operator>/<arch>/<cell>/)",
+    ]
+    assert kernels.discover(tmp_path) == (
+        [kernels.load(tmp_path / "kernels/gemm/gfx950/exact_4096", tmp_path)],
+        [],
+    )
+
+
+def test_the_source_hash_covers_the_components_of_the_operator(tmp_path):
+    """A Cell is of the bytes of the components it names, those of its operator and what they are built from."""
+    files = {"tiles.py": "A = 1\n"}
+    make_component(tmp_path, "hip/base", files={"arch.h": "int a;\n"})
+    ours = make_component(tmp_path, _LAUNCHER, files=files, common_deps=["hip/base"])
+    theirs = make_component(tmp_path, "grouped_gemm/_common/launcher", files=files)
+    path = make_cell(tmp_path, common_deps=[_LAUNCHER])
+    plain = make_cell(tmp_path, "gemm/gfx950/plain")
+    before, without = _build.source_hash(path), _build.source_hash(plain)
+    assert before == _build.source_hash(path, tmp_path)
+    (theirs / "tiles.py").write_text("A = 2\n")
+    assert _build.source_hash(path) == before
+    (ours / "tiles.py").write_text("A = 2\n")
+    direct = _build.source_hash(path)
+    assert direct != before
+    (tmp_path / "common/hip/base/arch.h").write_text("int b;\n")  # used through the operator's component
+    assert _build.source_hash(path) not in (before, direct)
+    assert _build.source_hash(plain) == without
+    assert kernels.check(tmp_path) == []
+
+
+def test_the_package_builds_and_ships_the_components_of_an_operator(tmp_path):
+    """Their compile units are of the package's kernels library and their headers are included by file name, like
+    those under ``common/``; their directories are no packages, so every file is listed, the modules too."""
+    files = {"launch.cu": "", "launch.h": "", "tiles.py": ""}
+    built = {"sources": ["launch.cu"], "option": "ck"}
+    make_component(tmp_path, _LAUNCHER, files=files, **built)
+    make_component(tmp_path, "hip/base", files={"arch.h": ""})
+    units = [
+        (f.relative_to(tmp_path).as_posix(), owner, option)
+        for f, owner, option in _cell.native_units(tmp_path)
+    ]
+    assert units == [(f"kernels/{_LAUNCHER}/launch.cu", f"kernels/{_LAUNCHER}", "ck")]
+    assert [d.relative_to(tmp_path).as_posix() for d in _cell.native_include_dirs(tmp_path)] == [
+        "common/hip/base",
+        f"kernels/{_LAUNCHER}",
+    ]
+    listed = _cell.package_files(tmp_path)
+    assert {f"kernels/{_LAUNCHER}/{name}" for name in (*files, "buffer_ops.py", "component.yaml")} <= set(
+        listed
+    )
+    assert "common/hip/base/arch.h" in listed and "common/hip/base/buffer_ops.py" not in listed
+    assert kernels.check(tmp_path) == []
 
 
 def test_recorded_results_are_json_lines(tmp_path):
@@ -2187,13 +2391,15 @@ def test_packaging_covers_every_file_of_the_cells_and_components():
             skip = "__pycache__" in path.parts or _build.PREBUILT in path.parts or not path.is_file()
             if not skip and not _cell._generated_by_hipify(path) and path not in covered:
                 missing.append(path.relative_to(root).as_posix())
-    # an operator directory holds its README and its Cells: nothing there is a module find_packages installs
+    # an operator directory holds its README, its Cells and its components: nothing there is a module find_packages
+    # installs
     operators = [p for p in root.glob("kernels/*") if p.is_dir() and p.name != "__pycache__"]
     assert not [p for d in operators for p in d.iterdir() if p.is_file() and p.name != "README.md"]
     for component in _cell.component_paths():
-        for path in (root / "common" / component).rglob("*"):
-            # a component is a package: find_packages installs its modules
-            packaged = path.suffix == ".py" or _cell._generated_by_hipify(path)
+        shared = component.split("/")[1:2] != ["_common"]
+        for path in (root / ("common" if shared else "kernels") / component).rglob("*"):
+            # a component under common/ is a package: find_packages installs its modules
+            packaged = (shared and path.suffix == ".py") or _cell._generated_by_hipify(path)
             if path.is_file() and "__pycache__" not in path.parts and not packaged and path not in covered:
                 missing.append(path.relative_to(root).as_posix())
     assert missing == [], missing

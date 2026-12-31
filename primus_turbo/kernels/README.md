@@ -17,6 +17,8 @@ kernels/<operator>/<arch>/<cell>/   # <arch>: a gfx ID, or "generic" for source 
   tests/                            # its own tests
   benchmark/                        # the shapes and baselines it is timed on
   results.jsonl                     # recorded runs, appended by --record
+kernels/<operator>/_common/<path>/  # what implements this operator and several of its Cells are built from
+  component.yaml                    # a component, as in common/: owner, description, common_deps, sources
 ```
 
 - The path `<operator>/<arch>/<cell>` is the **kernel ID**. It is never renamed or reused.
@@ -27,10 +29,11 @@ kernels/<operator>/<arch>/<cell>/   # <arch>: a gfx ID, or "generic" for source 
 ## Rules
 
 1. **Independence.** `src/` uses its own files, the components it declares in `common_deps` and external libraries;
-   never another Cell.
+   never another Cell, and never a component of another operator.
 2. **Copy, don't share.** Algorithm code (tiles, loops, pipelines, tuning) stays in each Cell; a copy records its
-   origin in `parent` or `provenance`. Stable low-level primitives go to [`common/`](../common/README.md), in a PR of
-   their own.
+   origin in `parent` or `provenance`. What several kernels are built from unchanged is a
+   [component](../common/README.md), in a PR of its own: in the operator's `_common/` when it implements that operator
+   (`gemm/_common/ck`, by that name in `common_deps`), in `common/` when it is of no operator (`hip/base`).
 3. **A fixed contract.** A Cell implements one contract. A different contract, algorithm or technology is a new Cell.
    Claims may widen with the tests; they do not narrow.
 4. **Honest claims.** Claim what the tests cover. A Cell refuses every other call; it never computes a wrong result

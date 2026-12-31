@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The tile configuration of the component hip/ck_grouped_gemm a shape runs, by name
+"""The tile configuration of the component grouped_gemm/_common/ck a shape runs, by name
 (ck_grouped_gemm_kernel_instance_factory.cu): by rule, on the divisibility of n. Plain data and arithmetic."""
 
 # Per architecture: the tiles for an n that is a multiple of 256, of 128, and for any other n.

@@ -256,6 +256,17 @@ def test_a_missing_component_reads_false(package):
     assert not any(capabilities.features("gfx1250").values())
 
 
+def test_a_missing_component_of_the_operator_reads_false(package):
+    """A Cell names a component of its operator by its path under kernels/: ``<operator>/_common/<path>``."""
+    cell = _the_cell(package, "gemm", "gemm", "bf16")
+    _edit(cell, common_deps=[*cell.common_deps, "gemm/_common/blocks"])
+    assert capabilities.features("gfx1250") == _only_missing(BF16)
+    component = package / "kernels/gemm/_common/blocks/component.yaml"
+    component.parent.mkdir(parents=True)
+    component.write_text(yaml.safe_dump({"owner": "turbo-core", "description": "blocks"}))
+    assert all(capabilities.features("gfx1250").values())
+
+
 @pytest.mark.parametrize("feature, contract", _EACH)
 def test_another_cell_of_the_contract_needs_no_registration(package, feature, contract):
     """A Cell is found by its own manifest: one with another name, in the place of today's or beside

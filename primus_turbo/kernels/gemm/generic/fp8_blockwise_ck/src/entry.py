@@ -14,7 +14,7 @@ import torch
 
 _TRANS = {"NT": (False, True), "NN": (False, False), "TN": (True, False)}
 _FP8 = {torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz}
-# The tile configuration of the component hip/ck_gemm (ck_gemm_kernel_instance_factory.cu) per architecture: one
+# The tile configuration of the component gemm/_common/ck (ck_gemm_kernel_instance_factory.cu) per architecture: one
 # for every shape.
 _TILE = {"gfx942": "128x128x128_32x32x32_2x2x1", "gfx950": "128x128x128_16x16x128_1x4x1"}
 
