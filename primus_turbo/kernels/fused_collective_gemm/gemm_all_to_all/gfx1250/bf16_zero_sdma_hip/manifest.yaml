@@ -29,7 +29,7 @@ entry:
   run: libzero_collective_gemm.so:zero_symbol
 build: bash src/build.sh
 supports: src/supports.py:supports
-common_deps: [hip/base, hip/sdma, hip/sdma_poster]
+common_deps: [hip/base, hip/sdma, hip/sdma_poster, fused_collective_gemm/_common/hip/zero_gemm]
 owner: turbo-core
 tests: [tests/test_gemm_all_to_all.py]
 benchmarks: [benchmark/bench.py]
@@ -38,20 +38,16 @@ description: >-
   once a row chunk's tiles have bumped its counter, a POLL_REGMEM-held SDMA push moves the chunk into
   the receiver's bank and the receiver's own engines copy it into out (gfx950: two copies, the second
   local, on engines that are no link's); no CU and no host copies. The SDMA layer is common/hip/sdma and
-  hip/sdma_poster; production's collective GEMM kernels and host code are copies in this Cell, built into a
-  library of its own with a C entry; it needs the HipKittens headers of the 3rdparty/hipkittens submodule and
-  the KFD thunk (libhsakmt.a) of the ROCm SDK. NOT validated: written for gfx1250, which was unreachable when
-  it was migrated (and communication is never tested there in this round); the shapes are those of its gfx950
-  sibling, it compiles for gfx1250, it has not run.
+  hip/sdma_poster, the GEMM kernels _common/hip/zero_gemm of this group; production's host code is a copy in
+  this Cell, built into a library of its own with a C entry; it needs the HipKittens headers of the
+  3rdparty/hipkittens submodule and the KFD thunk (libhsakmt.a) of the ROCm SDK. NOT validated: written for
+  gfx1250, which was unreachable when it was migrated (and communication is never tested there in this
+  round); the shapes are those of its gfx950 sibling, it compiles for gfx1250, it has not run.
 provenance:
   kind: migrated
   upstream: Primus-Turbo
   upstream_revision: cacd0a7acca691bbe9420fab5de78ea1bf6e4fcf
   upstream_paths:
-    - csrc/kernels/zero/collective_gemm
-    - csrc/kernels/zero/gemm
-    - csrc/include/primus_turbo/zero_collective_gemm.h
-    - csrc/include/primus_turbo/zero_gemm.h
     - csrc/pytorch/zero_collective
     - csrc/pytorch/zero_collective_gemm
     - primus_turbo/pytorch/kernels/zero/plan.py
@@ -63,17 +59,11 @@ provenance:
     - primus_turbo/pytorch/ops/zero_collective_gemm.py
     - primus_turbo/pytorch/ops/zero_gemm.py
   changes: >-
-    the SDMA layer and the poster are the components hip/sdma and hip/sdma_poster; the other native code
-    unchanged under src/zero/ (include paths only; the other architecture's directories, the plain GEMM's
-    unit and the DeepEP queue header left out); the pybind layer replaced by a C layer (src/c_api.cu) with
+    the SDMA layer, the poster and the GEMM kernels are the components hip/sdma, hip/sdma_poster and
+    fused_collective_gemm/_common/hip/zero_gemm; the pybind layer replaced by a C layer (src/c_api.cu) with
     the same checks and deferred / paired posts, bound with ctypes (src/native.py); the host code copied with
     its module-level caches of a workspace, a pusher and the checked plans per group moved into the explicit
     context (src/context.py), SymmetricMemory without its Triton barrier and workspace cache; the op is
     production's zero_gemm_a2a without the benchmark-only parts and the in-op weight gradient, its asserts
     raised as ValueError, and the checks of a call made before anything is enqueued (src/device.py).
   license: MIT
-  license_file: LICENSE
-  acknowledgement: >-
-    src/zero/gemm/*/mainloop.cuh and tile_config.cuh are adapted from HipKittens
-    (https://github.com/HazyResearch/HipKittens at aa66af163255c742201f6c2b1dfc81b6cb9b09eb),
-    Copyright (c) 2024 HazyResearch, MIT

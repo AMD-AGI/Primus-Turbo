@@ -143,7 +143,7 @@ def _components(cell_dir, root):
 def _component_files(component, root):
     """``(headers and modules, compile units)`` of a component. The units (``sources`` in its manifest) are
     built into the package's own library; a Cell gets one only when it names it."""
-    directory = root / _cell.COMMON / component
+    directory = _cell.component_dir(component, root)
     try:
         named = _cell.unit_files(directory, _cell.load_component(component, root).get("sources") or [])
     except _cell.CellError:
@@ -173,7 +173,7 @@ def source_hash(cell_dir, root=None):
     units = {}
 
     def name(path):
-        return f"{_cell.COMMON}/{path.relative_to(root / _cell.COMMON).as_posix()}"
+        return path.relative_to(root).as_posix()
 
     for component in _components(cell_dir, root):
         files, compiled = _component_files(component, root)
@@ -328,7 +328,8 @@ def available(cell):
 
 def environment(cell, out):
     """The variables a build command sees besides the caller's: ``OUT`` (where to write),
-    ``COMMON`` (the components), ``CELL``, ``HIPCC``, ``ROCM_HOME``, ``ARCH_FLAGS``
+    ``COMMON`` (the components), ``GROUP_COMMON`` (those of the Cell's group, if it is in one), ``CELL``, ``HIPCC``,
+    ``ROCM_HOME``, ``ARCH_FLAGS``
     (``--offload-arch=...`` for each architecture of the Cell) and ``THIRD_PARTY`` (the
     ``3rdparty`` directory of the source checkout)."""
     env = dict(os.environ)  # envs: allow (a build command sees the caller's environment)
@@ -339,6 +340,8 @@ def environment(cell, out):
         THIRD_PARTY=str(cell.root.parent / "3rdparty"),
         ARCH_FLAGS=" ".join(f"--offload-arch={arch}" for arch in cell.archs),
     )
+    if cell.group:
+        env["GROUP_COMMON"] = str(cell.root / _cell.KERNELS / cell.group / _cell.GROUP_COMMON)
     if hipcc():
         env["HIPCC"] = hipcc()
     if rocm_home():
