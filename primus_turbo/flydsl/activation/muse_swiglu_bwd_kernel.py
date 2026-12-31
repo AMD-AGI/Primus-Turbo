@@ -83,9 +83,7 @@ def _make_swiglu_bwd(inter, threads):
 def _launch_swiglu_bwd(
     X, G, DX, rows: fx.Int32, inter: fx.Constexpr[int], threads: fx.Constexpr[int], stream: fx.Stream
 ):
-    _make_swiglu_bwd(inter, threads)(X, G, DX).launch(
-        grid=(rows, 1, 1), block=(threads, 1, 1), stream=stream
-    )
+    _make_swiglu_bwd(inter, threads)(X, G, DX).launch(grid=(rows, 1, 1), block=(threads, 1, 1), stream=stream)
 
 
 def muse_swiglu_bwd(x, g, threads=None):

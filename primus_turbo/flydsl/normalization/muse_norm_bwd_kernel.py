@@ -76,9 +76,7 @@ def muse_norm_bwd_supported(x: torch.Tensor) -> bool:
     h = x.shape[-1]
     rows = x.numel() // max(h, 1)
     return (
-        h % (lanes * max(_WAVES[lanes]) * VEC) == 0
-        and rows % CENTERED_ROWS == 0
-        and rows % GATED_ROWS == 0
+        h % (lanes * max(_WAVES[lanes]) * VEC) == 0 and rows % CENTERED_ROWS == 0 and rows % GATED_ROWS == 0
     )
 
 
