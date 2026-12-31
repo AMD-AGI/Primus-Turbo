@@ -252,6 +252,10 @@ class FP4GemmMXFunction(torch.autograd.Function):
     ):
         supported_mxfp4_backend, reason = check_mxfp4_support()
         assert supported_mxfp4_backend, reason
+        if defer is not None and is_gfx1250():
+            raise ValueError(
+                "gemm_fp4: wgrad_sink is not supported on gfx1250 (not validated for a deferred weight gradient)"
+            )
         ctx.defer = defer
 
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
@@ -466,7 +470,8 @@ def gemm_fp4(
             the task's ``compute()`` runs the same dW call later and the caller hands the result to ``b``.
             ``b`` must be a leaf ``Parameter`` (``ValueError`` otherwise, also for a ``QuantizedTensor`` /
             ``QuantizedTensorPair`` weight and with ``fuse_bgrad_accum_pattern``). The call runs outside
-            ``torch.compile`` (a graph break). Defaults to None: the ordinary autograd path, unchanged.
+            ``torch.compile`` (a graph break). On gfx1250 a sink is refused (``ValueError``: a deferred weight
+            gradient is not validated there). Defaults to None: the ordinary autograd path, unchanged.
 
     Returns:
         torch.Tensor: Output matrix with shape (M, N)

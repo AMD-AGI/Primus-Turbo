@@ -488,6 +488,75 @@ def test_weight_used_three_times(case_name, grad_mode):
     assert _same_bits(w_i.grad, w_d.grad)
 
 
+@pytest.mark.parametrize("grad_mode", ["fresh", "fp32_accum"])
+@pytest.mark.parametrize("case_name", ["bf16", "mxfp8", "tensorwise"])
+def test_f_b_interleave_then_weight_steps(case_name, grad_mode):
+    """The order of a pipeline stage with two microbatches: F0 B0 F1 B1, then W0 W1. Forward 1 and backward 1 run while
+    task 0 holds its operands, and each W feeds the weight's accumulator on its own, so the weight is accumulated once
+    per microbatch as on the immediate path. Both dW tasks, dX and the final ``.grad`` equal the immediate path."""
+    case = CASES[case_name]
+    case.skip_unless_supported()
+    gen = make_generator(37)
+    m, k, n = 256, 512, 384
+    xs = [randn((m, k), torch.bfloat16, gen) for _ in range(2)]
+    gs = [randn((m, n), torch.bfloat16, gen) for _ in range(2)]
+    w0 = randn((n, k), torch.bfloat16, gen, scale=0.05)
+
+    def stage(sink):
+        w, hooks = _param(w0, grad_mode, _prior(grad_mode, w0))
+        a = [x.clone().requires_grad_(True) for x in xs]
+        out0 = case.call(a[0], w, sink)  # F0
+        out0.backward(gs[0])  # B0
+        poison_workspaces(0x5A)  # whatever the next microbatch leaves in the scratch buffers
+        out1 = case.call(a[1], w, sink)  # F1
+        out1.backward(gs[1])  # B1
+        return w, a, hooks
+
+    w_i, a_i, h_i = stage(None)
+    sink = ListSink()
+    w_d, a_d, h_d = stage(sink)
+    assert len(sink.tasks) == 2 and len(h_d) == 0
+    assert (w_d.grad is None) == (grad_mode == "fresh")  # backward made no weight gradient
+    t0, t1 = sink.take()
+    poison_allocator(0x7E)
+    poison_workspaces(0x7E)
+    run_tasks([t0])  # W0
+    assert len(h_d) == 1
+    run_tasks([t1])  # W1
+    torch.cuda.synchronize()
+    assert len(h_i) == len(h_d) == 2
+    for x, y in zip(a_i, a_d):
+        assert _same_bits(x.grad, y.grad)
+    assert _same_bits(w_i.grad, w_d.grad)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("m, k, n", [(31, 512, 384), (257, 1024, 512)])
+def test_dense_sink_with_a_weight_stored_k_by_n(m, k, n, dtype):
+    """``gemm(a, w, trans_b=False)`` takes the weight as (K, N), the other layout of the dense op, and defers its dW
+    the same way: output, dX and the weight gradient equal the immediate path bit for bit."""
+    gen = make_generator(1000 + m + n)
+    a0 = randn((m, k), dtype, gen)
+    w0 = randn((k, n), dtype, gen, scale=0.05)
+    g = randn((m, n), dtype, gen)
+
+    def run(sink):
+        w = torch.nn.Parameter(w0.clone())
+        a = a0.clone().requires_grad_(True)
+        out = gemm(a, w, trans_b=False, **({} if sink is None else {"wgrad_sink": sink}))
+        out.backward(g)
+        return out.detach(), a.grad, w
+
+    i_out, i_dx, w_i = run(None)
+    sink = ListSink()
+    d_out, d_dx, w_d = run(sink)
+    assert len(sink.tasks) == 1 and w_d.grad is None and sink.tasks[0].params == (w_d,)
+    run_tasks(sink.tasks)
+    torch.cuda.synchronize()
+    assert w_d.grad.shape == (k, n)
+    assert _same_bits(i_out, d_out) and _same_bits(i_dx, d_dx) and _same_bits(w_i.grad, w_d.grad)
+
+
 # ---------------------------------------------------------------------------
 # T-7: threads and streams
 # ---------------------------------------------------------------------------
@@ -670,3 +739,26 @@ def test_bf16_default_path_stays_in_one_graph():
     explanation = torch._dynamo.explain(lambda a, w: CASES["bf16"].call_plain(a, w))(a, w)
     assert explanation.graph_count == 1, explanation.break_reasons
     assert explanation.graph_break_count == 0, explanation.break_reasons
+
+
+@pytest.mark.parametrize("case_name", ["mxfp8", "mxfp4"])
+def test_gfx1250_dense_mx_ops_refuse_a_sink(case_name, monkeypatch):
+    """On gfx1250 the MX GEMMs read their own operand layout (``gemm_fp4`` has not been run there with a deferred dW
+    either): a sink is refused in the forward, before anything is quantized, as the grouped ops do. Run here on
+    gfx950 with the arch query (and for MXFP8 the recipe lookup) replaced."""
+    import importlib
+
+    case = CASES[case_name]
+    case.skip_unless_supported()
+    mod = importlib.import_module(
+        "primus_turbo.pytorch.ops." + ("gemm_fp8" if case_name == "mxfp8" else "gemm_fp4")
+    )
+    monkeypatch.setattr(mod, "is_gfx1250", lambda: True)
+    if case_name == "mxfp8":
+        monkeypatch.setattr(mod, "mx1250_recipes", lambda *a, **kw: ("a", "a_t", "w"))
+    a0, w0, _ = make_inputs(256, 512, 384, torch.bfloat16, seed=17)
+    w = torch.nn.Parameter(w0.clone())
+    sink = ListSink()
+    with pytest.raises(ValueError, match="gfx1250"):
+        case.call(a0.clone().requires_grad_(True), w, sink)
+    assert sink.tasks == [] and w.grad is None

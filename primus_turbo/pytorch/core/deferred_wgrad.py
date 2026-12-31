@@ -16,6 +16,7 @@ This module is pure Python and torch: it imports no extension, so a framework ca
 
 import contextlib
 import threading
+import warnings
 from typing import Any, Callable, Optional, Protocol, Tuple, Union, runtime_checkable
 
 import torch
@@ -90,14 +91,23 @@ class WgradTask:
     def compute(self) -> Tuple[torch.Tensor, ...]:
         """The weight gradient of every parameter, one tensor each. Callable on any thread.
 
-        Raises if the task was released, or if an operand was written in place since the backward. It runs on the
-        device the backward ran on, whatever device the calling thread has current (a new thread starts on device 0).
-        When the calling thread's current stream on that device is not the one the backward ran on, it waits for
-        that stream first. The gradients come back without autograd history (``fn`` runs with grad mode off), as the
-        immediate path's do.
+        Raises if the task was released, or if an operand was written in place since the backward. It also raises,
+        and leaves the task unused, while a CUDA graph is being captured on the stream it would run on: the dW GEMM
+        would be recorded into the graph, and the operands are not graph-owned. It runs on the device the backward ran
+        on, whatever device the calling thread has current (a new thread starts on device 0). When the calling
+        thread's current stream on that device is not the one the backward ran on, it waits for that stream first. The
+        gradients come back without autograd history (``fn`` runs with grad mode off), as the immediate path's do.
         """
+        if self._stream is not None:
+            with torch.cuda.device(self._stream.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        f"deferred wgrad task {self.label!r}: compute() cannot run while a CUDA graph is being "
+                        "captured"
+                    )
         with self._lock:
-            operands, fn = self._operands, self._fn
+            # one read of everything the task holds: release() clears all of it under this lock
+            operands, fn, params = self._operands, self._fn, self.params
             if self._computed and operands is not None:
                 raise RuntimeError(f"deferred wgrad task {self.label!r}: compute() was already called")
             self._computed = True
@@ -129,9 +139,9 @@ class WgradTask:
             with torch.no_grad():
                 out = fn(*operands)
         out = (out,) if isinstance(out, torch.Tensor) else tuple(out)
-        if len(out) != len(self.params):
+        if len(out) != len(params):
             raise RuntimeError(
-                f"deferred wgrad task {self.label!r} produced {len(out)} gradients for {len(self.params)} params"
+                f"deferred wgrad task {self.label!r} produced {len(out)} gradients for {len(params)} params"
             )
         return out
 
@@ -141,6 +151,21 @@ class WgradTask:
             self._operands = None
             self._fn = None
             self.params = ()
+
+    def __del__(self) -> None:
+        # A task dropped before it ran loses a weight gradient without any error: the parameter just trains without
+        # it. ``release()`` is the explicit way to discard one. ``getattr`` and the guard: ``__init__`` may not have
+        # finished, and the warning machinery may be gone at interpreter exit.
+        try:
+            if not getattr(self, "_computed", True) and getattr(self, "_operands", None) is not None:
+                warnings.warn(
+                    f"deferred wgrad task {getattr(self, 'label', '')!r} was dropped without compute() or release(): "
+                    "its weight gradient was never computed",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        except Exception:  # noqa: BLE001  (a destructor must not raise)
+            pass
 
     def __repr__(self) -> str:
         return f"WgradTask({self.label!r}, nbytes={self.nbytes}, released={self.released})"

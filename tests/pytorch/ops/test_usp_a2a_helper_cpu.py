@@ -17,6 +17,7 @@ import torch
 
 from primus_turbo.pytorch.ops.attention.usp.attention_a2a_helper import (
     AttentionCPA2AHelper,
+    check_usp_causal_lengths,
     check_usp_fp8_seqlens,
     check_usp_qkv_shapes,
     get_attention_cp_a2a_helper,
@@ -182,6 +183,19 @@ def test_fp8_seqlen_check_rejects_unaligned(s_q, s_kv, bad):
         check_usp_fp8_seqlens(s_q, s_kv, 64)
 
 
+@pytest.mark.parametrize("causal,s_q,s_kv", [(True, 64, 64), (True, 1024, 2048), (False, 2048, 1024)])
+def test_causal_length_check_accepts(causal, s_q, s_kv):
+    check_usp_causal_lengths(causal, s_q, s_kv, "flash_attn_usp")
+
+
+@pytest.mark.parametrize("s_q,s_kv", [(2048, 1024), (65, 64)])
+def test_causal_length_check_rejects_q_longer_than_kv(s_q, s_kv):
+    with pytest.raises(
+        ValueError, match=rf"flash_attn_usp: causal attention with q longer than kv .* q={s_q} kv={s_kv}"
+    ):
+        check_usp_causal_lengths(True, s_q, s_kv, "flash_attn_usp")
+
+
 class _Group:
     """Stands in for a Ulysses group of 2 ranks; any communication on it would fail."""
 
@@ -202,6 +216,24 @@ def test_fp8_usp_func_rejects_unaligned_global_length_before_communication():
         q, k, v = _qkv(b=1, s_q=1020, s_kv=1056, h_q=4, h_kv=4)
         with pytest.raises(ValueError, match="global q sequence length 2040"):
             pt.ops.flash_attn_fp8_usp_func(q, k, v, ulysses_group=_Group())
+    finally:
+        if owns_group:
+            dist.destroy_process_group()
+
+
+def test_fp8_usp_func_rejects_causal_q_longer_than_kv_before_communication():
+    import torch.distributed as dist
+
+    import primus_turbo.pytorch as pt
+
+    owns_group = not dist.is_initialized()
+    if owns_group:
+        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    try:
+        # local q 128 x 2 ranks = 256 global, kv 64 x 2 = 128: both aligned to the FP8 block, q longer than kv
+        q, k, v = _qkv(b=1, s_q=128, s_kv=64, h_q=4, h_kv=4)
+        with pytest.raises(ValueError, match="causal attention with q longer than kv"):
+            pt.ops.flash_attn_fp8_usp_func(q, k, v, causal=True, ulysses_group=_Group())
     finally:
         if owns_group:
             dist.destroy_process_group()

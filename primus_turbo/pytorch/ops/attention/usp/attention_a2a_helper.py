@@ -39,6 +39,20 @@ def check_usp_qkv_shapes(q, k, v, ulysses_group):
         raise ValueError(f"flash_attn_usp: q heads {q.shape[2]} not a multiple of kv heads {k.shape[2]}")
 
 
+def check_usp_causal_lengths(causal, s, s_kv, who):
+    """Refuse causal attention whose global q is longer than its global kv, before any communication.
+
+    The causal mask is aligned to the bottom right, so the first ``s - s_kv`` query rows would have no key at all and
+    their output would be undefined (the kernels leave them unspecified). ``s`` and ``s_kv`` are the global lengths
+    (the local lengths times the Ulysses size).
+    """
+    if causal and s > s_kv:
+        raise ValueError(
+            f"{who}: causal attention with q longer than kv is not supported (the first {s - s_kv} query rows "
+            f"would have no key), got global q={s} kv={s_kv}"
+        )
+
+
 def check_usp_fp8_seqlens(s, s_kv, block_size):
     """Validate the global q / kv sequence lengths of the FP8 Ulysses path.
 
