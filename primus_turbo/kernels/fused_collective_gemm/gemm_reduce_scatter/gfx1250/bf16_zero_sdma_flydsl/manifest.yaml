@@ -33,7 +33,10 @@ description: >-
   Production's FlyDSL backend of the Zero* collective GEMMs on gfx1250: the FlyDSL gemm_rs_sdma GEMM
   launch with the collective's copies posted by the GPU on the SDMA engines through the Zero* pusher
   (main runs it over the HIP backend's workspace, so the two may be mixed on a group; here each Cell
-  has its own context). NOT validated: gfx1250 was unreachable when it was migrated (and
+  has its own context). A chunked pipeline: a small kernel on the caller's stream, before the GEMM, posts the
+  copies into user-mode SDMA queues, each behind a POLL_REGMEM that holds it until the GEMM's tiles have
+  counted the row chunk complete.
+  NOT validated: gfx1250 was unreachable when it was migrated (and
   communication is not tested there in this round); the shapes are those of
   gemm_reduce_scatter/gfx1250/bf16_nt_sdma_flydsl, whose kernel files it copies; its library compiles for gfx1250,
   the FlyDSL launch compiles at its first call, neither has run.

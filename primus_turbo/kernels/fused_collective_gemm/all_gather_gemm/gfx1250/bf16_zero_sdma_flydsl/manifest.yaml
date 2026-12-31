@@ -33,7 +33,15 @@ description: >-
   Production's FlyDSL backend of the Zero* collective GEMMs on gfx1250: the FlyDSL ag_gemm_sdma GEMM
   launch with the collective's copies posted by the GPU on the SDMA engines through the Zero* pusher
   (main runs it over the HIP backend's workspace, so the two may be mixed on a group; here each Cell
-  has its own context). NOT validated: gfx1250 was unreachable when it was migrated (and
+  has its own context). A chunked pipeline: a small kernel on the caller's stream, before the GEMM, writes the
+  packets into user-mode SDMA queues and rings their doorbells: per piece and peer a COPY_LINEAR, then a FENCE
+  that writes the epoch into the peer's flag. No CU and no host moves the data.
+  One launch, one output tile per workgroup: the tiles of the own rows run first and read `a` directly; the
+  tiles of the peers' rows follow in the order the pieces are expected, each spinning until the flag of its
+  piece reaches the call's epoch, then reading the rows from this rank's bank. So the GEMM starts before the
+  all-gather ends, and a tile waits for one piece only.
+  A join kernel after the GEMM waits until this rank's copies are done.
+  NOT validated: gfx1250 was unreachable when it was migrated (and
   communication is not tested there in this round); the shapes are those of
   all_gather_gemm/gfx1250/bf16_nt_sdma_flydsl, whose kernel files it copies; its library compiles for gfx1250,
   the FlyDSL launch compiles at its first call, neither has run.
