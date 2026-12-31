@@ -27,6 +27,7 @@ from primus_turbo.flydsl.deep_ep.common import SYS_STORE, _uniform_i64
 from primus_turbo.flydsl.deep_ep.intranode_v2_kernel import (
     TDM_REDO_MAX,
     TDM_REDO_TICKS,
+    _tdm_load,
     _tdm_load_checked,
     _tdm_pass_done,
     _tdm_store,
@@ -143,18 +144,26 @@ def same_rank_order(expert_ids, topk_position, num_experts_per_rank):
 
 
 @ASTRewriter.transform
-def _tdm_send_row(row_lds, src_addr, dst_addr, num_bytes: int):
+def _tdm_send_row(row_lds, src_addr, dst_addr, num_bytes: int, row2=None):
     """One row from ``src_addr`` to a peer's ``dst_addr`` through the warp's LDS row buffer ``row_lds`` with TDM, a
     load then a system-scope store, both done on return. A queue eviction can drop queued TDM ops, so a pass that
     took long enough to have been evicted moves the row again (DeepEP's ``TDM_REDO_TICKS``): nobody reads the row
-    before its expert's flag, so moving it twice is harmless."""
+    before its expert's flag, so moving it twice is harmless. ``row2`` = ``(lds, src, dst, num_bytes)``: a second row
+    (an MXFP8 token's scale row) moved in the same passes."""
     moved = fx.Int32(0)
     passes = fx.Int32(0)
     while moved == fx.Int32(0):
         start = read_clock()
         tdm_ops.tensor_wait(0)
-        _tdm_load_checked(row_lds, src_addr, num_bytes, False, False)
+        if const_expr(row2 is None):
+            _tdm_load_checked(row_lds, src_addr, num_bytes, False, False)
+        else:
+            _tdm_load(row_lds, src_addr, num_bytes)
+            _tdm_load(row2[0], row2[1], row2[3])
+            tdm_ops.tensor_wait(0)
         _tdm_store(row_lds, dst_addr, num_bytes, cache_policy=SYS_STORE)
+        if const_expr(row2 is not None):
+            _tdm_store(row2[0], row2[2], row2[3], cache_policy=SYS_STORE)
         tdm_ops.tensor_wait(0)
         passes = passes + fx.Int32(1)
         moved = _tdm_pass_done(start, passes, TDM_REDO_TICKS, TDM_REDO_MAX, True)
@@ -217,12 +226,14 @@ def dispatch_bf16_tile(
     scale_res: Optional[ArithValue] = None,
     input_ptr: Optional[ArithValue] = None,
     row_lds: Optional[ArithValue] = None,
+    scale_ptr: Optional[ArithValue] = None,
 ):
     """Push this block's chunk of every expert's task to one dst rank, in ascending expert order.
 
     With ``row_lds`` (the LDS address of one ``hidden_bytes`` row buffer per warp) and ``input_ptr`` (the input's
     address), the token rows move with TDM (:func:`_tdm_send_row`) instead of a warp copy: on gfx1250 a CU copy
-    to a peer GPU is much slower.
+    to a peer GPU is much slower. With ``scale_ptr`` (MXFP8, the scale rows' address) a token's scale row rides the same
+    TDM passes, after its row in the wave's buffer (``hidden_size + hidden_size / 32`` bytes a wave).
 
     ``experts_per_publish`` experts share one store retire + barrier before their flags go out (in
     ascending order, so the single-flag wait still holds); it must divide ``num_experts_per_rank``.
@@ -261,8 +272,10 @@ def dispatch_bf16_tile(
     chunk_index = block_index // fx.Int32(num_ranks)
     unit_lanes = WAVE if tdm else _WARP
     warp_id = chunk_index * fx.Int32(num_warps) + thread_index // fx.Int32(unit_lanes)
+    tdm_scales = tdm and mx and scale_ptr is not None
+    row_buf_bytes = hidden_bytes + (scale_i32 * 4 if const_expr(tdm_scales) else 0)
     warp_row_lds = (
-        _readfirstlane_i32(row_lds + (thread_index // fx.Int32(unit_lanes)) * fx.Int32(hidden_bytes))
+        _readfirstlane_i32(row_lds + (thread_index // fx.Int32(unit_lanes)) * fx.Int32(row_buf_bytes))
         if const_expr(tdm)
         else None
     )
@@ -294,6 +307,18 @@ def dispatch_bf16_tile(
                 )
                 # dst = peer dispatch_token_buffer row of this recv token, src = local input
                 if const_expr(tdm):
+                    scale_row = None
+                    if const_expr(tdm_scales):
+                        scale_row = (
+                            warp_row_lds + fx.Int32(hidden_bytes),
+                            _uniform_i64(scale_ptr + cast(token_idx, fx.T.i64) * fx.Int64(scale_i32 * 4)),
+                            _uniform_i64(
+                                scale_buffer_address
+                                + cast(fx.Int32(recv_token_base) + token_idx, fx.T.i64)
+                                * fx.Int64(scale_i32 * 4)
+                            ),
+                            scale_i32 * 4,
+                        )
                     _tdm_send_row(
                         warp_row_lds,
                         _uniform_i64(input_ptr + cast(token_idx, fx.T.i64) * fx.Int64(hidden_bytes)),
@@ -302,6 +327,7 @@ def dispatch_bf16_tile(
                             + cast(fx.Int32(recv_token_base) + token_idx, fx.T.i64) * fx.Int64(hidden_bytes)
                         ),
                         hidden_bytes,
+                        scale_row,
                     )
                 else:
                     copy_warp(
@@ -313,7 +339,7 @@ def dispatch_bf16_tile(
                         load_cache_modifier=CPOL_DEVICE_STREAM,  # read data produced by the same agent
                         store_cache_modifier=CPOL_SYSTEM_STREAM,
                     )
-                if const_expr(mx):
+                if const_expr(mx and not tdm_scales):
                     copy_warp(
                         scale_buffer_address,
                         scale_res,
