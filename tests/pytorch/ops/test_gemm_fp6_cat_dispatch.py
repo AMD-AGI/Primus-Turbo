@@ -642,6 +642,22 @@ def test_two_gemm_epilogue_chunks_tile_the_rows_in_whole_gate_periods_of_near_eq
             assert len(chunks) == fewest, (m, batch, n)
 
 
+@pytest.mark.parametrize("m", [3, 10], ids=["below_one_period", "not_whole_periods"])
+def test_two_gemm_epilogue_refuses_rows_that_are_not_whole_gate_periods(monkeypatch, m):
+    """A row count that is not whole gate periods raises before anything is written, also below one period (where
+    the chunk loop would otherwise run zero times and leave ``out`` and ``h`` untouched)."""
+    n, batch = 8, 4
+    nan = lambda *s: torch.full(s, float("nan")).bfloat16()  # noqa: E731
+    results = [nan(m, n), nan(m, n)]
+    monkeypatch.setattr(cat, "gemm_fp6_impl", lambda *a, **kw: results.pop(0))
+    out, h = nan(m, n), nan(m, n)
+    with pytest.raises(ValueError, match="not a multiple of the gate rows"):
+        cat._two_gemms(
+            *(None,) * 8, nan(n), nan(m, n), nan(batch, n), out, h, 0, 0, "aiter", BackendType.FLYDSL
+        )
+    assert out.isnan().all() and h.isnan().all()  # nothing was written
+
+
 class _LargestFp32(TorchDispatchMode):
     """The element count of the largest fp32 tensor that any op under it returns."""
 

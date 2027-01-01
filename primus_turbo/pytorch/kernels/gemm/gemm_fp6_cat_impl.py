@@ -176,11 +176,14 @@ _EPILOGUE_CHUNK_ELEMS = 1 << 24
 def _epilogue_chunks(m: int, batch: int, n: int):
     """The ``(r0, r1)`` row ranges the torch epilogue of an ``[m, n]`` output works on: whole gate periods (``batch``
     rows), the fewest chunks that keep each within ``_EPILOGUE_CHUNK_ELEMS`` (one period may exceed it), and of equal
-    size to within one period, so that the last one is never a sliver."""
+    size to within one period, so that the last one is never a sliver. ``m`` must be whole gate periods: a generator
+    raises at its first step, so the error comes before anything is written."""
+    if m % batch:
+        raise ValueError(f"M ({m}) is not a multiple of the gate rows ({batch})")
     periods = m // batch
     chunks = -(-periods // max(1, _EPILOGUE_CHUNK_ELEMS // max(n, 1) // batch))
     for i in range(chunks):
-        yield i * periods // chunks * batch, m if i + 1 == chunks else (i + 1) * periods // chunks * batch
+        yield i * periods // chunks * batch, (i + 1) * periods // chunks * batch
 
 
 def _two_gemms(
