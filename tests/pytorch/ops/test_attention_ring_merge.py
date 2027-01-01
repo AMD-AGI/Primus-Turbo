@@ -292,8 +292,9 @@ SPECIAL = {
 @pytest.mark.parametrize("device", DEVICES)
 def test_rows_with_an_infinite_or_nan_lse_merge_as_the_mathematics_says(device):
     """A fully masked running row or block (lse of -inf) adds nothing: the merged lse is the other one, and ``out``
-    becomes the other block's. +inf and NaN rows give what the formula gives in fp32, NaN included. The finite row is
-    held to fp64. (A row where both lse are -inf has no defined ``out``: NaN.)"""
+    is the other one's too (a block of -inf keeps the running row, a running row of -inf takes the block's ``out``). +inf
+    and NaN rows give what the formula gives in fp32, NaN included. The finite row is held to fp64. (A row where both lse
+    are -inf has no defined ``out``: it keeps the one it held.)"""
     cases = list(SPECIAL)
     n = len(cases)
     out, _ = make_state(1, n, 1, 64, device=device)
@@ -302,6 +303,10 @@ def test_rows_with_an_infinite_or_nan_lse_merge_as_the_mathematics_says(device):
     bl = torch.tensor([c[1] for c in cases], device=device).reshape(1, 1, n)
     w = torch.sigmoid(bl.transpose(-2, -1).unsqueeze(-1) - lse)
     want_out = out - w * (out - bo.float())
+    block_lse_col = bl.transpose(-2, -1).unsqueeze(-1)
+    want_out = torch.where(
+        block_lse_col == -INF, out, torch.where(lse == -INF, bo.float(), want_out)
+    )  # the formula gives NaN or rounds where one lse is -inf
     got_out, got_lse = out.clone(), lse.clone()
     update_out_and_lse(got_out, got_lse, bo, bl)
 
@@ -337,6 +342,49 @@ def test_a_row_without_keys_in_the_first_block_stays_finite_through_later_merges
     )
     assert torch.allclose(out[:, :1].double().cpu(), want_o, atol=1e-6)
     assert torch.allclose(lse[:, :1].double().cpu(), want_l, rtol=1e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("masked_out", [0.0, NAN])
+def test_two_masked_blocks_in_a_row_leave_a_row_that_the_next_block_with_keys_fills(device, masked_out):
+    """Row 0 has no key in the first two blocks (lse of -inf in both). The merge of the second block has no defined
+    ``out`` for it: the row keeps the one it held (``masked_out``, what the attention kernel wrote for a row without keys
+    in the first block; the second block writes another value) and its lse of -inf. The third block, the first with keys,
+    then gives its ``out`` and lse exactly: no NaN is left in the row, as it was when the formula's NaN weight fed the
+    next merge."""
+    shape = (1, 6, 2, 16)
+    bo0, bl0 = make_block(*shape, torch.bfloat16, seed=21, device=device)
+    bo1, bl1 = make_block(*shape, torch.bfloat16, seed=22, device=device)
+    bo2, bl2 = make_block(*shape, torch.bfloat16, seed=23, device=device)
+    for k, (bo, bl) in enumerate(((bo0, bl0), (bo1, bl1))):
+        bo[:, 0] = masked_out + k  # position 0 of every head: the two blocks write different values
+        bl[..., 0] = -INF
+    out, lse = update_out_and_lse(None, None, bo0, bl0)
+    held = torch.nan_to_num(out[:, 0], nan=7.0).clone()  # NaN compares unequal: a stand-in
+    update_out_and_lse(out, lse, bo1, bl1)
+    assert torch.equal(
+        torch.nan_to_num(out[:, 0], nan=7.0), held
+    )  # the second masked block left the row as it was
+    assert bool((lse[:, 0] == -INF).all())  # the lse of a row without keys stays -inf
+    assert bool(out[:, 1:].isfinite().all()) and bool(lse[:, 1:].isfinite().all())
+    update_out_and_lse(out, lse, bo2, bl2)
+    assert bool(out.isfinite().all()) and bool(lse.isfinite().all())
+    assert torch.equal(out[:, 0], bo2[:, 0].float()) and torch.equal(lse[:, 0, :, 0], bl2[..., 0])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_masked_block_after_a_finite_one_adds_nothing_whatever_its_out_holds(device):
+    """A block whose lse is -inf has no keys: its ``out`` is ignored, so a NaN there does not reach the running row."""
+    shape = (1, 6, 2, 16)
+    bo0, bl0 = make_block(*shape, torch.bfloat16, seed=31, device=device)
+    bo1, bl1 = make_block(*shape, torch.bfloat16, seed=32, device=device)
+    bo1[:, 0] = NAN
+    bl1[..., 0] = -INF
+    out, lse = update_out_and_lse(None, None, bo0, bl0)
+    want_o, want_l = out[:, 0].clone(), lse[:, 0].clone()
+    update_out_and_lse(out, lse, bo1, bl1)
+    assert torch.equal(out[:, 0], want_o) and torch.equal(lse[:, 0], want_l)
+    assert bool(out.isfinite().all()) and bool(lse.isfinite().all())
 
 
 @cuda
