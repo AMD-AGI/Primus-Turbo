@@ -533,7 +533,12 @@ def test_the_activations_bias_is_taken_and_the_whole_width_one_is_not(host):
 def test_the_aiter_layout_has_no_joined_gradient_pack_and_says_so_before_any_pack(monkeypatch):
     kernels = _install(monkeypatch, plan=joined_tests._plan("aiter", "aiter", "aiter"))
     l = Leaves(requires_grad=False)
-    with pytest.raises(ValueError, match=r"not available for this config and shape.*tilescale layouts"):
+    # the error names the setting that plans the tilescale layouts, as mlp_proj_fp6 w_2=None does
+    with pytest.raises(
+        ValueError,
+        match=r"not available for this config and shape.*tilescale layouts.*"
+        r"default_backend=BackendType\.FLYDSL_HYBRID and pin no other backend",
+    ):
         LIN.linear_act_fp6(l.x, l.w, l.b1, CONFIG, act_features=F)
     assert kernels.log == []
 
@@ -650,6 +655,44 @@ def test_bgrad_into_main_grad_false_returns_the_biass_gradient_as_usual(host):
     out = block(l, lin=dict(bgrad_into_main_grad=False, **MEGATRON), **MEGATRON)
     out.backward(torch.randn(M, H).to(BF16))
     assert l.b1.grad is not None and not hasattr(l.b1, "grad_added_to_main_grad")
+
+
+@pytest.mark.parametrize(
+    "producer, consumer", [(False, True), (True, False)], ids=["colsum_consumer", "colsum_producer"]
+)
+def test_the_consumer_of_a_pending_activation_takes_triton_colsum_from_the_producer(
+    host, monkeypatch, producer, consumer
+):
+    """``mlp_proj_fp6`` accepts ``triton_colsum`` on a pending activation and does not forward it: the activation's bias gradient is the
+    producer's, so the producer's setting finishes it (the docstring of ``mlp_proj_fp6`` says so)."""
+    seen = []
+    finish = a6w6set.fc1_bias_grad
+
+    def spy(partials, out_dtype, triton_colsum):
+        seen.append(triton_colsum)
+        return finish(partials, out_dtype, False)  # the Triton kernel needs a GPU
+
+    monkeypatch.setattr(a6w6set, "fc1_bias_grad", spy)
+    l = Leaves()
+    block(l, lin=dict(triton_colsum=producer), triton_colsum=consumer).backward(torch.randn(M, H).to(BF16))
+    assert seen == [producer]
+
+
+def test_the_consumer_of_a_pending_activation_takes_bgrad_into_main_grad_from_the_producer(host):
+    """The consumer's ``bgrad_into_main_grad`` is checked and not forwarded: ``b1`` is the producer's, and the producer's setting
+    (here the default, ``True``) sends its gradient to ``b1.main_grad``."""
+    l = Leaves()
+    flat, views = _with_main_grads(l)  # NaN-filled: a store replaces it, a skipped store leaves it
+    fresh_ownership()
+    out = block(
+        l,
+        lin=dict(wgrad_overwrite=(True, True), **MEGATRON),
+        wgrad_overwrite=(False, False, True, False),
+        bgrad_into_main_grad=False,
+        **MEGATRON,
+    )
+    out.backward(torch.randn(M, H).to(BF16))
+    assert bool((views[1] == 0.0).all()) and l.b1.grad_added_to_main_grad  # the stub's column sums are zeros
 
 
 def test_the_segment_form_is_refused_with_and_without_the_pattern_before_any_work_and_nothing_stays_claimed(

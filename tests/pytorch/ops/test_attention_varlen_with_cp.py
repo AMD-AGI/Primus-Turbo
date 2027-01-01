@@ -12,6 +12,7 @@ import os
 import tempfile
 from typing import List
 
+import pytest
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
@@ -172,3 +173,32 @@ class AttentionVarlenWithCPTestCase(MultiProcessTestCase):
         assert compute_snr(dq_ref_local, q_local.grad) > 15, "query_grad_snr too low"
         assert compute_snr(dk_ref_local, k_local.grad) > 15, "key_grad_snr too low"
         assert compute_snr(dv_ref_local, v_local.grad) > 15, "value_grad_snr too low"
+
+    @skip_if_lt_x_gpu(2)
+    def test_attention_varlen_with_cp_causal_q_longer_than_kv_is_refused(self):
+        self._init_process()
+        device = self.device
+        ulysses_group = dist.group.WORLD
+        cp = self.world_size
+        hq = hkv = 2 * cp
+        hd = 64
+        # Two sequences of 256 tokens: q is 192 + 64 and kv is 64 + 192, equal totals. Sequence 0 has q longer than kv.
+        cu_q = make_cu_seqlens([192, 64], device)
+        cu_k = make_cu_seqlens([64, 192], device)
+        total = 256
+        t_local = total // cp
+        q, k, v = (torch.randn(t_local, h, hd, device=device, dtype=torch.bfloat16) for h in (hq, hkv, hkv))
+
+        def call(causal, cu_k_):
+            return pt.ops.flash_attn_varlen_usp_func(
+                q, k, v, cu_q, cu_k_, 192, 192, causal=causal, ulysses_group=ulysses_group, ring_group=None
+            )
+
+        # every rank refuses before any all-to-all, so no rank is left waiting in a collective
+        with pytest.raises(ValueError, match="causal attention with q longer than kv .*sequence 0 has q=192"):
+            call(True, cu_k)
+        # the same lengths without a causal mask, and causal with equal lengths, still run (and the group is intact)
+        assert torch.isfinite(call(False, cu_k)).all()
+        assert torch.isfinite(call(True, cu_q)).all()
+        dist.barrier()
+        dist.destroy_process_group()

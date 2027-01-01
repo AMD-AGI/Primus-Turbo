@@ -1135,7 +1135,9 @@ def mlp_proj_fp6(
             the pair layouts and the shape fits, in two launches otherwise.
         triton_colsum: finish fc1's bias gradient with one Triton column sum of the packer's partials instead of
             ``.sum(0).to(bf16)`` (two eager kernels); the same fp32 sums in another order. The A6W4 branch accepts it
-            and changes nothing: its dGELU pack already finishes the bias gradient.
+            and changes nothing: its dGELU pack already finishes the bias gradient. With a pending activation of the A6W6
+            ``linear_act_fp6`` it is accepted and not forwarded: that bias gradient is the producer's, and the
+            producer's ``triton_colsum`` decides.
         fuse_bgrad_accum_pattern: ``"megatron"`` sends the gradients of ``w1``, ``w_o``, ``w_2`` and ``b1`` (each that
             requires one) to their ``main_grad`` (each must carry ``main_grad`` and ``grad_added_to_main_grad``) and
             returns a placeholder for it; see the module docstring and ``mlp_fp6`` for the accumulate and the overwrite
@@ -1150,7 +1152,9 @@ def mlp_proj_fp6(
         bgrad_into_main_grad: only with ``fuse_bgrad_accum_pattern="megatron"`` (``False`` is refused without it).
             ``True`` (the default) sends ``b1``'s gradient to ``b1.main_grad`` with the weights'. ``False`` returns it
             through autograd as ``b1``'s normal bf16 ``.grad``, for the framework's hook to add (``b1`` then needs no
-            ``main_grad`` and no ``grad_added_to_main_grad``).
+            ``main_grad`` and no ``grad_added_to_main_grad``). With a pending activation of the A6W6 ``linear_act_fp6``
+            it is checked against ``wgrad_overwrite`` as above and not forwarded: ``b1`` is the producer's, and the
+            producer's ``bgrad_into_main_grad`` decides where its gradient goes.
 
     Every option after ``config`` is keyword-only. M, K, F, H and Ko must each be a multiple of 256: each is an output
     dimension of one of the GEMMs. The A6W4 recipe needs M and H multiples of 256 and K, F and Ko multiples of 1024,

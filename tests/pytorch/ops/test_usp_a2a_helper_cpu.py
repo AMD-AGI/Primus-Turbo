@@ -20,6 +20,7 @@ from primus_turbo.pytorch.ops.attention.usp.attention_a2a_helper import (
     check_usp_causal_lengths,
     check_usp_fp8_seqlens,
     check_usp_qkv_shapes,
+    check_usp_varlen_lengths,
     get_attention_cp_a2a_helper,
 )
 
@@ -204,21 +205,12 @@ class _Group:
 
 
 def test_fp8_usp_func_rejects_unaligned_global_length_before_communication():
-    import torch.distributed as dist
-
     import primus_turbo.pytorch as pt
 
-    owns_group = not dist.is_initialized()
-    if owns_group:  # the ring group (None = default world) only needs a size of 1
-        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
-    try:
-        # local 1020 tokens x 2 ranks = 2040 global (not a multiple of 64); kv 1056 x 2 = 2112 (aligned)
-        q, k, v = _qkv(b=1, s_q=1020, s_kv=1056, h_q=4, h_kv=4)
-        with pytest.raises(ValueError, match="global q sequence length 2040"):
-            pt.ops.flash_attn_fp8_usp_func(q, k, v, ulysses_group=_Group())
-    finally:
-        if owns_group:
-            dist.destroy_process_group()
+    # local 1020 tokens x 2 ranks = 2040 global (not a multiple of 64); kv 1056 x 2 = 2112 (aligned)
+    q, k, v = _qkv(b=1, s_q=1020, s_kv=1056, h_q=4, h_kv=4)
+    with pytest.raises(ValueError, match="global q sequence length 2040"):
+        pt.ops.flash_attn_fp8_usp_func(q, k, v, ulysses_group=_Group())
 
 
 def test_fp8_usp_func_rejects_causal_q_longer_than_kv_before_communication():
@@ -237,3 +229,90 @@ def test_fp8_usp_func_rejects_causal_q_longer_than_kv_before_communication():
     finally:
         if owns_group:
             dist.destroy_process_group()
+
+
+def _cu(*lens):
+    return torch.tensor([0, *lens], dtype=torch.int32).cumsum(0).to(torch.int32)
+
+
+def _thd(t_q, t_k=None, t_v=None, h=4, d=8):
+    t_k = t_q if t_k is None else t_k
+    t_v = t_q if t_v is None else t_v
+    return torch.zeros(t_q, h, d), torch.zeros(t_k, h, d), torch.zeros(t_v, h, d)
+
+
+@pytest.mark.parametrize(
+    "causal,lens_q,lens_k",
+    [
+        (True, (64, 64), (64, 64)),  # equal lengths
+        (True, (32, 96), (64, 96)),  # q shorter than kv in one sequence, equal in the other
+        (False, (96, 32), (32, 96)),  # q longer than kv is fine without a causal mask
+        (True, (0, 64), (16, 64)),  # an empty q sequence
+    ],
+)
+def test_varlen_length_check_accepts(causal, lens_q, lens_k):
+    check_usp_varlen_lengths(*_thd(sum(lens_q)), causal, _cu(*lens_q), _cu(*lens_k), "flash_attn_varlen_usp")
+
+
+def test_varlen_length_check_does_not_read_the_lengths_of_one_tensor():
+    """Self-attention passes one tensor for both: equal by construction, so nothing is read on the host."""
+
+    class Sentinel:
+        def numel(self):
+            raise AssertionError("the lengths of a shared cu_seqlens must not be read")
+
+        def __getitem__(self, _):
+            raise AssertionError("the lengths of a shared cu_seqlens must not be read")
+
+    cu = Sentinel()
+    check_usp_varlen_lengths(*_thd(64), True, cu, cu, "flash_attn_varlen_usp")
+
+
+@pytest.mark.parametrize(
+    "lens_q,lens_k,first,count", [((192, 64), (64, 64), 0, 1), ((64, 96, 64), (64, 32, 16), 1, 2)]
+)
+def test_varlen_length_check_rejects_causal_q_longer_than_kv(lens_q, lens_k, first, count):
+    match = (
+        rf"flash_attn_varlen_usp: causal attention with q longer than kv .*sequence {first} has "
+        rf"q={lens_q[first]} and kv={lens_k[first]}.*first {lens_q[first] - lens_k[first]} query rows.*"
+        rf"{count} of {len(lens_q)} sequences"
+    )
+    with pytest.raises(ValueError, match=match):
+        check_usp_varlen_lengths(
+            *_thd(sum(lens_q)), True, _cu(*lens_q), _cu(*lens_k), "flash_attn_varlen_usp"
+        )
+
+
+def test_varlen_length_check_rejects_different_numbers_of_sequences():
+    with pytest.raises(ValueError, match="same number of sequences, got 2 and 3"):
+        check_usp_varlen_lengths(*_thd(64), False, _cu(32, 32), _cu(32, 16, 16), "flash_attn_varlen_usp")
+
+
+@pytest.mark.parametrize("t_k,t_v", [(36, 32), (28, 32), (32, 36)])
+def test_varlen_length_check_rejects_qkv_with_different_token_counts(t_k, t_v):
+    with pytest.raises(ValueError, match=rf"same number of local tokens, got 32, {t_k} and {t_v}"):
+        cu = _cu(64)
+        check_usp_varlen_lengths(*_thd(32, t_k, t_v), False, cu, cu, "flash_attn_varlen_usp")
+
+
+def _varlen_usp(q, k, v, cu_q, cu_k, **kwargs):
+    import primus_turbo.pytorch as pt
+
+    # ring_group=None is no ring: the varlen function asks no process group about it
+    return pt.ops.flash_attn_varlen_usp_func(q, k, v, cu_q, cu_k, 192, 192, ulysses_group=_Group(), **kwargs)
+
+
+def test_varlen_usp_func_rejects_causal_q_longer_than_kv_before_communication():
+    # global 256 tokens (128 local x 2 ranks): sequence 0 has q=192 and kv=64
+    q, k, v = (x.to(torch.bfloat16) for x in _thd(128))
+    with pytest.raises(
+        ValueError, match="causal attention with q longer than kv .*sequence 0 has q=192 and kv=64"
+    ):
+        _varlen_usp(q, k, v, _cu(192, 64), _cu(64, 192), causal=True)
+
+
+def test_varlen_usp_func_rejects_qkv_with_different_token_counts_before_communication():
+    q, k, v = (x.to(torch.bfloat16) for x in _thd(128, 136))
+    cu = _cu(128, 128)
+    with pytest.raises(ValueError, match="same number of local tokens, got 128, 136 and 128"):
+        _varlen_usp(q, k, v, cu, cu)

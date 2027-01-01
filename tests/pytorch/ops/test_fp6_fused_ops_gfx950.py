@@ -58,12 +58,18 @@ bound of today's composition (the head as its own ``gemm_fp6``, the activation a
 """
 
 import dataclasses
+import functools
 import importlib
 from collections import Counter
 from typing import Callable, Dict, Optional, Tuple
 
 import pytest
 import torch
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    checkpoint,
+    create_selective_checkpoint_contexts,
+)
 
 import primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl as t3_impl
 from primus_turbo.pytorch.core.backend import BackendType
@@ -122,7 +128,9 @@ BIAS_GRAD_BOUND = 2.0**-8
 # differs by the split op's bf16 roundings of its two halves and of their sum against the joined op's one: three roundings of
 # at most 2^-9 each against one, 2^-7 is twice the expected 2^-8-ish and far below a misplaced K block (order 1). The
 # gradients' GEMMs contract H or M with the same operands and differ at most by the tile order of another N (an fp32
-# accumulation order, an ulp of a bf16 element now and then, and a flip of an MXFP4 code downstream of it).
+# accumulation order, an ulp of a bf16 element now and then, and a flip of an MXFP4 code downstream of it). The fused first
+# linear's weight gradient is measured bitwise the separate linears' on the rows of ``SPLIT_FIRST_ROWS`` (a wgrad GEMM over
+# N = NQ + F against NQ and F), pinned by ``test_the_weight_gradient_rows_are_bitwise_the_separate_linears``.
 JOINED_OUT_BOUND = 2.0**-7
 JOINED_GRAD_BOUND = 2.0**-6
 
@@ -1492,6 +1500,82 @@ def test_the_kernels_the_op_runs(row_and_driver, monkeypatch):
     )
 
 
+# ── the A6W6 first linear under activation checkpointing and across a graph break ────────────────────────────────
+# (the A6W4 counterparts run on the host in test_linear_act_fp6.py). The pending activation of the A6W6 recipe carries the
+# activation's bias as an inner tensor, so a recompute and a graph boundary both have to rebuild it and send its gradient back.
+
+A6W6_BLOCK_ROWS = (
+    Row("a6w6", "linear_act_mlp_proj", (4096, 1024, 3072, 2048, 1024, 1024), bias=True, cfg="hybrid"),
+    Row("a6w6", "linear_act_mlp_proj", (4096, 1024, 3072, 2048, 1024, 1024), bias=True, cfg="recipe"),
+)
+
+
+@pytest.fixture(params=A6W6_BLOCK_ROWS, ids=lambda row: row.id)
+def a6w6_block(request):
+    """``(row, driver, leaves, g, eager)``: one small A6W6 block, the leaves, and the eager run every variant is held to."""
+    row, driver = request.param, LinearActMlpProjA6W6
+    driver.check_row(row)
+    leaves, g = driver.inputs(row)
+    return row, driver, leaves, g, run(driver.op(row), leaves, g)
+
+
+def test_a6w6_activation_checkpointing_recomputes_the_block_and_changes_no_bit(a6w6_block, monkeypatch):
+    row, driver, leaves, g, want = a6w6_block
+    block = driver.op(row)
+    counts = driver.counter(monkeypatch, row)
+    got = run(lambda *t: checkpoint(block, *t, use_reentrant=False), leaves, g)
+    assert_same(driver, row, got, want, row.id + " checkpointed vs eager")
+    # the producer's GEMM over all N and the consumer's over Ko + F each ran twice: the forward, and again in the backward
+    assert counts["gemm_over_n"] == 2 and counts["gemm_joined"] == 2, dict(counts)
+
+
+def test_a6w6_selective_checkpointing_can_keep_the_producers_output(a6w6_block, monkeypatch):
+    row, driver, leaves, g, want = a6w6_block
+    block = driver.op(row)
+    producer = torch.ops.primus_turbo.linear_act_fp6_a6w6_fwd_impl.default
+
+    def policy(ctx, op, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if op == producer else CheckpointPolicy.PREFER_RECOMPUTE
+
+    counts = driver.counter(monkeypatch, row)
+    got = run(
+        lambda *t: checkpoint(
+            block,
+            *t,
+            use_reentrant=False,
+            context_fn=functools.partial(create_selective_checkpoint_contexts, policy),
+        ),
+        leaves,
+        g,
+    )
+    assert_same(driver, row, got, want, row.id + " selective checkpoint vs eager")
+    # the producer's GEMM ran once (its output kept), the consumer's twice (recomputed)
+    assert counts["gemm_over_n"] == 1 and counts["gemm_joined"] == 2, dict(counts)
+
+
+def test_a6w6_compiled_graph_break_between_producer_and_consumer_equals_eager_bitwise(a6w6_block):
+    from torch._dynamo.utils import counters
+
+    row, driver, leaves, g, want = a6w6_block
+    cfg = A6W6_CONFIGS[row.cfg]
+    f, ko = row.shape[3], row.shape[4]
+
+    def broken(x, w, b_m, w_o):
+        head, act = OPS["linear_act_fp6"].linear_act_fp6(x, w, b_m, cfg, act_features=f)
+        torch._dynamo.graph_break()
+        o = attention_standin(head, ko)
+        return OPS["mlp_proj_fp6"].mlp_proj_fp6(act, None, None, o, w_o, None, None, cfg)
+
+    torch._dynamo.reset()
+    try:
+        counters.clear()
+        got = run(torch.compile(broken, fullgraph=False), leaves, g)
+        assert sum(counters["graph_break"].values()) >= 1
+    finally:
+        torch._dynamo.reset()
+    assert_same(driver, row, got, want, row.id + " compiled with a graph break vs eager")
+
+
 def test_the_several_segment_form_is_refused_before_any_work():
     """The op takes ONE ``[N, K]`` weight: a tuple of segments is a ``TypeError`` naming that, and nothing is claimed in
     ``grad_ownership``."""
@@ -1540,9 +1624,9 @@ SPLIT_FIRST_ROWS = tuple(
 def test_the_fused_first_linear_is_finite_and_within_a_bound_of_todays_composition(row):
     """The one A6W6 option of this op that changes numerics: the first linear's two dgrads (the head's and the activation's, each
     rounded to bf16, then added) as ONE dgrad over N. Every output and gradient is finite and within the bound of today's composition
-    on the same operands (the head as its own ``gemm_fp6``, the rest the unsplit ``mlp_proj_fp6``); the forward, the weight
-    gradients and the bias gradient are the same blocks and the same contractions, so those sit far inside the bound (bounds and
-    reasons at ``JOINED_OUT_BOUND``)."""
+    on the same operands (the head as its own ``gemm_fp6``, the rest the unsplit ``mlp_proj_fp6``); the forward and the weight
+    gradients are pinned bitwise by their own tests below, and the bias gradient is the same blocks and the same contractions, so
+    it sits far inside the bound (bounds and reasons at ``JOINED_OUT_BOUND``)."""
     driver = driver_of(row)
     driver.check_row(row)
     leaves, g = driver.inputs(row)
@@ -1559,6 +1643,54 @@ def test_the_fused_first_linear_is_finite_and_within_a_bound_of_todays_compositi
         assert rel_l2(a, b) <= bound, (
             f"{row.id}: {name} rel L2 {rel_l2(a, b):.3e} against today's composition (bound {bound:.1e})"
         )
+
+
+@pytest.mark.parametrize("row", SPLIT_FIRST_ROWS, ids=lambda row: row.id)
+def test_the_head_and_the_pre_activation_are_bitwise_the_separate_linears(row):
+    """The forward of ``linear_act_fp6`` (A6W6) is today's two linears, to the bit: one GEMM over all of N whose rows are the rows of the
+    separate GEMMs (``x @ w[:NQ].T`` for the head, ``x @ w[NQ:].T`` for the pre-activation), over the same packs of ``x`` and of the
+    weight's blocks. The module docstring of ``linear_act_fp6_a6w6_impl`` and Primus's ``fused_linear1`` say so; this pins it.
+
+    The forward runs under ``torch.no_grad()``, so ``x`` is packed by the row-only pack; training packs it with the row half of
+    ``quantize_mxfp6_dual``. The claim carries over to training because that half is pinned equal to the row pack by
+    ``test_quantization_fp6.py::test_mxfp6_dual_matches_single_direction_packs`` and
+    ``test_quantization_fp6_fp4_directions.py::test_mixed_dual_writes_each_direction_as_alone``. A bias and the head-gradient
+    layout play no part in a no-grad forward, so the rows of ``SPLIT_FIRST_ROWS`` are two distinct cases here: the Flux shape
+    on the recipe config and the small shape on the hybrid config."""
+    driver = driver_of(row)
+    driver.check_row(row)
+    (x, w, b_m, _), _ = driver.inputs(row)
+    cfg = A6W6_CONFIGS[row.cfg]
+    nq, f = row.shape[2], row.shape[3]
+    with torch.no_grad():
+        head, act = OPS["linear_act_fp6"].linear_act_fp6(x, w, b_m, cfg, act_features=f)
+        want_head = OPS["gemm_fp6"].gemm_fp6(x, w[:nq], False, True, None, cfg)
+        want_pre = OPS["gemm_fp6"].gemm_fp6(x, w[nq:], False, True, None, cfg)
+    assert head.shape == want_head.shape and torch.equal(head, want_head), f"{row.id}: head"
+    assert act.pre_view().shape == want_pre.shape and torch.equal(act.pre_view(), want_pre), (
+        f"{row.id}: pre-activation"
+    )
+
+
+@pytest.mark.parametrize("row", SPLIT_FIRST_ROWS, ids=lambda row: row.id)
+def test_the_weight_gradient_rows_are_bitwise_the_separate_linears(row):
+    """The weight gradient of ``linear_act_fp6`` (A6W6) is today's two weight gradients, to the bit: its first ``NQ`` rows are
+    the weight gradient of the head's own ``gemm_fp6``, the other ``F`` rows the weight gradient of the unsplit ``mlp_proj_fp6``
+    (``driver.split_run``, whose full-size gradient of ``w`` is the two slices'). The wgrad GEMM contracts ``M`` at ``N = NQ + F``
+    against ``NQ`` and ``F`` there, over the same packs of the gradient and of ``x``, and each output row is one dot product over
+    ``M`` in the same blocks; on the rows of ``SPLIT_FIRST_ROWS`` the accumulation order does not depend on the ``N`` of the GEMM,
+    and this pins it (another shape could pick another tile or split). Primus's ``fused_linear1`` says so."""
+    driver = driver_of(row)
+    driver.check_row(row)
+    leaves, g = driver.inputs(row)
+    got = run_row(driver, row, driver.op(row), leaves, g)
+    split = driver.split_run(row, leaves, g)
+    i = driver.names.index("grad_w")
+    nq = row.shape[2]
+    grad_w, want = got[i], split[i]
+    assert grad_w.shape == want.shape and grad_w.dtype == want.dtype, f"{row.id}: grad_w shape or dtype"
+    assert torch.equal(grad_w[:nq], want[:nq]), f"{row.id}: head rows of the weight gradient"
+    assert torch.equal(grad_w[nq:], want[nq:]), f"{row.id}: activation rows of the weight gradient"
 
 
 # the rows that say which GEMMs they run

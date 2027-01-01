@@ -568,9 +568,14 @@ def linear_act_fp6(
             recipe accepts it and changes nothing (its dGELU pack's column sums are the bias gradient), as ``mlp_fp6`` and
             ``mlp_proj_fp6`` do, so a caller can pass one setting to all of them.
 
-    M must be a multiple of 256, N and ``act_features`` of 256 and K of 1024 for the A6W4 recipe (256 for the A6W6 one, whose joined
-    gradient pack also needs tilescale layouts: ``grad_joined_pack_error``), with contiguous operands; the consumer
-    (``mlp_proj_fp6``) needs ``act_features`` and its other leg a multiple of 1024.
+    M must be a multiple of 256, N and ``act_features`` of 256 and K of 1024 for the A6W4 recipe (256 for the A6W6 one), with
+    contiguous operands; the consumer (``mlp_proj_fp6``) needs ``act_features`` and its other leg a multiple of 1024 under the
+    A6W4 recipe and of 256 under the A6W6 one.
+
+    The A6W6 recipe also needs tilescale layouts, since its joined gradient pack (``grad_joined_pack_error``) reads no other, and
+    the default config plans AITER's, which a ``ValueError`` refuses. Only the FLYDSL_HYBRID backend reads the tilescale layouts,
+    so pass a ``Float6QuantConfig`` with ``default_backend=BackendType.FLYDSL_HYBRID`` and pin no other backend
+    (``set_gemm_backend``, ``PRIMUS_TURBO_GEMM_BACKEND``).
 
     Returns:
         ``(head [M, N - act_features] bf16, act PendingActivation [M, act_features])``; ``head`` is a column view of the

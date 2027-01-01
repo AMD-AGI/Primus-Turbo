@@ -170,6 +170,13 @@ def can_store(main_grad: torch.Tensor, layout: str) -> bool:
     )
 
 
+# The tail of a joined-pack error that names the layout: which setting plans the tilescale layouts.
+_TILESCALE_REMEDY = (
+    ": only the FLYDSL_HYBRID backend reads them, so pass a Float6QuantConfig with "
+    "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend (set_gemm_backend, PRIMUS_TURBO_GEMM_BACKEND)"
+)
+
+
 def _joined_packer(roles: _Roles, m: int, w0: int, w1: int) -> Tuple[Optional[str], str]:
     """The packer of the joined operand ``[m, w0] | [m, w1]`` in the activation layouts of ``roles``: ``("pair", "")`` for the
     one-launch pair packer (``MXFP6_PAIR_LAYOUTS`` and its shape contract), ``("joined", "")`` for the joined packer (any
@@ -187,12 +194,8 @@ def joined_pack_error(layouts: str, m: int, w0: int, w1: int) -> Optional[str]:
     packer, why = _joined_packer(roles, m, w0, w1)
     if packer is not None:
         return None
-    how = (
-        ": only the FLYDSL_HYBRID backend reads them, so pass a Float6QuantConfig with "
-        "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend (set_gemm_backend, PRIMUS_TURBO_GEMM_BACKEND)"
-        if "aiter" in roles.layouts
-        else ""
-    )
+    # the operand is packed in the forward GEMM's A layout and the wgrad GEMM's A layout; the dgrad plan is not read here
+    how = _TILESCALE_REMEDY if "aiter" in (roles.a_k, roles.a_m) else ""
     return f"{why} (the joined pack needs the tilescale layouts{how}; this linear's are {roles.layouts})"
 
 
@@ -204,7 +207,9 @@ def grad_joined_pack_error(layouts: str, m: int, w0: int, w1: int) -> Optional[s
     why = mxfp6_joined_pack_error(m, w0, w1, roles.g_n, roles.g_m)
     if not why:
         return None
-    return f"{why} (the joined gradient pack needs the tilescale layouts; this linear's are {roles.layouts})"
+    # mxfp6_joined_pack_error reports a layout before a shape, so an AITER gradient layout is what ``why`` names
+    how = _TILESCALE_REMEDY if "aiter" in (roles.g_n, roles.g_m) else ""
+    return f"{why} (the joined gradient pack needs the tilescale layouts{how}; this linear's are {roles.layouts})"
 
 
 class A6W6KernelSet:

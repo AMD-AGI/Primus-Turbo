@@ -40,6 +40,7 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensorPair,
     check_quantized_tensor,
 )
+from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp4_impl import (
     grouped_gemm_fp4_impl,
     grouped_gemm_fp4_variable_k_accum_impl,
@@ -123,6 +124,10 @@ class FP4GroupedGemmMXFunc(torch.autograd.Function):
         fuse_bgrad_accum_pattern: Union[None, str] = None,
         defer: Optional[WgradDefer] = None,
     ):
+        if defer is not None and is_gfx1250():
+            raise ValueError(
+                "grouped_gemm_fp4: wgrad_sink is not supported on gfx1250 (not validated for a deferred weight gradient)"
+            )
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
 
         assert config.granularity == ScalingGranularity.MX_BLOCKWISE
@@ -387,8 +392,9 @@ def grouped_gemm_fp4(
             :class:`~primus_turbo.pytorch.core.deferred_wgrad.WgradTask` for the whole stacked ``b`` and returns
             no gradient for it; the task's ``compute()`` runs the same variable-K wgrad GEMM later and the
             caller hands the result to ``b``. ``b`` must be a leaf ``Parameter`` (not a quantized tensor or
-            pair); not combinable with ``fuse_bgrad_accum_pattern``. Defaults to None: the ordinary autograd
-            path, unchanged.
+            pair); not combinable with ``fuse_bgrad_accum_pattern``. On gfx1250 a sink is refused
+            (``ValueError``: a deferred weight gradient is not validated there). Defaults to None: the
+            ordinary autograd path, unchanged.
 
     Returns:
         Output [total_m, N].

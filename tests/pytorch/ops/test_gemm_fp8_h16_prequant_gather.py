@@ -960,7 +960,10 @@ def test_the_backward_op_reads_the_gathered_column_planes(monkeypatch, want, lay
         and xcs.data_ptr() == x_col_s.data_ptr()
     )
     assert (wd, ww) == want
-    if layout == "k_major":  # the gathered planes, read in place
+    # no data gradient: the planes are its operand, so they are not read and the call gets empty ones
+    if not want[0]:
+        assert w_col.numel() == 0 and w_col_s.numel() == 0 and w_col.dtype == w_col_s.dtype == torch.uint8
+    elif layout == "k_major":  # the gathered planes, read in place
         assert w_col.data_ptr() == g[1].data_ptr() and w_col_s.data_ptr() == g[2].data_ptr()
     else:  # the planes the regroup wrote: the full K-major planes, in buffers of their own
         assert w_col.data_ptr() != g[1].data_ptr() and w_col_s.data_ptr() != g[2].data_ptr()
@@ -968,6 +971,58 @@ def test_the_backward_op_reads_the_gathered_column_planes(monkeypatch, want, lay
     assert dgrad.shape == ((m, 512) if want[0] else (0,)) and wgrad.shape == (
         (1024, 512) if want[1] else (0,)
     )
+
+
+def _count_col_packs(monkeypatch):
+    """Every ``_col_pack`` call of a pre-quantized weight (the original still runs)."""
+    calls = []
+    original = FP8H16PrequantizedWeight._col_pack
+
+    def counted(self):
+        calls.append(self)
+        return original(self)
+
+    monkeypatch.setattr(FP8H16PrequantizedWeight, "_col_pack", counted)
+    return calls
+
+
+@pytest.mark.parametrize("layout", ["k_major", "rank_major"])
+@pytest.mark.parametrize("want", [(True, True), (True, False), (False, True)])
+def test_the_backward_op_packs_the_weights_columns_only_for_the_data_gradient(monkeypatch, want, layout):
+    """A rank-major weight regroups its column planes into new ones in every ``_col_pack``: that work is the data gradient's, and is not done (nor
+    are the planes read) when only the weight gradient is wanted."""
+    _Recorder(monkeypatch)
+    calls = _count_col_packs(monkeypatch)
+    weight, _, _ = _weight(1024, 512, 2, layout=layout)
+    m = 256
+    torch.ops.primus_turbo.gemm_mxfp4_h16_bwd_prequant_w_impl(
+        torch.zeros(m, 1024, dtype=BF16),
+        weight,
+        torch.zeros(512, m // 2, dtype=torch.uint8),
+        torch.zeros(512, m // 32, dtype=torch.uint8),
+        *want,
+    )
+    assert len(calls) == (1 if want[0] else 0)
+
+
+@pytest.mark.parametrize("layout", ["k_major", "rank_major"])
+def test_gemm_fp8_on_the_weight_packs_the_weights_columns_only_when_the_input_needs_a_gradient(
+    host_gfx950, monkeypatch, layout
+):
+    ops = _RouteOps(monkeypatch)
+    calls = _count_col_packs(monkeypatch)
+    m, n, k = 256, 1024, 512
+    for need_x, need_w in ((True, True), (True, False), (False, True)):
+        calls.clear()
+        ops.calls.clear()
+        x = torch.zeros(m, k, dtype=BF16, requires_grad=need_x)
+        weight, _, _ = _weight(n, k, 2, requires_grad=need_w, layout=layout)
+        fp8_ops.gemm_fp8(x, weight, trans_b=True, config=H16, scaling_state=_input_state()).backward(
+            torch.zeros(m, n, dtype=BF16)
+        )
+        ((_, _, _, _, _, _, want_dgrad, want_wgrad),) = ops.named("bwd")
+        assert (want_dgrad, want_wgrad) == (need_x, need_w)
+        assert len(calls) == (1 if need_x else 0), (need_x, need_w)
 
 
 def test_the_two_ops_are_registered_functionally_with_fakes():
@@ -1570,6 +1625,37 @@ def test_gpu_gemm_fp8_on_a_gathered_weight_is_the_bf16_weights_gemm_fp8_bitwise(
     out_b = fp8_ops.gemm_fp8(xb, weight, trans_b=True, config=H16, scaling_state=_input_state(device="cuda"))
     out_b.backward(gout)
     assert _equal(out_b, out_a) and _equal(xb.grad, xa.grad) and _equal(weight.grad, wa.grad)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("layout", ["k_major", "rank_major"])
+def test_gpu_an_input_without_a_gradient_gives_the_weight_gradient_unchanged_and_packs_no_columns(
+    monkeypatch, layout
+):
+    """The weight's column planes are the data gradient's operand: with an input that needs no gradient the backward does not read them (a rank-major
+    weight does not regroup them), and the output and the weight gradient are the bf16 weight's, bitwise, as with a gradient for the input."""
+    m, n, k, world = 1024, 3072, 3072, 2
+    w32 = _master(n, k, seed=4)
+    w = w32.to(BF16)
+    amax = _global_amax(w32)
+    x, gout = _operands(m, n, k, seed=7)
+    xa, wa = x.clone(), w.clone().requires_grad_()
+    out_a = fp8_ops.gemm_fp8(xa, wa, trans_b=True, config=H16, scaling_state=_full_state(device="cuda"))
+    out_a.backward(gout)
+    calls = _count_col_packs(monkeypatch)
+    weight, _ = _gather_real(w, world, amax, layout)
+    out_b = fp8_ops.gemm_fp8(
+        x.clone(), weight, trans_b=True, config=H16, scaling_state=_input_state(device="cuda")
+    )
+    out_b.backward(gout)
+    assert calls == [] and _equal(out_b, out_a) and _equal(weight.grad, wa.grad)
+    # the control: an input that needs a gradient makes the call that reads the planes
+    weight, _ = _gather_real(w, world, amax, layout)
+    xc = x.clone().requires_grad_()
+    fp8_ops.gemm_fp8(
+        xc, weight, trans_b=True, config=H16, scaling_state=_input_state(device="cuda")
+    ).backward(gout)
+    assert len(calls) == 1
 
 
 @requires_gfx950
