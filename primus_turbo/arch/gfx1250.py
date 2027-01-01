@@ -43,6 +43,8 @@ KERNELS = {
     "deep_ep.intranode": "primus_turbo.flydsl.deep_ep.intranode_v2_kernel",
     # The FlyDSL backend of the Zero AG / RS GEMMs: FlyDSL GEMM tiles over the Zero workspace and SDMA pushes
     "fused_collective_gemm.zero": "primus_turbo.flydsl.fused_collective_gemm.gfx1250",
+    # Muse Spark's soft-capped cross entropy: statistics and gradient with the soft-cap tables in LDS
+    "cross_entropy.muse_softcap": "primus_turbo.flydsl.cross_entropy.gfx1250.muse_softcap_ce_kernel",
 }
 
 # Implementation-layer modules (primus_turbo/pytorch/kernels): what the ops call on gfx1250.
@@ -53,6 +55,7 @@ IMPLS = {
     "mega_moe.bf16": "primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_impl",
     # the MegaMoE stages in MXFP8: the bf16 protocol with the MX quantizers and GEMMs in between
     "mega_moe.mxfp8": "primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_fp8_impl",
+    "cross_entropy.muse_softcap.flydsl": "primus_turbo.pytorch.kernels.cross_entropy.muse_softcap_ce_impl",
 }
 
 # Tagged paths that are not Python modules of the package: sources and build products (a file, or a
@@ -112,4 +115,8 @@ FEATURES = {
         "grouped_gemm.bf16.internals",
     ),
     "deep_ep.flydsl": ("deep_ep.intranode",),
+    "cross_entropy.flydsl.muse_softcap": (
+        "cross_entropy.muse_softcap",
+        "cross_entropy.muse_softcap.flydsl:muse_softcap_ce_supported",
+    ),
 }
