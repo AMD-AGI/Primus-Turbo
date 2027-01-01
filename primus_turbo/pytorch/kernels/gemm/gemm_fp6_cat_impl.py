@@ -129,10 +129,11 @@ def _hybrid_takes(
 
 def _epilogue_problem(bias, x, gate, out, h) -> Optional[str]:
     """Why the torch epilogue of the two-GEMM paths cannot take these arguments, or None: the checks of ``_select_cat``
-    (shapes, dtypes, no overlap of ``out``, ``h`` and ``x`` with each other, nor of ``gate`` or ``bias`` with ``out`` or
-    ``h``) plus ``M`` a multiple of the gate rows. Overlaps are refused as the kernel refuses them, ``out`` being ``x``
-    itself included: no caller updates the residual in place (they pass a fresh ``out``), and one contract is
-    easier to hold than two."""
+    (shapes, dtypes, ``h``, ``x``, ``gate`` and ``bias`` on ``out``'s device, no overlap of ``out``, ``h`` and ``x``
+    with each other, nor of ``gate`` or ``bias`` with ``out`` or ``h``) plus ``M`` a multiple of the gate rows. The
+    strides and alignment the kernel needs are not asked: the torch epilogue takes any. Overlaps are refused as the
+    kernel refuses them, ``out`` being ``x`` itself included: no caller updates the residual in place (they pass a
+    fresh ``out``), and one contract is easier to hold than two."""
     if out.dtype != torch.bfloat16 or out.ndim != 2 or h.shape != out.shape or h.dtype != out.dtype:
         return f"cat epilogue writes a 2-D bf16 out and an h of its shape, got {tuple(out.shape)} {out.dtype}"
     m, n = out.shape
@@ -144,6 +145,13 @@ def _epilogue_problem(bias, x, gate, out, h) -> Optional[str]:
         return f"cat epilogue needs M ({m}) to be a multiple of the gate rows ({gate.shape[0]})"
     if bias.dtype != torch.bfloat16 or bias.shape != (n,):
         return f"cat epilogue bias must be a bf16 [{n}], got {tuple(bias.shape)} {bias.dtype}"
+    # on another device the epilogue fails in torch after both GEMMs ran and ``h`` was written (and pointers of two
+    # devices are not comparable for the overlap checks below)
+    if any(t.device != out.device for t in (h, x, gate, bias)):
+        return (
+            "cat epilogue out, h, x, gate and bias must be on one device, got "
+            f"out {out.device}, h {h.device}, x {x.device}, gate {gate.device}, bias {bias.device}"
+        )
     # the kernel refuses these overlaps; here ``h`` is written before ``x`` / ``gate`` / ``bias`` are read
     if _overlap(out, h) or _overlap(out, x) or _overlap(h, x):
         return "cat epilogue out, h and x must not overlap (out and h are written while x is read)"

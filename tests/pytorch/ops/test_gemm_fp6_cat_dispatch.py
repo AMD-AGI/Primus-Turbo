@@ -520,6 +520,26 @@ def test_two_gemm_paths_refuse_what_the_kernel_refuses(stubs):
     assert torch.equal(ops["out"], want[1]) and torch.equal(ops["h"], want[0])
 
 
+def test_two_gemm_paths_refuse_operands_on_another_device(stubs):
+    """``x``, ``gate``, ``bias``, ``h`` and ``out`` must be on one device, as the kernel requires: on another device the
+    torch epilogue would fail after both GEMMs ran and ``h`` was written. A meta tensor stands for the other device.
+    (Strides need no check: the torch epilogue takes any.)"""
+    stubs.takes = False
+    base = _operands()
+    for name in ("x", "gate", "bias", "h", "out"):
+        ops = dict(base, **{name: torch.empty_like(base[name], device="meta")})
+        with pytest.raises(ValueError, match="No compatible backend"):
+            _run(layout="aiter", **ops)
+        assert not stubs.calls, name  # no GEMM ran
+        # the same call through the op says why (the dispatcher's own message does not)
+        with pytest.raises(ValueError, match="must be on one device"):
+            cat.gemm_fp6_cat_out_impl._init_fn(*(ops[n] for n in _CAT_ARGS), layout="aiter")
+        assert not stubs.calls, name
+    # on one device the same call is served
+    _run(layout="aiter")
+    assert [c[0] for c in stubs.calls] == ["gemm", "gemm"]
+
+
 def _emulate(values, bias, x, gate):
     """The fallback's contract from the two GEMM outputs, written per row (row r uses gate row r % batch)."""
     h32 = (values[0].float() + values[1].float()).bfloat16().float() + bias.float()
