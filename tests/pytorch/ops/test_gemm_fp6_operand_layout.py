@@ -821,6 +821,10 @@ def test_cat_supported():
     assert impl.mxfp6_cat_supported(16384, 3072, 3072, 12288, 32, ts)
     assert not impl.mxfp6_cat_supported(16384, 3072, 3072, 12288, 32, ("tilescale", "fp4"))
     assert not impl.mxfp6_cat_supported(16384, 3072, 3072, 12288, 32, ("aiter", "tilescale"))
+    # one layout per GEMM, two GEMMs: an empty plan is not "all tilescale", and neither are one or three entries
+    for wrong in ((), ("tilescale",), ("tilescale",) * 3, "tilescale"):
+        assert not impl.mxfp6_cat_supported(16384, 3072, 3072, 12288, 32, wrong)
+    assert impl.mxfp6_cat_supported(16384, 3072, 3072, 12288, 32, ["tilescale", "tilescale"])
     assert impl.mxfp6_cat_supported(8192, 3072, 3072, 12288, 32, ts)
     assert impl.mxfp6_cat_supported(32768, 3072, 3072, 12288, 64, ts)  # 64 sequences
     assert not impl.mxfp6_cat_supported(16384, 3072, 3072, 12288, 24, ts)  # gate rows not a power of two

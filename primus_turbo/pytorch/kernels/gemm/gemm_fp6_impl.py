@@ -605,7 +605,8 @@ def mxfp6_cat_supported(m: int, n: int, k: int, k2: int, batch: int, gemm_layout
     """Whether two MXFP6 GEMMs into one ``[m, n]`` output -- ``A @ B^T`` over ``k`` and ``A2 @ B2^T`` over ``k2``,
     planned on ``gemm_layouts`` (their ``mxfp6_gemm_layout``) -- should run as the two-segment GEMM with the
     gated-residual epilogue (``gemm_fp6_cat_out_impl``, the FLYDSL_HYBRID entry) for a gate table of ``batch`` rows:
-    both on the tilescale layout and the shape inside ``TILESCALE_CAT_ENVELOPE``. The envelope was chosen from
+    both on the tilescale layout (``gemm_layouts`` holds exactly those two layouts, one per GEMM: any other length
+    answers False) and the shape inside ``TILESCALE_CAT_ENVELOPE``. The envelope was chosen from
     measurements of the model shapes listed there and is the bounding box of those shapes: it is a shape rule, not a
     per-shape measurement, so a shape inside it between the listed ones was not itself measured. A GEMM is planned on
     the tilescale layout only where FLYDSL_HYBRID is the backend the dispatcher resolves for it, so a True answer means
@@ -624,7 +625,7 @@ def mxfp6_cat_supported(m: int, n: int, k: int, k2: int, batch: int, gemm_layout
     a measurement: under autotune the separate GEMMs run (their bits are the same on either layout). With a backend
     pinned, a ``default_backend`` and no autotune, the answer is the same on every rank. The settings are read here
     (plain Python, so ``torch.compile`` guards them), as ``mxfp6_gemm_layout`` reads them."""
-    if any(layout != "tilescale" for layout in gemm_layouts):
+    if len(gemm_layouts) != 2 or any(layout != "tilescale" for layout in gemm_layouts):
         return False
     choice = GlobalBackendManager.get_gemm_backend(PrecisionType.FP6)
     pinned = choice is not None and choice.backend is not None
