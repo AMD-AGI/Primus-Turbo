@@ -290,7 +290,10 @@ def test_the_joined_pack_errors_remedy_holds_only_with_autotune_off(monkeypatch)
         turn_autotune_on()
         layouts, why = error()
         assert layouts == "aiter,aiter,aiter" and why is not None
-        assert "with autotune off" in why and "only where the hybrid wins its race" in why
+        assert (
+            "with autotune off (set_auto_tune, PRIMUS_TURBO_AUTO_TUNE, an MXFP6 autotune request)" in why
+            and "only where the hybrid wins its race" in why
+        )
     GlobalBackendManager.reset()
     assert error()[1] is None  # the remedy, followed entirely, works
 

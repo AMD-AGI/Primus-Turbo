@@ -537,7 +537,7 @@ def test_the_aiter_layout_has_no_joined_gradient_pack_and_says_so_before_any_pac
     with pytest.raises(
         ValueError,
         match=r"not available for this config and shape.*tilescale layouts.*"
-        r"default_backend=BackendType\.FLYDSL_HYBRID and pin no other backend.*with autotune off",
+        r"default_backend=BackendType\.FLYDSL_HYBRID and pin no other backend.*with autotune off \(set_auto_tune, PRIMUS_TURBO_AUTO_TUNE, an MXFP6 autotune request\)",
     ):
         LIN.linear_act_fp6(l.x, l.w, l.b1, CONFIG, act_features=F)
     assert kernels.log == []

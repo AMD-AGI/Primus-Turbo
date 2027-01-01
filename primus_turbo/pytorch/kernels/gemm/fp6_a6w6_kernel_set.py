@@ -175,7 +175,7 @@ def can_store(main_grad: torch.Tensor, layout: str) -> bool:
 _TILESCALE_REMEDY = (
     ": only the FLYDSL_HYBRID backend reads them, so pass a Float6QuantConfig with "
     "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend (set_gemm_backend, PRIMUS_TURBO_GEMM_BACKEND), "
-    "with autotune off (PRIMUS_TURBO_AUTO_TUNE, an MXFP6 autotune request): under autotune the plan takes them only "
+    "with autotune off (set_auto_tune, PRIMUS_TURBO_AUTO_TUNE, an MXFP6 autotune request): under autotune the plan takes them only "
     "where the hybrid wins its race"
 )
 
