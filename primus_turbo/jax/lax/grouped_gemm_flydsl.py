@@ -182,13 +182,22 @@ def _i32_view(torch, n_elems_bf16, dev):
     return torch.zeros(max(n_elems_bf16 // 2, 2), dtype=torch.int32, device=f"cuda:{dev}")
 
 
+def _nn_group_m(N, K, GROUP_M=0):
+    """The NN kernel's GROUP_M; 0 picks the one grouped_gemm_bf16_nn_flydsl_kernel picks."""
+    return GROUP_M or (8 if K * N * 2 > 24 << 20 else 4)
+
+
+# m_tiles: the M tiles a launch covers, a multiple of GROUP_M (_upper): the kernels decode the tile
+# space in whole GROUP_M super-tiles. The scalar launch arguments (N, total_tiles, grid_x) are baked
+# into the ABI template, so a launcher stays keyed on m_tiles.
 @functools.lru_cache(maxsize=None)
-def _nt_kernel(m_upper, N, K, G, BM=256, BN=256, GROUP_M=4, num_xcd=8, xcd_band=32, cap_cu=0):
+def _nt_kernel(m_tiles, N, K, G, BM=256, BN=256, GROUP_M=4, num_xcd=8, xcd_band=32, cap_cu=0):
+    assert m_tiles % GROUP_M == 0, f"m_tiles={m_tiles} is not a multiple of GROUP_M={GROUP_M}"
     flyc, torch, KM = _flydsl()
+    total = m_tiles * ((N + BN - 1) // BN)
 
     def make_launch():
         return KM._compile_grouped_bf16_nt(
-            m_upper,
             N,
             K,
             G,
@@ -207,24 +216,26 @@ def _nt_kernel(m_upper, N, K, G, BM=256, BN=256, GROUP_M=4, num_xcd=8, xcd_band=
             _i32_view(torch, 4096, dev),
             flyc.from_torch_tensor(z(G * N * K)),
             flyc.from_torch_tensor(torch.zeros(256, N, dtype=torch.bfloat16, device=f"cuda:{dev}")),
-            z(3 * m_upper, torch.int32),
+            z(3 * m_tiles, torch.int32),
             N,
+            total,
+            KM._grid_x(total, cap_cu),
             torch.cuda.current_stream(),
         )
 
-    # args order: (A, B, C, m_tiles, N, stream) ; XLA buffers: a, b, m_tiles | out
+    # args order: (A, B, C, m_tiles, N, total_tiles, grid_x, stream) ; XLA buffers: a, b, m_tiles | out
     return _Kernel(make_launch, make_args, buf_arg_idx=[0, 1, 3, 2])
 
 
 @functools.lru_cache(maxsize=None)
-def _nn_kernel(m_upper, N, K, G, BM=256, BN=256, GROUP_M=0, num_xcd=8, xcd_band=32, cap_cu=0):
+def _nn_kernel(m_tiles, N, K, G, BM=256, BN=256, GROUP_M=0, num_xcd=8, xcd_band=32, cap_cu=0):
+    GROUP_M = _nn_group_m(N, K, GROUP_M)
+    assert m_tiles % GROUP_M == 0, f"m_tiles={m_tiles} is not a multiple of GROUP_M={GROUP_M}"
     flyc, torch, KM = _flydsl()
-    if GROUP_M == 0:
-        GROUP_M = 8 if K * N * 2 > 24 << 20 else 4
+    total = m_tiles * ((N + BN - 1) // BN)
 
     def make_launch():
         return KM._compile_grouped_bf16_nn(
-            m_upper,
             N,
             K,
             G,
@@ -243,8 +254,10 @@ def _nn_kernel(m_upper, N, K, G, BM=256, BN=256, GROUP_M=0, num_xcd=8, xcd_band=
             _i32_view(torch, 4096, dev),
             flyc.from_torch_tensor(z(G * N * K)),
             flyc.from_torch_tensor(torch.zeros(256, N, dtype=torch.bfloat16, device=f"cuda:{dev}")),
-            z(3 * m_upper, torch.int32),
+            z(3 * m_tiles, torch.int32),
             N,
+            total,
+            KM._grid_x(total, cap_cu),
             torch.cuda.current_stream(),
         )
 
@@ -312,8 +325,11 @@ def _m_tiles(group_lens, block_m, upper):
     return jnp.stack([g, start, rows], axis=1).astype(jnp.int32).reshape(-1)
 
 
-def _upper(M, block_m, G):
-    return (M + block_m - 1) // block_m + G
+def _upper(M, block_m, G, group_m=1):
+    """M tiles a launch covers: one per block_m rows plus one per group, in whole group_m super-tiles
+    (grouped_gemm_bf16_kernel.m_tile_count)."""
+    up = (M + block_m - 1) // block_m + G
+    return (up + group_m - 1) // group_m * group_m
 
 
 # Ring-of-experts EP hands the kernels a buffer of M = ep x (local rows) rows of which only ~M/ep are valid: the grid is sized by M, and the
@@ -322,13 +338,13 @@ def _upper(M, block_m, G):
 ROWS_CAP_DIV = envs.PRIMUS_FLYDSL_ROWS_CAP_DIV
 
 
-def _capped(M, BM, G, group_lens, run):
+def _capped(M, BM, G, group_lens, run, group_m=1):
     """run(up) -> out for a tile-grid upper bound `up`; picks the small grid when the live rows fit."""
-    up = _upper(M, BM, G)
+    up = _upper(M, BM, G, group_m)
     cap_rows = (M // ROWS_CAP_DIV // BM) * BM if ROWS_CAP_DIV > 1 else 0
-    if cap_rows < 4 * BM or _upper(cap_rows, BM, G) >= up:
+    if cap_rows < 4 * BM or _upper(cap_rows, BM, G, group_m) >= up:
         return run(up)
-    up_small = _upper(cap_rows, BM, G)
+    up_small = _upper(cap_rows, BM, G, group_m)
     fits = jnp.sum(group_lens.astype(jnp.int32)) <= cap_rows
     return jax.lax.cond(fits, lambda: run(up_small), lambda: run(up))
 
@@ -361,6 +377,7 @@ def gg_nn(a, b, group_lens, **kw):
     zero = _zero_pad(kw)
     kw = _cfg("NN", **kw)
     BM = kw.get("BM", 256)
+    kw["GROUP_M"] = _nn_group_m(N, K, kw.get("GROUP_M", 0))
 
     def run(up):
         k = _nn_kernel(up, N, K, G, **kw)
@@ -369,7 +386,7 @@ def gg_nn(a, b, group_lens, **kw):
         )
         return out
 
-    return _capped(M, BM, G, group_lens, run)
+    return _capped(M, BM, G, group_lens, run, kw["GROUP_M"])
 
 
 def gg_nt(a, b, group_lens, **kw):
@@ -379,6 +396,7 @@ def gg_nt(a, b, group_lens, **kw):
     zero = _zero_pad(kw)
     kw = _cfg("NT", **kw)
     BM = kw.get("BM", 256)
+    kw.setdefault("GROUP_M", 4)
 
     def run(up):
         k = _nt_kernel(up, N, K, G, **kw)
@@ -387,7 +405,7 @@ def gg_nt(a, b, group_lens, **kw):
         )
         return out
 
-    return _capped(M, BM, G, group_lens, run)
+    return _capped(M, BM, G, group_lens, run, kw["GROUP_M"])
 
 
 # The variable-K kernel ranks groups with one 64-lane wave: groups >= 64 are mis-assigned (verified wrong from G=65).
