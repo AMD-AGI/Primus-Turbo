@@ -63,8 +63,9 @@ def check_usp_varlen_lengths(q, k, v, causal, cu_seqlens_q, cu_seqlens_k, who):
     With ``causal``, a sequence whose q is longer than its kv is refused, for the reason of
     :func:`check_usp_causal_lengths`: the mask is aligned to the bottom right, so the first ``q_len - kv_len``
     query rows of that sequence would have no key at all and their output would be undefined. That comparison
-    reads the ``cu_seqlens`` values on the host (one small device-to-host copy), so it is skipped when the two
-    arguments are the same tensor (self-attention: the lengths are equal) and while a CUDA graph is being captured.
+    reads the ``cu_seqlens`` values on the host, which synchronizes the stream once per causal forward, so it is
+    skipped when the two arguments are the same tensor (self-attention: the lengths are equal) and while a CUDA graph
+    is being captured.
     """
     if not (q.shape[0] == k.shape[0] == v.shape[0]):
         raise ValueError(

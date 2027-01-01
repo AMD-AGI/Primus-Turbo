@@ -264,7 +264,7 @@ def test_varlen_length_check_accepts(causal, lens_q, lens_k):
 
 
 def test_varlen_length_check_does_not_read_the_lengths_of_one_tensor():
-    """Self-attention passes one tensor for both: equal by construction, so nothing is read (no host copy)."""
+    """Self-attention passes one tensor for both: equal by construction, so nothing is read on the host."""
 
     class Sentinel:
         def numel(self):

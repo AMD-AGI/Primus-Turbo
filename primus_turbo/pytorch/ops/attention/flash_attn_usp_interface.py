@@ -853,9 +853,9 @@ def flash_attn_varlen_usp_func(
     global and int32, and describe the same number of sequences (``ValueError`` otherwise); they are not compared
     across ranks, nor against ``t_local * cp_size``. ``causal=True`` with a sequence whose q is longer than its kv
     raises ``ValueError`` too: the mask is aligned to the bottom right, so the first ``q_len - kv_len`` query rows of
-    that sequence would have no key. That comparison reads the two ``cu_seqlens`` on the host (one small
-    device-to-host copy); it is skipped when ``cu_seqlens_k is cu_seqlens_q`` (equal by construction) and while a CUDA
-    graph is being captured.
+    that sequence would have no key. That comparison reads the two ``cu_seqlens`` on the host, which synchronizes the
+    stream once per causal forward (and again in each recompute); it is skipped when ``cu_seqlens_k is cu_seqlens_q``
+    (equal by construction) and while a CUDA graph is being captured.
     """
     return AttentionVarlenCKFunctionCPA2A.apply(
         q,
