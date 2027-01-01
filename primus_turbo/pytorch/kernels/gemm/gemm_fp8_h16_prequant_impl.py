@@ -128,8 +128,13 @@ def gemm_mxfp4_h16_planes_bwd_impl(
     want_dgrad: bool = True,
     want_wgrad: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``(grad_x, grad_w)`` of ``gemm_mxfp4_h16_bwd_impl`` with the weight's gathered column planes as ``w_col`` / ``w_col_s``."""
-    w_col, w_col_s = w._col_pack()
+    """``(grad_x, grad_w)`` of ``gemm_mxfp4_h16_bwd_impl`` with the weight's gathered column planes as ``w_col`` / ``w_col_s``.
+    The planes are the data gradient's operand, so they are read (a rank-major weight regroups them into new planes) only with
+    ``want_dgrad``; without it the call passes empty planes, which the backward does not read."""
+    if want_dgrad:
+        w_col, w_col_s = w._col_pack()
+    else:
+        w_col = w_col_s = grad_out.new_empty((0,), dtype=torch.uint8)
     return gemm_mxfp4_h16_bwd_impl(grad_out, w_col, w_col_s, x_col, x_col_s, want_dgrad, want_wgrad)
 
 
