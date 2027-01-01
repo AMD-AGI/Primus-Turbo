@@ -790,8 +790,8 @@ def flash_attn_usp_func(
     running output by a ``torch.jit.script`` function (``_update_out_and_lse`` in ``usp/attention_ring.py``).
     TorchScript runs the first call of each input shape and dtype in a process through its profiling executor,
     unfused, and the later calls fused, and the two round differently: the first ring merge of a shape and dtype
-    differs from the later ones in the last bit of the fp32 running output, in many elements. So the first
-    attention call of a shape and dtype in a process can differ in the last bits from a repeat of the same call; the
+    differs from the later ones in the low bits of the fp32 running output, in many elements. So the first
+    attention call of a shape and dtype in a process can differ in the low bits from a repeat of the same call; the
     repeats after it are identical to each other, also with ``deterministic=True``. Setting ``PYTORCH_JIT=0`` for
     the process removes the difference. A ring group of one rank calls no merge.
     """
