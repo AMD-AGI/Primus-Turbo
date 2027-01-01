@@ -565,18 +565,35 @@ def _whole_epilogue(acc, acc2, bias, x, gate, out, h):
     out.copy_(res.view(m, n))
 
 
+# ((m, n, gate rows), the budget in rows, the chunks the epilogue then makes). Every case but the last two runs two
+# chunks or more, from one gate period a chunk (the budget is below a period) to two chunks; in some the chunks differ
+# in size (10 periods in 3 chunks, 5 in 3, 48 in 10). The last two run one: M below the budget, and a period above it.
+_CHUNK_CASES = [
+    ((48, 8, 4), 1, 12),
+    ((48, 8, 4), 12, 4),
+    ((40, 8, 4), 16, 3),
+    ((48, 8, 1), 5, 10),
+    ((48, 8, 1), 47, 2),
+    ((40, 6, 8), 16, 3),
+    ((96, 4, 32), 32, 3),
+    ((6, 5, 3), 3, 2),
+    ((48, 8, 4), 10_000, 1),
+    ((9, 3, 9), 1, 1),
+]
+
+
 @pytest.mark.parametrize("strided", [False, True], ids=["contiguous", "strided"])
-@pytest.mark.parametrize("chunk_rows", [1, 2 * B + 1, 3 * B, 5 * B, 10_000], ids=lambda r: f"chunk{r}")
 @pytest.mark.parametrize(
-    "shape", [(48, 8, 4), (48, 8, 1), (40, 6, 8), (16, 8, 16), (96, 4, 32), (6, 5, 3), (9, 3, 9)], ids=str
+    "shape, chunk_rows, chunks",
+    _CHUNK_CASES,
+    ids=[f"m{c[0][0]}n{c[0][1]}b{c[0][2]}-rows{c[1]}-chunks{c[2]}" for c in _CHUNK_CASES],
 )
 def test_two_gemm_epilogue_in_row_chunks_is_bitwise_the_whole_output_epilogue(
-    monkeypatch, shape, chunk_rows, strided
+    monkeypatch, shape, chunk_rows, chunks, strided
 ):
-    """The epilogue works on chunks of rows (whole gate periods; the last one may be shorter) so that its fp32
-    temporaries stay small: every step is elementwise, so the bits are those of the same expression over the whole
-    output, for a chunk of one period up to one of more than M rows, M not a multiple of the chunk, a strided ``x`` and
-    gate, and strided ``out`` / ``h`` (a chunk is a view)."""
+    """The epilogue works on chunks of rows (whole gate periods, near equal in size) so that its fp32 temporaries stay
+    small: every step is elementwise, so the bits are those of the same expression over the whole output, for one
+    chunk or many, chunks of unequal size, a strided ``x`` and gate, and strided ``out`` / ``h`` (a chunk is a view)."""
     m, n, batch = shape
     g = torch.Generator().manual_seed(7)
     bf = lambda *s: (torch.randn(*s, generator=g) * 3).bfloat16()  # noqa: E731
@@ -590,6 +607,7 @@ def test_two_gemm_epilogue_in_row_chunks_is_bitwise_the_whole_output_epilogue(
     out, h, want_out, want_h = outs
     _whole_epilogue(acc, acc2, bias, x, gate, want_out, want_h)
     monkeypatch.setattr(cat, "_EPILOGUE_CHUNK_ELEMS", chunk_rows * n)
+    assert len(list(cat._epilogue_chunks(m, batch, n))) == chunks
     results = [acc, acc2]
     monkeypatch.setattr(cat, "gemm_fp6_impl", lambda *a, **kw: results.pop(0))
     operands = (None,) * 8  # they go to the stubbed GEMMs
