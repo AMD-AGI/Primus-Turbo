@@ -36,7 +36,7 @@ from .usp.attention_a2a_helper import (
     get_attention_cp_a2a_helper,
     get_attention_varlen_cp_a2a_helper,
 )
-from .usp.attention_ring import ring_attn_bwd, ring_attn_fwd
+from .usp.attention_ring import _ring_size, ring_attn_bwd, ring_attn_fwd
 
 
 class AttentionCKFunctionCPA2A(torch.autograd.Function):
@@ -339,7 +339,7 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
         ring_group,
     ):
         assert bias is None
-        assert dist.get_world_size(ring_group) == 1, (
+        assert _ring_size(ring_group) == 1, (
             "currently ring attention not supported for fp8, since triton implementation does not use the standard flash attention interface"
         )
         if softmax_scale is None:
@@ -746,6 +746,12 @@ def flash_attn_usp_func(
     ring_group=None,
     qkv_format: Optional[str] = None,
 ):
+    """Unified sequence-parallel attention: a Ulysses all-to-all over ``ulysses_group``, then ring attention over
+    ``ring_group``.
+
+    ``ring_group=None`` (the default) means no ring: only the all-to-all runs. It is not the default process group,
+    which the ranks of a Ulysses group would otherwise share, each holding other heads.
+    """
     if qkv_format is None:
         qkv_format = _infer_qkv_format(q, k, v)
 
