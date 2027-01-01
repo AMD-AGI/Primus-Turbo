@@ -362,6 +362,36 @@ def test_a_refused_tilescale_call_says_why_under_a_pin(monkeypatch):
     assert f"gate row stride must be >= {n} and a multiple of 8, got {3 * n + 4}" in str(err.value)
 
 
+@pytest.mark.parametrize("operand", _OPERANDS)
+def test_an_untagged_operand_of_another_dtype_is_refused_with_its_reason(operand, monkeypatch):
+    """A pack tag is only judged where a packer set one, so an untagged blob reaches the kernel's own checks: a bf16
+    operand is refused like any operand the kernel cannot read (``can_handle`` is False, a ``ValueError`` names the
+    operand, on the default route and under a pin), not by a ``TypeError`` out of ``can_handle``."""
+    from primus_turbo.pytorch.core.backend import GlobalBackendManager, PrecisionType
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp6_cat_impl as cat
+
+    monkeypatch.setattr(cat, "is_gfx950_device", lambda device: True)
+    m, n, k, k2, b = _SMALL
+    ops = _cpu_operands(m, n, k, k2, b)
+    i = _OPERANDS.index(operand)
+    ops[i] = ops[i].view(torch.bfloat16)  # the same bytes, as bf16
+    local = operand.replace("2", "")  # the message names a segment's operands a, a_scale, b, b_scale
+    why = f"operand {local} (segment {i // 4}) must be a byte (or int32) buffer, got torch.bfloat16"
+    assert cat.GEMMFP6CatHybridBackend.can_handle(*ops, "tilescale") is False
+    assert why in cat._hybrid_refusal(*ops, "tilescale")
+    with pytest.raises(ValueError, match="nothing can read the tilescale operands") as err:
+        cat.gemm_fp6_cat_out_impl._init_fn(*ops, "tilescale", BackendType.FLYDSL_HYBRID.value)
+    assert why in str(err.value)
+    GlobalBackendManager.reset()
+    GlobalBackendManager.set_gemm_backend(BackendType.FLYDSL_HYBRID, PrecisionType.FP6)
+    try:
+        with pytest.raises(ValueError, match="cannot handle") as err:
+            cat.gemm_fp6_cat_out_impl._init_fn(*ops, "tilescale")
+    finally:
+        GlobalBackendManager.reset()
+    assert why in str(err.value)
+
+
 # ── gfx950 ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 

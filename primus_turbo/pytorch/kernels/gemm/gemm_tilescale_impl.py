@@ -57,8 +57,12 @@ def _nbytes(t: torch.Tensor) -> int:
 
 
 def _check_buffer(name: str, t: torch.Tensor, nbytes: int, device: torch.device) -> None:
+    """Every check of ``_select_cat`` refuses a call with ``ValueError``, this dtype check too:
+    ``_hybrid_refusal`` (behind the hybrid entry's ``can_handle``) turns that one exception type into the
+    reason the dispatcher reports, and an untagged operand of another dtype reaches it (the pack tags only
+    judge a blob a packer tagged)."""
     if t.element_size() != 1 and t.dtype != torch.int32:
-        raise TypeError(f"tilescale GEMM operand {name} must be a byte (or int32) buffer, got {t.dtype}")
+        raise ValueError(f"tilescale GEMM operand {name} must be a byte (or int32) buffer, got {t.dtype}")
     if not t.is_contiguous():
         raise ValueError(f"tilescale GEMM operand {name} must be contiguous")
     if _nbytes(t) != nbytes:
