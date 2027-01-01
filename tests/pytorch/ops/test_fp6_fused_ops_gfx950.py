@@ -49,12 +49,18 @@ bound of today's composition (the head as its own ``gemm_fp6``, the activation a
 """
 
 import dataclasses
+import functools
 import importlib
 from collections import Counter
 from typing import Callable, Dict, Optional, Tuple
 
 import pytest
 import torch
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    checkpoint,
+    create_selective_checkpoint_contexts,
+)
 
 import primus_turbo.pytorch.kernels.gemm.gemm_fp6_a6w4_impl as t3_impl
 from primus_turbo.pytorch.core.backend import BackendType
@@ -1431,6 +1437,82 @@ def test_the_kernels_the_op_runs(row_and_driver, monkeypatch):
     assert set(counts) <= set(want), (
         f"{row.id}: kernels outside the row's list ran: {set(counts) - set(want)}"
     )
+
+
+# ── the A6W6 first linear under activation checkpointing and across a graph break ────────────────────────────────
+# (the A6W4 counterparts run on the host in test_linear_act_fp6.py). The pending activation of the A6W6 recipe carries the
+# activation's bias as an inner tensor, so a recompute and a graph boundary both have to rebuild it and send its gradient back.
+
+A6W6_BLOCK_ROWS = (
+    Row("a6w6", "linear_act_mlp_proj", (4096, 1024, 3072, 2048, 1024, 1024), bias=True, cfg="hybrid"),
+    Row("a6w6", "linear_act_mlp_proj", (4096, 1024, 3072, 2048, 1024, 1024), bias=True, cfg="recipe"),
+)
+
+
+@pytest.fixture(params=A6W6_BLOCK_ROWS, ids=lambda row: row.id)
+def a6w6_block(request):
+    """``(row, driver, leaves, g, eager)``: one small A6W6 block, the leaves, and the eager run every variant is held to."""
+    row, driver = request.param, LinearActMlpProjA6W6
+    driver.check_row(row)
+    leaves, g = driver.inputs(row)
+    return row, driver, leaves, g, run(driver.op(row), leaves, g)
+
+
+def test_a6w6_activation_checkpointing_recomputes_the_block_and_changes_no_bit(a6w6_block, monkeypatch):
+    row, driver, leaves, g, want = a6w6_block
+    block = driver.op(row)
+    counts = driver.counter(monkeypatch, row)
+    got = run(lambda *t: checkpoint(block, *t, use_reentrant=False), leaves, g)
+    assert_same(driver, row, got, want, row.id + " checkpointed vs eager")
+    # the producer's GEMM over all N and the consumer's over Ko + F each ran twice: the forward, and again in the backward
+    assert counts["gemm_over_n"] == 2 and counts["gemm_joined"] == 2, dict(counts)
+
+
+def test_a6w6_selective_checkpointing_can_keep_the_producers_output(a6w6_block, monkeypatch):
+    row, driver, leaves, g, want = a6w6_block
+    block = driver.op(row)
+    producer = torch.ops.primus_turbo.linear_act_fp6_a6w6_fwd_impl.default
+
+    def policy(ctx, op, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if op == producer else CheckpointPolicy.PREFER_RECOMPUTE
+
+    counts = driver.counter(monkeypatch, row)
+    got = run(
+        lambda *t: checkpoint(
+            block,
+            *t,
+            use_reentrant=False,
+            context_fn=functools.partial(create_selective_checkpoint_contexts, policy),
+        ),
+        leaves,
+        g,
+    )
+    assert_same(driver, row, got, want, row.id + " selective checkpoint vs eager")
+    # the producer's GEMM ran once (its output kept), the consumer's twice (recomputed)
+    assert counts["gemm_over_n"] == 1 and counts["gemm_joined"] == 2, dict(counts)
+
+
+def test_a6w6_compiled_graph_break_between_producer_and_consumer_equals_eager_bitwise(a6w6_block):
+    from torch._dynamo.utils import counters
+
+    row, driver, leaves, g, want = a6w6_block
+    cfg = A6W6_CONFIGS[row.cfg]
+    f, ko = row.shape[3], row.shape[4]
+
+    def broken(x, w, b_m, w_o):
+        head, act = OPS["linear_act_fp6"].linear_act_fp6(x, w, b_m, cfg, act_features=f)
+        torch._dynamo.graph_break()
+        o = attention_standin(head, ko)
+        return OPS["mlp_proj_fp6"].mlp_proj_fp6(act, None, None, o, w_o, None, None, cfg)
+
+    torch._dynamo.reset()
+    try:
+        counters.clear()
+        got = run(torch.compile(broken, fullgraph=False), leaves, g)
+        assert sum(counters["graph_break"].values()) >= 1
+    finally:
+        torch._dynamo.reset()
+    assert_same(driver, row, got, want, row.id + " compiled with a graph break vs eager")
 
 
 def test_the_several_segment_form_is_refused_before_any_work():
