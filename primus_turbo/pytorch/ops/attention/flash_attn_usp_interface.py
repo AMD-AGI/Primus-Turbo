@@ -37,6 +37,7 @@ from .usp.attention_a2a_helper import (
     check_usp_causal_lengths,
     check_usp_fp8_seqlens,
     check_usp_qkv_shapes,
+    check_usp_varlen_lengths,
     get_attention_cp_a2a_helper,
     get_attention_varlen_cp_a2a_helper,
 )
@@ -558,6 +559,7 @@ class AttentionVarlenCKFunctionCPA2A(torch.autograd.Function):
         assert q.dtype is torch.bfloat16 and k.dtype is torch.bfloat16 and v.dtype is torch.bfloat16, (
             "varlen USP (aiter) only supports bfloat16 q/k/v"
         )
+        check_usp_varlen_lengths(q, k, v, causal, cu_seqlens_q, cu_seqlens_k, "flash_attn_varlen_usp")
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
 
@@ -836,6 +838,15 @@ def flash_attn_varlen_usp_func(
     cu_seqlens / max_seqlen describing the full t = t_local * cp_size sequence.
 
     Ulysses A2A only -- ``ring_group`` must be unset or size 1.
+
+    Length rules. q, k and v go through one all-to-all, so they carry the same number of local tokens ``t_local`` on
+    every rank; a mismatch raises ``ValueError`` before any communication. ``cu_seqlens_q`` and ``cu_seqlens_k`` are
+    global and int32, and describe the same number of sequences (``ValueError`` otherwise); they are not compared
+    across ranks, nor against ``t_local * cp_size``. ``causal=True`` with a sequence whose q is longer than its kv
+    raises ``ValueError`` too: the mask is aligned to the bottom right, so the first ``q_len - kv_len`` query rows of
+    that sequence would have no key. That comparison reads the two ``cu_seqlens`` on the host (one small
+    device-to-host copy); it is skipped when ``cu_seqlens_k is cu_seqlens_q`` (equal by construction) and while a CUDA
+    graph is being captured.
     """
     return AttentionVarlenCKFunctionCPA2A.apply(
         q,

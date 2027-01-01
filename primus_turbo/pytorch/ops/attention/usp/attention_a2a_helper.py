@@ -53,6 +53,45 @@ def check_usp_causal_lengths(causal, s, s_kv, who):
         )
 
 
+def check_usp_varlen_lengths(q, k, v, causal, cu_seqlens_q, cu_seqlens_k, who):
+    """Validate the lengths of packed (THD) Ulysses attention, before any communication.
+
+    ``q``, ``k`` and ``v`` are the local token shards ``[t_local, h, d]``. They go through one all-to-all, so they must
+    carry the same number of tokens. ``cu_seqlens_q`` and ``cu_seqlens_k`` are the global cumulative lengths, as the op
+    takes them; they must describe the same number of sequences.
+
+    With ``causal``, a sequence whose q is longer than its kv is refused, for the reason of
+    :func:`check_usp_causal_lengths`: the mask is aligned to the bottom right, so the first ``q_len - kv_len``
+    query rows of that sequence would have no key at all and their output would be undefined. That comparison
+    reads the ``cu_seqlens`` values on the host (one small device-to-host copy), so it is skipped when the two
+    arguments are the same tensor (self-attention: the lengths are equal) and while a CUDA graph is being captured.
+    """
+    if not (q.shape[0] == k.shape[0] == v.shape[0]):
+        raise ValueError(
+            f"{who}: q, k and v must carry the same number of local tokens, got {q.shape[0]}, {k.shape[0]} "
+            f"and {v.shape[0]}"
+        )
+    if cu_seqlens_q is cu_seqlens_k:
+        return
+    if cu_seqlens_q.numel() != cu_seqlens_k.numel():
+        raise ValueError(
+            f"{who}: cu_seqlens_q and cu_seqlens_k must describe the same number of sequences, got "
+            f"{cu_seqlens_q.numel() - 1} and {cu_seqlens_k.numel() - 1}"
+        )
+    if not causal or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
+        return
+    lens_q = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+    lens_k = cu_seqlens_k[1:] - cu_seqlens_k[:-1]
+    longer = torch.nonzero(lens_q > lens_k).flatten().tolist()
+    if longer:
+        i = longer[0]
+        raise ValueError(
+            f"{who}: causal attention with q longer than kv is not supported (sequence {i} has q={int(lens_q[i])} "
+            f"and kv={int(lens_k[i])}, so its first {int(lens_q[i] - lens_k[i])} query rows would have no key; "
+            f"{len(longer)} of {lens_q.numel()} sequences have q longer than kv)"
+        )
+
+
 def check_usp_fp8_seqlens(s, s_kv, block_size):
     """Validate the global q / kv sequence lengths of the FP8 Ulysses path.
 
