@@ -102,9 +102,11 @@ def _ring_merge_kernel(
     )
     new_lse = tl.where(tl.abs(y) < float("inf"), exact.to(tl.float32), literal)
 
-    # ``out`` follows ``lse``: a row without keys adds nothing, so the merged row is the other one, picked (not computed: the
-    # weight of such a row is NaN or 0 * NaN). A block -inf adds nothing whatever the running row holds (both -inf
-    # included): its ``out`` is ignored and the running row is not stored. A running -inf takes the block's ``out``.
+    # ``out`` follows ``lse``: a row without keys adds nothing, so the merged row is the other one, picked, not computed.
+    # With a running -inf and a block that has keys the weight is exactly one and the computed row is o - (o - bo): it
+    # rounds, or is NaN when ``o`` is. With a block -inf the weight is zero and 0 * (o - bo) is NaN when the block's
+    # ``out`` is. So a block -inf adds nothing whatever the running row holds (both -inf included): its ``out`` is
+    # ignored and the running row is not stored. A running -inf takes the block's ``out``.
     run_empty = lse == float("-inf")
     block_empty = block_lse == float("-inf")
 
