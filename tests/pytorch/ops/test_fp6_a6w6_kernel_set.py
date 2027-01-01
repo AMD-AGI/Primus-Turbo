@@ -527,6 +527,23 @@ def test_grad_joined_pack_error_is_arithmetic_on_the_plan_and_the_shape(layouts,
     assert (why is None) if want is None else (want in why)
 
 
+def test_grad_joined_pack_error_names_the_setting_that_plans_the_tilescale_layouts():
+    """As ``joined_pack_error`` does (the same sentence), when an AITER gradient layout is what the pack cannot read."""
+    hybrid = "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend"
+    for layouts in ("aiter,aiter,aiter", "tilescale,fp4,aiter", "tilescale,aiter,fp4"):
+        assert hybrid in a6w6set.grad_joined_pack_error(layouts, 256, 256, 512), layouts
+    fwd = a6w6set.joined_pack_error("aiter,aiter,aiter", M, KO, F_)
+    grad = a6w6set.grad_joined_pack_error("aiter,aiter,aiter", 256, 256, 512)
+
+    def sentence(why):
+        return why[why.index(": only the FLYDSL_HYBRID") : why.index("; this linear's are")]
+
+    assert sentence(fwd) == sentence(grad)
+    # a shape error has none, even when the forward plan is AITER's (the gradient layouts are tilescale)
+    assert "FLYDSL_HYBRID" not in a6w6set.grad_joined_pack_error("tilescale,fp4,fp4", 256, 256, 500)
+    assert "FLYDSL_HYBRID" not in a6w6set.grad_joined_pack_error("aiter,tilescale,tilescale", 256, 256, 500)
+
+
 def test_a_two_source_pack_of_the_aiter_layout_is_refused(monkeypatch):
     ks = A6W6KernelSet("tilescale,fp4,aiter", m=M, n=N, k=K, two_source_grad_pack=True)
     spy = _Spy(monkeypatch)
