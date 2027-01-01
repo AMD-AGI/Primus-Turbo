@@ -80,6 +80,13 @@ BUILD_VARIABLES = (
         "`hipcc` under the ROCm home",
         "Compiler for the extension; also the default for `CMAKE_CXX_COMPILER` and `CMAKE_HIP_COMPILER`.",
     ),
+    (
+        "PRIMUS_TURBO_PREBUILT_DIR",
+        "unset",
+        "Directory of extensions built earlier from the same sources, toolchain and flags, laid out as "
+        "the build writes them; an extension found there is copied in instead of built. Nothing checks "
+        "that they match. Set by the CI build cache (`.github/scripts/build_cache.sh`).",
+    ),
 )
 
 

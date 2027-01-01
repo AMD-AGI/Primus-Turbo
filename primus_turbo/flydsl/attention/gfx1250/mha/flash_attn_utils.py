@@ -62,6 +62,23 @@ _COMPILED = {}
 _CONSTEXPR_POS = {}
 
 
+def load_tile_entry(table, entry):
+    """``(segment start, segment length, tile)`` of entry ``entry`` (wave-uniform fx.Int32) of a
+    varlen tile table: an int32 ``[n, 3]`` tensor with one row per workgroup (interface._tiles).
+    Read with buffer loads and made uniform (SGPRs)."""
+    from flydsl.expr import rocdl
+
+    buf = fx.rocdl.make_buffer_tensor(table, num_records_bytes=fx.Int64(1 << 30))
+    view = fx.Tensor(fx.make_view(fx.get_iter(buf), fx.make_layout(((1 << 28), 1), (1, 1))))
+    atom = fx.make_copy_atom(fx.rocdl.BufferCopy(32), fx.Int32)
+    out = []
+    for c in range(3):
+        f = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Int32)
+        fx.copy_atom_call(atom, fx.slice(view, (entry * 3 + c, None)), f)
+        out.append(fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(f.load()[0]).ir_value())))
+    return tuple(out)
+
+
 def _constexpr_values(exe, args):
     """The values of ``exe``'s ``fx.Constexpr`` arguments: each value is compiled into different
     code, so it keys the cache like the tensor signature does."""

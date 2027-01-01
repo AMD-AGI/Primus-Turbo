@@ -54,8 +54,6 @@ def _permute_quantized_tensorwise(
     rows are zero both ways, and the amax covers exactly the tokens permute copies.
     """
     hidden_size = int(tokens.shape[-1])
-    if num_dispatched_tokens is None:
-        num_dispatched_tokens = torch.full((1,), tokens.shape[0], dtype=torch.int32, device=tokens.device)
     partials = moe_permute_routed_amax_impl(tokens, row_id_map, num_dispatched_tokens, num_local_experts)
     tokens_fp8, scale_inv = quantize_fp8_tensorwise_pad_impl(
         tokens, quantize_dtype, k_align=_QUANT_PAD_ALIGN, amax_partials=partials

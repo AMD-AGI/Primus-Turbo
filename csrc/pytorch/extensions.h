@@ -464,36 +464,41 @@ permute_preprocessing_meta(at::Tensor expert_map, int64_t num_local_experts, int
 void permute(at::Tensor tokens, at::Tensor output_tokens, c10::optional<at::Tensor> scaling_factor,
              c10::optional<at::Tensor> output_scaling_factor, c10::optional<at::Tensor> probs,
              c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
-             at::Tensor num_dispatched_token_tensor, int64_t pad_multiple,
+             c10::optional<at::Tensor> num_dispatched_token_tensor, int64_t pad_multiple,
              int64_t num_local_experts, int64_t hidden_size, int64_t scales_per_token, bool use_fp8,
-             bool with_probs, int64_t num_permuted_token, int64_t probs_stride);
+             bool with_probs, int64_t num_permuted_token, int64_t probs_stride,
+             int64_t num_dispatched_tokens_default);
 
 void permute_meta(at::Tensor tokens, at::Tensor output_tokens,
                   c10::optional<at::Tensor> scaling_factor,
                   c10::optional<at::Tensor> output_scaling_factor, c10::optional<at::Tensor> probs,
                   c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
-                  at::Tensor num_dispatched_token_tensor, int64_t pad_multiple,
+                  c10::optional<at::Tensor> num_dispatched_token_tensor, int64_t pad_multiple,
                   int64_t num_local_experts, int64_t hidden_size, int64_t scales_per_token,
-                  bool use_fp8, bool with_probs, int64_t num_permuted_token, int64_t probs_stride);
+                  bool use_fp8, bool with_probs, int64_t num_permuted_token, int64_t probs_stride,
+                  int64_t num_dispatched_tokens_default);
 
 void unpermute(at::Tensor permuted_tokens, at::Tensor output_tokens,
                c10::optional<at::Tensor> permuted_probs, c10::optional<at::Tensor> output_probs,
-               at::Tensor row_id_map, at::Tensor num_dispatched_tokens_tensor,
+               at::Tensor row_id_map, c10::optional<at::Tensor> num_dispatched_tokens_tensor,
                int64_t num_local_experts, int64_t hidden_size, bool with_probs,
-               int64_t probs_stride);
+               int64_t probs_stride, int64_t num_dispatched_tokens_default);
 
 at::Tensor permute_routed_amax(at::Tensor tokens, at::Tensor row_id_map,
-                               at::Tensor num_dispatched_token_tensor, int64_t num_local_experts);
+                               c10::optional<at::Tensor> num_dispatched_token_tensor,
+                               int64_t num_local_experts, int64_t num_dispatched_tokens_default);
 
 at::Tensor permute_routed_amax_meta(at::Tensor tokens, at::Tensor row_id_map,
-                                    at::Tensor num_dispatched_token_tensor,
-                                    int64_t    num_local_experts);
+                                    c10::optional<at::Tensor> num_dispatched_token_tensor,
+                                    int64_t                   num_local_experts,
+                                    int64_t                   num_dispatched_tokens_default);
 
 void unpermute_meta(at::Tensor permuted_tokens, at::Tensor output_tokens,
                     c10::optional<at::Tensor> permuted_probs,
                     c10::optional<at::Tensor> output_probs, at::Tensor row_id_map,
-                    at::Tensor num_dispatched_tokens_tensor, int64_t num_local_experts,
-                    int64_t hidden_size, bool with_probs, int64_t probs_stride);
+                    c10::optional<at::Tensor> num_dispatched_tokens_tensor,
+                    int64_t num_local_experts, int64_t hidden_size, bool with_probs,
+                    int64_t probs_stride, int64_t num_dispatched_tokens_default);
 
 //==================================================================
 //  Runtime

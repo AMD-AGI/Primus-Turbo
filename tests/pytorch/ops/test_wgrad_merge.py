@@ -11,7 +11,11 @@
 import pytest
 import torch
 
-from primus_turbo.pytorch.ops.wgrad_merge import merge_grouped_rows, merge_mx_columns
+from primus_turbo.pytorch.ops.wgrad_merge import (
+    merge_grouped_rows,
+    merge_mx_columns,
+    merge_padded_rows,
+)
 from tests.pytorch.ref.mxfp8_ref import pack_scales, preshuffle_b16, unpreshuffle_b16
 
 pytestmark = pytest.mark.gfx1250  # on gfx1250 too: that is where the merged wgrad runs
@@ -55,6 +59,49 @@ def test_merge_grouped_rows(device):
         assert torch.equal(grad_out.t(), _expert_major(by_column, 1, starts, lens))
     group_lens[1][0] += 0  # an in-place write: the plan of these tensors is no longer trusted
     assert merge_grouped_rows(sets)[3].tolist() == [0, 4, 8, 19, 24]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
+@pytest.mark.parametrize("k", [1, 2, 3, 6, 8])
+@pytest.mark.parametrize("groups", [4, 64, 100])
+def test_rows_plan_from_one_launch_matches_the_host_plan(k, groups):
+    """The device plan of ``merge_grouped_rows`` (one launch) against the host ``_Plan``: empty experts, and spare
+    rows behind each micro-batch's last expert (operands allocated for the worst case)."""
+    from primus_turbo.pytorch.ops.wgrad_merge import _Plan
+
+    g = torch.Generator().manual_seed(k * 1000 + groups)
+    lens = torch.randint(0, 40, (k, groups), generator=g)
+    lens[:, ::7] = 0
+    sizes = [int(n) + int(torch.randint(0, 30, (1,), generator=g)) for n in lens.sum(1)]
+    ref = _Plan(lens, lens.cumsum(1) - lens, sizes)
+    got = _Plan.of_rows(lens.cuda(), sizes)
+    assert got.sizes == ref.sizes
+    for name in ("lens", "offs", "ends", "shifts"):
+        assert torch.equal(getattr(got, name).cpu(), getattr(ref, name)), name
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_merge_padded_rows(device):
+    """Two micro-batches in a padded pool layout (each expert's rows padded to 4, empty experts included, rows past
+    an expert's count outside the contraction): each expert's contracted rows next to each other, in micro-batch
+    order, the padding left out. Rows of 12 bytes take the fallback on the device too."""
+    counts = ([3, 0, 5, 2], [1, 4, 0, 4])
+    padded = [[(c + 3) // 4 * 4 for c in n] for n in counts]
+    starts = [[sum(p[:e]) for e in range(4)] for p in padded]
+    for seed, widths in ((0, (8, 12)), (1, (6, 4))):
+        g = torch.Generator().manual_seed(seed)
+        sets = [
+            tuple(torch.randn(sum(p), w, generator=g).bfloat16().to(device) for w in widths)
+            + (torch.tensor([*st, sum(p)], device=device), torch.tensor(n, device=device))
+            for n, p, st in zip(counts, padded, starts)
+        ]
+        a, grad_out, merged_lens, merged_offs = merge_padded_rows(sets, 4)
+        assert merged_lens.tolist() == [4, 4, 5, 6] and merged_offs.tolist() == [0, 4, 8, 13, 19]
+        by_column = [(s[0].t(), s[1].t()) for s in sets]  # (the helper cuts the last axis)
+        # as many rows as the micro-batches have (no length is read back); the GEMM reads the first offs[-1]
+        assert a.shape[0] == grad_out.shape[0] == 28
+        assert torch.equal(a[:19].t(), _expert_major(by_column, 0, starts, counts))
+        assert torch.equal(grad_out[:19].t(), _expert_major(by_column, 1, starts, counts))
 
 
 @pytest.mark.parametrize("device", DEVICES)

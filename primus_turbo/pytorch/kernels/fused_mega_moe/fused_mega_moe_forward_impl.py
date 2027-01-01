@@ -36,6 +36,59 @@ from primus_turbo.pytorch.core.backend import (
 from primus_turbo.pytorch.core.utils import is_gfx1250
 
 _SUPPORTED_DTYPES = (torch.bfloat16,)
+_BALANCE_INTS = 7
+
+
+def _has_gradient(w):
+    """Whether ``w`` already holds a gradient: a ``.grad``, or a ``main_grad`` that is not all zero."""
+    main_grad = getattr(w, "main_grad", None)
+    return w.grad is not None or (main_grad is not None and bool(main_grad.any()))
+
+
+def _with_balance(x, w1, w2, group, topk_idx, packed):
+    """Relabel this micro-batch and hand the GEMMs the physical routes plus the slot weights.
+
+    The slot tensors are the heap's own storage. The returned push tells the first micro-batch of a
+    weight generation to fill them; a later micro-batch only waits. ``balance is None`` does not call this.
+    """
+    if not isinstance(packed, list) or len(packed) != _BALANCE_INTS:
+        raise ValueError(f"balance: expected {_BALANCE_INTS} ints, got {packed!r}")
+    from primus_turbo.flydsl.mega.gfx1250.balance_heap import get_balance_heap
+    from primus_turbo.flydsl.mega.gfx1250.balance_kernel import BalanceConfig, BalancePush, run_balance
+    from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_fp8_weights import weight_generation
+
+    cfg = BalanceConfig(*[int(v) for v in packed])
+    if w1.dim() != 3 or w2.dim() != 3 or w1.shape[1] % 2 != 0:
+        raise ValueError(
+            f"balance: w1 {tuple(w1.shape)} w2 {tuple(w2.shape)} must be [experts, 2I, H] and [experts, H, I]"
+        )
+    local = w1.shape[0]
+    heap = get_balance_heap(
+        group,
+        layer=cfg.layer,
+        num_experts=local * group.size(),
+        slots=cfg.slots,
+        hidden=x.shape[1],
+        intermediate=w1.shape[1] // 2,
+        w1=w1,
+        w2=w2,
+    )
+    gen = weight_generation()
+    is_first = gen != heap.planned_gen
+    if is_first and gen == 0 and _has_gradient(w1):
+        raise RuntimeError(
+            f"balance: layer {cfg.layer} starts at weight generation 0 with a gradient already on w1; "
+            "call advance_weight_generation() after each optimizer step"
+        )
+    if is_first:
+        heap.planned_gen = gen
+        heap.push_seq += 1
+    call = run_balance(topk_idx, group, cfg, heap, is_first, heap.push_seq)
+    if is_first:
+        heap.snapshot_plan(gen)
+    slots = heap.views()
+    push = BalancePush(bool(is_first), int(heap.push_seq), int(cfg.slots), w2, heap)
+    return call.phys_topk, [w1, slots["w1_slots"]], [w2, slots["w2_slots"]], push
 
 
 class FusedMegaMoEForwardFlyDSLBackend(KernelBackend):
@@ -78,9 +131,17 @@ class FusedMegaMoEForwardFlyDSLBackend(KernelBackend):
                 fused_mega_moe_gfx1250_impl as gfx1250,
             )
 
-            l1_out, dispatch_weights, handle = gfx1250.stage1_forward(x, w1, group, topk_idx, topk_weights)
-            y = gfx1250.stage2_forward(l1_out, w2, handle, topk_idx, dispatch_weights, activation)
-            return y, l1_out, dispatch_weights, list(handle)
+            route, w1_run, w2_run, push = topk_idx, w1, w2, None
+            if kwargs.get("balance") is not None:
+                route, w1_run, w2_run, push = _with_balance(x, w1, w2, group, topk_idx, kwargs["balance"])
+            l1_out, dispatch_weights, handle = gfx1250.stage1_forward(
+                x, w1_run, group, route, topk_weights, balance_push=push
+            )
+            y = gfx1250.stage2_forward(
+                l1_out, w2_run, handle, route, dispatch_weights, activation, balance_push=push
+            )
+            # a balanced forward also hands back the routes it ran on: the backward combines over them
+            return y, l1_out, dispatch_weights, list(handle) + ([route] if push is not None else [])
         handle, dispatch_weights = run_dispatch_prologue(x, w1, group, topk_idx, topk_weights)
         l1_out, _, _ = dispatch_grouped_gemm_bf16_flydsl_kernel(x, w1, group, handle=handle, layout=layout)
 
@@ -139,6 +200,7 @@ def _fused_mega_moe_forward(
     topk_weights: torch.Tensor,
     layout: str,
     activation: Optional[List[float]] = None,
+    balance: Optional[List[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[torch.Tensor]]:
     group = _resolve_process_group(group_name)
     default_backend_choice = BackendChoice(backend=BackendType(default_backend))
@@ -152,6 +214,7 @@ def _fused_mega_moe_forward(
         topk_weights=topk_weights,
         layout=layout,
         activation=activation,
+        balance=balance,
     )
     return FusedMegaMoEForwardKernelDispatcher.dispatch(default_backend_choice, None, **kwargs)
 
@@ -167,9 +230,11 @@ def _fused_mega_moe_forward_meta(
     topk_weights: torch.Tensor,
     layout: str,
     activation: Optional[List[float]] = None,
+    balance: Optional[List[int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[torch.Tensor]]:
     # Pool and routing-table lengths depend on the routing, so they are unbacked sizes; inductor
     # checks every real output against these shapes.
+    has_plan = balance is not None
     ctx = torch.library.get_ctx()
     N2 = w2.shape[1] if layout == "nt" else w2.shape[2]
     two_I = w1.shape[1] if layout == "nt" else w1.shape[2]
@@ -188,7 +253,12 @@ def _fused_mega_moe_forward_meta(
             (ctx.new_dynamic_size(), topk_idx.shape[-1]), dtype=DISPATCH_HANDLE_DTYPES.recv_token_to_pool_rows
         ),
     )
-    return y, l1_out, dispatch_weights, list(handle)
+    return (
+        y,
+        l1_out,
+        dispatch_weights,
+        list(handle) + ([topk_idx.new_empty(topk_idx.shape)] if has_plan else []),
+    )
 
 
 def fused_mega_moe_forward_impl(
@@ -201,8 +271,10 @@ def fused_mega_moe_forward_impl(
     layout: str,
     default_backend: int,
     activation: Optional[GLUActivation] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, DispatchHandle]:
-    """Fused MoE forward; returns ``(y, l1_out, dispatch_weights, handle)``."""
+    balance: Optional[List[int]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, DispatchHandle, torch.Tensor]:
+    """Fused MoE forward; returns ``(y, l1_out, dispatch_weights, handle, route)``, ``route`` the expert ids
+    the GEMMs ran on: ``topk_idx``, or with ``balance`` the relabeled physical ones."""
     y, l1_out, dispatch_weights, handle = _fused_mega_moe_forward(
         x,
         w1,
@@ -213,5 +285,13 @@ def fused_mega_moe_forward_impl(
         topk_weights,
         layout,
         None if activation is None else list(activation_constexpr(activation)),
+        balance,
     )
-    return y, l1_out, dispatch_weights, DispatchHandle(*handle)
+    n = len(DispatchHandle._fields)
+    return (
+        y,
+        l1_out,
+        dispatch_weights,
+        DispatchHandle(*handle[:n]),
+        handle[n] if len(handle) > n else topk_idx,
+    )

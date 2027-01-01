@@ -10,6 +10,26 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
 
 ### New features
 
+- BF16 MegaMoE on MI455X: in-kernel expert balance. `fused_mega_moe(..., balance=BalanceConfig(...))`
+  lends the busiest ranks' hot experts to weight slots on other ranks inside the Mega MoE launch: a
+  device planner runs once per weight generation, the lent weights are pushed once per step, and the
+  borrowers' fp32 weight gradients go back to the owners on the device (`gather=True` on the last
+  micro-batch, or `gather_balance_grads()`). A plan is kept only if it lowers the busiest rank by at
+  least 10% of the mean load (`min_gain_permille`). The staged BF16 ops take `w1` / `w2` as up to four
+  weight segments, and the Mega variable-K wgrad writes fp32 (overwrite or accumulate).
+- BF16 Mega MoE on MI455X: a post-norm stage2 for Muse Spark's latent MoE.
+  `fused_mega_moe_stage2(..., post_norm_weight=, post_norm_eps=)` applies the routing weight after a
+  per-expert RMSNorm of each routed row instead of inside the activation, where the norm would
+  cancel it. The combine normalizes each row as it reads it, in one launch with the L2 GEMM; on a
+  balanced pool the backward's dy dispatch, norm backward and NN dgrad are one launch.
+  `wgrad_accum_fp32=True` adds dW1 / dW2 into an fp32 `main_grad` ([#819](https://github.com/AMD-AGI/Primus-Turbo/pull/819)).
+- FlyDSL backward kernels on MI455X for Muse Spark: the centered RMSNorm and gated-residual regions
+  (weight gradients added into `main_grad`) and the routed experts' SwiGLU ([#896](https://github.com/AMD-AGI/Primus-Turbo/pull/896)).
+- FlyDSL attention on MI455X: head dim 96, full attention at any sequence length (causal keeps the
+  64 / 32 multiples), and varlen full attention over packed segments of any lengths in one launch
+  (`flash_attn_flydsl_gfx1250_varlen_forward_impl` / `_backward_impl` in
+  `primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mha_impl`), for vision towers
+  ([#919](https://github.com/AMD-AGI/Primus-Turbo/pull/919)).
 - ZeroEP with DeepEP-style buffers: one staging pool per process and expert-parallel group
   (`ZeroEPPool`), shared by every MoE layer, instead of worst-case receive regions per layer; the wait
   copies the rows into a tensor of exactly the rows received, and the staging buffer is free again
@@ -101,6 +121,50 @@ Changes in each Primus-Turbo release, newest first; what has merged since the la
   expert GEMMs together, 32 local experts, uniform routing: 4,396 -> 5,029 TFLOPS at 512 rows per
   expert, 5,256 -> 6,133 at 1024) and more for Kimi K3.1 Pro (+1.9% at 585 rows, +5.6% at 1170),
   with bitwise the same outputs ([#824](https://github.com/AMD-AGI/Primus-Turbo/pull/824)).
+- MXFP8 grouped GEMM on MI455X: faster configs and kernel paths for the six routed-expert GEMMs of
+  MiniMax-M3 (32 local experts, uniform routing), now also at 2048 rows per expert: the six GEMMs of
+  one MoE layer go from 3.70M to 3.81M tokens/s/GPU at 512 rows per expert, 4.53M to 4.67M at 1024
+  and 4.41M to 5.19M at 2048; every other GEMM compiles to the code it did before
+  ([#870](https://github.com/AMD-AGI/Primus-Turbo/pull/870)).
+- MXFP8 MegaMoE on MI455X: the expert weights are requantized once per optimizer step straight into
+  the operands the op keeps, with no temporary and no copy: 1.55 -> 0.48 ms per step and layer and
+  17.9 -> 16.5 GB peak memory in the MegaMoE stage ops ([#840](https://github.com/AMD-AGI/Primus-Turbo/pull/840)).
+- Grouped wgrad into an fp32 `main_grad` on MI455X, both opt-in:
+  `PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1` stores a step's first write instead of adding it into a
+  zeroed buffer, and `PRIMUS_TURBO_WGRAD_ACCUM_MERGE=N` runs a step's micro-batches as one expert
+  wgrad call. Per MoE layer and step of two micro-batches (Muse Spark, 64 experts, fc1 + fc2):
+  5.06 -> 2.09 ms in MXFP8 and 6.34 -> 3.55 ms in BF16 ([#874](https://github.com/AMD-AGI/Primus-Turbo/pull/874)).
+- BF16 Mega MoE on MI455X: the fp32 expert weight gradients merge micro-batches
+  (`PRIMUS_TURBO_WGRAD_ACCUM_MERGE`) and store a step's first write under the gradient-buffer
+  ownership, as the grouped GEMM experts do ([#895](https://github.com/AMD-AGI/Primus-Turbo/pull/895)).
+- BF16 Mega MoE on MI455X, Muse Spark 4-layer proxy on 4x MI455X (EP4), bit-identical outputs and
+  losses: each dispatch task's rows start on the copy unit its send offset points at instead of unit
+  0 (dispatch alone -22%, step -1.3%) ([#921](https://github.com/AMD-AGI/Primus-Turbo/pull/921)); the fused dispatch + GEMM and GEMM + combine run
+  their tiles in an XCD-banded order and the padded-pool wgrad merge moves only the contracted rows
+  (merge -38%, step -0.5%) ([#924](https://github.com/AMD-AGI/Primus-Turbo/pull/924)); the fused dispatch GEMM gathers A with TDM gather loads and
+  skips the padding rows (fused L1 forward and L2 dgrad -6%, step -0.8%) ([#928](https://github.com/AMD-AGI/Primus-Turbo/pull/928)); the dispatch
+  prologue launches ahead of stage1 ([#916](https://github.com/AMD-AGI/Primus-Turbo/pull/916)) and keeps its compiled launchers ([#948](https://github.com/AMD-AGI/Primus-Turbo/pull/948)).
+- DeepEP FlyDSL intranode dispatch on MI455X, bit-identical outputs: the notify kernel sends the
+  per-expert counts one (rank, expert) pair per thread ([#897](https://github.com/AMD-AGI/Primus-Turbo/pull/897)); a worst-case dispatch
+  (`num_worst_tokens`) copies its per-expert counts to the host behind the notify, so the permute is
+  sized without waiting for the dispatch ([#898](https://github.com/AMD-AGI/Primus-Turbo/pull/898)); the layout is counted in the notify kernel (3
+  launches -> 2), a dispatch on the caller's stream records no events, and the launches use keys
+  built from the runtime's state: about 57% less host time per dispatch in the Muse Spark EP4 proxy
+  ([#918](https://github.com/AMD-AGI/Primus-Turbo/pull/918)); dispatch and combine skip the per-call buffer re-check ([#916](https://github.com/AMD-AGI/Primus-Turbo/pull/916)).
+- MoE permute and grouped GEMM host time on MI455X: `permute_preprocessing` and register-resident
+  permute / unpermute kernels, and `GroupedGemmFunc` calls the implementation directly in eager
+  ([#916](https://github.com/AMD-AGI/Primus-Turbo/pull/916)); the permute's default row bound is a host int (no launch per call), an expert MLP's
+  grouped GEMMs share the group offsets and FlyDSL tile tables, the wgrad-merge plan comes from one
+  launch, and the Triton fused QKV norm + RoPE writes v contiguous ([#936](https://github.com/AMD-AGI/Primus-Turbo/pull/936)).
+- MXFP8 grouped GEMM on MI455X: tuned for the routed experts of MiniMax-M3 and Kimi K3.1 Pro. One MoE
+  layer's six expert GEMMs on one MI455X: MiniMax-M3 (32 local experts, 512-2048 rows per expert)
+  1,089.3 -> 1,041.6 us to 3,243.9 -> 3,117.8 us, Kimi K3.1 Pro (224 local experts, 293-1170 rows)
+  3,764.9 -> 3,736.1 us to 9,692.4 -> 8,710.4 us, bitwise the same outputs. The Kimi K3.1 Pro entries
+  compile with LLVM's XNACK codegen off and assume a process without XNACK ([#945](https://github.com/AMD-AGI/Primus-Turbo/pull/945)).
+- Grouped wgrad first write on MI455X also into a bf16 `main_grad`
+  (`PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT=1` under a gradient-buffer ownership consumer), and for the
+  MXFP8 MegaMoE expert wgrad: MiniMax-M3.1-Flash 1-GPU proxy, MXFP8, 134,998 -> 135,809
+  tokens/s/GPU (+0.6%), same losses ([#948](https://github.com/AMD-AGI/Primus-Turbo/pull/948)).
 
 ### Bug fixes
 

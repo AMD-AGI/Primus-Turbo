@@ -25,6 +25,7 @@ from primus_turbo.flydsl.deep_ep.arch import (
 from ._compat import Config, EventHandle, deep_ep_cpp
 from .flydsl_intranode import (
     SUPPORTED_NUM_RANKS,
+    FlyDSLIntranodeRuntime,
     FlyDSLIntranodeV1Runtime,
     FlyDSLIntranodeV2Runtime,
     get_intranode_backend,
@@ -71,6 +72,19 @@ class _NoCppRuntime:
             f"Buffer.runtime.{name}: the FlyDSL intranode backend has no C++ runtime "
             "(internode and low-latency need the C++ DeepEP)"
         )
+
+
+_CONFIGS: dict = {}
+
+
+def _cached_config(make, num_ranks: int, backend: Optional[str]) -> Config:
+    """``make(num_ranks, backend)``, once per arguments, ``Buffer.num_sms`` (the configs carry it) and GPU
+    architecture (the configs follow it, see ``get_rocm_arch``)."""
+    key = (make, num_ranks, backend, Buffer.num_sms, rocm_arch())
+    config = _CONFIGS.get(key)
+    if config is None:
+        config = _CONFIGS[key] = make(num_ranks, backend)
+    return config
 
 
 class Buffer:
@@ -265,6 +279,12 @@ class Buffer:
         self.intranode_runtime = None
         self.runtime = None
 
+    @property
+    def fuses_dispatch_layout(self) -> bool:
+        """Whether `dispatch` takes `num_experts` instead of `get_dispatch_layout`'s outputs: its notify
+        kernel then computes the layout from `topk_idx` (the FlyDSL intranode runtime), one launch less."""
+        return isinstance(self.intranode_runtime, FlyDSLIntranodeRuntime)
+
     @staticmethod
     def is_sm90_compiled():
         return deep_ep_cpp is not None and deep_ep_cpp.is_sm90_compiled()
@@ -363,6 +383,18 @@ class Buffer:
 
     @staticmethod
     def get_dispatch_config(num_ranks: int, backend: Optional[str] = None) -> Config:
+        """A recommended dispatch config (see ``_get_dispatch_config``), made once per arguments and SM count:
+        every dispatch asks for it. Treat it as read-only."""
+        return _cached_config(Buffer._get_dispatch_config, num_ranks, backend)
+
+    @staticmethod
+    def get_combine_config(num_ranks: int, backend: Optional[str] = None) -> Config:
+        """A recommended combine config (see ``_get_combine_config``), made once per arguments and SM count:
+        every dispatch and combine asks for it. Treat it as read-only."""
+        return _cached_config(Buffer._get_combine_config, num_ranks, backend)
+
+    @staticmethod
+    def _get_dispatch_config(num_ranks: int, backend: Optional[str] = None) -> Config:
         """
         Get a recommended dispatch config.
 
@@ -393,7 +425,7 @@ class Buffer:
         return config_map[num_ranks]
 
     @staticmethod
-    def get_combine_config(num_ranks: int, backend: Optional[str] = None) -> Config:
+    def _get_combine_config(num_ranks: int, backend: Optional[str] = None) -> Config:
         """
         Get a recommended combine config.
 
@@ -526,6 +558,7 @@ class Buffer:
         previous_event: Optional[EventOverlap] = None,
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
+        num_experts: Optional[int] = None,
     ) -> Tuple[
         Union[Tuple[torch.Tensor, torch.Tensor], torch.Tensor],
         Optional[torch.Tensor],
@@ -562,6 +595,9 @@ class Buffer:
             previous_event: the event to wait before actually executing the kernel.
             async_finish: the current stream will not wait for the communication kernels to be finished if set.
             allocate_on_comm_stream: control whether all the allocated tensors' ownership to be on the communication stream.
+            num_experts: where `fuses_dispatch_layout`, instead of `num_tokens_per_rank`, `is_token_in_rank` and
+                `num_tokens_per_expert`: the number of experts `topk_idx` selects from (a multiple of the rank
+                count); the dispatch then computes the layout itself, as `get_dispatch_layout` would.
         Returns:
             recv_x: received tokens, the same type and tuple as the input `x`, but the number of tokens equals to the
                 received token count.
@@ -637,11 +673,23 @@ class Buffer:
                 EventOverlap(event),
             )
         else:
-            assert (
-                num_tokens_per_rank is not None
-                and is_token_in_rank is not None
-                and num_tokens_per_expert is not None
-            )
+            layout_kwargs = {}
+            if num_experts is not None:
+                assert self.fuses_dispatch_layout, "dispatch(num_experts=...) needs fuses_dispatch_layout"
+                assert (
+                    num_tokens_per_rank is None and is_token_in_rank is None and num_tokens_per_expert is None
+                )
+                assert topk_idx is not None, "dispatch(num_experts=...) computes the layout from topk_idx"
+                is_token_in_rank = torch.empty(
+                    (x.size(0), self.group_size), dtype=torch.bool, device=x.device
+                )
+                layout_kwargs["layout_num_experts"] = num_experts
+            else:
+                assert (
+                    num_tokens_per_rank is not None
+                    and is_token_in_rank is not None
+                    and num_tokens_per_expert is not None
+                )
             (
                 recv_x,
                 recv_x_scales,
@@ -671,6 +719,7 @@ class Buffer:
                 getattr(previous_event, "event", None),
                 async_finish,
                 allocate_on_comm_stream,
+                **layout_kwargs,
             )
             handle = (
                 rank_prefix_matrix,

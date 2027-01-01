@@ -92,14 +92,21 @@ def _spec(launcher):
     return spec
 
 
+# scalar argument types whose key is the type alone; a launch's key is built on every call
+_TYPE_KEYED = frozenset((int, bool, float, str, type(None)))
+
+
 def _arg_key(a):
-    if isinstance(a, torch.Tensor):
+    cls = type(a)
+    if cls is torch.Tensor or (cls not in _TYPE_KEYED and isinstance(a, torch.Tensor)):
         stride = a.stride()
         return (a.dtype, len(stride), stride.index(1) if 1 in stride else None)
+    if cls in _TYPE_KEYED:
+        return cls
     signature = getattr(a, "__cache_signature__", None)
     if signature is not None:
-        return (type(a), signature())
-    return type(a)
+        return (cls, signature())
+    return cls
 
 
 def _hashable(key):
@@ -118,17 +125,20 @@ def bind_args(launcher, args, kwargs):
     return tuple(bound.arguments.values())
 
 
-def launch_key(launcher, args):
-    """The ``run_launcher`` cache key of ``launcher(*args)``; ``args`` are complete and positional."""
-    _, baked, _ = _spec(launcher)
+def _launch_key(launcher, baked, args):
+    """``launch_key`` before ``_hashable``: a dict lookup hashes it anyway."""
     hints = CompilationContext.get_compile_hints()
-    key = (
+    return (
         launcher,
-        tuple(args[i] for i in baked),
+        tuple([args[i] for i in baked]),
         tuple(map(_arg_key, args)),
         tuple(sorted(hints.items())) if hints else None,
     )
-    return _hashable(key)
+
+
+def launch_key(launcher, args):
+    """The ``run_launcher`` cache key of ``launcher(*args)``; ``args`` are complete and positional."""
+    return _hashable(_launch_key(launcher, _spec(launcher)[1], args))
 
 
 def _plain(value):
@@ -287,7 +297,7 @@ def run_launcher_cached(cache: dict, launcher, *args, **kwargs):
     """``run_launcher`` into the caller's ``cache``, which goes when the caller drops it."""
     if not isinstance(launcher, JitFunction) or torch.cuda.is_current_stream_capturing():
         return launcher(*args, **kwargs)
-    _, _, defaults = _spec(launcher)
+    _, baked, defaults = _spec(launcher)
     if kwargs:
         args = bind_args(launcher, args, kwargs)
     elif len(args) < len(defaults):
@@ -295,8 +305,12 @@ def run_launcher_cached(cache: dict, launcher, *args, **kwargs):
         if _EMPTY in missing:
             raise TypeError(f"{launcher.func.__name__}() missing positional arguments")
         args = args + missing
-    key = launch_key(launcher, args)
-    compiled = cache.get(key)
+    key = _launch_key(launcher, baked, args)
+    try:
+        compiled = cache.get(key)
+    except TypeError:  # an unhashable compile-time value: keyed by its repr, as launch_key does
+        key = repr(key)
+        compiled = cache.get(key)
     if compiled is None:
         compiled = _aot_load(launcher, args)
         if compiled is not None:

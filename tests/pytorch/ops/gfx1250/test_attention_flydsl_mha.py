@@ -39,7 +39,8 @@ from primus_turbo.pytorch.kernels.attention.attention_impl import (
     resolve_flash_attn_backend,
 )
 from primus_turbo.pytorch.ops import flash_attn_func
-from tests.pytorch.test_utils import compute_snr, pinned_backend_takes
+from tests.pytorch.ops.attention_helper import pinned_backend_takes
+from tests.pytorch.test_utils import compute_snr
 
 _PKG = "primus_turbo.flydsl.attention.gfx1250.mha"
 
@@ -161,7 +162,7 @@ def test_gate_accepts_a_causal_sliding_window(monkeypatch, window_size):
     [
         ((1, 256, 256, 4, 2, 128, torch.float16), {}),
         ((0, 256, 256, 4, 2), {}),
-        ((1, 256, 256, 4, 2, 96), {}),
+        ((1, 256, 256, 4, 2, 80), {}),
         ((1, 256, 256, 4, 2, 256), {}),
         ((1, 256, 256, 6, 4), {}),
         ((1, 256, 256, 28, 4), {}),
@@ -185,7 +186,7 @@ def test_gate_accepts_a_causal_sliding_window(monkeypatch, window_size):
     ids=[
         "fp16",
         "empty_batch",
-        "d96",
+        "d80",
         "d256",
         "hq_not_multiple_of_hkv",
         "gqa_7",
@@ -624,7 +625,7 @@ def test_kernel_modules_import():
 
     for m in ("flash_attn_fwd_kernel", "flash_attn_bwd_kernel"):
         assert f"{_PKG}.{m}" in sys.modules
-    assert interface.HEAD_DIMS == (64, 128)
+    assert interface.HEAD_DIMS == (64, 96, 128)
     assert (interface.SEQLEN_Q_MULTIPLE, interface.SEQLEN_KV_MULTIPLE) == (64, 32)
 
 
@@ -1004,12 +1005,14 @@ def test_fused_backward_launch_plan(monkeypatch, shape, causal, deterministic, w
     )
     if chain is None:
         assert not {"dkdv_fused", "dkdv_fused_sp", "dq_cvt"} & {name for name, _, _ in launches}
-        # the dK/dV and the dQ launch end in (wl, head dim, window mode, stream)
-        tail = (max(window_left, 0), d, int(window_left >= 0))
+        # the dK/dV and the dQ launch end in (wl, tile table, head dim, window / tail / varlen
+        # mode, stream)
+        ends = (d, int(window_left >= 0), 0, 0)
         kernels = [(exe, args) for name, exe, args in launches if name in ("dkdv", "dkdv_sp", "dqg", "dq_sp")]
         assert len(kernels) == 2
         for exe, args in kernels:
-            assert args[-4:-1] == tail and utils._constexpr_values(exe, args) == tail[1:]
+            assert args[-7] == max(window_left, 0) and args[-5:-1] == ends
+            assert utils._constexpr_values(exe, args) == ends
     else:
         assert [(name, args[-1].name) for name, _, args in launches] == [(name, "caller") for name in chain]
     # the forward gets the same effective window: none for one that covers every key
@@ -1130,6 +1133,106 @@ def test_matches_reference_at_head_dim_64_and_with_a_sliding_window(shape, d, ca
     window_size = (window_left, 0) if window_left >= 0 else (-1, -1)
     got = _run(q, k, v, dout, causal, window_size=window_size)
     _check(got, _reference(q, k, v, dout, causal, window_left))
+
+
+@needs_gfx1250
+@pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
+@pytest.mark.parametrize(
+    "shape",
+    ["gqa4", "sq_lt_skv", "llama_heads_small_grid", "llama_heads_large_grid", "dkdv_unsplit", "both_unsplit"],
+)
+def test_matches_reference_at_head_dim_96(shape, causal):
+    """Head dim 96, whose rows the backward copies into LDS as 64 + 32 columns (the TDM pad
+    interval is a power of two) and whose delta kernel pads each row's 12 lanes to 16, on both
+    forward tilings and the split-K, grouped and unsplit backward kernels."""
+    q, k, v, dout = _inputs(*_NUMERIC_SHAPES[shape], d=96)
+    _check(_run(q, k, v, dout, causal), _reference(q, k, v, dout, causal))
+
+
+@needs_gfx1250
+@pytest.mark.parametrize(
+    ("shape", "d"),
+    [
+        ((1, 1, 3, 4, 4), 128),
+        ((2, 45, 77, 4, 4), 64),
+        ((1, 300, 130, 8, 2), 128),
+        ((3, 176, 176, 16, 16), 96),
+        ((1, 100, 100, 16, 16), 96),
+        ((1, 1000, 1000, 16, 16), 96),
+        ((4, 2000, 1999, 16, 16), 96),
+    ],
+    ids=["one_query", "both_tails", "gqa4_sq_gt_skv", "window_176", "window_100", "frame_1000", "large_grid"],
+)
+def test_matches_reference_at_any_length_without_causal(shape, d):
+    """Full attention off the 64 / 32 multiples: the forward masks the kv tail and drops the q
+    tail itself; the backward kernels (TAIL) run the last tiles past the sequence and drop what
+    lands outside it, on the split-K (small grids) and the unsplit k_dkdv / k_dqg (large_grid)
+    paths, with batches whose tails border the next batch's rows."""
+    q, k, v, dout = _inputs(*shape, d=d)
+    _check(_run(q, k, v, dout, False), _reference(q, k, v, dout, False))
+
+
+@needs_gfx1250
+def test_padded_keys_stay_finite_when_every_score_is_very_negative():
+    """Every real score about -157 +- 6, far below the 0 of a zero-padded key: the backward
+    clamps the softmax exponent at 0, so the padded keys' P stays <= 1 and dQ finite (unclamped,
+    exp(0 - lse) overflows and dS * K = inf * 0 is NaN). dQ = sum_j dS_ij K_j with sum_j dS_ij = 0
+    cancels the keys' common -4 against their unit noise, which bf16 dS resolves to about 28 dB."""
+    q, k, v, dout = _inputs(1, 100, 100, 4, 4, d=96)
+    q = (4.0 + q.float()).to(q.dtype)
+    k = (-4.0 + k.float()).to(k.dtype)
+    _check(_run(q, k, v, dout, False), _reference(q, k, v, dout, False), min_db=25.0)
+
+
+@needs_gfx1250
+@pytest.mark.parametrize(
+    ("lengths", "hq", "hkv", "d"),
+    [
+        ((100, 1, 17, 0, 176, 1024), 16, 16, 96),
+        ((1024, 1024, 256, 704, 704, 176), 16, 16, 96),
+        ((300, 45, 77), 8, 2, 128),
+        ((64, 33, 200), 4, 4, 64),
+    ],
+    ids=["mixed_with_empty", "window_layer_54x72", "gqa4_d128", "d64"],
+)
+def test_varlen_matches_reference_per_segment(lengths, hq, hkv, d):
+    """flash_attn_varlen_fwd / _bwd: full attention within each segment of one packed
+    sequence (one launch per kernel for every segment, tiles from a tile table), against the
+    fp32 reference run segment by segment; lse is [Hq, T]."""
+    from primus_turbo.flydsl.attention.gfx1250.mha import interface
+
+    segments = [0]
+    for n in lengths:
+        segments.append(segments[-1] + n)
+    total = segments[-1]
+    q, k, v, dout = (t[0] for t in _inputs(1, total, total, hq, hkv, d=d))
+    qc, kc, vc = (t.to("cuda").requires_grad_() for t in (q, k, v))
+
+    class Varlen(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, q, k, v):
+            o, lse = interface.flash_attn_varlen_fwd(q, k, v, segments)
+            ctx.save_for_backward(q, k, v, o, lse)
+            ctx.mark_non_differentiable(lse)
+            return o, lse
+
+        @staticmethod
+        def backward(ctx, do, dlse):
+            return interface.flash_attn_varlen_bwd(do, *ctx.saved_tensors, segments)
+
+    out, lse = Varlen.apply(qc, kc, vc)
+    out.backward(dout.to("cuda"))
+    ref = [[] for _ in range(5)]
+    for a, e in zip(segments[:-1], segments[1:]):
+        if e == a:
+            continue
+        r = _reference(*(t[None, a:e] for t in (q, k, v, dout)), False)
+        for lst, x in zip(ref, r):
+            lst.append(x[0])  # lse [Hq, len], the others [len, H, D]
+    ref_out, ref_lse, ref_dq, ref_dk, ref_dv = (
+        torch.cat(x, dim=1 if i == 1 else 0) for i, x in enumerate(ref)
+    )
+    _check((out, lse, qc.grad, kc.grad, vc.grad), (ref_out, ref_lse, ref_dq, ref_dk, ref_dv))
 
 
 @needs_gfx1250
