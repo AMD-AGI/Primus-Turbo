@@ -273,7 +273,8 @@ def test_kernel_result_does_not_depend_on_the_launch():
 INF, NAN = math.inf, math.nan
 DEVICES = ["cpu", pytest.param("cuda", marks=cuda)]
 # (running lse, block lse) -> the merged lse: a finite pair (held to fp64 instead), a fully masked block, a fully masked running
-# row (an lse of -inf adds nothing: the other lse is the merged one), both masked, +inf, NaN
+# row (an lse of -inf adds nothing: the other lse is the merged one), both masked, +inf, NaN, and NaN against -inf (the
+# NaN lse is the merged one; ``out`` is the running row for a block of -inf, the block's for a running -inf)
 SPECIAL = {
     (0.5, 0.2): None,
     (0.5, -INF): 0.5,
@@ -286,6 +287,8 @@ SPECIAL = {
     (INF, INF): NAN,
     (NAN, 0.5): NAN,
     (0.5, NAN): NAN,
+    (NAN, -INF): NAN,
+    (-INF, NAN): NAN,
 }
 
 
