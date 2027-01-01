@@ -214,21 +214,12 @@ def test_fp8_usp_func_rejects_unaligned_global_length_before_communication():
 
 
 def test_fp8_usp_func_rejects_causal_q_longer_than_kv_before_communication():
-    import torch.distributed as dist
-
     import primus_turbo.pytorch as pt
 
-    owns_group = not dist.is_initialized()
-    if owns_group:
-        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
-    try:
-        # local q 128 x 2 ranks = 256 global, kv 64 x 2 = 128: both aligned to the FP8 block, q longer than kv
-        q, k, v = _qkv(b=1, s_q=128, s_kv=64, h_q=4, h_kv=4)
-        with pytest.raises(ValueError, match="causal attention with q longer than kv"):
-            pt.ops.flash_attn_fp8_usp_func(q, k, v, causal=True, ulysses_group=_Group())
-    finally:
-        if owns_group:
-            dist.destroy_process_group()
+    # local q 128 x 2 ranks = 256 global, kv 64 x 2 = 128: both aligned to the FP8 block, q longer than kv
+    q, k, v = _qkv(b=1, s_q=128, s_kv=64, h_q=4, h_kv=4)
+    with pytest.raises(ValueError, match="causal attention with q longer than kv"):
+        pt.ops.flash_attn_fp8_usp_func(q, k, v, causal=True, ulysses_group=_Group())
 
 
 def _cu(*lens):
