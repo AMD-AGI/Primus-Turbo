@@ -28,6 +28,7 @@ from primus_turbo.pytorch.core.backend import (
 )
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity
 from primus_turbo.pytorch.core.utils import is_gfx950
+from primus_turbo.pytorch.kernels.gemm import gemm_fp6_cat_impl as cat
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_cat_impl import gemm_fp6_cat_out_impl
 from primus_turbo.pytorch.kernels.gemm.gemm_fp6_impl import gemm_fp6_impl, mxfp6_pack_role
 from primus_turbo.pytorch.kernels.gemm.gemm_tilescale_utils import tilescale_cat_kernel_for
@@ -156,13 +157,21 @@ def test_flydsl_entry_runs_native_gemms_on_aiters_layout(name, how):
     )  # different pack layouts quantise alike; plus the extra rounding of two partial sums
 
 
-@pytest.mark.parametrize("name", ["flux_g32", "g4", "flux2_klein4b"])
-def test_flydsl_entry_is_its_contract_bitwise_and_two_steps_from_the_kernel(name):
+@pytest.mark.parametrize(
+    "name, chunk_rows",
+    [("flux_g32", None), ("g4", None), ("flux2_klein4b", None), ("flux_g32", 1000)],
+    ids=["flux_g32", "g4", "flux2_klein4b", "flux_g32_in_chunks"],
+)
+def test_flydsl_entry_is_its_contract_bitwise_and_two_steps_from_the_kernel(monkeypatch, name, chunk_rows):
     """The FLYDSL entry equals a torch emulation of its contract built from the two native ``gemm_fp6`` outputs, bit
     for bit, and the two-segment kernel (tilescale packs of the same data) within 2 bf16 steps of ``|h|`` plus the
-    rounding of the two partial sums (the two-GEMM entry rounds each GEMM to bf16 first)."""
+    rounding of the two partial sums (the two-GEMM entry rounds each GEMM to bf16 first). These shapes fit one chunk
+    of the torch epilogue, so one case sets a small chunk size and the epilogue runs several chunks on the real GEMMs."""
     shape = _SHAPES[name]
     m, n, k, k2, batch = shape
+    if chunk_rows is not None:
+        monkeypatch.setattr(cat, "_EPILOGUE_CHUNK_ELEMS", chunk_rows * n)
+        assert len(list(cat._epilogue_chunks(m, batch, n))) > 1
     xa, xm, wa, wm, bias, x, gate = _case(shape)
     ts = _packs(xa, xm, wa, wm, "tilescale")
     k_out, k_h = torch.empty_like(x), torch.empty_like(x)
