@@ -341,6 +341,14 @@ def test_layout_check_takes_a_file_or_a_directory_as_a_source(tmp_path, monkeypa
     assert "carries the gfx1250 tag" in errors[0]
 
 
+def test_layout_check_counts_the_hipified_twin_of_a_listed_source(tmp_path, monkeypatch):
+    # a build tree (walked, not read from git) holds the x.hip that hipify writes next to x.cu
+    files = ["csrc/kernels/x/x_gfx1250.cu", "csrc/kernels/x/x_gfx1250.hip", "csrc/kernels/x/y_gfx1250.hip"]
+    sources = "SOURCES = ('csrc/kernels/x/x_gfx1250.cu',)\n"
+    errors = _layout_errors(tmp_path, monkeypatch, files, extra=sources)
+    assert [e.split(":")[0] for e in errors] == ["csrc/kernels/x/y_gfx1250.hip"], errors
+
+
 @pytest.mark.parametrize(
     "entry",
     [

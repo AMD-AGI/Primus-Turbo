@@ -18,7 +18,7 @@ For every architecture that has a manifest:
     tag is listed: the tag is a whole segment of a file or directory name, segments being
     separated by ``_`` or ``.`` (``gemm/gfx1250/``, ``attention_flydsl_gfx1250_mha_impl.py``).
     The ``__init__.py`` of a directory named after the architecture goes with what the manifest
-    lists under that directory;
+    lists under that directory, and the ``.hip`` that hipify writes next to a listed ``.cu`` with it;
   * the architecture is a directory of its own: no directory name carries the tag next to other
     text (``hipkittens/gfx1250/mla/``, not ``hipkittens/gfx1250_mla/``), and under
     ``primus_turbo/flydsl/`` no file name carries it either (``<op>/<arch>/...``). The names that
@@ -202,6 +202,11 @@ def arch_dir_init(path: str, arch: str, prefixes: list[str]) -> bool:
     )
 
 
+def hipified_twin(path: str, prefixes: list[str]) -> bool:
+    """``x.hip``, which hipify writes next to a listed ``x.cu`` in a build tree (walked, not read from git)."""
+    return path.endswith(".hip") and path[: -len(".hip")] + ".cu" in prefixes
+
+
 def tagged_names(path: str, arch: str) -> list[str]:
     """The names of a path that carry the tag without being exactly ``<arch>`` where they must not,
     each as its own path: a directory name (``.../gfx1250_mla/``, with the slash), and under
@@ -249,9 +254,11 @@ def check() -> tuple[list[str], dict]:
             names = [part for part in path.split("/")]
             tagged = any(arch in re.split(r"[_.]", part) for part in names)
             # a directory claim covers what is under it, a file claim that file only
-            claimed = any(
-                path.startswith(c) if c.endswith("/") else path == c for c in prefixes
-            ) or arch_dir_init(path, arch, prefixes)
+            claimed = (
+                any(path.startswith(c) if c.endswith("/") else path == c for c in prefixes)
+                or arch_dir_init(path, arch, prefixes)
+                or hipified_twin(path, prefixes)
+            )
             if tagged and not claimed:
                 errors.append(
                     f"{path}: carries the {arch} tag but primus_turbo/arch/{arch}.py does not list it"
