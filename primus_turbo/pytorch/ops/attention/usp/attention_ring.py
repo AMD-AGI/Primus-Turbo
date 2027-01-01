@@ -13,18 +13,25 @@
 # rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
+"""Ring attention for context parallelism: the ring communication, the merge of each ring block into the running
+output, and the forward and backward loops over the ring.
+
+The merge (``update_out_and_lse``) is one fused Triton kernel (``primus_turbo.triton.attention.ring_merge``). It gives
+the same bits on every call, the first call of a process included, so it adds no difference between a restarted run
+and one that did not stop, and it needs no warm-up. (The attention backward kernels repeat their bits only with
+``deterministic=True``.)
+"""
+
 from typing import Optional, Tuple
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-# Re: https://github.com/pytorch/pytorch/pull/203621
-# This handles compatibility for torch.jit.script across different PyTorch versions.
-try:
-    _script = torch.jit.script
-except AttributeError:
-    from torch.jit._script import script as _script
+from primus_turbo.triton.attention.ring_merge import ring_merge_
+
+# dtypes the merge kernel reads (``out`` and ``lse`` are fp32); anything else takes the eager path
+_KERNEL_BLOCK_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 class RingComm:
@@ -68,14 +75,13 @@ class RingComm:
         self._ops = []
 
 
-@_script
-def _update_out_and_lse(
+def _merge_eager_(
     out: torch.Tensor,
     lse: torch.Tensor,
     block_out: torch.Tensor,
     block_lse: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-
+) -> None:
+    """The merge in torch operations, in place: the path of CPU tensors (and of any other layout than 4-D)."""
     block_out = block_out.to(torch.float32)
     block_lse = block_lse.transpose(-2, -1).unsqueeze(dim=-1)
 
@@ -83,9 +89,38 @@ def _update_out_and_lse(
     # torch.exp(lse - new_lse) * out + torch.exp(block_lse - new_lse) * block_out
     # For additional context and discussion, please refer to:
     # https://github.com/zhuzilin/ring-flash-attention/pull/34#issuecomment-2076126795
-    out = out - F.sigmoid(block_lse - lse) * (out - block_out)
-    lse = lse - F.logsigmoid(lse - block_lse)
-    return out, lse
+    new_out = out - F.sigmoid(block_lse - lse) * (out - block_out)
+    new_lse = lse - F.logsigmoid(lse - block_lse)
+    # an lse of -inf adds nothing: the merged lse is the other one (the formula gives -inf + inf = NaN there)
+    neg_inf = float("-inf")
+    new_lse = torch.where(lse == neg_inf, block_lse, torch.where(block_lse == neg_inf, lse, new_lse))
+    out.copy_(new_out)
+    lse.copy_(new_lse)
+
+
+def _merge_(
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    block_out: torch.Tensor,
+    block_lse: torch.Tensor,
+) -> None:
+    """Merge one block into the running ``out`` / ``lse`` in place: the fused Triton kernel on CUDA tensors of the dtypes
+    the attention kernels return, the eager torch operations on anything else.
+
+    The kernel gives the same bits on every call, the first one in a process included. (The TorchScript function that
+    this replaced ran the first call of each input signature unfused and the later calls fused, and the two round
+    differently.)
+    """
+    if (
+        out.is_cuda
+        and out.dim() == 4
+        and out.dtype == lse.dtype == torch.float32
+        and block_out.dtype in _KERNEL_BLOCK_DTYPES
+        and block_lse.dtype in _KERNEL_BLOCK_DTYPES
+    ):
+        ring_merge_(out, lse, block_out, block_lse)
+    else:
+        _merge_eager_(out, lse, block_out, block_lse)
 
 
 def update_out_and_lse(
@@ -95,18 +130,31 @@ def update_out_and_lse(
     block_lse: torch.Tensor,
     slice_=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Merge the block ``(block_out, block_lse)`` of a ring step into the running ``(out, lse)``.
+
+    ``out`` is fp32 ``[B, S, H, D]`` and ``lse`` is fp32 ``[B, S, H, 1]`` (a transposed view of an ``[B, H, S]`` buffer);
+    ``block_out`` is ``[B, S, H, D]`` and ``block_lse`` is ``[B, H, S]``, as the attention kernels return them. The
+    first call (``out is None``) starts the running state from the block, in new tensors. Every later call updates
+    ``out`` and ``lse`` in place, and returns them; with ``slice_`` only that part of them (a view: the merge writes
+    through it).
+    """
     if out is None:
         if slice_ is not None:
             raise RuntimeError("first update_out_and_lse should not pass slice_ args")
 
-        out = block_out.to(torch.float32)
-        lse = block_lse.transpose(-2, -1).unsqueeze(dim=-1)
+        # copies: the running state is updated in place, so it must not alias a block of the attention kernel
+        out = block_out.to(torch.float32, copy=True)
+        # (fp16 / bf16 are widened to fp32; an fp32 or fp64 lse keeps its dtype)
+        lse = block_lse.to(torch.promote_types(block_lse.dtype, torch.float32), copy=True)
+        lse = lse.transpose(-2, -1).unsqueeze(dim=-1)
     elif slice_ is not None:
         slice_out, slice_lse = out[slice_], lse[slice_]
-        slice_out, slice_lse = _update_out_and_lse(slice_out, slice_lse, block_out, block_lse)
-        out[slice_], lse[slice_] = slice_out, slice_lse
+        _merge_(slice_out, slice_lse, block_out, block_lse)
+        if slice_out._base is None:
+            # an advanced index gave copies, not views: write them back
+            out[slice_], lse[slice_] = slice_out, slice_lse
     else:
-        out, lse = _update_out_and_lse(out, lse, block_out, block_lse)
+        _merge_(out, lse, block_out, block_lse)
     return out, lse
 
 
