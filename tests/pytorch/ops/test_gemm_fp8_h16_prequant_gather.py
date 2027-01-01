@@ -960,9 +960,8 @@ def test_the_backward_op_reads_the_gathered_column_planes(monkeypatch, want, lay
         and xcs.data_ptr() == x_col_s.data_ptr()
     )
     assert (wd, ww) == want
-    if not want[
-        0
-    ]:  # no data gradient: the planes are its operand, so they are not read and the call gets empty ones
+    # no data gradient: the planes are its operand, so they are not read and the call gets empty ones
+    if not want[0]:
         assert w_col.numel() == 0 and w_col_s.numel() == 0 and w_col.dtype == w_col_s.dtype == torch.uint8
     elif layout == "k_major":  # the gathered planes, read in place
         assert w_col.data_ptr() == g[1].data_ptr() and w_col_s.data_ptr() == g[2].data_ptr()
