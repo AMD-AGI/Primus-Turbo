@@ -17,6 +17,7 @@ Hardware independent: the kernels are stubs, the GPU check is faked.
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import primus_turbo.common.envs as envs
 from primus_turbo.pytorch.core import backend as backend_module
@@ -639,6 +640,39 @@ def test_two_gemm_epilogue_chunks_tile_the_rows_in_whole_gate_periods_of_near_eq
             assert max(sizes) - min(sizes) <= batch, (m, batch, n)  # no sliver at the end
             fewest = -(-(m // batch) // max(1, budget // n // batch))
             assert len(chunks) == fewest, (m, batch, n)
+
+
+class _LargestFp32(TorchDispatchMode):
+    """The element count of the largest fp32 tensor that any op under it returns."""
+
+    def __init__(self):
+        super().__init__()
+        self.numel = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        for t in result if isinstance(result, (tuple, list)) else (result,):
+            if isinstance(t, torch.Tensor) and t.dtype == torch.float32:
+                self.numel = max(self.numel, t.numel())
+        return result
+
+
+def test_two_gemm_epilogue_fp32_temporaries_stay_within_one_chunk(monkeypatch):
+    """What the chunks are for: no fp32 tensor of the epilogue is larger than a chunk, whatever M is. Fails when the
+    epilogue goes back to one expression over the whole output."""
+    m, n, batch = 48, 8, 4
+    monkeypatch.setattr(cat, "_EPILOGUE_CHUNK_ELEMS", 3 * batch * n)  # 12 rows a chunk, four chunks
+    g = torch.Generator().manual_seed(0)
+    bf = lambda *s: torch.randn(*s, generator=g).bfloat16()  # noqa: E731
+    results = [bf(m, n), bf(m, n)]
+    monkeypatch.setattr(cat, "gemm_fp6_impl", lambda *a, **kw: results.pop(0))
+    bias, x, gate = bf(n), bf(m, n), bf(batch, n)
+    out, h = torch.empty(m, n, dtype=torch.bfloat16), torch.empty(m, n, dtype=torch.bfloat16)
+    chunk_rows = max(r1 - r0 for r0, r1 in cat._epilogue_chunks(m, batch, n))
+    assert chunk_rows < m
+    with _LargestFp32() as largest:
+        cat._two_gemms(*(None,) * 8, bias, x, gate, out, h, 0, 0, "aiter", BackendType.FLYDSL)
+    assert 0 < largest.numel <= chunk_rows * n
 
 
 def _fp64_epilogue(acc, bias, x, gate):
