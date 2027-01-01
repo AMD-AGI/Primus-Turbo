@@ -170,10 +170,13 @@ def can_store(main_grad: torch.Tensor, layout: str) -> bool:
     )
 
 
-# The tail of a joined-pack error that names the layout: which setting plans the tilescale layouts.
+# The tail of a joined-pack error that names the layout: which settings plan the tilescale layouts. Under autotune the plan
+# takes them only where the hybrid wins its race (``gemm_fp6_impl._plan_resolve_const``), so the remedy asks for it off.
 _TILESCALE_REMEDY = (
     ": only the FLYDSL_HYBRID backend reads them, so pass a Float6QuantConfig with "
-    "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend (set_gemm_backend, PRIMUS_TURBO_GEMM_BACKEND)"
+    "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend (set_gemm_backend, PRIMUS_TURBO_GEMM_BACKEND), "
+    "with autotune off (PRIMUS_TURBO_AUTO_TUNE, an MXFP6 autotune request): under autotune the plan takes them only "
+    "where the hybrid wins its race"
 )
 
 

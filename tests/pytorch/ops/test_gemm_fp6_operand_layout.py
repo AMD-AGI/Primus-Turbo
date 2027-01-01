@@ -259,6 +259,42 @@ def test_autotune_races_what_runs_hybrid_on_tilescale_against_native_on_aiters_l
     assert set(raced[:4]) == {(hybrid, "tilescale"), (native, "aiter")}
 
 
+def test_the_joined_pack_errors_remedy_holds_only_with_autotune_off(monkeypatch):
+    """A joined pack (``mlp_proj_fp6`` over ``[o | act]``, ``linear_act_fp6``'s gradient) refuses AITER's layouts and its error tells
+    the caller what plans the tilescale ones: the hybrid as ``default_backend``, no other backend pinned, and autotune off.
+    Under autotune the plan takes the tilescale layouts only where the hybrid wins its race, so a caller that followed the
+    first two and left autotune on can plan AITER's layouts and get the error again."""
+    from primus_turbo.pytorch.kernels.gemm import fp6_a6w6_kernel_set as kernel_set
+    from primus_turbo.pytorch.kernels.gemm.mlp_fp6_impl import join_mlp_fp6_layouts
+
+    hybrid, native = impl.GEMMFP6FlydslHybridBackend, impl.GEMMFP6FlydslBackend
+    raced, times = [], collections.defaultdict(lambda: 1.0)
+    _stub_profile(monkeypatch, times, raced)
+    config = Float6QuantConfig(default_backend=HYBRID)
+    m, n, k = 8192, 3072, 3072
+
+    def error():
+        impl._PLAN_BACKEND.clear()
+        impl.GEMMFP6KernelDispatcher._cache.clear()
+        layouts = join_mlp_fp6_layouts(impl.mxfp6_linear_plan(m, n, k, config=config))
+        return layouts, kernel_set.joined_pack_error(layouts, m, 1536, 1536)
+
+    layouts, why = error()  # autotune off: the opt-in alone plans tilescale
+    assert "aiter" not in layouts and why is None
+    times.update({(hybrid, "tilescale"): 2.0, (native, "aiter"): 1.0})  # the hybrid loses its race
+    for turn_autotune_on in (
+        lambda: GlobalBackendManager.set_auto_tune(True),
+        lambda: GlobalBackendManager.set_gemm_backend(None, PrecisionType.FP6, auto_tune=True),
+    ):
+        GlobalBackendManager.reset()
+        turn_autotune_on()
+        layouts, why = error()
+        assert layouts == "aiter,aiter,aiter" and why is not None
+        assert "with autotune off" in why and "only where the hybrid wins its race" in why
+    GlobalBackendManager.reset()
+    assert error()[1] is None  # the remedy, followed entirely, works
+
+
 def test_a_candidate_that_raises_loses_the_plans_race(monkeypatch):
     hybrid = impl.GEMMFP6FlydslHybridBackend
 

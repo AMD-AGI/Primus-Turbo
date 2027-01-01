@@ -452,6 +452,7 @@ def test_joined_pack_error_says_whether_the_linear_can_pack_its_legs_joined(monk
     assert "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend" in a6w6set.joined_pack_error(
         "aiter,aiter,aiter", M, KO, F_
     )
+    assert "with autotune off" in a6w6set.joined_pack_error("aiter,aiter,aiter", M, KO, F_)
     assert "FLYDSL_HYBRID" not in a6w6set.joined_pack_error(TS_LAYOUTS, M, 100, F_)
 
 
@@ -542,6 +543,7 @@ def test_grad_joined_pack_error_names_the_setting_that_plans_the_tilescale_layou
     hybrid = "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend"
     for layouts in ("aiter,aiter,aiter", "tilescale,fp4,aiter", "tilescale,aiter,fp4"):
         assert hybrid in a6w6set.grad_joined_pack_error(layouts, 256, 256, 512), layouts
+        assert "with autotune off" in a6w6set.grad_joined_pack_error(layouts, 256, 256, 512), layouts
     fwd = a6w6set.joined_pack_error("aiter,aiter,aiter", M, KO, F_)
     grad = a6w6set.grad_joined_pack_error("aiter,aiter,aiter", 256, 256, 512)
 
