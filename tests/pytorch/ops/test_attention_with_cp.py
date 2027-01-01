@@ -273,10 +273,12 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
         return out.detach(), lse, *(t.grad for t in shards)
 
     def _warm_up(self, func, mesh, q, k, v, grad, causal, **kwargs):
-        """Two throwaway calls before runs are compared to the bit. The ring merge (``_update_out_and_lse``) is a
-        TorchScript function: its first two calls in a process run the profiling executor and differ from the later,
-        fused ones in a few elements by one bf16 step (the repeats after them are identical; ``PYTORCH_JIT=0`` removes
-        the difference), with ``deterministic=True`` too."""
+        """Throwaway calls before runs are compared to the bit. The ring merge (``_update_out_and_lse``) is a
+        TorchScript function: its first call for each shape and dtype in a process runs the profiling executor (one
+        profiled call) and differs from the later, fused calls in the last fp32 bit of many elements, a few elements by
+        one bf16 step after the cast; the calls after it are identical, also with ``deterministic=True``, and
+        ``PYTORCH_JIT=0`` removes the difference. One call of the op settles every merge shape it makes; the second
+        call here is a margin."""
         for _ in range(2):
             self._usp_once(func, mesh, q, k, v, grad, causal, **kwargs)
 

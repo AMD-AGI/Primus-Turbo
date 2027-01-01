@@ -785,6 +785,15 @@ def flash_attn_usp_func(
     runs over every rank. After the Ulysses all-to-all the ranks of the Ulysses group hold other heads, so with a
     Ulysses group of more than one rank a ring over them gives a wrong result without an error. For Ulysses-only
     attention pass a ring group of one rank.
+
+    Ring merge numerics. With a ring group of more than one rank, each ring step after the first is merged into the
+    running output by a ``torch.jit.script`` function (``_update_out_and_lse`` in ``usp/attention_ring.py``).
+    TorchScript runs the first call of each input shape and dtype in a process through its profiling executor,
+    unfused, and the later calls fused, and the two round differently: the first ring merge of a shape and dtype
+    differs from the later ones in the last bit of the fp32 running output, in many elements. So the first
+    attention call of a shape and dtype in a process can differ in the last bits from a repeat of the same call; the
+    repeats after it are identical to each other, also with ``deterministic=True``. Setting ``PYTORCH_JIT=0`` for
+    the process removes the difference. A ring group of one rank calls no merge.
     """
     if qkv_format is None:
         qkv_format = _infer_qkv_format(q, k, v)

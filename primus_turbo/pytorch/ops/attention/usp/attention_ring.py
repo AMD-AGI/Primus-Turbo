@@ -68,6 +68,10 @@ class RingComm:
         self._ops = []
 
 
+# TorchScript: the first call of each input shape and dtype in a process runs through the profiling executor,
+# unfused, and the later calls fused. The two round differently (the last fp32 bit of many elements), so the first
+# ring merge of a shape and dtype differs from the later ones; the calls after it agree with each other.
+# ``PYTORCH_JIT=0`` removes the difference. Documented at ``flash_attn_usp_func``; the function is kept as it is.
 @_script
 def _update_out_and_lse(
     out: torch.Tensor,
