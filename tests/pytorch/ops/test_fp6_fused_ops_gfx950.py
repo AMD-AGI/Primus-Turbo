@@ -119,7 +119,9 @@ BIAS_GRAD_BOUND = 2.0**-8
 # differs by the split op's bf16 roundings of its two halves and of their sum against the joined op's one: three roundings of
 # at most 2^-9 each against one, 2^-7 is twice the expected 2^-8-ish and far below a misplaced K block (order 1). The
 # gradients' GEMMs contract H or M with the same operands and differ at most by the tile order of another N (an fp32
-# accumulation order, an ulp of a bf16 element now and then, and a flip of an MXFP4 code downstream of it).
+# accumulation order, an ulp of a bf16 element now and then, and a flip of an MXFP4 code downstream of it). The fused first
+# linear's weight gradient is measured bitwise the separate linears' on the rows of ``SPLIT_FIRST_ROWS`` (a wgrad GEMM over
+# N = NQ + F against NQ and F), pinned by ``test_the_weight_gradient_rows_are_bitwise_the_separate_linears``.
 JOINED_OUT_BOUND = 2.0**-7
 JOINED_GRAD_BOUND = 2.0**-6
 
@@ -1563,9 +1565,9 @@ SPLIT_FIRST_ROWS = tuple(
 def test_the_fused_first_linear_is_finite_and_within_a_bound_of_todays_composition(row):
     """The one A6W6 option of this op that changes numerics: the first linear's two dgrads (the head's and the activation's, each
     rounded to bf16, then added) as ONE dgrad over N. Every output and gradient is finite and within the bound of today's composition
-    on the same operands (the head as its own ``gemm_fp6``, the rest the unsplit ``mlp_proj_fp6``); the forward, the weight
-    gradients and the bias gradient are the same blocks and the same contractions, so those sit far inside the bound (bounds and
-    reasons at ``JOINED_OUT_BOUND``)."""
+    on the same operands (the head as its own ``gemm_fp6``, the rest the unsplit ``mlp_proj_fp6``); the forward and the weight
+    gradients are pinned bitwise by their own tests below, and the bias gradient is the same blocks and the same contractions, so
+    it sits far inside the bound (bounds and reasons at ``JOINED_OUT_BOUND``)."""
     driver = driver_of(row)
     driver.check_row(row)
     leaves, g = driver.inputs(row)
@@ -1609,6 +1611,27 @@ def test_the_head_and_the_pre_activation_are_bitwise_the_separate_linears(row):
     assert act.pre_view().shape == want_pre.shape and torch.equal(act.pre_view(), want_pre), (
         f"{row.id}: pre-activation"
     )
+
+
+@pytest.mark.parametrize("row", SPLIT_FIRST_ROWS, ids=lambda row: row.id)
+def test_the_weight_gradient_rows_are_bitwise_the_separate_linears(row):
+    """The weight gradient of ``linear_act_fp6`` (A6W6) is today's two weight gradients, to the bit: its first ``NQ`` rows are
+    the weight gradient of the head's own ``gemm_fp6``, the other ``F`` rows the weight gradient of the unsplit ``mlp_proj_fp6``
+    (``driver.split_run``, whose full-size gradient of ``w`` is the two slices'). The wgrad GEMM contracts ``M`` at ``N = NQ + F``
+    against ``NQ`` and ``F`` there, over the same packs of the gradient and of ``x``, and each output row is one dot product over
+    ``M`` in the same blocks; on the rows of ``SPLIT_FIRST_ROWS`` the accumulation order does not depend on the ``N`` of the GEMM,
+    and this pins it (another shape could pick another tile or split). Primus's ``fused_linear1`` says so."""
+    driver = driver_of(row)
+    driver.check_row(row)
+    leaves, g = driver.inputs(row)
+    got = run_row(driver, row, driver.op(row), leaves, g)
+    split = driver.split_run(row, leaves, g)
+    i = driver.names.index("grad_w")
+    nq = row.shape[2]
+    grad_w, want = got[i], split[i]
+    assert grad_w.shape == want.shape and grad_w.dtype == want.dtype, f"{row.id}: grad_w shape or dtype"
+    assert torch.equal(grad_w[:nq], want[:nq]), f"{row.id}: head rows of the weight gradient"
+    assert torch.equal(grad_w[nq:], want[nq:]), f"{row.id}: activation rows of the weight gradient"
 
 
 # the rows that say which GEMMs they run
