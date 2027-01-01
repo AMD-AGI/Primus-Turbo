@@ -305,20 +305,10 @@ def test_varlen_length_check_rejects_qkv_with_different_token_counts(t_k, t_v):
 
 
 def _varlen_usp(q, k, v, cu_q, cu_k, **kwargs):
-    import torch.distributed as dist
-
     import primus_turbo.pytorch as pt
 
-    owns_group = not dist.is_initialized()
-    if owns_group:  # the ring group (None = default world) only needs a size of 1
-        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
-    try:
-        return pt.ops.flash_attn_varlen_usp_func(
-            q, k, v, cu_q, cu_k, 192, 192, ulysses_group=_Group(), **kwargs
-        )
-    finally:
-        if owns_group:
-            dist.destroy_process_group()
+    # ring_group=None is no ring: the varlen function asks no process group about it
+    return pt.ops.flash_attn_varlen_usp_func(q, k, v, cu_q, cu_k, 192, 192, ulysses_group=_Group(), **kwargs)
 
 
 def test_varlen_usp_func_rejects_causal_q_longer_than_kv_before_communication():
