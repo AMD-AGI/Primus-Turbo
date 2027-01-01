@@ -56,10 +56,10 @@ def _attn_bwd(dout, q, k, v, out, lse, dq, dk, dv, causal=False, **_):
     dv.copy_(torch.einsum("bhqk,bqhd->bkhd", p, dout))
 
 
-def _shard(rank, seed):
+def _shard(rank, seed, s=S):
     g = torch.Generator().manual_seed(1000 * seed + rank)
     # float64: the ring's backward aliases its fp32 buffers when the inputs are fp32, which the bf16 kernels never hit
-    return [torch.randn(B, S, H, D, generator=g, dtype=torch.float64) for _ in range(4)]  # q, k, v, dout
+    return [torch.randn(B, s, H, D, generator=g, dtype=torch.float64) for _ in range(4)]  # q, k, v, dout
 
 
 def _gather(x):
@@ -108,7 +108,9 @@ def _fp8_none_is_no_ring(rank, q, k, v):
 def _worker(rank, init_file, case):
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD)
     try:
-        q, k, v, dout = _shard(rank, seed=1)
+        # the FP8 function refuses a global length that is not a multiple of its block size
+        block = flash_attn_usp_interface.FIXED_BLOCK_M if case == "fp8_none_is_no_ring" else S
+        q, k, v, dout = _shard(rank, seed=1, s=block)
         if case == "none_is_local":
             out, lse, *_ = ring_attn_fwd(None, _attn, q, k, v)
             want_out, want_lse, want_dq, want_dk, want_dv = _local_reference(q, k, v, dout)
