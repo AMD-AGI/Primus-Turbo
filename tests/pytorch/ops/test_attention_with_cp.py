@@ -281,16 +281,6 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
         out.backward(grad.chunk(ws, 1)[rank].contiguous())
         return out.detach(), lse, *(t.grad for t in shards)
 
-    def _warm_up(self, func, mesh, q, k, v, grad, causal, **kwargs):
-        """Throwaway calls before runs are compared to the bit. The ring merge (``_update_out_and_lse``) is a
-        TorchScript function: its first call for each shape and dtype in a process runs the profiling executor (one
-        profiled call) and differs from the later, fused calls in the low fp32 bits of many elements, a few elements by
-        one bf16 step after the cast; the calls after it are identical, also with ``deterministic=True``, and
-        ``PYTORCH_JIT=0`` removes the difference. One call of the op settles every merge shape it makes; the second
-        call here is a margin."""
-        for _ in range(2):
-            self._usp_once(func, mesh, q, k, v, grad, causal, **kwargs)
-
     def _full_bshd(self, s_q, s_kv, heads_q, heads_kv, head_dim=128, batch=2):
         device = torch.device("cuda", self.rank)
         mk = lambda s, h: torch.randn(batch, s, h, head_dim, device=device, dtype=torch.bfloat16)  # noqa: E731
@@ -323,7 +313,6 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
             torch.testing.assert_close(
                 lse, want, atol=2e-2, rtol=0, msg=lambda m, where=where: f"{where}: {m}"
             )
-            self._warm_up(pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal)
             out, *_ = self._usp_once(pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal, return_lse=True)
             plain, *_ = self._usp_once(pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal)
             self.assertTrue(torch.equal(out, plain), f"return_lse changed the output, {where}")
@@ -354,7 +343,6 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
             mesh = init_device_mesh("cuda", (ring_degree, ulysses_degree), mesh_dim_names=("ring", "ulysses"))
             heads, s = 2 * ws, 256 * ws
             q, k, v, grad = self._full_bshd(s, s, heads, heads)
-            self._warm_up(pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal, deterministic=True)
             first = self._usp_once(
                 pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal, deterministic=True
             )
@@ -395,7 +383,6 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
             )
             self.assertIs(module.attention_fn, pt.ops.flash_attn_usp_func)
             as_module = lambda *a, module=module, **kw: module(*a)  # noqa: E731
-            self._warm_up(as_module, mesh, q, k, v, grad, causal)
             via_module = self._usp_once(as_module, mesh, q, k, v, grad, causal)
             direct = self._usp_once(
                 pt.ops.flash_attn_usp_func, mesh, q, k, v, grad, causal, deterministic=True, return_lse=True
@@ -415,7 +402,6 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
                 )
                 self.assertIs(module.attention_fn, pt.ops.flash_attn_fp8_usp_func)
                 as_module = lambda *a, module=module, **kw: module(*a)  # noqa: E731
-                self._warm_up(as_module, mesh, q, k, v, grad, causal)
                 via_module = self._usp_once(as_module, mesh, q, k, v, grad, causal)
                 direct = self._usp_once(pt.ops.flash_attn_fp8_usp_func, mesh, q, k, v, grad, causal)
                 for name, x, y in zip(("out", "lse", "dq", "dk", "dv"), via_module, direct):
