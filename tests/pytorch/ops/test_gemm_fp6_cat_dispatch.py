@@ -554,6 +554,59 @@ def test_two_gemm_epilogue_is_bitwise_its_contract(stubs):
     assert torch.equal(ops["h"], want_h) and torch.equal(ops["out"], want_out)
 
 
+def _whole_epilogue(acc, acc2, bias, x, gate, out, h):
+    """The two-GEMM epilogue as one expression over the whole output: how it was written before it worked in row
+    chunks (its fp32 temporaries are several times ``out``'s size)."""
+    m, n = out.shape
+    batch = gate.shape[0]
+    h32 = (acc.float() + acc2.float()).to(torch.bfloat16).float() + bias.float()
+    h.copy_(h32)
+    res = h32.view(m // batch, batch, n) * gate.float().unsqueeze(0) + x.float().reshape(m // batch, batch, n)
+    out.copy_(res.view(m, n))
+
+
+@pytest.mark.parametrize("strided", [False, True], ids=["contiguous", "strided"])
+@pytest.mark.parametrize("chunk_rows", [1, 2 * B + 1, 3 * B, 5 * B, 10_000], ids=lambda r: f"chunk{r}")
+@pytest.mark.parametrize(
+    "shape", [(48, 8, 4), (48, 8, 1), (40, 6, 8), (16, 8, 16), (96, 4, 32), (6, 5, 3), (9, 3, 9)], ids=str
+)
+def test_two_gemm_epilogue_in_row_chunks_is_bitwise_the_whole_output_epilogue(
+    monkeypatch, shape, chunk_rows, strided
+):
+    """The epilogue works on chunks of rows (whole gate periods; the last one may be shorter) so that its fp32
+    temporaries stay small: every step is elementwise, so the bits are those of the same expression over the whole
+    output, for a chunk of one period up to one of more than M rows, M not a multiple of the chunk, a strided ``x`` and
+    gate, and strided ``out`` / ``h`` (a chunk is a view)."""
+    m, n, batch = shape
+    g = torch.Generator().manual_seed(7)
+    bf = lambda *s: (torch.randn(*s, generator=g) * 3).bfloat16()  # noqa: E731
+    acc, acc2, bias = bf(m, n), bf(m, n), bf(n)
+    if strided:
+        x, gate = bf(m, 2 * n)[:, :n], bf(batch, 3 * n)[:, 2 * n :]
+        outs = [torch.zeros(m, 2 * n, dtype=torch.bfloat16)[:, :n] for _ in range(4)]
+    else:
+        x, gate = bf(m, n), bf(batch, n)
+        outs = [torch.zeros(m, n, dtype=torch.bfloat16) for _ in range(4)]
+    out, h, want_out, want_h = outs
+    _whole_epilogue(acc, acc2, bias, x, gate, want_out, want_h)
+    monkeypatch.setattr(cat, "_EPILOGUE_CHUNK_ELEMS", chunk_rows * n)
+    assert cat._epilogue_rows(batch, n) % batch == 0
+    results = [acc, acc2]
+    monkeypatch.setattr(cat, "gemm_fp6_impl", lambda *a, **kw: results.pop(0))
+    operands = (None,) * 8  # they go to the stubbed GEMMs
+    cat._two_gemms(*operands, bias, x, gate, out, h, 0, 0, "aiter", BackendType.FLYDSL)
+    assert torch.equal(out, want_out) and torch.equal(h, want_h)
+
+
+def test_two_gemm_epilogue_chunks_are_whole_gate_periods_within_the_budget():
+    budget = cat._EPILOGUE_CHUNK_ELEMS
+    for batch, n in [(1, 3072), (32, 3072), (64, 3072), (256, 3072), (32, 6144), (8, 1 << 23), (4, 1)]:
+        rows = cat._epilogue_rows(batch, n)
+        assert rows >= batch and rows % batch == 0, (batch, n)
+        assert rows * n <= max(budget, batch * n), (batch, n)  # one gate period may exceed the budget
+        assert rows * n > budget // 2 or rows == batch, (batch, n)  # and a chunk is not needlessly small
+
+
 def _fp64_epilogue(acc, bias, x, gate):
     """The contract in fp64 from the exact accumulator ``acc``: ``h32 = acc + bias``; ``out = gate * h32 + x``."""
     h32 = acc.double() + bias.double()

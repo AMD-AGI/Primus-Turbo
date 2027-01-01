@@ -165,6 +165,18 @@ def _epilogue_ok(bias, x, gate, out, h) -> bool:
     return _epilogue_problem(bias, x, gate, out, h) is None
 
 
+# The torch epilogue of the two-GEMM paths works in fp32 on chunks of rows of about this many elements: the fp32
+# temporaries of a whole [M, N] output would add up to several times its size. Every step is elementwise (a row's gate
+# row is ``row % batch``, and a chunk is a whole number of gate periods), so the chunking changes no bit. Chunks a
+# quarter of this size made the eager epilogue slower on a GPU (too many small launches), so the size stays here.
+_EPILOGUE_CHUNK_ELEMS = 1 << 24
+
+
+def _epilogue_rows(batch: int, n: int) -> int:
+    """Rows per chunk of the torch epilogue: a whole number of gate periods (``batch`` rows), and at least one."""
+    return max(batch, _EPILOGUE_CHUNK_ELEMS // max(n, 1) // batch * batch)
+
+
 def _two_gemms(
     a, a_scale, b, b_scale, a2, a2_scale, b2, b2_scale, bias, x, gate, out, h, k, k2, layout, backend
 ):
@@ -174,12 +186,18 @@ def _two_gemms(
     g = ScalingGranularity.MX_BLOCKWISE.value
     acc = gemm_fp6_impl(a, a_scale, b, b_scale, m, n, k, torch.bfloat16, g, None, layout, backend.value)
     acc2 = gemm_fp6_impl(a2, a2_scale, b2, b2_scale, m, n, k2, torch.bfloat16, g, None, layout, backend.value)
-    # the contract's epilogue in fp32 on the sum of the two bf16 results (sbhd rows: row = s * batch + b)
+    # the contract's epilogue in fp32 on the sum of the two bf16 results (sbhd rows: row = s * batch + b), a chunk of
+    # rows at a time
     batch = gate.shape[0]
-    h32 = (acc.float() + acc2.float()).to(torch.bfloat16).float() + bias.float()
-    h.copy_(h32)
-    res = h32.view(m // batch, batch, n) * gate.float().unsqueeze(0) + x.float().reshape(m // batch, batch, n)
-    out.copy_(res.view(m, n))
+    bias32, gate32 = bias.float(), gate.float().unsqueeze(0)
+    rows = _epilogue_rows(batch, n)
+    for r0 in range(0, m, rows):
+        r1 = min(r0 + rows, m)
+        h32 = (acc[r0:r1].float() + acc2[r0:r1].float()).to(torch.bfloat16).float() + bias32
+        h[r0:r1].copy_(h32)
+        periods = (r1 - r0) // batch
+        res = h32.view(periods, batch, n) * gate32 + x[r0:r1].float().reshape(periods, batch, n)
+        out[r0:r1].copy_(res.view(r1 - r0, n))
 
 
 class GEMMFP6CatHybridBackend(KernelBackend):
