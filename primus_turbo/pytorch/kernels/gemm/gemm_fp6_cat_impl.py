@@ -166,15 +166,21 @@ def _epilogue_ok(bias, x, gate, out, h) -> bool:
 
 
 # The torch epilogue of the two-GEMM paths works in fp32 on chunks of rows of about this many elements: the fp32
-# temporaries of a whole [M, N] output would add up to several times its size. Every step is elementwise (a row's gate
-# row is ``row % batch``, and a chunk is a whole number of gate periods), so the chunking changes no bit. Chunks a
-# quarter of this size made the eager epilogue slower on a GPU (too many small launches), so the size stays here.
+# temporaries of a whole [M, N] output would add up to several times its size, and about five chunk-sized fp32
+# buffers are live at once. Every step is elementwise (a row's gate row is ``row % batch``, and a chunk is a whole
+# number of gate periods), so the chunking changes no bit. Chunks a quarter of this size made the eager epilogue
+# slower on a GPU (too many small launches), so the size stays here.
 _EPILOGUE_CHUNK_ELEMS = 1 << 24
 
 
-def _epilogue_rows(batch: int, n: int) -> int:
-    """Rows per chunk of the torch epilogue: a whole number of gate periods (``batch`` rows), and at least one."""
-    return max(batch, _EPILOGUE_CHUNK_ELEMS // max(n, 1) // batch * batch)
+def _epilogue_chunks(m: int, batch: int, n: int):
+    """The ``(r0, r1)`` row ranges the torch epilogue of an ``[m, n]`` output works on: whole gate periods (``batch``
+    rows), the fewest chunks that keep each within ``_EPILOGUE_CHUNK_ELEMS`` (one period may exceed it), and of equal
+    size to within one period, so that the last one is never a sliver."""
+    periods = m // batch
+    chunks = -(-periods // max(1, _EPILOGUE_CHUNK_ELEMS // max(n, 1) // batch))
+    for i in range(chunks):
+        yield i * periods // chunks * batch, m if i + 1 == chunks else (i + 1) * periods // chunks * batch
 
 
 def _two_gemms(
@@ -187,12 +193,10 @@ def _two_gemms(
     acc = gemm_fp6_impl(a, a_scale, b, b_scale, m, n, k, torch.bfloat16, g, None, layout, backend.value)
     acc2 = gemm_fp6_impl(a2, a2_scale, b2, b2_scale, m, n, k2, torch.bfloat16, g, None, layout, backend.value)
     # the contract's epilogue in fp32 on the sum of the two bf16 results (sbhd rows: row = s * batch + b), a chunk of
-    # rows at a time
+    # rows at a time; acc and acc2 stay live until the last rows are summed
     batch = gate.shape[0]
     bias32, gate32 = bias.float(), gate.float().unsqueeze(0)
-    rows = _epilogue_rows(batch, n)
-    for r0 in range(0, m, rows):
-        r1 = min(r0 + rows, m)
+    for r0, r1 in _epilogue_chunks(m, batch, n):
         h32 = (acc[r0:r1].float() + acc2[r0:r1].float()).to(torch.bfloat16).float() + bias32
         h[r0:r1].copy_(h32)
         periods = (r1 - r0) // batch

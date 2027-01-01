@@ -590,7 +590,6 @@ def test_two_gemm_epilogue_in_row_chunks_is_bitwise_the_whole_output_epilogue(
     out, h, want_out, want_h = outs
     _whole_epilogue(acc, acc2, bias, x, gate, want_out, want_h)
     monkeypatch.setattr(cat, "_EPILOGUE_CHUNK_ELEMS", chunk_rows * n)
-    assert cat._epilogue_rows(batch, n) % batch == 0
     results = [acc, acc2]
     monkeypatch.setattr(cat, "gemm_fp6_impl", lambda *a, **kw: results.pop(0))
     operands = (None,) * 8  # they go to the stubbed GEMMs
@@ -598,13 +597,30 @@ def test_two_gemm_epilogue_in_row_chunks_is_bitwise_the_whole_output_epilogue(
     assert torch.equal(out, want_out) and torch.equal(h, want_h)
 
 
-def test_two_gemm_epilogue_chunks_are_whole_gate_periods_within_the_budget():
+def test_two_gemm_epilogue_chunks_tile_the_rows_in_whole_gate_periods_of_near_equal_size():
     budget = cat._EPILOGUE_CHUNK_ELEMS
-    for batch, n in [(1, 3072), (32, 3072), (64, 3072), (256, 3072), (32, 6144), (8, 1 << 23), (4, 1)]:
-        rows = cat._epilogue_rows(batch, n)
-        assert rows >= batch and rows % batch == 0, (batch, n)
-        assert rows * n <= max(budget, batch * n), (batch, n)  # one gate period may exceed the budget
-        assert rows * n > budget // 2 or rows == batch, (batch, n)  # and a chunk is not needlessly small
+    shapes = [  # (m, batch, n); the 2nd to 4th end in a short tail if every chunk but the last is as large as fits
+        (4096, 32, 3072),
+        (32768, 1, 3072),
+        (16384, 8, 6144),
+        (16384, 32, 3072),
+        (32768, 64, 6144),
+        (64, 4, 1 << 23),  # a period larger than the budget
+        (12, 4, 1),
+        (0, 4, 8),
+    ]
+    for m, batch, n in shapes:
+        chunks = list(cat._epilogue_chunks(m, batch, n))
+        sizes = [r1 - r0 for r0, r1 in chunks]
+        assert sum(sizes) == m and all(size > 0 for size in sizes), (m, batch, n)
+        assert all(a[1] == b[0] for a, b in zip(chunks, chunks[1:])), (m, batch, n)  # no gap, no overlap
+        assert all(size % batch == 0 for size in sizes), (m, batch, n)  # whole gate periods
+        if chunks:
+            assert chunks[0][0] == 0 and chunks[-1][1] == m
+            assert max(sizes) * n <= max(budget, batch * n), (m, batch, n)  # one period may exceed the budget
+            assert max(sizes) - min(sizes) <= batch, (m, batch, n)  # no sliver at the end
+            fewest = -(-(m // batch) // max(1, budget // n // batch))
+            assert len(chunks) == fewest, (m, batch, n)
 
 
 def _fp64_epilogue(acc, bias, x, gate):
