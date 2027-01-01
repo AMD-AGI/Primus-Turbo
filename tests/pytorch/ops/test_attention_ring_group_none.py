@@ -11,16 +11,22 @@ all-to-all every rank holds other heads, so a ring over the default group (what 
 describes) merges the keys and values of ranks that own other heads into the softmax. ``None`` has to run the
 attention once on the local shard, as a size-1 ring group does.
 
-CPU only: two gloo ranks and a pure-torch attention in place of the CK kernel. The check is on the ring functions,
-which is where ``None`` used to turn into the default group; each rank gets different q, k and v, as it has after
-the all-to-all.
+``flash_attn_fp8_usp_func`` takes no ring at all and refuses a ring group of more than one rank; ``None`` is no
+ring there as well, so it must not be refused on a multi-rank default group.
+
+CPU only: two gloo ranks and a pure-torch attention in place of the CK and Triton kernels. The check of
+``flash_attn_usp_func`` is on the ring functions, which is where ``None`` used to turn into the default group;
+each rank gets different q, k and v, as it has after the all-to-all.
 """
+
+from unittest import mock
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from primus_turbo.pytorch.ops.attention import flash_attn_usp_interface
 from primus_turbo.pytorch.ops.attention.usp.attention_ring import (
     ring_attn_bwd,
     ring_attn_fwd,
@@ -70,6 +76,35 @@ def _local_reference(q, k, v, dout):
     return out.detach(), lse.detach(), q.grad, k.grad, v.grad
 
 
+def _fp8_none_is_no_ring(rank, q, k, v):
+    """``flash_attn_fp8_usp_func`` with ``ring_group=None`` or a size-1 group runs on the local shard; a group of both
+    ranks is refused. The Triton kernel and the block quantisation are replaced by the pure-torch attention."""
+
+    def fake_forward(q, k, v, *args, **kwargs):
+        out, lse, _, _ = _attn(q, k, v)
+        return out, lse, None
+
+    # every rank creates every group, in the same order, and keeps its own
+    alone = [dist.new_group([r]) for r in range(WORLD)][rank]
+    with (
+        mock.patch.object(flash_attn_usp_interface, "attention_triton_forward_impl", fake_forward),
+        mock.patch.object(flash_attn_usp_interface, "block_scaling_node", lambda t, use_fp8: (t, None)),
+        mock.patch.object(flash_attn_usp_interface, "get_p_scale", lambda use_fp8: 1.0),
+        torch.no_grad(),
+    ):
+        q, k, v = (t.float() for t in (q, k, v))
+        want = _attn(q, k, v)[0]
+        for ring_group in (None, alone):
+            out = flash_attn_usp_interface.flash_attn_fp8_usp_func(
+                q, k, v, ulysses_group=alone, ring_group=ring_group
+            )
+            torch.testing.assert_close(out, want)
+        with pytest.raises(AssertionError, match="ring attention not supported for fp8"):
+            flash_attn_usp_interface.flash_attn_fp8_usp_func(
+                q, k, v, ulysses_group=alone, ring_group=dist.group.WORLD
+            )
+
+
 def _worker(rank, init_file, case):
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD)
     try:
@@ -99,12 +134,14 @@ def _worker(rank, init_file, case):
             torch.testing.assert_close(dq, q_all[rank].grad, atol=1e-5, rtol=1e-5)
             torch.testing.assert_close(dk, k_all.grad.chunk(WORLD, dim=1)[rank], atol=1e-5, rtol=1e-5)
             torch.testing.assert_close(dv, v_all.grad.chunk(WORLD, dim=1)[rank], atol=1e-5, rtol=1e-5)
+        elif case == "fp8_none_is_no_ring":
+            _fp8_none_is_no_ring(rank, q, k, v)
         else:
             raise AssertionError(case)
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("case", ["none_is_local", "world_group_rings"])
+@pytest.mark.parametrize("case", ["none_is_local", "world_group_rings", "fp8_none_is_no_ring"])
 def test_ring_group(tmp_path, case):
     mp.spawn(_worker, args=(str(tmp_path / "store"), case), nprocs=WORLD, join=True)

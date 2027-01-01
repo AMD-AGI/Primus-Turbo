@@ -36,7 +36,7 @@ from .usp.attention_a2a_helper import (
     get_attention_cp_a2a_helper,
     get_attention_varlen_cp_a2a_helper,
 )
-from .usp.attention_ring import ring_attn_bwd, ring_attn_fwd
+from .usp.attention_ring import _ring_size, ring_attn_bwd, ring_attn_fwd
 
 
 class AttentionCKFunctionCPA2A(torch.autograd.Function):
@@ -339,7 +339,7 @@ class AttentionTritonFunctionCPA2A(torch.autograd.Function):
         ring_group,
     ):
         assert bias is None
-        assert dist.get_world_size(ring_group) == 1, (
+        assert _ring_size(ring_group) == 1, (
             "currently ring attention not supported for fp8, since triton implementation does not use the standard flash attention interface"
         )
         if softmax_scale is None:
