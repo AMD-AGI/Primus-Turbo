@@ -13,6 +13,7 @@ gate from its row 0), and the kernel arguments must keep the kernarg layout of t
 (each address followed by the by-value block a layout-dynamic tensor carries) so the compiled code is unchanged.
 """
 
+import contextlib
 import inspect
 
 import pytest
@@ -66,11 +67,29 @@ def test_cat_args_are_the_operand_addresses():
     assert args == want
 
 
-def test_cat_launch_cache_is_bounded():
-    """M is compiled into the two-segment kernel, so a variable-M workload makes a launcher per M: the cache is bounded
-    (the M-keyed launch caches of the other FlyDSL GEMMs hold 128 to 256 entries)."""
-    maxsize = K._cat_launch.cache_info().maxsize
-    assert maxsize is not None and maxsize <= 256
+def test_cat_launcher_cache_is_consulted_once_per_compiled_kernel(monkeypatch):
+    """M is compiled into the two-segment kernel. ``_run`` asks ``_cat_launch`` for a launcher only when it compiles,
+    so on one device the launcher cache never hits; the growth a variable M causes is in ``_COMPILED``, one compiled
+    kernel per device and shape, which nothing evicts. A second device compiling a shape builds no launcher again."""
+    monkeypatch.setattr(K, "_COMPILED", {})
+    monkeypatch.setattr(K.flyc, "compile", lambda launch, *args: lambda *a: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda idx: contextlib.nullcontext())
+    K._cat_launch.cache_clear()
+    n, k, k2, batch = 768, 3072, 12288, 32
+
+    def call(device, m):
+        K._run((device, "cat", m, n, k, k2, batch), lambda: K._cat_launch(m, n, k, k2, batch), ())
+
+    for m in (512, 768, 1024):
+        for _ in range(3):
+            call(0, m)
+    info = K._cat_launch.cache_info()
+    assert (info.hits, info.misses) == (0, 3)
+    assert len(K._COMPILED) == 3
+    call(1, 512)
+    info = K._cat_launch.cache_info()
+    assert (info.hits, info.misses) == (1, 3)
+    assert len(K._COMPILED) == 4
 
 
 def _launch_params(launch):
