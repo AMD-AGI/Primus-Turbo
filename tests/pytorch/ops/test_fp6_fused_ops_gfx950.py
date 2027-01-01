@@ -1584,6 +1584,26 @@ def test_the_fused_first_linear_is_finite_and_within_a_bound_of_todays_compositi
         )
 
 
+@pytest.mark.parametrize("row", SPLIT_FIRST_ROWS, ids=lambda row: row.id)
+def test_the_head_and_the_pre_activation_are_bitwise_the_separate_linears(row):
+    """The forward of ``linear_act_fp6`` (A6W6) is today's two linears, to the bit: one GEMM over all of N whose rows are the rows of the
+    separate GEMMs (``x @ w[:NQ].T`` for the head, ``x @ w[NQ:].T`` for the pre-activation), over the same packs of ``x`` and of the
+    weight's blocks. The module docstring of ``linear_act_fp6_a6w6_impl`` and Primus's ``fused_linear1`` say so; this pins it."""
+    driver = driver_of(row)
+    driver.check_row(row)
+    (x, w, b_m, _), _ = driver.inputs(row)
+    cfg = A6W6_CONFIGS[row.cfg]
+    nq, f = row.shape[2], row.shape[3]
+    with torch.no_grad():
+        head, act = OPS["linear_act_fp6"].linear_act_fp6(x, w, b_m, cfg, act_features=f)
+        want_head = OPS["gemm_fp6"].gemm_fp6(x, w[:nq], False, True, None, cfg)
+        want_pre = OPS["gemm_fp6"].gemm_fp6(x, w[nq:], False, True, None, cfg)
+    assert head.shape == want_head.shape and torch.equal(head, want_head), f"{row.id}: head"
+    assert act.pre_view().shape == want_pre.shape and torch.equal(act.pre_view(), want_pre), (
+        f"{row.id}: pre-activation"
+    )
+
+
 # the rows that say which GEMMs they run
 GEMM_ROWS = tuple(r for r in ROWS if hasattr(driver_of(r), "gemm_shapes"))
 
