@@ -18,7 +18,7 @@ import pytest
 
 import primus_turbo
 from primus_turbo import arch, capabilities
-from primus_turbo.arch import gfx1250
+from primus_turbo.arch import gfx950, gfx1250
 
 pytestmark = pytest.mark.gfx1250
 
@@ -92,6 +92,15 @@ def test_has():
         files = [n for n in gfx1250.FEATURES[feature] if n.startswith("files:")]
         assert answer == all(any(_PKG_DIR.glob(n[len("files:") :])) for n in files), feature
     assert capabilities.features("gfx000") == {}
+
+
+def test_gfx950_has_its_features_only():
+    assert arch.manifest("gfx950:sramecc+:xnack-") is gfx950 and gfx950.ARCH in arch.KNOWN_ARCHS
+    table = capabilities.features("gfx950")
+    assert set(table) == set(gfx950.FEATURES) and all(table.values())
+    assert capabilities.has("grouped_gemm.flydsl.bf16.wgrad_accum", arch="gfx950")
+    assert not capabilities.has("mega_moe.bf16", arch="gfx950")
+    assert not capabilities.has("normalization.flydsl.muse_norm_bwd", arch="gfx1250")
 
 
 def test_a_feature_naming_something_unlisted_reads_false(monkeypatch):

@@ -30,7 +30,8 @@ features built on them. It is
     invisible to the check, so tag it or list it,
   * the one file to read, or to route reviews by, for an architecture.
 
-An architecture gets a manifest when someone needs one; gfx1250 (MI455X) has one today.
+An architecture gets a manifest when someone needs one; gfx1250 (MI455X) and gfx950 (MI350X /
+MI355X) have one today.
 
 ``device_arch`` answers "which architecture is this device". It does not answer which target
 FlyDSL compiles for (``flydsl.runtime.device.get_rocm_arch``, which ``FLYDSL_GPU_ARCH``
