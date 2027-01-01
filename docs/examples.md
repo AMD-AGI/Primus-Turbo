@@ -340,9 +340,14 @@ FP8 (including **MXFP8**) quantization is configured through `Float8QuantConfig`
   - A backend set with `set_gemm_backend()` / `PRIMUS_TURBO_GEMM_BACKEND`, or chosen by auto-tune, still takes precedence, and a shape the backend cannot run falls back to another backend.
   - Dense GEMMs only: `grouped_gemm_fp8` and `grouped_mlp_fp8` reject a config that sets it.
 - **dgrad_format**, **wgrad_format** (optional, default `None`)
-  - `None` keeps the backward in the forward's format. `Format.E2M1_X2` runs the backward GEMMs of `gemm_fp8` in MXFP4 with the forward unchanged; both fields must be equal, it needs gfx950, and `format=HYBRID` is refused. The MXFP4 recipe follows the forward granularity: `MX_BLOCKWISE` (an MXFP8 forward) uses `gemm_fp4`'s backward, and other granularities have none yet. Only the dense `gemm_fp8` reads them: `grouped_gemm_fp8` and `grouped_mlp_fp8` reject a config that sets them. Inputs are bfloat16 / float16; any M of at least 1 (padded inside the op), and N a multiple of 32 when a gradient is needed.
+  - `None` keeps the backward in the forward's format. `Format.E2M1_X2` runs the backward GEMMs of `gemm_fp8` in MXFP4 with the forward unchanged; both fields must be equal, it needs gfx950, and `format=HYBRID` is refused. The MXFP4 recipe follows the forward granularity, and each recipe has its own operand rules; other granularities have none yet. Only the dense `gemm_fp8` reads the two fields: `grouped_gemm_fp8` and `grouped_mlp_fp8` reject a config that sets them.
+    - `MX_BLOCKWISE` (an MXFP8 forward) uses `gemm_fp4`'s backward. Inputs are bfloat16 / float16; any M of at least 1 (padded inside the op), and N a multiple of 32 when a gradient is needed.
+    - `TENSORWISE` with `strategy=DELAYED` and `format=E4M3` (an FP8 forward) runs the `h16_all` recipe, see [delayed scaling](#32-fp8-gemm) below. Inputs are bfloat16 only, `a [M, K]` and `b [N, K]` (`trans_b=True`); N and K positive multiples of 256, with or without a gradient; any M of at least 1 (padded inside the op); the output is bfloat16.
 - **fp4_backward** (optional, default `None`)
-  - The `Float4QuantConfig` of the MXFP4 backward (gradient SR, scale rounding, preshuffle, `default_backend`, which is the backend of the backward GEMMs); `None` means `Float4QuantConfig()`. Only with an `E2M1_X2` backward format. See [MXFP4 training](./features/mxfp4.md#mxfp8-forward-with-an-mxfp4-backward).
+  - The `Float4QuantConfig` of the MXFP4 backward (gradient SR, scale rounding, preshuffle, `default_backend`, which is the backend of the backward GEMMs); `None` means `Float4QuantConfig()`. Only with an `E2M1_X2` backward format, and it configures the `MX_BLOCKWISE` recipe only: the `TENSORWISE` `h16_all` recipe has no knobs, so there it must be `None` or `Float4QuantConfig()` and any other value raises `ValueError`. See [MXFP4 training](./features/mxfp4.md#mxfp8-forward-with-an-mxfp4-backward).
+- **strategy**
+  - `ScalingStrategy.DYNAMIC` (default): each cast measures its input's amax first.
+  - `ScalingStrategy.DELAYED`: casts with scales kept from earlier steps, updated once per optimizer step by a `DelayedScaling` recipe (see [3.2](#32-fp8-gemm)). `TENSORWISE` with FP32 scales, dense GEMMs only. With an `E2M1_X2` backward the state comes from `make_forward_state` (below).
 
 FP4 (i.e. **MXFP4**) quantization is configured through `Float4QuantConfig`:
 
@@ -400,6 +405,38 @@ Under `torch.compile`, a `TENSORWISE` `gemm_fp8` on plain tensors is traced into
 `gemm`, `gemm_fp8` and `gemm_fp4` take a keyword-only `wgrad_sink`, an object with `push(task)`, to defer the weight gradient: backward computes dX as usual and, instead of dW, pushes a `WgradTask` (`primus_turbo.pytorch.core.deferred_wgrad`) and returns no gradient for the weight. The task's `compute()` runs the same weight-gradient GEMM later, with the same operands, and the caller hands the result to the weight. This serves pipeline schedules that split the input and weight gradients (zero-bubble, DualPipeV). The weight must be a leaf `Parameter`, and the call is not combined with `fuse_bgrad_accum_pattern`.
 
 For selective activation checkpointing of a compiled model, `turbo.ops.GEMM_FP8_KEPT_OPS` and `turbo.ops.GEMM_FP4_KEPT_OPS` name the custom ops whose outputs a keep policy saves instead of recomputing (the GEMM outputs of `gemm_fp8` and `gemm_fp4`).
+
+With delayed scaling, a tensorwise cast reads its input once instead of twice: it uses a scale kept from earlier steps and records the input's amax in the same pass. A `DelayedScaling` recipe makes one `DelayedScalingState` per GEMM and turns the recorded amaxes into scales once per optimizer step:
+
+```python
+from primus_turbo.pytorch.core import DelayedScaling
+from primus_turbo.pytorch.core.low_precision import ScalingStrategy
+from primus_turbo.pytorch.modules import Float8Linear
+
+recipe = DelayedScaling()
+config = Float8QuantConfig(strategy=ScalingStrategy.DELAYED)
+linear = Float8Linear(K, N, config=config, delayed_scaling=recipe, device=device)
+# A framework with its own linear class keeps a state per layer instead:
+#   state = recipe.make_state(config, device)
+#   out = turbo.ops.gemm_fp8(x, w, trans_b=True, config=config, scaling_state=state)
+
+for step in range(num_steps):
+    loss = model(batch).sum()
+    loss.backward()
+    optimizer.step()
+    recipe.step()  # once per optimizer step, after the last backward
+```
+
+- What it saves is each cast's amax pass, so the gain grows with the rows per GEMM. In end-to-end training the default interval can come out no faster than dynamic scaling; the larger gain needs `refresh_interval > 1` (below). It also raises peak memory when several linears read the same input: dynamic casts of that input are identical and `torch.compile` merges them into one FP8 copy, while delayed casts use each linear's own scale, so every linear keeps its own copy for the backward.
+- Each operand (input, weight, output gradient) casts dynamically, and only records its amax, until a `recipe.step()` has turned a recorded amax into its scale. A GEMM that has not run yet, or ran on no rows, keeps casting dynamically.
+- The amax is a running max since the last step, so gradient accumulation and activation-checkpoint recomputation fold into it. Scales change only in `recipe.step()`.
+- `recipe.step()` uses the dynamic cast's formula, `fp8_max / max(amax, 1e-12)`. An amax that is zero or not finite keeps the previous scale.
+- `DelayedScaling(refresh_interval=n)` records amaxes only in optimizer steps 0, n, 2n, ... The steps in between cast with the stored scales and skip the amax update; under `torch.compile` they are a second graph. The default `n=1` records every step. A cast uses the scale of the last step that recorded, so values above that step's amax saturate at the FP8 maximum: the cast clamps them rather than overflowing.
+- Under `torch.compile`, each change in an operand's readiness is a recompile: normally one, after the first step. A GEMM that first runs later than the others adds one; a model compiled per block can reach Dynamo's recompile limit (`torch._dynamo.config.recompile_limit`), after which that block runs eagerly.
+- Each rank keeps its own scales unless `DelayedScaling(amax_reduction_group=group)` is given. Then every rank of the group must hold the same states. The first `recipe.step()` raises if their number differs; a difference that appears later, such as states registered or dropped on some ranks only, makes the reduction hang or give wrong scales.
+- A deep copy of a model (for EMA, a reference model or evaluation) belongs to no recipe: its layers cast dynamically and record nothing. `recipe.register(copy)` makes a copy that trains delayed, and `recipe.drop(model)` takes a model's states out of the recipe.
+- A `TENSORWISE` forward with an MXFP4 backward (`Float8QuantConfig(strategy=DELAYED, dgrad_format=Format.E2M1_X2, wgrad_format=Format.E2M1_X2)`, E4M3, gfx950) casts no output gradient in FP8, so its state holds the input and the weight scale only: make it with `make_forward_state(recipe, config, device)` (`primus_turbo.pytorch.core`), not with `recipe.make_state`, whose output-gradient slot would never turn ready and keep a host read-back in every `recipe.step()`. The recipe's `step()`, formula and keep-previous rule are the same. The backward is the `h16_all` recipe (16-point Hadamard on all four backward operands, 1x32 blocks, E8M0). `Float8Linear` does not take this combination.
+- `Float8Linear` casts dynamically in eval mode. The state is not saved in `state_dict`: a resumed run casts dynamically until its first `recipe.step()`, recompiles once, and is not bit-identical to an uninterrupted run. After loading weights into a live model, call `recipe.reset()`: otherwise the new weights cast with the old weights' scales until the next step that records.
 
 The same `gemm_fp8` entry point also supports `BLOCKWISE` granularity. Just swap the
 `Float8QuantConfig` and keep the rest of the call site unchanged:
