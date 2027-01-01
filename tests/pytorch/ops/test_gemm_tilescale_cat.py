@@ -62,34 +62,27 @@ M, N, K0, K1, B = 16384, 3072, 3072, 12288, 32
 
 def test_the_kernel_op_is_private_and_reached_only_through_the_dispatcher():
     """No public path runs the two-segment kernel outside ``GEMMFP6CatKernelDispatcher``: the kernel op is private (not
-    in ``__all__``, no public name, not under its old op name), and in the package only the hybrid entry of the cat
-    dispatcher calls it (and only that module and the FlyDSL layer call the kernel's host function)."""
+    in ``__all__``, no public name, not under its old op name), and the one call of it in the package is the hybrid
+    entry's ``execute``; the kernel's host function is called by that op alone (outside its own module). The calls are
+    counted in the package's sources, not looked up by file, so moving a module does not break this."""
+    import inspect
     import pathlib
 
     import primus_turbo
+    from primus_turbo.pytorch.kernels.gemm import gemm_fp6_cat_impl as cat
 
     assert impl.__all__ == []
     assert not hasattr(impl, "gemm_tilescale_cat_out_impl")
     assert not hasattr(torch.ops.primus_turbo, "gemm_tilescale_cat_out_impl")
-    root = pathlib.Path(primus_turbo.__file__).parent
-    texts = {p.relative_to(root).as_posix(): p.read_text() for p in root.rglob("*.py")}
-    assert not [n for n, t in texts.items() if "gemm_tilescale_cat_out_impl" in t]
-    callers = sorted(n for n, t in texts.items() if "_gemm_tilescale_cat_out(" in t)
-    assert callers == [
-        "pytorch/kernels/gemm/gemm_fp6_cat_impl.py",
-        "pytorch/kernels/gemm/gemm_tilescale_impl.py",  # its definition
-    ]
-    kernel_callers = sorted(n for n, t in texts.items() if "ts_gemm_a6w6_cat(" in t)
-    assert kernel_callers == [
-        "flydsl/gemm/tilescale/ts_gemm_hybrid_kernel.py",
-        "pytorch/kernels/gemm/gemm_tilescale_impl.py",
-    ]
-    # the one caller is the hybrid entry's execute
-    import inspect
-
-    from primus_turbo.pytorch.kernels.gemm import gemm_fp6_cat_impl as cat
-
-    assert "_gemm_tilescale_cat_out(" in inspect.getsource(cat.GEMMFP6CatHybridBackend.execute)
+    texts = [p.read_text() for p in pathlib.Path(primus_turbo.__file__).parent.rglob("*.py")]
+    assert not [t for t in texts if "gemm_tilescale_cat_out_impl" in t]
+    # the op: its definition and one call, which is the hybrid entry's execute
+    assert sum(t.count("_gemm_tilescale_cat_out(") for t in texts) == 2
+    assert inspect.getsource(cat.GEMMFP6CatHybridBackend.execute).count("_gemm_tilescale_cat_out(") == 1
+    # the kernel's host function: one call outside its own module, which is the op's body
+    (own,) = [t for t in texts if "def ts_gemm_a6w6_cat(" in t]
+    assert sum(t.count("ts_gemm_a6w6_cat(") for t in texts if t is not own) == 1
+    assert inspect.getsource(impl._gemm_tilescale_cat_out._init_fn).count("ts_gemm_a6w6_cat(") == 1
 
 
 def test_rule():
