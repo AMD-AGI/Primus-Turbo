@@ -8,9 +8,11 @@
 entry (the kernel op is private: ``test_the_kernel_op_is_private_and_reached_only_through_the_dispatcher``).
 
 Host only: the shape rule (and that it agrees with the generator's), the envelope, the kernel's inline-asm block,
-operand validation before any launch. gfx950 (skipped elsewhere), at Flux.1's single-block linear2 (M 16384,
-N 3072, K 3072 + 12288, 32 gate rows) and at shapes covering the rule -- other hidden / MLP widths (Flux.2 dev,
-Flux.2 klein 4B, HunyuanImage 2.1), gate tables of 1 to 256 rows (both epilogue paths), K2 < K and a K too short for
+operand validation before any launch. gfx950 (skipped elsewhere), at the shapes of ``gemm_cat_shapes_helper`` (M is
+compiled into the kernel, so each is its own kernel): the model shapes inside the envelope at the M they are served at
+(M 4096 to 32768: Flux.1's single-block linear2 at N 3072, K 3072 + 12288 and 1 to 64 gate rows, Flux.2 dev, Flux.2
+klein 4B, HunyuanImage 2.1, HunyuanVideo; the top corner is M 32768 with 64 gate rows) and the rule's edge cases: the
+same widths at a smaller M, gate tables of 256 rows (the per-unit path of the epilogue), K2 < K and a K too short for
 a K loop:
 
   - ``h`` and ``out`` bitwise against the shape-generic tilescale kernel on the K-concatenated operands (the same
@@ -42,6 +44,10 @@ from primus_turbo.pytorch.kernels.gemm.gemm_tilescale_utils import (
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_fp6_impl import (
     quantize_mxfp6_row,
+)
+from tests.pytorch.ops.gemm_cat_shapes_helper import (
+    CAT_ENVELOPE_SHAPES,
+    CAT_SHAPES,
 )
 
 requires_gfx950 = pytest.mark.skipif(
@@ -160,12 +166,20 @@ def test_envelope():
             assert tilescale_kernel_for(m, n, k) is not None and tilescale_kernel_for(m, n, k2) is not None
 
 
+def test_the_shared_shapes_cover_the_envelope():
+    """The gfx950 bitwise test runs the kernels a caller gets: every shape of the helper's envelope group is inside
+    ``TILESCALE_CAT_ENVELOPE``, the group reaches its lowest and highest M and most gate rows (M is compiled into the
+    kernel, so another M does not stand in for it), and the shapes outside the group are outside the envelope."""
+    inside = {shape for shape in CAT_SHAPES.values() if TILESCALE_CAT_ENVELOPE.contains(*shape)}
+    assert inside == set(CAT_ENVELOPE_SHAPES.values())
+    assert min(shape[0] for shape in inside) == TILESCALE_CAT_ENVELOPE.m[0]
+    assert max(shape[0] for shape in inside) == TILESCALE_CAT_ENVELOPE.m[1]
+    assert max(shape[4] for shape in inside) == max(TILESCALE_CAT_ENVELOPE.gate_rows)
+
+
+# the block's structure (K loop or none, per-unit gate loads or a preloaded table, K2 < K), from the shared shapes
 BLOCK_SHAPES = {
-    "flux": (M, N, K0, K1, 32),
-    "g64": (M, N, K0, K1, 64),
-    "g1": (M, N, K0, K1, 1),
-    "k2_below_k": (1024, 512, 4096, 1024, 32),
-    "no_kloop": (512, 256, 2048, 2048, 256),
+    name: CAT_SHAPES[name] for name in ("flux1_g32", "flux1_g64", "flux1_g1", "k2_below_k", "no_kloop_g256")
 }
 
 
@@ -351,20 +365,9 @@ def test_a_refused_tilescale_call_says_why_under_a_pin(monkeypatch):
 # ── gfx950 ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 
-# (M, N, K, K2, gate rows): every K + K2 is one a shape-generic kernel serves, for the bitwise comparison
-_GPU_SHAPES = {
-    "flux_g32": (M, N, K0, K1, B),  # Flux.1 single block, 32 sequences
-    "g64": (2048, N, K0, K1, 64),  # Flux.1 at 64 sequences (per-unit gate rows)
-    "g256": (2048, N, K0, K1, 256),  # a tile's worth of gate rows
-    "g1": (2048, N, K0, K1, 1),  # one gate row
-    "g4": (2048, N, K0, K1, 4),
-    "flux2_dev": (1024, 6144, 6144, 18432, 8),  # Flux.2 dev (hidden 6144, MLP 18432)
-    "flux2_klein4b": (1024, 3072, 3072, 9216, 32),  # Flux.2 klein 4B (MLP 9216)
-    "hunyuanimage": (1024, 3584, 3584, 14336, 16),  # HunyuanImage 2.1 (hidden 3584)
-    "k2_below_k": (1024, 512, 4096, 1024, 128),
-    "no_kloop": (512, 256, 2048, 2048, 64),
-}
-GPU_SHAPES, GPU_IDS = list(_GPU_SHAPES.values()), list(_GPU_SHAPES)
+# (M, N, K, K2, gate rows) of ``gemm_cat_shapes_helper``: every K + K2 is one a shape-generic kernel serves, for the
+# bitwise comparison
+GPU_SHAPES, GPU_IDS = list(CAT_SHAPES.values()), list(CAT_SHAPES)
 
 
 def _gpu_case(shape, seed=0):

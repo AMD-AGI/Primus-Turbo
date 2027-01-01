@@ -28,6 +28,7 @@ from primus_turbo.flydsl.gemm import gemm_mxfp6_hybrid_asm as M
 from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_asm as T
 from primus_turbo.flydsl.utils import asm_block as AB
 from primus_turbo.flydsl.utils import asm_check as AC
+from tests.pytorch.ops.gemm_cat_shapes_helper import CAT_SHAPES
 
 
 def _lines(text: str) -> list:
@@ -158,18 +159,9 @@ def test_tilescale_block_has_no_hazard(key):
 
 # The two-segment (cat) block of the two-segment tilescale GEMM: both segments' K steps, the segment switch (running
 # DMA / voffset / scale offsets), the gated-residual epilogue; gate tables of <= 32 rows are preloaded, larger ones
-# load one gate row per store unit. (M, N, K, K2, gate rows) as ``test_gemm_tilescale_cat.BLOCK_SHAPES`` and the
-# widths of the models the envelope was chosen from.
-_CAT_SHAPES = {
-    "flux g32": (16384, 3072, 3072, 12288, 32),
-    "g64 (per-unit gate rows)": (16384, 3072, 3072, 12288, 64),
-    "g256": (2048, 3072, 3072, 12288, 256),
-    "g1": (16384, 3072, 3072, 12288, 1),
-    "k2 below k": (1024, 512, 4096, 1024, 32),
-    "no k loop": (512, 256, 2048, 2048, 256),
-    "flux.2 dev": (16384, 6144, 6144, 18432, 8),
-    "hunyuanimage": (16384, 3584, 3584, 14336, 16),
-}
+# load one gate row per store unit. (M, N, K, K2, gate rows) as the shapes of the GPU bitwise test and the digest
+# test: ``gemm_cat_shapes_helper.CAT_SHAPES``.
+_CAT_SHAPES = CAT_SHAPES
 
 
 def _cat_keys():

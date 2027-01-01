@@ -23,6 +23,7 @@ import pytest
 
 from primus_turbo.flydsl.gemm import gemm_mxfp6_hybrid_asm as M
 from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_asm as T
+from tests.pytorch.ops.gemm_cat_shapes_helper import CAT_SHAPES
 
 
 def _sha(*parts: str) -> str:
@@ -91,27 +92,31 @@ _MATRIX_DIGESTS = {
     "kblk bias=1": "3bbc0132f89b08e26b1225d270c2048161ad1952d09e987f8f25409a585408a7",
     "tilescale": "8bab9f2673bbd8f182a325ca65e497ce16b64f47a9c2bb5c374dc836bdd42247",
     # the two-segment (cat) blocks of the hazard test, one group per shape of ``_CAT_SHAPES``
-    "cat flux g32": "8edab777c9bc01d67563d7702a8427cb0d6c53039b6d9bbe39b79d7b2e65ebd8",
-    "cat g64 (per-unit gate rows)": "aa63a05b6c9c3ff43f203e8838c4d8c1265b597ed35a4099bb56d3ba643c3bf8",
-    "cat g256": "2e05dbb384b29f751d28bca1a50c27ba180b19aafb7e237b33e6139413d3e553",
-    "cat g1": "8edab777c9bc01d67563d7702a8427cb0d6c53039b6d9bbe39b79d7b2e65ebd8",
-    "cat k2 below k": "88fee3b5bcae8d392602d564d9d8ef91d4a3983a324779286b78161ad87f4643",
-    "cat no k loop": "7c0858e7729a116282e7c45412ee3841ce0c87cb3d48caeb74d5478f3fd3b77f",
-    "cat flux.2 dev": "046dc04c687df95918c364659791ac62884658dbbcbb510cf322dacc568a3e2b",
+    "cat flux1_g32": "8edab777c9bc01d67563d7702a8427cb0d6c53039b6d9bbe39b79d7b2e65ebd8",
+    "cat flux1_g64": "aa63a05b6c9c3ff43f203e8838c4d8c1265b597ed35a4099bb56d3ba643c3bf8",
+    "cat flux1_g1": "8edab777c9bc01d67563d7702a8427cb0d6c53039b6d9bbe39b79d7b2e65ebd8",
+    "cat flux2_dev": "046dc04c687df95918c364659791ac62884658dbbcbb510cf322dacc568a3e2b",
+    "cat flux2_klein4b": "03c24e2e8e87efc128104434da00aadfe6e4716992c70136765a157678f378e8",
     "cat hunyuanimage": "e5a5749d391131cca549611afe128b0b402c2d8d201be8560d04a26518a96168",
+    "cat flux1_g64_top": "241a4520e85ac25aff0f4f0c886d54a01bb869dc278c60dcedcca96f4089e5c0",
+    "cat flux1_g32_m8192": "d17ad0524f621dbdad10a2ccd83e558497fc72068f46f067d6e29d7e3f3ba1e0",
+    "cat flux1_g8_m4096": "b195d5c271bbf73a00ee9cbaff4e29e7500f694a54ce846ee29903c4aa39b2c2",
+    "cat hunyuanvideo_g1": "35377724c8c3a2c051674d8a9b8db60e4c74dc71bcd6f731c05d868f82e2c402",
+    "cat flux1_g64_m2048": "db3620b35280040c122315d5281cb1d9c85cb345b66aad72ae003ee25d5a9d6d",
+    "cat flux1_g1_m2048": "9493797bc651fea8b28213c354c76bf823581f7ab4f5f0be3b82659d188ed77c",
+    "cat flux1_g4_m2048": "9493797bc651fea8b28213c354c76bf823581f7ab4f5f0be3b82659d188ed77c",
+    "cat flux1_g256_m2048": "2e05dbb384b29f751d28bca1a50c27ba180b19aafb7e237b33e6139413d3e553",
+    "cat flux2_dev_m1024": "f0166ea6c148319db1473f7f55f66bd6530976265d678bdd29d3921746711221",
+    "cat flux2_klein4b_m1024": "019e720fbf439228b7af13c382355c42a389502e907e1a24d0272ad00ffffd5f",
+    "cat hunyuanimage_m1024": "869962fb26120d56f90532602662728c0ef4d263934571bdfed32039dc6e8f17",
+    "cat k2_below_k": "88fee3b5bcae8d392602d564d9d8ef91d4a3983a324779286b78161ad87f4643",
+    "cat k2_below_k_g128": "f535f9588b68d7969c24bd6a0580952b37e42a1d9501392c3d2b1acb7e5bb4f7",
+    "cat no_kloop_g256": "7c0858e7729a116282e7c45412ee3841ce0c87cb3d48caeb74d5478f3fd3b77f",
+    "cat no_kloop_g64": "7bcf09d6eccfc599a317128867146f1204b94442a96da3037916fe81c1940e74",
 }
-# the eight two-segment shapes of the hazard test (both segments' K steps, the segment switch, per-unit gate rows),
-# named as it names them: (M, N, K, K2, gate rows)
-_CAT_SHAPES = {
-    "cat flux g32": (16384, 3072, 3072, 12288, 32),
-    "cat g64 (per-unit gate rows)": (16384, 3072, 3072, 12288, 64),
-    "cat g256": (2048, 3072, 3072, 12288, 256),
-    "cat g1": (16384, 3072, 3072, 12288, 1),
-    "cat k2 below k": (1024, 512, 4096, 1024, 32),
-    "cat no k loop": (512, 256, 2048, 2048, 256),
-    "cat flux.2 dev": (16384, 6144, 6144, 18432, 8),
-    "cat hunyuanimage": (16384, 3584, 3584, 14336, 16),
-}
+# the two-segment shapes of the hazard test, named as it names them (``gemm_cat_shapes_helper.CAT_SHAPES``):
+# (M, N, K, K2, gate rows)
+_CAT_SHAPES = {f"cat {name}": shape for name, shape in CAT_SHAPES.items()}
 
 
 def _matrix(group: str) -> str:
@@ -149,3 +154,9 @@ def test_matrix_digest(request, group):
     got = _matrix(group)
     _print(request, f"matrix {group}", got)
     assert got == _MATRIX_DIGESTS[group], f"the generated text of the {group} variant matrix changed ({got})"
+
+
+def test_every_shared_cat_shape_has_a_digest():
+    """The digest groups above are walked by ``test_matrix_digest``, not by the shared shape list: a shape added to
+    ``gemm_cat_shapes_helper`` without its digest would be generated and hazard-checked but not pinned."""
+    assert {group for group in _MATRIX_DIGESTS if group.startswith("cat ")} == set(_CAT_SHAPES)
