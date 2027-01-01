@@ -205,21 +205,12 @@ class _Group:
 
 
 def test_fp8_usp_func_rejects_unaligned_global_length_before_communication():
-    import torch.distributed as dist
-
     import primus_turbo.pytorch as pt
 
-    owns_group = not dist.is_initialized()
-    if owns_group:  # the ring group (None = default world) only needs a size of 1
-        dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
-    try:
-        # local 1020 tokens x 2 ranks = 2040 global (not a multiple of 64); kv 1056 x 2 = 2112 (aligned)
-        q, k, v = _qkv(b=1, s_q=1020, s_kv=1056, h_q=4, h_kv=4)
-        with pytest.raises(ValueError, match="global q sequence length 2040"):
-            pt.ops.flash_attn_fp8_usp_func(q, k, v, ulysses_group=_Group())
-    finally:
-        if owns_group:
-            dist.destroy_process_group()
+    # local 1020 tokens x 2 ranks = 2040 global (not a multiple of 64); kv 1056 x 2 = 2112 (aligned)
+    q, k, v = _qkv(b=1, s_q=1020, s_kv=1056, h_q=4, h_kv=4)
+    with pytest.raises(ValueError, match="global q sequence length 2040"):
+        pt.ops.flash_attn_fp8_usp_func(q, k, v, ulysses_group=_Group())
 
 
 def test_fp8_usp_func_rejects_causal_q_longer_than_kv_before_communication():

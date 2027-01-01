@@ -88,11 +88,10 @@ class AttentionCKFunctionCPA2A(torch.autograd.Function):
         n = ulysses_group.size()
         b, s, h_q, d_qk = q.shape
         _, s_kv, h_kv, d_v = v.shape
-        if s != s_kv and dist.get_world_size(ring_group) > 1:
+        if s != s_kv and _ring_size(ring_group) > 1:
             raise NotImplementedError(
                 "flash_attn_usp: different q and kv sequence lengths are supported with Ulysses only "
-                f"(ring group size must be 1; ring_group=None means the default world group, pass a size-1 "
-                f"group), got q={s} kv={s_kv} ring={dist.get_world_size(ring_group)}"
+                f"(ring group size must be 1), got q={s} kv={s_kv} ring={_ring_size(ring_group)}"
             )
         # Shape is always [b, s, h, d];
         if qkv_format == "sbhd":
@@ -781,10 +780,9 @@ def flash_attn_usp_func(
     lengths are not compared across ranks (that would take a collective), and ranks that pass different
     ones get an error from the all-to-all or a hang.
 
-    ``ring_group=None`` is not "no ring": it is the default process group of ``torch.distributed``, so the ring
-    runs over every rank. After the Ulysses all-to-all the ranks of the Ulysses group hold other heads, so with a
-    Ulysses group of more than one rank a ring over them gives a wrong result without an error. For Ulysses-only
-    attention pass a ring group of one rank.
+    ``ring_group=None`` (the default) means no ring: only the all-to-all runs, as with a ring group of one rank. It is
+    not the default process group of ``torch.distributed``: the ranks of a Ulysses group hold other heads after the
+    all-to-all. To run a ring over every rank, pass that group (``torch.distributed.group.WORLD``).
 
     Ring merge. With a ring group of more than one rank, each ring step after the first is merged into the running
     output by one fused Triton kernel (``primus_turbo.triton.attention.ring_merge``). The merge gives the same bits on
