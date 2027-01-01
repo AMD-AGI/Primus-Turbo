@@ -39,6 +39,7 @@ from primus_turbo.pytorch.core.quantized_tensor import (
     QuantizedTensorPair,
     check_quantized_tensor,
 )
+from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.kernels.grouped_gemm.grouped_gemm_fp4_impl import (
     grouped_gemm_fp4_dglu_impl,
     grouped_gemm_fp4_glu_impl,
@@ -203,6 +204,10 @@ class FP4GroupedMLPMXFunc(torch.autograd.Function):
         assert out_dtype in (torch.float16, torch.bfloat16)
         supported, reason = check_mxfp4_support()
         assert supported, reason
+        if defer is not None and is_gfx1250():
+            raise ValueError(
+                "grouped_mlp_fp4: wgrad_sink is not supported on gfx1250 (not validated for a deferred weight gradient)"
+            )
 
         assert x.ndim == 2 and w1.ndim == 3 and w2.ndim == 3
         K, two_i = int(x.shape[-1]), int(w1.shape[-2])
@@ -543,7 +548,8 @@ def grouped_mlp_fp4(
             (its ``params`` are ``(w1, w2)``, ``compute()`` returns ``(dW1, dW2)``) and returns no gradient for
             them. ``w1`` and ``w2`` must be leaf ``Parameter`` s that both require grad (or neither), not
             quantized tensors or pairs; not combinable with ``fuse_wgrad_accum_pattern``; not supported with a
-            lazy permuted activation. Defaults to None: the ordinary autograd path, unchanged.
+            lazy permuted activation, nor on gfx1250 (``ValueError``: a deferred weight gradient is not validated
+            there). Defaults to None: the ordinary autograd path, unchanged.
 
     Returns:
         [total_m, K_out] in ``out_dtype``.
