@@ -46,6 +46,15 @@ def shard_cp_input(input_tensors: List[torch.Tensor], cp_group, seq_dim=1) -> Li
     return output_list
 
 
+def as_layout(t: torch.Tensor, qkv_format: str) -> torch.Tensor:
+    """The [b, s, h, d] values of ``t`` stored in ``qkv_format`` and viewed as [b, s, h, d] (the strides the USP functions take)."""
+    if qkv_format == "sbhd":
+        return t.transpose(0, 1).contiguous().transpose(0, 1)
+    if qkv_format == "bhsd":
+        return t.transpose(1, 2).contiguous().transpose(1, 2)
+    return t
+
+
 @instantiate_parametrized_tests
 class AttentionWithCPTestCase(MultiProcessTestCase):
     """AttentionWithCPTestCase"""
@@ -109,6 +118,53 @@ class AttentionWithCPTestCase(MultiProcessTestCase):
                 device,
                 dtype,
             )
+        dist.destroy_process_group()
+
+    @skip_if_lt_x_gpu(2)
+    def test_attention_with_cp_ring_first_call_bitwise(self):
+        """The first ring attention call of a process gives the bits of every later call: the output and the gradients,
+        on a pure ring and (from 4 GPUs) on a 2 x n/2 ring x Ulysses mesh. Every test method runs in fresh processes, so
+        the first call here is the first call of the process. The ring merge used to be a TorchScript function whose
+        first calls rounded differently from the later ones. ``deterministic=True``: the attention backward kernels
+        repeat their bits only with it."""
+        ws = self.world_size
+        self._init_process()
+        device = torch.device("cuda", self.rank)
+        meshes = [(ws, 1)] + ([(2, ws // 2)] if ws >= 4 and ws % 2 == 0 else [])
+        for (ring_degree, ulysses_degree), causal, qkv_format in itertools.product(
+            meshes, [True, False], ["bshd", "sbhd", "bhsd"]
+        ):
+            mesh = init_device_mesh("cuda", (ring_degree, ulysses_degree), mesh_dim_names=("ring", "ulysses"))
+            heads, seq = 2 * ulysses_degree, 512 * ws
+            g = torch.Generator(device=device).manual_seed(7)
+            full = [
+                torch.randn(1, seq, heads, 128, device=device, dtype=torch.bfloat16, generator=g)
+                for _ in range(4)
+            ]
+            shards = [shard_cp_input([t], dist.group.WORLD, 1)[0] for t in full]
+
+            runs = []
+            for _ in range(3):
+                q, k, v = (as_layout(t, qkv_format).detach().clone().requires_grad_() for t in shards[:3])
+                out = pt.ops.flash_attn_usp_func(
+                    q,
+                    k,
+                    v,
+                    softmax_scale=128**-0.5,
+                    causal=causal,
+                    deterministic=True,
+                    ulysses_group=mesh["ulysses"].get_group(),
+                    ring_group=mesh["ring"].get_group(),
+                    qkv_format=qkv_format,
+                )
+                out.backward(as_layout(shards[3], qkv_format))
+                runs.append([out.detach(), q.grad, k.grad, v.grad])
+            where = f"ring={ring_degree} ulysses={ulysses_degree} causal={causal} {qkv_format}"
+            for i in (1, 2):
+                for name, first, later in zip(("out", "dq", "dk", "dv"), runs[0], runs[i]):
+                    assert torch.equal(first, later), (
+                        f"the first call differs from call {i + 1} in {name}: {where}"
+                    )
         dist.destroy_process_group()
 
     def run_attn_with_cp(
