@@ -1588,7 +1588,14 @@ def test_the_fused_first_linear_is_finite_and_within_a_bound_of_todays_compositi
 def test_the_head_and_the_pre_activation_are_bitwise_the_separate_linears(row):
     """The forward of ``linear_act_fp6`` (A6W6) is today's two linears, to the bit: one GEMM over all of N whose rows are the rows of the
     separate GEMMs (``x @ w[:NQ].T`` for the head, ``x @ w[NQ:].T`` for the pre-activation), over the same packs of ``x`` and of the
-    weight's blocks. The module docstring of ``linear_act_fp6_a6w6_impl`` and Primus's ``fused_linear1`` say so; this pins it."""
+    weight's blocks. The module docstring of ``linear_act_fp6_a6w6_impl`` and Primus's ``fused_linear1`` say so; this pins it.
+
+    The forward runs under ``torch.no_grad()``, so ``x`` is packed by the row-only pack; training packs it with the row half of
+    ``quantize_mxfp6_dual``. The claim carries over to training because that half is pinned equal to the row pack by
+    ``test_quantization_fp6.py::test_mxfp6_dual_matches_single_direction_packs`` and
+    ``test_quantization_fp6_fp4_directions.py::test_mixed_dual_writes_each_direction_as_alone``. A bias and the head-gradient
+    layout play no part in a no-grad forward, so the rows of ``SPLIT_FIRST_ROWS`` are two distinct cases here: the Flux shape
+    on the recipe config and the small shape on the hybrid config."""
     driver = driver_of(row)
     driver.check_row(row)
     (x, w, b_m, _), _ = driver.inputs(row)
