@@ -91,8 +91,11 @@ def _merge_eager_(
     # https://github.com/zhuzilin/ring-flash-attention/pull/34#issuecomment-2076126795
     new_out = out - F.sigmoid(block_lse - lse) * (out - block_out)
     new_lse = lse - F.logsigmoid(lse - block_lse)
-    # an lse of -inf adds nothing: the merged lse is the other one (the formula gives -inf + inf = NaN there)
+    # an lse of -inf adds nothing: the merged lse and out are the other one's (the formula gives -inf + inf = NaN there, and
+    # the NaN weight would feed the next merge). A block -inf keeps the running row, whatever it holds; a running -inf
+    # takes the block.
     neg_inf = float("-inf")
+    new_out = torch.where(block_lse == neg_inf, out, torch.where(lse == neg_inf, block_out, new_out))
     new_lse = torch.where(lse == neg_inf, block_lse, torch.where(block_lse == neg_inf, lse, new_lse))
     out.copy_(new_out)
     lse.copy_(new_lse)

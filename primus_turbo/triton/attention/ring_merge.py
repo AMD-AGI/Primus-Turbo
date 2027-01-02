@@ -102,6 +102,14 @@ def _ring_merge_kernel(
     )
     new_lse = tl.where(tl.abs(y) < float("inf"), exact.to(tl.float32), literal)
 
+    # ``out`` follows ``lse``: a row without keys adds nothing, so the merged row is the other one, picked, not computed.
+    # With a running -inf and a block that has keys the weight is exactly one and the computed row is o - (o - bo): it
+    # rounds, or is NaN when ``o`` is. With a block -inf the weight is zero and 0 * (o - bo) is NaN when the block's
+    # ``out`` is. So a block -inf adds nothing whatever the running row holds (both -inf included): its ``out`` is
+    # ignored and the running row is not stored. A running -inf takes the block's ``out``.
+    run_empty = lse == float("-inf")
+    block_empty = block_lse == float("-inf")
+
     out_rows = OUT + b * stride_o_b + rows * stride_o_s + h * stride_o_h
     blk_rows = BLOCK_OUT + b * stride_bo_b + rows * stride_bo_s + h * stride_bo_h
     neg_w = -weight
@@ -117,7 +125,8 @@ def _ring_merge_kernel(
         o = tl.load(out_ptrs, mask=mask, other=0.0)
         bo = tl.load(blk_ptrs, mask=mask, other=0.0).to(tl.float32)
         # out - w * (out - bo), one fused multiply-add after the subtraction
-        tl.store(out_ptrs, tl.fma(tl.broadcast_to(neg_w, o.shape), o - bo, o), mask=mask)
+        merged = tl.fma(tl.broadcast_to(neg_w, o.shape), o - bo, o)
+        tl.store(out_ptrs, tl.where(run_empty, bo, merged), mask=mask & ~block_empty)
     tl.debug_barrier()
     tl.store(lse_ptrs, new_lse, mask=row_ok)
 
@@ -143,9 +152,13 @@ def ring_merge_(
         block_out: the block's output, ``[B, S, H, D]``, fp32, fp16 or bf16, any strides.
         block_lse: the block's log-sum-exp, ``[B, H, S]``, fp32, fp16 or bf16, any strides (read without a transposed copy).
 
-    A running or block lse of ``-inf`` (a row without keys) adds nothing: the merged lse of the row is the other one, and
-    ``out`` becomes the other block's (both ``-inf`` gives ``-inf`` and a NaN ``out``). Other infinite or NaN lse values
-    give what the formula above gives in fp32. ``out`` and ``lse`` must not overlap the block tensors.
+    A running or block lse of ``-inf`` (a row without keys) adds nothing: the row of ``lse`` and of ``out`` becomes the other
+    one, picked and not computed, so a NaN in the ``out`` of a row without keys (the block's, or the running row's while its
+    lse is ``-inf``) never reaches a row that has keys. A block ``-inf`` leaves the running ``out`` and lse as they are and
+    ignores the block's ``out``, whatever the running lse is. A running ``-inf`` with keys in the block takes the block's
+    ``out`` and lse. So a row with both ``-inf`` keeps its lse ``-inf`` and the ``out`` it held (not the formula's NaN), which
+    the first block with keys then replaces. Other infinite or NaN lse values give what the formula above gives in fp32.
+    ``out`` and ``lse`` must not overlap the block tensors.
     """
     if not (out.is_cuda and lse.is_cuda and block_out.is_cuda and block_lse.is_cuda):
         raise ValueError("ring merge: the kernel needs CUDA tensors (CPU tensors take the eager path)")

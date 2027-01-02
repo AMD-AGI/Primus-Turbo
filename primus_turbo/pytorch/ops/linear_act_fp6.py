@@ -575,7 +575,8 @@ def linear_act_fp6(
     The A6W6 recipe also needs tilescale layouts, since its joined gradient pack (``grad_joined_pack_error``) reads no other, and
     the default config plans AITER's, which a ``ValueError`` refuses. Only the FLYDSL_HYBRID backend reads the tilescale layouts,
     so pass a ``Float6QuantConfig`` with ``default_backend=BackendType.FLYDSL_HYBRID`` and pin no other backend
-    (``set_gemm_backend``, ``PRIMUS_TURBO_GEMM_BACKEND``).
+    (``set_gemm_backend``, ``PRIMUS_TURBO_GEMM_BACKEND``), with autotune off (``set_auto_tune``,
+    ``PRIMUS_TURBO_AUTO_TUNE``, an MXFP6 autotune request): under autotune the plan takes the tilescale layouts only where the hybrid wins its race.
 
     Returns:
         ``(head [M, N - act_features] bf16, act PendingActivation [M, act_features])``; ``head`` is a column view of the

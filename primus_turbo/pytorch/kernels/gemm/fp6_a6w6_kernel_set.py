@@ -170,10 +170,13 @@ def can_store(main_grad: torch.Tensor, layout: str) -> bool:
     )
 
 
-# The tail of a joined-pack error that names the layout: which setting plans the tilescale layouts.
+# The tail of a joined-pack error that names the layout: which settings plan the tilescale layouts. Under autotune the plan
+# takes them only where the hybrid wins its race (``gemm_fp6_impl._plan_resolve_const``), so the remedy asks for it off.
 _TILESCALE_REMEDY = (
     ": only the FLYDSL_HYBRID backend reads them, so pass a Float6QuantConfig with "
-    "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend (set_gemm_backend, PRIMUS_TURBO_GEMM_BACKEND)"
+    "default_backend=BackendType.FLYDSL_HYBRID and pin no other backend (set_gemm_backend, PRIMUS_TURBO_GEMM_BACKEND), "
+    "with autotune off (set_auto_tune, PRIMUS_TURBO_AUTO_TUNE, an MXFP6 autotune request): under autotune the plan takes them only "
+    "where the hybrid wins its race"
 )
 
 
@@ -194,7 +197,8 @@ def joined_pack_error(layouts: str, m: int, w0: int, w1: int) -> Optional[str]:
     packer, why = _joined_packer(roles, m, w0, w1)
     if packer is not None:
         return None
-    # the operand is packed in the forward GEMM's A layout and the wgrad GEMM's A layout; the dgrad plan is not read here
+    # the operand is the activation: packed in the forward GEMM's A layout (a_k) and the wgrad GEMM's B layout (a_m); the
+    # dgrad plan is not read here
     how = _TILESCALE_REMEDY if "aiter" in (roles.a_k, roles.a_m) else ""
     return f"{why} (the joined pack needs the tilescale layouts{how}; this linear's are {roles.layouts})"
 

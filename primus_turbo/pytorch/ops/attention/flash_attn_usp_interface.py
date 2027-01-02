@@ -899,8 +899,9 @@ def flash_attn_fp8_usp_func(
     rank-ordered concatenation of the local kv shards (exact for non-causal attention; causal
     needs contiguous chunks). ``causal=True`` with a global q longer than kv raises ``ValueError``.
     Every rank of the Ulysses group must pass the same local q length and the same local kv length
-    (not compared across ranks: the all-to-all errors or hangs when they differ). ``ring_group`` must
-    have size 1.
+    (not compared across ranks: the all-to-all errors or hangs when they differ).
+    ``ring_group=None`` (the default) and a ring group of one rank mean no ring; a ring group of more
+    than one rank is refused.
 
     q and kv are scaled per block of 64 tokens after the all-to-all, so each global length must
     also be a multiple of 64 (``ValueError`` otherwise, before any communication); the same limit

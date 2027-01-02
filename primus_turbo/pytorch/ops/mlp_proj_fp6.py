@@ -89,7 +89,10 @@ A6W6 form differs from the split one:
   or the shape otherwise: the aiter layout has no joined pack). Only the FLYDSL_HYBRID backend reads the tilescale layouts,
   and the default config plans AITER's layout, so the unsplit A6W6 form needs ``Float6QuantConfig(default_backend=
   BackendType.FLYDSL_HYBRID)`` and no other backend pinned (``set_gemm_backend``, ``PRIMUS_TURBO_GEMM_BACKEND``; the MXFP4
-  backward is not needed: it only lets the pack take one launch); ``merged_act_pack`` has no effect (that form does not read
+  backward is not needed: it only lets the pack take one launch), with autotune off (``set_auto_tune``,
+  ``PRIMUS_TURBO_AUTO_TUNE``, an MXFP6 autotune request), because under autotune the plan takes the tilescale layouts only
+  where the hybrid wins its race;
+  ``merged_act_pack`` has no effect (that form does not read
   it, and already packs ``[o | act]`` in one launch whenever the plan has the pair layouts and the shape fits, in two
   launches otherwise).
 
