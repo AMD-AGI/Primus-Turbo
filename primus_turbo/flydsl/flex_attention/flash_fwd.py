@@ -253,7 +253,9 @@ class FlashAttentionForward:
         # With VTR, V's 16-byte chunks are XOR-swizzled by (stored) row: a 16-lane transpose
         # read covers 4 consecutive rows x 32 bytes (2 chunks), 256 B apart unswizzled (one
         # 8-bank set); chunk ^= (row & 3) << 1 puts the 4 rows on 4 different chunk pairs.
-        V_SWZ = VTR and DV // 8 >= 8
+        # Only a power-of-two chunk count keeps the XOR inside the row: at DV = 96 (12 chunks) it
+        # reached into the next row and mixed up V.
+        V_SWZ = VTR and DV // 8 >= 8 and (DV // 8) & (DV // 8 - 1) == 0
         KPL = KS // 2  # k per lane in an A / B fragment
         PACK = 16 if fp8 else 8  # elements per 128-bit global / LDS access
         out_elem = fx.BFloat16 if fp8 else elem

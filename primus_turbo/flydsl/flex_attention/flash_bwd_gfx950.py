@@ -1050,9 +1050,14 @@ class FlashAttentionBackward:
         dk=None,
         dv=None,
         score_grad=None,
+        dsum=None,
+        zero_outputs=True,
         stream=None,
     ):
         """Returns ``(dq, dk, dv, dsink)`` (``dsink`` is ``None`` without a sink).
+        ``dsum``: ``rowsum(dout * out)`` laid out like the LSE (fp32) when the caller has it.
+        ``zero_outputs=False``: every row belongs to a sequence, so the kernels write all of dq /
+        dk / dv and nothing needs clearing first.
         ``block_sparse_tensors`` are the forward's lists and ``block_sparse_tensors_kv``
         their KV-major transpose (``torch_utils.transpose``). With a ``score_grad_hook``,
         ``score_grad`` is its target's fp32 gradient buffer (zeroed by the caller); the hook's
@@ -1072,8 +1077,9 @@ class FlashAttentionBackward:
             raise ValueError("block-sparse lists (both orders) do not match how this kernel was built")
 
         # Preprocess: D' = rowsum(dO * O) - dLSE, laid out like the LSE.
-        dsum = (dout.float() * out.float()).sum(-1)  # [B, Sq, H] or [Tq, H]
-        dsum = dsum.transpose(-1, -2).contiguous() if self.varlen_q else dsum.permute(0, 2, 1).contiguous()
+        if dsum is None:
+            dsum = (dout.float() * out.float()).sum(-1)  # [B, Sq, H] or [Tq, H]
+            dsum = dsum.transpose(-1, -2).contiguous()
         if dlse is not None:
             dsum = dsum - dlse.float()
         dsink = None
@@ -1098,7 +1104,10 @@ class FlashAttentionBackward:
         else:
             seqlen_k, num_kv_heads = k.shape[1], k.shape[2]
         # Rows past seqused_q / seqused_k get no gradient and are never written.
-        dq, dk, dv = (torch.zeros_like(t) if g is None else g.zero_() for g, t in ((dq, q), (dk, k), (dv, v)))
+        dq, dk, dv = (torch.empty_like(t) if g is None else g for g, t in ((dq, q), (dk, k), (dv, v)))
+        if zero_outputs:
+            for g in (dq, dk, dv):
+                g.zero_()
         placeholder = lse
         common = (
             cu_seqlens_q if cu_seqlens_q is not None else placeholder,
@@ -1158,7 +1167,9 @@ class FlashAttentionBackward:
         if split > 1:
             dk_out = torch.empty((split, *dk.shape), dtype=torch.float32, device=dk.device)
             dv_out = torch.empty((split, *dv.shape), dtype=torch.float32, device=dv.device)
-            if self.varlen_k or self.has_seqused_k:  # rows past a sequence are never written
+            if zero_outputs and (
+                self.varlen_k or self.has_seqused_k
+            ):  # rows past a sequence are never written
                 dk_out.zero_()
                 dv_out.zero_()
         run_launcher_cached(

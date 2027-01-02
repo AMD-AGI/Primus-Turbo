@@ -606,10 +606,10 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
         # gfx950 (CDNA4) builds the body on mfma_f32_16x16x32_bf16; gfx1250 on
         # v_wmma_f32_16x16x32_bf16 with the transpose done by ds_load_tr16_b128 in LDS.
         supported &= gfx950 or gfx1250
-        # beta=1 exists on gfx1250 only, into an fp32 or an operand-dtype out (a weight's main_grad).
+        # beta=1 goes into an fp32 or an operand-dtype out (a weight's main_grad).
         out = kwargs.get("out")
         if inplace_add_to_out:
-            supported &= gfx1250 and out is not None and out.is_contiguous()
+            supported &= out is not None and out.is_contiguous()
             supported &= (
                 out is not None and out.dtype in (torch.float32, a.dtype) and out.data_ptr() % 16 == 0
             )
@@ -622,6 +622,9 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
             if gfx1250
             else GroupedGEMMVariableKFlyDSLBackend.MAX_G
         )
+        if supported and gfx950 and inplace_add_to_out:
+            lhs, rhs = (b, a) if trans_c else (a, b)
+            supported &= tuple(out.shape) == (group_lens.numel(), lhs.shape[1], rhs.shape[1])
         if supported and gfx1250:
             from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
                 grouped_gemm_bf16_variable_k_supported,
@@ -665,55 +668,43 @@ class GroupedGEMMVariableKFlyDSLBackend(KernelBackend):
                 grouped_gemm_bf16_variable_k_flydsl_kernel,
             )
 
-            # gfx1250 has no transposed-store epilogue, so trans_c=True raises there. But
-            # (A.T B).T = B.T A, so swapping the operands computes the transposed output
-            # with the untransposed store -- the same trick the CK and Triton backends
-            # already use, and free: both operands are [M_total, *] over the same rows, so
-            # group_offs and masked_k apply unchanged either way.
-            lhs, rhs = (b, a) if trans_c else (a, b)
-            if inplace_add_to_out:
-                # The first fused write of a step stores the whole ``out`` (an empty expert's slice
-                # becomes zero) without reading it back: the fp32 store (2), or into an ``out`` of the
-                # operands' dtype the plain GEMM (0); the later ones accumulate.
-                overwrite = grad_ownership.first_write_stores(out, kwargs.get("allow_overwrite", False))
-                store = 2 if out.dtype == torch.float32 else 0
-                result = grouped_gemm_bf16_variable_k_flydsl_kernel(
-                    lhs,
-                    rhs,
-                    group_offs,
-                    masked_k=group_lens,
-                    out=out,
-                    accumulate=store if overwrite else 1,
-                )
-                if overwrite:
-                    # Recorded at the producer, after the launch: the consumer skips clearing only
-                    # the slices that were really replaced.
-                    grad_ownership.record_overwrite(out, first_write=True)
-                return result
-            return grouped_gemm_bf16_variable_k_flydsl_kernel(
-                lhs,
-                rhs,
-                group_offs,
-                masked_k=group_lens,
-                out_dtype=a.dtype,
+            kw = {}
+        else:
+            from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel import (
+                grouped_gemm_bf16_variable_k_flydsl_kernel,
             )
 
-        from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel import (
-            grouped_gemm_bf16_variable_k_flydsl_kernel,
-        )
+            kw = dict(cap_cu=_cap_cu(num_cu, a.device))
 
-        # trans_c is native here -- the store writes the transposed tile -- so unlike the CK
-        # and Triton backends there is no operand swap. group_lens goes in as the per-group
-        # valid contraction length, which is what lets group_offs carry padding.
-        return grouped_gemm_bf16_variable_k_flydsl_kernel(
-            a,
-            b,
+        # (A.T B).T = B.T A, so swapping the operands computes the transposed output with the
+        # untransposed store -- the same trick the CK and Triton backends use, and free: both
+        # operands are [M_total, *] over the same rows, so group_offs and masked_k apply unchanged.
+        # gfx1250 has no transposed store, and gfx950's writes one element at a time (1.9x the
+        # kernel time at the Muse Spark expert shapes, the same bits).
+        lhs, rhs = (b, a) if trans_c else (a, b)
+        if not inplace_add_to_out:
+            return grouped_gemm_bf16_variable_k_flydsl_kernel(
+                lhs, rhs, group_offs, masked_k=group_lens, out_dtype=a.dtype, **kw
+            )
+        # The first fused write of a step stores the whole ``out`` (an empty expert's slice
+        # becomes zero) without reading it back: gfx1250's fp32 store and gfx950's stores (2), or on
+        # gfx1250 into an ``out`` of the operands' dtype the plain GEMM (0); the later ones accumulate.
+        overwrite = grad_ownership.first_write_stores(out, kwargs.get("allow_overwrite", False))
+        store = 0 if is_gfx1250() and out.dtype != torch.float32 else 2
+        result = grouped_gemm_bf16_variable_k_flydsl_kernel(
+            lhs,
+            rhs,
             group_offs,
             masked_k=group_lens,
-            out_dtype=a.dtype,
-            trans_c=trans_c,
-            cap_cu=_cap_cu(num_cu, a.device),
+            out=out,
+            accumulate=store if overwrite else 1,
+            **kw,
         )
+        if overwrite:
+            # Recorded at the producer, after the launch: the consumer skips clearing only
+            # the slices that were really replaced.
+            grad_ownership.record_overwrite(out, first_write=True)
+        return result
 
 
 _GROUPED_GEMM_VARIABLE_K_BACKENDS = {

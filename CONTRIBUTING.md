@@ -133,7 +133,7 @@ paths.
   file name under `primus_turbo/flydsl/` carries it instead of sitting in an `<arch>/`
   directory. The check sees tagged paths only: tag what is specific to an architecture, or
   list it by hand (as the FlyDSL DeepEP is). An architecture gets a manifest when someone
-  needs one; gfx1250 has one. gfx950 and gfx942 have none, so their kernels, tagged or
+  needs one; gfx1250 and gfx950 have one. gfx942 has none, so its kernels, tagged or
   not, are not checked.
 * **Older names.** Kernels from before the directory rule still carry the tag in a file or
   directory name (`grouped_gemm_bf16_kernel_gfx1250.py`, `attention/gfx950_mla/`). Those of

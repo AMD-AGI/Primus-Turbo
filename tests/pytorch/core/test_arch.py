@@ -18,7 +18,7 @@ import pytest
 
 import primus_turbo
 from primus_turbo import arch, capabilities
-from primus_turbo.arch import gfx1250
+from primus_turbo.arch import gfx950, gfx1250
 
 pytestmark = pytest.mark.gfx1250
 
@@ -92,6 +92,15 @@ def test_has():
         files = [n for n in gfx1250.FEATURES[feature] if n.startswith("files:")]
         assert answer == all(any(_PKG_DIR.glob(n[len("files:") :])) for n in files), feature
     assert capabilities.features("gfx000") == {}
+
+
+def test_gfx950_has_its_features_only():
+    assert arch.manifest("gfx950:sramecc+:xnack-") is gfx950 and gfx950.ARCH in arch.KNOWN_ARCHS
+    table = capabilities.features("gfx950")
+    assert set(table) == set(gfx950.FEATURES) and all(table.values())
+    assert capabilities.has("grouped_gemm.flydsl.bf16.wgrad_accum", arch="gfx950")
+    assert not capabilities.has("mega_moe.bf16", arch="gfx950")
+    assert not capabilities.has("normalization.flydsl.muse_norm_bwd", arch="gfx1250")
 
 
 def test_a_feature_naming_something_unlisted_reads_false(monkeypatch):
@@ -330,6 +339,14 @@ def test_layout_check_takes_a_file_or_a_directory_as_a_source(tmp_path, monkeypa
     errors = _layout_errors(tmp_path, monkeypatch, files, extra=sources)
     assert [e.split(":")[0] for e in errors] == ["csrc/kernels/x/y_gfx1250.cu"], errors
     assert "carries the gfx1250 tag" in errors[0]
+
+
+def test_layout_check_counts_the_hipified_twin_of_a_listed_source(tmp_path, monkeypatch):
+    # a build tree (walked, not read from git) holds the x.hip that hipify writes next to x.cu
+    files = ["csrc/kernels/x/x_gfx1250.cu", "csrc/kernels/x/x_gfx1250.hip", "csrc/kernels/x/y_gfx1250.hip"]
+    sources = "SOURCES = ('csrc/kernels/x/x_gfx1250.cu',)\n"
+    errors = _layout_errors(tmp_path, monkeypatch, files, extra=sources)
+    assert [e.split(":")[0] for e in errors] == ["csrc/kernels/x/y_gfx1250.hip"], errors
 
 
 @pytest.mark.parametrize(

@@ -51,7 +51,13 @@ from primus_turbo.flydsl.gemm.gemm_bf16_kernel import (
     gemm_bf16_nn_tile,
     gemm_bf16_nt_tile,
 )
-from primus_turbo.flydsl.utils.buffer_ops import create_llvm_ptr, get_element_ptr
+from primus_turbo.flydsl.utils.buffer_ops import (
+    buffer_load,
+    buffer_store,
+    create_llvm_ptr,
+    extract_base_index,
+    get_element_ptr,
+)
 from primus_turbo.flydsl.utils.gemm_helper import (
     BLOCK_K,
     G2SLoader,
@@ -66,6 +72,7 @@ from primus_turbo.flydsl.utils.gemm_helper import (
     make_bf16_buffer_tensor_from_addr,
     make_bf16_buffer_tensor_rebased,
     make_bf16_fp16_tile_tensor,
+    make_row_band_resource,
     make_value_attrs,
     wait_barrier,
     wave_lane_with_rank,
@@ -128,6 +135,42 @@ def _grid_x(total_tiles: int, cap_cu: int) -> int:
         return total_tiles
     ncus = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
     return min(total_tiles, int(cap_cu), ncus)
+
+
+class _AccumBand:
+    """``StoreCBf16.store_band16`` into a weight's ``main_grad`` (fp32, or the operands' 16-bit type): the fp32
+    accumulators plus, with ``accumulate``, the old value, rounded once to ``out_ty``. A band's old values are all
+    requested before the first is used, so one memory latency covers the band."""
+
+    def __init__(self, C, c_cols, out_ty, elem_bytes, accumulate):
+        self.c_base = extract_base_index(C)
+        self.c_cols, self.out_ty, self.eb, self.accumulate = c_cols, out_ty, elem_bytes, accumulate
+        self.lane_id = fx.thread_idx.x % 64
+
+    def store_band16(
+        self, c_frags, base_row, base_col, col_step, n_tiles_a, n_tiles_b, row_bound, mask_n=False
+    ):
+        rsrc = make_row_band_resource(self.c_base, base_row, row_bound, self.c_cols, self.eb)
+        lane_col = self.lane_id % 16
+        base = ((self.lane_id // 16) * 4) * self.c_cols + base_col + lane_col
+        cells = []
+        for ti in range(n_tiles_a):
+            for r in range(4):
+                for q in range(len(c_frags)):
+                    for j in range(n_tiles_b):
+                        col = base_col + q * col_step + j * 16 + lane_col
+                        ok = (col < self.c_cols) if mask_n else None
+                        off = base + ((ti * 16 + r) * self.c_cols + q * col_step + j * 16)
+                        cells.append((c_frags[q][ti * n_tiles_b + j], r, off, ok))
+        old = None
+        if self.accumulate:
+            ty = self.out_ty.ir_type
+            old = [buffer_load(rsrc, off, vec_width=1, dtype=ty, mask=ok) for _, _, off, ok in cells]
+        for i, (frag, r, off, ok) in enumerate(cells):
+            val = Vec(frag)[r]
+            if old is not None:
+                val = val + self.out_ty(old[i]).to(fx.Float32)
+            buffer_store(val.to(self.out_ty), rsrc, off, mask=ok)
 
 
 @ASTRewriter.transform
@@ -363,7 +406,8 @@ def grouped_gemm_bf16_variable_k_tile(
             # Both k+2 refills sit in the last phase, most-urgent first; issuing earlier only ages the line.
             a_load(0, a_cur0, k + 2)
             b_g2s.load(b_cur1, b1_off + (k + 2) * b_k_step)
-            wait_barrier(2 * N_LDS_STEPS_A + N_LDS_STEPS_B)
+            # Still in flight: the k+2 refills of b_cur0, a_cur0 and b_cur1. a_next1 (k+1) must have landed.
+            wait_barrier(N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
             rocdl.sched_barrier(0)
             _mma_quad(acc11, a1, b1, live[1, 1])
             rocdl.sched_barrier(0)
@@ -455,6 +499,9 @@ def _compile_grouped_bf16_wgrad(
     group_m=1,
     xcd_band=24,
     cap_cu=0,
+    # None: a fresh 16-bit C. "add" / "store": a main_grad of ``main_ty`` (type, bytes), added to / replaced.
+    main=None,
+    main_ty=None,
 ):
     # See _compile_grouped_bf16_nt: cap_cu = 0 keeps the tuned one-tile-per-WG launch.
     persistent = cap_cu > 0
@@ -466,7 +513,9 @@ def _compile_grouped_bf16_wgrad(
     MASK_M = N_BLOCKS_M * BLOCK_M > OUT_M
     SharedStorage = _make_shared_storage(BLOCK_M, BLOCK_N, chunk_stride=lds_chunk_stride)
 
-    @flyc.kernel(name="kernel_grouped_bf16_variable_k", known_block_size=[512, 1, 1])
+    kernel_name = "kernel_grouped_bf16_variable_k" + (f"_{main}_{main_ty[1]}b" if main else "")
+
+    @flyc.kernel(name=kernel_name, known_block_size=[512, 1, 1])
     def kernel_grouped_variable_k(
         A: fx.Tensor,
         B: fx.Tensor,
@@ -522,6 +571,7 @@ def _compile_grouped_bf16_wgrad(
                 lds_chunk_stride=lds_chunk_stride,
                 mask_m=MASK_M,
                 persistent=persistent,
+                store_c=None if main is None else _AccumBand(C, OUT_N, *main_ty, main == "add"),
             )
 
         if const_expr(persistent):
@@ -571,6 +621,13 @@ def m_tile_upper_bound(total_m: int, block_m: int, groups: int) -> int:
     return (total_m + block_m - 1) // block_m + groups
 
 
+def m_tile_count(total_m: int, block_m: int, groups: int, group_m: int) -> int:
+    """M tiles an NT / NN launch covers: the upper bound in whole super-tiles of ``group_m``. A launch
+    argument, never a compile-time constant: routed row counts change on every call, and a kernel
+    keyed on them compiles at almost every layer of every step."""
+    return -(-m_tile_upper_bound(total_m, block_m, groups) // group_m) * group_m
+
+
 def build_m_tile_table(group_lens, group_offs, block_m: int, upper: int) -> torch.Tensor:
     """(expert, first row, row count) per M tile, one expert per tile, built on device."""
     lens = group_lens.to(torch.int64)
@@ -609,8 +666,14 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
     # one-tile-per-WG launch. A real budget switches to a capped persistent grid.
     cap_cu: int = 0,
     trans_c: bool = False,
+    out: torch.Tensor = None,
+    accumulate: int = 0,
 ) -> torch.Tensor:
-    """Variable-K grouped wgrad: out[g]=a[g_rows].T@b[g_rows], K=[offsets[g],offsets[g]+masked_k[g])."""
+    """Variable-K grouped wgrad: out[g]=a[g_rows].T@b[g_rows], K=[offsets[g],offsets[g]+masked_k[g]).
+
+    ``accumulate``: 1 adds into ``out`` (a weight's ``main_grad``: fp32 or the operands' dtype, contiguous,
+    ``[G, OUT_M, OUT_N]``), 2 replaces it without reading it; the fp32 sums are rounded once to ``out``'s dtype.
+    0 returns a new ``out_dtype`` tensor."""
     assert a.dim() == 2 and b.dim() == 2 and a.shape[0] == b.shape[0]
     assert a.dtype in _F16 and b.dtype == a.dtype, f"16-bit float operands only, got {a.dtype}/{b.dtype}"
     OUT_M = a.shape[1]
@@ -618,7 +681,13 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
     G = group_k_offsets.numel() - 1
     out_fp16 = out_dtype == torch.float16
     out_shape = (G, OUT_N, OUT_M) if trans_c else (G, OUT_M, OUT_N)
-    out = torch.empty(out_shape, device=a.device, dtype=out_dtype)
+    main = {0: None, 1: "add", 2: "store"}[accumulate]
+    if main is None:
+        assert out is None, "out= needs accumulate=1 or 2"
+        out = torch.empty(out_shape, device=a.device, dtype=out_dtype)
+    else:
+        assert not trans_c, "swap the operands instead of trans_c"
+        assert tuple(out.shape) == out_shape and out.is_contiguous() and out.dtype in (torch.float32, a.dtype)
     # index tables loaded as i64 in-kernel
     offsets_i64 = group_k_offsets if group_k_offsets.dtype == torch.int64 else group_k_offsets.to(torch.int64)
     # per-expert valid K length; default = padded span
@@ -638,6 +707,7 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
         torch.cuda.current_stream(),
     )
     key = (OUT_M, OUT_N, G, BLOCK_M, BLOCK_N, num_xcd, group_m, xcd_band, a.dtype, out_fp16, trans_c, cap_cu)
+    key += (main, out.dtype)
     compiled = _COMPILED_GROUPED_GEMM_CACHE.get(key)
     if compiled is None:
         launch = _compile_grouped_bf16_wgrad(
@@ -653,9 +723,12 @@ def grouped_gemm_bf16_variable_k_flydsl_kernel(
             group_m=group_m,
             xcd_band=xcd_band,
             cap_cu=cap_cu,
+            main=main,
+            main_ty=(fx.Float32, 4) if out.dtype == torch.float32 else (_ab_ty(out.dtype), 2),
         )
         compiled = flyc.compile(launch, *args)
         _COMPILED_GROUPED_GEMM_CACHE[key] = compiled
+        return out  # flyc.compile ran the launch: a second one would add twice
     compiled(*args)
     return out
 
@@ -664,7 +737,6 @@ _COMPILED_GROUPED_NT_CACHE = {}
 
 
 def _compile_grouped_bf16_nt(
-    M_TILES,
     N,
     K,
     G,
@@ -685,9 +757,7 @@ def _compile_grouped_bf16_nt(
     # full-device path was tuned on, byte for byte.
     persistent = cap_cu > 0
     # Tiles are cut per expert (build_m_tile_table), so none straddles two whatever the lengths.
-    N_BLOCKS_M = M_TILES
     N_BLOCKS_N = (N + BLOCK_N - 1) // BLOCK_N
-    TOTAL_TILES = N_BLOCKS_M * N_BLOCKS_N
     B_GRP = N * K  # elements of one expert's weight slab
     assert GROUP_M >= 1 and GROUP_M & (GROUP_M - 1) == 0, "GROUP_M must be a power of two"
     SharedStorage = _make_shared_storage(BLOCK_M, BLOCK_N)
@@ -699,6 +769,7 @@ def _compile_grouped_bf16_nt(
         C: fx.Tensor,
         m_tiles: fx.Tensor,
         c_n: fx.Int32,
+        total_tiles: fx.Int32,
     ):
         _ = str(fx.thread_idx.x)
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
@@ -707,8 +778,9 @@ def _compile_grouped_bf16_nt(
         # Free function, not inlined at the call: the ast-rewriter would otherwise collect the
         # loaders built inside it as scf.for iter_args. Same reason as the fp8 kernel's _do_tile.
         def _do_tile(pid):
-            tile = xcd_band_remap_pid(pid, TOTAL_TILES, num_xcd, xcd_band)
-            block_m, block_n = group_m_tile_decode(tile, N_BLOCKS_M, N_BLOCKS_N, GROUP_M)
+            tile = xcd_band_remap_pid(pid, total_tiles, num_xcd, xcd_band)
+            # m_tile_count is a multiple of GROUP_M, which is all the decode needs to know of it.
+            block_m, block_n = group_m_tile_decode(tile, GROUP_M, N_BLOCKS_N, GROUP_M)
             _e = block_m * fx.Int32(3)
             g_idx = _load_i32(mt_base, _e)
             m_row = _load_i32(mt_base, _e + fx.Int32(1))
@@ -752,7 +824,7 @@ def _compile_grouped_bf16_nt(
             )
 
         if const_expr(persistent):
-            for t in range(fx.block_idx.x, TOTAL_TILES, fx.grid_dim.x):
+            for t in range(fx.block_idx.x, total_tiles, fx.grid_dim.x):
                 _do_tile(t)
         else:
             _do_tile(fx.block_idx.x)
@@ -764,6 +836,8 @@ def _compile_grouped_bf16_nt(
         C: fx.Tensor,
         m_tiles: fx.Tensor,
         c_n: fx.Int32,
+        total_tiles: fx.Int32,
+        grid_x: fx.Int32,
         stream: fx.Stream,
     ):
         kernel_grouped_nt(
@@ -772,8 +846,9 @@ def _compile_grouped_bf16_nt(
             C,
             m_tiles,
             c_n,
+            total_tiles,
             value_attrs=make_value_attrs(waves_per_eu, agpr_alloc, "512,512"),
-        ).launch(grid=(_grid_x(TOTAL_TILES, cap_cu), 1, 1), block=(512, 1, 1), stream=stream)
+        ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
 
     return launch_grouped_nt
 
@@ -801,21 +876,23 @@ def grouped_gemm_bf16_nt_flydsl_kernel(
     assert Kb == K, f"b K={Kb} != a K={K}"
     out = torch.empty(TOTAL_M, N, device=a.device, dtype=out_dtype)
     offs = group_offs if group_offs.dtype == torch.int64 else group_offs.to(torch.int64)
-    m_upper = m_tile_upper_bound(TOTAL_M, BLOCK_M, G)
-    m_tiles = build_m_tile_table(offs[1:] - offs[:-1], offs, BLOCK_M, m_upper)
+    n_tiles = m_tile_count(TOTAL_M, BLOCK_M, G, GROUP_M)
+    m_tiles = build_m_tile_table(offs[1:] - offs[:-1], offs, BLOCK_M, n_tiles)
+    total_tiles = n_tiles * ((N + BLOCK_N - 1) // BLOCK_N)
     args = (
         _ptr_only_view(a),
         flyc.from_torch_tensor(b.reshape(-1)),
         flyc.from_torch_tensor(out),
         m_tiles.reshape(-1),
         N,
+        total_tiles,
+        _grid_x(total_tiles, cap_cu),
         torch.cuda.current_stream(),
     )
-    key = (m_upper, N, K, G, BLOCK_M, BLOCK_N, GROUP_M, num_xcd, xcd_band, a.dtype, out_dtype, cap_cu)
+    key = (N, K, G, BLOCK_M, BLOCK_N, GROUP_M, num_xcd, xcd_band, a.dtype, out_dtype, cap_cu)
     compiled = _COMPILED_GROUPED_NT_CACHE.get(key)
     if compiled is None:
         launch = _compile_grouped_bf16_nt(
-            m_upper,
             N,
             K,
             G,
@@ -838,7 +915,6 @@ _COMPILED_GROUPED_NN_CACHE = {}
 
 
 def _compile_grouped_bf16_nn(
-    M_TILES,
     N,
     K,
     G,
@@ -856,9 +932,7 @@ def _compile_grouped_bf16_nn(
 ):
     # See _compile_grouped_bf16_nt: cap_cu = 0 keeps the tuned one-tile-per-WG launch.
     persistent = cap_cu > 0
-    N_BLOCKS_M = M_TILES
     N_BLOCKS_N = (N + BLOCK_N - 1) // BLOCK_N
-    TOTAL_TILES = N_BLOCKS_M * N_BLOCKS_N
     B_GRP = N * K  # elements of one expert's weight slab
     SharedStorage = _make_shared_storage(BLOCK_M, BLOCK_N)
 
@@ -869,6 +943,7 @@ def _compile_grouped_bf16_nn(
         C: fx.Tensor,
         m_tiles: fx.Tensor,
         c_n: fx.Int32,
+        total_tiles: fx.Int32,
     ):
         _ = str(fx.thread_idx.x)
         mt_base = fx.Int64(_ptrtoint(_get_iter(m_tiles)))
@@ -876,8 +951,9 @@ def _compile_grouped_bf16_nn(
 
         # Free function for the same ast-rewriter reason as the NT kernel.
         def _do_tile(pid):
-            tile = xcd_band_remap_pid(pid, TOTAL_TILES, num_xcd, xcd_band)
-            block_m, block_n = group_m_tile_decode(tile, N_BLOCKS_M, N_BLOCKS_N, GROUP_M)
+            tile = xcd_band_remap_pid(pid, total_tiles, num_xcd, xcd_band)
+            # m_tile_count is a multiple of GROUP_M, which is all the decode needs to know of it.
+            block_m, block_n = group_m_tile_decode(tile, GROUP_M, N_BLOCKS_N, GROUP_M)
             _e = block_m * fx.Int32(3)
             g_idx = _load_i32(mt_base, _e)
             m_row = _load_i32(mt_base, _e + fx.Int32(1))
@@ -920,7 +996,7 @@ def _compile_grouped_bf16_nn(
             )
 
         if const_expr(persistent):
-            for t in range(fx.block_idx.x, TOTAL_TILES, fx.grid_dim.x):
+            for t in range(fx.block_idx.x, total_tiles, fx.grid_dim.x):
                 _do_tile(t)
         else:
             _do_tile(fx.block_idx.x)
@@ -932,6 +1008,8 @@ def _compile_grouped_bf16_nn(
         C: fx.Tensor,
         m_tiles: fx.Tensor,
         c_n: fx.Int32,
+        total_tiles: fx.Int32,
+        grid_x: fx.Int32,
         stream: fx.Stream,
     ):
         kernel_grouped_nn(
@@ -940,8 +1018,9 @@ def _compile_grouped_bf16_nn(
             C,
             m_tiles,
             c_n,
+            total_tiles,
             value_attrs=make_value_attrs(waves_per_eu, agpr_alloc, "512,512"),
-        ).launch(grid=(_grid_x(TOTAL_TILES, cap_cu), 1, 1), block=(512, 1, 1), stream=stream)
+        ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
 
     return launch_grouped_nn
 
@@ -971,21 +1050,23 @@ def grouped_gemm_bf16_nn_flydsl_kernel(
         GROUP_M = 8 if K * N * a.element_size() > 24 << 20 else 4
     out = torch.empty(TOTAL_M, N, device=a.device, dtype=out_dtype)
     offs = group_offs if group_offs.dtype == torch.int64 else group_offs.to(torch.int64)
-    m_upper = m_tile_upper_bound(TOTAL_M, BLOCK_M, G)
-    m_tiles = build_m_tile_table(offs[1:] - offs[:-1], offs, BLOCK_M, m_upper)
+    n_tiles = m_tile_count(TOTAL_M, BLOCK_M, G, GROUP_M)
+    m_tiles = build_m_tile_table(offs[1:] - offs[:-1], offs, BLOCK_M, n_tiles)
+    total_tiles = n_tiles * ((N + BLOCK_N - 1) // BLOCK_N)
     args = (
         _ptr_only_view(a),
         flyc.from_torch_tensor(b.reshape(-1)),
         flyc.from_torch_tensor(out),
         m_tiles.reshape(-1),
         N,
+        total_tiles,
+        _grid_x(total_tiles, cap_cu),
         torch.cuda.current_stream(),
     )
-    key = (m_upper, N, K, G, BLOCK_M, BLOCK_N, GROUP_M, num_xcd, xcd_band, a.dtype, out_dtype, cap_cu)
+    key = (N, K, G, BLOCK_M, BLOCK_N, GROUP_M, num_xcd, xcd_band, a.dtype, out_dtype, cap_cu)
     compiled = _COMPILED_GROUPED_NN_CACHE.get(key)
     if compiled is None:
         launch = _compile_grouped_bf16_nn(
-            m_upper,
             N,
             K,
             G,
