@@ -37,6 +37,7 @@ def _register_fake(op, short):
     return deco
 
 
+from primus_turbo.common import envs as _envs
 from primus_turbo.common.aiter_utils import get_aiter
 from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import (
     dense_dglu_epi_quant_supported,
@@ -48,6 +49,28 @@ from primus_turbo.flydsl.gemm.gemm_mxfp4_kernel_stock import (
     mxfp4_packed_scale_block_n,
     mxfp4_packed_scale_tile,
 )
+
+if _envs.PRIMUS_TURBO_MXFP4_GEMM_IMPL == "mlperf":
+    # #842 binds these from the stock module, not the gemm_mxfp4_kernel shim, so under
+    # PRIMUS_TURBO_MXFP4_GEMM_IMPL=mlperf the dense GEMM / glu / dglu calls would skip the fork.
+    # Take the fork's kernels as the shim gave them before #842; the packed-scale layout
+    # helpers (not in the fork) stay stock's, as the shim's fallback gave them.
+    from primus_turbo.flydsl.gemm import gemm_mxfp4_kernel_mlperf as _mlperf_k
+
+    dense_dglu_epi_quant_supported = _mlperf_k.dense_dglu_epi_quant_supported
+    dense_glu_epi_quant_supported = _mlperf_k.dense_glu_epi_quant_supported
+    gemm_mxfp4_dglu_quant_flydsl_kernel = _mlperf_k.gemm_mxfp4_dglu_quant_flydsl_kernel
+    gemm_mxfp4_glu_quant_flydsl_kernel = _mlperf_k.gemm_mxfp4_glu_quant_flydsl_kernel
+    _stock_gemm_mxfp4_flydsl_kernel = gemm_mxfp4_flydsl_kernel
+
+    def gemm_mxfp4_flydsl_kernel(*args, allow_narrow_n_tile=True, **kwargs):
+        # The fork predates #767: it always may pick the narrow N tile (= allow_narrow_n_tile=True,
+        # the default). The contention-aware opt-in (False) runs stock's kernel.
+        if not allow_narrow_n_tile:
+            return _stock_gemm_mxfp4_flydsl_kernel(*args, allow_narrow_n_tile=False, **kwargs)
+        return _mlperf_k.gemm_mxfp4_flydsl_kernel(*args, **kwargs)
+
+
 from primus_turbo.pytorch.core.backend import (
     AutoKernelDispatcher,
     BackendChoice,

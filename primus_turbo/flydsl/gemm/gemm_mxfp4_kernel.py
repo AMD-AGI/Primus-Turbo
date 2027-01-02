@@ -13,9 +13,21 @@
 
 """Select a packaged implementation once, without modifying installed sources."""
 
+from primus_turbo.common import envs
 from primus_turbo.common.flux import p3_enabled
 
-if p3_enabled():
+# PRIMUS_TURBO_MXFP4_GEMM_IMPL=mlperf: the MLPerf Llama2-70B LoRA builds (row-only glu / dglu
+# epilogues and their schedules, the LoRA rank folds) live in their own fork of the stock module,
+# so stock callers never compile them.
+if envs.PRIMUS_TURBO_MXFP4_GEMM_IMPL == "mlperf":
+    # The FLUX P3 GEMM path (gemm_fp4_impl_p3) passes bias / packed scales this fork does not take.
+    if p3_enabled():
+        raise ValueError(
+            "PRIMUS_TURBO_MXFP4_GEMM_IMPL=mlperf cannot run with the FLUX P3 GEMM; "
+            "set FLUX_MXFP4_P3_GEMM=0 (or leave FLUX_FP4_PASSES off)"
+        )
+    from . import gemm_mxfp4_kernel_mlperf as _implementation
+elif p3_enabled():
     from . import gemm_mxfp4_kernel_p3 as _implementation
 else:
     from . import gemm_mxfp4_kernel_stock as _implementation
