@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
     PRIMUS_TURBO_WGRAD_ACCUM_MERGE: int = 0
     PRIMUS_TURBO_ATTN_BWD_IMPL: str = "stock"
+    PRIMUS_TURBO_MXFP4_GEMM_IMPL: str = "stock"
     PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM: bool = False
     PRIMUS_TURBO_JAX_DEEPEP_MODE: str | None = None
     PT_MEGA_FP8_COMBINE_AUTOTUNE: bool = True
@@ -338,6 +339,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # other shapes still run the stock module. Read once, at import of that module; another
     # value, or "mlperf" together with FLUX_ATTN_FLYDSL=1, raises ValueError.
     "PRIMUS_TURBO_ATTN_BWD_IMPL": env_choice("PRIMUS_TURBO_ATTN_BWD_IMPL", "stock", ("stock", "mlperf")),
+    # Implementation behind primus_turbo.flydsl.gemm.gemm_mxfp4_kernel: "stock" (unset or blank; the
+    # FLUX P3 fork when its flags select it) or "mlperf", the fork carrying the MLPerf Llama2-70B
+    # LoRA builds (row-only glu / dglu epilogues, the LoRA rank folds). Read once, at import of that
+    # module; another value raises ValueError, and so does "mlperf" while the FLUX P3 GEMM is selected.
+    "PRIMUS_TURBO_MXFP4_GEMM_IMPL": env_choice("PRIMUS_TURBO_MXFP4_GEMM_IMPL", "stock", ("stock", "mlperf")),
     # ================== Expert parallel ==================
     # A non-zero integer runs the EP dispatch/combine kernels on the caller's current stream
     # instead of the Buffer's comm stream. Parsed as C++ does (``is_ep_force_current_stream`` in
