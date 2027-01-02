@@ -296,12 +296,14 @@ def find_kloop(txt: Sequence[str], nb: int, r_max: int, period: int = KLOOP_PERI
     return best
 
 
-def clobbers() -> List[str]:
-    """The constraint tail: every VGPR the block writes, all 256 AGPRs, SCC and memory (the block writes LDS and the
-    C tile). M0 is not listed: LLVM reserves it and refuses it as a clobber; the block writes it, which is safe
-    because nothing of FlyDSL's code runs after the block (a test of the ISA budget checks that)."""
+def clobbers(extra_vgprs: Sequence[int] = ()) -> List[str]:
+    """The constraint tail: every VGPR the block writes (``extra_vgprs``: registers beyond the shared range, as the
+    two-segment epilogue's), all 256 AGPRs, SCC and memory (the block writes LDS and the C tile). M0 is not listed: LLVM
+    reserves it and refuses it as a clobber; the block writes it, which is safe because nothing of FlyDSL's code runs
+    after the block (the ISA budget test checks that)."""
     return (
         [f"~{{v{r_}}}" for r_ in range(VSC, VLAST + 1)]
+        + [f"~{{v{r_}}}" for r_ in extra_vgprs]
         + [f"~{{a{r_}}}" for r_ in range(256)]
         + ["~{scc}", "~{memory}"]
     )

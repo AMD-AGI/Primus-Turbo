@@ -28,6 +28,7 @@ from primus_turbo.flydsl.gemm import gemm_mxfp6_hybrid_asm as M
 from primus_turbo.flydsl.gemm.tilescale import ts_gemm_hybrid_asm as T
 from primus_turbo.flydsl.utils import asm_block as AB
 from primus_turbo.flydsl.utils import asm_check as AC
+from tests.pytorch.ops.gemm_cat_shapes_helper import CAT_SHAPES
 
 
 def _lines(text: str) -> list:
@@ -67,6 +68,8 @@ def _entry_keys():
 
 def _name(key):
     kind, a, b = key
+    if kind == "cat":
+        return f"cat {a}"
     if kind == "tilescale":
         return f"tilescale generic kcls={a} bias={int(b)}"
     return f"{kind} bias={int(a)} NB={b}"
@@ -74,10 +77,13 @@ def _name(key):
 
 @functools.lru_cache(maxsize=None)
 def _block(key):
-    """(text, constraints) of the block of an entry key ``(layout, bias, NB)`` or a tilescale key
-    ``("tilescale", kcls, bias)``, generated when a test first asks for it."""
+    """(text, constraints) of the block of an entry key ``(layout, bias, NB)``, a tilescale key
+    ``("tilescale", kcls, bias)`` or a cat key ``("cat", name, None)``, generated when a test first asks for it."""
     kind, a, b = key
-    if kind == "tilescale":
+    if kind == "cat":
+        m, n, k, k2, g = _CAT_SHAPES[a]
+        blk = T.ts_gemm_cat_asm(T.TsCat(k // 128, k2 // 128, m, n, g))
+    elif kind == "tilescale":
         blk = T.ts_gemm_asm(T.generic_ref_nb(a), bias=b)
     else:
         blk = M.mxfp6_hybrid_asm(b, b * 64, b * 32, 3072 * 2, a, kind)
@@ -151,13 +157,50 @@ def test_tilescale_block_has_no_hazard(key):
     assert _violations(*_block(key)) == []
 
 
+# The two-segment (cat) block of the two-segment tilescale GEMM: both segments' K steps, the segment switch (running
+# DMA / voffset / scale offsets), the gated-residual epilogue; gate tables of <= 32 rows are preloaded, larger ones
+# load one gate row per store unit. (M, N, K, K2, gate rows) as the shapes of the GPU bitwise test and the digest
+# test: ``gemm_cat_shapes_helper.CAT_SHAPES``.
+_CAT_SHAPES = CAT_SHAPES
+
+
+def _cat_keys():
+    return [("cat", name, None) for name in _CAT_SHAPES]
+
+
+@pytest.mark.parametrize("key", _cat_keys(), ids=_name)
+def test_cat_block_has_no_hazard(key):
+    assert _violations(*_block(key)) == []
+
+
+@pytest.mark.parametrize("key", _cat_keys(), ids=_name)
+def test_cat_block_check_is_not_vacuous(key):
+    """The block text checked above is the cat kernel's: it holds the MFMAs of both segments, the gated-residual
+    epilogue (accumulator reads, the packed fma) and its stores; and the checker sees a hazard planted in it: the
+    accumulator read of the last MFMA's own result, placed right after that MFMA (4 wait states short of the rule), is
+    a violation, while the block as generated has none."""
+    text, cons = _block(key)
+    lines = text.split("\n")
+    mfma = [i for i, ln in enumerate(lines) if ln.lstrip().startswith("v_mfma")]
+    assert len(mfma) >= 1024  # both segments' K steps: 16 x 16 x 128 tiles over (K + K2) / 128 steps
+    for op in ("v_accvgpr_read_b32", "v_pk_fma_f32", "buffer_store_dwordx4"):
+        assert any(ln.lstrip().startswith(op) for ln in lines), op
+    assert _violations(text, cons) == []
+    last = mfma[-1]
+    dest = lines[last].split()[1].rstrip(",")  # a[252:255]
+    first = dest[2:].split(":")[0] if dest.startswith("a[") else dest[1:]
+    planted = lines[: last + 1] + [f"v_accvgpr_read_b32 v132, a{first}"] + lines[last + 1 :]
+    found = _violations("\n".join(planted), cons)
+    assert found and f"a{first}" in found[0], found
+
+
 def _bare(text):
     """The block's lines without any ``s_nop``: what the generator schedules, before the model pads it."""
     return [ln for ln in _lines(text) if not ln.startswith("s_nop")]
 
 
 def _all_keys():
-    return _entry_keys() + _tilescale_keys()
+    return _entry_keys() + _tilescale_keys() + _cat_keys()
 
 
 # The rules the padding is for: the first three accumulator reads of a no-bias aiter / kblk epilogue (an MFMA result
